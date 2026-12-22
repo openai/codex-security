@@ -1,7 +1,8 @@
 # Project configuration
 
 Save reusable scan and validation settings in a UTF-8 YAML or JSON file. The CLI and SDK
-reject invalid UTF-8 before applying settings. Select the file with `-c FILE`
+reject invalid UTF-8 and duplicate JSON keys before applying settings.
+Select the file with `-c FILE`
 (or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, `validate`, or `info`.
 Scan commands take their own target arguments. `info` needs no target.
 

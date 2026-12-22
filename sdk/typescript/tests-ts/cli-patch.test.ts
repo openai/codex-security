@@ -974,23 +974,32 @@ describe("scan and patch workflow", () => {
     expect(outcome.stderr).toContain("Patch risk assessment:");
   });
 
+  const invalidRisk = "Invalid patch risk assessment";
   test.each([
-    ["missing", ""],
+    [
+      "duplicate patch",
+      receipt(riskReceipt().patch).replace('"patch":', '"patch":{},"patch":'),
+      'Duplicate JSON key "patch"',
+    ],
+    ["missing", "", invalidRisk],
     [
       "unclosed fence",
       "\n```json" + "\n".repeat(32_768) + JSON.stringify(riskReceipt()),
+      invalidRisk,
     ],
     [
       "schema version",
       "\n" + JSON.stringify({ ...riskReceipt(), schemaVersion: 999 }),
+      invalidRisk,
     ],
     [
       "recommendation",
       "\n" + JSON.stringify({ ...riskReceipt(), recommendation: "block" }),
+      invalidRisk,
     ],
   ])(
     "rejects invalid patch-risk data (%s) before publication",
-    async (_name, suffix) => {
+    async (_name, suffix, error) => {
       const fixtures = await publicationFixtures(initialPatchFiles);
       const outcome = await runWorkflow(
         [...savedPatch, "--assess-patch-risk", "--create-pr"],
@@ -1003,7 +1012,7 @@ describe("scan and patch workflow", () => {
         },
       );
       expect(outcome.exitCode, outcome.stderr).toBe(2);
-      expect(outcome.stderr).toContain("Invalid patch risk assessment");
+      expect(outcome.stderr).toContain(error);
       expect(outcome.stderr).not.toContain(summary);
       expect(JSON.parse(outcome.stdout)).toMatchObject({
         ok: false,
