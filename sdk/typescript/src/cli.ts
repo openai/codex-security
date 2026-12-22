@@ -761,6 +761,25 @@ const CREATE_PR_OPTION = optInFlag(
 const ASSESS_PATCH_RISK_OPTION = optInFlag(
   "Assess the completed patch and return the risk report.",
 );
+const DEFAULT_MULTI_PASS_MODEL = "gpt-6-sol";
+const MULTI_PASS_OPTIONS = commandOptions({
+  candidates: positiveInteger
+    .optional()
+    .describe(
+      "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
+    ),
+  allowNoPatch: optInFlag(
+    "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
+  ),
+  maxRounds: positiveInteger
+    .optional()
+    .meta({ default: 3 })
+    .describe("Maximum rounds per finding in multi-pass mode (default: 3)."),
+  solverModel: "Override --model for all multi-pass solvers.",
+  reviewerModel: "Override --model for all three multi-pass reviewers.",
+  judgeModel:
+    "Override --model for the multi-pass judge, including reassessment.",
+});
 
 function optionValue(flag: string) {
   return z
@@ -8591,24 +8610,11 @@ export async function main(
           .describe(
             "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
-        candidates: positiveInteger
-          .optional()
-          .describe(
-            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
-          ),
-        allowNoPatch: optInFlag(
-          "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
-        ),
-        maxRounds: positiveInteger
-          .optional()
-          .meta({ default: 3 })
-          .describe(
-            "Maximum rounds per finding in multi-pass mode (default: 3).",
-          ),
+        ...MULTI_PASS_OPTIONS.shape,
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
         ...modelOptions(
-          `Pin the patch model. On OpenAI, prefer Daybreak Blue when available and ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
+          `Set the shared patch model. On OpenAI, multi-pass defaults to ${DEFAULT_MULTI_PASS_MODEL}. Standard patches use ${PREFERRED_PATCH_MODEL} when compatible and ${DEFAULT_SCAN_MODEL_CONFIGURATION.model} otherwise. The CLI requests Daybreak Blue when available. Use --codex daybreak=false for Standard access.`,
         ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
@@ -8681,14 +8687,14 @@ export async function main(
               throw new CodexSecurityError(
                 "--external-sandbox, --verification-mode and --validation-prompt-file require standard patch mode.",
               );
-          } else if (
-            options.candidates !== undefined ||
-            options.allowNoPatch ||
-            options.maxRounds !== undefined
-          ) {
-            throw new CodexSecurityError(
-              "--candidates, --allow-no-patch and --max-rounds require --mode multi-pass.",
+          } else {
+            const key = MULTI_PASS_OPTIONS.keyof().options.find(
+              (key) => options[key],
             );
+            if (key)
+              throw new CodexSecurityError(
+                `${cliOptionFlag(key)} requires --mode multi-pass.`,
+              );
           }
           const { savedFindings, linear } = resolveRemediationInputs(
             options,
@@ -12839,10 +12845,8 @@ async function executeDependencyAgent(
 }
 
 type MultiPassOptions = SkillConfiguration &
-  Pick<
-    MultiPassPatchInput,
-    "repository" | "signal" | "candidates" | "allowNoPatch" | "maxRounds"
-  > & {
+  z.infer<typeof MULTI_PASS_OPTIONS> &
+  Pick<MultiPassPatchInput, "repository" | "signal"> & {
     patchId: string;
     supplied?: readonly { id: string; label?: string }[];
     auth: ScanAuthMode;
@@ -12899,12 +12903,23 @@ async function prepareMultiPassRuntime(
   );
   const effective = mergeCodexOverrides(ambient, overrides);
   const provider = String(effective["model_provider"] ?? "openai");
+  if (provider === "openai" && overrides["model"] === undefined) {
+    // Final verification and optional risk assessment use the shared model.
+    options.model = DEFAULT_MULTI_PASS_MODEL;
+    overrides["model"] = options.model;
+  }
+  const config = scanModelConfiguration(
+    await mergedCodexConfig({ codexOverrides: overrides }),
+  );
+  const models = {
+    solver: options.solverModel ?? config.model,
+    reviewer: options.reviewerModel ?? config.model,
+    judge: options.judgeModel ?? config.model,
+  };
   // Only a digest crosses into the controller or binds a checkpoint.
   const digest = workflowDigest({
-    ...scanModelConfiguration(
-      await mergedCodexConfig({ codexOverrides: overrides }),
-    ),
-    automaticPatchModel: overrides["model"] === undefined,
+    ...config,
+    models,
     provider,
     providerConfiguration: asRecord(effective["model_providers"])?.[provider],
     auth,
@@ -12921,13 +12936,15 @@ async function prepareMultiPassRuntime(
     onEvent,
     ...patchRole
   }) => {
+    const { role } = patchRole;
+    const model =
+      models[role === "solver" || role === "judge" ? role : "reviewer"];
     const response = captureOutput();
     const diagnostic = captureOutput();
     const status = await runSkill(
       "fix-finding",
       [],
-      // Automatic selection by a solver must not pin later or resumed roles.
-      { ...options },
+      options,
       response.stream,
       diagnostic.stream,
       dependencies,
@@ -12938,7 +12955,7 @@ async function prepareMultiPassRuntime(
         signal,
         onEvent,
         patchRole,
-        skillOverrides: overrides,
+        skillOverrides: { ...overrides, model },
       },
     );
     signal.throwIfAborted();
