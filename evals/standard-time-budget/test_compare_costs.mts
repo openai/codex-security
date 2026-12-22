@@ -138,50 +138,35 @@ test("avoid double counting attempts and dropping unmatched charges", () => {
   );
 });
 
-test("partial worker usage contributes only to the known subtotal", () => {
+test("partial usage counts toward subtotals, unavailable and missing results do not", () => {
+  const partial = { coverage: "partial", knownUsage: attempt.usage };
   const result = compareCosts(
     [
-      { ...attempt, usage: { coverage: "partial", knownUsage: attempt.usage } },
+      { ...attempt, usage: partial },
+      { ...attempt, pair: 2, status: "failed", usage: partial },
       {
         ...attempt,
-        pair: 2,
-        usage: { coverage: "unavailable", knownUsage: null },
+        pair: 3,
+        usage: { ...attempt.usage, coverage: "unavailable", knownUsage: null },
       },
     ],
     { usdPerMillion },
+    { pairs: 4 },
   );
-  assert.deepEqual(result.baseline.fixedPrice, {
-    knownUsd: 2,
-    missing: 2,
-    totalUsd: null,
-  });
-  assert.equal(result.baseline.actual.knownUsd, null);
-});
-
-test("missing results and recorded failures with partial usage count separately", () => {
-  const result = compareCosts(
-    [
-      {
-        ...attempt,
-        status: "failed",
-        usage: { coverage: "partial", knownUsage: attempt.usage },
-      },
-    ],
-    { usdPerMillion },
-    { pairs: 2 },
-  );
+  assert.equal(result.baseline.attempted, 3);
   assert.equal(result.baseline.failed, 1);
   assert.equal(result.baseline.missingResults, 1);
   assert.deepEqual(result.baseline.fixedPrice, {
-    knownUsd: 2,
-    missing: 2,
+    knownUsd: 4,
+    missing: 4,
     totalUsd: null,
   });
+  assert.equal(result.baseline.actual.knownUsd, null);
   assert.equal(result["time-aware"].attempted, 0);
-  assert.equal(result["time-aware"].missingResults, 2);
+  assert.equal(result["time-aware"].missingResults, 4);
   assert.deepEqual(result["time-aware"].actual, {
     knownUsd: null,
-    missing: 2,
+    missing: 4,
     totalUsd: null,
   });
 });
