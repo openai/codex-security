@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
+import { legacyFindings } from "./plugin-root.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
@@ -23,70 +24,72 @@ const coverage = {
   deferred: [{ reason: "Deployment controls remain unverified." }],
 };
 
+const example = (await legacyFindings()).findings[0]!;
 function report(fields: Record<string, unknown> = {}) {
-  const finding = {
-    ruleId: "path-traversal.archive",
-    title: "Unsafe archive extraction",
-    summary: "An archive entry reaches a filesystem write.",
-    severity: { level: "high" },
-    confidence: { level: "high", rationale: "Source review." },
-    taxonomy: { category: "path-traversal", cwe: ["CWE-22"] },
-    locations: [{ path: "extract.py", startLine: 4, endLine: 7 }],
-    remediation: "Validate the resolved path before writing.",
-    provenance: { source: "local_plugin", candidateId: "archive-entry" },
-    ...fields,
-  };
-  return { scanId, findings: [finding] };
+  return { scanId, findings: [{ ...example, identity: undefined, ...fields }] };
 }
 
 const reversed = { path: "extract.py", startLine: 48, endLine: 47 };
+const evidence = {
+  id: "source",
+  label: "Read",
+  code: "read(input)",
+  explanation: "Input reaches a read.",
+  ...reversed,
+};
 test.each([
-  ["legacy partial coverage", scan, report(), undefined],
+  ["legacy partial coverage", {}, undefined],
   [
     "unfinished checkpoint",
-    { ...scan, complete: false },
-    report(),
+    { scan: { ...scan, complete: false } },
     /unfinished audit checkpoint/,
   ],
   [
     "mismatched scan ID",
-    scan,
-    { ...report(), scanId: "other" },
+    { findings: { ...report(), scanId: "other" } },
     /different scan/,
   ],
-  ["missing findings", scan, { scanId }, /findings/],
+  [
+    "mismatched legacy coverage ID",
+    { coverage: { ...coverage, scanId: "other" } },
+    /different scan/,
+  ],
+  ["missing findings", { findings: { scanId } }, /findings/],
   [
     "legacy details",
-    scan,
-    report({ validation: { method: null, limitations: "Legacy limitation." } }),
+    {
+      findings: report({
+        validation: { method: null, limitations: "Legacy limitation." },
+      }),
+    },
     /validation/,
   ],
-  ["reversed lines", scan, report({ locations: [reversed] }), /endLine/],
+  [
+    "reversed lines",
+    { findings: report({ locations: [reversed] }) },
+    /locations\[0\]\.endLine must not precede startLine/,
+  ],
   [
     "reversed typed evidence",
-    scan,
-    report({
-      codeEvidence: [
-        {
-          id: "source",
-          label: "Read",
-          code: "read(input)",
-          explanation: "Input reaches a read.",
-          ...reversed,
-        },
-      ],
-    }),
-    /codeEvidence\[0\].endLine must not precede startLine/,
+    { findings: report({ codeEvidence: [evidence] }) },
+    /codeEvidence\[0\]\.endLine must not precede startLine/,
   ],
 ] as const)(
   "Standard admission before finalization with %s",
-  async (_name, scan, findings, error) => {
+  async (_name, changes, error) => {
+    const input = { scan, findings: report(), coverage, ...changes };
     const scanDir = await temporaryDirectory();
     const path = join(scanDir, "scan-manifest.json");
-    const manifest = JSON.stringify({ scan });
+    const manifest = JSON.stringify({ scan: input.scan });
     await writeFile(path, manifest);
-    await writeFile(join(scanDir, "findings.json"), JSON.stringify(findings));
-    await writeFile(join(scanDir, "coverage.json"), JSON.stringify(coverage));
+    await writeFile(
+      join(scanDir, "findings.json"),
+      JSON.stringify(input.findings),
+    );
+    await writeFile(
+      join(scanDir, "coverage.json"),
+      JSON.stringify(input.coverage),
+    );
 
     const admitted = new Error("The enclosing finalizer owns the next step.");
     const onFinalize = mock(async () => {

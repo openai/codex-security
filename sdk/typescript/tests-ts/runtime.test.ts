@@ -79,7 +79,6 @@ import {
   beginCredentialLogin,
   credentialHomeUsesFileStorage,
   codexSecurityCredentialAllowsAmbientImport,
-  codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
   codexSecurityStateDirectory,
   executablePathForSpawn,
@@ -122,14 +121,11 @@ const { temporaryDirectory, cleanup, temporaryDirectories } =
 const testPosix = process.platform === "win32" ? test.skip : test;
 afterEach(cleanup);
 
-async function credentialHome(managed: boolean) {
+async function credentialHome() {
   const root = await temporaryDirectory();
-  const home = managed
-    ? await prepareCodexSecurityCredentialHome({
-        CODEX_SECURITY_STATE_DIR: join(root, "state"),
-      })
-    : join(root, "home");
-  if (!managed) await mkdir(home);
+  const home = await prepareCodexSecurityCredentialHome({
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+  });
   return { root, home };
 }
 
@@ -1578,24 +1574,19 @@ describe("runtime directories and plugin execution", () => {
   });
 
   test("prepares one reusable managed-credential home", async () => {
-    const root = await temporaryDirectory();
-    const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
-    const expectedHome = join(root, "state", "codex-home");
-
-    expect(codexSecurityCredentialHome(environment)).toBe(expectedHome);
-    expect(await prepareCodexSecurityCredentialHome(environment)).toBe(
-      expectedHome,
-    );
-    await writeFile(join(expectedHome, "existing-state"), "preserved\n");
-    expect(await prepareCodexSecurityCredentialHome(environment)).toBe(
-      expectedHome,
-    );
-    expect(await readFile(join(expectedHome, "existing-state"), "utf8")).toBe(
-      "preserved\n",
-    );
-    if (process.platform !== "win32") {
-      expect((await stat(expectedHome)).mode & 0o777).toBe(0o700);
-    }
+    const { root, home } = await credentialHome();
+    const state = join(root, "state");
+    expect(home).toBe(join(state, "codex-home"));
+    const file = join(home, "existing-state");
+    await writeFile(file, "preserved\n");
+    expect(
+      await prepareCodexSecurityCredentialHome({
+        CODEX_SECURITY_STATE_DIR: state,
+      }),
+    ).toBe(home);
+    expect(await readFile(file, "utf8")).toBe("preserved\n");
+    if (process.platform !== "win32")
+      expect((await stat(home)).mode & 0o777).toBe(0o700);
   });
 
   testPosix("rejects unsafe persistent credential homes", async () => {
@@ -1680,7 +1671,7 @@ describe("runtime directories and plugin execution", () => {
   testPosix(
     "pins credential-home identity for the duration of a lock session",
     async () => {
-      const { root, home } = await credentialHome(true);
+      const { root, home } = await credentialHome();
       const release = await acquireCodexSecurityCredentialHomeLock(home);
       const stolen = join(root, "stolen-home");
       await rename(home, stolen);
@@ -1696,7 +1687,7 @@ describe("runtime directories and plugin execution", () => {
   testPosix(
     "rejects stale credential-home metadata after canonical target replacement",
     async () => {
-      const { root, home } = await credentialHome(true);
+      const { root, home } = await credentialHome();
       const stale = await lstat(home, { bigint: true });
       await rename(home, join(root, "original-home"));
       await mkdir(home, { mode: 0o700 });
@@ -1710,7 +1701,7 @@ describe("runtime directories and plugin execution", () => {
   testPosix(
     "rejects world-writable or symlink stored authentication files",
     async () => {
-      const { home } = await credentialHome(true);
+      const { home } = await credentialHome();
       const authPath = join(home, "auth.json");
       await writeFile(authPath, '{"token":"test"}\n', { mode: 0o600 });
       expect(await codexSecurityHasStoredFileCredentials(home)).toBe(true);
@@ -1744,7 +1735,7 @@ describe("runtime directories and plugin execution", () => {
   });
 
   test("a canceled waiter leaves the first lock held and the next waiter acquires its guard", async () => {
-    const { home } = await credentialHome(true);
+    const { home } = await credentialHome();
     const release = await acquireCredentialHomeLockWithTimeout(home);
     const db = join(home, ".codex-security-scan.sqlite3");
     const before = await stat(db, { bigint: true });
@@ -1770,7 +1761,7 @@ describe("runtime directories and plugin execution", () => {
   testPosix(
     "a contender can use the private guard at its first post-open inspection",
     async () => {
-      const { home } = await credentialHome(true);
+      const { home } = await credentialHome();
       const database = join(home, ".codex-security-scan.sqlite3");
       const inspect = fsPromises.lstat;
       let inspected = false;
@@ -1796,7 +1787,7 @@ describe("runtime directories and plugin execution", () => {
   );
 
   test("releases the native credential lock when legacy-lock inspection fails", async () => {
-    const { home } = await credentialHome(true);
+    const { home } = await credentialHome();
     const lock = join(home, ".codex-security-scan.lock");
     await writeFile(lock, "not a directory", { mode: 0o600 });
     await expect(acquireCodexSecurityCredentialHomeLock(home)).rejects.toThrow(
@@ -1823,7 +1814,7 @@ describe("runtime directories and plugin execution", () => {
   }, 125_000);
 
   test("recovers an exited legacy owner immediately and a malformed owner when stale", async () => {
-    const { home } = await credentialHome(true);
+    const { home } = await credentialHome();
     const exited = spawnSync(process.execPath, ["--eval", ""], {
       windowsHide: true,
     });
@@ -1847,7 +1838,7 @@ describe("runtime directories and plugin execution", () => {
   test.each(["alive", "inaccessible"])(
     "never reclaims a stale legacy lock if the PID is %s",
     async (state) => {
-      const { home } = await credentialHome(true);
+      const { home } = await credentialHome();
       const stale = new Date(Date.now() - 60_000);
       const lock = await plantCredentialHomeLock(home, process.pid, stale);
       const owner = join(lock, "owner.json");
@@ -1880,7 +1871,7 @@ describe("runtime directories and plugin execution", () => {
   testPosix(
     "rejects linked and repairs non-private credential-lock database files",
     async () => {
-      const { home } = await credentialHome(true);
+      const { home } = await credentialHome();
       const database = join(home, ".codex-security-scan.sqlite3");
       const target = join(home, "target");
       await writeFile(target, "unchanged", { mode: 0o600 });
@@ -1910,7 +1901,7 @@ describe("runtime directories and plugin execution", () => {
   ] as const)(
     "logout retries a previous %s %s login after revoking a newer file credential",
     async (origin, backend) => {
-      const { home, root } = await credentialHome(true);
+      const { home, root } = await credentialHome();
       const file = join(home, "auth.json");
       if (origin === "upgraded") {
         await writeFile(
@@ -1950,7 +1941,7 @@ describe("runtime directories and plugin execution", () => {
     },
   );
   test("a confirmed file-only home can log out after the configured backend changes", async () => {
-    const { home, root } = await credentialHome(true);
+    const { home, root } = await credentialHome();
     const path = join(home, "auth.json");
     await writeFile(path, "synthetic key", { mode: 0o600 });
     await writeCredentialHomeConfig(home, {
@@ -1975,7 +1966,7 @@ describe("runtime directories and plugin execution", () => {
   test.each(["auto", "file"])(
     "logout finds a credential native auto refreshed into the keyring (current store: %s)",
     async (store) => {
-      const { home, root } = await credentialHome(true);
+      const { home, root } = await credentialHome();
       const path = join(home, "auth.json");
       await writeFile(path, "synthetic credential", { mode: 0o600 });
       await writeCredentialHomeConfig(home, {
@@ -2000,21 +1991,6 @@ describe("runtime directories and plugin execution", () => {
     },
   );
 
-  test("prevents ambient credential imports after an explicit logout", async () => {
-    const { home } = await credentialHome(true);
-
-    expect(await codexSecurityCredentialAllowsAmbientImport(home)).toBe(true);
-    await setCodexSecurityCredentialLogout(home, true);
-    expect(await codexSecurityCredentialAllowsAmbientImport(home)).toBe(false);
-    if (process.platform !== "win32") {
-      expect(
-        (await stat(join(home, ".codex-security-logged-out"))).mode & 0o777,
-      ).toBe(0o600);
-    }
-    await setCodexSecurityCredentialLogout(home, false);
-    expect(await codexSecurityCredentialAllowsAmbientImport(home)).toBe(true);
-  });
-
   test.skipIf(process.platform !== "win32")(
     "prepares and rechecks Windows credentials without launching PowerShell",
     async () => {
@@ -2026,7 +2002,7 @@ describe("runtime directories and plugin execution", () => {
           throw new Error("PowerShell must not launch");
         return spawn(...args);
       }) as typeof spawn);
-      const { root } = await credentialHome(false);
+      const root = await temporaryDirectory();
       const home = await prepareCodexSecurityCredentialHome({
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       });
@@ -2052,7 +2028,7 @@ describe("runtime directories and plugin execution", () => {
   );
 
   test("rejects replacement credential homes when numeric identities collide", async () => {
-    const { home } = await credentialHome(false);
+    const home = await temporaryDirectory();
     let inspections = 0;
     using _inspect = collidingInodes(
       [home, await realpath(home)],

@@ -495,16 +495,24 @@ test.each(["standard", "daybreak_blue"] as const)(
 );
 
 test("explicit opt-outs request Standard even for a Red-only model", async () => {
-  for (const config of [
-    { daybreak: false },
-    { "features.cli_daybreak": false },
+  const flag = { "features.cli_daybreak": false };
+  for (const spelling of [
+    flag,
     { "features.cli_daybreak ": false },
     { features: { "cli_daybreak ": false } },
     { " features": { cli_daybreak: false } },
-    scanPreflightCodexConfig({ "features.cli_daybreak": false }),
   ] as JsonObject[]) {
-    for (const credentials of [stored, {}])
-      expect(await select("red", config, credentials)).toBe("standard");
+    expect(resolveCodexProfile(spelling)).toEqual({
+      features: { cli_daybreak: false },
+    });
+  }
+  for (const credentials of [stored, {}]) {
+    expect(await select("red", { daybreak: false }, credentials)).toBe(
+      "standard",
+    );
+    expect(
+      await select("red", scanPreflightCodexConfig(flag), credentials),
+    ).toBe("standard");
   }
   await expect(
     select("red", {

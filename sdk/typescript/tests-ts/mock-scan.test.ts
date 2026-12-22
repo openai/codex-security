@@ -2,15 +2,12 @@ import type { JsonObject, ScanOptions } from "../src/index.js";
 import { BUNDLED_PLUGIN_VERSION, VERSION } from "../src/version.js";
 import {
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
   rm,
-  realpath,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
@@ -26,14 +23,12 @@ import { runCommand } from "./support/shell.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 
-const { temporaryDirectories: roots, cleanup } = createApiTestFixtures();
+const { repositoryDirectories, cleanup } =
+  createApiTestFixtures("mock-scan-test-");
 afterEach(cleanup);
 
 async function fixture(workbench: typeof runWorkbench = runWorkbench) {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "mock-scan-test-"));
-  roots.track(root);
-  const repository = join(root, "repository");
-  await mkdir(repository);
+  const { root, repository } = await repositoryDirectories();
   await writeFile(
     join(repository, "example.ts"),
     "export const example = 1;\n",
@@ -403,8 +398,11 @@ test("mock scan CLI forwards the flag and never offers authentication or patchin
   expect(stderr.text()).toContain("Mock scan");
 });
 
-test("mock scans bind clean Git, committed diff, and working-tree snapshots", async () => {
-  const { root, repository, client } = await fixture();
+async function initHistory(
+  root: string,
+  repository: string,
+  message = "Initial synthetic fixture",
+) {
   const git = async (...args: string[]) => {
     const result = await runCommand("git", [
       "-C",
@@ -421,10 +419,16 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
     ]);
     expect(result.status).toBe(0);
   };
+  await git("init");
+  await git("add", ".");
+  await git("commit", "-m", message);
+  return git;
+}
+
+test("mock scans bind clean Git, committed diff, and working-tree snapshots", async () => {
+  const { root, repository, client } = await fixture();
   try {
-    await git("init");
-    await git("add", ".");
-    await git("commit", "-m", "Initial synthetic fixture");
+    const git = await initHistory(root, repository);
     const clean = await client.run(repository, { mock: true });
     expect(clean.manifest.scan.target.kind).toBe("git_revision");
     await writeFile(
@@ -573,40 +577,16 @@ test.each([
 
 test("history archive compatibility restores completed mock output after a checkout is replaced", async () => {
   const { root, repository, client, environment } = await fixture();
-  const git = async (...args: string[]) => {
-    const result = await runCommand(
-      "git",
-      [
-        "-C",
-        repository,
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "user.name=Example",
-        "-c",
-        "user.email=example@example.test",
-        ...args,
-      ],
-      { timeout: 10000 },
-    );
-    expect(result.status).toBe(0);
-  };
   const output = join(root, "completed-output");
   try {
-    await git("init");
-    await git("add", ".");
-    await git("commit", "-m", "Initial synthetic fixture");
+    await initHistory(root, repository);
     const first = await client.run(repository, {
       mock: true,
       outputDir: output,
     });
     const manifest = await readFile(join(output, "scan-manifest.json"));
     await rm(join(repository, ".git"), { recursive: true, force: true });
-    await git("init");
-    await git("add", ".");
-    await git("commit", "-m", "Replacement synthetic fixture");
+    await initHistory(root, repository, "Replacement synthetic fixture");
     await expect(
       client.run(repository, {
         mock: true,
