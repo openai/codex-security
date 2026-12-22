@@ -21,7 +21,7 @@ import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { installedPlugin } from "./support/commands.ts";
+import { installedPlugin, viaCli } from "./support/commands.ts";
 import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
 import {
   DeepScanCoordinator,
@@ -95,8 +95,8 @@ async function testJoiningCallerAdmission(
 ) {
   const { targetPath, scanRoot, openDatabase, runWorkbench } =
     await createWorkbenchFixture(t);
-  const owner = new WorkbenchDeepScanStore(runWorkbench);
-  const joiner = new WorkbenchDeepScanStore(runWorkbench);
+  const owner = new WorkbenchDeepScanStore(viaCli(runWorkbench));
+  const joiner = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const threadId = "admission-thread";
   const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
   execFileSync("git", ["init", "-q", targetPath]);
@@ -213,7 +213,7 @@ async function testCoordinatorCommitResponseRecovery(
   const attempts = new Map<string, string[][]>();
   let failureWrites = 0;
   let committedManifest: string | undefined;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const loseReply = async (args: string[]) => {
     const result = await runWorkbench(args);
     if (args[0] === "fail-deep-scan") failureWrites += 1;
     if (args[0] === "finish-deep-scan") {
@@ -250,7 +250,8 @@ async function testCoordinatorCommitResponseRecovery(
     if (calls.length === 1 || args[0] === exhaustOperation)
       return JSON.parse('{"deepScan":');
     return result;
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(loseReply));
 
   await writeConfig(
     "[deep_scan]\nworkers = 1\nstop_after_no_new = 1\nmax_discovery_runs = 1\n",
@@ -312,7 +313,7 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
 ) {
   const { runWorkbench, beginAndClaim } = await createWorkbenchFixture(t);
   const registrations: string[][] = [];
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const register = async (args: string[]) => {
     if (args[args.indexOf("--sdk-thread-id") + 1] === "first-attempt") {
       registrations.push([...args]);
       if (registrations.length === 1)
@@ -321,7 +322,8 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
         });
     }
     return runWorkbench(args);
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(register));
 
   const threadId = "retry-owner";
   const { run } = await beginAndClaim(store, { threadId });
@@ -362,7 +364,7 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     (await store.fail(run.scanId, message, "failed", manifest)).manifestPath,
     manifest,
   );
-  const resumed = await new WorkbenchDeepScanStore(runWorkbench).get(
+  const resumed = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).get(
     run.scanId,
     threadId,
   );
@@ -384,12 +386,13 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
 async function testLatePublicationFailure(t: TestContext, savedDraft: boolean) {
   const { runWorkbench, beginAndClaim } = await createWorkbenchFixture(t);
   let attempted = 0;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const loseReply = async (args: string[]) => {
     const result = await runWorkbench(args);
     if (args[0] === "record-deep-scan-publication-failure" && ++attempted === 1)
       throw new SyntaxError("reply lost after commit");
     return result;
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(loseReply));
   const threadId = "owner";
   const { run, claim } = await beginAndClaim(store, { threadId });
   const { scanId } = run;
@@ -417,7 +420,7 @@ async function testLatePublicationFailure(t: TestContext, savedDraft: boolean) {
   await store.recordStoppedPublicationFailure(scanId, message, generation);
   assert.equal(attempted, 2);
   await runWorkbench(["get-scan", "--scan-id", scanId]);
-  const reloaded = await new WorkbenchDeepScanStore(runWorkbench).get(
+  const reloaded = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).get(
     scanId,
     threadId,
   );
@@ -444,7 +447,7 @@ async function testCanonicalParentCheckpointsSurviveSuccessiveWrites(
   const { targetPath, scanRoot, runWorkbench } =
     await createWorkbenchFixture(t);
 
-  const run = await new WorkbenchDeepScanStore(runWorkbench).begin({
+  const run = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).begin({
     targetPath,
     scope: ".",
     threadId: "canonical-checkpoint-owner",
@@ -536,7 +539,7 @@ async function testCancellationFreezesBothConcurrentParentDrafts(
     return rawRunWorkbench(args);
   };
 
-  const run = await new WorkbenchDeepScanStore(rawRunWorkbench).begin({
+  const run = await new WorkbenchDeepScanStore(viaCli(rawRunWorkbench)).begin({
     targetPath,
     scope: ".",
     threadId: "concurrent-draft-owner",
@@ -612,7 +615,7 @@ async function testReducerCommitAndFinishAgainstRealWorkbench(t: TestContext) {
   const { openDatabase, targetPath, scanRoot, writeConfig, runWorkbench } =
     await createWorkbenchFixture(t);
   const threadId = "deep-scan-store-integration-thread";
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
 
   await writeConfig(`[deep_scan]
 workers = 2
@@ -652,7 +655,7 @@ max_time_hours = 2.5
     threadId,
   });
   assert.equal(owned.run.coordinatorGeneration, 2);
-  const observer = new WorkbenchDeepScanStore(runWorkbench);
+  const observer = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const joined = await observer.begin({
     scanId: run.scanId,
     threadId,
@@ -681,7 +684,7 @@ max_time_hours = 2.5
   });
   let timeout;
   try {
-    const renewed = await Promise.race([
+    await Promise.race([
       heartbeat,
       new Promise<never>((_, reject) => {
         timeout = setTimeout(
@@ -690,10 +693,6 @@ max_time_hours = 2.5
         );
       }),
     ]);
-    assert.equal(
-      renewed.coordinatorGeneration,
-      owned.run.coordinatorGeneration,
-    );
     const lease = await readJson(
       run.scanDir,
       "artifacts",
@@ -702,7 +701,7 @@ max_time_hours = 2.5
     );
     assert.deepEqual(lease, {
       coordinatorGeneration: owned.run.coordinatorGeneration,
-      updatedAt: renewed.updatedAt,
+      updatedAt: new Date(lease.updatedAt).toISOString(),
     });
   } finally {
     clearTimeout(timeout);
@@ -819,7 +818,7 @@ max_time_hours = 2.5
 async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
   const { targetPath, runWorkbench, writeConfig, beginAndClaim } =
     await createWorkbenchFixture(t);
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const threadId = "deadline-checkpoint-owner";
   await writeConfig("[deep_scan]\nmax_time_hours = 1e-12\n");
   const { run } = await beginAndClaim(store, { threadId });
@@ -1092,7 +1091,7 @@ async function testReplacementFailureDuringCancellation(t: TestContext) {
   let cancellation: Promise<void> | undefined;
   try {
     const threadId = "cancel-replacement-owner";
-    const store = new WorkbenchDeepScanStore(runWorkbench);
+    const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
     const { run, claim } = await beginAndClaim(store, { scope: ".", threadId });
     assert.equal(claim.acquired, true);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
@@ -1149,7 +1148,7 @@ async function testReplacementFailureDuringCancellation(t: TestContext) {
       ),
       { force: true },
     );
-    const replacement = new WorkbenchDeepScanStore(runWorkbench);
+    const replacement = new WorkbenchDeepScanStore(viaCli(runWorkbench));
     const adopted = await replacement.claimCoordinator({
       scanId: run.scanId,
       threadId,

@@ -219,6 +219,9 @@ test.each([
   [defaultTimeoutMs, ["--title", "--timeout=5000"]],
   ["7000", ["--config", "--timeout=7000"]],
   ["7000", ["-c", "--timeout=7000"]],
+  ["7000", ["-uc", "--timeout=7000"]],
+  ["7000", ["-ct", "--timeout=7000"]],
+  ["-c", ["--timeout", "-c"]],
   ["7000", ["--bail", "--timeout=7000"]],
 ] as const)("uses timeout %s when Bun receives %p", (expected, options) => {
   expect(

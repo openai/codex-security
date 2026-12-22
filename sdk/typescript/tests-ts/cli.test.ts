@@ -47,6 +47,7 @@ import {
   loadContract,
   VERSION,
 } from "../src/index.js";
+import { checkStagedChanges } from "../src/cli-hook.js";
 import { main, parseCodexOverrides, Progress } from "../src/cli.js";
 import { scanPreflightCodexConfig } from "../src/api.js";
 import { CODEX_EXECUTABLE_VERSION, CODEX_SDK_VERSION } from "../src/version.js";
@@ -73,7 +74,7 @@ import {
   scopedTemporaryDirectory,
   useTestDirectory,
 } from "./support/temporary-directories.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { fail, throwing } from "./support/errors.js";
 import {
   createCliTest,
@@ -866,6 +867,13 @@ describe("CLI", () => {
     const tracked = join(root, "tracked.ts");
     await writeFile(tracked, "original\n");
     git(root, "add", "tracked.ts");
+    if (process.platform === "linux") {
+      await writeFile(
+        Buffer.concat([Buffer.from(join(root, "old-")), Buffer.from([255])]),
+        "legacy",
+      );
+      git(root, "add", "--", "old-*");
+    }
     // Host-supplied preload replaces the model call. Git runs the installed hook
     // through its own shell and the real CLI applies the severity policy.
     await writeFile(
@@ -873,11 +881,12 @@ describe("CLI", () => {
       `
 import { CodexSecurity } from ${JSON.stringify(new URL("../src/api.ts", import.meta.url).href)};
 import { fakeResult } from ${JSON.stringify(new URL("./cli-fixtures.ts", import.meta.url).href)};
-import { validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
+import { normalizeTarget, validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 CodexSecurity.prototype.run = async (repository, options) => {
   validatedGitEnvironment();
+  await normalizeTarget(repository, options.target);
   writeFileSync("../scan.json", JSON.stringify({
     launcher: process.argv.slice(0, 2),
     repository: resolve(repository),
@@ -921,9 +930,10 @@ CodexSecurity.prototype.run = async (repository, options) => {
         ],
         { cwd: root, env: { ...env, HOOK_FINDING: severity } },
       );
-    for (const [severity, exit] of [
-      ["low", 0],
-      ["medium", 1],
+    for (const [severity, exit, target] of [
+      ["medium", 1, ["."]],
+      ["low", 0, ["."]],
+      ["medium", 1, DiffTarget.workingTree()],
     ] as const) {
       const commit = await tryCommit(severity);
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
@@ -937,7 +947,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           ),
         ],
         repository: root,
-        target: DiffTarget.workingTree(),
+        target,
       });
       await rm(record);
     }
@@ -970,6 +980,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
     git(root, "add", "tracked.ts");
     await writeFile(tracked, "all edits\n");
+    const partial = await tryCommit("low", "--only", "new file.ts");
+    expect(partial.status, partial.stderr).toBe(0);
     const all = await tryCommit("low", "-a");
     expect(all.status, all.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("all edits");
@@ -986,6 +998,44 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const alternateCommit = await tryCommit("low");
     expect(alternateCommit.status, alternateCommit.stderr).toBe(0);
     expect(git(root, "show", "HEAD:tracked.ts")).toBe("ready");
+  }, 120_000);
+
+  test("checks hidden paths without changing either Git index", async () => {
+    const directory = await temporaryDirectory();
+    const root = join(directory, "repo");
+    await mkdir(root);
+    initGitFixture(root, {
+      "tracked.ts": "initial\n",
+      ".gitignore": "ignored.ts\n",
+    });
+    const index = "../alternate index";
+    const env = { ...process.env, GIT_INDEX_FILE: index };
+    const stage = async (...args: string[]) => {
+      const result = await runCommand("git", args, { cwd: root, env });
+      expect(result.status, result.stderr).toBe(0);
+    };
+    const original = await readFile(join(root, ".git", "index"));
+    await writeFile(join(root, index), original);
+    await writeFile(join(root, "ignored.ts"), "ignored\n");
+    await stage("add", "-f", "ignored.ts");
+    await expect(checkStagedChanges(root, index)).rejects.toThrow(
+      "default inventory",
+    );
+    for (const flag of ["skip-worktree", "assume-unchanged"]) {
+      await writeFile(join(root, index), original);
+      const tracked = join(root, "tracked.ts");
+      await writeFile(tracked, "staged\n");
+      await stage("add", "tracked.ts");
+      await stage("update-index", "--" + flag, "tracked.ts");
+      const before = await readFile(join(root, index));
+      await checkStagedChanges(root, index);
+      await writeFile(tracked, "edited\n");
+      await expect(checkStagedChanges(root, index)).rejects.toThrow(
+        "Stage or stash",
+      );
+      expect(await readFile(join(root, index))).toEqual(before);
+    }
+    expect(await readFile(join(root, ".git", "index"))).toEqual(original);
   });
 
   testInTemporaryHome(
@@ -1181,6 +1231,37 @@ CodexSecurity.prototype.run = async (repository, options) => {
     });
     expect(stderr.text()).toContain("sample failed (attempt 1)");
     expect(stderr.text()).toContain("scan failed sk-proj-SYNTHETIC_KEY_123");
+  });
+
+  test("failed bulk scans retain totals in filtered envelopes", async () => {
+    await using tmp = await scopedTemporaryDirectory("cli-bulk-envelope-");
+    await multiscanInventory(tmp.path);
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        [
+          "bulk-scan",
+          "repositories.csv",
+          "--output-dir",
+          "results",
+          "--full-output",
+          "--json",
+          "--filter-output",
+          "findingCount",
+        ],
+        dependencies({
+          currentDirectory: tmp.path,
+          onRun: () => {
+            throw new CodexSecurityError("worker unavailable");
+          },
+        }),
+      ),
+    ).toBe(2);
+    expect(JSON.parse(cli.stdout.text())).toMatchObject({
+      ok: false,
+      error: { code: "SCAN_FAILED" },
+      data: { completed: 0, failed: 1 },
+    });
   });
 
   test("requires a terminal for interactive bulk scans", async () => {

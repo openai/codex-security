@@ -2,11 +2,16 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { cleanup, render } from "ink-testing-library";
 import { act, createElement } from "react";
 import type { Finding, SeverityLevel } from "../src/index.js";
-import { PatchTui, type PatchSelection } from "../src/patch-tui.js";
+import {
+  PatchTui,
+  runPatchTui,
+  type PatchSelection,
+} from "../src/patch-tui.js";
 import { isReportableFinding } from "../src/scan-settings.js";
 import { graphemes } from "../src/terminal-columns.js";
 import { fakeResult } from "./cli-fixtures.js";
@@ -345,11 +350,12 @@ test("wraps a long mixed-width line without segmenting each remaining suffix", (
 test("wraps wide details and preserves controls after a narrow resize", async () => {
   const item = findings(["high"])[0]!;
   item.title = "日".repeat(24) + "TAIL";
-  item.summary = "漢".repeat(25) + "IMPORTANT-END";
+  item.summary = "界👩‍💻".repeat(12) + "IMPORTANT-END";
   const { app } = renderSelection([item]);
   for (const [columns, rows] of [
     [80, 24],
     [60, 15],
+    [40, 16],
     [32, 10],
   ]) {
     Object.defineProperties(app.stdout, {
@@ -368,6 +374,8 @@ test("wraps wide details and preserves controls after a narrow resize", async ()
     else {
       await press(app, "\t");
       expect(app.lastFrame()).toContain("DETAILS");
+      if (columns === 40)
+        expect(app.lastFrame()!.match(/👩‍💻/gu)).toHaveLength(12);
       await press(app, "\u001B[Z"); // Shift+Tab
       expect(app.lastFrame()).toContain("FINDINGS");
     }
@@ -520,3 +528,34 @@ for (const color of [true, false]) {
     }
   });
 }
+
+test.each(["q", "\x03", "i\x03"])(
+  "patch review distinguishes a skip from Ctrl+C even while editing (%j)",
+  async (keys) => {
+    const input = Object.assign(new PassThrough(), {
+      isTTY: true,
+      setRawMode() {},
+      ref() {},
+      unref() {},
+    });
+    const output = Object.assign(new PassThrough(), {
+      isTTY: true,
+      columns: 80,
+      rows: 24,
+    });
+    const selection = runPatchTui(
+      "/work/project",
+      findings(["high"]).filter(isReportableFinding),
+      {
+        stdin: input as unknown as NodeJS.ReadStream,
+        stdout: output as unknown as NodeJS.WriteStream,
+      },
+    );
+    input.write(keys);
+    if (keys === "q") await expect(selection).resolves.toBeNull();
+    else
+      await expect(selection).rejects.toMatchObject({
+        name: "ExitPromptError",
+      });
+  },
+);

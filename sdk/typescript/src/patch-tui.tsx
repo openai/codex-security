@@ -13,7 +13,6 @@ import {
   type Key,
 } from "ink";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import stringWidth from "string-width";
 import type { Finding, FindingCodeEvidence } from "./models.js";
 import {
   atOrAboveSeverity,
@@ -22,7 +21,7 @@ import {
   REPORTABLE_SEVERITIES,
   SCAN_SEVERITIES,
 } from "./scan-settings.js";
-import { graphemes } from "./terminal-columns.js";
+import { graphemes, wrapLine } from "./terminal-columns.js";
 
 const SEVERITY_COLORS = {
   critical: "redBright",
@@ -262,43 +261,12 @@ function wrapFindingLines(
     const continuation = source
       ? `${prefix[0]}${" ".repeat(prefix.length - 3)}│ `
       : "";
-    const available = Math.max(2, width - prefix.length);
-    const wrapped: DetailRow[] = [];
-    const text = source?.[2] ?? line;
-    const segments = /^[\x20-\x7e]*$/u.test(text)
-      ? null
-      : graphemes.segment(text);
-    let remaining = text;
-    do {
-      let end = available;
-      if (segments) {
-        // Segment a long line once, even when it wraps across many rows.
-        const start = text.length - remaining.length;
-        let columns = 0;
-        end = 0;
-        while (end < remaining.length) {
-          const { index, segment } = segments.containing(start + end)!;
-          const nextEnd = index + segment.length - start;
-          columns += stringWidth(remaining.slice(end, nextEnd));
-          if (end > 0 && columns > available) break;
-          end = nextEnd;
-        }
-      }
-      if (!wrapped.length && remaining.length <= end) return row;
-      const boundary =
-        remaining.length <= end ? -1 : remaining.lastIndexOf(" ", end);
-      const split =
-        boundary > 0 && remaining.slice(0, boundary).trim().length > 0
-          ? boundary
-          : end;
-      wrapped.push({
+    return wrapLine(source?.[2] ?? line, width - prefix.length, !!source).map(
+      (part, index) => ({
         ...row,
-        line: `${wrapped.length === 0 ? prefix : continuation}${remaining.slice(0, split)}`,
-      });
-      remaining = remaining.slice(split);
-      if (source === null) remaining = remaining.trimStart();
-    } while (remaining.length > 0);
-    return wrapped;
+        line: (index ? continuation : prefix) + part,
+      }),
+    );
   });
 }
 
@@ -510,10 +478,10 @@ export function PatchTui({
     );
   }, [findings, selected, preset]);
 
-  function complete(selection: PatchSelection | null) {
+  function complete(selection: PatchSelection | null, error?: Error) {
     finished.current = true;
     onComplete(selection);
-    exit();
+    exit(error);
   }
 
   function handleKey(input: string, key: Key) {
@@ -607,7 +575,11 @@ export function PatchTui({
 
   useInput((input, key) => {
     if (finished.current || key.eventType === "release") return;
-    if (key.ctrl && input === "c") return complete(null);
+    if (key.ctrl && input === "c") {
+      const error = new Error("Patch review canceled by Ctrl-C.");
+      error.name = "ExitPromptError";
+      return complete(null, error);
+    }
     if (key.ctrl || key.meta || key.super || key.hyper) return;
     if (key.shift && !key.tab && latest.current.draft === null) return;
     if (input.length <= 1) return handleKey(input, key);
@@ -776,7 +748,7 @@ export function PatchTui({
       {draft !== null ? (
         <>
           <Text wrap="truncate-end">Enter save · Esc cancel</Text>
-          <Text wrap="truncate-end">Ctrl+C skip</Text>
+          <Text wrap="truncate-end">Ctrl+C interrupt</Text>
         </>
       ) : compact ? (
         <>

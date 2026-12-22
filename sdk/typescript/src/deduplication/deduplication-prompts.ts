@@ -1,5 +1,5 @@
 import type { StoredFinding } from "./finding-schema.js";
-import type { FindingSourceSnapshot } from "../finding-retrieval.js";
+import type { FindingSourceSnapshot } from "../finding-store.js";
 
 export interface FindingSourceContext {
   repositoryIds: readonly string[];

@@ -1,3 +1,4 @@
+import * as z from "zod/v4";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -15,13 +16,13 @@ import type {
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
-export interface Finding {
-  findingId: string;
-  fingerprints: { primary: string };
-  ruleId: string;
-  identity: { anchor: string; instance?: string };
-  [key: string]: unknown;
-}
+export const findingIdentity = z.looseObject({
+  findingId: z.string(),
+  fingerprints: z.object({ primary: z.string() }),
+  ruleId: z.string(),
+  identity: z.object({ anchor: z.string(), instance: z.string().optional() }),
+});
+export type Finding = z.infer<typeof findingIdentity>;
 
 export type EmbeddedFinding = Embedded<Finding>;
 

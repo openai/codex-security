@@ -1,7 +1,7 @@
 import type { SearchSummary, SearchTool } from "./investigation-session.js";
 import { z } from "zod";
 import { safeRelativePath } from "../contract-values.js";
-import { type DependencyEvidenceRecord } from "./evidence-sources.js";
+import type { DependencyEvidenceRecord } from "./evidence-sources.js";
 import { asRecord, isRecord } from "../record.js";
 
 import {

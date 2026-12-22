@@ -1,4 +1,4 @@
-import type { JsonValue } from "../src/config.js";
+import type { JsonValue, JsonObject } from "../src/config.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, spyOn } from "bun:test";
@@ -183,6 +183,29 @@ test.each([
     expect(run).not.toHaveBeenCalled();
   },
 );
+
+test("workflow recovery requires the registered ID and rejects malformed seal metadata", async () => {
+  const scanId = "workflow-scan";
+  const recover = (scan: JsonObject, recipe: JsonValue = null) =>
+    new FindingWorkflow("workflow", {}, async () => ({ scan, recipe }), {
+      workbenchOptions: { pluginRoot: ".", environment: {} },
+    }).registeredScan(scanId);
+  await expect(recover({ scanId: scanId + "-other" })).rejects.toThrow(
+    "different scan",
+  );
+  await expect(recover({ scanId, sealManifestDigest: 42 })).rejects.toThrow(
+    "Invalid registered workflow scan",
+  );
+  await expect(recover({ scanId }, [])).rejects.toThrow(
+    "Invalid registered workflow scan",
+  );
+  const legacy = {
+    scanId,
+    progress: { status: "complete" },
+    lifecycle: { scanId },
+  };
+  expect((await recover(legacy)).scan).toEqual(legacy);
+});
 
 test("a pending group write must agree with its saved deduplication", () => {
   const stages = {

@@ -1011,7 +1011,10 @@ test("component cost rows identify partial amounts on narrow terminals", () => {
 test("keeps the budget value and cursor visible at 32 columns", async () => {
   using t = terminal({ maxCostUsd: 20 }, 32, 10);
   const response = t.dashboard.requestBudgetIncrease(budgetRequest());
-  t.send("9".repeat(40));
+  t.send("19.123456\r");
+  expect(t.frame()).toContain("19.123456_");
+  expect(t.frame()).toContain("above $20.00");
+  t.send("\u0015", "9".repeat(40));
   expect(t.frame()).toContain("999_");
   t.send("\u0015", "121.50💰e\u0301", "\u007f");
   expect(t.frame()).toContain("USD: 121.50💰_");
@@ -1035,15 +1038,22 @@ test("small component dashboards preserve selection, status, findings and cost",
     ...receipts[1]!,
     status: "completed",
     findingCount: 3,
-    measurement: measurementFromUsage(
-      { input_tokens: 100, output_tokens: 1 },
-      "gpt-5.6-sol",
-    ),
+    cost: {
+      ...fakeCost(),
+      estimatedUsd: 1,
+      estimatedUsdRange: { min: 1, max: 12.987654321, context: "unknown" },
+    },
   });
   t.send("\u001b[B");
   fits(t.frame(), 40, 12);
   for (const text of ["1 done", "Web", "Findings: 3", "Cost: $", "Ctrl+C"])
     expect(t.frame()).toContain(text);
+  expect(t.frame()).toContain("$12.987654321");
+  // The cost range still needs the stacked layout at a normal table width.
+  t.stream.columns = 60;
+  t.stream.rows = 24;
+  t.dashboard.showComponents("Reviewing components");
+  expect(t.frame()).toContain("$12.987654321");
 });
 
 test("publication displays findings progress and ignores scan-only input", () => {

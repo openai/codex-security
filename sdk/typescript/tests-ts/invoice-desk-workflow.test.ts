@@ -1,4 +1,5 @@
 import { workflowBashCommand, writeSource } from "./support/shell.js";
+import { runCliInstallation } from "./support/workflow-script.js";
 import { releaseRunner } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { spawnSync } from "node:child_process";
@@ -42,7 +43,8 @@ test("Invoice Desk uses the trusted SDK release version for the package cache an
   const result = pin("1.2.3");
   expect(result.status, result.stderr).toBe(0);
   expect(readFileSync(env, "utf8").trim()).toBe("CODEX_SECURITY_VERSION=1.2.3");
-  const version = expression(workflow.jobs["target"]!.outputs!["version"]!, {
+  const target = workflow.jobs["target"]!;
+  const version = expression(target.outputs!["version"]!, {
     steps: { pin: result },
   });
   expect(
@@ -50,6 +52,13 @@ test("Invoice Desk uses the trusted SDK release version for the package cache an
       needs: { target: { outputs: { version } } },
     }),
   ).toBe("1.2.3");
+  const populate = target.steps!.find(
+    (step) => step.name === "Populate CLI package download cache",
+  )!;
+  const install = steps.find((step) => step.id === "install")!;
+  expect(install.run).toBe(populate.run);
+  const installed = runCliInstallation(directory, install.run!, false);
+  expect(installed.status, installed.stderr).toBe(0);
   expect(pin("latest").status).not.toBe(0);
 });
 
@@ -252,7 +261,12 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
   mkdirSync(join(dir, "invoice-desk-scan"));
   const json = (name: string, value: unknown) =>
     writeFileSync(join(dir, name), JSON.stringify(value));
-  const tokenUsage = { input_tokens: 23, output_tokens: 5 };
+  const tokenUsage = {
+    input_tokens: 23,
+    output_tokens: 5,
+    cached_input_tokens: 21,
+    cache_write_input_tokens: 3,
+  };
   const estimatedUsdRange = { min: 0.01, max: 0.02 };
   const scope = {
     includePaths: ["app/résumé/"],
@@ -284,7 +298,11 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
     findings: 3,
     findingsBySeverity: { high: 2, low: 1 },
     scope,
-    tokenUsage,
+    tokenUsage: {
+      ...tokenUsage,
+      cached_input_tokens: null,
+      cache_write_input_tokens: null,
+    },
     estimatedUsdRange,
     seedRecall: null,
   });
@@ -296,6 +314,33 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
     "Package cache reused from an earlier run: **false**.",
   );
   expect(read(dir, "invoice-desk-metrics.json")).toContain('"app/résumé/"');
+});
+
+test("Invoice Desk rejects misleading scope and severity but keeps scans with unavailable measurements", () => {
+  const dir = fixture();
+  const scan = join(dir, "invoice-desk-scan");
+  mkdirSync(scan);
+  const manifest = join(scan, "scan-manifest.json");
+  const findings = join(scan, "findings.json");
+  writeFileSync(manifest, '{"scan":{"scope":{"includePaths":true}}}');
+  writeFileSync(findings, '{"findings":[]}');
+  expect(measure(dir, "0").status).not.toBe(0);
+  writeFileSync(manifest, '{"scan":{"scope":{}}}');
+  writeFileSync(findings, '{"findings":[{"severity":{"level":null}}]}');
+  expect(measure(dir, "0").status).not.toBe(0);
+  writeFileSync(findings, '{"findings":[]}');
+  writeFileSync(
+    join(dir, "invoice-desk-result.json"),
+    JSON.stringify({
+      turn: { usage: { input_tokens: "lost", output_tokens: 17 } },
+      cost: { estimatedUsdRange: { min: -1, max: false } },
+    }),
+  );
+  expect(measure(dir, "0").status).toBe(0);
+  expect(saved(dir)).toMatchObject({
+    tokenUsage: { input_tokens: null, output_tokens: 17 },
+    estimatedUsdRange: null,
+  });
 });
 
 test("missing artifacts prevent success metrics and produce explicit unknowns on failure", () => {

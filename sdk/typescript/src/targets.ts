@@ -885,7 +885,14 @@ async function requireCleanWorktree(
     );
   }
   if (publishedRevision || tracked.some((entry) => entry.startsWith("h "))) {
-    await verifyTrackedFiles(repository, signal, publishedRevision);
+    await verifyTrackedFiles(
+      repository,
+      publishedRevision ?? "HEAD",
+      publishedRevision
+        ? dirtyPublishedSubmodule
+        : "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
+      signal,
+    );
   }
   const paths: string[] = [];
   for (const entry of tracked) {
@@ -950,10 +957,11 @@ export async function requireCleanSubmodules(
   }
 }
 
-async function verifyTrackedFiles(
+export async function verifyTrackedFiles(
   repository: string,
+  source: string | Buffer,
+  message: string,
   signal?: AbortSignal,
-  publishedRevision?: string,
 ): Promise<void> {
   // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
   const directory = await mkdtemp(
@@ -962,7 +970,7 @@ async function verifyTrackedFiles(
   try {
     // Copying the index also copies its stat cache. Even --really-refresh
     // can then miss an equal-sized edit with a preserved timestamp.
-    const run = (args: string[]) =>
+    const run = (args: string[], input?: Buffer) =>
       gitOutput(
         repository,
         [
@@ -971,25 +979,20 @@ async function verifyTrackedFiles(
           `core.hooksPath=${directory}`,
           "-c",
           "core.splitIndex=false",
+          "-c",
+          "core.ignoreStat=false",
           ...args,
         ],
         signal,
-        { overrides: { GIT_INDEX_FILE: join(directory, "index") } },
+        { input, overrides: { GIT_INDEX_FILE: join(directory, "index") } },
       );
-    await run([
-      "read-tree",
-      "--no-sparse-checkout",
-      publishedRevision ?? "HEAD",
-    ]);
+    if (typeof source === "string")
+      await run(["read-tree", "--no-sparse-checkout", source]);
+    else await run(["update-index", "-z", "--index-info"], source);
     await run(["update-index", "--really-refresh"]);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
-      throw new InvalidTargetError(
-        publishedRevision
-          ? dirtyPublishedSubmodule
-          : "Committed-diff scans require a clean repository checkout. A tracked file marked assume-unchanged has changed on disk.",
-        { cause: error },
-      );
+      throw new InvalidTargetError(message, { cause: error });
     }
     throw error;
   } finally {
@@ -1155,6 +1158,7 @@ export async function trustedGitCommand(
 }
 
 type GitOptions = {
+  input?: Buffer;
   overrides?: NodeJS.ProcessEnv;
   workingDirectory?: string;
   protectedRoots?: string | readonly string[];
@@ -1178,6 +1182,7 @@ export async function gitOutput(
   args: readonly string[],
   signal?: AbortSignal,
   {
+    input,
     overrides = {},
     workingDirectory = repository,
     encoding = "utf8",
@@ -1224,12 +1229,17 @@ export async function gitOutput(
     });
     args = config.command(cfg.stdout);
   }
-  const { stdout } = await execFile(command.executable, [...base, ...args], {
+  const result = execFile(command.executable, [...base, ...args], {
     encoding: remoteUrl ? "buffer" : encoding,
     signal,
     env,
     maxBuffer: Infinity,
   });
+  if (input) {
+    result.child.stdin?.on("error", () => {}); // Git may close the pipe on failure.
+    result.child.stdin?.end(input);
+  }
+  const { stdout } = await result;
   if (encoding === "buffer") return stdout;
   if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
     throw new Error(

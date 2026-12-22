@@ -69,6 +69,10 @@ local state. Finding workflows also wait until explicit and saved artifact paths
 are protected. Their journal cannot write into either artifact tree, including
 when the selected artifact directory occupies the journal path.
 
+External providers receive the submitted finding while the SDK checks knowledge
+paths. If a workflow skips review lookup, its receipts go only to the observer
+because the journal could otherwise add files to a saved evidence directory.
+
 Each receipt has a schema version, stable event ID, random operation/attempt IDs,
 occurrence and local observation times, command, surface, package version, and
 resume status. Terminal receipts add duration, outcome, a bounded failure category,
@@ -96,6 +100,13 @@ manifest records completion. When the scan reports how many review items it
 deferred, the terminal receipt includes `deferredCount`, including zero. A
 missing count means the number is unknown. Older receipts can also contain
 model-reported reviewed surface and deferred counts.
+
+Workflow retries and cached returns reuse the operation ID saved at scan
+registration, including caller-supplied IDs. Native validation retries share
+an operation ID for the same review and evidence destination. Changing the
+finding, source, settings or explicit destination starts a separate operation.
+Observers wait for the binding lookup. Each retry gets a new attempt ID and
+usage scope. Missing or damaged bindings can leave earlier attempts unlinked.
 
 Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 `usageScopeId` identifies cumulative accounting across those attempts. Do not sum
@@ -137,11 +148,15 @@ const summary = summarizeOperationTelemetry(events);
 console.log({ ...summary, parseFailures });
 ```
 
-The reader reports corrupt/truncated records separately from usable receipts. The
-summary deduplicates event IDs, counts attempts and logical operations separately,
-retains unresolved attempts, and reports usage coverage and priced-attempt counts
-beside observed cost. Duration samples can be pooled into histograms or
-percentiles; do not average percentiles from separate groups.
+The reader reports corrupt or truncated records separately from usable receipts.
+This includes starts with terminal fields and terminal records with invalid
+durations. An invalid estimate leaves the attempt unpriced. A valid start
+without a usable terminal remains unresolved. The summary skips invalid
+records before deduplicating event IDs and counts attempts and operations
+separately. The first valid terminal receipt settles an attempt, so late
+cancellation cannot replace a completed result. It reports usage coverage and
+priced-attempt counts alongside observed cost. Pool duration samples to compute
+percentiles for multiple groups.
 
 `onTelemetry` is an optional SDK observer for these same receipts. An observer
 cannot delay or fail a scan. It is not an acknowledgement from a remote collector.

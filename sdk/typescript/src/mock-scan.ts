@@ -183,7 +183,7 @@ function mockFindings(scanId: string): DraftFinding[] {
     const original = findings[index]!;
     findings.push({
       ...structuredClone(original),
-      identity: { anchor: `${EXAMPLES[index]!.id}-alternate-report` },
+      identity: { anchor: `${EXAMPLES[index].id}-alternate-report` },
       title: `[Mock] ${title}`,
     });
   }

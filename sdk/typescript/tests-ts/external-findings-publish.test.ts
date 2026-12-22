@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import {
   row as tenableFinding,
   selection as tenableSelection,
@@ -104,6 +105,7 @@ import {
 import {
   prepareNormalizedLocalImport,
   type LocalExternalFindingSelection,
+  type StoredExternalFinding,
 } from "../src/external-findings-local.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import {
@@ -171,7 +173,7 @@ function selectedRows(
 test.each(["local", "cloud"] as const)(
   "checks raw numbers before capturing normalized evidence and reports on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const capture = (metric: unknown, inReport = false) => {
       const data = selectedRows(localFinding());
       if (inReport) data.report = { metric };
@@ -189,6 +191,8 @@ test.each(["local", "cloud"] as const)(
     expect(capture(raw("12.50E-1")).findings[0]?.evidence.source_data).toEqual({
       metric: 1.25,
     });
+    const ordinary = { rawJSON: "1e400" };
+    expect(capture(ordinary, true).report).toEqual({ metric: ordinary });
     expect(capture(1e-7, true).report).toEqual({ metric: 1e-7 });
     expect(capture(raw('"1.0000000000000001"'), true).report).toEqual({
       metric: "1.0000000000000001",
@@ -878,11 +882,31 @@ test("an entirely excluded report fails with all positions intact and a short di
   expect(terminal.stderr.text()).toContain("Showing 5 of 500 exclusions");
   expect(terminal.stderr.text()).not.toContain("Excluded item 6:");
   expect(terminal.stderr.text()).not.toContain("\x1b");
+  for (const full of [false, true]) {
+    const filtered = await runJson(
+      [
+        ...f.command,
+        "--dry-run",
+        "--filter-output=read",
+        ...(full ? ["--full-output"] : []),
+      ],
+      f.cliDeps,
+      2,
+    );
+    if (full)
+      expect(filtered).toMatchObject({ ok: false, error: output.error });
+    expect(full ? filtered.data : filtered).toEqual({
+      status: "failed",
+      error: output.error.message,
+      read: 500,
+      ready: 0,
+    });
+  }
   const flags = [
     ...f.command.slice(0, -1),
     "jsonl",
     "--full-output",
-    "--filter-output=findings",
+    "--filter-output=excluded",
   ];
   const failure = await runJson(flags, f.cliDeps, 2);
   expect(failure.data.excluded).toEqual(output.data.excluded);
@@ -3851,18 +3875,35 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
-test("a saved severity string cannot admit findings by substring", async () => {
+test("rejects malformed saved metadata before preview and again before upload", async () => {
   const f = await fixture();
-  await f.loseResponse(await f.prepareFile());
-  const path = await f.pendingPath();
-  const bytes = JSON.stringify({
-    ...JSON.parse(await readFile(path, "utf8")),
-    repositorySeverities: "not-high",
-  });
-  await writeFile(path, bytes);
-  await expect(f.prepareFile()).rejects.toThrow("Saved repository severities");
-  expect(await readFile(path, "utf8")).toBe(bytes);
+  const path = await f.loseResponse(await f.prepareFile());
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  const retry = await f.prepareFile();
+  for (const invalid of [
+    { approvedRepositoryPlatform: "github" },
+    { approvedRepositoryUrl: 17 },
+    { trivyRepositoryUrl: [] },
+    { inspectorProjectMapRequired: false },
+    { semgrepPartialScopeDigest: {} },
+    { receipts: null },
+    { receipts: {} },
+    { repositorySeverities: "not-high" },
+  ]) {
+    const message =
+      "repositorySeverities" in invalid
+        ? "Saved repository severities"
+        : "Saved publication metadata";
+    const bytes = JSON.stringify({ ...saved, ...invalid });
+    await writeFile(path, bytes);
+    await expect(f.prepareFile()).rejects.toThrow(message);
+    await expect(retry.publish()).rejects.toThrow(message);
+    expect(await readFile(path, "utf8")).toBe(bytes);
+  }
   expect(f.posts).toHaveLength(1);
+  await writeFile(path, JSON.stringify(saved));
+  expect((await retry.publish()).status).toBe("complete");
+  expect(f.posts[1]).toBe(f.posts[0]);
 });
 
 test("lock cancellation does not report a saved receipt for another request", async () => {
@@ -4206,31 +4247,46 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expectInterrupted();
 });
 
-test.each(["write", "sync"])(
+test.each(["write", "sync", "collision"])(
   "does not submit a partially staged request after %s failure",
   async (fault) => {
     const f = await fixture();
     const open = fs.open;
+    let foreign: string | undefined;
     const spy = spyOn(fs, "open").mockImplementation(async (...args) => {
+      const path = String(args[0]);
+      if (!path.endsWith(".tmp")) return open(...args);
+      if (fault === "collision") {
+        foreign = path;
+        await writeFile(path, "other writer", { flag: "wx" });
+        expect(args[1]).toBe("wx");
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      }
       const handle = await open(...args);
-      if (String(args[0]).endsWith(".tmp")) {
-        if (fault === "write") {
-          const write = handle.writeFile.bind(handle);
-          handle.writeFile = async () => {
-            await write("{");
-            throw new Error("Disk failure");
-          };
-        } else
-          handle.sync = async () => {
-            throw new Error("Disk failure");
-          };
+      if (fault === "write") {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = async () => {
+          await write("{");
+          throw new Error("Disk failure");
+        };
+      } else {
+        handle.sync = async () => {
+          throw new Error("Disk failure");
+        };
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          throw new Error("Cleanup failure");
+        };
       }
       return handle;
     });
     try {
-      await expect((await f.prepareFile()).publish()).rejects.toThrow(
-        "Disk failure",
-      );
+      const attempt = (await f.prepareFile()).publish();
+      if (fault === "collision") {
+        await expect(attempt).rejects.toThrow("EEXIST");
+        expect(await readFile(foreign!, "utf8")).toBe("other writer");
+      } else await expect(attempt).rejects.toThrow("Disk failure");
     } finally {
       spy.mockRestore();
     }
@@ -4241,7 +4297,7 @@ test.each(["write", "sync"])(
       files.filter(
         (name) => name.endsWith(".tmp") || name.endsWith(".pending.json"),
       ),
-    ).toEqual([]);
+    ).toEqual(foreign ? [basename(foreign)] : []);
     expect(f.posts).toHaveLength(0);
     expect((await (await f.prepareFile()).publish()).counts.created).toBe(1);
   },
@@ -4616,6 +4672,18 @@ test("Cloud row failures produce partial results with or without local exclusion
   });
   await writeFile(f.file, JSON.stringify([row]));
   expect(await submit()).toMatchObject({ ...expected, excluded: [] });
+  const filtered = await runJson(
+    [...f.command, "--yes", "--filter-output=counts"],
+    f.cliDeps,
+    1,
+  );
+  expect(filtered).toMatchObject({
+    status: "partial",
+    counts: { error: 1 },
+    verified: 0,
+  });
+  expect(filtered).not.toHaveProperty("receipts");
+  expect(filtered).not.toHaveProperty("cloudApiUrl");
 });
 
 test("a restarted CLI resumes at the rate-limited batch and submits the remaining tail", async () => {
@@ -7151,6 +7219,51 @@ async function storedPublicationFixture(
     },
   };
 }
+
+test("stored publication requires unique finding IDs per source before Cloud exclusions", async () => {
+  const cloud = await fixture();
+  await using local = await storedPublicationFixture(cloud);
+  const { repository } = local;
+  const row = {
+    repository,
+    provider: "wiz",
+    sourceKey: "selected",
+    sourceFindingId: "vendor-1",
+    id: "ready",
+    version: 1,
+    evidence: { title: "Ready", severity: "high" },
+    assessment: { state: "not_assessed" },
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-01",
+  } satisfies StoredExternalFinding;
+  const other = {
+    ...row,
+    id: "oversized",
+    evidence: { ...row.evidence, title: "x".repeat(513) },
+  };
+  const findings = [row, other];
+  const runWorkbench = mock(async () => ({ findings, read: 2, excluded: [] }));
+  const deps = { ...local.deps, runWorkbench };
+  await expect(
+    prepareStoredFindingsPublication(
+      { repository, importId: "saved" },
+      options,
+      deps,
+    ),
+  ).rejects.toThrow("unique source finding IDs");
+  expect(runWorkbench).toHaveBeenCalledTimes(1);
+  expect(cloud.state.catalogReads).toBe(0);
+  expect(cloud.posts).toHaveLength(0);
+
+  other.sourceKey = "another source";
+  other.evidence.title = "Ready";
+  const prepared = await prepareStoredFindingsPublication(
+    { repository, findings },
+    options,
+    deps,
+  );
+  expect(prepared.groups).toHaveLength(2);
+});
 
 test("stored publication reports unsupported providers and Cloud-only exclusions against their local versions", async () => {
   const cloud = await fixture();

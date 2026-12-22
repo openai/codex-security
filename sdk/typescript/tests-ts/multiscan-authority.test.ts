@@ -27,6 +27,7 @@ import {
 import { reseal } from "./support/sealed-scan.js";
 import { readJson, writeJson } from "./support/json.js";
 import { scanRequestDigest, workflowDigest } from "../src/finding-workflow.js";
+import { readRegisteredScanAuthority } from "../src/saved-scan-bootstrap.js";
 import { runMultiscan } from "../src/multiscan.js";
 import type { ScanOptions } from "../src/api.js";
 import type { CodexSecurityConfig } from "../src/config.js";
@@ -36,6 +37,56 @@ import { scanRuntimeDependencies } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "multiscan-authority-");
+
+test("campaign recovery distinguishes invalid registrations from unavailable history", async () => {
+  const root = await temporaryDirectory();
+  const read = () =>
+    readRegisteredScanAuthority("out", {
+      CODEX_SECURITY_STATE_DIR: root,
+    });
+  const db = new Database(join(root, "workbench.sqlite3"));
+  try {
+    db.run(
+      "CREATE TABLE scans (scan_dir TEXT, id TEXT PRIMARY KEY, target_path TEXT, target_revision TEXT, status TEXT, seal_manifest_digest TEXT)",
+    );
+    db.run(
+      "INSERT INTO scans VALUES ('out', NULL, 'repo', 'rev', 'running', NULL)",
+    );
+    expect(await read()).toBeUndefined();
+    db.run("ALTER TABLE scans ADD COLUMN recipe_json TEXT");
+    db.run("UPDATE scans SET recipe_json = '{}'");
+    // A SQLite rowid table permits NULL in a TEXT PRIMARY KEY.
+    await expect(read()).rejects.toThrow(
+      "Invalid saved bulk scan registration",
+    );
+    db.run("UPDATE scans SET id = 'scan', status = 'unknown'");
+    await expect(read()).rejects.toThrow(
+      "Invalid saved bulk scan registration",
+    );
+    db.run("UPDATE scans SET status = 'failed', recipe_json = NULL");
+    expect(await read()).toBeUndefined();
+    db.run("UPDATE scans SET recipe_json = '[]'");
+    await expect(read()).rejects.toThrow("Invalid saved bulk scan recipe");
+    db.run(
+      `UPDATE scans SET status = 'running', recipe_json = '{"extra":true}'`,
+    );
+    expect(await read()).toMatchObject({
+      id: "scan",
+      status: "running",
+      seal_manifest_digest: null,
+      recipe: { extra: true },
+    });
+    db.run(
+      "UPDATE scans SET status = 'complete', seal_manifest_digest = 'sealed'",
+    );
+    expect(await read()).toMatchObject({
+      status: "complete",
+      seal_manifest_digest: "sealed",
+    });
+  } finally {
+    db.close();
+  }
+});
 
 async function fixture(registerOnly = false) {
   const root = await temporaryDirectory();

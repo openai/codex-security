@@ -1,11 +1,13 @@
 import { basename, relative } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
-import { fitCell, graphemes } from "./terminal-columns.js";
+import { fitCell, wrapLine } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
 import { CLI_NAME } from "./version.js";
+import { historicalTime } from "./workbench/completion-time.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
 // include additional metadata, and JSON output retains the original reply.
@@ -137,6 +139,16 @@ function quantity(count: unknown, noun: string, suffix = "s") {
 
 const shortId = (value: unknown) => clean(value).slice(0, 8);
 
+function savedMilliseconds(value: string, rounding: "floor" | "ceil") {
+  const time = historicalTime(value);
+  if (!time) return Date.parse(value);
+  const millis = Number(time.fraction.slice(0, 3).padEnd(3, "0"));
+  // The workbench strips trailing zeros. Any remaining digits put activity
+  // strictly after that millisecond, even at the exact 24-hour cutoff.
+  const roundUp = rounding === "ceil" && time.fraction.length > 3;
+  return time.second * 1000 + millis + (roundUp ? 1 : 0);
+}
+
 export function savedScanTimestamps(scan: Record<string, unknown>) {
   const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
   const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
@@ -155,7 +167,10 @@ export function renderScanHistory(
   options: RendererOptions = {},
 ): string {
   const color = options.color ?? true;
-  const width = Math.max(48, Math.min(options.columns ?? 96, 120));
+  const width = Math.max(
+    command === "list" ? 24 : 48,
+    Math.min(options.columns ?? 96, 120),
+  );
   const paint = (value: string, code: number): string =>
     color ? `\u001B[${code}m${value}\u001B[0m` : value;
   const dim = (value: string): string => paint(value, 90);
@@ -178,9 +193,16 @@ export function renderScanHistory(
     compare: "SCAN COMPARISON",
     "match-all": "MATCH RESULTS",
   };
+  // Only fold display text. Keep IDs and resume commands intact for copying.
+  const display = (line: string) =>
+    command === "list" && stringWidth(line) > width
+      ? wrapLine(stripVTControlCharacters(line), width).join("\n")
+      : line;
   const lines = [
     "",
-    `  ${accent("◆")} ${strong("CODEX SECURITY")}  ${accent("/")}  ${strong(labels[command])}`,
+    display(
+      `  ${accent("◆")} ${strong("CODEX SECURITY")}  ${accent("/")}  ${strong(labels[command])}`,
+    ),
     `  ${accent("━".repeat(width - 4))}`,
   ];
 
@@ -192,28 +214,24 @@ export function renderScanHistory(
     prefix?: string,
   ): void => {
     const available = width - indent - 2;
-    let line = "";
-    let lineWidth = 0;
-    function flush() {
-      if (!line) return;
-      lines.push(`${prefix || " ".repeat(indent)}${line}`);
-      prefix = undefined;
-      line = "";
-      lineWidth = 0;
-    }
+    const padding = " ".repeat(indent);
+    // Keep quoted scope paths together and preserve their internal spaces.
     const words =
       typeof value === "string" ? clean(value).split(/\s+/) : value.map(clean);
+    let line = "";
+    function flush() {
+      if (line) lines.push((prefix ?? padding) + line);
+      prefix = undefined;
+      line = "";
+    }
     for (const word of words) {
-      if (lineWidth + stringWidth(word) + 1 > available) flush();
-      if (line) {
-        line += " ";
-        lineWidth++;
+      if (line && stringWidth(line) + 1 + stringWidth(word) <= available) {
+        line += " " + word;
+        continue;
       }
-      for (const { segment } of graphemes.segment(word)) {
-        const segmentWidth = stringWidth(segment);
-        if (lineWidth + segmentWidth > available) flush();
-        line += segment;
-        lineWidth += segmentWidth;
+      for (const part of wrapLine(word, available, true)) {
+        if (line) flush();
+        line = part;
       }
     }
     flush();
@@ -252,7 +270,7 @@ export function renderScanHistory(
       matches?.length &&
       typeof entry["knownSince"] === "string"
     ) {
-      const since = Date.parse(entry["knownSince"]);
+      const since = savedMilliseconds(entry["knownSince"], "floor");
       if (Number.isFinite(since)) {
         const ids = scans?.length
           ? ` in ${shortId(scans[0])}${scans.length > 1 ? ` … ${shortId(scans.at(-1))}` : ""}`
@@ -322,7 +340,9 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}${separator}${quantity(scans.length, "scan")}${latest === undefined ? "" : `${separator}latest: ${quantity(latest, "finding")}`}`,
+      display(
+        `  ${strong(clean(basename(root)))}${separator}${quantity(scans.length, "scan")}${latest === undefined ? "" : `${separator}latest: ${quantity(latest, "finding")}`}`,
+      ),
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");
@@ -334,7 +354,8 @@ export function renderScanHistory(
     for (const scan of scans) {
       const status = clean(scan.progress.status);
       const statusLabel = scanStatusLabel(status);
-      const started = clean(scan["startedAt"]).slice(0, 10);
+      const start = clean(scan["startedAt"]);
+      const started = start.slice(0, /^\d{8}/u.test(start) ? 8 : 10);
       const findings = clean(scan["findingCount"]);
       const repositoryPath = scan.targetPath;
       const label = repositoryLabel(repositoryPath);
@@ -345,26 +366,27 @@ export function renderScanHistory(
         );
         if (ambiguous) wrap([repositoryPath], 4);
       } else {
-        lines.push(`  ${clean(scan["scanId"])}`);
+        const id = clean(scan["scanId"]);
+        lines.push(stringWidth(id) + 2 > width ? id : "  " + id);
         const summary = `${quantity(scan["findingCount"], "finding")}${separator}${statusLabel}`;
         const scanRepository = ambiguous ? clean(repositoryPath) : label;
         const location = multipleRepositories ? scanRepository + separator : "";
         const line = `    ${started}${separator}${location}${summary}`;
         if (location && stringWidth(line) > width) {
-          lines.push(`    ${started}${separator}${summary}`);
+          lines.push(display(`    ${started}${separator}${summary}`));
           wrap([scanRepository], 4);
         } else {
-          lines.push(line);
+          lines.push(display(line));
         }
       }
       const updatedAt = scan["updatedAt"];
       if (
         status === "running" &&
         typeof updatedAt === "string" &&
-        (options.now ?? Date.now()) - Date.parse(updatedAt) >=
-          STALE_SCAN_MILLISECONDS
+        savedMilliseconds(updatedAt, "ceil") <=
+          (options.now ?? Date.now()) - STALE_SCAN_MILLISECONDS
       ) {
-        lines.push(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`);
+        lines.push(display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`));
         if (
           (scan["mode"] === "deep" || scan["mode"] === "standard") &&
           scan["recipeAvailable"] === true &&
@@ -478,7 +500,7 @@ export function renderScanHistory(
       );
       field("CONFIGURATION", settings.join(separator));
     }
-    const { filesTotal, closedRows, worklistRows } =
+    const { filesTotal, filesReviewed, closedRows, worklistRows } =
       result.progress.coverage ?? {};
     if (status === "complete") {
       if (filesTotal != null) {
@@ -522,6 +544,8 @@ export function renderScanHistory(
       if (filesTotal != null) parts.push(quantity(filesTotal, "file"));
       if (parts.length) field("REVIEW", parts.join(separator));
     }
+    if (typeof filesReviewed === "number" && filesReviewed > 0)
+      field("FILES REVIEWED", `${filesReviewed} (recorded paths only)`);
     if (recipe?.knowledgeBasePaths?.length)
       field(
         "KNOWLEDGE BASE",

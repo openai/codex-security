@@ -4,7 +4,7 @@ import type { CodexSecuritySurface } from "../api.js";
 import { environmentEntry } from "../auth.js";
 import {
   bundledPluginRoot,
-  runWorkbench,
+  type runWorkbench,
   codexSecurityStateDirectory,
   canonicalizeModelSafePath,
 } from "../runtime.js";
@@ -27,7 +27,7 @@ import {
 } from "./deduplication-reviewer.js";
 import { FindingsClient, type FindingsRequest } from "../findings-client.js";
 import type { waitForRetry } from "./retry.js";
-import type { FindingSearchScope } from "../finding-retrieval.js";
+import type { FindingSearchScope } from "../finding-store.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
