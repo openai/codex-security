@@ -949,6 +949,7 @@ test("saved reports must match the pinned investigation and their findings", asy
     { analyses: [analysis, analysis] },
     { analyses: [{ ...analysis, coverage: undefined }] },
     { analyses: [{ ...analysis, audit: undefined }] },
+    { findings: [{ ...issue.findings[0], analyzer: "stacks" }] },
     { findings: [{ ...issue.findings[0], conclusionClaim: undefined }] },
     { result: { ...issue.result, verdict: "ruled_out" } },
     { result: { ...issue.result, verdict: "exploitable" } },

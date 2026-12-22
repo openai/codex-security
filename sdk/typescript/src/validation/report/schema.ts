@@ -240,6 +240,7 @@ const hostedVulnerability = z
   ])
   .refine(
     ({ analyses: [analysis], findings, result }) =>
+      findings.every((finding) => finding.analyzer === analysis.analyzer) &&
       result.verdict ===
         hostedVerdict(findings, analysis.coverage.limitations) &&
       result.findingRefs.length === findings.length &&
