@@ -20,6 +20,33 @@ test("scan and finding lookups leave empty history uninitialized", async (t) => 
   assert.equal(existsSync(state), false);
 });
 
+test("comparisons and imported findings leave empty history uninitialized", async (t) => {
+  const { command, state, targetPath } = await createWorkbenchFixture(t);
+  const repository = targetPath;
+  const reads: [string, object][] = [
+    ["read-external-findings", { repository }],
+    ["read-external-findings", { repository, importId: "missing" }],
+    ["list-external-imports", { repository }],
+    ["list-external-finding-publications", { repository }],
+    ["compare-scans", { beforeScanId: "deadbeef", afterScanId: "feedbeef" }],
+    ["compare-scans", { beforeScanId: "short", afterScanId: "feedbeef" }],
+    ["list-unmatched-scan-pairs", { repository }],
+    ["list-unmatched-scan-pairs", { repository, afterScanId: "deadbeef" }],
+  ];
+  const answer = ([action, payload]: [string, object]) => {
+    try {
+      return pipedWorkbench(state, action, payload);
+    } catch (error) {
+      return String((error as { stderr: string }).stderr);
+    }
+  };
+  const fresh = reads.map(answer);
+  assert.equal(existsSync(state), false);
+  // A fresh profile answers like an initialized empty history.
+  await command("database-info", {});
+  assert.deepEqual(reads.map(answer), fresh);
+});
+
 test(
   "local scan context agrees with the CLI for running and saved scans",
   { skip: process.platform !== "linux" },

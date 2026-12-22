@@ -32,6 +32,7 @@ import {
 } from "./comparison-save";
 import {
   databaseDecoder,
+  withHistoryOrEmpty,
   withWorkbenchDatabase,
   requireSupportedHistory,
 } from "./database";
@@ -59,6 +60,17 @@ async function withHistory<T>(
   action: (db: DatabaseSync) => Promise<T>,
 ) {
   return withWorkbenchDatabase(path, { deferred: true }, (db) => {
+    requireSupportedHistory(db);
+    return action(db);
+  });
+}
+
+// Comparisons only read history. A missing profile has no scans to compare.
+async function readSavedHistory<T>(
+  path: string,
+  action: (db: DatabaseSync) => Promise<T>,
+) {
+  return withHistoryOrEmpty(path, (db) => {
     requireSupportedHistory(db);
     return action(db);
   });
@@ -125,7 +137,7 @@ function comparisonState(
 }
 
 export async function compareScans(path: string, request: CompareRequest) {
-  return withHistory(path, async (db) => {
+  return readSavedHistory(path, async (db) => {
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
     requirePair(before, after, repositoryMatcher(db));
@@ -251,7 +263,7 @@ export async function listUnmatchedScanPairs(
 ) {
   if (resolve(request.repository) !== request.repository)
     throw new Error("Expected a canonical absolute repository path.");
-  return withHistory(path, async (db) => {
+  return readSavedHistory(path, async (db) => {
     const repository = resolvedPathText(request.repository, false);
     const decoder = databaseDecoder(db);
     const select = () => {

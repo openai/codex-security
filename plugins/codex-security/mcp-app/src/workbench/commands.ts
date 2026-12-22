@@ -10,6 +10,7 @@ import { deepScanCommand, isDeepScanCommand } from "./deep-state";
 import { findingIssues } from "./finding-issues";
 import { parseJson } from "../helpers/json";
 import {
+  withHistoryOrEmpty,
   withWorkbenchDatabase,
   readHistory,
   withReadOnlyDatabase,
@@ -155,6 +156,9 @@ export async function dispatchWorkbench(
       action(db, payload as T),
     );
   }
+  function read<T, R>(action: (db: DatabaseSync, request: T) => R) {
+    return withHistoryOrEmpty(path, (db) => action(db, payload as T));
+  }
   const deferred = { deferred: true };
   if (isCompletionCommand(command))
     return run((db) => completionCommand(db, stateDirectory, command, payload));
@@ -179,10 +183,10 @@ export async function dispatchWorkbench(
     "list-finding-updates": () => run(listFindingUpdates, deferred),
     "check-finding-scope": () => run(checkFindingScope, deferred),
     "finding-workflow-state": () => run(findingWorkflow, deferred),
-    "read-external-findings": () => run(listExternalFindings, deferred),
-    "list-external-imports": () => run(listExternalImports, deferred),
+    "read-external-findings": () => read(listExternalFindings),
+    "list-external-imports": () => read(listExternalImports),
     "list-external-finding-publications": () =>
-      run(listExternalFindingPublications, deferred),
+      read(listExternalFindingPublications),
     "restore-cli-scan-archive": () => run(restoreArchive, deferred),
     "local-dedupe": () => runTimestamped(localDedupe),
     "store-external-findings": () => runTimestamped(storeExternalFindings),

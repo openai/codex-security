@@ -128,6 +128,25 @@ export async function withWorkbenchDatabase<T>(
   }
 }
 
+// Reading a missing profile must not initialize it. Answer from an empty
+// history with the same schema, kept in memory.
+export async function withHistoryOrEmpty<T>(
+  path: string,
+  action: (db: DatabaseSync) => T,
+) {
+  if (lstatSync(path, { throwIfNoEntry: false }))
+    return withWorkbenchDatabase(path, { deferred: true }, action);
+  const { DatabaseSync } = requireSqlite();
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = ON;");
+    applyMigrations(db);
+    return await action(db);
+  } finally {
+    db.close();
+  }
+}
+
 export function workbenchDatabasePath(state: string): string {
   if (
     typeof state !== "string" ||
