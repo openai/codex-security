@@ -15,7 +15,7 @@ import {
   migrationsThrough,
   openRaw,
 } from "./workbench-database-fixture.ts";
-import { upgradeFiles } from "./support/upgrade.ts";
+import { upgradeFile } from "./support/upgrade.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
@@ -698,32 +698,34 @@ test("database-info repairs recorded scan-name and source-scope columns", async 
   }
 });
 
+async function assertRejectedUpgrade(
+  t: TestContext,
+  selected: readonly Migrations.Migration[],
+  setup: string,
+  error: RegExp,
+) {
+  const directory = await temporary.create("workbench-rejected-upgrade-");
+  const path = join(directory, "workbench.sqlite3");
+  const db = new DatabaseSync(path);
+  applyMigrations(db, selected);
+  db.exec(setup);
+  const before = schema(db);
+  const history = migrationHistory(db);
+  db.close();
+  await assert.rejects(databaseInfo(directory), error);
+  const after = openRaw(t, path);
+  assert.deepEqual(schema(after), before);
+  assert.deepEqual(migrationHistory(after), history);
+}
+
 for (const version of [43, 50]) {
-  test(`database-info rejects unsupported source-scope history ${version} without changing it`, async () => {
-    const directory = await temporary.create("workbench-source-unknown-");
-    const databasePath = join(directory, "workbench.sqlite3");
-    const old = new DatabaseSync(databasePath);
-    applyMigrations(old);
-    old
-      .prepare(
-        "UPDATE schema_migrations SET name = 'unknown source history' WHERE version = ?",
-      )
-      .run(version);
-    const history = migrationHistory(old);
-    const originalSchema = schema(old);
-    old.close();
-    await assert.rejects(
-      databaseInfo(directory),
+  test(`database-info rejects unsupported source-scope history ${version} without changing it`, (t) =>
+    assertRejectedUpgrade(
+      t,
+      migrations,
+      `UPDATE schema_migrations SET name = 'unknown source history' WHERE version = ${version}`,
       /unsupported source-scope migration history/u,
-    );
-    const unchanged = new DatabaseSync(databasePath);
-    try {
-      assert.deepEqual(schema(unchanged), originalSchema);
-      assert.deepEqual(migrationHistory(unchanged), history);
-    } finally {
-      unchanged.close();
-    }
-  });
+    ));
 }
 
 test("preview index history does not skip findings, embedding or checkpoint migrations", (t) => {
@@ -1383,7 +1385,6 @@ test("dependency review previews preserve the opt-in without skipping the macOS 
 });
 
 test("Repeated upgrades migrate repository previews without losing receipts or history", async () => {
-  const checks: { path: string; check: () => void }[] = [];
   // Published schema version, followed by the historical identity migration range if installed.
   const fixtures: [string, number, number?, number?][] = [
     ["main53", 53],
@@ -1435,9 +1436,8 @@ test("Repeated upgrades migrate repository previews without losing receipts or h
         )
         .run(fixture === "legacy30" ? 30 : 31);
     if (identityVersion !== undefined && currentVersion !== undefined) {
-      const current = database;
       applyMigrations(
-        current,
+        database,
         historicalRepositoryMigrations
           .map((item) => ({
             ...item,
@@ -1446,101 +1446,74 @@ test("Repeated upgrades migrate repository previews without losing receipts or h
           .filter((item) => item.version <= currentVersion),
       );
       if (currentVersion === 56)
-        current.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
+        database.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
             NOT NULL DEFAULT 0 CHECK (target_path_unvalidated IN (0, 1));
             INSERT INTO schema_migrations VALUES (56, 'distinguish unvalidated workspace targets', 'original');`);
       if (fixture === "preview64MainReader")
-        current.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
+        database.exec(`ALTER TABLE workspaces ADD COLUMN target_path_unvalidated INTEGER
             NOT NULL DEFAULT 0 CHECK (target_path_unvalidated IN (0, 1));
             ALTER TABLE security_targets ADD COLUMN git_checkout_root TEXT;
             INSERT INTO schema_migrations VALUES (63, 'distinguish unvalidated workspace targets', 'original');
             INSERT INTO schema_migrations VALUES (64, 'retain checkout roots for Git discovery', 'original');
             ALTER TABLE scans ADD COLUMN launch_surface TEXT;`);
-      current.exec(
+      database.exec(
         "UPDATE scans SET completion_sequence=77,repository_generation='synthetic-generation'; UPDATE security_targets SET repository_identity='synthetic-generation'",
       );
     }
-    const saved = database;
     const originalReports =
       fixture === "main53"
-        ? saved.prepare("SELECT * FROM external_source_reports").all()
+        ? database.prepare("SELECT * FROM external_source_reports").all()
         : [];
-    const originalHistory = saved
+    const originalHistory = database
       .prepare(
         "SELECT name, applied_at FROM schema_migrations WHERE name IN ('persist repository identities', 'stabilize Linux repository generations', 'distinguish unvalidated workspace targets') ORDER BY name",
       )
       .all();
-    saved.close();
+    database.close();
     await databaseInfo(directory);
-    const initialized = new DatabaseSync(databasePath);
-    assertMigrationNames(initialized);
-    assert.deepEqual(
-      initialized.prepare("SELECT * FROM external_source_reports").all(),
-      originalReports,
-    );
-    const identity = storedValue(
-      initialized,
-      "security_targets",
-      "repository_identity",
-    );
-    assert.equal(
-      identity,
-      currentVersion !== undefined
-        ? "synthetic-generation"
-        : fixture === "partial43"
-          ? "unestablished-legacy-identity"
-          : null,
-      fixture,
-    );
-    assert.equal(
-      initialized
-        .prepare("PRAGMA table_info(scans)")
-        .all()
-        .some((row) => row.name === "repository_generation"),
-      true,
-    );
-    initialized.close();
-    checks.push({
-      path: databasePath,
-      check: () => {
-        const actual = new DatabaseSync(databasePath);
-        try {
-          assertRow(actual, "scans", {
-            target_id: "target",
-            completed_at: "2026-01-01T00:00:01.123456789123z",
-            completion_sequence: currentVersion !== undefined ? 77 : 1,
-          });
-          assert.deepEqual(
-            actual.prepare("SELECT * FROM external_source_reports").all(),
-            originalReports,
-          );
-          for (const row of originalHistory)
-            assert.equal(
-              actual
-                .prepare(
-                  "SELECT applied_at FROM schema_migrations WHERE name=?",
-                )
-                .get(row.name!)?.applied_at,
-              row.applied_at,
-            );
-          assert.equal(
-            actual
-              .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-              .get()?.version,
-            workbenchMigrations.at(-1)!.version,
-          );
-          assert.deepEqual(
-            actual.prepare("PRAGMA foreign_key_check").all(),
-            [],
-          );
-        } finally {
-          actual.close();
-        }
-      },
-    });
+    const db = new DatabaseSync(databasePath);
+    const generation =
+      currentVersion === undefined ? null : "synthetic-generation";
+    function check() {
+      assertMigrationNames(db);
+      assertRow(db, "scans", {
+        target_id: "target",
+        completed_at: "2026-01-01T00:00:01.123456789123z",
+        completion_sequence: currentVersion !== undefined ? 77 : 1,
+        repository_generation: generation,
+      });
+      assert.equal(
+        storedValue(db, "security_targets", "repository_identity"),
+        fixture === "partial43" ? "unestablished-legacy-identity" : generation,
+        fixture,
+      );
+      assert.deepEqual(
+        db.prepare("SELECT * FROM external_source_reports").all(),
+        originalReports,
+      );
+      for (const row of originalHistory)
+        assert.equal(
+          db
+            .prepare("SELECT applied_at FROM schema_migrations WHERE name=?")
+            .get(row.name!)?.applied_at,
+          row.applied_at,
+        );
+      assert.equal(
+        db
+          .prepare("SELECT MAX(version) AS version FROM schema_migrations")
+          .get()?.version,
+        workbenchMigrations.at(-1)!.version,
+      );
+      assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    }
+    try {
+      check();
+      upgradeFile(databasePath);
+      check();
+    } finally {
+      db.close();
+    }
   }
-  upgradeFiles(checks.map((c) => c.path));
-  for (const { check } of checks) check();
 });
 
 test("Node repository migration-label collisions roll back without changing stored rows", async (t) => {
@@ -1558,29 +1531,14 @@ test("Node repository migration-label collisions roll back without changing stor
       "UPDATE schema_migrations SET name='persist repository identities' WHERE version IN (31,43); UPDATE schema_migrations SET name='stabilize Linux repository generations' WHERE version=44",
     ],
   ] as const)
-    await t.test(name, async () => {
-      const directory = await temporary.create(
-        "workbench-repository-collision-",
-      );
-      const databasePath = join(directory, "workbench.sqlite3");
-      const database = new DatabaseSync(databasePath);
-      applyMigrations(database, migrationsThrough(66));
-      database.exec(setup);
-      const beforeSchema = schema(database);
-      const beforeHistory = migrationHistory(database);
-      database.close();
-      await assert.rejects(
-        databaseInfo(directory),
+    await t.test(name, (t) =>
+      assertRejectedUpgrade(
+        t,
+        migrationsThrough(66),
+        setup,
         /UNIQUE constraint failed/u,
-      );
-      const after = new DatabaseSync(databasePath);
-      try {
-        assert.deepEqual(schema(after), beforeSchema);
-        assert.deepEqual(migrationHistory(after), beforeHistory);
-      } finally {
-        after.close();
-      }
-    });
+      ),
+    );
 });
 
 test("database-info upgrades a linked repository's stored43 history without losing scan visibility", async (t) => {
@@ -1698,8 +1656,7 @@ test("database-info upgrades a linked repository's stored43 history without losi
     const identified = binding();
     assert.equal(typeof identified.repository_identity, "string");
     const receipts = migrationHistory(upgraded);
-    applyMigrations(upgraded);
-    upgradeFiles([databasePath]);
+    upgradeFile(databasePath);
     assert.deepEqual(binding(), identified);
     assert.deepEqual(migrationHistory(upgraded), receipts);
   } finally {
