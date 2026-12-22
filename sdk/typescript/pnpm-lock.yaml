@@ -46,7 +46,7 @@ importers:
         version: 0.12.1
       ink:
         specifier: 8.0.0
-        version: 8.0.0(@types/react@19.3.3)(react@19.3.1)
+        version: 8.0.0(@types/react@19.3.4)(react@19.3.1)
       jsonc-parser:
         specifier: 3.3.1
         version: 3.3.1
@@ -106,8 +106,8 @@ importers:
         specifier: 1.26.6
         version: 1.26.6
       '@types/react':
-        specifier: 19.3.3
-        version: 19.3.3
+        specifier: 19.3.4
+        version: 19.3.4
       '@types/semver':
         specifier: 7.8.0
         version: 7.8.0
@@ -122,7 +122,7 @@ importers:
         version: 4.11.0
       ink-testing-library:
         specifier: 4.0.0
-        version: 4.0.0(@types/react@19.3.3)
+        version: 4.0.0(@types/react@19.3.4)
       js-tiktoken:
         specifier: 1.0.21
         version: 1.0.21
@@ -571,8 +571,8 @@ packages:
   '@types/prismjs@1.26.6':
     resolution: {integrity: sha512-vqlvI7qlMvcCBbVe0AKAb4f97//Hy0EBTaiW8AalRnG/xAN5zOiWWyrNqNXeq8+KAuvRewjCVY1+IPxk4RdNYw==}
 
-  '@types/react@19.3.3':
-    resolution: {integrity: sha512-K8uWpJc4teiuOPdiP1umjeA9rGMgVPiXuoL66fcS1QlwBT1WMqY8PORmub9FadopIs+RCW6siYEs7Lpq+vDlog==}
+  '@types/react@19.3.4':
+    resolution: {integrity: sha512-T+yZThgNTZ3fbdj82vUZZMO8JtHd6YiHXHhd65LkIyi8wrWmc3rMXgQsFM0M7AqNqkr+A0Yvvg9+Do6MlK5GbA==}
 
   '@types/semver@7.8.0':
     resolution: {integrity: sha512-1mAINjtQCXXeLkJ9ehXkwOcBpqtLxiVtKhpUf83DdRNdQKV0iXZpaHYqRr7nj+wvxuJzoAmAwXI+sCNMv1CzLQ==}
@@ -1411,7 +1411,7 @@ snapshots:
 
   '@types/prismjs@1.26.6': {}
 
-  '@types/react@19.3.3':
+  '@types/react@19.3.4':
     dependencies:
       csstype: 3.2.3
 
@@ -1624,11 +1624,11 @@ snapshots:
 
   indent-string@5.0.0: {}
 
-  ink-testing-library@4.0.0(@types/react@19.3.3):
+  ink-testing-library@4.0.0(@types/react@19.3.4):
     optionalDependencies:
-      '@types/react': 19.3.3
+      '@types/react': 19.3.4
 
-  ink@8.0.0(@types/react@19.3.3)(react@19.3.1):
+  ink@8.0.0(@types/react@19.3.4)(react@19.3.1):
     dependencies:
       '@alcalzone/ansi-tokenize': 0.3.1
       ansi-escapes: 7.3.0
@@ -1655,7 +1655,7 @@ snapshots:
       wrap-ansi: 10.0.2
       yoga-layout: 3.2.1
     optionalDependencies:
-      '@types/react': 19.3.3
+      '@types/react': 19.3.4
 
   is-fullwidth-code-point@5.1.0:
     dependencies:
