@@ -2,6 +2,6 @@
   "name": "codex-security-action-runtime",
   "private": true,
   "dependencies": {
-    "@openai/codex-security": "0.14.1"
+    "@openai/codex-security": "0.16.0"
   }
 }
