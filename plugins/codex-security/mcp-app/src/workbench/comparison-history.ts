@@ -16,7 +16,12 @@ import {
   type RepositoryScope,
 } from "./repository-scope";
 import { databaseDecoder } from "./database";
-import { FindingAliases } from "./finding-groups";
+import {
+  leadFlag,
+  occurrenceAliases,
+  preservedLeadIds,
+  type SiteIdentity,
+} from "./finding-groups";
 import { completionKey, scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
 
@@ -161,7 +166,8 @@ export type Occurrence = {
   severity: string;
   status: string;
   reason: string | null;
-  path: string | null;
+  fixedRevision: string | null;
+  paths: string[];
   details?: string;
   summary?: string;
   remediation?: string;
@@ -177,9 +183,11 @@ export function occurrences(
       `
     SELECT CAST(json_object('id',o.id,'findingId',o.finding_id,'title',o.title,'severity',o.severity,
       ${evidence ? "'details',o.details_json,'summary',o.summary,'remediation',o.remediation," : ""}
-      'status',COALESCE(t.status,'open'),'reason',t.close_reason,'path',
-      (SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
-       ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT 1)) AS BLOB) AS item
+      'status',COALESCE(t.status,'open'),'reason',t.close_reason,
+      'fixedRevision',CASE WHEN length(trim(t.note))>0 THEN t.fixed_revision END,
+      'paths',json((SELECT json_group_array(relative_path) FROM
+        (SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
+         ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order)))) AS BLOB) AS item
     FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id=o.id
     WHERE o.scan_id=?`,
     ),
@@ -219,28 +227,48 @@ export function matchingInput(row: Occurrence): Record<string, unknown> {
 
 // Traverse only reachable stable finding IDs. UNION terminates cycles and
 // follows links supplied by other occurrences of the same stable finding.
-export function confirmedAliases(database: DatabaseSync, ids: string[]) {
+export function confirmedOccurrences(
+  database: DatabaseSync,
+  ids: string[],
+  originals?: ReturnType<typeof preservedLeadIds>,
+) {
+  // Check scan ownership after locating the edge. Looking up by scan ID
+  // here would visit every match of a large scan once per occurrence.
   const edges = `
     FROM linked
     CROSS JOIN finding_occurrences a ON a.finding_id=linked.id
     CROSS JOIN scan_comparison_matches m ON m.before_occurrence_id=a.id OR m.after_occurrence_id=a.id
     CROSS JOIN finding_occurrences b ON b.id=CASE WHEN m.before_occurrence_id=a.id
       THEN m.after_occurrence_id ELSE m.before_occurrence_id END
-    WHERE (m.before_occurrence_id=a.id AND m.before_scan_id=a.scan_id AND m.after_scan_id=b.scan_id)
-       OR (m.after_occurrence_id=a.id AND m.after_scan_id=a.scan_id AND m.before_scan_id=b.scan_id)`;
-  const aliases = new FindingAliases();
+    WHERE CASE WHEN m.before_occurrence_id=a.id
+      THEN m.before_scan_id=a.scan_id AND m.after_scan_id=b.scan_id
+      ELSE m.after_scan_id=a.scan_id AND m.before_scan_id=b.scan_id END`;
+  const entries = new Map<string, SiteIdentity>();
+  const pairs: [string, string][] = [];
   for (const row of iterateRows(
     database.prepare(
       `
     WITH RECURSIVE linked(id) AS (
       SELECT finding_id FROM finding_occurrences WHERE id IN (SELECT value FROM json_each(?))
       UNION SELECT b.finding_id ${edges}
-    ) SELECT DISTINCT json_array(a.finding_id,b.finding_id) AS item ${edges}`,
+    ) SELECT json_array(o.id,o.scan_id,o.finding_id,${leadFlag},json((
+      SELECT json_group_array(b.id) FILTER (WHERE m.before_scan_id=o.scan_id) FROM scan_comparison_matches m
+      JOIN finding_occurrences b ON b.id=m.after_occurrence_id AND b.scan_id=m.after_scan_id
+      WHERE m.before_occurrence_id=o.id))) AS item
+      FROM linked CROSS JOIN finding_occurrences o ON o.finding_id=linked.id
+      JOIN scans s ON s.id=o.scan_id`,
     ),
     [JSON.stringify(ids)],
   )) {
-    const [a, b] = JSON.parse(String(row.item));
-    aliases.link(a, b);
+    const [id, scanId, finding, lead, links] = JSON.parse(String(row.item));
+    entries.set(id, { id, scanId, finding, lead });
+    for (const other of links) pairs.push([id, other]);
   }
-  return aliases;
+  if (!originals)
+    originals = preservedLeadIds(
+      database,
+      [...new Set(entries.values().map(({ scanId }) => scanId))],
+      new Set(entries.values().map(({ finding }) => finding)),
+    );
+  return occurrenceAliases(database, entries, pairs, originals);
 }

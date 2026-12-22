@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { text, filePath } from "./schemas.js";
 import { endpointScope } from "./caller-scope.js";
 import { investigationSubject } from "./package.js";
@@ -12,6 +13,7 @@ import {
 } from "./options.js";
 import type { FindingInput } from "./analyzers/repository/findings.js";
 import { readUtf8InputFile } from "../prompt-files.js";
+import { resolveInputPath } from "../runtime.js";
 import { environmentEntry } from "../auth.js";
 import { resolveConfigPath } from "../config-path.js";
 import {
@@ -41,6 +43,7 @@ import {
   gitMarkerRoot,
   gitProtectionRoots,
   normalizeRepository,
+  resolveRepositoryPath,
 } from "../targets.js";
 import { isWithin } from "../trusted-executable.js";
 import type { InvestigationToolFactory } from "./investigation-session.js";
@@ -51,11 +54,8 @@ import type {
 } from "./evidence-sources.js";
 import { investigationSkill } from "./instructions.js";
 
-import {
-  executeInvestigationRun,
-  isHostedReport,
-  investigationCommands,
-} from "./hosted.js";
+import { executeInvestigationRun, investigationCommands } from "./hosted.js";
+import { SHORT_CLI_NAME } from "../version.js";
 
 export interface DependencyAgentRequest {
   prompt: string;
@@ -232,28 +232,28 @@ export async function runInvestigation(
       throw new CodexSecurityError(
         "This investigation requires a Git checkout.",
       );
-    const selectedConfig =
-      options.config ??
-      environmentEntry(
-        context.environment ?? process.env,
-        "CODEX_SECURITY_PROJECT_CONFIG",
-      );
-    const config =
-      selectedConfig === undefined
-        ? undefined
-        : resolveConfigPath(cwd, selectedConfig);
-    const project = config ? await readProjectConfig(config, cwd) : undefined;
-    // Check both the location the caller selected and the file it resolves to.
+    const envConfig = environmentEntry(
+      context.environment ?? process.env,
+      "CODEX_SECURITY_PROJECT_CONFIG",
+    );
+    const selected =
+      options.config ?? (envConfig?.trim() ? envConfig : undefined);
+    const path =
+      selected === undefined ? undefined : resolveInputPath(selected, cwd);
+    const project = path ? await readProjectConfig(path) : undefined;
+    // Resolving a symlink followed by .. can erase the checkout path the caller selected.
     const checkoutOwned =
+      path !== undefined &&
       project?.path !== undefined &&
-      ((await gitProtectionRoots(project.directory, signal, true)).length > 0 ||
+      ((await gitProtectionRoots(dirname(path), signal, true)).length > 0 ||
         (await gitMarkerRoot(project.path, signal, "nearest", true)) !== null);
     const runAgent = await context.createAgent(project, checkoutOwned);
     const settings = {
       model: options.model,
       effort: options.effort,
       codex: options.codex,
-      cyberAccessProgram: options.cyberAccessProgram,
+      cyberAccessProgram:
+        options.cyberAccessProgram ?? project?.input.scan?.cyber_access_program,
     };
     const destination = dependencyReportDestination(
       cwd,
@@ -402,10 +402,10 @@ export async function runInvestigation(
 
 export function createLegacyCheckCli(context: DependencyCliContext) {
   const group = Cli.create("exploitability", {
-    description: "Deprecated. Use cs validate.",
+    description: `Deprecated. Use ${SHORT_CLI_NAME} validate.`,
   });
   return group.command("check", {
-    description: "Deprecated. Use cs validate.",
+    description: `Deprecated. Use ${SHORT_CLI_NAME} validate.`,
     alias: { config: "c" },
     destructive: false,
     mcp: false,
@@ -528,16 +528,17 @@ export function createValidationSessionCli(
           const subject =
             tool.name === "init"
               ? investigationSubject(
-                  args.subject!,
+                  args.subject,
                   "vulnDescription" in opts &&
                     typeof opts.vulnDescription === "string"
                     ? opts.vulnDescription
                     : undefined,
+                  SHORT_CLI_NAME,
                 )
               : undefined;
           const analyzer =
             tool.name === "init" ? analyzerInputOptions.parse(opts) : undefined;
-          const operation = await executeInvestigationRun(tool.name, {
+          const options = {
             state: resolveConfigPath(dir, opts.state),
             subject,
             signal,
@@ -553,13 +554,12 @@ export function createValidationSessionCli(
             }),
             ...("repo" in opts &&
               typeof opts.repo === "string" && {
-                repo: resolveConfigPath(dir, opts.repo),
+                repo: resolveRepositoryPath(opts.repo, dir),
               }),
-          });
+          };
           if (tool.name !== "finalize" && tool.name !== "draft")
-            return operation;
-          if (!isHostedReport(operation))
-            throw new CodexSecurityError("Missing investigation report.");
+            return executeInvestigationRun(tool.name, options);
+          const operation = await executeInvestigationRun(tool.name, options);
           const result = operation.report;
           const { reportFile: path, reportFormat } =
             dependencyReportDestination(

@@ -1,7 +1,10 @@
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { recordingCodex } from "./support/codex.js";
 import { describe, expect, spyOn, test } from "bun:test";
-import type { ComparisonFinding } from "../src/finding-catalogue.js";
+import {
+  compactFinding,
+  type ComparisonFinding,
+} from "../src/finding-catalogue.js";
 import {
   matchScanFindings,
   matchScanFindingsInternal,
@@ -65,6 +68,74 @@ function conversation(
 }
 
 describe("finding catalogue", () => {
+  test("only string roles identify control locations", () => {
+    const control = { path: "owner", role: "expected_control" };
+    const card = compactFinding(
+      finding("old", {
+        locations: [{ path: "other", role: ["expected_control"] }, control],
+      }),
+    );
+    expect(card["locations"]).toEqual([control]);
+  });
+
+  test("falls back to the first valid location when no control is present", () => {
+    const first = { path: "first" };
+    const card = compactFinding(
+      finding("old", { locations: [null, [], first, { path: "next" }] }),
+    );
+    expect(card["locations"]).toEqual([first]);
+  });
+
+  test("an unmatched lead prevents an implicit match between its Standard siblings", async () => {
+    const identity = { anchor: "image decoder" };
+    const common = { ruleId: "image", identity, findingId: "shared" };
+    const locations = [{ path: "receipts.ts", startLine: 3 }];
+    const before = [
+      finding("avatars", {
+        ...common,
+        locations: [{ path: "avatars.ts", startLine: 3 }],
+      }),
+      finding("old", {
+        ...common,
+        identity: { ...identity, instance: "site-receipts" },
+        findingId: "receipts",
+        locations,
+        provenance: { lead: { ruleId: "image" }, preservedIdentity: identity },
+      }),
+    ];
+    const after = [finding("new", { ...common, locations })];
+    const result = await conversation(empty).match({ before, after });
+    expect(result.matches).toEqual([]);
+
+    const corroborated = await conversation(empty).match({
+      before: [
+        {
+          ...before[0]!,
+          provenance: { corroboratingLeads: [{ ruleId: "image" }] },
+        },
+      ],
+      after,
+    });
+    expect(corroborated.matches).toEqual([]);
+  });
+
+  test("component matches keep earlier confirmed lead occurrences together", async () => {
+    const component = (id: string) =>
+      finding(id, {
+        findingId: id,
+        locations: [{ path: id + ".ts", startLine: 3 }],
+        provenance: { lead: { ruleId: "image" } },
+      });
+    const result = await conversation(confirmedPair("b", "c")).match({
+      before: [component("a"), component("b")],
+      after: [component("c")],
+      knownFindingGroups: [["a", "b"]],
+    });
+    expect(result.matches).toMatchObject([
+      { beforeOccurrenceIds: ["a", "b"], afterOccurrenceIds: ["c"] },
+    ]);
+  });
+
   test("blank IDs neither identify a card nor bridge confirmed groups", async () => {
     const blank = { findingId: "  " };
     const before = [

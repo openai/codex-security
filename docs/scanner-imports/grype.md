@@ -1,6 +1,7 @@
 # Import Grype dependency findings locally
 
-Use a saved Grype JSON report. For a fresh scan, run Grype outside the checkout
+Use a saved Grype JSON report. The CLI detects a report with `descriptor.name`
+set to `grype` and a `matches` array. For a fresh scan, run Grype outside the checkout
 with a trusted configuration. Grype can load settings from its working directory.
 Scan the root of the checkout you will select for import.
 
@@ -40,5 +41,6 @@ supplies the summary. See `source_data.match` and
 Directory locations point to files under the scan root, including outer
 archives. A shared finding lists the locations of every version. A single
 recognized manifest or lockfile supplies `manifest_path`. Ambiguous paths and
-image paths stay in native evidence. Image metadata is stored once in
-`report.source`.
+image paths stay in native evidence. The report retains the full source in
+`report.source` and the scanner version in `report.grype_version`. Individual
+image findings also retain the image ID when it fits the SHA-256 digest format's length.

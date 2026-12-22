@@ -139,6 +139,16 @@ function scopePath(
   return resolved;
 }
 
+function listFiles(repo: string, scope: string, mode: "scoped" | "inventory") {
+  const flags =
+    mode === "scoped" ? ["--no-require-git"] : ["--path-separator", "/"];
+  const globs = ["--glob", "!**/{.git,.svn}", "--glob", "!**/{.git,.svn}/**"];
+  return runRipgrep(
+    ["--files", "--hidden", "--null", ...flags, ...globs, "--", scope],
+    repo,
+  );
+}
+
 async function scopeCandidates(
   repo: string,
   scope: string,
@@ -154,21 +164,7 @@ async function scopeCandidates(
   if (indexed !== undefined) return indexed;
   let result;
   try {
-    result = await runRipgrep(
-      [
-        "--files",
-        "--hidden",
-        "--no-require-git",
-        "--null",
-        "--glob",
-        "!**/{.git,.svn}",
-        "--glob",
-        "!**/{.git,.svn}/**",
-        "--",
-        relative(repo, scope) || ".",
-      ],
-      repo,
-    );
+    result = await listFiles(repo, relative(repo, scope) || ".", "scoped");
   } catch {
     const ignoreNames = [".gitignore", ".ignore", ".rgignore"];
     const isIgnoreFile = (path: string) => {
@@ -312,26 +308,13 @@ export async function generateInventory(
       replaceFile(output, []);
       return { count: 0, output };
     }
-    const result = await runRipgrep(
-      [
-        "--files",
-        "--null",
-        "--hidden",
-        "--path-separator",
-        "/",
-        "--glob",
-        "!**/{.git,.svn}",
-        "--glob",
-        "!**/{.git,.svn}/**",
-        "--",
-        requested,
-      ],
-      repo,
-    ).catch((error: unknown) => {
-      throw new Error(
-        `could not run ripgrep: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    });
+    const result = await listFiles(repo, requested, "inventory").catch(
+      (error: unknown) => {
+        throw new Error(
+          `could not run ripgrep: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
+    );
     if (result.status !== 0 && result.status !== 1)
       throw new Error(
         `ripgrep ${result.signal ? `terminated by ${result.signal}` : `exited with status ${result.status}`}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ""}`,

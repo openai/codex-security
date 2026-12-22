@@ -20,17 +20,14 @@ import {
 
 export const grypeReportFormat = "grype-scan/v1";
 
-function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
+function parseMatch(value: unknown, source?: Record<string, unknown>) {
   const match = record(value, "Grype match");
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
   const artifact = record(match["artifact"], "Grype artifact");
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const purl = text(artifact["purl"]);
-  const { paths, members, maven } = artifactPaths(
-    artifact,
-    asRecord(sourceData["source"]),
-  );
+  const { paths, members, maven } = artifactPaths(artifact, source);
   const pkg = parsePackageUrl(purl);
   const name = pkg?.name ?? maven ?? artifactName;
   const ecosystem =
@@ -75,9 +72,23 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
           manifest_path: manifests.length === 1 ? manifests[0]! : null,
         },
       ],
-      source_data: structuredClone({ ...sourceData, match }),
+      source_data: {
+        format: grypeReportFormat,
+        ...imageIdentifier(source),
+        match: structuredClone(match),
+      },
     } satisfies ExternalFindingEvidence,
   };
+}
+
+// Share source metadata at report level. Only the image ID (at most a
+// sha256: digest) is needed to identify an image in a stored finding.
+function imageIdentifier(source?: Record<string, unknown>) {
+  if (source?.["type"] !== "image") return {};
+  const imageID = asRecord(source["target"])?.["imageID"];
+  return typeof imageID === "string" && imageID.length <= "sha256:".length + 64
+    ? { source: { type: "image", target: { imageID } } }
+    : {};
 }
 
 // A Syft path can be checkout-relative or resolved. Skip literal delimiters
@@ -122,7 +133,8 @@ function artifactPaths(
     break;
   }
   const java = artifact["type"] === "java-archive" || !!virtual;
-  const name = text(artifact["name"]);
+  const name = packageKey(text(artifact["name"]) ?? "");
+  const components = name.split("-").length;
   const version = text(artifact["version"]);
   const directory = source?.["type"] === "directory";
   const relative = (path: string) =>
@@ -159,29 +171,48 @@ function artifactPaths(
       : suffix;
     if (!outer) continue;
     const id = entry ? outer + "\0" + entry : outer;
-    members.add(name && version ? unversioned(id, name, version) : id);
+    members.add(
+      name && version ? unversioned(id, name, components, version) : id,
+    );
   }
   return { maven, paths: [...paths].sort(), members: [...members].sort() };
 }
 
 // Upgrades rename the package's own file or metadata directory. Drop the
 // version only when the name and installed version both match it.
-function unversioned(path: string, name: string, version: string) {
-  const key = (value: string) => value.toLowerCase().replace(/[-_.]+/gu, "-");
+function packageKey(value: string) {
+  return value.toLowerCase().replace(/[-_.]+/gu, "-");
+}
+
+function unversioned(
+  path: string,
+  name: string,
+  components: number,
+  version: string,
+) {
   const parts = path.split("/");
   for (const [index, tail] of [
     [parts.length - 1, /^(?:-|\.\D)/u],
-    [parts.length - 2, /^(?:-py\d[\d.]*)?\.\D/u],
+    [parts.length - 2, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
   ] as const) {
     const part = parts[index] ?? "";
     if (part.includes("\0")) continue;
-    for (let at = part.indexOf("-"); at > 0; at = part.indexOf("-", at + 1)) {
-      const rest = part.slice(at + 1);
-      const end = rest.slice(version.length);
-      if (key(part.slice(0, at)) !== key(name) || !rest.startsWith(version))
-        continue;
-      if (!tail.test(end)) continue;
-      parts[index] = key(name) + end;
+    // Each separator run corresponds to one separator in the package key.
+    // Only the next run can start the version, even on dash-heavy paths.
+    let remaining = components;
+    for (const separator of part.matchAll(/[-_.]+/gu)) {
+      if (--remaining) continue;
+      const at = separator.index;
+      if (
+        part[at] !== "-" ||
+        !part.startsWith(version, at + 1) ||
+        packageKey(part.slice(0, at)) !== name
+      )
+        break;
+      const end = part.slice(at + 1 + version.length);
+      if (!tail.test(end)) break;
+      // A versioned installation remains distinct from a literal x.jar.
+      parts[index] = name + "\0" + end;
       return parts.slice(0, index + 1).join("/");
     }
   }
@@ -229,18 +260,12 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
     ...(version && { grype_version: version }),
   };
   const source = asRecord(document["source"]);
-  // Grype embeds whole image manifests, configs and layer lists in the target.
-  // Keep those once in the report and copy only source identifiers to each finding.
-  const target = asRecord(source?.["target"]);
-  const { config, manifest, layers, ...identifiers } = target ?? {};
-  const sourceData = target ? { ...source, target: identifiers } : source;
-  const context = sourceData ? { ...report, source: sourceData } : report;
   const excluded: ExternalFindings["excluded"] = [];
   const groups = new Map<string, Evidence[]>();
   for (const [index, match] of matches.entries()) {
     let id: string | null = null;
     try {
-      const row = parseMatch(match, context);
+      const row = parseMatch(match, source);
       id = row.id;
       validateExternalEvidence(row.evidence, "local");
       const group = groups.get(id);
@@ -288,7 +313,7 @@ export function groupedGrypeMatches({
     if (data?.["format"] !== grypeReportFormat || !Array.isArray(additional))
       continue;
     for (const match of [data["match"], ...additional]) {
-      const row = parseMatch(match, { source: data["source"] });
+      const row = parseMatch(match, asRecord(report["source"]));
       if (row.id !== source_finding_id)
         throw new CodexSecurityError(
           "Grouped Grype matches must identify the same finding.",

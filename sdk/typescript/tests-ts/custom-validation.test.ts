@@ -1,15 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { resolveCodexProfile } from "../src/config.js";
+import { resolveCodexProfile, type JsonValue } from "../src/config.js";
 import { git } from "./git-fixture.js";
 import { sha256 } from "./support/finding-identity.js";
 import type { ScanOptions } from "../src/api.js";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { renameSync, symlinkSync, writeFileSync } from "node:fs";
 import {
   chmod,
   cp,
   mkdir,
   readFile,
+  readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -30,6 +32,7 @@ import {
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   runCustomValidation,
+  writeCustomValidationStatus,
   type CustomValidationResult,
 } from "../src/custom-validation.js";
 import {
@@ -44,9 +47,13 @@ import {
   type ScanManifest,
   type ScanUsageMeasurement,
 } from "../src/index.js";
-import { createMarketplace, resolveCodexCommand } from "../src/runtime.js";
+import {
+  createMarketplace,
+  prepareScanArtifactRestorer,
+  resolveCodexCommand,
+  runWorkbench,
+} from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runWorkbench } from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import {
   completedEvents,
@@ -208,6 +215,7 @@ async function fixture(count = 1, artifacts?: null | []) {
     scanId,
     findings,
     pluginRoot: PLUGIN_ROOT,
+    writer: await prepareScanArtifactRestorer(scanDir),
     prompt: "Run the selected fixture workflow.",
     signal: new AbortController().signal,
   };
@@ -601,6 +609,78 @@ describe("custom validation", () => {
     await expect(readFile(join(outside, "candidates.json"))).rejects.toThrow();
   });
 
+  test("cancellation stops the next write after an in-flight status completes", async () => {
+    const f = await fixture();
+    const controller = new AbortController();
+    const output = {
+      ...f,
+      writer: {
+        async restore(name: string, contents: Uint8Array) {
+          controller.abort(new Error("validation canceled"));
+          await f.writer.restore(name, contents);
+        },
+      },
+    };
+    const write = (status: unknown) =>
+      writeCustomValidationStatus(output, status, controller.signal);
+    await expect(write({ status: "running" })).rejects.toThrow(
+      "validation canceled",
+    );
+    const toJSON = mock(() => ({ status: "complete" }));
+    await expect(write({ toJSON })).rejects.toThrow("validation canceled");
+    expect(toJSON).not.toHaveBeenCalled();
+    expect(await json(join(f.scanDir, resultName))).toEqual({
+      status: "running",
+    });
+  });
+
+  test("a directory swap during status serialization cannot redirect publication", async () => {
+    const f = await fixture();
+    const outside = join(f.root, "outside");
+    const canary = join(outside, "results.json");
+    const directory = join(f.scanDir, "artifacts", "custom-validation");
+    await mkdir(outside);
+    await writeFile(canary, "untouched");
+    await writeCustomValidationStatus(f, { status: "pending" });
+    const status = {
+      toJSON() {
+        renameSync(directory, directory + ".held");
+        symlinkSync(outside, directory, "junction");
+        return { status: "incomplete" };
+      },
+    };
+    await expect(writeCustomValidationStatus(f, status)).rejects.toThrow(
+      "inside the scan directory",
+    );
+    expect(await readFile(canary, "utf8")).toBe("untouched");
+    expect(await readdir(outside)).toEqual(["results.json"]);
+    expect(await json(join(directory + ".held", "results.json"))).toEqual({
+      status: "pending",
+    });
+  });
+
+  test.each(["successful", "failed"])(
+    "a %s validation cannot write drafts into a replacement scan root",
+    async (outcome) => {
+      const f = await fixture();
+      await expect(
+        runCustomValidation({
+          ...f,
+          run: async () => {
+            await rename(f.scanDir, f.scanDir + ".held");
+            await mkdir(f.scanDir, { mode: 0o700 });
+            if (outcome === "failed") throw new Error("Validation failed.");
+            return JSON.stringify(result("reportable"));
+          },
+        }),
+      ).rejects.toThrow("inside the scan directory");
+      expect(await readdir(f.scanDir)).toEqual([]);
+      expect(await json(join(f.scanDir + ".held", "findings.json"))).toEqual(
+        f.findings,
+      );
+    },
+  );
+
   function assertDiscovery(prompt: string) {
     expect(prompt).toContain("custom_pending");
     expect(prompt).toContain("extensions.customValidationSurfaceIds");
@@ -658,10 +738,15 @@ describe("custom validation", () => {
       validate: async (): Promise<AsyncGenerator<ThreadEvent>> =>
         responseEvents(result("reportable")),
     };
-    const workbench = (args: readonly string[], input?: string) =>
+    const workbench = (
+      args: readonly string[],
+      input?: string,
+      instructionRoot?: string,
+    ) =>
       runWorkbench(
         {
           pluginRoot: PLUGIN_ROOT,
+          instructionRoot,
           environment: {
             PATH: process.env["PATH"],
             CODEX_SECURITY_STATE_DIR: stateDir,
@@ -697,6 +782,7 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
+        prepareScanArtifactRestorer,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
           startThread: (thread) => {
@@ -733,9 +819,9 @@ describe("custom validation", () => {
             };
           },
         }),
-        runWorkbench: async (_options, args, input) => {
+        runWorkbench: async (options, args, input) => {
           commands.push(args[0]!);
-          const value = await workbench(args, input);
+          const value = await workbench(args, input, options.instructionRoot);
           if (args[0] === "register-cli-scan") scanId = String(value["scanId"]);
           if (args[0] === "get-scan-feedback")
             value["falsePositives"] = feedback;
@@ -978,7 +1064,8 @@ describe("custom validation", () => {
 
   test("completes empty discovery without a validation turn", async () => {
     await using f = await validationScan({ count: 0 });
-    const completed = await f.run();
+    const completed = await f.run({ chaining: false });
+    expect(completed.manifest.scan.producer.instructionDigests).toHaveLength(1);
     expect(f.turns).toHaveLength(1);
     expect(await f.receipt()).toMatchObject({
       status: "complete",
@@ -1148,6 +1235,35 @@ describe("custom validation", () => {
     );
     expect(ordinary.disabled_tools).toBeNull();
   });
+});
+
+test("custom validation rejects invalid MCP settings instead of losing tool restrictions", async () => {
+  const plugin = await temporaryDirectory();
+  const manifest = (server: JsonValue) =>
+    writeFile(
+      join(plugin, ".mcp.json"),
+      JSON.stringify({ mcpServers: { "codex-security": server } }),
+    );
+  await manifest({});
+  await expect(
+    customValidationConfig({ mcp_servers: [] }, plugin),
+  ).rejects.toThrow("Invalid custom validation MCP server table");
+  const invalid: JsonValue[] = [
+    "server",
+    { disabled_tools: "user_disabled_tool" },
+    { disabled_tools: [42] },
+    { cwd: 42 },
+  ];
+  for (const server of invalid) {
+    const mcp_servers = { "codex-security": server };
+    await expect(
+      customValidationConfig({ mcp_servers }, plugin),
+    ).rejects.toThrow("Invalid custom validation MCP server settings");
+  }
+  await manifest({ disabled_tools: "disabled" });
+  await expect(customValidationConfig({}, plugin)).rejects.toThrow(
+    "Invalid custom validation plugin MCP server",
+  );
 });
 
 const unexpectedValidation = rejecting("unexpected validation");

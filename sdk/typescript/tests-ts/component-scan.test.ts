@@ -6,6 +6,7 @@ import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
 import { git } from "./support/multiscan.js";
 import { resolving } from "./support/promises.js";
+import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   mkdir,
@@ -35,13 +36,19 @@ import {
 import {
   resumeComponentMatching,
   runComponentScans,
+  type ComponentReceipt,
   type ComponentScanEvent,
+  type ComponentScanResult,
   type ComponentScanOptions,
 } from "../src/component-scan.js";
 import { formatUsd } from "../src/cost-model.js";
 import * as deepScan from "../src/deep-scan.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
-import type { Finding, SeverityLevel } from "../src/models.js";
+import type {
+  Finding,
+  FindingsDocument,
+  SeverityLevel,
+} from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import * as runtime from "../src/runtime.js";
@@ -116,15 +123,23 @@ const measurement = {
     total_tokens: 120,
   },
 };
-function groups(saved: {
-  findings: { sources: { occurrenceId: string }[] }[];
-}) {
+type ComponentFindings = Parameters<typeof resumeComponentMatching>[0] & {
+  deduplication: ScanComparisonResult;
+};
+
+function groups(saved: Pick<ComponentFindings, "findings">) {
   return saved.findings.map(({ sources }) =>
     sources.map(({ occurrenceId }) => occurrenceId),
   );
 }
 
-const json = readJson<any>;
+const readSummary = readJson<
+  ComponentScanResult & {
+    attemptId: string;
+    components: ComponentReceipt[];
+  }
+>;
+const readFindings = readJson<ComponentFindings>;
 
 function finding(
   id: string,
@@ -305,14 +320,14 @@ test("keeps partial component costs out of receipt totals", async () => {
       });
     }),
   });
-  const saved = await json(summary.summaryPath!);
+  const saved = await readSummary(summary.summaryPath!);
   expect(saved.components).toMatchObject([
     { status: "completed", measurement: partial },
     { status: "failed", measurement: partial },
     { status: "completed", measurement: complete, cost },
   ]);
-  expect(saved.components[0].cost).toBeUndefined();
-  expect(saved.components[1].cost).toBeUndefined();
+  expect(saved.components[0]?.cost).toBeUndefined();
+  expect(saved.components[1]?.cost).toBeUndefined();
 });
 
 test("keeps a lower final reading separate from the component budget stop", async () => {
@@ -339,12 +354,12 @@ test("keeps a lower final reading separate from the component budget stop", asyn
       );
     }),
   });
-  const saved = await json(summary.summaryPath!);
+  const saved = await readSummary(summary.summaryPath!);
   expect(saved.components).toMatchObject([
     { status: "failed", measurement: lower },
     { status: "failed", measurement: stop, cost: stop.cost },
   ]);
-  expect(saved.components[0].cost).toBeUndefined();
+  expect(saved.components[0]?.cost).toBeUndefined();
 });
 
 test("retains component models and failed usage without a scan event observer", async () => {
@@ -378,7 +393,7 @@ test("retains component models and failed usage without a scan event observer", 
       );
     }),
   });
-  const saved = await json(summary.summaryPath!);
+  const saved = await readSummary(summary.summaryPath!);
   expect(observe).toHaveBeenCalledWith(measurement);
   expect(saved.components[1]).toMatchObject({
     status: "failed",
@@ -391,7 +406,7 @@ test("retains component models and failed usage without a scan event observer", 
   for (const [index, scope] of ["apps/api", "apps/web"].entries()) {
     const filename = index === 0 ? "threatmodel.md" : "THREAT_MODEL.md";
     const expected = join(paths.outputDir, `component-${index + 1}`, filename);
-    expect(saved.components[index].threatModelPath).toBe(expected);
+    expect(saved.components[index]?.threatModelPath).toBe(expected);
     expect(await readFile(expected, "utf8")).toContain(scope);
     expect(report).toContain(`./component-${index + 1}/${filename}`);
   }
@@ -419,12 +434,11 @@ test("omits a failed component's stale model link while retaining its model", as
       throw new Error("Synthetic component failure after checkpoint");
     }),
   });
-  const saved = await json(summary.summaryPath!);
-  expect(saved.components[0].threatModelPath).toBeUndefined();
+  const saved = await readSummary(summary.summaryPath!);
+  expect(saved.components[0]).not.toHaveProperty("threatModelPath");
   expect(
-    (await json(join(paths.outputDir, "component-1", "policy-draft.json")))
-      .threatModel.content,
-  ).toBe("# Updated model\n");
+    await readJson(join(paths.outputDir, "component-1", "policy-draft.json")),
+  ).toHaveProperty("threatModel.content", "# Updated model\n");
   expect(await readFile(summary.reportPath!, "utf8")).not.toContain(
     "[Threat model]",
   );
@@ -486,7 +500,7 @@ test("resumes skipped matching from saved findings without repeating scans", asy
     createSecurity: client(run),
     matchFindings: rejecting("unmetered call"),
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   const { repository } = paths;
   const retry = () =>
     resumeComponentMatching(saved, {
@@ -509,7 +523,7 @@ test("resumes skipped matching from saved findings without repeating scans", asy
     uncertain("apps/web", "shared"),
   ]);
   expect(run).toHaveBeenCalledTimes(3);
-  expect(saved).toEqual(await json(summary.findingsPath!));
+  expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
 
 test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
@@ -526,7 +540,7 @@ test("resumed matches keep input order and severity ties without changing the sa
       completed(repository, options, batches[batch++]),
     ),
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   const result = await resumeComponentMatching(saved, {
     repository: paths.repository,
     matchFindings: matcher(({ after }) => ({
@@ -547,14 +561,16 @@ test("resumed matches keep input order and severity ties without changing the sa
     "unmatched",
     "c",
   ]);
-  expect(saved).toEqual(await json(summary.findingsPath!));
+  expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
 
 test("resumed component and finding IDs cannot alias across separators", async () => {
   const paths = await fixture();
   const summary = await scan(paths, { components: pair, maxTotalCostUsd: 9 });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   const [first, second] = saved.findings;
+  ok(first && second);
+  ok(first.sources[0] && second.sources[0]);
   first.sources[0].componentId = "app";
   first.finding.findingId = "api:issue";
   second.sources[0].componentId = "app:api";
@@ -579,7 +595,7 @@ test("a transitive join keeps the earliest finding tied for highest severity", a
       completed(repository, options, batches.shift()),
     ),
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   const result = await resumeComponentMatching(saved, {
     repository: paths.repository,
     matchFindings: matcher(({ after }) => ({
@@ -598,15 +614,17 @@ test("a transitive join keeps the earliest finding tied for highest severity", a
 test("rejects already matched or inconsistent component results before matching", async () => {
   const paths = await fixture();
   const summary = await scan(paths, { maxTotalCostUsd: 9 });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   const matchFindings = mock(rejecting("unexpected model call"));
-  const resume = (document = saved) =>
+  const resume = (document: unknown = saved) =>
+    // @ts-expect-error Exercise malformed documents from untyped callers.
     resumeComponentMatching(document, {
       repository: paths.repository,
       matchFindings,
     });
   await expect(resume(null)).rejects.toThrow("skipped matching");
   const [first, second] = saved.findings;
+  ok(first && second);
   const source = second.sources[0];
   for (const invalid of [
     first,
@@ -625,15 +643,16 @@ test("rejects already matched or inconsistent component results before matching"
   saved.deduplication.status = "completed";
   await expect(resume()).rejects.toThrow("skipped matching");
   saved.deduplication.status = "skipped";
-  const originalFinding = saved.findings[0].finding;
   for (const invalid of [
     { findingId: undefined },
     { findingId: " " },
     { severity: { level: "unknown" } },
     { severity: undefined },
   ]) {
-    saved.findings[0].finding = { ...originalFinding, ...invalid };
-    await expect(resume()).rejects.toThrow("finding ID and a known severity");
+    const finding = { ...first.finding, ...invalid };
+    await expect(
+      resume({ ...saved, findings: [{ ...first, finding }, second] }),
+    ).rejects.toThrow("finding ID and a known severity");
   }
   expect(matchFindings).not.toHaveBeenCalled();
 });
@@ -679,8 +698,8 @@ test("component Markdown keeps untrusted names, titles and errors as inline text
   expect(report).not.toContain("\n# Heading");
   expect(report).not.toContain("[link](");
   expect(report).toContain("./component-1/report.md");
-  const saved = await json(summary.findingsPath!);
-  expect(saved.findings[0].finding.title).toBe(title);
+  const saved = await readFindings(summary.findingsPath!);
+  expect(saved.findings[0]?.finding.title).toBe(title);
 });
 
 test.each([
@@ -724,8 +743,8 @@ test.each([
     const failures = `${expectedLimits.length} failed, ${notStarted} not started`;
     expect(summary).toMatchObject({ failed: 3, notStarted });
     expect(stderr).toContain(failures);
-    const saved = await json(summary.summaryPath);
-    const retry = await json(summary.retryPlanPath);
+    const saved = await readSummary(summary.summaryPath);
+    const retry = await readJson<ComponentPlan>(summary.retryPlanPath);
     expect(retry.components).toHaveLength(3);
     const report = await readFile(summary.reportPath, "utf8");
     expect(report).toContain(failures);
@@ -796,15 +815,15 @@ test("bounds standard scans, continues after failure, and preserves partial resu
     completed: 2,
     failed: 1,
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   expect(saved.documentType).toBe("codex-security.component-findings");
   expect(saved.findings).toHaveLength(2);
   expect(
-    saved.findings.flatMap(({ sources }: { sources: { scanId: string }[] }) =>
+    saved.findings.flatMap(({ sources }) =>
       sources.map(({ scanId }) => scanId),
     ),
   ).toEqual(["apps/web", "shared"]);
-  expect(await json(summary.summaryPath!)).toMatchObject({
+  expect(await readSummary(summary.summaryPath!)).toMatchObject({
     findingCount: 2,
     components: expect.arrayContaining([
       expect.objectContaining({
@@ -813,7 +832,7 @@ test("bounds standard scans, continues after failure, and preserves partial resu
       }),
     ]),
   });
-  expect(await json(summary.retryPlanPath!)).toEqual({
+  expect(await readJson(summary.retryPlanPath!)).toEqual({
     components: [components[0]],
   });
   expect(
@@ -835,9 +854,9 @@ test("preserves zero, nonzero and unknown deferred review counts per component",
       return result;
     }),
   });
-  const saved = await json(summary.summaryPath!);
-  expect(saved.components[0].deferredCount).toBe(0);
-  expect(saved.components[1].deferredCount).toBe(1);
+  const saved = await readSummary(summary.summaryPath!);
+  expect(saved.components[0]?.deferredCount).toBe(0);
+  expect(saved.components[1]?.deferredCount).toBe(1);
   expect(saved.components[2]).not.toHaveProperty("deferredCount");
   const report = await readFile(summary.reportPath!, "utf8");
   expect(report).toMatch(/"API".*0 deferred review items/);
@@ -872,7 +891,8 @@ test("records the same scan ID before and after the registered client aborts", a
     }),
     onScanEvent: (event) => events.push(event),
   });
-  const [receipt] = (await json(summary.summaryPath!)).components;
+  const [receipt] = (await readSummary(summary.summaryPath!)).components;
+  ok(receipt);
   expect(receipt.status).toBe("failed");
   expect(receipt.outcome).toBe("canceled");
   expect(typeof receipt.scanId).toBe("string");
@@ -898,7 +918,7 @@ test("a deadline fails both running and pending components", async () => {
       }),
     }),
   ).rejects.toBe(reason);
-  const summary = await json(join(paths.outputDir, "summary.json"));
+  const summary = await readSummary(join(paths.outputDir, "summary.json"));
   expect(summary.components).toMatchObject([
     { outcome: "failed" },
     { outcome: "failed" },
@@ -982,7 +1002,7 @@ test("forwards scan events with their component identity without letting observe
   });
   expect(caller).toHaveBeenCalledTimes(2);
   expect(caller).toHaveBeenCalledWith(measurement);
-  expect((await json(summary.summaryPath!)).components).toMatchObject([
+  expect((await readSummary(summary.summaryPath!)).components).toMatchObject([
     { paths: ["apps/api"], measurement, outcome: "completed" },
     { paths: ["apps/web"], measurement, outcome: "completed" },
   ]);
@@ -1208,7 +1228,7 @@ test("CLI escapes component names and errors in headless output and preserves th
   );
   expect(stderr).not.toMatch(/[\u001b\u009b]/u);
   const result = JSON.parse(stdout);
-  expect(await json(result.summaryPath)).toMatchObject({
+  expect(await readJson(result.summaryPath)).toMatchObject({
     components: [expect.objectContaining({ name, error: failure })],
   });
 });
@@ -1230,15 +1250,17 @@ test("CLI restores the dashboard and reports saved partial results on cancellati
     true,
   );
   expect(code).toBe(130);
-  expect(await json(join(paths.outputDir, "retry-components.json"))).toEqual({
+  expect(
+    await readJson(join(paths.outputDir, "retry-components.json")),
+  ).toEqual({
     components: [{ name: "apps/web", paths: ["apps/web"] }],
   });
   expect(stderr).toContain("1 complete, 0 failed, 1 not started");
   expect(stderr).toContain("Retry with --components-file");
   expect(stderr).toMatch(/\u001b\[\?1049l[\s\S]*Component scans:/u);
-  expect(groups(await json(join(paths.outputDir, "findings.json")))).toEqual([
-    ["apps/api"],
-  ]);
+  expect(
+    groups(await readFindings(join(paths.outputDir, "findings.json"))),
+  ).toEqual([["apps/api"]]);
   expect(
     [...signals.listeners.values()].every((listeners) => listeners.size === 0),
   ).toBe(true);
@@ -1258,7 +1280,7 @@ test("merges confirmed root causes with complete evidence and the highest severi
     [finding("a1"), finding("a2"), finding("u1")],
     [finding("b1"), finding("b2", "critical"), finding("u2")],
     [finding("c1"), finding("c2")],
-  ];
+  ] satisfies [Finding[], ...Finding[][]];
   let batch = 0;
   const onDeduplicationStarted = mock(throwing("optional observer"));
   const summary = await scan(paths, {
@@ -1298,18 +1320,18 @@ test("merges confirmed root causes with complete evidence and the highest severi
     confirmedGroups: 2,
     uncertainPairs: 0,
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   expect(groups(saved)).toEqual([
     ["a1", "a2", "b1", "b2", "c1"],
     ["u1", "u2", "c2"],
   ]);
-  expect(saved.deduplication.matches[1].beforeOccurrenceIds).toEqual([
+  expect(saved.deduplication.matches[1]?.beforeOccurrenceIds).toEqual([
     "a1",
     "a2",
     "b1",
     "b2",
   ]);
-  expect(saved.findings[0].finding).toMatchObject({
+  expect(saved.findings[0]?.finding).toMatchObject({
     occurrenceId: "b2",
     severity: { level: "critical" },
   });
@@ -1317,8 +1339,11 @@ test("merges confirmed root causes with complete evidence and the highest severi
   expect(saved.deduplication.confirmedGroups).toBe(2);
   expect(saved.deduplication.uncertain).toEqual([]);
   expect(
-    (await json(join(paths.outputDir, "component-1", "findings.json")))
-      .findings,
+    (
+      await readJson<FindingsDocument>(
+        join(paths.outputDir, "component-1", "findings.json"),
+      )
+    ).findings,
   ).toEqual(batches[0]);
 });
 
@@ -1341,7 +1366,7 @@ test("rejects separate matches against two members of one confirmed group", asyn
       uncertain: [],
     })),
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   expect(groups(saved)).toEqual([["a", "b"], ["c"], ["d"]]);
   expect(summary.deduplication?.status).toBe("failed");
 });
@@ -1371,7 +1396,7 @@ test("keeps related and uncertain findings separate even when fingerprints agree
       related: [related],
     })),
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   expect(groups(saved)).toEqual([["a"], ["b"], ["c"]]);
   const report = await readFile(summary.reportPath!, "utf8");
   expect(report).toContain("3 finding groups.");
@@ -1411,7 +1436,7 @@ test("filters only related pairs joined by a later component", async () => {
         : { matches: [match(["a", "b"], ["d"])], uncertain: [] },
     ),
   });
-  const saved = await json(summary.findingsPath!);
+  const saved = await readFindings(summary.findingsPath!);
   expect(groups(saved)).toEqual([["a", "b", "d"], ["c"]]);
   expect(saved.deduplication.related).toEqual([separate]);
 });
@@ -1461,7 +1486,9 @@ test("keeps completed results when the caller cancels matching", async () => {
       },
     }),
   ).rejects.toBe(reason);
-  expect(await json(join(paths.outputDir, "summary.json"))).toMatchObject({
+  expect(
+    await readSummary(join(paths.outputDir, "summary.json")),
+  ).toMatchObject({
     completed: 2,
     failed: 0,
     deduplication: {
@@ -1469,10 +1496,9 @@ test("keeps completed results when the caller cancels matching", async () => {
       error: "Cross-component matching was canceled.",
     },
   });
-  expect(groups(await json(join(paths.outputDir, "findings.json")))).toEqual([
-    ["apps/api"],
-    ["apps/web"],
-  ]);
+  expect(
+    groups(await readFindings(join(paths.outputDir, "findings.json"))),
+  ).toEqual([["apps/api"], ["apps/web"]]);
 });
 
 test("rejects escaped component paths and output inside the enclosing worktree", async () => {
@@ -1528,7 +1554,9 @@ test.skipIf(process.platform === "win32")(
     });
     const expected = { name: "API", paths: ["apps/api"] };
     expect(planned.components[0]).toEqual(expected);
-    expect(await json(summary.planPath)).toEqual({ components: [expected] });
+    expect(await readJson(summary.planPath)).toEqual({
+      components: [expected],
+    });
     expect(run.mock.calls.map(([, options]) => options.target)).toEqual([
       [join(paths.repository, "apps/api")],
     ]);
@@ -1569,7 +1597,7 @@ test("keeps literal component paths through planning and execution", async () =>
   });
   expect(summary).toMatchObject({ completed: literals.length, failed: 0 });
   expect(observed).toEqual(literals.map((path) => [path]));
-  expect(await json(summary.planPath)).toEqual(plan);
+  expect(await readJson(summary.planPath)).toEqual(plan);
 });
 
 test("component inventory uses the shared Git runner without fsmonitor callbacks", async () => {
@@ -2141,7 +2169,7 @@ test("CLI writes a reusable component plan with safe replay options", async () =
     { environment: {}, createSecurity: throwing("unexpected scan") },
   );
   expect(result.code, result.stderr).toBe(0);
-  expect(await json(join(paths.outputDir, "components.json"))).toEqual({
+  expect(await readJson(join(paths.outputDir, "components.json"))).toEqual({
     components: [{ name: "apps/api", paths: ["apps/api"] }],
   });
   const plan = JSON.parse(result.stdout);
@@ -2162,7 +2190,7 @@ test("CLI writes a reusable component plan with safe replay options", async () =
   const next = JSON.parse(copy.stdout);
   expect(next.nextCommandNote).toBeUndefined();
   expect(next.planPath).toBe(join(destination.outputDir, "components.json"));
-  expect(await json(next.planPath)).toEqual(await json(plan.planPath));
+  expect(await readJson(next.planPath)).toEqual(await readJson(plan.planPath));
   const occupied = await cli(destination, replay);
   expect(occupied.code).toBe(2);
   expect(occupied.stderr).toContain(
@@ -2363,15 +2391,18 @@ process.exit(1);
           },
           scanOptions: { auth, mode },
         }).finally(ready.resolve);
-        const saved = await json(summary.summaryPath!);
+        const saved = await readSummary(summary.summaryPath!);
         expect(await Bun.file(receipt).exists(), JSON.stringify(saved)).toBe(
           true,
         );
-        const child = await json(receipt);
+        const child = await readJson<{
+          args: string[];
+          workerConfig: string | null;
+        }>(receipt);
         expect(saved.attemptId).toBeString();
         expect(requestMetadata(child.args)).toMatchObject({
           codex_security_parent_attempt_id: saved.attemptId,
-          codex_security_operation_id: saved.components[0].operationId,
+          codex_security_operation_id: saved.components[0]?.operationId,
         });
         expect(child).toMatchObject({
           home: join(environment.CODEX_SECURITY_STATE_DIR, "codex-home"),
@@ -2381,6 +2412,7 @@ process.exit(1);
           value: mode,
         });
         if (mode === "deep") {
+          ok(child.workerConfig !== null);
           expect(parseToml(child.workerConfig)).toMatchObject({
             worker_runtime: {
               shell_environment_policy: {
@@ -2390,9 +2422,9 @@ process.exit(1);
           });
         } else expect(child.workerConfig).toBeNull();
         expect(environment).toEqual(original);
-        expect(await json(join(environment.CODEX_HOME, "auth.json"))).toEqual(
-          storedAuthentication,
-        );
+        expect(
+          await readJson(join(environment.CODEX_HOME, "auth.json")),
+        ).toEqual(storedAuthentication);
       }),
     );
     for (const outcome of outcomes)
@@ -2497,7 +2529,7 @@ test("CLI reports a later matching failure and preserves earlier confirmed group
     },
   );
   expect(result.code).toBe(2);
-  const saved = await json(join(paths.outputDir, "findings.json"));
+  const saved = await readFindings(join(paths.outputDir, "findings.json"));
   expect(groups(saved)).toEqual([["apps/api", "apps/web"], ["shared"]]);
   expect(saved.deduplication.error).toBe(failure);
   expect(JSON.parse(result.stdout)).toMatchObject({

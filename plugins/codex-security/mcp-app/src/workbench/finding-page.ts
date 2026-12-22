@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { lstatSync } from "node:fs";
 import { backfillLegacyDetails } from "./legacy-findings";
 import type { DatabaseSync } from "node:sqlite";
@@ -6,21 +7,14 @@ import { compareCodePoints } from "../helpers/json";
 import type { FindingsDocument } from "../models";
 import { sourceForScan } from "./scan-source";
 import { databaseDecoder, readHistory } from "./database";
-import { findingSearch, severityOrder, validPage } from "./finding-index";
+import { findingSearch, severityOrder } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
 import { caseFold, optionalText, stripScanText } from "./scan-text";
-import { resolveScanId } from "./scan-thread";
+import { requireScanHistory, resolveScanId } from "./scan-thread";
 
-export type FindingPageRequest = {
+export type FindingPageRequest = lists.Fields<typeof lists.findings> & {
   scanId: string;
-  occurrenceHash?: string;
-  query?: string;
-  severity?: string;
-  status?: string;
-  sort?: string;
-  offset?: number;
-  limit?: number;
 };
 
 const fields = [
@@ -197,12 +191,13 @@ export function listFindings(path: string, request: FindingPageRequest) {
     occurrenceHash,
   } = request;
   if (
-    !validPage(request) ||
-    (severity !== undefined && !severityOrder.includes(severity)) ||
-    (sort !== undefined && !["severity_asc", "severity_desc"].includes(sort)) ||
-    (status !== undefined && !["open", "closed"].includes(status))
+    !lists.pagination.validate(request) ||
+    !lists.findings.severity.validate(severity) ||
+    !lists.findings.sort.validate(sort) ||
+    !lists.findings.status.validate(status)
   )
     throw new Error("Invalid finding page filters or pagination.");
+  requireScanHistory(path, request.scanId);
   return readHistory(path, read, async (db) => {
     // Return indexed rows even when archived details cannot be restored.
     await backfillLegacyDetails(db, request.scanId);

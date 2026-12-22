@@ -81,8 +81,18 @@ test("separate image keys keep upgrades and replays local to each image", async 
   };
   async function save(image: string, version: string) {
     const imageID = image + "-" + version;
-    const target = { imageID, manifest: "m", config: "c", layers: [] };
-    const imageSource = { type: "image", target };
+    const target = {
+      imageID,
+      manifest: "m",
+      config: "c",
+      layers: [],
+      extra: "future target metadata",
+    };
+    const imageSource = {
+      type: "image",
+      target,
+      extra: "future source metadata",
+    };
     const purl = "pkg:npm/%40example/parser@" + version;
     const artifact = { ...first.artifact, version, purl };
     const matches = [{ artifact, vulnerability }];
@@ -115,6 +125,43 @@ test("separate image keys keep upgrades and replays local to each image", async 
     ["example/main/api", 2, "1.1.0"],
     ["example/main/worker", 1, "1.0.0"],
   ]);
+});
+
+test("large report metadata stays outside individual matches", () => {
+  const metadata = "a".repeat(65_536);
+  const source = { type: "image", target: { imageID: metadata } };
+  const result = normalizeGrypeFindings({
+    matches: example.matches,
+    descriptor: { version: metadata },
+    source,
+  });
+  expect(result.report).toMatchObject({ source, grype_version: metadata });
+  expect(result.findings).toHaveLength(2);
+  for (const { evidence } of result.findings)
+    expect(JSON.stringify(evidence)).not.toContain(metadata);
+});
+
+test("separate manifests in a versioned source directory survive grouped and separate imports", async () => {
+  await using fixture = await localReportFixture("grype.json", source);
+  const paths = ["x-1.0.0.src/package-lock.json", "x-1.0.0.src/yarn.lock"];
+  const matches = paths.map((path) => ({
+    ...first,
+    artifact: {
+      name: "x",
+      version: "1.0.0",
+      purl: "pkg:npm/x@1.0.0",
+      locations: [{ path }],
+    },
+  }));
+  expect(normalizeGrypeFindings(report(...matches)).findings).toHaveLength(2);
+  for (const match of matches) {
+    await fixture.writeJson(report(match));
+    expect((await (await fixture.prepare()).import()).counts.created).toBe(1);
+  }
+  const saved = await fixture.read();
+  expect(
+    saved.map((row) => row.evidence.packages?.[0]?.manifest_path).sort(),
+  ).toEqual(paths);
 });
 
 test("grouped matches keep their original row positions and exclude suppressed results from the input count", async () => {
@@ -401,6 +448,7 @@ test("versions outside the package's own file or metadata directory keep the ful
       jar("lib/jackson-databind-2.9.10.jar", "2.9.10"),
     ],
     [jar("lib/x-1.0.jar", "2.0", "x"), jar("lib/x-2.0.jar", "2.0", "x")],
+    [jar("lib/x-1.0.jar", "1.0", "x"), jar("lib/x.jar", "1.0", "x")],
     [jar("lib/x-1.2.3.jar", "1.2", "x"), jar("lib/x-1.3.3.jar", "1.3", "x")],
     [
       jar("lib/jackson-databind-2.9.7.jar", "2.9.7", "jackson-core"),
