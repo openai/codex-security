@@ -6,6 +6,7 @@ import {
   buildFindings,
   findingsWithinScope,
   isDuplicateUnidentifiedFinding,
+  semanticIdentifier,
   validateFindingSemantics,
 } from "../artifact-scan-draft";
 import type { FindingCodeEvidence } from "../models";
@@ -51,10 +52,7 @@ function normalize(row: Fields) {
     const raw = owner[key];
     if (!nonblank(raw)) throw new Error(key + ": expected a non-empty string");
     if (slug.test(raw)) continue;
-    const value = raw
-      .toLowerCase()
-      .replace(/[^a-z0-9._/-]+/gu, "-")
-      .replace(/^[._/-]+|[._/-]+$/gu, "");
+    const value = semanticIdentifier(raw, "", "recovery");
     if (!slug.test(value))
       throw new Error(key + ": expected a stable lowercase semantic slug");
     owner[key] = value;
