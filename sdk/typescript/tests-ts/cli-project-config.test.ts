@@ -1038,7 +1038,7 @@ test.each(["standard", "deep"] as const)(
         dependencies({
           currentDirectory: input.root,
           result,
-          costUpdates: [result.cost!],
+          reportCost: true,
           onTurn,
         }),
       ),

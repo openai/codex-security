@@ -2051,7 +2051,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
             paths: [],
           },
         ],
-        costUpdates: [result.cost!],
+        reportCost: true,
         scanProgress: [
           { phase: "preflight", filesCompleted: 0, filesTotal: 1_258 },
           { phase: "discovery", filesCompleted: 3, filesTotal: 1_258 },
@@ -2209,7 +2209,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
             worker: 1,
           },
         ],
-        costUpdates: [result.cost!],
+        reportCost: true,
         scanProgress: [
           { phase: "preflight", filesCompleted: 0, filesTotal: 1_258 },
         ],
@@ -3713,7 +3713,7 @@ command="synthetic-auth"`,
       dependencies({
         result,
         workerStatuses: [status, status],
-        costUpdates: [result.cost!],
+        reportCost: true,
         onTurn: (_repo, options) => {
           options.onWarning?.("warning: token=SYNTHETIC_WARNING_VALUE");
           options.onObserverError?.(
@@ -3928,7 +3928,7 @@ command="synthetic-auth"`,
 
     const { stdout, stderr } = await launchScan(
       [".", "--verbose", "--json", "--max-cost", "0.00625"],
-      dependencies({ result, costUpdates: [result.cost!] }),
+      dependencies({ result, reportCost: true }),
     );
     expect(JSON.parse(stdout)).toEqual(result.toJSON());
     expect(stderr).toContain("Estimated cost: $0.00625–$0.014675");
@@ -3950,7 +3950,7 @@ command="synthetic-auth"`,
 
     const { stdout, stderr } = await launchScan(
       [".", "--verbose", "--json"],
-      dependencies({ result, costUpdates: [result.cost!] }),
+      dependencies({ result, reportCost: true }),
     );
     expect(JSON.parse(stdout)).toEqual(result.toJSON());
     expect(stderr).toContain("codex-security: debug: cost.updated");

@@ -11,7 +11,6 @@ import type {
   FindingsDocument,
   JsonObject,
   ScanActivity,
-  ScanCost,
   ScanManifest,
   ScanOptions,
   ScanPreflight,
@@ -22,6 +21,7 @@ import type {
   ValidationResult,
 } from "../src/index.js";
 import { CodexSecurityError, ScanResult } from "../src/index.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import type { UpdateNotice } from "../src/version.js";
 import { throwing } from "./support/errors.js";
 
@@ -252,7 +252,7 @@ export function dependencies(
     signals?: FakeSignals;
     result?: ScanResult;
     activities?: ScanActivity[];
-    costUpdates?: ScanCost[];
+    reportCost?: boolean;
     scanProgress?: ScanProgress[];
     workerStatuses?: ScanWorkerStatus[];
   } = {},
@@ -274,8 +274,16 @@ export function dependencies(
         for (const activity of options.activities ?? []) {
           runOptions.onActivity?.(activity);
         }
-        for (const cost of options.costUpdates ?? []) {
-          runOptions.onCost?.(cost);
+        if (options.reportCost && result.cost) {
+          const { usage, pricingContext } = result.turnResult;
+          const measurement = measurementFromUsage(
+            usage,
+            result.cost.model,
+            pricingContext,
+          );
+          runOptions.onMeasurement?.(measurement);
+          if (measurement.usage) runOptions.onUsage?.(measurement.usage);
+          runOptions.onCost?.(result.cost);
         }
         for (const progress of options.scanProgress ?? []) {
           runOptions.onProgress?.(progress);

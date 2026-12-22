@@ -32,7 +32,7 @@ test.each([false, true])("scan cost visibility with TTY %p", async (tty) => {
         ["scan", ".", ...costFlags, ...(tty ? [] : ["--json"])],
         dependencies({
           result,
-          costUpdates: [result.cost!],
+          reportCost: true,
         }),
       ),
     ).toBe(0);
@@ -60,7 +60,7 @@ test.each(["resume", "rerun"])(
           ["scans", command, "scan-original", ...flags],
           dependencies({
             result,
-            costUpdates: [result.cost!],
+            reportCost: true,
             onWorkbench: () => ({
               ...savedRecipe(),
               scanDir: "/tmp/scan",
@@ -119,7 +119,7 @@ test.each([
     expect(
       await stderr.run(
         ["scan", "--verbose"],
-        dependencies({ result: scan, costUpdates: [scan.cost!] }),
+        dependencies({ result: scan, reportCost: true }),
       ),
     ).toBe(0);
     const update = stderr
