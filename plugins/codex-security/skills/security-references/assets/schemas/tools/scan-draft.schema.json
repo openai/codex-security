@@ -623,6 +623,11 @@
         "excludePaths": false,
         "receiptRefs": false,
         "inventoryStrategy": false,
+        "reviewedFiles": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "In a Standard parent draft, list the repository-relative paths of in-scope files you finished reviewing in this batch."
+        },
         "surfaces": {
           "type": "array",
           "items": {

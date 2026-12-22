@@ -11,8 +11,6 @@ import {
   receiptBindings,
   selectedReceiptValue,
   requireEvidenceField,
-  recordSourceNote,
-  queryDependencySourceNotes,
 } from "./evidence.js";
 import type { FrozenDependencyAdvisory } from "./advisory.js";
 import { versionTools } from "./version-tools.js";
@@ -89,18 +87,6 @@ export async function openInvestigationGraph(
     traceScopeChanged: (paths, signal) =>
       dependencyScopeChanged(repository, revision, paths, signal),
   });
-}
-
-export function createInvestigationNotes(options: {
-  store: DependencyAttemptStore;
-  repository: string;
-  revision: string;
-  signal?: AbortSignal;
-}) {
-  return {
-    query: (raw: unknown) => queryDependencySourceNotes(options.store, raw),
-    update: (raw: unknown) => recordSourceNote(options, raw),
-  };
 }
 
 export interface InvestigationTools {
@@ -286,32 +272,28 @@ export function packetReader(
   packet: DependencyEvidenceRecord,
   signal: AbortSignal,
 ): InvestigationToolFactory {
-  const name = "read-evidence";
-  return async () => ({
-    definitions: [
-      {
-        name,
-        description:
-          "Read the original input by id and optional path. Pass next as offset to continue.",
-        inputSchema: z.toJSONSchema(pageRequest),
-      },
-    ],
-    async call(tool, raw) {
-      signal.throwIfAborted();
-      if (tool !== name) throw new Error("Unknown investigation tool: " + tool);
-      const args = pageRequest.parse(raw);
-      if (args.id !== packet.sha256)
-        throw new Error("Unknown evidence ID: " + args.id);
-      return evidencePage(packet, args);
-    },
-  });
+  return async () =>
+    toolRegistry(
+      [
+        {
+          name: "read-evidence",
+          description:
+            "Read the original input by id and optional path. Pass next as offset to continue.",
+          inputSchema: z.toJSONSchema(pageRequest),
+          run: (raw) => evidencePage(packet, pageRequest.parse(raw)),
+        },
+      ],
+      signal,
+    );
 }
 
 /** Keep long original resource responses on the host; return only the requested witness page. */
 export function evidencePage(
-  record: DependencyEvidenceRecord,
+  record: DependencyEvidenceRecord | undefined,
   args: z.infer<typeof readEvidence>,
 ) {
+  if (!record || record.sha256 !== args.id)
+    throw new Error("Unknown evidence ID: " + args.id);
   const payload: unknown = args.selection
     ? selectedReceiptValue(record, args.selection)
     : record.result;
@@ -462,7 +444,7 @@ export function createInvestigationSession(options: {
   repository: string;
   store: DependencyAttemptStore;
   revision: string;
-  advisoryDetails?: FrozenDependencyAdvisory[];
+  advisoryDetails: FrozenDependencyAdvisory[];
   signal: AbortSignal;
   productionDiscovery: boolean;
   excludedSourcePaths?: readonly string[];
@@ -470,13 +452,13 @@ export function createInvestigationSession(options: {
   evidenceSources: boolean;
   queue: ReturnType<typeof createPremiseQueue>;
   records: ReadonlyMap<string, DependencyEvidenceRecord>;
-  failureRecords?: ReadonlyMap<string, DependencyEvidenceRecord>;
+  failureRecords: ReadonlyMap<string, DependencyEvidenceRecord>;
   record: (r: DependencyEvidenceRecord) => void;
   onSearch: (value: DependencySearch) => void;
   assertWritable: () => void;
 }) {
-  const { queue, records } = options;
-  const sourceWork = createDependencySourceWorkTools();
+  const { queue, records, failureRecords } = options;
+  const sourceWork = createDependencySourceWorkTools(options);
   let graph: Promise<Graph> | undefined;
   function openGraph() {
     return (graph ??= openInvestigationGraph(options, options.evidenceSources, {
@@ -485,17 +467,11 @@ export function createInvestigationSession(options: {
       excludedSourcePaths: options.excludedSourcePaths,
     }));
   }
-  const sourceNotes = createInvestigationNotes(options);
   const remember: RememberReceipt = (tool, args, result) => {
     const record = localReceipt(tool, args, result);
     options.record(record);
     return record.sha256;
   };
-  function resolveRecord(id: string) {
-    const record = records.get(id) ?? options.failureRecords?.get(id);
-    if (!record) throw new Error("Unknown evidence ID: " + id);
-    return record;
-  }
   const readers = (
     readOnly: boolean,
     packet?: DependencyEvidenceRecord,
@@ -509,15 +485,16 @@ export function createInvestigationSession(options: {
         const args = readEvidence.parse(raw);
         if (args.id)
           return evidencePage(
-            args.id === packet?.sha256 ? packet : resolveRecord(args.id),
+            args.id === packet?.sha256
+              ? packet
+              : (records.get(args.id) ?? failureRecords.get(args.id)),
             args,
           );
         const { server, tool, offset = 0 } = args;
         const page: ReturnType<typeof receiptMetadata>[] = [];
         const pageLength = 40;
         let count = 0;
-        for (const ledger of [records, options.failureRecords]) {
-          if (!ledger) continue;
+        for (const ledger of [records, failureRecords]) {
           for (const r of ledger.values()) {
             if ((server && r.server !== server) || (tool && r.tool !== tool))
               continue;
@@ -568,7 +545,7 @@ export function createInvestigationSession(options: {
           name,
           description,
           inputSchema: z.toJSONSchema(schema),
-          run: (raw) => run(raw, options.advisoryDetails ?? []),
+          run: (raw) => run(raw, options.advisoryDetails),
         });
       }
       if (!readOnly) {
@@ -596,7 +573,7 @@ export function createInvestigationSession(options: {
           ...auditTools(graphTools, options.onSearch, remember),
         );
       }
-      const exposed = sourceWork.withGraphTools(tools, readOnly, sourceNotes);
+      const exposed = sourceWork.withGraphTools(tools, readOnly);
       return toolRegistry(
         exposed,
         options.signal,

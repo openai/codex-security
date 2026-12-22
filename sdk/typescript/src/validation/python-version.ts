@@ -129,7 +129,8 @@ export function pythonRangeMatches(version: string, range: string) {
   const candidate = parse(version);
   if (!candidate) return;
   let result: boolean | undefined = true;
-  for (const term of range.split(",")) {
+  // Python dependency specifiers permit one trailing comma.
+  for (const term of range.replace(/,\s*$/u, "").split(",")) {
     const match = /^\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*$/u.exec(term);
     const bound = match && parse(match[2]!);
     const included = bound ? matches(candidate, match[1]!, bound) : undefined;

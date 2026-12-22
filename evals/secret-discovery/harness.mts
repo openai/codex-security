@@ -14,6 +14,7 @@ import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   bundledCodexSdkEnvironment,
   deepScanPermissionProfileFallbackError,
+  environmentEntry,
   executablePathForSpawn,
   inlineToml,
   preflightDeepScanWorkerPermissionProfile,
@@ -306,13 +307,15 @@ export async function preflightEval(
   };
 }
 
-function environmentEntry(environment: NodeJS.ProcessEnv, requested: string) {
-  const exact = environment[requested];
-  if (exact !== undefined || process.platform !== "win32") return exact;
-  // Plain snapshots need the same case-insensitive lookup as Windows process.env.
-  return Object.entries(environment).find(
-    ([name]) => name.toUpperCase() === requested,
-  )?.[1];
+export function abortOnProfileFallback(
+  event: ThreadEvent,
+  controller: AbortController,
+) {
+  const item = event.type === "item.completed" ? event.item : event;
+  if (item.type !== "error") return;
+  const error = deepScanPermissionProfileFallbackError(item.message);
+  if (error) controller.abort(error);
+  return error;
 }
 
 export async function runStructuredTurn(
@@ -346,17 +349,7 @@ export async function runStructuredTurn(
   let streamError;
   try {
     for await (const event of events) {
-      const warning =
-        event.type === "error"
-          ? event.message
-          : event.type === "item.completed" && event.item.type === "error"
-            ? event.item.message
-            : undefined;
-      const fallback = deepScanPermissionProfileFallbackError(warning);
-      if (fallback && !failure) {
-        failure = fallback;
-        controller.abort(fallback);
-      }
+      failure ??= abortOnProfileFallback(event, controller);
       // Drain the aborted SDK stream so its child exits before state cleanup.
       if (failure) continue;
       if (

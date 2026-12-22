@@ -14,7 +14,9 @@ export const executor = await importModule({
   stdin: {
     // Expose internal worker checks only to the test fixtures.
     contents: `${await readFile(executorSource, "utf8")}
-export { snapshotWorkerEnvironment, appendItemDiagnostic, bindCodexExecutable, verifyBoundCodexExecutable, codexExecutableDigest };
+export { workerPermissionProfile, snapshotWorkerEnvironment, appendItemDiagnostic, bindCodexExecutable, verifyBoundCodexExecutable, codexExecutableDigest };
+export { prepareCliDeepScanSession, withPreflightClient, DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID } from "./permission-profile-preflight.js";
+export { CODEX_SANDBOX_STATE_META_CAPABILITY, resolveDeepWorkerParentSandbox } from "./parent-sandbox.js";
 export { parseDeepScan } from "./response.js";`,
     loader: "ts",
     resolveDir: path.dirname(fileURLToPath(executorSource)),

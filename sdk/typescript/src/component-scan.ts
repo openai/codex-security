@@ -6,13 +6,13 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import {
   CodexSecurity,
   DEFAULT_DEPENDENCIES,
-  scanCodexHome,
   scanHelperEnvironment,
   type CodexSecuritySurface,
   type ScanAuthentication,
   type ScanLifecycle,
   type ScanOptions,
 } from "./api.js";
+import { configuredCodexHome } from "./auth.js";
 import {
   normalizeComponentPlan,
   planComponents,
@@ -553,7 +553,7 @@ async function matchingEnvironment(options: MatchingOptions) {
     const source = environment ?? process.env;
     const configuration = await mergedCodexConfig(
       options.config ?? {},
-      scanCodexHome(source),
+      configuredCodexHome(source),
     );
     environment = scanHelperEnvironment(source, auth, configuration);
   }

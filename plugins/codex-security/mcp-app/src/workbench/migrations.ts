@@ -16,7 +16,7 @@ import {
 import { tableColumns } from "./sqlite-rows.ts";
 import { completionKey } from "./scan-summary.ts";
 
-const repairHistory = JSON.stringify(history);
+const repairHistory = JSON.stringify(history, ["version", "name"]);
 
 export interface Migration {
   version: number;
@@ -29,6 +29,7 @@ export interface Migration {
 export const migrations: readonly Migration[] = history.filter(
   ({ version }) =>
     version <= 72 ||
+    version === 78 ||
     (version >= 81 && version <= 87) ||
     version === 89 ||
     version === 90 ||
@@ -70,7 +71,7 @@ function normalizeHistory(database: DatabaseSync): void {
       .prepare(query.join("\n"))
       .all({ ":history": repairHistory })) {
       if (operation === "error") throw new Error(String(value));
-      if (operation === "additive") repairSchema(database, Number(value));
+      if (operation === "repair") repairSchema(database, Number(value));
       else if (operation === "column") addColumn(database, String(value));
       else if (operation === "timestamp")
         database.prepare(String(value)).run(new Date().toISOString());

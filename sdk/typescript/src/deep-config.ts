@@ -1,6 +1,6 @@
 import { nodeErrorCode } from "./record.js";
 import { lstat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
 import { isTomlTable, writeCodexConfig, type JsonObject } from "./config.js";
 import { readUtf8File } from "./utf8.js";
@@ -148,43 +148,26 @@ interface WorkerRuntime {
 export async function writeDeepScanConfig(
   destination: string,
   resolved: ResolvedDeepScanConfig,
-  workerRuntime?: WorkerRuntime,
+  { config, environment, nativeProfile }: WorkerRuntime,
 ): Promise<void> {
   const [source, target] = await Promise.all([
     canonicalConfigPath(resolved.source),
     runtimeConfigPath(destination),
   ]);
-  const ambient = source === target;
-  const fields = DEEP_SCAN_SETTINGS.filter(
-    ([name]) => !ambient || resolved.sources[name] === "override",
-  );
-  if (fields.length === 0) return;
-  const document = ambient
-    ? await readDeepScanDocument(destination)
-    : resolved.document;
-  // A complete snapshot replaces the Deep table. Partial ambient writes preserve other keys.
+  if (relative(source, target) === "")
+    throw new CodexSecurityError(
+      "Deep Scan worker settings must be separate from the user's configuration.",
+    );
   await writeCodexConfig(destination, {
-    ...document,
-    ...(workerRuntime && {
-      worker_runtime: {
-        ...workerRuntime.config,
-        ...(workerRuntime.environment && {
-          environment: workerRuntime.environment,
-        }),
-        ...(workerRuntime.nativeProfile && {
-          native_profile: workerRuntime.nativeProfile,
-        }),
-      },
-    }),
-    deep_scan: {
-      ...(fields.length < DEEP_SCAN_SETTINGS.length &&
-      isTomlTable(document["deep_scan"])
-        ? document["deep_scan"]
-        : {}),
-      ...Object.fromEntries(
-        fields.map(([name, key]) => [key, resolved.settings[name]]),
-      ),
+    ...resolved.document,
+    worker_runtime: {
+      ...config,
+      ...(environment && { environment }),
+      ...(nativeProfile && { native_profile: nativeProfile }),
     },
+    deep_scan: Object.fromEntries(
+      DEEP_SCAN_SETTINGS.map(([name, key]) => [key, resolved.settings[name]]),
+    ),
   });
 }
 
