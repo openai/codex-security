@@ -163,8 +163,10 @@ test(
         await compare({ query: "レポート".normalize(typed) }, ["b"]);
       }
     }
-    // An unaccented query still does not match an accented character.
-    await compare({ query: "resume" }, []);
+    // A query ending at the base letter must not split a decomposed accent.
+    setTitle.run("Café".normalize("NFD"));
+    await compare({ query: "cafe" }, []);
+    await compare({ query: "CAFÉ" }, ["c"]);
     await compare({ severity: "high", status: "open" }, ["c"]);
     await compare({ occurrenceHash: hash("sha256", "b"), status: "closed" }, [
       "b",

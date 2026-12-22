@@ -48,7 +48,7 @@ async function history(t: TestContext, shared: boolean | "all" = false) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, "workbench.sqlite3");
   const db = open(t, path);
-  const targets = ["needle-first", "needle-second", "unrelated"].map((name) =>
+  const targets = ["needle-first", "needle-early", "unrelated"].map((name) =>
     join(root, name),
   );
   function target(id: string, path: string) {
@@ -176,10 +176,13 @@ test("scan, repository and finding search, status and target filters precede pag
       const all = await query();
       assert.deepEqual(Object.keys(all), [key]);
       assert.equal(all[key].length, 3);
-      const sorted = await query({ sort: "name_desc", limit: 1, offset: 1 });
+      const sorted = await query({ sort: "name_desc", limit: 2 });
       assert.equal(sorted.nextOffset, 2);
       assert.equal(sorted.total, 3);
-      assert.equal(sorted[key][0].targetId, "target1");
+      assert.deepEqual(
+        sorted[key].map((row: { targetId: string }) => row.targetId),
+        ["target2", "target0"],
+      );
     }
   }
   assert.deepEqual((await findings({ severity: "low" })).findings, []);

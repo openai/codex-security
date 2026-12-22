@@ -4,6 +4,7 @@ import { readFile, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { mergeSavedResults } from "./support/saved-results.ts";
+import { fixture } from "./scan-draft-recovery-fixture.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
@@ -34,9 +35,7 @@ function mergeFor(
 
 for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
   test(`projected findings keep their registered worker and review authority (${state})`, async (t) => {
-    const {
-      recovered: { root, context },
-    } = await recoveryPair(t, "deep");
+    const { root, context } = await fixture(t, "deep");
     const dir = join(
       root,
       "artifacts/deep_discovery/workers/discovery-1/output",
@@ -82,9 +81,7 @@ for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
   });
 
 test("registered files exclude descendant reports before merging reductions and assigning review dispositions", async (t) => {
-  const {
-    recovered: { root, context },
-  } = await recoveryPair(t, "deep");
+  const { root, context } = await fixture(t, "deep");
   const dir = join(root, "artifacts/deep_discovery/workers/discovery-1/output");
   const retained = finding("Registered file", {
     locations: [{ path: "src", startLine: 1 }],
@@ -155,8 +152,7 @@ test("registered files exclude descendant reports before merging reductions and 
 
 for (const archived of [false, true]) {
   test(`a frozen reduction retains the latest numbered ${archived ? "archived" : "committed"} iteration`, async (t) => {
-    const { recovered } = await recoveryPair(t, "deep");
-    const { root, context } = recovered;
+    const { root, context } = await fixture(t, "deep");
     const workers: Record<string, unknown>[] = [];
     const checkpoint = (dir: string, data: string | Buffer) =>
       join(dir, "checkpoints", hash("sha256", data) + ".json");
@@ -304,7 +300,7 @@ test("only newer parent rejections for the same worker attempt close pending wor
       [400, 1],
       [400, true],
     ] as const) {
-      const { root, context } = (await recoveryPair(t, "deep")).recovered;
+      const { root, context } = await fixture(t, "deep");
       const scanId = context.scanId;
       const dir = join(root, "workers/one");
       const worker = savedWorker(dir, "one", "succeeded");
