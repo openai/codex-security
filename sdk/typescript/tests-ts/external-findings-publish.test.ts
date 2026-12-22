@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import {
   row as tenableFinding,
   selection as tenableSelection,
@@ -171,7 +172,7 @@ function selectedRows(
 test.each(["local", "cloud"] as const)(
   "checks raw numbers before capturing normalized evidence and reports on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const capture = (metric: unknown, inReport = false) => {
       const data = selectedRows(localFinding());
       if (inReport) data.report = { metric };
@@ -189,6 +190,8 @@ test.each(["local", "cloud"] as const)(
     expect(capture(raw("12.50E-1")).findings[0]?.evidence.source_data).toEqual({
       metric: 1.25,
     });
+    const ordinary = { rawJSON: "1e400" };
+    expect(capture(ordinary, true).report).toEqual({ metric: ordinary });
     expect(capture(1e-7, true).report).toEqual({ metric: 1e-7 });
     expect(capture(raw('"1.0000000000000001"'), true).report).toEqual({
       metric: "1.0000000000000001",
@@ -3851,18 +3854,35 @@ test("canceling before acquiring a new publication lock reports no saved work", 
   ).toEqual([]);
 });
 
-test("a saved severity string cannot admit findings by substring", async () => {
+test("rejects malformed saved metadata before preview and again before upload", async () => {
   const f = await fixture();
-  await f.loseResponse(await f.prepareFile());
-  const path = await f.pendingPath();
-  const bytes = JSON.stringify({
-    ...JSON.parse(await readFile(path, "utf8")),
-    repositorySeverities: "not-high",
-  });
-  await writeFile(path, bytes);
-  await expect(f.prepareFile()).rejects.toThrow("Saved repository severities");
-  expect(await readFile(path, "utf8")).toBe(bytes);
+  const path = await f.loseResponse(await f.prepareFile());
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  const retry = await f.prepareFile();
+  for (const invalid of [
+    { approvedRepositoryPlatform: "github" },
+    { approvedRepositoryUrl: 17 },
+    { trivyRepositoryUrl: [] },
+    { inspectorProjectMapRequired: false },
+    { semgrepPartialScopeDigest: {} },
+    { receipts: null },
+    { receipts: {} },
+    { repositorySeverities: "not-high" },
+  ]) {
+    const message =
+      "repositorySeverities" in invalid
+        ? "Saved repository severities"
+        : "Saved publication metadata";
+    const bytes = JSON.stringify({ ...saved, ...invalid });
+    await writeFile(path, bytes);
+    await expect(f.prepareFile()).rejects.toThrow(message);
+    await expect(retry.publish()).rejects.toThrow(message);
+    expect(await readFile(path, "utf8")).toBe(bytes);
+  }
   expect(f.posts).toHaveLength(1);
+  await writeFile(path, JSON.stringify(saved));
+  expect((await retry.publish()).status).toBe("complete");
+  expect(f.posts[1]).toBe(f.posts[0]);
 });
 
 test("lock cancellation does not report a saved receipt for another request", async () => {

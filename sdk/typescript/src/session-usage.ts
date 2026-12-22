@@ -29,11 +29,11 @@ import {
   scanProgressUpdatesFromText,
   type ScanProgress,
 } from "./worker-progress.js";
-import {
-  type SessionProgress,
-  type ProgressItem,
-  type SessionCompletion,
-  type OrderedProgress,
+import type {
+  SessionProgress,
+  ProgressItem,
+  SessionCompletion,
+  OrderedProgress,
 } from "./progress-order.js";
 
 export interface ScanAccountRateLimitWindow {

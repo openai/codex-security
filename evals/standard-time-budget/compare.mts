@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isValidAttempt, validateExperiment } from "./experiment.mts";
-import type { RunRecord, Variant } from "./experiment.mts";
+import type { SummaryRecord, Variant } from "./experiment.mts";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 import { summarizeExperiment } from "./summary.mts";
@@ -35,8 +35,9 @@ function load(directory: string) {
     return byId;
   }
 
-  const runs: RunRecord[] = read("runs.json");
-  for (const run of runs) {
+  const attempts: unknown = read("runs.json");
+  assert(Array.isArray(attempts), "Expected attempts in runs.json");
+  const runs = attempts.map((run: unknown): SummaryRecord => {
     assert(isValidAttempt(run, config.pairs), "Invalid attempt in runs.json");
     const budget = run.variant === "baseline" ? null : config.budgetMinutes;
     assert(
@@ -45,14 +46,30 @@ function load(directory: string) {
           run.advisoryBudgetMinutes === budget),
       `Attempt settings differ from experiment.json: ${run.pair}/${run.variant}`,
     );
+    const { pair, variant, usage, elapsedMs = null } = run;
+    assert(
+      elapsedMs === null ||
+        (typeof elapsedMs === "number" &&
+          Number.isFinite(elapsedMs) &&
+          elapsedMs >= 0),
+      `Invalid elapsedMs for ${pair}/${variant}`,
+    );
+    const metadata = { pair, variant, usage, elapsedMs };
+    const regrade = () =>
+      gradeResult(read(`pair-${pair}-${variant}/result.json`), fixture);
     if (run.status === "failed") {
+      assert(typeof run.error === "string", "Missing attempt error");
       // Delivery counts the same regraded corpus even when no report survived.
-      run.expectedCount = fixture.positives.length;
-      if (!run.report) continue;
+      return {
+        ...metadata,
+        status: "failed",
+        expectedCount: fixture.positives.length,
+        error: run.error,
+        report: run.report ? regrade() : undefined,
+      };
     }
-    const result = read(`pair-${run.pair}-${run.variant}/result.json`);
-    run.report = gradeResult(result, fixture);
-  }
+    return { ...metadata, status: "completed", report: regrade() };
+  });
   return {
     settings: {
       ...config,
