@@ -151,15 +151,23 @@ function sameTarget(first: Selection, second: Selection) {
 
 // Recheck the checkout after waiting for writers. Never hold the write
 // lock while hashing or wait on it after the final snapshot.
+export async function inspectAfterWriters<T>(
+  db: DatabaseSync,
+  inspect: () => Promise<T>,
+) {
+  transaction(db, "BEGIN IMMEDIATE", () => {});
+  const current = await inspect();
+  db.exec("PRAGMA busy_timeout=0");
+  return current;
+}
+
 export async function recheckScanTarget<T extends Selection>(
   db: DatabaseSync,
   selected: T,
   inspect: () => Promise<T>,
 ) {
-  transaction(db, "BEGIN IMMEDIATE", () => {});
-  const current = await inspect();
+  const current = await inspectAfterWriters(db, inspect);
   if (!sameTarget(selected, current)) throw new Error(targetChanged);
-  db.exec("PRAGMA busy_timeout=0");
   return current;
 }
 

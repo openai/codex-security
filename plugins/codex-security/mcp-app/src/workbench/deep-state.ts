@@ -33,6 +33,7 @@ import {
 } from "./deep-manifest";
 import { deadlineReached, finish, finishDeepScan } from "./deep-finish";
 import { launch, launchDeepScan } from "./deep-launch";
+import { inspectAfterWriters, retryScanStart } from "./scan-start";
 import { begin, beginRegistered, verifyRecoveryCheckout } from "./deep-begin";
 import {
   iteration,
@@ -457,16 +458,18 @@ export async function deepScanCommand(
             mutation(request),
           );
         let result = execute();
-        if (result === "verify") {
-          // An observer may have joined before the Git checkout was replaced.
-          verifyCheckout = await verifyRecoveryCheckout(
-            db,
-            scanId,
-            decode,
-            command === "claim-deep-scan-coordinator",
-          );
-          result = execute();
-        }
+        if (result === "verify")
+          result = await retryScanStart(db, async () => {
+            verifyCheckout = await inspectAfterWriters(db, () =>
+              verifyRecoveryCheckout(
+                db,
+                scanId,
+                decode,
+                command === "claim-deep-scan-coordinator",
+              ),
+            );
+            return execute();
+          });
         return typeof result === "function" ? await result() : result;
       } finally {
         // Publication may fail after committing the terminal row. The lock

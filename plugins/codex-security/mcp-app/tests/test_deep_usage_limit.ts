@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { importPluginSource } from "./import-module.ts";
 import {
@@ -367,6 +368,39 @@ gitTest("resume and takeover verify the saved checkout volume", async (f) => {
   assert.equal(adopted.coordinatorDisposition, "adopted");
   assert.equal(adopted.workbenchDatabasePath, db.location());
 });
+
+test(
+  "a busy writer forces resume to recheck the checkout",
+  { skip: !existsSync(gitPath) },
+  async (t) => {
+    const f = await createRepositoryHistory(t);
+    const { db, start, pause } = await launch(f);
+    await pause();
+    const { exec } = DatabaseSync.prototype;
+    const hook = t.mock.method(
+      DatabaseSync.prototype,
+      "exec",
+      function (this: DatabaseSync, sql: string) {
+        if (
+          sql !== "BEGIN IMMEDIATE" ||
+          this.prepare("PRAGMA busy_timeout").get()!.timeout !== 0
+        )
+          return exec.call(this, sql);
+        hook.mock.restore();
+        // Another writer acquired the lock during snapshot verification.
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          exec.call(this, sql);
+        } finally {
+          f.commit("--allow-empty", "-qm", "new revision");
+          db.exec("COMMIT");
+        }
+      },
+    );
+    await assert.rejects(start(2), /revision or contents changed/);
+    assert.equal((await start()).deepScan.resumeAvailable, true);
+  },
+);
 
 gitTest(
   "an observer cannot take over a resumed scan after its Git directory is replaced",
