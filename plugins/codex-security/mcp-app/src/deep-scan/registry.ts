@@ -2,11 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DeepScanCoordinator } from "./coordinator.js";
 import type { CoordinatorOptions } from "./coordinator.js";
 import { isTransientPersistenceError } from "./store.js";
-import type {
-  CodexWorkerExecutor,
-  DeepScanCoordinatorClaim,
-  DeepScanRunState,
-} from "./types.js";
+import type { DeepScanCoordinatorClaim, DeepScanRunState } from "./types.js";
 
 const COORDINATOR_LEASE_MS = 30_000;
 const COORDINATOR_POLL_MS = 1_000;
@@ -17,28 +13,22 @@ export {
 } from "./coordinator.js";
 
 // Construct native workers only after the claim determines which settings apply.
+type Executor = CoordinatorOptions["executor"];
 type RegistryOptions = Omit<CoordinatorOptions, "executor"> & {
   executor:
-    | CodexWorkerExecutor
-    | ((settings: CoordinatorOptions["modelSettings"]) => CodexWorkerExecutor);
+    Executor | ((settings: CoordinatorOptions["modelSettings"]) => Executor);
 };
 
 /** Owns the live coordinators in this MCP server process. */
 export class DeepScanCoordinatorRegistry {
-  // Only the current owner has a scan ID. Keep replaced coordinators and
-  // observers reachable by shutdown until their workers finish cleanup.
-  private readonly live = new Map<DeepScanCoordinator, string | undefined>();
+  private readonly coordinators = new Map<string, DeepScanCoordinator>();
+  private readonly observers = new Set<DeepScanCoordinator>();
   private closed = false;
 
   get(scan: string | DeepScanRunState): DeepScanCoordinator | undefined {
-    const id = typeof scan === "string" ? scan : scan.scanId;
-    for (const [coordinator, owner] of this.live)
-      if (
-        owner === id &&
-        (typeof scan === "string" ||
-          coordinator.generation === scan.coordinatorGeneration)
-      )
-        return coordinator;
+    if (typeof scan === "string") return this.coordinators.get(scan);
+    const owner = this.coordinators.get(scan.scanId);
+    return owner?.generation === scan.coordinatorGeneration ? owner : undefined;
   }
 
   start(
@@ -65,7 +55,8 @@ export class DeepScanCoordinatorRegistry {
       modelSettings,
       executor,
       observeReplacement: (run, signal) => {
-        this.live.set(coordinator, undefined);
+        removeCoordinator();
+        this.observers.add(coordinator);
         return new DeepScanRemoteCoordinator({
           run,
           registry: this,
@@ -73,10 +64,16 @@ export class DeepScanCoordinatorRegistry {
         }).wait(signal);
       },
     });
-    if (owner) this.live.set(owner, undefined);
-    this.live.set(coordinator, run.scanId);
-    const settled = () => this.live.delete(coordinator);
-    void coordinator.settled().then(settled, settled);
+    // Shutdown must reach superseded workers until cleanup settles.
+    if (owner) this.observers.add(owner);
+    this.coordinators.set(run.scanId, coordinator);
+    const removeCoordinator = (): void => {
+      if (this.coordinators.get(run.scanId) === coordinator) {
+        this.coordinators.delete(run.scanId);
+      }
+      this.observers.delete(coordinator);
+    };
+    void coordinator.settled().then(removeCoordinator, removeCoordinator);
     options.onStart?.(coordinator);
     coordinator.start();
     return coordinator;
@@ -84,7 +81,9 @@ export class DeepScanCoordinatorRegistry {
 
   shutdown(reason: string): void {
     this.closed = true;
-    for (const coordinator of this.live.keys()) coordinator.cancel(reason);
+    for (const coordinator of this.coordinators.values())
+      coordinator.cancel(reason);
+    for (const coordinator of this.observers) coordinator.cancel(reason);
   }
 }
 
@@ -181,11 +180,7 @@ export async function startOrJoinDeepScanCoordinator(
   });
   if (!claim.acquired) {
     return {
-      coordinator: new DeepScanRemoteCoordinator({
-        run: claim.run,
-        registry: input.registry,
-        options: input.options,
-      }),
+      coordinator: new DeepScanRemoteCoordinator({ ...input, run: claim.run }),
       joined: true,
     };
   }
