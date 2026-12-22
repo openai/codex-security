@@ -33,6 +33,11 @@ import {
   type DependencyAgentRequest,
   type DependencyCliContext,
 } from "./validation/cli.js";
+import {
+  createDependencyEvidenceCapture,
+  investigationServer,
+  selectDependencyEvidenceServers,
+} from "./validation/evidence-sources.js";
 import { investigationOptions } from "./validation/options.js";
 import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
 import { investigationSkill } from "./validation/instructions.js";
@@ -12455,6 +12460,7 @@ type InvestigationLaunch = {
   settings: Awaited<ReturnType<typeof investigationSettings>>;
   command: "validate" | "exploitability";
   project?: ProjectConfigSource;
+  evidenceServers?: JsonObject;
   auth: ScanAuthMode;
 };
 
@@ -12613,26 +12619,25 @@ async function executeDependencyAgent(
     request.readOnly ? undefined : request.directory,
     deny,
   );
-  const evidence = request.onEvidence
-    ? await import("./validation/evidence-sources.js")
-    : undefined;
-  const servers = evidence
-    ? evidence.selectDependencyEvidenceServers(
-        projectValidation(project?.input)?.evidence_sources ?? [],
-        project?.input.codex?.["mcp_servers"],
-      )
-    : {};
-  const captureEvidence = evidence?.createDependencyEvidenceCapture(
-    servers,
-    request.onEvidenceFailure,
-  );
+  const validation = projectValidation(project?.input);
+  const repository = !validation?.analyzers || validation.analyzers.repository;
+  const { onEvidence, onEvidenceFailure } = request;
+  // Stacks can launch first. Only coordinators get a copy to add their own tools.
+  if (onEvidence || (request.stackTarget && repository))
+    launch.evidenceServers ??= selectDependencyEvidenceServers(
+      validation?.evidence_sources ?? [],
+      projectCodex["mcp_servers"],
+    );
+  const servers: JsonObject = onEvidence ? { ...launch.evidenceServers } : {};
+  const captureEvidence =
+    onEvidence && createDependencyEvidenceCapture(servers, onEvidenceFailure);
   const linked =
-    request.coordinator && request.onEvidence && Object.keys(servers).length
+    request.coordinator && onEvidence && Object.keys(servers).length
       ? (
           await import("./validation/linked-resources.js")
         ).createDependencyLinkedResourceCapture({
           servers: { ...servers },
-          onEvidence: request.onEvidence,
+          onEvidence,
           onDiagnostic: (message) => {
             request.onEvidenceDiagnostic?.(message);
             stderr.write(message + "\n");
@@ -12645,7 +12650,7 @@ async function executeDependencyAgent(
           async item(event, read, invocation) {
             const origin = captureEvidence?.(event);
             if (!origin) return;
-            request.onEvidence?.(origin);
+            onEvidence?.(origin);
             await linked?.(origin, read, invocation);
           },
           usage: request.onUsage,
@@ -12671,12 +12676,6 @@ async function executeDependencyAgent(
         }
       : undefined;
   if (toolsUrl) {
-    const { investigationServer } =
-      await import("./validation/evidence-sources.js");
-    if (Object.hasOwn(servers, investigationServer))
-      throw new ConfigurationError(
-        "The project MCP server name conflicts with the built-in investigation tools.",
-      );
     // This endpoint is created and authenticated by this process. Its tools are
     // the CLI's own investigation operations, including writes to the temporary ledger.
     servers[investigationServer] = {
