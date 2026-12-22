@@ -1262,12 +1262,15 @@ can continue to select the input that way. The input must be a
 regular file with no symlinks or directory junctions in its path.
 
 Input rows may share a finding ID. Each occurrence ID (`occurrence_id` in CSV,
-`occurrenceId` in JSON) must be unique within the file.
+`occurrenceId` in JSON) must be unique within the file. JSON keys must also
+be unique within each object, including escaped spellings of the same key.
 
 Import creates a completed scan in local history and retains the file under
 `artifacts/import/`. Each saved row gets its own finding and occurrence IDs.
-The original IDs remain in `extensions.import`. Referenced writeup paths are
-metadata only.
+The original IDs remain in `extensions.import`. SARIF exports include the
+original JSON rule ID in each result's `properties.sourceRuleId`. The stored
+rule ID and fingerprints stay unchanged. CSV has no source rule ID.
+Referenced writeup paths are metadata only.
 
 Import runs no security analysis and needs no model calls or authentication.
 `--dry-run` validates without saving. `--output-dir` and `--archive-existing`
