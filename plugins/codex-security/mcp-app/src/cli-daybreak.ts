@@ -57,10 +57,12 @@ async function findModel(
   model: string,
   includeHidden: boolean,
 ) {
-  const models = listEntries(request, "model/list", { includeHidden });
-  for await (const entry of models) {
+  for await (const entry of listEntries(request, "model/list", {
+    includeHidden,
+  })) {
     if (entry["model"] === model) return entry;
   }
+  return undefined;
 }
 
 export async function modelCyberAccessPrograms(

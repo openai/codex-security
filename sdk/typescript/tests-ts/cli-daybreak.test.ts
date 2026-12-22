@@ -61,20 +61,22 @@ function catalog(
 
 test("stops at the selected hidden model and prefers Blue on a later page", async () => {
   const requests: JsonObject[] = [];
-  const pages = [
-    { ...catalog(["daybreakRed"], "other-model"), nextCursor: "next-page" },
-    {
-      ...catalog(["standard", "daybreakRed", "daybreakBlue"]),
-      nextCursor: "unused",
-    },
-  ];
   const program = await select(
     withFeatures(async (method, params): Promise<JsonObject> => {
       if (method === "account/read" && params["refreshToken"] === false)
         return { account: { type: "apiKey" } };
-      if (method !== "model/list") return { data: [] };
+      if (method !== "model/list" || !params["includeHidden"])
+        return { data: [] };
       requests.push(params);
-      return pages.shift() ?? { data: [] };
+      if (params["cursor"] === "next-page")
+        return {
+          ...catalog(["standard", "daybreakRed", "daybreakBlue"]),
+          nextCursor: "unused",
+        };
+      return {
+        ...catalog(["daybreakRed"], "other-model"),
+        nextCursor: "next-page",
+      };
     }),
     { daybreak: true, features: { cli_daybreak: false } },
   );
