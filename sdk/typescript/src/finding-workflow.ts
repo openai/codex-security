@@ -176,19 +176,25 @@ export class FindingWorkflow {
         options.knowledgeBaseSnapshot ||
         telemetryContext) &&
       (await this.get())?.scanRequestDigest;
-    const matchesLegacy =
-      saved &&
-      ([config, current].some(
-        (config) => saved === workflowDigest({ config, options: request }),
-      ) ||
+    const matchesLegacy = (options: ScanOptions) => {
+      const context = options.telemetryContext;
+      return (
+        (pythonPath !== undefined &&
+          saved === workflowDigest({ config, options })) ||
+        (context && saved === workflowDigest({ config: current, options })) ||
         (options.knowledgeBaseSnapshot &&
-          saved ===
-            scanRequestDigest(config, options, undefined, telemetryContext)));
+          saved === scanRequestDigest(config, options, undefined, context))
+      );
+    };
+    // A retry can add telemetry to a request that originally had none.
+    if (
+      saved &&
+      (matchesLegacy(inputs) || (telemetryContext && matchesLegacy(request)))
+    )
+      return this.bind({ repositoryPath, scanRequestDigest: saved });
     return this.bind({
       repositoryPath,
-      scanRequestDigest: matchesLegacy
-        ? saved
-        : workflowDigest({ config: current, options: inputs }),
+      scanRequestDigest: workflowDigest({ config: current, options: inputs }),
     });
   }
 
