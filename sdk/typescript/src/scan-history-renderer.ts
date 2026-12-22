@@ -488,7 +488,7 @@ export function renderScanHistory(
       );
       field("CONFIGURATION", settings.join(separator));
     }
-    const { filesTotal, closedRows, worklistRows } =
+    const { filesTotal, filesReviewed, closedRows, worklistRows } =
       result.progress.coverage ?? {};
     if (status === "complete") {
       if (filesTotal != null) {
@@ -532,6 +532,8 @@ export function renderScanHistory(
       if (filesTotal != null) parts.push(quantity(filesTotal, "file"));
       if (parts.length) field("REVIEW", parts.join(separator));
     }
+    if (typeof filesReviewed === "number" && filesReviewed > 0)
+      field("FILES REVIEWED", `${filesReviewed} (recorded paths only)`);
     if (recipe?.knowledgeBasePaths?.length)
       field(
         "KNOWLEDGE BASE",

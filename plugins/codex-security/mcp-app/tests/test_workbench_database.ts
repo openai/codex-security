@@ -987,7 +987,10 @@ test("recorded additive migrations restore missing columns and configured error 
   for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61])
     database
       .prepare("INSERT INTO schema_migrations VALUES (?, ?, 'original')")
-      .run(version, workbenchMigrations[version - 1].name);
+      .run(
+        version,
+        workbenchMigrations.find((item) => item.version === version)!.name,
+      );
   applyMigrations(database);
   assertRow(database, "scans", {
     launch_surface: null,
@@ -1706,3 +1709,58 @@ test("database-info upgrades a linked repository's stored43 history without losi
     upgraded.close();
   }
 });
+
+for (const preview of ["original", "reopened", "missing table"]) {
+  test(`imports explicit Standard reviews from the ${preview} preview`, async (t) => {
+    const directory = await temporary.create("standard-review-upgrade-");
+    const path = join(directory, "workbench.sqlite3");
+    const old = new DatabaseSync(path);
+    applyMigrations(old, migrationsThrough(preview === "reopened" ? 72 : 41));
+    insertScan(old);
+    old.exec("UPDATE scans SET mode='standard' WHERE id='scan'");
+    if (preview === "reopened")
+      old.exec("UPDATE scans SET name='Saved title' WHERE id='scan'");
+    const previewName = "bind Standard review progress to per-file receipts";
+    old
+      .prepare(
+        "INSERT OR REPLACE INTO schema_migrations VALUES (42, ?, 'original')",
+      )
+      .run(previewName);
+    const digest = "a".repeat(64);
+    if (preview !== "missing table") {
+      old.exec(`CREATE TABLE standard_review_receipts (
+          scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+          relative_path TEXT NOT NULL, content_sha256 TEXT NOT NULL CHECK(length(content_sha256) = 64),
+          closed_at TEXT, PRIMARY KEY (scan_id, relative_path))`);
+      const add = old.prepare(
+        "INSERT INTO standard_review_receipts VALUES ('scan', ?, ?, ?)",
+      );
+      add.run("reviewed", digest, "first review");
+      add.run("unread", digest, null);
+    }
+    old.close();
+
+    await databaseInfo(directory);
+    await databaseInfo(directory);
+    const current = openRaw(t, path);
+    const reviewed = current
+      .prepare(
+        "SELECT relative_path, content_sha256, closed_at FROM standard_reviewed_files WHERE scan_id = 'scan'",
+      )
+      .all();
+    assert.deepEqual(
+      reviewed.map(Object.values),
+      preview === "missing table" ? [] : [["reviewed", digest, "first review"]],
+    );
+    const receipt = migrationRecord(current, 42);
+    assert.equal(receipt?.name, previewName);
+    assert.equal(receipt?.applied_at, "original");
+    assert.equal(
+      storedValue(current, "scans", "name"),
+      preview === "reopened" ? "Saved title" : null,
+    );
+    if (preview !== "missing table")
+      assert.equal(rowCount(current, "standard_review_receipts"), 2);
+    assert.deepEqual(current.prepare("PRAGMA foreign_key_check").all(), []);
+  });
+}

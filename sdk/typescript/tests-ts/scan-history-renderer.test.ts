@@ -347,7 +347,12 @@ describe("scan history renderer", () => {
       parentScanId: "87654321-abcd",
       progress: {
         status: "complete",
-        coverage: { closedRows: 12, worklistRows: 15, filesTotal: 9 },
+        coverage: {
+          closedRows: 12,
+          worklistRows: 15,
+          filesTotal: 9,
+          filesReviewed: 3,
+        },
       },
       sourceFileCountEstimated: true,
       coverage: {
@@ -400,6 +405,7 @@ describe("scan history renderer", () => {
       'trusted_paths=["src"]',
       "SOURCE FILES  9 in scope (estimated)",
       "SOURCE REVIEW TASKS  12 of 15 closed",
+      "FILES REVIEWED  3 (recorded paths only)",
       "DEFERRED REVIEW",
       "Review incomplete",
       "src/extract.py",
@@ -433,7 +439,12 @@ describe("scan history renderer", () => {
       progress: {
         status: "failed",
         phase: "threat_model",
-        coverage: { filesTotal: 3, closedRows: 0, worklistRows: 0 },
+        coverage: {
+          filesTotal: 3,
+          filesReviewed: 0,
+          closedRows: 0,
+          worklistRows: 0,
+        },
         lastObservedPhase: {
           phase: "discovery",
           observedAt: "2026-01-02T12:01:00Z",
@@ -442,6 +453,7 @@ describe("scan history renderer", () => {
     });
     expect(failed).toMatch(/FAILED.*ERROR  Checkout disappeared/s);
     expect(failed).not.toContain("0 of 0 reviewed");
+    expect(failed).not.toContain("FILES REVIEWED");
     expect(failed).toContain("3 files");
     expect(failed).toContain(
       "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",

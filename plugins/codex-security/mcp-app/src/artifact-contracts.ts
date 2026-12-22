@@ -327,6 +327,12 @@ const reviewState = z.looseObject({
   excludePaths: z.never().optional(),
   receiptRefs: z.never().optional(),
   inventoryStrategy: z.never().optional(),
+  reviewedFiles: z
+    .array(z.string().min(1))
+    .describe(
+      "In a Standard parent draft, list the repository-relative paths of in-scope files you finished reviewing in this batch.",
+    )
+    .optional(),
   surfaces: z.array(surface),
   explicitExclusions: z.array(
     z.looseObject({ pattern: nonEmptyText, reason: nonEmptyText }),

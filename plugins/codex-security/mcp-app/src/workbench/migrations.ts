@@ -29,6 +29,7 @@ export interface Migration {
 export const migrations: readonly Migration[] = history.filter(
   ({ version }) =>
     version <= 72 ||
+    version === 78 ||
     (version >= 81 && version <= 87) ||
     version === 89 ||
     version === 90 ||
