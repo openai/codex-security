@@ -42,17 +42,27 @@ export async function fetchEpss(
 }
 
 function matchingScores(csv: string, date: string, cves: ReadonlySet<string>) {
-  const lines = csv.split(/\r?\n/u);
+  const [model, columns] = csv.split(/\r?\n/u, 2);
   if (
-    !lines[0]?.includes(`score_date:${date}`) ||
-    lines[1] !== "cve,epss,percentile"
+    !model?.includes(`score_date:${date}`) ||
+    columns !== "cve,epss,percentile"
   )
     return;
   const scores: EpssScores = {};
-  for (const line of lines) {
-    const [cve, score, percentile] = line.split(",");
-    if (!cve || !cves.has(cve) || !score?.trim() || !percentile?.trim())
-      continue;
+  // The daily archive contains hundreds of thousands of unrelated CVEs.
+  // Visit one row at a time and split only the requested scores.
+  let start = 0;
+  while (start < csv.length) {
+    const newline = csv.indexOf("\n", start);
+    const end = newline < 0 ? csv.length : newline;
+    const line = csv.slice(start, end);
+    start = end + 1;
+    const comma = line.indexOf(",");
+    if (comma < 1) continue;
+    const cve = line.slice(0, comma);
+    if (!cves.has(cve)) continue;
+    const [, score, percentile] = line.split(",", 3);
+    if (!score?.trim() || !percentile?.trim()) continue;
     const value = epss.safeParse({
       date,
       score: Number(score),
