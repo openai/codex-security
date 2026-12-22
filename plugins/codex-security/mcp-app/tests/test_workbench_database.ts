@@ -105,12 +105,15 @@ function migrationRecord(db: DatabaseSync, version: number) {
 }
 
 function assertMigrationNames(database: DatabaseSync, ...versions: number[]) {
+  const history = migrationHistory(database);
+  const names = new Map(history.map(({ version, name }) => [version, name]));
   if (!versions.length) versions = migrations.map((item) => item.version);
   for (const version of versions)
     assert.equal(
-      migrationRecord(database, version)?.name,
+      names.get(version),
       workbenchMigrations.find((item) => item.version === version)!.name,
     );
+  return history;
 }
 
 function insertScan(
@@ -1475,7 +1478,7 @@ test("Repeated upgrades migrate repository previews without losing receipts or h
     const generation =
       currentVersion === undefined ? null : "synthetic-generation";
     function check() {
-      assertMigrationNames(db);
+      const history = assertMigrationNames(db);
       assertRow(db, "scans", {
         target_id: "target",
         completed_at: "2026-01-01T00:00:01.123456789123z",
@@ -1493,15 +1496,11 @@ test("Repeated upgrades migrate repository previews without losing receipts or h
       );
       for (const row of originalHistory)
         assert.equal(
-          db
-            .prepare("SELECT applied_at FROM schema_migrations WHERE name=?")
-            .get(row.name!)?.applied_at,
+          history.find((item) => item.name === row.name)?.applied_at,
           row.applied_at,
         );
       assert.equal(
-        db
-          .prepare("SELECT MAX(version) AS version FROM schema_migrations")
-          .get()?.version,
+        history.at(-1)?.version,
         workbenchMigrations.at(-1)!.version,
       );
       assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
