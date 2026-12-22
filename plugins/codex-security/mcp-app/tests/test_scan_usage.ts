@@ -682,12 +682,8 @@ test("terminal history retains registered and verified descendants after cleanup
   await rollout("unregistered", 5);
   const { directory, receipt } = await terminalReceipts(state, scanId, at);
   await receipt("validator");
-  await receipt("earlier-scan", {
-    startedAt: "2020-01-01T00:00:00Z",
-  });
-  await receipt("foreign", {
-    scanId: "other-scan",
-  });
+  await receipt("earlier-scan", { startedAt: "2020-01-01T00:00:00Z" });
+  await receipt("foreign", { scanId: "other-scan" });
   await command("read-scan-usage", {
     ...owner,
     validationThreadId: "unregistered",
@@ -783,6 +779,19 @@ test("an unavailable session index cannot roll back scan completion", async (t) 
   assert.deepEqual(scan.rolloutSessions, [
     { threadId: "owner", parentThreadId: null },
   ]);
+});
+
+test("unreadable links do not select another log or hide registered sessions", async (t) => {
+  const { db } = await sessionUsage(t, "standard");
+  db.prepare(
+    "INSERT INTO scan_session_links VALUES (?, 'other', CAST(x'FF' AS TEXT))",
+  ).run(id);
+  const expected = [{ threadId: "scan-parent", parentThreadId: null }];
+  assert.deepEqual(scanThreadFields(db, id).rolloutSessions, expected);
+  db.exec(
+    "ALTER TABLE scan_session_links RENAME COLUMN parent_thread_id TO damaged",
+  );
+  assert.deepEqual(scanThreadFields(db, id).rolloutSessions, expected);
 });
 
 test("saved Deep worker receipts never become validator roots on retry", async (t) => {

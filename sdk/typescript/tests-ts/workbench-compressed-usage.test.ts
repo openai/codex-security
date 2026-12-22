@@ -170,32 +170,22 @@ test("saved scan logs recover verified descendants after the parent files expire
   const home = env.CODEX_HOME;
   const args = ["--scan-id", scanId];
   await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
-  const timestamp = "2026-01-01T00:00:02Z";
-  const write = (id: string, parent?: string, at = timestamp) =>
-    writeSessionEvents(
-      home,
-      id,
-      [
-        {
-          type: "event_msg",
-          timestamp: at,
-          payload: { type: "task_started", turn_id: "turn" },
-        },
-        token(10, 2),
-      ],
-      { parent, timestamp: at },
-    );
+  const start = {
+    type: "event_msg",
+    timestamp: "2026-01-01T00:00:02Z",
+    payload: { type: "task_started", turn_id: "turn" },
+  };
+  const write = (id: string, parent?: string, timestamp = start.timestamp) =>
+    writeSessionEvents(home, id, [start], { parent, timestamp });
   const owner = await write("owner");
   const worker = await write("worker", "owner");
-  const verifier = await write("verifier", "worker");
-  const unrelated = await write("unrelated", "someone-else");
   indexRollouts(
     native,
     [
       ["owner", owner],
       ["worker", worker],
-      ["verifier", verifier],
-      ["unrelated", unrelated],
+      ["verifier", await write("verifier", "worker")],
+      ["unrelated", await write("unrelated", "someone-else")],
     ],
     [
       ["owner", "worker"],
@@ -214,15 +204,13 @@ test("saved scan logs recover verified descendants after the parent files expire
     { threadId: "verifier", parentThreadId: "worker" },
     { threadId: "worker", parentThreadId: "owner" },
   ]);
-  const read = async () =>
-    (
-      await readSavedScanLogs(saved, home, {
-        rolloutSessions: saved.rolloutSessions,
-        allowMissingRoot: true,
-      })
-    ).sessions
-      .map(({ threadId }) => threadId)
-      .sort();
+  const read = async () => {
+    const { sessions } = await readSavedScanLogs(saved, home, {
+      includeSavedSessions: true,
+      allowMissingRoot: true,
+    });
+    return sessions.map(({ threadId }) => threadId).sort();
+  };
   expect(await read()).toEqual(["verifier", "worker"]);
   await unlink(worker);
   expect(await read()).toEqual(["verifier"]);

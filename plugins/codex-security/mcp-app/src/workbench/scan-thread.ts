@@ -189,15 +189,21 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
   }
   const threadIds = [...threads([...owners, ...workers])];
   const links: SessionLinks = new Map(threadIds.map((id) => [id, null]));
-  const read = scanTextReader(database);
-  for (const row of database
-    .prepare(
-      `SELECT ${textColumn("thread_id")} AS thread, ${textColumn("parent_thread_id")} AS parent
-     FROM scan_session_links WHERE scan_id=? ORDER BY thread_id`,
-    )
-    .all(scanId)) {
-    const id = read(row.thread);
-    if (id) links.set(id, read(row.parent));
+  try {
+    const read = scanTextReader(database);
+    for (const row of database
+      .prepare(
+        `SELECT ${textColumn("thread_id")} AS thread, ${textColumn("parent_thread_id")} AS parent
+         FROM scan_session_links WHERE scan_id=? ORDER BY thread_id`,
+      )
+      .all(scanId)) {
+      const id = read(row.thread);
+      const parent = read(row.parent);
+      // A damaged parent must not match a parentless native session.
+      if (id && (row.parent === null || parent)) links.set(id, parent);
+    }
+  } catch {
+    // Older or damaged indexes must not prevent reading or completing a scan.
   }
   return {
     threadIds,

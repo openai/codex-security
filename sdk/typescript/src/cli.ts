@@ -4074,7 +4074,7 @@ export async function main(
               configuredCodexHome(dependencies.environment),
             ],
             {
-              rolloutSessions: scan.rolloutSessions,
+              includeSavedSessions: true,
               allowMissingRoot: hasIndexedSessions(scan),
             },
           );

@@ -31,7 +31,7 @@
     "                WHERE version IN (92, 94) AND version > receipt.version AND name = receipt.name)",
     "                THEN 'DELETE FROM schema_migrations'",
     "                ELSE 'UPDATE schema_migrations SET version = 94' END",
-    "        WHEN version = 84 AND name = 'retain scan rollout session identities'",
+    "        WHEN version IN (83, 84) AND name = 'retain scan rollout session identities'",
     "            THEN 'DELETE FROM schema_migrations'",
     "        WHEN version IN (74, 79, 92) AND name = 'retain the last observed phase of stopped Standard scans'",
     "            AND NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 93)",

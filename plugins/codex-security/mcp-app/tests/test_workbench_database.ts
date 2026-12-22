@@ -1376,11 +1376,14 @@ test("Node installs additive evidence columns without overwriting partially reco
   );
 });
 
-test("the Python session preview frees migration 84 and retains explicit links", (t) => {
-  const db = memory(t, 83);
+test("Python session previews free slots 83 and 84 and retain only explicit links", (t) => {
+  const db = memory(t, 82);
   insertScan(db);
   db.exec(`
-    INSERT INTO schema_migrations VALUES (84,'retain scan rollout session identities','preview');
+    INSERT INTO schema_migrations VALUES (83,'retain scan rollout session identities','preview'),
+      (84,'retain scan rollout session identities','preview');
+    CREATE TABLE scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded);
+    INSERT INTO scan_rollout_sessions VALUES ('scan','inferred','owner',0);
     CREATE TABLE scan_session_links (
       scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
       thread_id TEXT NOT NULL, parent_thread_id TEXT,
@@ -1392,7 +1395,7 @@ test("the Python session preview frees migration 84 and retains explicit links",
   applyMigrations(db);
   db.exec("INSERT INTO scan_session_links VALUES ('scan','next','owner')");
   applyMigrations(db);
-  assertMigrationNames(db, 84, 87, 94);
+  assertMigrationNames(db, 83, 84, 87, 94);
   assert.equal(storedValue(db, "legacy_scan_session_links", "validator"), 1);
   assert.equal(rowCount(db, "scan_session_links"), 2);
 });

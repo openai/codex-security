@@ -89,7 +89,7 @@ export function savedScanLogBoundaries(scan: ScanLogSource) {
 export function readSavedScanLogs(
   scan: ScanLogSource,
   codexHome: string | readonly string[],
-  options: Pick<ScanLogOptions, "allowMissingRoot" | "rolloutSessions"> = {},
+  options: { allowMissingRoot?: boolean; includeSavedSessions?: boolean } = {},
 ) {
   const threadId = scan.continuationThreadId;
   if (!threadId && !options.allowMissingRoot) {
@@ -105,9 +105,10 @@ export function readSavedScanLogs(
     codexHome,
     allowMissingRoot: options.allowMissingRoot,
     // A saved link must not restore a shared owner omitted after a quota pause.
-    rolloutSessions: scan["quotaPausedAt"]
-      ? undefined
-      : options.rolloutSessions,
+    rolloutSessions:
+      options.includeSavedSessions && !scan["quotaPausedAt"]
+        ? scan.rolloutSessions
+        : undefined,
     scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
     startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
