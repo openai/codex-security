@@ -55,12 +55,12 @@ async function launch(
     });
   const claim = () =>
     deepScanCommand("claim-deep-scan-coordinator", state, owner);
-  const pause = async (coordinatorGeneration = 2) =>
+  const pause = async (coordinatorGeneration = 2, message = quota) =>
     (
       await deepScanCommand("fail-deep-scan", state, {
         scanId,
         coordinatorGeneration,
-        message: quota,
+        message,
         deepStatus: "usage_limit",
       })
     ).deepScan;
@@ -230,16 +230,22 @@ test("a plugin quota pause cannot be converted into a successful seal, and cance
   assert.equal((await start(2)).deepScan.status, "canceled");
 });
 
-test("SDK-owned scans remain terminal on quota exhaustion", async (t) => {
-  const f = await createWorkbenchFixture(t);
-  const { db, pause } = await launch(f);
-  db.exec(
-    `UPDATE scans SET recipe_json='{"target":{"kind":"paths","paths":["fixture.py"]}}'`,
-  );
-  const final = await pause();
-  assert.equal(final.status, "failed");
-  assert.equal(final.resumeAvailable, undefined);
-});
+for (const sdk of [true, false]) {
+  test(`${sdk ? "SDK quota" : "plugin billing"} errors remain terminal even when a pause is requested`, async (t) => {
+    const { db, pause } = await launch(await createWorkbenchFixture(t));
+    if (sdk)
+      db.exec(
+        `UPDATE scans SET recipe_json='{"target":{"kind":"paths","paths":["fixture.py"]}}'`,
+      );
+    const message = sdk
+      ? quota
+      : "Quota exceeded. Check your plan and billing details.";
+    const final = await pause(2, message);
+    assert.equal(final.status, "failed");
+    assert.equal(final.error, message);
+    assert.equal(final.resumeAvailable, undefined);
+  });
+}
 
 gitTest(
   "terminal recovery finds the matching inventory behind a newer result",

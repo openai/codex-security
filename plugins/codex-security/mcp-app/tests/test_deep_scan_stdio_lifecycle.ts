@@ -741,7 +741,10 @@ lifecycle(
     await fixture.workerMode("quota");
     await fixture.failNext("lose-reply:fail-deep-scan");
     const first = await fixture.connect();
-    const target = { targetPath: fixture.targetPath };
+    const target = {
+      targetPath: fixture.targetPath,
+      userContext: "Review database access.",
+    };
     const model = "gpt-5.6-sol";
     const later = {
       [turnMetadata]: { model: "gpt-6.1-sol", reasoning_effort: "max" },
@@ -831,6 +834,10 @@ lifecycle(
     assert.equal(finished.reasoningEffort, "high");
     const workers = await fixture.starts();
     assert.equal(workers.length, 5);
+    assert.equal(workers[4].context.userContext, target.userContext);
+    const calls = await fixture.helpers();
+    for (const command of ["write-scan-draft", "finish-deep-scan"])
+      assert.equal(calls.filter((c) => c.command === command).length, 1);
     checkWorker(fixture, workers[4], scanId, model, "high");
   },
 );

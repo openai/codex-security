@@ -408,7 +408,8 @@ export function failDeepScan(
     !(scan.plugin && isSubscriptionLimit(original))
       ? original
       : null;
-  const quota = request.deepStatus === "usage_limit";
+  const quota =
+    request.deepStatus === "usage_limit" && isSubscriptionLimit(message);
   if (quota && scan.plugin && !scan.snapshot && !permanent)
     message +=
       " Cannot resume because the original checkout inventory is unavailable. Start a new scan after the allowance resets.";

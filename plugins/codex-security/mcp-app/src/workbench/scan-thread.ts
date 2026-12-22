@@ -103,7 +103,7 @@ export function scanThreads(
       ${textColumn("s.deep_scan_owner_thread_id")} AS owner,
       ${textColumn("w.thread_id")} AS workspace,
       s.mode, s.recipe_json IS NOT NULL AS dedicated,
-      json_extract(s.source_scopes_json,'$.quotaPausedAt') AS quotaPausedAt
+      CASE WHEN s.mode='deep' THEN json_extract(s.source_scopes_json,'$.quotaPausedAt') END AS quotaPausedAt
     FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?
   `,
     )
@@ -127,6 +127,7 @@ export function scanThreads(
   // Keep the binding for orchestration, but omit it from usage and saved logs.
   const { quotaPausedAt } = scan;
   return {
+    quotaPausedAt,
     owners: quotaPausedAt ? [] : owners,
     omittedOwners: quotaPausedAt ? owners : [],
     workers,
@@ -143,7 +144,10 @@ export function threads(ids: (string | null)[]) {
 }
 
 export function scanThreadFields(database: DatabaseSync, scanId: string) {
-  const { owners, workers, dedicated } = scanThreads(database, scanId);
+  const { owners, workers, dedicated, quotaPausedAt } = scanThreads(
+    database,
+    scanId,
+  );
   const row = database
     .prepare(
       `
@@ -176,5 +180,6 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
     executionThreadIds: [
       ...threads(dedicated ? [owners[0], ...workers] : workers),
     ],
+    ...(typeof quotaPausedAt === "string" && { quotaPausedAt }),
   };
 }
