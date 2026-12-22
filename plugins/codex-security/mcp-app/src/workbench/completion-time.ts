@@ -7,7 +7,10 @@ export function completionTime(value: unknown): CompletionTime | null {
       value,
     );
   if (!match) return null;
-  const [, date, clock, fraction = "", zone] = match;
+  const date = match[1]!;
+  const clock = match[2]!;
+  const fraction = match[3] ?? "";
+  const zone = match[4]!;
   const local = date + "T" + clock;
   const millis = Date.parse(local + "Z");
   if (
@@ -37,7 +40,9 @@ export function historicalTime(value: unknown): CompletionTime | null {
   const parts =
     /^(\d{4})(-?)(\d\d)\2(\d\d).([\d:,.]+)([Zz]|[+-][\d:,.]+)$/su.exec(value);
   if (!parts) return null;
-  const [, year, , month, day, time, zone] = parts;
+  const [, year, , month, day] = parts;
+  const time = parts[5]!;
+  const zone = parts[6]!;
   // Hours, minutes and seconds may be compact or colon-separated. Both
   // separators must agree within each clock or UTC offset.
   const clock = /^(\d\d)(?:(:?)(\d\d)(?:\2(\d\d))?)?(?:[.,](\d+))?$/u;
@@ -54,7 +59,7 @@ export function historicalTime(value: unknown): CompletionTime | null {
   if (offset >= 86400) return null;
   const direction = zone[0] === "-" ? 1 : -1;
   const secondAtOffset = local.second + direction * offset;
-  if (!offset || !sub)
+  if (!sub)
     return {
       second: secondAtOffset,
       fraction: fraction.replace(/(?<!0)0+$/u, ""),

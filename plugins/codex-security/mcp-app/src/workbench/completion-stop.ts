@@ -1,8 +1,8 @@
 import { hash } from "node:crypto";
 import { canonicalManifestBytes, contractJson } from "../contract-json";
-import type { FindingsDocument, ScanManifest } from "../models";
+import type { FindingsDocument } from "../models";
 import { isRecord } from "../record";
-import { trackingReviewState } from "../sealed-contract";
+import { draftReviewState } from "../sealed-contract";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
   readCompletionArtifact,
@@ -103,8 +103,8 @@ export function pendingBudgetStop(scan: CompletionScan) {
   }
   // Validate the pinned selection through normal finalization. Its canonical
   // seal must match byte for byte before any remaining output can be written.
-  const draft = { ...body, reviewState: saved.reviewState };
-  delete (draft as Record<string, unknown>).artifacts;
+  const { artifacts: _, ...unsealed } = body;
+  const draft = { ...unsealed, reviewState: saved.reviewState };
   return {
     ...stop,
     manifest,
@@ -114,7 +114,7 @@ export function pendingBudgetStop(scan: CompletionScan) {
       : ([
           { ...manifest, scan: draft },
           findings,
-          trackingReviewState(draft as unknown as ScanManifest["scan"]),
+          draftReviewState(draft),
         ] as const),
   };
 }

@@ -1,3 +1,4 @@
+import { isRecord } from "../../sdk/typescript/src/record.ts";
 import { hash, randomUUID } from "node:crypto";
 import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
@@ -44,6 +45,10 @@ type RunOutcome =
     };
 export type RunRecord = RunMetadata & RunOutcome;
 export type CompletedRunRecord = Extract<RunRecord, { status: "completed" }>;
+// Older saved runs may lack timing and other execution metadata.
+export type SummaryRecord = Pick<RunMetadata, "pair" | "variant" | "usage"> & {
+  elapsedMs: number | null;
+} & RunOutcome;
 interface ComparisonOptions {
   prepared: PreparedStandardEval;
   config: ExperimentConfig;
@@ -60,10 +65,14 @@ interface ComparisonOptions {
 }
 
 export function isValidAttempt(
-  { pair, variant, status }: Pick<RunRecord, "pair" | "variant" | "status">,
+  run: unknown,
   pairs?: number,
-) {
+): run is Record<string, unknown> &
+  Pick<RunRecord, "pair" | "variant" | "status"> {
+  if (!isRecord(run)) return false;
+  const { pair, variant, status } = run;
   return (
+    typeof pair === "number" &&
     Number.isSafeInteger(pair) &&
     pair >= 1 &&
     (pairs === undefined || pair <= pairs) &&
@@ -122,6 +131,7 @@ export function snapshotEvaluator(directory = import.meta.dirname) {
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
   ]);

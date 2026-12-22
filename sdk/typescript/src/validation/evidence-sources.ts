@@ -1,6 +1,8 @@
+import { z } from "zod";
+import { digest } from "./schemas.js";
 import type { DependencySearch } from "./reachability.js";
 import type { JsonObject, JsonValue } from "../config.js";
-import { dependencyRecordHash } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import { ConfigurationError } from "../errors.js";
 import { isRecord } from "../record.js";
 
@@ -13,41 +15,46 @@ export interface DependencyEvidenceSource {
   instructions: string;
 }
 
-export interface DependencyEvidenceRecord {
-  server: string;
-  tool: string;
-  arguments: unknown;
-  result: Record<string, unknown>;
-  sha256: string;
-}
+export const dependencyEvidenceRecordSchema = z.strictObject({
+  server: z.string(),
+  tool: z.string(),
+  arguments: z.unknown(),
+  // Preserve every original key, including a literal "__proto__".
+  result: z.unknown().refine(isRecord),
+  sha256: digest,
+});
+export type DependencyEvidenceRecord = z.infer<
+  typeof dependencyEvidenceRecordSchema
+>;
 
-type CommandEvidence = DependencyEvidenceRecord & {
-  result: {
-    command: string;
-    cwd: string;
-    exitCode: number;
-    output: string | null;
-  };
-};
+const commandEvidenceSchema = dependencyEvidenceRecordSchema.extend({
+  server: z.literal(investigationServer),
+  tool: z.literal(commandEvidenceTool),
+  // Caller imports carry provenance and verification in their arguments.
+  arguments: z.strictObject({}),
+  result: z.strictObject({
+    command: z.string(),
+    cwd: z.string(),
+    exitCode: z.literal(0),
+    output: z.string().nullable(),
+  }),
+});
+type CommandEvidence = z.infer<typeof commandEvidenceSchema>;
 
 export function isCommandEvidence(
   record: DependencyEvidenceRecord,
 ): record is CommandEvidence {
-  return (
-    record.server === investigationServer && record.tool === commandEvidenceTool
-  );
+  return commandEvidenceSchema.validate(record);
 }
 
 function commandEvidence(
   item: Record<string, unknown>,
 ): CommandEvidence | undefined {
   const { command, cwd, exitCode, aggregatedOutput: output } = item;
+  const result = { command, cwd, exitCode, output };
   if (
     item["status"] !== "completed" ||
-    exitCode !== 0 ||
-    typeof command !== "string" ||
-    typeof cwd !== "string" ||
-    (typeof output !== "string" && output !== null)
+    !commandEvidenceSchema.shape.result.validate(result)
   )
     return;
   // One receipt binds the output and exit status to the invocation that produced them.
@@ -55,8 +62,8 @@ function commandEvidence(
     server: investigationServer,
     tool: commandEvidenceTool,
     arguments: {},
-    result: { command, cwd, exitCode, output },
-  };
+    result,
+  } satisfies Omit<CommandEvidence, "sha256">;
   return { ...record, sha256: dependencyRecordHash(record) };
 }
 
@@ -81,6 +88,10 @@ export function selectDependencyEvidenceServers(
       );
     selected.set(server, settings);
   }
+  if (selected.has(investigationServer))
+    throw new ConfigurationError(
+      "The project MCP server name conflicts with the built-in investigation tools.",
+    );
   return Object.fromEntries(selected);
 }
 
@@ -137,6 +148,7 @@ export function createDependencyEvidenceCapture(
     if (
       typeof server !== "string" ||
       typeof tool !== "string" ||
+      (server === investigationServer && tool === commandEvidenceTool) ||
       !Object.hasOwn(item, "arguments")
     )
       return;

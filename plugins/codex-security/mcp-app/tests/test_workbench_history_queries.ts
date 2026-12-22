@@ -2,14 +2,13 @@ import assert from "node:assert/strict";
 import { mkdirSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join, resolve, win32 } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
 import { importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-import { open } from "./workbench-database-fixture.ts";
+import { open, openRaw } from "./workbench-database-fixture.ts";
 
 const { listRepositories, listGlobalFindings } = await importSource(
   "src/workbench/finding-index.ts",
@@ -46,10 +45,10 @@ function match(db: DatabaseSync, before: number, after: number, scans = ids) {
 
 async function history(t: TestContext, shared: boolean | "all" = false) {
   const root = await temporaryDirectory("history-queries-", true);
+  t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, "workbench.sqlite3");
   const db = open(t, path);
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const targets = ["needle-first", "needle-second", "unrelated"].map((name) =>
+  const targets = ["needle-first", "needle-early", "unrelated"].map((name) =>
     join(root, name),
   );
   function target(id: string, path: string) {
@@ -177,10 +176,13 @@ test("scan, repository and finding search, status and target filters precede pag
       const all = await query();
       assert.deepEqual(Object.keys(all), [key]);
       assert.equal(all[key].length, 3);
-      const sorted = await query({ sort: "name_desc", limit: 1, offset: 1 });
+      const sorted = await query({ sort: "name_desc", limit: 2 });
       assert.equal(sorted.nextOffset, 2);
       assert.equal(sorted.total, 3);
-      assert.equal(sorted[key][0].targetId, "target1");
+      assert.deepEqual(
+        sorted[key].map((row: { targetId: string }) => row.targetId),
+        ["target2", "target0"],
+      );
     }
   }
   assert.deepEqual((await findings({ severity: "low" })).findings, []);
@@ -328,14 +330,18 @@ for (const matched of [false, true])
     },
   );
 
-for (const swapped of [false, true])
+for (const swapped of [false, true, "same line"])
   test(
     "a reused lead ID keeps the other caller open " +
-      (swapped ? "when reviewers swap sites" : "when a sibling drops out"),
+      (swapped === "same line"
+        ? "when callers exchange lines"
+        : swapped
+          ? "when reviewers swap sites"
+          : "when a sibling drops out"),
     async (t) => {
       const { db, findings, repositories, occurrence, path } = await history(
         t,
-        true,
+        "all",
       );
       db.exec(`DELETE FROM finding_occurrences;
         UPDATE scans SET recipe_json='{"leadSources":["dependencies"]}'`);
@@ -364,6 +370,33 @@ for (const swapped of [false, true])
           WHERE id IN ('new','returned');
         INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
           VALUES('avatars','closed','false_positive','Public images','2026-01-01T00:00:00Z')`);
+      if (swapped === "same line")
+        db.exec(`UPDATE finding_locations SET relative_path='src/handler.ts',
+          start_line=CASE WHEN occurrence_id IN ('old','returned') THEN 3 ELSE 2 END`);
+      const { comparisonResult } = await importSource(
+        "src/workbench/comparison-result.ts",
+      );
+      const result = comparisonResult(
+        db,
+        comparison.selectedScan(db, ids[0]),
+        comparison.selectedScan(db, ids[1]),
+        comparison.occurrences(db, ids[0]),
+        comparison.occurrences(db, ids[1]),
+        undefined,
+        { includePaths: ["."], excludePaths: [], patterns: [] },
+      );
+      assert.equal(result.summary.persisting, swapped ? 2 : 1);
+      assert.equal(result.summary.not_observed, swapped ? 0 : 1);
+      const { findingRelations } = await importSource(
+        "src/workbench/finding-relations.ts",
+      );
+      const links = findingRelations(db, ids[1], now, ["new"])!.get("new");
+      assert.deepEqual(
+        links.matches.map(
+          (link: { occurrenceId: string }) => link.occurrenceId,
+        ),
+        ["old"],
+      );
       const open = await findings({ status: "open" });
       assert.equal(open.findings.length, 1);
       assert.equal(open.findings[0].occurrenceId, "new");
@@ -379,6 +412,18 @@ for (const swapped of [false, true])
       assert.equal(
         (await scanFeedback(path, ids[1])).falsePositives[0].reason,
         "Public images",
+      );
+      // The later caller reused this ID but did not supersede that decision.
+      const feedback = (await scanFeedback(path, ids[2])).falsePositives;
+      assert.equal(feedback.length, 1);
+      assert.equal(feedback[0].reason, "Public images");
+      db.exec(`INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+        VALUES('new','closed','false_positive','Separate decision','2026-03-01T00:00:00Z')`);
+      assert.deepEqual(
+        (await scanFeedback(path, ids[2])).falsePositives.map(
+          (row: { reason: string }) => row.reason,
+        ),
+        ["Separate decision", "Public images"],
       );
     },
   );
@@ -398,11 +443,13 @@ test("a standard dismissal follows a moved line in a scan with leads", async (t)
 
 test("a comparison cannot link occurrences owned by different scans", async (t) => {
   const { db, findings } = await history(t, "all");
-  saveComparison(db, ids[0], ids[1])("occurrence-0", "occurrence-2");
+  const link = saveComparison(db, ids[0], ids[1]);
+  link("occurrence-0", "occurrence-2");
+  link("occurrence-2", "occurrence-1");
   assert.equal((await findings()).findings.length, 3);
-  for (const occurrence of ["occurrence-0", "occurrence-2"])
+  for (const occurrence of ["occurrence-0", "occurrence-1", "occurrence-2"])
     assert.deepEqual(
-      comparison.confirmedAliases(db, [occurrence]).groups(),
+      comparison.confirmedOccurrences(db, [occurrence]).groups(),
       [],
     );
 });
@@ -494,7 +541,12 @@ test("only explained prior false positives become feedback, with later decisions
 
 test("absolute home-relative repository paths resolve through missing components, while relative paths stay unavailable", async (t) => {
   const { root, db, repositories } = await history(t);
-  t.after(replaceEnvironment({ HOME: root, USERPROFILE: root }));
+  const home = process.env.HOME;
+  process.env.HOME = root;
+  t.after(() => {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+  });
   for (const [id, path, available] of [
     ["home", "~/missing/../needle-first", true],
     ["relative", ".", false],
@@ -531,6 +583,10 @@ test("history orders UTC, compact offsets and fractional seconds without floatin
   assert.equal(
     scanStartKey("20260701T010000.1234567+010000.1234568"),
     scanStartKey("2026-06-30T23:59:59.9999999Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T000000.9999999-000000.0000002"),
+    scanStartKey("2026-07-01T00:00:01.0000001Z"),
   );
   for (const digits of ["", "123456", "000000000", "0".repeat(4999)]) {
     const earlier = "1970-01-01T00:00:00." + digits + "1z";
@@ -711,15 +767,13 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   );
   db.exec("DELETE FROM finding_occurrences");
   const [before, after, third] = ids;
-  for (const [id, scan] of [
-    ["a1", before],
-    ["a2", before],
-    ["b1", after],
-    ["b2", after],
-    ["c1", third],
-    ["c2", third],
-  ])
-    occurrence(scan, id, id, id.endsWith("1") ? "low" : "high");
+  occurrence(before, "a1", "a1", "low");
+  occurrence(before, "a2", "a2", "critical");
+  occurrence(after, "b1", "finding-b1", "low");
+  occurrence(after, "b2", "finding-b2", "high");
+  occurrence(after, "b3", "finding-b3", "medium");
+  occurrence(third, "c1");
+  occurrence(third, "c2");
   db.exec(
     "UPDATE finding_locations SET relative_path='src/excluded.ts' WHERE occurrence_id='a1'",
   );
@@ -729,6 +783,7 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   linkBefore("a2", "c1");
   linkAfter("b1", "c2");
   linkAfter("b2", "c2");
+  linkAfter("b3", "c2");
   const cached = {
     matches: [],
     uncertain: [
@@ -770,7 +825,7 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
     ]),
     [
       ["a2", "Uncertain."],
-      ["b2", "Uncertain."],
+      ["finding-b2", "Uncertain."],
     ],
   );
   cached.uncertain = [];
@@ -781,17 +836,28 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   scope.excludePaths = [];
   assert.equal(compare().summary.unknown, 1);
   scope.patterns = [];
+  db.prepare(
+    `INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+     VALUES('a1','closed','already_fixed',NULL,?),
+           ('b2','closed','false_positive','Input is validated before use.',?)`,
+  ).run(now, now);
   const unlinked = compare();
   assert.equal(unlinked.summary.new, 1);
   assert.equal(unlinked.summary.not_observed, 1);
-  db.prepare(
-    "INSERT INTO finding_triage(occurrence_id,status,close_reason,updated_at) VALUES('a1','closed','already_fixed',?)",
-  ).run(now);
   linkAfter("b1", "c1");
   const linked = compare();
+  // b1 and b3 reopen the group. Its most severe current finding, b2, stays closed.
+  const [row] = linked.findings;
   assert.equal(linked.summary.reopened, 1);
-  assert.deepEqual(linked.findings[0].beforeOccurrenceIds, ["a1", "a2"]);
-  assert.deepEqual(linked.findings[0].afterOccurrenceIds, ["b1", "b2"]);
+  assert.equal(row.status, "reopened");
+  assert.equal(row.findingId, "finding-b2");
+  assert.equal(row.severity, "high");
+  assert.deepEqual(row.triage, {
+    status: "closed",
+    closeReason: "false_positive",
+  });
+  assert.deepEqual(row.beforeOccurrenceIds, ["a1", "a2"]);
+  assert.deepEqual(row.afterOccurrenceIds, ["b1", "b2", "b3"]);
   assert.equal(linked.related, undefined);
   db.exec(
     "DELETE FROM scan_comparison_matches WHERE before_occurrence_id='b1' AND after_occurrence_id='c1'",
@@ -801,11 +867,18 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
 
 test("matching plans retain unavailable links without loading future or cached evidence", async (t) => {
   const { db, targets } = await history(t, "all");
-  const { matchingPlan } = await importSource(
+  const { matchingInputs, matchingPlan } = await importSource(
     "src/workbench/comparison-plan.ts",
   );
   const target = targets[0];
-  const selected = comparison.scans(db, "1 ORDER BY id", []);
+  const setStart = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
+  setStart.run("2026-01-01T00:00:00.000000001Z", ids[0]);
+  setStart.run("2026-01-01T00:00:00.000000002Z", ids[1]);
+  // Truncating this legacy start to microseconds would load its links first.
+  setStart.run("20260101T010000.000000003+0100", ids[2]);
+  const selected = comparison
+    .scans(db, "1 ORDER BY id", [])
+    .sort(comparison.scanOrder);
   const plan = (available: string[], afterScanId?: string, force = false) =>
     matchingPlan(
       db,
@@ -815,8 +888,21 @@ test("matching plans retain unavailable links without loading future or cached e
       new Set(available),
     );
   db.exec('UPDATE finding_occurrences SET details_json=\'{"ruleId":"rule"}\'');
+  db.exec(`UPDATE scans SET recipe_json='{"leadSources":["dependencies"]}';
+    UPDATE finding_occurrences SET details_json='{"provenance":{"lead":{"ruleId":"TEST"}}}'
+      WHERE id='occurrence-1'`);
   match(db, 0, 2);
   match(db, 1, 2);
+  assert.equal(
+    matchingInputs(
+      db,
+      comparison.selectedScan(db, ids[0]),
+      comparison.selectedScan(db, ids[1]),
+      [],
+      [],
+    ).knownFindingGroups,
+    undefined,
+  );
   const all = plan(ids);
   assert.equal(all.skippedPairs, 2);
   assert.equal(all.batches.length, 1);
@@ -825,6 +911,7 @@ test("matching plans retain unavailable links without loading future or cached e
   db.prepare("DELETE FROM scan_comparisons WHERE before_scan_id=?").run(ids[0]);
   const focused = plan([ids[0], ids[2]], ids[2]);
   assert.equal(focused.unavailableScans, 1);
+  assert.deepEqual(focused.batches[0].knownLeadIds, ["finding-1"]);
   assert.deepEqual(focused.batches[0].knownFindingGroups, [
     ["finding-1", "finding-2"],
   ]);
@@ -843,20 +930,15 @@ test("opening history repairs indexes for both target ownership keys", async (t)
   const { db, repositories, path } = await history(t);
   db.exec("DROP INDEX scans_by_target_path");
   await repositories();
-  const verifier = new DatabaseSync(path);
-  try {
-    const plan = verifier
-      .prepare(
-        "EXPLAIN QUERY PLAN SELECT target_device,target_inode,started_at,created_at FROM scans WHERE target_id=? OR target_path=?",
-      )
-      .all("target", "path")
-      .map((row) => row.detail)
-      .join(" ");
-    for (const key of ["target_id", "target_path"])
-      assert.ok(plan.includes(key + "=?"), plan);
-  } finally {
-    verifier.close();
-  }
+  const plan = openRaw(t, path)
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT target_device,target_inode,started_at,created_at FROM scans WHERE target_id=? OR target_path=?",
+    )
+    .all("target", "path")
+    .map((row) => row.detail)
+    .join(" ");
+  for (const key of ["target_id", "target_path"])
+    assert.ok(plan.includes(key + "=?"), plan);
 });
 
 test("scan activity ignores invalid dates and preserves fractional seconds before pagination", async (t) => {
@@ -968,5 +1050,147 @@ test("verified coverage is intersected with the exact frozen selection", async (
     "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) VALUES ('occurrence-0','closed','already_fixed',?)",
   ).run(now);
   assert.equal(compare("diff", { diffPaths: ["tests/test.ts"] }), "unknown");
-  assert.equal(compare("diff", { diffPaths: ["src/handler.ts"] }), "resolved");
+  assert.equal(
+    compare("diff", { diffPaths: ["src/handler.ts"] }),
+    "not_observed",
+  );
+});
+
+test("lead identity follows indirect matches before inferring caller links", async (t) => {
+  const { db, occurrence } = await history(t, "all");
+  occurrence(ids[0], "lead", "original");
+  occurrence(ids[1], "alias", "second");
+  occurrence(ids[2], "caller", "shared");
+  occurrence(ids[0], "other", "shared");
+  db.exec(
+    "UPDATE finding_locations SET relative_path='other.ts' WHERE occurrence_id='other'",
+  );
+  const { occurrenceAliases } = await importSource(
+    "src/workbench/finding-groups.ts",
+  );
+  const entries = new Map([
+    ["lead", { id: "lead", scanId: ids[0], finding: "original", lead: 1 }],
+    ["alias", { id: "alias", scanId: ids[1], finding: "second", lead: 0 }],
+    ["caller", { id: "caller", scanId: ids[2], finding: "shared", lead: 0 }],
+    ["other", { id: "other", scanId: ids[0], finding: "shared", lead: 0 }],
+  ]);
+  const aliases = occurrenceAliases(db, entries, [
+    ["alias", "caller"],
+    ["lead", "alias"],
+  ]);
+  assert.equal(aliases.root("caller"), aliases.root("lead"));
+  assert.notEqual(aliases.root("caller"), aliases.root("other"));
+
+  // A common library can be primary. Read even a legacy 64-bit secondary line.
+  db.exec(`UPDATE finding_locations SET relative_path='src/handler.ts' WHERE occurrence_id='other';
+    INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
+      VALUES('other','other.ts',9007199254740993,9007199254740993,1)`);
+  entries.get("alias")!.lead = 1;
+  db.exec("UPDATE finding_locations SET role='root_control'");
+  const direct = occurrenceAliases(db, entries, [["alias", "caller"]]);
+  assert.notEqual(direct.root("caller"), direct.root("other"));
+
+  db.exec("UPDATE finding_locations SET role='sink' WHERE sort_order=1");
+  const same = occurrenceAliases(db, entries, [["alias", "caller"]]);
+  assert.equal(same.root("caller"), same.root("other"));
+});
+
+test("an unreviewed lead sibling cannot inherit a different caller's dismissal", async (t) => {
+  const { deriveFindingIdentity } = await importSource(
+    "src/contract-values.ts",
+  );
+  const { db, occurrence, findings } = await history(t, "all");
+  const ruleId = "rule";
+  const identity = { anchor: "image decoder" };
+  const shared = deriveFindingIdentity(
+    ids[0],
+    "target0",
+    ruleId,
+    identity,
+  ).findingId;
+  db.exec(`DELETE FROM finding_occurrences;
+    UPDATE scans SET recipe_json='{"leadSources":["dependencies"]}'`);
+  occurrence(ids[0], "avatars", shared);
+  occurrence(ids[0], "lead", "receipts");
+  occurrence(ids[1], "next", shared);
+  db.prepare("UPDATE findings SET identity_anchor=? WHERE id IN (?,?)").run(
+    identity.anchor,
+    shared,
+    "receipts",
+  );
+  db.exec(`UPDATE finding_locations SET relative_path='avatars.ts' WHERE occurrence_id='avatars';
+    INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+      VALUES('avatars','closed','false_positive','Public images','2026-01-01T00:00:00Z')`);
+  db.prepare(
+    "UPDATE finding_occurrences SET details_json=? WHERE id='lead'",
+  ).run(
+    JSON.stringify({
+      ruleId,
+      provenance: { lead: { ruleId }, preservedIdentity: identity },
+    }),
+  );
+  const page = await findings({ status: "open" });
+  assert.ok(
+    page.findings.some(
+      (row: { occurrenceId: string }) => row.occurrenceId === "next",
+    ),
+  );
+  const { findingRelations } = await importSource(
+    "src/workbench/finding-relations.ts",
+  );
+  const preview = findingRelations(db, ids[1], now, ["next"])!.get("next");
+  assert.equal(preview.matches, undefined);
+
+  // Later Standard scans may omit the corroborating lead entirely.
+  db.prepare("UPDATE scans SET recipe_json='{}' WHERE id != ?").run(ids[0]);
+  occurrence(ids[2], "return", shared);
+  db.exec(
+    `UPDATE finding_locations SET relative_path='avatars.ts' WHERE occurrence_id='return'`,
+  );
+  const aliases = comparison.confirmedOccurrences(db, ["next", "return"]);
+  assert.notEqual(aliases.root("next"), aliases.root("return"));
+  const { matchingInputs } = await importSource(
+    "src/workbench/comparison-plan.ts",
+  );
+  const pair = matchingInputs(
+    db,
+    comparison.selectedScan(db, ids[1]),
+    comparison.selectedScan(db, ids[2]),
+    [],
+    [],
+  );
+  assert.deepEqual(pair.knownLeadIds, [shared]);
+
+  // Force ignores saved matches, even when the earlier lead is offline.
+  // Its caller evidence should still constrain the remaining Standard pair.
+  const { matchingPlan } = await importSource(
+    "src/workbench/comparison-plan.ts",
+  );
+  const scans = comparison.scans(db, "1 ORDER BY id", []);
+  db.exec(
+    `UPDATE finding_occurrences SET details_json='{"ruleId":"rule"}' WHERE id IN ('next','return')`,
+  );
+  const forced = matchingPlan(
+    db,
+    { force: true },
+    scans[2].path,
+    scans,
+    new Set(ids.slice(1)),
+  );
+  assert.deepEqual(forced.batches[0].knownLeadIds, [shared]);
+
+  // A corroborating review is stored on the Standard finding itself.
+  db.exec(`DELETE FROM finding_occurrences WHERE id='lead';
+    UPDATE finding_occurrences
+      SET details_json='{"provenance":{"corroboratingLeads":[{"ruleId":"rule"}]}}'
+      WHERE id='avatars'`);
+  assert.deepEqual(
+    matchingInputs(db, scans[1], scans[2], [], []).knownLeadIds,
+    [shared],
+  );
+  assert.ok(
+    (await findings({ status: "open" })).findings.some(
+      (row: { occurrenceId: string }) => row.occurrenceId === "next",
+    ),
+  );
 });

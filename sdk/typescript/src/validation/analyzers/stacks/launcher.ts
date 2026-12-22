@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { CodexSecurityError } from "../../../errors.js";
 import { requireOutputOutsideRepository } from "../../../runtime.js";
+import { SHORT_CLI_NAME } from "../../../version.js";
 import { investigationSubject } from "../../package.js";
 import { emitReviewed } from "../../check-output.js";
 import type {
@@ -13,7 +14,7 @@ import type {
   AnalyzerBatch,
 } from "../../check-output.js";
 import type { InvestigationAgent } from "../../cli.js";
-import { executeInvestigationRun, isHostedReport } from "../../hosted.js";
+import { executeInvestigationRun } from "../../hosted.js";
 import { investigationSkill } from "../../instructions.js";
 import { prepareStackInput, type StackPacket } from "./packet.js";
 
@@ -65,7 +66,11 @@ export async function prepareStackAnalyzer(options: {
 }) {
   const { repository, signal, runAgent, callerScope, vulnDescription } =
     options;
-  const subject = investigationSubject(options.subject, vulnDescription);
+  const subject = investigationSubject(
+    options.subject,
+    vulnDescription,
+    SHORT_CLI_NAME,
+  );
   const packet = await prepareStackInput({
     ...subject,
     repository,
@@ -121,15 +126,13 @@ export async function prepareStackAnalyzer(options: {
         });
         signal.throwIfAborted();
         const draft = await executeInvestigationRun("draft", { state, signal });
-        if (!isHostedReport(draft))
-          throw new CodexSecurityError("Missing investigation draft.");
-        const issue = draft.report.vulnerabilities[0]!;
+        const issue = draft.report.vulnerabilities[0];
         const rows = [
           ...issue.findings,
-          ...issue.analyses[0]!.coverage!.dispositions,
+          ...issue.analyses[0].coverage.dispositions,
         ];
         const revisions = new Map(
-          rows.map(({ conclusionClaim: ref }) => [ref!.id, ref!.revision]),
+          rows.map(({ conclusionClaim: ref }) => [ref.id, ref.revision]),
         );
         for (const { assessmentId, expectedRevision } of followUps)
           if ((revisions.get(assessmentId) ?? 0) <= expectedRevision)
@@ -172,26 +175,21 @@ export async function prepareStackAnalyzer(options: {
             signal,
             reviewedDraft: draft.report,
           });
-          if (!isHostedReport(final))
-            throw new CodexSecurityError("Missing investigation report.");
           const { target, status, vulnerabilities } = final.report;
-          const finalIssue = vulnerabilities[0]!;
-          finalIssue.analyses[0]!.audit!.reviews = Array.from(
+          const finalIssue = vulnerabilities[0];
+          finalIssue.analyses[0].audit.reviews = Array.from(
             decisions.values(),
             ({ assessmentId, reason }) => ({ assessmentId, reason }),
           );
           for (const finding of finalIssue.findings) {
-            const { reason } = decisions.get(finding.conclusionClaim!.id)!;
+            const { reason } = decisions.get(finding.conclusionClaim.id)!;
             emitReviewed(emit, options.subject, finding, reason);
           }
           // The combined check synthesizes a verdict across all enabled analyzers.
           return {
             target,
             status,
-            vulnerabilities: vulnerabilities.map((v) => ({
-              ...v,
-              result: null,
-            })),
+            vulnerabilities: [{ ...finalIssue, result: null }],
           };
         }
         if (attempt === 3)

@@ -2,8 +2,11 @@ import { mkdtemp, chmod, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { asRecord } from './json.ts';
-import { readReportFile, type ScanResults } from './results.ts';
+import { type Finding, readFinding, readReportFile, type ScanResults } from './results.ts';
 import type { Inputs } from './inputs.ts';
+
+// Compare the locations and severities shown by the Action without rewriting report text.
+const annotation = ({severity, path, startLine, endLine}: Finding) => [severity, path, startLine, endLine];
 
 export async function collectReports(result: ScanResults): Promise<Map<string, Buffer>> {
   const reports = new Map<string, Buffer>();
@@ -11,22 +14,25 @@ export async function collectReports(result: ScanResults): Promise<Map<string, B
   for (const [name, path] of [
     ['scan-manifest.json', result.paths.manifestPath], ['findings.json', result.paths.jsonPath],
     ['coverage.json', result.paths.coveragePath],
-  ]) {
+  ] as const) {
     if (!path) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
     // Check the bytes being collected, independently of the CLI stdout envelope.
     let document;
+    let annotations;
     try {
       document = asRecord(JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(data)));
+      if (name === 'findings.json' && Array.isArray(document?.findings))
+        annotations = document.findings.map(item => annotation(readFinding(item)));
     } catch (error) {
       throw new Error(`Invalid required report: ${name}. ${error instanceof Error ? error.message : String(error)}`);
     }
-    const {findings, scanId, documentType} = document ?? {};
+    const {scanId, documentType} = document ?? {};
     const scan = asRecord(document?.scan);
     const valid = name === 'scan-manifest.json'
       ? scan?.id === expected?.id && scan?.status === expected?.status && isDeepStrictEqual(scan?.target, expected?.target)
       : scanId === expected?.id && (name === 'findings.json'
-        ? Array.isArray(findings) && findings.length === result.findings.length : documentType === 'codex-security.coverage');
+        ? isDeepStrictEqual(annotations, result.findings.map(annotation)) : documentType === 'codex-security.coverage');
     if (!expected || !valid)
       throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
     reports.set(name, data);
