@@ -5,12 +5,15 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { constants, zstdCompressSync } from "node:zlib";
 import { afterEach, beforeAll, expect, test } from "bun:test";
+import { jsonLines } from "./support/json.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   writeSession,
   basicUsage,
+  legacyUsageRecord,
   responseMessage,
+  progressMarker,
 } from "./support/usage-rollout.js";
 
 const temporaryDirectory = useTestDirectory(
@@ -52,34 +55,22 @@ for (const observeSessionEvents of [false, true]) {
     async (tail) => {
       const root = await temporaryDirectory();
       const home = join(root, "home");
-      await writeSession(home, "parent", {
-        input_tokens: 100,
-        output_tokens: 10,
-      });
+      await writeSession(home, "parent", basicUsage(100, 10));
       const frame = (records: unknown[]) =>
         zstdCompressSync(
-          `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+          jsonLines(records) + "\n",
           tail === "bad checksum"
             ? { params: { [constants.ZSTD_c_checksumFlag]: 1 } }
             : undefined,
         );
-      const usage = (input: number, output: number) => ({
-        type: "event_msg",
-        payload: {
-          type: "token_count",
-          info: {
-            total_token_usage: { input_tokens: input, output_tokens: output },
-          },
-        },
-      });
       const firstFrame = frame([
         {
           type: "session_meta",
           payload: { id: "worker", parent_thread_id: "parent" },
         },
-        usage(900, 90),
+        legacyUsageRecord(basicUsage(900, 90)),
       ]);
-      const lastFrame = frame([usage(1_900, 190)]);
+      const lastFrame = frame([legacyUsageRecord(basicUsage(1_900, 190))]);
       if (tail === "bad checksum") {
         const offset = lastFrame.length - 1;
         lastFrame[offset] = lastFrame[offset]! ^ 1;
@@ -127,15 +118,11 @@ for (const observeSessionEvents of [false, true]) {
       const result = JSON.parse(stdout);
       if (tail !== "complete") {
         expect(result.error).not.toBeNull();
-        expect(result.measurement.coverage).toBe("partial");
         expect(result.measurement.missingThreadCount).toBeGreaterThan(0);
-        expect(result.measurement.usage).toMatchObject({
-          input_tokens: 1_000,
-          output_tokens: 100,
-        });
-        expect(result.measurement.cost).toMatchObject({
-          inputTokens: 1_000,
-          outputTokens: 100,
+        expect(result.measurement).toMatchObject({
+          coverage: "partial",
+          usage: { input_tokens: 1_000, output_tokens: 100 },
+          cost: { inputTokens: 1_000, outputTokens: 100 },
         });
       } else {
         expect(result.error).toBeNull();
@@ -151,36 +138,58 @@ for (const observeSessionEvents of [false, true]) {
   );
 }
 
-test("cost-only tracking does not retain unrelated marker-free message history", async () => {
-  const root = await temporaryDirectory();
-  await writeSession(root, "scan-thread", basicUsage(100, 10));
-  const history = await writeSession(root, "unrelated-history", {});
-  const file = await open(history, "a");
-  try {
-    for (let batch = 0; batch < 200; batch++) {
-      const lines = Array.from({ length: 1_000 }, (_, index) =>
-        JSON.stringify(
-          responseMessage(`Historical note ${batch * 1_000 + index}`),
-        ),
-      );
-      await file.write(lines.join("\n") + "\n");
+test.each(["unrelated", "progress"])(
+  "cost-only tracking does not retain %s message history",
+  async (kind) => {
+    const root = await temporaryDirectory();
+    const session = await writeSession(
+      root,
+      "scan-thread",
+      basicUsage(100, 10),
+    );
+    const history =
+      kind === "progress"
+        ? session
+        : await writeSession(root, "unrelated-history", {});
+    const file = await open(history, "a");
+    try {
+      for (let batch = 0; batch < 200; batch++) {
+        const lines = Array.from({ length: 1_000 }, (_, index) => {
+          const n = batch * 1_000 + index;
+          return JSON.stringify(
+            responseMessage(
+              kind === "progress"
+                ? progressMarker("validation", n, 200_000)
+                : `Historical note ${n}`,
+            ),
+          );
+        });
+        await file.write(lines.join("\n") + "\n");
+      }
+    } finally {
+      await file.close();
     }
-  } finally {
-    await file.close();
-  }
-  const stdout = await runCostModule(
-    root,
-    `
+    const stdout = await runCostModule(
+      root,
+      `
       const { ScanCostTracker } = await import(moduleUrl);
       const tracker = new ScanCostTracker({codexHome: ${JSON.stringify(root)}, model: "gpt-5.6-sol", onCost() {}});
       tracker.start("scan-thread");
+      if (${kind === "progress"}) {
+        for (let i = 0; i < 200_000; i++) {
+          const event = { type: "item.completed", item: { type: "agent_message", id: "item-" + i, text: "batch " + i } };
+          const progress = { phase: "validation", filesCompleted: i, filesTotal: 200_000 };
+          if (tracker.recordParentProgress(progress, event)) tracker.acceptParentProgress(progress, event);
+        }
+      }
       const result = await tracker.stop();
       console.log(result.usage.total_tokens);
     `,
-    ["--max-old-space-size=64"],
-  );
-  expect(stdout).toBe("110");
-});
+      ["--max-old-space-size=64"],
+    );
+    expect(stdout).toBe("110");
+  },
+);
 
 test("does not retain completed command payloads when native logs are absent", async () => {
   const root = await temporaryDirectory();

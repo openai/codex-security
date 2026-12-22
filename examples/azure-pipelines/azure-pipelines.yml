@@ -30,7 +30,7 @@ resources:
 
 variables:
   # Review and test upgrades against a full scan, a committed diff, and SARIF export.
-  codexSecurityVersion: "0.15.1"
+  codexSecurityVersion: "0.16.0"
   awsServiceConnection: codex-security-bedrock
   awsRegion: us-east-1
   bedrockModelId: REPLACE_WITH_APPROVED_MODEL_ID

@@ -86,6 +86,41 @@ function policyFilesystem(f: PolicyFixture) {
   return permissions.codex_security_policy.filesystem;
 }
 
+async function rejectPolicyState(repository: string, stateDir: string) {
+  const observed: OperationTelemetryEvent[] = [];
+  await using client = new InternalSecurity(
+    {},
+    { environment: { CODEX_SECURITY_STATE_DIR: stateDir } },
+  );
+  await expect(client.preflightPolicy(repository)).rejects.toMatchObject({
+    pathKind: "state",
+  });
+  await expect(
+    client.generatePolicy(repository, {
+      onTelemetry: (event) => observed.push(event),
+    }),
+  ).rejects.toThrow("outside the protected scan root");
+  expect(observed).toMatchObject([
+    { type: "attempt_started" },
+    {
+      type: "attempt_finished",
+      outcome: "failed",
+      collection: { persisted: 0, writeFailures: 0 },
+    },
+  ]);
+  await expect(readdir(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
+}
+
+async function rejectAlternateState(repository: string, metadata: string) {
+  const objects = join(dirname(metadata), "external-objects");
+  await mkdir(join(objects, "info"), { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(metadata, "objects", "info", "alternates"),
+    `${objects}\n`,
+  );
+  await rejectPolicyState(repository, join(objects, "state"));
+}
+
 describe("CodexSecurity policy API", () => {
   test("an unreadable or malformed adjacent package cannot expand executable permissions", async () => {
     const { root } = await fixture();
@@ -427,27 +462,33 @@ describe("CodexSecurity policy API", () => {
 
   test("keeps prompt data on one encoded line", async () => {
     const marker = "source\u0085line\u2028separator\u2029end";
-    const scope = `component-${marker}`;
+    const encoded = "source\\u0085line\\u2028separator\\u2029end";
+    const scope = "component-" + marker;
     await using f = await setup({
-      stream: async function* (stage) {
-        yield* policyEvents(stage, {
+      stream: (stage) =>
+        policyEvents(stage, {
           ...stageResult(stage),
-          questions: [marker],
+          questions: [stage + "-" + marker],
           reviewNotes: [marker],
-        });
-      },
+        }),
     });
     await mkdir(join(f.repository, scope));
-    await writeFile(join(f.repository, "SECURITY.md"), `# Policy\n${marker}\n`);
-    const draft = await f.security.generatePolicy(f.repository, {
+    await writeFile(join(f.repository, "SECURITY.md"), "# Policy-" + marker);
+    const draft = await f.generate({
       path: scope,
-      outputDir: f.outputDir,
-      answerQuestions: async () => marker,
+      answerQuestions: async () => "owner-" + marker,
     });
+    expect(f.prompts).toHaveLength(3);
     for (const prompt of f.prompts) {
       expect(prompt).not.toMatch(/[\u0085\u2028\u2029]/u);
-      expect(prompt).toContain("source\\u0085line\\u2028separator\\u2029end");
+      expect(prompt).toContain("component-" + encoded);
+      expect(prompt).toContain("Policy-" + encoded);
     }
+    for (const prompt of f.prompts.slice(1)) {
+      expect(prompt).toContain("architecture-" + encoded);
+      expect(prompt).toContain("owner-" + encoded);
+    }
+    expect(f.prompts[2]).toContain("threat_model-" + encoded);
     expect(draft.reviewNotes).toContain(marker);
   });
 
@@ -455,9 +496,7 @@ describe("CodexSecurity policy API", () => {
     const content = `${POLICY}\n\u001b]52;c;c3ludGhldGlj\u0007\u202eOwner note\n`;
     await using f = await setup({
       config: { pythonPath: "configured-policy-python" },
-      stream: async function* (stage) {
-        yield* policyEvents(stage, stageResult(stage, content));
-      },
+      stream: (stage) => policyEvents(stage, stageResult(stage, content)),
     });
     const draft = await f.generate();
     const preview = await f.security.previewPolicy(draft);
@@ -634,21 +673,7 @@ describe("CodexSecurity policy API", () => {
             f.security.generatePolicy(repository, { outputDir }),
           ).rejects.toThrow("outside the protected scan root");
         }
-        await using state = new InternalSecurity(
-          {},
-          { environment: { CODEX_SECURITY_STATE_DIR: outputDir } },
-        );
-        await expect(state.preflightPolicy(repository)).rejects.toMatchObject({
-          pathKind: "state",
-        });
-        if (kind === "linked" && metadata === gitDirectory) {
-          await expect(state.generatePolicy(repository)).rejects.toThrow(
-            "outside the protected scan root",
-          );
-        }
-        await expect(readdir(outputDir)).rejects.toMatchObject({
-          code: "ENOENT",
-        });
+        await rejectPolicyState(repository, outputDir);
       }
       expect(f.prepare).not.toHaveBeenCalled();
       expect(f.threads).toHaveLength(0);
@@ -658,6 +683,7 @@ describe("CodexSecurity policy API", () => {
         expect(thread.additionalDirectories).not.toContain(common);
         expect(thread.additionalDirectories).not.toContain(gitDirectory);
       }
+      if (kind === "separate") await rejectAlternateState(repository, common);
     }
   });
 
@@ -890,10 +916,7 @@ describe("CodexSecurity policy API", () => {
         );
       }
       await writeFile(join(bare, "SECURITY.md"), "Bare Git policy fixture");
-      await f.security.generatePolicy(f.repository, {
-        path: scope,
-        outputDir: f.outputDir,
-      });
+      await f.generate({ path: scope });
       const filesystem = policyFilesystem(f);
       for (const path of [
         join(f.repository, ".git"),
@@ -997,6 +1020,8 @@ describe("CodexSecurity policy API", () => {
         outputDir: join(metadata, "policy-output"),
       }),
     ).rejects.toThrow("outside");
+    await rejectPolicyState(f.repository, join(metadata, "state"));
+    await rejectAlternateState(f.repository, metadata);
     expect(f.threads).toHaveLength(0);
   });
 
@@ -1009,12 +1034,12 @@ describe("CodexSecurity policy API", () => {
         join(f.repository, "SECURITY.md"),
         "# Root policy\nInherited guidance.\n",
       );
-      const options = { path: `./${scope}`, outputDir: f.outputDir };
-      const preflight = await f.security.preflightPolicy(f.repository, options);
+      const options = { path: "./" + scope };
+      const preflight = await f.preflight(options);
       expect(preflight.scope).toBe(scope);
       expect(preflight.targetPath).toBe(join(component, "SECURITY.md"));
       expect(f.prepare).not.toHaveBeenCalled();
-      const generated = await f.security.generatePolicy(f.repository, options);
+      const generated = await f.generate(options);
       expect(generated.scope).toBe(scope);
       expect(f.prompts[0]).toContain("Inherited guidance.");
       expect(await securityPolicyDiff(generated)).toContain(
@@ -1138,17 +1163,14 @@ describe("CodexSecurity policy API", () => {
       f.repository,
     );
     expect(f.configuration().env?.["CODEX_SECURITY_SCAN_ID"]).toBeUndefined();
-    expect(result.cost?.inputTokens).toBe(300);
-    expect(result.cost?.outputTokens).toBe(30);
-    expect(result.cost?.estimatedUsd).toBe(0.0024);
-    expect(result.cost?.estimatedUsdRange?.min).toBe(0.0024);
-    expect(result.cost?.estimatedUsdRange?.max).toBe(0.00435);
-    expect(result.cost?.estimatedUsdRange?.context).toBe("unknown");
-    expect(result.cost?.pricing?.longContextUsdPerMillionTokens?.input).toBe(
-      10,
-    );
-    expect(result.cost?.estimatedUsd).toBe(0.0024);
-    expect(costs).toEqual([0.0008, 0.0016, result.cost!.estimatedUsd]);
+    expect(result.cost).toMatchObject({
+      inputTokens: 300,
+      outputTokens: 30,
+      estimatedUsd: 0.0024,
+      estimatedUsdRange: { min: 0.0024, max: 0.00435, context: "unknown" },
+      pricing: { longContextUsdPerMillionTokens: { input: 10 } },
+    });
+    expect(costs).toEqual([0.0008, 0.0016, 0.0024]);
     expect(await readFile(result.draftPath, "utf8")).toBe(POLICY);
     expect(await readFile(result.targetPath, "utf8")).toContain(
       "Keep the reporting channel.",
@@ -1176,12 +1198,9 @@ describe("CodexSecurity policy API", () => {
         ...f.runtime.plugin,
         pluginRoot,
       };
-      await expect(
-        f.security.generatePolicy(f.repository, {
-          path: scope,
-          outputDir: f.outputDir,
-        }),
-      ).rejects.toThrow("changed after");
+      await expect(f.generate({ path: scope })).rejects.toThrow(
+        "changed after",
+      );
       expect(f.threads).toHaveLength(0);
       expect(await readFile(join(f.repository, "SECURITY.md"), "utf8")).toBe(
         "# Concurrent policy\n",
@@ -1228,12 +1247,9 @@ describe("CodexSecurity policy API", () => {
       await mkdir(join(f.repository, "component"));
       policyPath = join(f.repository, "SECURITY.md");
       await writeFile(policyPath, "# Original policy\n");
-      await expect(
-        f.security.generatePolicy(f.repository, {
-          path: scope,
-          outputDir: f.outputDir,
-        }),
-      ).rejects.toThrow("changed after");
+      await expect(f.generate({ path: scope })).rejects.toThrow(
+        "changed after",
+      );
       expect(f.threads).toHaveLength(3);
       expect((await readdir(f.outputDir)).sort()).toEqual([
         "SECURITY.md",

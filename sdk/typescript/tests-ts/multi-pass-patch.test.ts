@@ -29,10 +29,9 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch test ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch test ");
 type TestDependencies = ReturnType<typeof dependencies>;
 type Run = TestDependencies["runCodex"];
 
@@ -42,7 +41,7 @@ const parallel = [finding, "--candidates", "2"];
 const checkExisting = [finding, "--candidates", "1", "--allow-no-patch"];
 
 async function fixture({ automaticModel = false } = {}) {
-  const root = await fixtures.temporaryDirectory();
+  const root = await temporaryDirectory();
   const repository = join(root, "source");
   const environment = {
     ...exportEnvironment(),
@@ -1559,7 +1558,7 @@ test("multi-pass preserves a leading U+FEFF in the first new path", async () => 
 
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
-  const outside = await fixtures.temporaryDirectory();
+  const outside = await temporaryDirectory();
   const ignore = join(repository, ".gitignore");
   await writeFile(ignore, "generated\n");
   git(repository, "add", ".gitignore");

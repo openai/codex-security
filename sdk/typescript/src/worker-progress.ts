@@ -96,46 +96,33 @@ export type ScanWorkerStatus = {
   kind: "dispatch";
 } & z.infer<typeof dispatchSchema>;
 
-export function workerStatusFromEvent(
+export function scanProgressFromEvent(
   event: Readonly<Record<string, unknown>>,
-): ScanWorkerStatus | null {
-  if (event["type"] !== "item.completed" || !isRecord(event["item"])) {
-    return null;
-  }
-  const item = event["item"];
-  if (item["type"] === "agent_message") return dispatchStatus(item);
-  return null;
-}
-
-export function scanProgressUpdatesFromEvent(
-  event: Readonly<Record<string, unknown>>,
-): ScanProgress[] {
-  if (event["type"] !== "item.completed" || !isRecord(event["item"])) {
-    return [];
-  }
-  const item = event["item"];
-  const output =
-    item["type"] === "agent_message"
-      ? item["text"]
-      : item["type"] === "command_execution"
-        ? item["aggregated_output"]
-        : null;
-  return typeof output === "string" ? scanProgressUpdatesFromText(output) : [];
+): { updates: ScanProgress[]; workerStatus: ScanWorkerStatus | null } {
+  const item = event["type"] === "item.completed" ? event["item"] : null;
+  if (!isRecord(item)) return { updates: [], workerStatus: null };
+  const agent = item["type"] === "agent_message";
+  const output = agent
+    ? item["text"]
+    : item["type"] === "command_execution"
+      ? item["aggregated_output"]
+      : null;
+  return readMarkers(typeof output === "string" ? output : "", agent);
 }
 
 export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
-  const updates: ScanProgress[] = [];
-  for (const payload of markerPayloads(output, SCAN_PROGRESS_PREFIX)) {
-    const parsed = scanProgressSchema.safeParse(parseJson(() => payload));
-    if (parsed.success) updates.push(parsed.data);
-  }
-  return updates;
+  return readMarkers(output, false).updates;
 }
 
-/** Read standalone markers outside Markdown fences. */
-function markerPayloads(text: string, prefix: string): string[] {
-  if (!text.includes(prefix)) return [];
-  const payloads: string[] = [];
+/** Read standalone markers outside Markdown fences in one pass. */
+function readMarkers(text: string, agent: boolean) {
+  const updates: ScanProgress[] = [];
+  if (
+    !text.includes(SCAN_PROGRESS_PREFIX) &&
+    !(agent && text.includes(WORKER_STATUS_PREFIX))
+  )
+    return { updates, workerStatus: null };
+  const dispatches: string[] = [];
   let fence: { marker: string; length: number } | null = null;
   for (const line of text.split(/\r\n?|\n/u)) {
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
@@ -154,18 +141,20 @@ function markerPayloads(text: string, prefix: string): string[] {
       }
       continue;
     }
-    if (fence === null && line.startsWith(prefix)) {
-      payloads.push(line.slice(prefix.length));
+    if (fence !== null) continue;
+    if (line.startsWith(SCAN_PROGRESS_PREFIX)) {
+      const parsed = scanProgressSchema.safeParse(
+        parseJson(() => line.slice(SCAN_PROGRESS_PREFIX.length)),
+      );
+      if (parsed.success) updates.push(parsed.data);
+    } else if (agent && line.startsWith(WORKER_STATUS_PREFIX)) {
+      dispatches.push(line.slice(WORKER_STATUS_PREFIX.length));
     }
   }
-  return payloads;
+  return { updates, workerStatus: dispatchStatus(dispatches) };
 }
 
-function dispatchStatus(
-  item: Readonly<Record<string, unknown>>,
-): ScanWorkerStatus | null {
-  if (typeof item["text"] !== "string") return null;
-  const payloads = markerPayloads(item["text"], WORKER_STATUS_PREFIX);
+function dispatchStatus(payloads: string[]): ScanWorkerStatus | null {
   const payload = payloads[0];
   if (payloads.length !== 1 || payload === undefined) return null;
   const parsed = dispatchSchema.safeParse(parseJson(() => payload));

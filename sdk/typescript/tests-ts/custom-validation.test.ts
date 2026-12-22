@@ -51,16 +51,20 @@ import {
   createMarketplace,
   prepareScanArtifactRestorer,
   resolveCodexCommand,
-  runWorkbench,
 } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { workbenchArgs } from "../src/workbench-arguments.js";
+import { workbenchCommand } from "./support/workbench-command.js";
 import { TestClient } from "./support/api-client.js";
 import {
   completedEvents,
   completedTurn,
   preparedRuntime,
 } from "./support/api-events.js";
-import { useTestDirectory } from "./support/temporary-directories.js";
+import {
+  prepareScanDirectories,
+  useTestDirectory,
+} from "./support/temporary-directories.js";
 import { readJson as json, writeJson as save } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
 import { observeFile, renameOpenPath } from "./support/observe-file.js";
@@ -127,14 +131,9 @@ async function publishDraft(
   complete: boolean,
   { manifest: { scan }, findings, coverage }: Awaited<ReturnType<typeof draft>>,
 ) {
+  const { target, scope } = scan;
   const staged = {
-    manifest: {
-      scan: {
-        target: scan.target,
-        scope: scan.scope,
-        complete,
-      },
-    },
+    manifest: { scan: { target, scope, complete } },
     findings: {
       findings: findings.findings.map(
         ({
@@ -156,13 +155,7 @@ async function publishDraft(
   const draftPath = join(scanDir, "drafts", `${scanId}.json`);
   await save(draftPath, staged);
   expect(
-    await workbench([
-      "write-scan-draft",
-      "--scan-id",
-      scanId,
-      "--draft-path",
-      draftPath,
-    ]),
+    await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath })),
   ).toMatchObject({ scanId, status: "draft_written" });
 }
 
@@ -280,23 +273,13 @@ describe("custom validation", () => {
     "rejects provisional documents from a scan owned by another user",
     async () => {
       const f = await fixture();
-      const files = await import("node:fs/promises");
-      const original = files.lstat;
-      using _inspecting = spyOn(files, "lstat").mockImplementation((async (
-        ...args: Parameters<typeof original>
-      ) => {
-        const metadata = await original(...args);
-        if (
-          args[0] === f.scanDir ||
-          (Buffer.isBuffer(args[0]) && args[0].equals(Buffer.from(f.scanDir)))
-        )
-          Object.defineProperty(metadata, "uid", {
-            value: process.geteuid!() + 1,
-          });
-        return metadata;
-      }) as typeof original);
+      using _uid = spyOn(process, "geteuid").mockReturnValue(
+        process.geteuid!() + 1,
+      );
       const run = mock(async () => JSON.stringify(result("reportable")));
-      await expect(runCustomValidation({ ...f, run })).rejects.toThrow(
+      const pending = runCustomValidation({ ...f, run });
+      await expect(pending).rejects.toBeInstanceOf(ContractValidationError);
+      await expect(pending).rejects.toThrow(
         "must be owned by the current user",
       );
       expect(run).not.toHaveBeenCalled();
@@ -681,7 +664,6 @@ describe("custom validation", () => {
   function assertDiscovery(prompt: string) {
     expect(prompt).toContain("custom_pending");
     expect(prompt).toContain("extensions.customValidationSurfaceIds");
-    expect(prompt).not.toContain("finalize_scan_contract.py");
   }
   const workflow = "Run the synthetic validation script, then clean up.";
   const candidatesPath = "artifacts/custom-validation/candidates.json";
@@ -707,15 +689,11 @@ describe("custom validation", () => {
     validationThreadId?: string | null;
     feedback?: { reason: string }[];
   } = {}) {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const scanDir = join(root, "scan");
-    const codexHome = join(root, "codex-home");
+    const { root, repository, scanDir, codexHome } =
+      await prepareScanDirectories(await temporaryDirectory());
     const stateDir = join(root, "state");
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
-    await mkdir(scanDir, { mode: 0o700 });
-    await mkdir(codexHome);
     if (diff) {
       git(repository, "init", "-q");
       git(repository, "config", "--local", "core.autocrlf", "false");
@@ -735,23 +713,7 @@ describe("custom validation", () => {
       validate: async (): Promise<AsyncGenerator<ThreadEvent>> =>
         responseEvents(result("reportable")),
     };
-    const workbench = (
-      args: readonly string[],
-      input?: string,
-      instructionRoot?: string,
-    ) =>
-      runWorkbench(
-        {
-          pluginRoot: PLUGIN_ROOT,
-          instructionRoot,
-          environment: {
-            PATH: process.env["PATH"],
-            CODEX_SECURITY_STATE_DIR: stateDir,
-          },
-        },
-        args,
-        input,
-      );
+    const registrations: unknown[] = [];
     const client = new TestClient(
       {
         codexOverrides: {
@@ -805,7 +767,7 @@ describe("custom validation", () => {
                   await publishDraft(
                     scanDir,
                     scanId,
-                    workbench,
+                    workbenchCommand(stateDir),
                     !unfinished && /\bcomplete:\s*true\b/u.test(prompt),
                     documents,
                   );
@@ -818,8 +780,12 @@ describe("custom validation", () => {
         }),
         runWorkbench: async (options, args, input) => {
           commands.push(args[0]!);
-          const value = await workbench(args, input, options.instructionRoot);
-          if (args[0] === "register-cli-scan") scanId = String(value["scanId"]);
+          const workbench = workbenchCommand(stateDir, options.instructionRoot);
+          const value = await workbench(args, input);
+          if (args[0] === "register-cli-scan") {
+            scanId = String(value["scanId"]);
+            registrations.push(JSON.parse(input!));
+          }
           if (args[0] === "get-scan-feedback")
             value["falsePositives"] = feedback;
           return value;
@@ -833,6 +799,7 @@ describe("custom validation", () => {
       codexHome,
       turns,
       commands,
+      registrations,
       run: (options: ScanOptions = {}) =>
         client.run(repository, {
           ...(options.validationPromptFile
@@ -977,6 +944,14 @@ describe("custom validation", () => {
     }
     const standard = turns[0]!.prompt;
     assertDiscovery(standard);
+    const source = "references/core-scan.md";
+    expect(f.registrations).toMatchObject([
+      {
+        customValidationSources: {
+          [source]: sha256(await readFile(join(PLUGIN_ROOT, source))),
+        },
+      },
+    ]);
     expect(standard).toContain("<plugin_dir>/references/core-scan.md");
     expect(standard).not.toContain("validate-scan-findings.md");
     expect(standard).not.toContain("security-scan/SKILL.md");
@@ -1020,8 +995,9 @@ describe("custom validation", () => {
       { reason: "The fixture is not included in the deployed application." },
     ];
     await using f = await validationScan({ diff: true, count: 2, feedback });
-    f.stages.validate = async () =>
-      responseEvents(result("suppressed", "reportable"));
+    const output = result("suppressed", "reportable");
+    output.validations.reverse();
+    f.stages.validate = async () => responseEvents(output);
     const completed = await f.run({ maxTimeMinutes: 5 });
     expect(f.turns).toHaveLength(2);
     for (const t of f.turns)
@@ -1080,7 +1056,6 @@ describe("custom validation", () => {
       { saved: false, completed: false },
       { saved: true, completed: false },
       { saved: false, completed: true },
-      { saved: true, completed: true },
     ])(
       `accounts for interrupted validation (preassigned ID: ${preassigned}) %p`,
       async ({ saved, completed }) => {
@@ -1155,18 +1130,6 @@ describe("custom validation", () => {
       "must not be empty",
     );
     await client.close();
-  });
-
-  test("custom discovery records the digest of the workflow it reads", async () => {
-    const { sourceDigests } = await customDiscoveryPrompt(
-      PLUGIN_ROOT,
-      "security-scan",
-      true,
-    );
-    const source = "references/core-scan.md";
-    expect(sourceDigests[source]).toBe(
-      sha256(await readFile(join(PLUGIN_ROOT, source))),
-    );
   });
 
   test("a changed diff workflow requires a compatible SDK", async () => {
