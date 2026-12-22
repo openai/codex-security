@@ -1,9 +1,6 @@
 import { jsonCodex } from "./support/codex.js";
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-} from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 import { sha256 } from "./support/finding-identity.js";
 import {
   publicationPayload,
@@ -31,7 +28,7 @@ import {
 } from "../src/publish.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import { execFileSync } from "node:child_process";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 
 const SCAN_ID = "11111111-1111-4111-8111-111111111111";
@@ -42,7 +39,8 @@ const OPTIONS = {
 } as const;
 
 const NODE_EXECUTABLE = nodeCommand().command;
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-publication-integration-",
 );
 
@@ -58,8 +56,6 @@ interface StoredPublication {
   external_id: string;
   external_url: string;
 }
-
-afterEach(cleanup);
 
 async function fixture(count: number) {
   return publicationHistory(await temporaryDirectory(), SCAN_ID, { count });
@@ -369,18 +365,19 @@ describe("database-backed Linear publication integration", () => {
         }),
       });
     const command = ["publish", "scan", "--to", "linear"];
-    const run = async (...flags: string[]) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      const code = await runCli([...command, ...flags, "--json"], cli);
-      expect(stdout.text()).not.toContain(key);
+    const run = async (exitCode: number, ...flags: string[]) => {
+      const { stdout, stderr } = await expectCliExit(
+        exitCode,
+        [...command, ...flags, "--json"],
+        cli,
+      );
+      expect(stdout).not.toContain(key);
       return {
-        code,
-        result: JSON.parse(stdout.text()) as PublishScanResult,
-        progress: stderr.text(),
+        result: JSON.parse(stdout) as PublishScanResult,
+        progress: stderr,
       };
     };
-    const initial = await run("scan");
-    expect(initial.code).toBe(2);
+    const initial = await run(2, "scan");
     expect(initial.result.counts).toEqual({
       findings: 2,
       created: 1,
@@ -397,16 +394,14 @@ describe("database-backed Linear publication integration", () => {
       checkScanPublicationInternal(directory, options, {
         environment: localEnvironment,
       });
-    const checkOutput = captureCli(main, "stdout");
     const database = join(completed.stateDirectory, "workbench.sqlite3");
     const before = sha256(await readFile(database));
-    expect(
-      await checkOutput.run(
-        ["publish", "check", "scan", "--linear-team", OPTIONS.teamId, "--json"],
-        checkCli,
-      ),
-    ).toBe(0);
-    const checked = JSON.parse(checkOutput.text());
+    const { stdout: checkOutput } = await expectCliExit(
+      0,
+      ["publish", "check", "scan", "--linear-team", OPTIONS.teamId, "--json"],
+      checkCli,
+    );
+    const checked = JSON.parse(checkOutput);
     expect(checked.counts).toEqual({ findings: 2, recorded: 1, pending: 1 });
     expect(checked.access.issueCreation).toBe("not-tested");
     expect(checked.recorded).toEqual(initial.result.created);
@@ -414,18 +409,13 @@ describe("database-backed Linear publication integration", () => {
 
     failSecond = false;
     attempted.length = 0;
-    const human = createCliTest(main);
-    expect(
-      await human.runCli(
-        [...command, "--scan", SCAN_ID, "--skip-existing"],
-        cli,
-      ),
-      human.stderr.text(),
-    ).toBe(0);
-    expect(human.stdout.text()).toContain("1 total issue created");
-    expect(human.stdout.text()).toContain(
-      "1 previously recorded issue skipped",
+    const human = await expectCliExit(
+      0,
+      [...command, "--scan", SCAN_ID, "--skip-existing"],
+      cli,
     );
+    expect(human.stdout).toContain("1 total issue created");
+    expect(human.stdout).toContain("1 previously recorded issue skipped");
     expect(attempted).toEqual([completed.findings[1]!.findingId]);
     const retry = await readJson<PublishScanResult>(receiptPath(completed));
     expect(retry.skipped).toEqual(initial.result.created);
@@ -448,8 +438,7 @@ describe("database-backed Linear publication integration", () => {
 
     const receipt = await readFile(receiptPath(completed), "utf8");
     attempted.length = 0;
-    const repeated = await run("--scan-dir", "scan", "--skip-existing");
-    expect(repeated.code).toBe(0);
+    const repeated = await run(0, "--scan-dir", "scan", "--skip-existing");
     expect(repeated.result.counts).toEqual({
       findings: 2,
       created: 0,
@@ -464,6 +453,7 @@ describe("database-backed Linear publication integration", () => {
     environment.CODEX_SECURITY_LINEAR_API_KEY = "wrong-key";
     assignee = "user-123";
     const unguarded = await run(
+      0,
       "scan",
       "--linear-team",
       OPTIONS.teamId,
@@ -472,7 +462,6 @@ describe("database-backed Linear publication integration", () => {
       "--linear-assignee",
       assignee,
     );
-    expect(unguarded.code).toBe(0);
     const created = unguarded.progress.indexOf("Created");
     expect(unguarded.progress).toContain(
       "[1/2] Saved Linear publication evidence.",
@@ -827,8 +816,7 @@ describe("database-backed Linear publication integration", () => {
     try {
       expect(
         await Promise.race([
-          runCapturedCli(
-            main,
+          createCliTest(main).runCli(
             ["publish", "scan", completed.scanDirectory, "--to", "linear"],
             cli,
           ),

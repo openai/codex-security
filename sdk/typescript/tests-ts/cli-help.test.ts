@@ -8,7 +8,6 @@ import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "../src/config.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
-import { captureCli } from "./support/cli-run.js";
 
 async function help(args: readonly string[], columns?: number) {
   const stdout = capture(true);
@@ -463,9 +462,8 @@ describe("CLI help", () => {
     ["mcp", "doctr", "doctor"],
     ["skills", "lsit", "list"],
   ])("preserves suggested verbs for %s %s", async (group, typo, verb) => {
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run([group, typo], dependencies())).toBe(2);
-    expect(stderr.text()).toContain(`Did you mean '${verb}'?`);
+    const { stderr } = await expectCliExit(2, [group, typo], dependencies());
+    expect(stderr).toContain(`Did you mean '${verb}'?`);
   });
 
   test("manifest typos keep the suggested integration verb and argument error", async () => {
@@ -547,9 +545,12 @@ describe("CLI help", () => {
   ])("%s cannot consume %s and dispatch a write", async (flag, next) => {
     await using temp = await scopedTemporaryDirectory("cli-missing-global-");
     const deps = dependencies({ currentDirectory: temp.path });
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run([flag, next, "init", "new.yaml"], deps)).toBe(2);
-    expect(stderr.text()).toContain(`Missing value for flag: ${flag}`);
+    const { stderr } = await expectCliExit(
+      2,
+      [flag, next, "init", "new.yaml"],
+      deps,
+    );
+    expect(stderr).toContain(`Missing value for flag: ${flag}`);
     expect(await readdir(temp.path)).toEqual([]);
   });
 

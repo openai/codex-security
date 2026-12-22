@@ -2,18 +2,13 @@ import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import {
   createAuthenticatedGitHub,
   importGitHubCodeScanningAlerts,
   type GitHubCodeScanningImportOptions,
 } from "../src/github.js";
 import { dependencies, FakeSignals, type OnCodex } from "./cli-fixtures.js";
-import {
-  createCliTest,
-  runCapturedCli,
-  captureCli,
-} from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   githubClient,
   importedAlert,
@@ -283,7 +278,6 @@ test.each([
 );
 
 test("CLI exports the requested numbers on the selected ref for later file validation", async () => {
-  const { runCli, stdout } = createCliTest(main);
   const unexpected = mock(() => 0);
   const sdk = dependencies({
     onCodex: unexpected,
@@ -314,9 +308,9 @@ test("CLI exports the requested numbers on the selected ref for later file valid
     review,
     "--json",
   ];
-  expect(await runCli([...argv, ...flags], sdk)).toBe(0);
+  const { stdout } = await expectCliExit(0, [...argv, ...flags], sdk);
   expect(unexpected).not.toHaveBeenCalled();
-  expect(JSON.parse(stdout.text())).toEqual(
+  expect(JSON.parse(stdout)).toEqual(
     [12, 7].map((number) => ({
       source: "github-code-scanning",
       repository,
@@ -327,27 +321,23 @@ test("CLI exports the requested numbers on the selected ref for later file valid
   );
   await using dir = await scopedTemporaryDirectory("github-export-");
   const file = join(dir.path, "alerts.json");
-  await writeFile(file, stdout.text());
+  await writeFile(file, stdout);
   const onCodex = mock<OnCodex>().mockReturnValue(0);
-  expect(
-    await runCapturedCli(
-      main,
-      ["validate", file],
-      dependencies({ currentDirectory: dir.path, onCodex }),
-    ),
-  ).toBe(0);
-  expect(onCodex.mock.lastCall?.[3]).toContain(JSON.stringify([stdout.text()]));
+  await expectCliExit(
+    0,
+    ["validate", file],
+    dependencies({ currentDirectory: dir.path, onCodex }),
+  );
+  expect(onCodex.mock.lastCall?.[3]).toContain(JSON.stringify([stdout]));
 });
 
 test("documents selectors and state defaults", async () => {
-  const schema = captureCli(main, "stdout");
-  expect(
-    await schema.run(
-      ["import", "github", "--schema", "--format", "json"],
-      dependencies(),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(schema.text())).toMatchObject({
+  const { stdout: schema } = await expectCliExit(
+    0,
+    ["import", "github", "--schema", "--format", "json"],
+    dependencies(),
+  );
+  expect(JSON.parse(schema)).toMatchObject({
     args: { required: ["repository"] },
     options: {
       properties: {
@@ -372,28 +362,24 @@ test("rejects invalid GitHub CLI selectors before calling the collector", async 
     [...argv, "--github-alert", "1.5"],
     [...argv, "--github-state", "unknown"],
   ])
-    expect(
-      await runCapturedCli(main, args, dependencies({ importGitHubAlerts })),
-    ).toBe(2);
+    await expectCliExit(2, args, dependencies({ importGitHubAlerts }));
   expect(importGitHubAlerts).not.toHaveBeenCalled();
 });
 test("returns cancellation and removes signal handlers", async () => {
   const signals = new FakeSignals();
-  const stderr = captureCli(main, "stderr");
-  expect(
-    await stderr.run(
-      ["import", "github", "example/repository"],
-      dependencies({
-        signals,
-        importGitHubAlerts: async ({ signal }) => {
-          signals.emit("SIGINT");
-          signal!.throwIfAborted();
-          return [];
-        },
-      }),
-    ),
-  ).toBe(130);
-  expect(stderr.text()).toContain("canceled");
+  const { stderr } = await expectCliExit(
+    130,
+    ["import", "github", "example/repository"],
+    dependencies({
+      signals,
+      importGitHubAlerts: async ({ signal }) => {
+        signals.emit("SIGINT");
+        signal!.throwIfAborted();
+        return [];
+      },
+    }),
+  );
+  expect(stderr).toContain("canceled");
   expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
 });

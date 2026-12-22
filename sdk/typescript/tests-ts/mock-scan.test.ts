@@ -10,15 +10,14 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import { DiffTarget } from "../src/targets.js";
 import { runWorkbench } from "../src/runtime.js";
 import { loadContract } from "../src/contract.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import { TestClient } from "./support/api-client.js";
-import { capture, dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { runCommand } from "./support/shell.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
@@ -89,20 +88,21 @@ test("mock workflows preserve the original prompt and knowledge identity for rer
       currentDirectory: repository,
       onWorkbench: async () => saved,
     });
-    const diagnostic = captureCli(main, "stderr");
-    expect(await diagnostic.run(["scans", "rerun", id], replay)).toBe(2);
-    expect(diagnostic.text()).toContain("Supply --scan-prompt-file");
+    const { stderr: diagnostic } = await expectCliExit(
+      2,
+      ["scans", "rerun", id],
+      replay,
+    );
+    expect(diagnostic).toContain("Supply --scan-prompt-file");
     const updated = join(root, "updated.md");
     await writeFile(updated, "Changed instructions");
     await writeFile(knowledge, "Changed knowledge");
-    const changes = captureCli(main, "stderr");
-    expect(
-      await changes.run(
-        ["scans", "rerun", id, "--scan-prompt-file", updated],
-        replay,
-      ),
-    ).toBe(0);
-    expect(changes.text()).toContain(
+    const { stderr: changes } = await expectCliExit(
+      0,
+      ["scans", "rerun", id, "--scan-prompt-file", updated],
+      replay,
+    );
+    expect(changes).toContain(
       "Changed inputs: scan instructions, knowledge base",
     );
 
@@ -256,37 +256,30 @@ test("mock scans seal real artifacts and index shared and unique findings withou
     const savedScan = saved["scan"] as JsonObject;
     const finishedAt = first.manifest.scan.completedAt;
     expect(savedScan["updatedAt"]).toBe(finishedAt);
-    const showOutput = capture(true);
-    const showDiagnostics = capture();
-    expect(
-      await main(
-        ["scans", "show", first.manifest.scan.id],
-        showOutput.stream,
-        showDiagnostics.stream,
-        dependencies({ onWorkbench: async () => saved }),
-      ),
-    ).toBe(0);
-    expect(showDiagnostics.text()).toContain(`finished ${finishedAt}`);
-    expect(showOutput.text()).toContain("FINISHED");
-    expect(showOutput.text()).toContain(finishedAt);
-    expect(showOutput.text()).not.toContain("UPDATED");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["scans", "show", first.manifest.scan.id],
+      dependencies({ onWorkbench: async () => saved }),
+      { stdout: true },
+    );
+    expect(stderr).toContain(`finished ${finishedAt}`);
+    expect(stdout).toContain("FINISHED");
+    expect(stdout).toContain(finishedAt);
+    expect(stdout).not.toContain("UPDATED");
     const recipe = await runWorkbench(
       { pluginRoot: PLUGIN_ROOT, environment },
       ["get-scan-recipe", "--scan-id", first.manifest.scan.id],
     );
     const onTurn = mock((_repository: string, { mock }: ScanOptions) => mock);
-    expect(
-      await main(
-        ["scans", "rerun", first.manifest.scan.id],
-        capture().stream,
-        capture().stream,
-        dependencies({
-          currentDirectory: repository,
-          onWorkbench: async () => recipe,
-          onTurn,
-        }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      ["scans", "rerun", first.manifest.scan.id],
+      dependencies({
+        currentDirectory: repository,
+        onWorkbench: async () => recipe,
+        onTurn,
+      }),
+    );
     expect(onTurn.mock.results.at(-1)?.value).toBe(true);
     expect(onTurn.mock.lastCall?.[1].failureSeverity).toBe("informational");
   } finally {
@@ -378,13 +371,10 @@ test.skipIf(process.platform === "win32")(
 );
 
 test("mock scan CLI forwards the flag and never offers authentication or patching", async () => {
-  const stdout = capture();
-  const stderr = capture(true);
   const onTurn = mock((_repository: string, { mock }: ScanOptions) => mock);
-  const code = await main(
+  const { stderr } = await expectCliExit(
+    1,
     ["scan", ".", "--mock", "--fail-on-severity", "high", "--auth", "api-key"],
-    stdout.stream,
-    stderr.stream,
     {
       ...dependencies({
         result: fakeResult(["high"]),
@@ -392,10 +382,10 @@ test("mock scan CLI forwards the flag and never offers authentication or patchin
       }),
       confirmPatchReview: rejecting("Unexpected patch prompt"),
     },
+    { stderr: true },
   );
-  expect(code).toBe(1);
   expect(onTurn.mock.results.at(-1)?.value).toBe(true);
-  expect(stderr.text()).toContain("Mock scan");
+  expect(stderr).toContain("Mock scan");
 });
 
 async function initHistory(
@@ -546,17 +536,14 @@ test("reports committed completion after the workbench response is lost", async 
 test.each(["--dry-run", "--patch"])(
   "mock scan CLI rejects %s",
   async (flag) => {
-    const stderr = capture();
-    const code = await main(
+    const { stderr } = await expectCliExit(
+      2,
       ["scan", "--mock", flag],
-      capture().stream,
-      stderr.stream,
       dependencies({
         onRun: throwing("Unexpected scan"),
       }),
     );
-    expect(code).toBe(2);
-    expect(stderr.text()).toContain("--mock cannot be combined");
+    expect(stderr).toContain("--mock cannot be combined");
   },
 );
 

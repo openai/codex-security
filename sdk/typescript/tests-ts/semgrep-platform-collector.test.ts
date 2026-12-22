@@ -887,19 +887,21 @@ const cliArgs = [
 
 test("CLI emits a replayable report for the requested product", async () => {
   const fetch = mock(projectFetch({ ...project, url: null }, [native]));
-  const cli = createCliTest(main);
   const flags = cliArgs.map((flag) =>
     flag
       .replace("--semgrep-deployment", "--deployment")
       .replace("--semgrep-ref", "--ref"),
   );
-  const code = await cli.runCli([...flags, "--source-repository-url", url], {
-    ...dependencies({ environment }),
-    hostedScannerFetch: fetch,
-  });
-  expect(code).toBe(0);
-  expect(cli.stderr.text()).toBe("");
-  const report = JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(
+    0,
+    [...flags, "--source-repository-url", url],
+    {
+      ...dependencies({ environment }),
+      hostedScannerFetch: fetch,
+    },
+  );
+  expect(cli.stderr).toBe("");
+  const report = JSON.parse(cli.stdout);
   expect(report).toMatchObject({
     project: { id: "77", name: project.name, url },
     ref: options.ref,
