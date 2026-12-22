@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { hash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import * as gitMetadata from "../src/local-git-metadata.js";
 import type { ValidationItemRecord } from "../src/validation-provider.js";
 import { continuumAssessmentVersion } from "../src/validation-assessment-store.js";
@@ -13,6 +13,7 @@ import {
 import {
   saveValidationAssessments,
   savedValidationAssessments,
+  validationHistory,
 } from "../src/saved-validation-assessments.js";
 
 import { assessPluginFindings } from "../src/plugin-validation.js";
@@ -361,25 +362,6 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test("a writer can populate the assessment directory after another observes it empty", async () => {
-  const list = fs.readdir;
-  using listing = spyOn(fs, "readdir");
-  listing.mockImplementation(async (...args) => {
-    const entries = await Reflect.apply(list, fs, args);
-    const directory = String(args[0]);
-    if (
-      entries.length === 0 &&
-      basename(directory).startsWith("cli-continuum-")
-    ) {
-      // Interleave another writer's temporary file with any emptiness check.
-      await fs.writeFile(join(directory, "concurrent.tmp"), "");
-    }
-    return entries;
-  });
-  await saveCli([conclusion]);
-  expect(await selected()).toEqual(expected);
-});
-
 test("loads only the requested occurrences from concurrent partial CLI batches", async () => {
   await fs.rm(path);
   await Promise.all([
@@ -392,6 +374,10 @@ test("loads only the requested occurrences from concurrent partial CLI batches",
   expect(both.get("occ_b")).toEqual([{ ...expected, itemId: other.itemId }]);
   expect((await read({ scan: "other" })).size).toBe(0);
   expect((await read({ repository: root })).size).toBe(0);
+
+  await fs.writeFile(join(await cliDirectory(), "concurrent.tmp"), "");
+  expect(await saveCli([conclusion])).toBeUndefined();
+  expect(await selected()).toEqual(expected);
 });
 
 test.skipIf(process.platform === "win32")(
@@ -710,7 +696,7 @@ test("a confirmed issue move supersedes the old verdict and score in CLI request
   expect(await selected()).toEqual(expectedPending);
   await fs.writeFile(path, JSON.stringify(config));
   await save([scored]);
-  expect((await selected())?.issueSeverity).toBeUndefined();
+  expect(await selected()).toEqual(expectedPending);
 });
 
 test("returning to an issue does not settle a disputed verdict", async () => {
@@ -1013,4 +999,36 @@ test("a pending linked score survives transport failures until a move is observe
     verdict: "UNAVAILABLE",
     validationArtifactId: undefined,
   });
+});
+
+test("snapshot timestamps are optional and must fit the JavaScript Date range", async () => {
+  await saveCli([conclusion]);
+  const dir = await cliDirectory();
+  const name = (await fs.readdir(dir)).find((name) => name.endsWith(".json"))!;
+  const file = join(dir, name);
+  const saved = JSON.parse(await fs.readFile(file, "utf8"));
+  const entry = saved.entries[0];
+  async function rewrite() {
+    saved.checksum = hash("sha256", JSON.stringify(saved.entries));
+    await fs.writeFile(file, JSON.stringify(saved));
+  }
+  const environment = { CODEX_SECURITY_STATE_DIR: root };
+  const limit = 8_640_000_000_000_000;
+  for (const time of [undefined, 0.5, -limit, limit]) {
+    entry.requestedAt = time;
+    entry.completedAt = time;
+    await rewrite();
+    expect(await selected()).toEqual(expected);
+  }
+  for (const field of ["requestedAt", "completedAt"]) {
+    for (const invalid of [limit + 1, -limit - 1, "yesterday"]) {
+      entry[field] = invalid;
+      await rewrite();
+      await expect(
+        validationHistory(environment, "scan", repo, ["occ_a"]),
+      ).rejects.toThrow("Cannot verify the saved validation history.");
+      expect(await selected()).toBeUndefined();
+    }
+    delete entry[field];
+  }
 });

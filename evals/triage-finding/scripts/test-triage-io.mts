@@ -65,6 +65,10 @@ test("the benchmark label constrains the configured verdict even when the answer
     grade("positive", "confirmed", result({ input_id: "input" })),
     /expected verdict confirmed/,
   );
+  rejects(
+    grade("positive", "confirmed", result(null)),
+    /finding must be an object/,
+  );
   const fixed = finding("input", "not_actionable", null);
   assert.equal(grade("negative", "not_actionable", result(fixed)).pass, true);
   for (const drivers of [null, undefined, "", 42, {}, ["priority"]]) {

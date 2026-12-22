@@ -7,7 +7,6 @@ import {
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import {
   EXTERNAL_CODEX_PROVIDERS,
-  hasCommandAuth,
   isBedrockProvider,
   isExternalModelProvider,
   resolveCodexProfile,
@@ -109,17 +108,28 @@ export function scanHelperEnvironment(
   auth: ScanAuthMode | undefined,
   config: JsonObject,
 ) {
-  const provider = scanProviderAuth(config);
+  const resolved = resolveCodexProfile(config);
+  const provider = scanProviderAuth(config, resolved);
   const authentication = scanAuthentication(environment, auth, provider);
-  return selectedScanEnvironment(
+  const selected = selectedScanEnvironment(
     authentication.method === "host"
       ? withoutProviderKeys(environment)
       : environment,
     auth,
     provider.modelProvider,
     provider.providerEnvKey,
-    config,
   );
+  if (
+    authentication.method === "api_key" &&
+    provider.providerEnvKey !== undefined &&
+    !isExternalModelProvider(provider.modelProvider)
+  ) {
+    Object.assign(
+      selected,
+      declaredProviderEnvironment(resolved["model_providers"], environment),
+    );
+  }
+  return selected;
 }
 
 const EXTERNAL_KEYS = new Set([
@@ -133,7 +143,6 @@ export function selectedScanEnvironment(
   auth: ScanAuthMode = "auto",
   modelProvider?: unknown,
   providerEnvKey?: string,
-  config?: JsonObject,
 ): ProcessEnvironment {
   const standardProviderKey = isExternalModelProvider(modelProvider)
     ? EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key
@@ -143,7 +152,7 @@ export function selectedScanEnvironment(
   if (auth !== "chatgpt" && !bedrock && selectedKey === undefined)
     return environment;
 
-  const selected = Object.fromEntries(
+  return Object.fromEntries(
     Object.entries(environment).filter(([name]) => {
       const key = name.toUpperCase();
       if (OPENAI_KEY_VARIABLES.includes(key)) return key === selectedKey;
@@ -156,21 +165,6 @@ export function selectedScanEnvironment(
       );
     }),
   );
-  if (
-    config !== undefined &&
-    providerEnvKey !== undefined &&
-    standardProviderKey === null &&
-    !hasCommandAuth(config)
-  ) {
-    Object.assign(
-      selected,
-      declaredProviderEnvironment(
-        resolveCodexProfile(config)["model_providers"],
-        auth === "chatgpt" ? withoutProviderKeys(environment) : environment,
-      ),
-    );
-  }
-  return selected;
 }
 
 export function environmentApiKey(

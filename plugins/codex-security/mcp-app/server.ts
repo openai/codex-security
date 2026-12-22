@@ -1,11 +1,14 @@
+import * as lists from "./src/workbench/collection-filters.js";
 import type { WorkbenchFields } from "./src/workbench-arguments.js";
 import type {
+  HandoffCommand,
   PayloadCommand,
   ScanStartName,
 } from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
   readingAnnotations,
+  toolsFor,
   writingAnnotations,
 } from "./src/server/tool-annotations.js";
 import type { JsonObject } from "./src/types.js";
@@ -14,12 +17,13 @@ import { randomUUID } from "node:crypto";
 import { prepareDependencyReview } from "#dependency-runtime";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
-import {
-  McpServer,
-  type ToolCallback,
-} from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
+import {
+  remediationAction,
+  remediationState,
+} from "./src/workbench/remediation-options.js";
 import { scanSchema } from "./src/artifact-contracts.js";
 import {
   readSkillRuntimeInstructions,
@@ -27,10 +31,11 @@ import {
 } from "../scripts/skill_instructions.mjs";
 import { version as MCP_APP_VERSION } from "./package.json";
 import {
+  handoffClaimSchema,
   handoffClaimTokenSchema,
   recoveryHandoffClaimTokenSchema,
-  registerScanHandoffTools,
-  type HandoffWorkspaceState as WorkspaceState,
+  workspaceReply,
+  type WorkspaceState,
 } from "./src/server/handoff-tools.js";
 import { registerCompactArtifactTools } from "./src/server/compact-artifact-tools.js";
 import { registerFindingIssueTools } from "./src/server/finding-issue-tools.js";
@@ -85,8 +90,8 @@ const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
 const optionalText = trimmedText.optional();
 const requiredText = trimmedText.min(1);
-const nonnegativeInteger = z.number().int().nonnegative();
-const positiveInteger = z.number().int().positive();
+const nonnegativeInteger = z.int().nonnegative();
+const positiveInteger = z.int().positive();
 const pathSchema = z
   .string()
   .min(1)
@@ -141,7 +146,6 @@ const daybreakEntitlementContextSchema = z.object({
 const uuid = z.uuid();
 const optionalId = uuid.optional();
 const optionalTargetSummary = requiredText.max(2400).optional();
-const scanMode = z.enum(["diff", "standard", "deep"]);
 const revision = requiredText.max(512);
 const diffTargetSchema = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -167,7 +171,7 @@ const reviewChanges = diffTargetSchema
 const securityFocus = "Optional security focus supplied by the user.";
 const openSchema = {
   diffTarget: reviewChanges,
-  mode: scanMode
+  mode: lists.scanMode
     .optional()
     .describe("Initial scan mode inferred from the user's request."),
   scope: optionalPath.describe(
@@ -313,7 +317,7 @@ const projectConfigPathSchema = optionalPath.describe(
 const scanSetup = {
   projectConfigPath: projectConfigPathSchema,
   diffTarget: diffTargetSchema.optional(),
-  mode: scanMode,
+  mode: lists.scanMode,
   scope: pathSchema,
 };
 const setupInspectionSchema = { ...scanSetup, targetPath: pathSchema };
@@ -422,18 +426,25 @@ const scanContextSchema = {
   ),
 };
 const findingTriageSchema = {
-  closeReason: z
-    .enum(["already_fixed", "wont_fix", "false_positive"])
-    .optional(),
+  closeReason: lists.findingCloseReason.optional(),
+  fixedRevision: revision
+    .optional()
+    .describe(
+      "Full Git commit ID where this fix was verified. Use only with already_fixed and explain the verification in note.",
+    ),
   note: trimmedText.max(2400).optional(),
   occurrenceId: occurrenceIdSchema,
-  status: z.enum(["open", "closed"]),
+  status: lists.findingStatus,
+};
+const findingRemediationClaimSchema = {
+  actionToken: uuid,
+  occurrenceId: occurrenceIdSchema,
+  requestId: uuid,
 };
 const findingRemediationSchema = {
-  actionToken: uuid,
+  ...findingRemediationClaimSchema,
   baseRevision: revision.optional(),
   expectedVersion: positiveInteger,
-  occurrenceId: occurrenceIdSchema,
   patch: z
     .union([
       z
@@ -453,76 +464,19 @@ const findingRemediationSchema = {
     .regex(/^sha256:[a-f0-9]{64}$/)
     .optional(),
   patchPath: optionalPath,
-  requestId: uuid,
-  state: z.enum(["generated", "applied", "verifying", "verified", "failed"]),
+  state: remediationState,
   summary: trimmedText.max(2400).optional(),
   verificationSummary: trimmedText.max(2400).optional(),
 };
 const findingRemediationActionRequestSchema = {
-  action: z.enum(["apply", "verify"]),
-  actionToken: uuid,
+  action: remediationAction,
+  ...findingRemediationClaimSchema,
   expectedVersion: positiveInteger,
-  occurrenceId: occurrenceIdSchema,
-  requestId: uuid,
-};
-const findingRemediationClaimSchema = {
-  actionToken: uuid,
-  occurrenceId: occurrenceIdSchema,
-  requestId: uuid,
 };
 const findingsExportSchema = {
   artifact: z.enum(["findings", "threat-model"]).default("findings"),
   format: z.enum(["csv", "json", "sarif", "md"]).optional(),
   ...scanSchema,
-};
-const collectionPageSchema = {
-  limit: positiveInteger.max(50).optional(),
-  offset: optionalCount,
-};
-const findingCollectionFiltersSchema = {
-  query: trimmedText.max(512).optional(),
-  severity: z
-    .enum(["critical", "high", "medium", "low", "informational"])
-    .optional(),
-  status: z.enum(["open", "closed"]).optional(),
-};
-const targetCollectionFiltersSchema = {
-  query: trimmedText.max(512).optional(),
-  targetId: requiredText.max(256).optional(),
-};
-const findingsPageSchema = {
-  occurrenceHash: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
-  sort: z.enum(["severity_asc", "severity_desc"]).optional(),
-  ...collectionPageSchema,
-  ...findingCollectionFiltersSchema,
-  ...scanSchema,
-};
-const globalFindingsPageSchema = {
-  ...findingCollectionFiltersSchema,
-  limit: positiveInteger.max(20).optional(),
-  offset: optionalCount,
-  targetId: requiredText.max(256).optional(),
-};
-const scanListSchema = {
-  scanId: scanSchema.scanId.optional(),
-  sort: z
-    .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
-    .optional(),
-  ...collectionPageSchema,
-  ...targetCollectionFiltersSchema,
-  mode: scanMode.optional(),
-  status: z.enum(["running", "complete", "failed", "canceled"]).optional(),
-};
-const repositoryListSchema = {
-  sort: z
-    .enum(["updated_desc", "updated_asc", "name_desc", "name_asc"])
-    .optional(),
-  ...collectionPageSchema,
-  ...targetCollectionFiltersSchema,
-  status: z.enum(["scanned", "not_scanned", "open_findings"]).optional(),
 };
 export function createCodexSecurityServer(): McpServer {
   const server = new McpServer(
@@ -549,7 +503,7 @@ export function createCodexSecurityServer(): McpServer {
   const deepScanPublications = new Map<string, DeepScanCompletion>();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
-  const deepScanStore = new WorkbenchDeepScanStore(runWorkbench, workbench);
+  const deepScanStore = new WorkbenchDeepScanStore(workbench);
   const authenticatedArtifactClaims = new Map<
     string,
     {
@@ -561,49 +515,17 @@ export function createCodexSecurityServer(): McpServer {
     deepScanHost.abort();
     deepScanCoordinators.shutdown("mcp_transport_closed");
   };
-  const appMeta = { ui: { visibility: ["app"] as const } };
-  const modelActionMeta = { ui: { visibility: ["model"] as const } };
-  function toolsFor(_meta: Record<string, unknown>) {
-    function register(annotations: typeof readingAnnotations) {
-      return <S extends z.ZodRawShape>(
-        name: string,
-        inputSchema: S,
-        title: string,
-        description: string,
-        handler: ToolCallback<S>,
-      ) =>
-        server.registerTool(
-          name,
-          { title, description, inputSchema, annotations, _meta },
-          handler,
-        );
-    }
-    return {
-      read: register(readingAnnotations),
-      write: register(writingAnnotations),
-      destructive: register({ ...writingAnnotations, destructiveHint: true }),
-      nonIdempotentWrite: register({
-        ...writingAnnotations,
-        idempotentHint: false,
-      }),
-    };
-  }
-  const appTools = toolsFor(appMeta);
-  const modelTools = toolsFor(modelActionMeta);
+  const appTools = toolsFor(server, "app");
+  const modelTools = toolsFor(server, "model");
 
-  server.registerTool(
+  modelTools.read(
     "get_codex_security_skill_instructions",
-    {
-      title: "Read Codex Security workflow instructions",
-      description:
-        "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
-      inputSchema: z.strictObject({
-        topic: z.enum(skillRuntimeTopics),
-        clientSurface: z.enum(["desktop", "headless"]).optional(),
-      }),
-      annotations: readingAnnotations,
-      _meta: modelActionMeta,
-    },
+    z.strictObject({
+      topic: z.enum(skillRuntimeTopics),
+      clientSurface: z.enum(["desktop", "headless"]).optional(),
+    }),
+    "Read Codex Security workflow instructions",
+    "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
     async ({ topic, clientSurface }) => {
       const text = await readSkillRuntimeInstructions(PLUGIN_ROOT, topic, {
         clientSurface,
@@ -620,7 +542,7 @@ export function createCodexSecurityServer(): McpServer {
       inputSchema: z.strictObject({}),
       annotations: readingAnnotations,
       _meta: {
-        ...modelActionMeta,
+        ...modelTools.meta(),
         "openai/requestedEntitlements": ["cyber_trusted_access"],
       },
     },
@@ -742,7 +664,7 @@ export function createCodexSecurityServer(): McpServer {
         "Fallback for interactive Codex Security workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
       inputSchema: requestUserInputSchema,
       annotations: { ...readingAnnotations, idempotentHint: false },
-      _meta: modelActionMeta,
+      _meta: modelTools.meta(),
     },
     async ({ questions }, extra) => {
       const answer = await elicitUserInput(server, questions, extra.signal);
@@ -803,7 +725,7 @@ export function createCodexSecurityServer(): McpServer {
           ...diffTargetFields(input.diffTarget),
         });
       }
-      return openWorkspaceResult(workspace as WorkspaceState);
+      return openWorkspaceResult(workspaceReply(workspace));
     },
   );
 
@@ -872,17 +794,16 @@ export function createCodexSecurityServer(): McpServer {
         "save",
         mode,
       );
-      return workspaceResult(
-        (await workbench("save-workspace", {
-          workspaceId: sessionId,
-          ...selected,
-          scope,
-          mode,
-          targetSummary,
-          userContext: userContext || undefined,
-          ...diffTargetFields(diffTarget),
-        })) as WorkspaceState,
-      );
+      const workspace = await workbench("save-workspace", {
+        workspaceId: sessionId,
+        ...selected,
+        scope,
+        mode,
+        targetSummary,
+        userContext: userContext || undefined,
+        ...diffTargetFields(diffTarget),
+      });
+      return workspaceResult(workspaceReply(workspace));
     },
   );
 
@@ -898,7 +819,7 @@ export function createCodexSecurityServer(): McpServer {
         idempotentHint: false,
         openWorldHint: !!prepareDependencyReview,
       },
-      _meta: appMeta,
+      _meta: appTools.meta(),
     },
     async (
       {
@@ -926,7 +847,7 @@ export function createCodexSecurityServer(): McpServer {
           workspaceVersion,
         });
         if (result.confirmationRequired !== true) {
-          const workspace = result as WorkspaceState;
+          const workspace = workspaceReply(result);
           if (
             includeDependencies &&
             prepareDependencyReview &&
@@ -947,7 +868,7 @@ export function createCodexSecurityServer(): McpServer {
         const active = z
           .array(
             z.object({
-              scanId: z.string().uuid(),
+              scanId: uuid,
               targetPath: z.string(),
               phase: z.string(),
               startedAt: z.string(),
@@ -1122,6 +1043,7 @@ export function createCodexSecurityServer(): McpServer {
         }
       };
       let registeredScanId: string | undefined;
+      let completion: DeepScanCompletion | undefined;
       const preparing = deepScanStartLock.run(async () => {
         const begun = await deepScanStore.begin({
           scanId,
@@ -1148,34 +1070,11 @@ export function createCodexSecurityServer(): McpServer {
         const immediate = deepScanTerminalResult(begun);
         if (immediate) {
           const coordinator = deepScanCoordinators.get(begun.scanId);
-          return {
-            begun,
-            immediate,
-            completion: {
-              result:
-                (coordinator && deepScanCompletions.get(coordinator)) ??
-                completeDeepScan(begun),
-            },
-          };
+          completion =
+            (coordinator && deepScanCompletions.get(coordinator)) ??
+            completeDeepScan(begun);
+          return { begun, immediate };
         }
-        const completion: { result?: DeepScanCompletion } = {};
-        const onStart = (coordinator: DeepScanCoordinator) => {
-          completion.result = deepScanCompletions.get(coordinator);
-          if (!completion.result) {
-            // The same hook runs when a remote observer adopts an expired lease.
-            // Completion belongs to the coordinator, not an abortable RPC waiter.
-            completion.result = coordinator
-              .settled()
-              .then(completeDeepScan)
-              .catch((error) =>
-                deepScanErrorResult(
-                  deepScanInvocationFailureMessage(error),
-                  begun.scanId,
-                ),
-              );
-            deepScanCompletions.set(coordinator, completion.result);
-          }
-        };
         const started = await startDeepScanEngine({
           run: begun,
           registry: deepScanCoordinators,
@@ -1188,15 +1087,24 @@ export function createCodexSecurityServer(): McpServer {
           log: logDeepScanEvent,
           handoffClaimToken,
           threadId,
-          onStart,
+          // Each new coordinator owns completion even if its RPC waiter detaches.
+          // A remote observer can adopt an expired lease during wait() below.
+          onStart(coordinator) {
+            completion = coordinator
+              .settled()
+              .then(completeDeepScan)
+              .catch((error) =>
+                deepScanErrorResult(
+                  deepScanInvocationFailureMessage(error),
+                  begun.scanId,
+                ),
+              );
+            deepScanCompletions.set(coordinator, completion);
+          },
         });
-        if (
-          !completion.result &&
-          started.coordinator instanceof DeepScanCoordinator
-        ) {
-          onStart(started.coordinator);
-        }
-        return { begun, ...started, completion };
+        if (started.coordinator instanceof DeepScanCoordinator)
+          completion ??= deepScanCompletions.get(started.coordinator);
+        return { begun, ...started };
       });
       let preparation: Awaited<typeof preparing> | undefined;
       let result;
@@ -1204,8 +1112,7 @@ export function createCodexSecurityServer(): McpServer {
         preparation = await preparing;
         const { begun } = preparation;
         if (preparation.immediate) {
-          result =
-            (await preparation.completion.result) ?? preparation.immediate;
+          result = (await completion) ?? preparation.immediate;
         } else {
           const { coordinator, joined } = preparation;
           if (joined) {
@@ -1231,9 +1138,7 @@ export function createCodexSecurityServer(): McpServer {
             );
           }
           const terminal = await coordinator.wait(extra.signal);
-          result = preparation.completion.result
-            ? await preparation.completion.result
-            : await completeDeepScan(terminal);
+          result = await (completion ?? completeDeepScan(terminal));
         }
         if (!result) {
           result = toolErrorResult(
@@ -1287,21 +1192,20 @@ export function createCodexSecurityServer(): McpServer {
 
   const cancelSecurityScan = async (scanId: string, threadId?: string) => {
     const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
-    let workspace: Awaited<ReturnType<typeof runWorkbench>> | undefined;
+    let workspace: JsonObject | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
       await deepScanStore.get(scanId, threadId);
     }
-    const canceledLocally = await deepScanCoordinators.cancelAndWait(
-      scanId,
+    const coordinator = deepScanCoordinators.get(scanId);
+    await coordinator?.cancelAfterPersistence(
       "user_canceled_scan",
       async () => {
         workspace = await cancelParent();
       },
       async () => {
-        const current = (await workbench("get-scan", { scanId }))[
-          "workspace"
-        ] as JsonObject;
-        const scan = asRecord(current.results);
+        const { results: scan } = workspaceReply(
+          (await workbench("get-scan", { scanId })).workspace,
+        );
         const progress = asRecord(scan?.progress);
         return {
           status:
@@ -1313,10 +1217,11 @@ export function createCodexSecurityServer(): McpServer {
         };
       },
     );
-    if (workspace === undefined && canceledLocally) {
+    if (workspace === undefined && coordinator) {
       // A joined caller did not perform the write. Read the requested parent.
-      const saved = (await workbench("get-scan", { scanId }))
-        .workspace as WorkspaceState;
+      const saved = workspaceReply(
+        (await workbench("get-scan", { scanId })).workspace,
+      );
       const scan = saved.results;
       const progress = asRecord(scan?.progress);
       if (progress?.status !== "running") {
@@ -1329,10 +1234,11 @@ export function createCodexSecurityServer(): McpServer {
       }
     }
     // The displayed workspace may already have a replacement scan.
-    const { canceledScanId, ...displayedWorkspace } =
-      workspace ?? (await cancelParent());
+    const { canceledScanId, ...displayedWorkspace } = workspaceReply(
+      workspace ?? (await cancelParent()),
+    );
     return workspaceResult(
-      displayedWorkspace as unknown as WorkspaceState,
+      displayedWorkspace,
       canceledScanId === scanId ? canceledScanId : undefined,
     );
   };
@@ -1374,7 +1280,37 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerScanHandoffTools(server, { appMeta, workbench, workspaceResult });
+  appTools.write(
+    "mark_codex_security_scan_handoff_delivered",
+    handoffClaimSchema,
+    "Record Codex Security Handoff Delivery",
+    "App-only. Record that the launched scan instructions were delivered to Codex.",
+    handoffAction("mark-handoff-delivered"),
+  );
+
+  appTools.write(
+    "claim_codex_security_scan_handoff_delivery",
+    { ...handoffClaimSchema, takeOverStale: z.boolean().optional() },
+    "Claim Codex Security Handoff Delivery",
+    "App-only. Save a scan handoff delivery claim before sending continuation instructions to Codex.",
+    handoffAction("claim-handoff-delivery"),
+  );
+
+  appTools.write(
+    "release_codex_security_scan_handoff_delivery",
+    handoffClaimSchema,
+    "Release Codex Security Handoff Delivery",
+    "App-only. Release a failed scan handoff delivery claim so the app can retry it.",
+    handoffAction("release-handoff-delivery"),
+  );
+
+  appTools.write(
+    "attach_codex_security_scan_continuation_thread",
+    { ...handoffClaimSchema, threadId: z.string().trim().min(1).max(512) },
+    "Attach Codex Security Scan Thread",
+    "App-only. Save the local Codex thread created for a claimed scan handoff.",
+    handoffAction("attach-scan-continuation-thread"),
+  );
 
   appTools.write(
     "get_codex_security_scan",
@@ -1394,7 +1330,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_scans",
-    scanListSchema,
+    { scanId: scanSchema.scanId.optional(), ...lists.scans },
     "List Codex Security Scans",
     "App-only. Search saved scans by full or partial ID or select an exact scanId. Sort by start time or folder name before paging. Bounded pages include the matching total.",
     workbenchAction("list-scans", "Loaded Codex Security scan summaries."),
@@ -1402,7 +1338,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_global_findings",
-    globalFindingsPageSchema,
+    lists.globalFindings,
     "List Codex Security Global Findings",
     "App-only. Read the latest plugin-owned finding occurrence for each stable repository target and finding identity.",
     workbenchAction(
@@ -1413,7 +1349,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.read(
     "list_codex_security_repositories",
-    repositoryListSchema,
+    lists.repositories,
     "List Codex Security Repositories",
     "App-only. Read saved repository summaries. Sort by folder name or latest update before paging. Sorted results flag duplicate folder names and unavailable finding counts.",
     workbenchAction("list-repositories", "Loaded Codex Security repositories."),
@@ -1482,11 +1418,11 @@ export function createCodexSecurityServer(): McpServer {
         beganStandardReview === true
           ? standardAccessGuidance
           : "Loaded Codex Security scan context.";
-      if (
-        scan?.includeDependencies === true &&
-        asRecord(scan.progress)?.status === "running" &&
-        !occurrenceId
-      ) {
+      const progress = asRecord(scan?.progress);
+      const running = !occurrenceId && progress?.status === "running";
+      if (running && progress.independentReviews)
+        guidance = deepScanWaitGuidance;
+      if (running && scan?.includeDependencies === true) {
         scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
       }
@@ -1810,7 +1746,7 @@ export function createCodexSecurityServer(): McpServer {
 
   appTools.write(
     "list_codex_security_findings",
-    findingsPageSchema,
+    { ...lists.findings, ...scanSchema },
     "List Codex Security Findings",
     "App-only. Load one bounded page of indexed findings for a completed local scan, migrating validated legacy finding details when needed. Sort by severity or select one occurrence by the SHA-256 hex digest of its occurrence ID.",
     workbenchAction(
@@ -1819,8 +1755,8 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerFindingIssueTools(server, runWorkbench);
-  registerCompactArtifactTools(server, {
+  registerFindingIssueTools(modelTools, runWorkbench);
+  registerCompactArtifactTools(modelTools, {
     runWorkbench,
     threadIdFromExtra,
     isSubagent: (extra) =>
@@ -2036,6 +1972,10 @@ function workspaceResult(workspace: WorkspaceState, scanId?: unknown) {
 
 const standardAccessGuidance =
   "For a ChatGPT-backed scan, follow the optional account check in the plugin's references/access-advisory.md before review. Skip it for Amazon Bedrock or API-key-only scans.";
+const deepScanWaitGuidance =
+  "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
+  "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
+  "Never rejoin after cancellation, refusal or a terminal error.";
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
   "For each, page through its catalog to find advisories relevant to those calls. Each catalog row gives the line of the full advisory in the package's evidence file. " +
@@ -2324,6 +2264,11 @@ function logDeepScanEvent(event: DeepScanLogEvent): void {
   console.error(
     JSON.stringify({ component: "codex_security_deep_scan", ...event }),
   );
+}
+
+function handoffAction(command: HandoffCommand) {
+  return async (input: WorkbenchFields) =>
+    workspaceResult(workspaceReply(await workbench(command, input)));
 }
 
 function workbenchAction(command: PayloadCommand, summary: string) {

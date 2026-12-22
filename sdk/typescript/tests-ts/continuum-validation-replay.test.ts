@@ -97,6 +97,50 @@ function scoringFixture() {
   };
 }
 
+test("a linked score skips empty signal slots but still validates explicit nulls", async () => {
+  const { fake, score, signal } = scoringFixture();
+  const signals = [signal];
+  score.body.prevalidationSignals.signals = signals;
+  const expected = await validate(fake);
+  signals.length += 1;
+
+  const result = await validate(fake);
+  expect(result.disposition).toBe("reportable");
+  expect(result.record?.scoringArtifactId).toBe(scoreId);
+  expect(result.record?.reasons).toEqual(expected.record?.reasons);
+
+  signals[signals.length - 1] = null;
+  expect((await validate(fake)).record?.scoringArtifactId).toBeUndefined();
+});
+
+test("a launcher can derive impact after its preconditions are read", async () => {
+  const { fake, score, signal } = scoringFixture();
+  let measured = false;
+  signal.preconditions = {
+    get condition() {
+      measured = true;
+      return { basis: "CODE", value: true, reason: "condition" };
+    },
+  };
+  Object.defineProperty(signal, "impactDimensions", {
+    get: () => ({
+      impact: { basis: "GRAPH", value: measured, reason: "impact" },
+    }),
+  });
+  const launch = transport(fake);
+  const validation = provider(async (operation, args, abort) => {
+    if (operation === "get-code-issue-artifact" && args.at(-1) === scoreId)
+      return score;
+    return launch(operation, args, abort);
+  });
+
+  const result = await validation.validate(finding, context);
+  expect(result.record?.reasons).toContainEqual({
+    basis: "GRAPH",
+    reason: "impact: true — impact",
+  });
+});
+
 test.each(["member", "failed issue", "sibling"])(
   "tied member and %s validations are independent of list order",
   async (competitor) => {
@@ -398,16 +442,19 @@ describe("explicitly fake outcome variations", () => {
       });
     };
     await assertLatest();
-    // Only the list summaries lose dates. Details still identify the latest run.
+    // The newest summary can lack a usable date while an older one still has it.
     const lists = [proof, score].map(
       ({ artifactType }) => fake.artifactLists[artifactType].items,
     );
-    for (const time of [undefined, "invalid"]) {
-      for (const item of lists.flat()) item.createdAt = time;
-      await assertLatest();
-      for (const items of lists) items.reverse();
-      await assertLatest();
+    for (const item of lists.flat()) {
+      if (item.artifactId === proofId || item.artifactId === scoreId)
+        item.createdAt = "invalid";
     }
+    await assertLatest();
+    for (const items of lists) {
+      for (const item of items.reverse()) delete item.createdAt;
+    }
+    await assertLatest();
   });
 
   test.each([true, false])(
@@ -504,17 +551,8 @@ describe("explicitly fake outcome variations", () => {
       exploitable: "NOT_EXPLOITABLE",
       exploitArtifact: { ...httpProof, effect: "NO_EFFECT" },
       reasoningChain: [
-        {
-          ...step,
-          claim:
-            "Template injection is impossible because the template is static.",
-        },
-        {
-          ...step,
-          step: 2,
-          claim:
-            "The actual flaw is credential disclosure in the debug response.",
-        },
+        step,
+        { ...step, step: 2, claim: "PRIVATE_SECOND_CLAIM" },
       ],
     });
     fake.issue.findingIds.push("sibling");
@@ -535,6 +573,7 @@ describe("explicitly fake outcome variations", () => {
     expect(result.report).toContain("issue verdict: EXPLOITABLE");
     expect(result.record?.severityAfter).toBe("high");
     expect(result.record?.reachableFromAttacker).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("PRIVATE_");
     expect(result.record).not.toHaveProperty("proofObservation");
   });
 
@@ -719,8 +758,8 @@ test("a sibling's disputed score cannot mask an older individual verdict on retr
   expect(next.retry).toBeNull();
 });
 
-test.each(["finding", "issue"])(
-  "after detachment on the %s, retries show observed issue IDs without restoring the verdict",
+test.each(["finding", "issue", "direct merge"])(
+  "retries after a link change (%s) show observed issue IDs without restoring the verdict",
   async (side) => {
     const launch = transport();
     let stage: "linked" | "detached" | "offline" | "relink" | "merged" =
@@ -730,6 +769,12 @@ test.each(["finding", "issue"])(
         return { items: [] };
       if (op === "get-code-" + side && stage === "offline")
         throw Error("Offline");
+      if (
+        stage === "relink" &&
+        op === "get-code-issue" &&
+        args.at(-1) === "new"
+      )
+        throw Error("Issue read failed");
       const response = await launch(op, args);
       if (op === "get-code-issue" && stage === "detached" && side === "issue")
         response["findingIds"] = ["sibling"];
@@ -743,8 +788,6 @@ test.each(["finding", "issue"])(
         delete response["mergedIntoIssueId"];
       }
       if (stage === "relink" || stage === "merged") {
-        if (stage === "relink" && op === "get-code-issue")
-          throw Error("Offline");
         if (op === "get-code-finding") response["mergedIntoIssueId"] = "new";
         if (op === "get-code-issue") {
           response["issueId"] = "new";
@@ -758,16 +801,27 @@ test.each(["finding", "issue"])(
     });
     let result = await assess();
     const first = result.records.items[0]!;
-    expect(first.scoringPending).toBe(true);
-    for (const next of ["detached", "offline", "relink"] as const) {
+    expect(first).toMatchObject({
+      issueId: recorded.issueId,
+      verdict: "EXPLOITABLE",
+      scoringPending: true,
+    });
+    const steps =
+      side === "direct merge"
+        ? (["relink"] as const)
+        : (["detached", "offline", "relink"] as const);
+    for (const next of steps) {
       stage = next;
       result = await assess(result.retry!);
       const item = result.records.items[0]!;
       expect(item).toMatchObject({
         findingArn: first.findingArn,
-        issueUnlinked: true,
         verdict: "UNAVAILABLE",
       });
+      expect(item.issueUnlinked).toBe(
+        side === "direct merge" ? undefined : true,
+      );
+      if (next === "relink") expect(item.unavailable).toBe("Issue read failed");
       const id =
         next === "relink"
           ? "new"
@@ -776,10 +830,13 @@ test.each(["finding", "issue"])(
             : undefined;
       expect(item.issueId).toBe(id);
       if (id) {
-        expect(item.issueArn?.endsWith("/code-issues/" + id)).toBe(true);
+        expect(item.issueArn).toBe(
+          recorded.issue.issueArn.replace(recorded.issueId, id),
+        );
         expect(result.summary).toContain(id);
       } else expect(item.issueArn).toBeUndefined();
       expect(item.validationArtifactId).toBeUndefined();
+      expect(item.providerSeverity).toBeUndefined();
       expect(result.summary).not.toContain("EXPLOITABLE");
     }
     stage = "merged";
@@ -788,39 +845,6 @@ test.each(["finding", "issue"])(
     expect(result.records.items[0]?.issueUnlinked).toBeUndefined();
   },
 );
-
-test("a plugin retry drops the old verdict when reading the merge destination fails", async () => {
-  const launch = transport();
-  let merged = false;
-  const assess = assessment(async (op, args) => {
-    if (op === "list-code-issue-artifacts" && args.at(-1) === "EVIDENCE")
-      return { items: [] };
-    if (op === "get-code-issue" && args.at(-1) === "new")
-      throw new Error("Issue read failed");
-    const response = await launch(op, args);
-    if (op === "get-code-finding" && merged)
-      response["mergedIntoIssueId"] = "new";
-    return response;
-  });
-  const pending = await assess();
-  expect(pending.records.items[0]).toMatchObject({
-    issueId: recorded.issueId,
-    verdict: "EXPLOITABLE",
-    scoringPending: true,
-  });
-  merged = true;
-  const result = await assess(pending.retry!);
-  const record = result.records.items[0]!;
-  expect(record).toMatchObject({
-    issueId: "new",
-    issueArn: recorded.issue.issueArn.replace(recorded.issueId, "new"),
-    verdict: "UNAVAILABLE",
-    unavailable: "Issue read failed",
-  });
-  expect(record.validationArtifactId).toBeUndefined();
-  expect(record.providerSeverity).toBeUndefined();
-  expect(result.summary).not.toContain("EXPLOITABLE");
-});
 
 test.each(["EVIDENCE", "VALIDATION_EVIDENCE"])(
   "rejects %s returned for another requested ID",

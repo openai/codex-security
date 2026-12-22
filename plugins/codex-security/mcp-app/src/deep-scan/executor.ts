@@ -4,6 +4,8 @@ import {
   unavailableWriterError,
 } from "./worker-writer.js";
 import { createHash, randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
+import { pipeline } from "node:stream/promises";
 import {
   type BigIntStats,
   createReadStream,
@@ -24,11 +26,7 @@ import {
   sep,
   win32,
 } from "node:path";
-import {
-  Codex,
-  type CyberAccessProgram,
-  type ThreadEvent,
-} from "@openai/codex-sdk";
+import { Codex, type CyberAccessProgram } from "@openai/codex-sdk";
 import { readCodexSessionTurn } from "../../../scripts/codex_session.mjs";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import {
@@ -42,7 +40,12 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { writePrivateFile, writeWorkerProfile } from "./artifacts.js";
+import { writePrivateFile } from "./artifacts.js";
+import {
+  mergeConfigTables,
+  takePrivateProfile,
+  createTemporaryProfile,
+} from "./private-profile.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
@@ -67,6 +70,7 @@ import type {
   WorkerTelemetryOptions,
   DeepScanConfig,
 } from "./types.js";
+import type { WorkerFindingScope } from "../artifact-io.js";
 
 export interface CodexSdkWorkerModelSettings {
   model?: string;
@@ -79,14 +83,10 @@ export interface CodexSdkWorkerModelSettings {
 }
 
 /** The coordinator supplies scan identity; worker tools never choose paths. */
-export interface CodexSdkWorkerArtifactContext {
+export interface CodexSdkWorkerArtifactContext extends WorkerFindingScope {
   pluginRoot: string;
   repoRoot: string;
   scanId: string;
-  scope?: string;
-  includePaths?: readonly string[];
-  excludePaths?: readonly string[];
-  filePaths?: readonly string[];
 }
 
 interface BoundCodexExecutable {
@@ -111,10 +111,7 @@ interface CodexSdkWorkerRuntimeSettings {
 export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   private runtimeSettings?: Promise<CodexSdkWorkerRuntimeSettings>;
   // Each live coordinator keeps the executable selected for its first worker.
-  private codexExecutable?: {
-    signal: AbortSignal;
-    promise: Promise<BoundCodexExecutable>;
-  };
+  private codexExecutable?: Promise<BoundCodexExecutable | undefined>;
   private parentTurn?: ReturnType<typeof readDeepScanParentTurn>;
   private watchRefusal = false;
   readParentRefusal?: () => Promise<string | undefined>;
@@ -209,39 +206,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   ): Promise<BoundCodexExecutable> {
     while (true) {
       signal.throwIfAborted();
-      let binding = this.codexExecutable;
-      if (!binding) {
-        binding = {
-          signal,
-          promise: bindCodexExecutable(environment, cwd, signal).catch(
-            (error) => {
-              // An unsuccessful snapshot has not pinned an executable yet.
-              if (this.codexExecutable === binding)
-                this.codexExecutable = undefined;
-              throw error;
-            },
-          ),
-        };
-        this.codexExecutable = binding;
-      }
-      const aborted = Promise.withResolvers<never>();
-      const onAbort = () => aborted.reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-      if (signal.aborted) onAbort();
-      try {
-        const executable = await Promise.race([
-          binding.promise,
-          aborted.promise,
-        ]);
-        signal.throwIfAborted();
-        return executable;
-      } catch (error) {
-        signal.throwIfAborted();
-        // Another worker's cancellation does not cancel this caller's first lookup.
-        if (!binding.signal.aborted) throw error;
-      } finally {
-        signal.removeEventListener("abort", onAbort);
-      }
+      this.codexExecutable ??= bindCodexExecutable(
+        environment,
+        cwd,
+        signal,
+      ).catch((error) => {
+        this.codexExecutable = undefined;
+        if (!signal.aborted) throw error;
+        // Other workers can retry a canceled first lookup with their own settings.
+        return undefined;
+      });
+      const executable = await abortableCheck(this.codexExecutable, signal);
+      signal.throwIfAborted();
+      if (executable) return executable;
     }
   }
 
@@ -257,15 +234,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }),
   ) {
     const discovery = request.kind === "discovery" ? request : undefined;
-    const includePaths = this.modelSettings.artifactContext?.includePaths;
-    const includePathsFile =
-      !discovery || includePaths === undefined
-        ? undefined
-        : resolve(dirname(discovery.promptPath), `scope-${randomUUID()}.json`);
-    const deepConfigFile =
-      !discovery || this.modelSettings.deepScanConfig === undefined
-        ? undefined
-        : resolve(dirname(discovery.promptPath), `limits-${randomUUID()}.toml`);
+    const { deepScanConfig: config, artifactContext } = this.modelSettings;
+    const includePaths = artifactContext?.includePaths;
+    let deepConfigFile: string | undefined;
+    let includePathsFile: string | undefined;
     let overlayPath: string | undefined;
     try {
       request.signal.throwIfAborted();
@@ -280,14 +252,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.workerUsageDirectory,
       );
       const originalCwd = process.cwd();
+      // Bind inputs beside the prompt, outside worker output, before the cwd can change.
+      const promptDir = discovery && resolve(dirname(discovery.promptPath));
       const { childEnv, runtimeSettings } =
         await this.workerEnvironment(parentSandbox);
-      if (deepConfigFile !== undefined) {
-        const config = this.modelSettings.deepScanConfig!;
+      if (promptDir && config !== undefined) {
         // The saved run owns these limits, including after a coordinator restart.
         // Runtime/provider inheritance was read above; workers only need the limits.
-        await writePrivateFile(
-          deepConfigFile,
+        deepConfigFile = await writePrivateFile(
+          join(promptDir, `limits-${randomUUID()}.toml`),
           stringifyToml({
             deep_scan: Object.fromEntries(
               DEEP_SCAN_SETTINGS.filter(
@@ -302,21 +275,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         childEnv.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = deepConfigFile;
       }
-      if (includePathsFile !== undefined) {
-        // Keep host-bound inputs beside the prompt, outside the worker's output root.
-        await writePrivateFile(
-          includePathsFile,
-          JSON.stringify({
-            paths: includePaths,
-            filePaths: this.modelSettings.artifactContext?.filePaths ?? [],
-            excludePaths:
-              this.modelSettings.artifactContext?.excludePaths ?? [],
-          }),
+      const excludePaths = artifactContext?.excludePaths ?? [];
+      if (promptDir && includePaths !== undefined) {
+        const filePaths = artifactContext?.filePaths ?? [];
+        includePathsFile = await writePrivateFile(
+          join(promptDir, `scope-${randomUUID()}.json`),
+          JSON.stringify({ paths: includePaths, filePaths, excludePaths }),
         );
       }
-      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify(
-        this.modelSettings.artifactContext?.excludePaths ?? [],
-      );
+      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify(excludePaths);
       // Resolve worker approvals separately so each launch has one policy.
       const {
         approval_policy: _policy,
@@ -332,19 +299,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const operationId =
         typeof inheritedMetadata.codex_security_operation_id === "string"
           ? inheritedMetadata.codex_security_operation_id
-          : this.modelSettings.artifactContext?.scanId;
+          : artifactContext?.scanId;
       const parentAttemptId =
         typeof inheritedMetadata.codex_security_attempt_id === "string"
           ? inheritedMetadata.codex_security_attempt_id
           : undefined;
-      const pluginRootForVersion =
-        this.modelSettings.artifactContext?.pluginRoot;
+      const pluginRoot = artifactContext?.pluginRoot;
       const pluginVersion =
-        pluginRootForVersion === undefined
+        pluginRoot === undefined
           ? undefined
           : await (this.pluginVersion ??= fs
               .readFile(
-                join(pluginRootForVersion, ".codex-plugin", "plugin.json"),
+                join(pluginRoot, ".codex-plugin", "plugin.json"),
                 "utf8",
               )
               .then((text) => {
@@ -549,21 +515,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       };
       let nativeProfile = runtimeSettings.nativeProfile;
       if (runtimeSettings.profileOverlay) {
-        nativeProfile = `codex_security_worker_${randomUUID()}`;
-        const path = join(
+        const profile = await createTemporaryProfile(
           workerCodexHome(childEnv),
-          nativeProfile + ".config.toml",
+          runtimeSettings.profileOverlay,
+          "worker",
         );
-        await writeWorkerProfile(
-          path,
-          stringifyToml(runtimeSettings.profileOverlay),
-        );
-        overlayPath = path;
+        nativeProfile = profile.name;
+        overlayPath = profile.path;
       }
       const codex =
         nativeProfile === undefined
           ? new Codex(codexOptions)
-          : createCodexProfileClient<ThreadEvent>({
+          : createCodexProfileClient({
               ...codexOptions,
               profileName: nativeProfile,
             });
@@ -585,7 +548,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const workerPrompt = discovery?.resumeThreadId
         ? (discovery.continuationPrompt ?? prompt)
         : prompt;
-      const pluginRoot = this.modelSettings.artifactContext?.pluginRoot;
       const input =
         discovery && pluginRoot
           ? `${workerPrompt}\n\nFor a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name and read <skill-name>/SKILL.md beneath ${JSON.stringify(join(pluginRoot, "skills"))}. Follow that file and resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow; this does not expand the worker's assigned role.`
@@ -722,11 +684,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
-      if (overlayPath !== undefined) await fs.rm(overlayPath, { force: true });
-      if (includePathsFile !== undefined)
-        await fs.rm(includePathsFile, { force: true });
-      if (deepConfigFile !== undefined)
-        await fs.rm(deepConfigFile, { force: true });
+      for (const path of [overlayPath, includePathsFile, deepConfigFile]) {
+        if (path !== undefined) await fs.rm(path, { force: true });
+      }
     }
   }
 
@@ -986,11 +946,11 @@ async function bindCodexExecutable(
     process.arch,
     originalCwd,
   );
-  const identity = await codexExecutableIdentity(path);
+  const identity = await codexExecutableIdentity(path, signal);
   signal?.throwIfAborted();
   if (process.platform !== "win32") return { path, identity };
   const sha256 = await codexExecutableDigest(path, signal);
-  const after = await codexExecutableIdentity(path);
+  const after = await codexExecutableIdentity(path, signal);
   signal?.throwIfAborted();
   if (
     !sameCodexExecutableFile(after, identity) ||
@@ -1007,7 +967,7 @@ async function verifyBoundCodexExecutable(
   signal?.throwIfAborted();
   let identity: BigIntStats;
   try {
-    identity = await codexExecutableIdentity(executable.path);
+    identity = await codexExecutableIdentity(executable.path, signal);
     signal?.throwIfAborted();
   } catch (error) {
     signal?.throwIfAborted();
@@ -1023,7 +983,7 @@ async function verifyBoundCodexExecutable(
         while (true) {
           signal?.throwIfAborted();
           const sha256 = await codexExecutableDigest(executable.path, signal);
-          const after = await codexExecutableIdentity(executable.path);
+          const after = await codexExecutableIdentity(executable.path, signal);
           signal?.throwIfAborted();
           if (
             !sameCodexExecutableFile(after, executable.identity) ||
@@ -1049,17 +1009,28 @@ async function codexExecutableDigest(
 ): Promise<string> {
   signal?.throwIfAborted();
   const digest = createHash("sha256");
+  await abortableCheck(
+    pipeline(createReadStream(path), digest, { signal }),
+    signal,
+  );
+  return digest.read().toString("hex");
+}
+
+// Neither stat nor a closing stream can interrupt an outstanding filesystem read.
+async function abortableCheck<T>(
+  check: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return check;
+  const aborted = Promise.withResolvers<never>();
+  const listener = addAbortListener(signal, () =>
+    aborted.reject(signal.reason),
+  );
   try {
-    for await (const bytes of createReadStream(path, { signal })) {
-      signal?.throwIfAborted();
-      digest.update(bytes);
-    }
-  } catch (error) {
-    signal?.throwIfAborted();
-    throw error;
+    return await Promise.race([check, aborted.promise]);
+  } finally {
+    listener[Symbol.dispose]();
   }
-  signal?.throwIfAborted();
-  return digest.digest("hex");
 }
 
 function sameCodexExecutableFile(
@@ -1074,8 +1045,14 @@ function sameCodexExecutableFile(
   );
 }
 
-async function codexExecutableIdentity(path: string): Promise<BigIntStats> {
-  const metadata = await fs.stat(path, { bigint: true });
+async function codexExecutableIdentity(
+  path: string,
+  signal?: AbortSignal,
+): Promise<BigIntStats> {
+  const metadata = await abortableCheck(
+    fs.stat(path, { bigint: true }),
+    signal,
+  );
   if (!metadata.isFile() || metadata.size === 0n) {
     throw new Error("Codex executable is not a non-empty file.");
   }
@@ -1092,27 +1069,6 @@ function codexExecutableChangedError(path: string, cause?: unknown): Error {
   );
 }
 
-function mergeConfigTables(
-  base: Record<string, unknown>,
-  override: Record<string, unknown>,
-): Record<string, unknown> {
-  return Object.fromEntries([
-    ...Object.entries(base),
-    ...Object.entries(override).map(([key, value]) => {
-      const inherited = base[key];
-      return [
-        key,
-        isRecord(inherited) &&
-        !Array.isArray(inherited) &&
-        isRecord(value) &&
-        !Array.isArray(value)
-          ? mergeConfigTables(inherited, value)
-          : value,
-      ];
-    }),
-  ]);
-}
-
 function isStringEnvironment(value: unknown): value is Record<string, string> {
   return (
     isRecord(value) &&
@@ -1127,46 +1083,6 @@ function workerCodexHome(environment: Record<string, string>) {
     environmentVariable(environment, "CODEX_HOME", process.platform) ||
     join(homedir(), ".codex")
   );
-}
-
-// All app-server and exec arguments come from config. Move private overrides
-// into the pinned profile before building any command line.
-function takeWorkerProfile(
-  config: Record<string, unknown>,
-  pinned: Record<string, unknown>,
-) {
-  let overlay: Record<string, unknown> | undefined;
-  for (const [key, value] of Object.entries(config)) {
-    // Codex trims the override key and splits dotted paths at each dot.
-    const [root, ...fields] = key
-      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-      .split(".");
-    if (root === "model_providers" || root === "mcp_servers") {
-      // Providers come from the pinned file. Workers register their own tools.
-      delete config[key];
-      continue;
-    }
-    if (root === "shell_environment_policy" || root === "otel") {
-      // Tables can contain shell assignments or exporter headers. Keep plain
-      // choices such as exporter = "none" available to the preflights.
-      const table =
-        isRecord(value) &&
-        Object.entries(value).some(
-          ([name, item]) =>
-            name.includes(".") || (isRecord(item) && !Array.isArray(item)),
-        );
-      if (!table && !fields.length) continue;
-    } else if (root === "openai_base_url" || root === "chatgpt_base_url") {
-      if (typeof value !== "string" || !/[?@#]/u.test(value)) continue;
-    } else continue;
-    const setting = fields.reduceRight<unknown>(
-      (child, field) => ({ [field]: child }),
-      value,
-    );
-    overlay = mergeConfigTables(overlay ?? pinned, { [root]: setting });
-    delete config[key];
-  }
-  return overlay;
 }
 
 export async function workerRuntimeSettings(
@@ -1309,7 +1225,7 @@ export async function workerRuntimeSettings(
   ]) {
     delete settings.config[key];
   }
-  settings.profileOverlay = takeWorkerProfile(
+  settings.profileOverlay = takePrivateProfile(
     settings.config,
     nativeProfileConfig,
   );

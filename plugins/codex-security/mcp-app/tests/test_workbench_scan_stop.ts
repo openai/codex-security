@@ -55,14 +55,8 @@ test(
       writeFileSync(path, manifest);
       return { scanId, scanDir, path, manifest };
     }
-    const { scanId, scanDir, path, manifest } = await draft("native");
-    const reference = await draft("cli");
-    const expected = await command("fail-scan", {
-      scanId: reference.scanId,
-      message,
-    });
+    const { scanId, scanDir, path, manifest } = await draft("interrupted");
     const db = openDatabase();
-    const fail = () => stopScan(db, state, "fail-scan", { scanId, message });
     for (const defect of ["checkpoint", "artifacts", "digest"]) {
       const damaged = await draft(defect);
       if (defect === "checkpoint")
@@ -97,13 +91,21 @@ test(
       db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)!.status,
       "running",
     );
-    const result = await fail();
-    assert.deepEqual(result.scan.warnings, expected.scan.warnings);
+    const result = await command("fail-scan", { scanId, message });
+    assert.equal(result.scan.progress.status, "failed");
+    assert.equal(result.scan.warnings.length, 1);
+    assert.match(
+      result.scan.warnings[0],
+      /Saved parent findings: expected a file inside the scan directory/,
+    );
     assert.equal(result.scan.resultsRecoveryNeeded, false);
     assert.deepEqual(result, await command("get-scan", { scanId }));
     assert.equal(readFileSync(path, "utf8"), manifest);
     assert.equal(existsSync(join(scanDir, "findings.json")), false);
-    assert.deepEqual(await fail(), result);
+    assert.deepEqual(
+      await stopScan(db, state, "fail-scan", { scanId, message }),
+      result,
+    );
   },
 );
 
@@ -155,10 +157,10 @@ test(
       result,
       await command("cancel-scan", { scanId, threadId: "owner" }),
     );
-    assert.deepEqual(
-      invoke("fail-scan", { claimToken, message: "late failure" }),
-      await command("get-scan", { scanId }),
-    );
+    const late = invoke("fail-scan", { claimToken, message: "late failure" });
+    assert.equal(late.scan.progress.status, "canceled");
+    assert.equal(late.scan.canceledAt, result.results.canceledAt);
+    assert.deepEqual(late, await command("get-scan", { scanId }));
   },
 );
 
@@ -175,4 +177,84 @@ test("canceling during parent publication cancels a succeeded coordinator withou
   assert.equal(deepScan.status, "canceled");
   assert.equal(deepScan.cancelRequested, true);
   assert.equal(deepScan.manifestPath, manifest);
+});
+
+for (const stop of ["cancel-scan", "fail-scan"]) {
+  test(`${stop} keeps the first direct phase separate from the review checkpoint`, async (t) => {
+    const { registerStandard, command, openDatabase } =
+      await createWorkbenchFixture(t);
+    const { scanId } = await registerStandard("stopped");
+    const db = openDatabase();
+    db.prepare(
+      "UPDATE scan_progress SET review_items_completed=1,review_items_total=3 WHERE scan_id=?",
+    ).run(scanId);
+    const options =
+      stop === "fail-scan" ? { scanId, message: "interrupted" } : { scanId };
+    const observedAt = "2026-01-02T12:01:00.000Z";
+    const observation = {
+      observedPhase: "validation",
+      phaseObservedAt: observedAt,
+    };
+    const detail = async () => (await command("get-scan", { scanId })).scan;
+    const before = await detail();
+    // The coordinator may have recorded the stop before SDK cleanup.
+    await command(
+      stop,
+      stop === "fail-scan" ? options : { ...options, ...observation },
+    );
+    const stopped = await detail();
+    await command(stop, { ...options, ...observation });
+    await command(stop, {
+      ...options,
+      ...observation,
+      observedPhase: "reporting",
+    });
+    const after = await detail();
+    assert.deepEqual(after.lifecycle, stopped.lifecycle);
+    assert.deepEqual(after.progress.coverage, before.progress.coverage);
+    assert.equal(after.progress.phase, before.progress.phase);
+    assert.equal(after.progress.updatedAt, stopped.progress.updatedAt);
+    const compact = await command("get-scan", { scanId, progressOnly: true });
+    const list = await command("list-scans", { scanId });
+    for (const { progress } of [after, compact.scan, list.scans[0]]) {
+      assert.deepEqual(progress.lastObservedPhase, {
+        phase: "validation",
+        observedAt,
+      });
+      assert.equal(progress.coverage.closedRows, 1);
+      assert.equal(progress.coverage.worklistRows, 3);
+    }
+  });
+}
+
+test("a late cancellation can fill in the phase only for the owner and preserves failure", async (t) => {
+  const { registerStandard, command } = await createWorkbenchFixture(t);
+  const { scanId } = await registerStandard("coordinator-first");
+  const detail = async () => (await command("get-scan", { scanId })).scan;
+  await command("fail-scan", { scanId, message: "coordinator stopped" });
+  const failed = await detail();
+  const observation = {
+    scanId,
+    observedPhase: "discovery",
+    phaseObservedAt: "2026-01-02T12:01:00.000Z",
+  };
+  await assert.rejects(
+    command("cancel-scan", { ...observation, threadId: "other" }),
+    /owning Codex thread/,
+  );
+  assert.deepEqual(await detail(), failed);
+  await assert.rejects(
+    command("cancel-scan", observation),
+    /Only a running scan can be canceled/,
+  );
+  assert.deepEqual(await detail(), {
+    ...failed,
+    progress: {
+      ...failed.progress,
+      lastObservedPhase: {
+        phase: observation.observedPhase,
+        observedAt: observation.phaseObservedAt,
+      },
+    },
+  });
 });

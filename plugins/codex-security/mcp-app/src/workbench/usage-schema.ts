@@ -1,4 +1,5 @@
 import * as z from "zod/v4";
+import { costCounts, scanCostEstimate, withinInput } from "../scan-cost-schema";
 import { isRecord } from "../record";
 import type { mergeScanUsageFields } from "./usage-merge";
 import {
@@ -48,20 +49,8 @@ const unavailable = z.strictObject({
   coverage: z.literal("unavailable"),
   threadCount: z.literal(0),
 });
-const counts = {
-  inputTokens: count,
-  cachedInputTokens: count,
-  cacheWriteInputTokens: count,
-  outputTokens: count,
-};
-const withinInput = (value: {
-  inputTokens: number;
-  cachedInputTokens: number;
-  cacheWriteInputTokens: number;
-}) =>
-  value.cachedInputTokens + value.cacheWriteInputTokens <= value.inputTokens;
 const role = z.strictObject({
-  ...counts,
+  ...costCounts,
   totalTokens: count,
   reasoningOutputTokens: count,
   threadCount: count,
@@ -109,19 +98,10 @@ const measured = z
           warnings.every((item) => item === costWarning)
       : Boolean(missingThreadCount || warnings.length);
   });
-// Cost estimates may carry additional pricing metadata.
-const estimate = z
-  .looseObject({
-    ...counts,
-    model: identity,
-    estimatedUsd: z.number().nonnegative(),
-  })
-  .refine(withinInput);
-export const recordedEstimate = estimate.strip();
 const stored = z
   .strictObject({
     usage: z.discriminatedUnion("coverage", [unavailable, measured]),
-    cost: estimate.optional(),
+    cost: scanCostEstimate.optional(),
     costObservedAt: instant.optional(),
   })
   .refine(
@@ -152,7 +132,7 @@ export function parseScanCost(value?: string): {
     if (!incoming.safeParse(parsed).success) throw new UsageError();
     return parsed;
   }
-  if (!isRecord(parsed) || !estimate.safeParse(parsed).success)
+  if (!isRecord(parsed) || !scanCostEstimate.safeParse(parsed).success)
     throw new Error(
       "Scan cost must include a model, nonnegative token counts, and an estimated USD amount.",
     );

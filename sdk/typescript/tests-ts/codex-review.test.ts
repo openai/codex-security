@@ -26,7 +26,7 @@ import { parseJsonLines } from "./support/json.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { storedReviews } from "./support/workflow-fixture.js";
-import { workflowFixture } from "./support/workflow-fixture.js";
+import { legacyFindings } from "./plugin-root.js";
 
 const fixture = fileURLToPath(
   new URL("fixtures/codex-review.mjs", import.meta.url),
@@ -84,6 +84,8 @@ function failedRequest(message: string, codexErrorInfo?: unknown) {
 }
 type Session = {
   requestError?: unknown;
+  ephemeral?: unknown;
+  earlyTurnId?: string;
   turns?: readonly (readonly unknown[])[];
   stderr?: string;
   exitBeforeReply?: boolean;
@@ -279,7 +281,44 @@ test("accepts only the first valid decision from the active review tool", async 
     expect(reply(id)).toMatchObject({ result: { success: true } });
 });
 
+test("requires a boolean ephemeral flag before sending the review prompt", async () => {
+  const server = await reviewServer([{ ...success, ephemeral: "false" }]);
+  await expect(server.run()).rejects.toThrow("ephemeral review thread");
+  expect(
+    server.sessions[0]!.messages().some((m) => m.method === "turn/start"),
+  ).toBe(false);
+});
+
+test("a conflicting early turn ID retries the review on a fresh thread", async () => {
+  const server = await reviewServer([
+    { earlyTurnId: "conflicting", turns: [[submit(same), completed]] },
+    success,
+  ]);
+  expect(await server.run()).toEqual(distinct);
+  expect(server.sessions).toHaveLength(2);
+});
+
+test("a duplicate thread reply cannot transfer a pending decision to another thread", async () => {
+  const duplicate = JSON.stringify({
+    id: 3,
+    result: { thread: { id: "other", ephemeral: true, path: null } },
+  });
+  const server = await reviewServer([
+    { turns: [[submit(same), duplicate, completed]] },
+    success,
+  ]);
+  expect(await server.run()).toEqual(distinct);
+  expect(server.sessions).toHaveLength(2);
+  expect(
+    server.sessions[0]!.messages().filter((m) => m.method === "turn/start"),
+  ).toHaveLength(1);
+});
+
 test("prompts for correction on the same thread and ignores the previous turn", async () => {
+  const staleStart = {
+    method: "turn/started",
+    params: { turn: { id: "turn-1" } },
+  };
   const stale = submit(same, "stale", { turnId: "turn-1" });
   const staleEnd = {
     method: "turn/completed",
@@ -289,7 +328,7 @@ test("prompts for correction on the same thread and ignores the previous turn", 
     {
       turns: [
         [invalid, completed],
-        [stale, staleEnd, ...accepted],
+        [staleStart, stale, staleEnd, ...accepted],
       ],
     },
   ]);
@@ -698,8 +737,8 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
 });
 
 test("honors the configured model while keeping the stage's approval policy", async () => {
-  await using f = await workflowFixture();
-  const findings = [f.document.findings[0]!, f.document.findings[0]!];
+  const first = (await legacyFindings()).findings[0]!;
+  const findings = [first, { ...first, findingId: `csf_${"f".repeat(24)}` }];
   const decision = { ...distinct, rationale: "Independent fixes" };
   const server = await reviewServer([
     { turns: [[submit({ decisions: { "pair-1": decision } }), completed]] },

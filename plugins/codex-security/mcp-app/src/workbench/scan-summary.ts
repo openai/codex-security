@@ -19,11 +19,14 @@ const textColumns = `
 const scanText = textColumns
   .map((column) => `CAST(scans.${column} AS BLOB) AS ${column}`)
   .join(", ");
+export const reviewedFileCount =
+  "(SELECT COUNT(*) FROM standard_reviewed_files WHERE scan_id = scans.id)";
 const scanValues = `
+  ${reviewedFileCount} AS files_reviewed,
   scans.recipe_json IS NOT NULL AS recipe_available,
   lifecycle.snapshot AS lifecycle_json,
   progress.reportable_findings_count, progress.scope_file_count,
-  progress.review_items_completed, progress.review_items_total,
+  progress.review_items_completed, progress.review_items_total, progress.last_observed_phase_json,
   CAST(progress.updated_at AS BLOB) AS progress_updated_at,
   (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS finding_count`;
 
@@ -127,8 +130,12 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
       coverage: {
         closedRows: row.review_items_completed,
         filesTotal: row.scope_file_count,
+        ...(row.files_reviewed ? { filesReviewed: row.files_reviewed } : {}),
         worklistRows: row.review_items_total,
       },
+      ...(row.last_observed_phase_json != null && {
+        lastObservedPhase: parseJson(String(row.last_observed_phase_json)),
+      }),
       phase: row.phase,
       status: row.canceled_at ? "canceled" : row.status,
       updatedAt: row.progress_updated_at,

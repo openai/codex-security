@@ -3,6 +3,7 @@ import { isUtf8 } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { createHash, type Hash } from "node:crypto";
 import {
+  type BigIntStats,
   closeSync,
   constants,
   lstatSync,
@@ -77,13 +78,14 @@ async function matchSnapshot(
 export async function fileHash(
   reader: ReturnType<typeof openScanReadRoot>,
   name: string,
+  scratch?: Buffer,
 ) {
   const file = reader.openFile(name);
   if (!file) throw new UnreadableLocalFile(name);
   try {
     const hash = createHash("sha256");
     let size = 0n;
-    for (const chunk of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
+    for (const chunk of file.chunks(scratch ?? Buffer.allocUnsafe(64 * 1024))) {
       size += BigInt(chunk.length);
       hash.update(chunk);
       await setImmediate();
@@ -232,8 +234,45 @@ export type CheckoutReplay = {
   repositories: Map<string, NodeJS.ProcessEnv>;
 };
 
+// While hashing a later file, earlier entries or directories can change.
+// Keep only paths and a digest of their stat records to recheck the entire
+// inventory without keeping file descriptors or stat objects alive.
+class Versions {
+  constructor(readonly root: string) {}
+
+  private readonly paths: string[] = [];
+  private readonly digest = createHash("sha256");
+
+  private record(
+    hash: Hash,
+    { dev, ino, size, mtimeNs, ctimeNs }: BigIntStats,
+  ) {
+    hash.update([dev, ino, size, mtimeNs, ctimeNs].join(":") + "\0");
+  }
+
+  observe(path: string, info: BigIntStats) {
+    this.paths.push(path);
+    this.record(this.digest, info);
+  }
+
+  unchanged() {
+    const current = createHash("sha256");
+    for (const path of this.paths) {
+      const info = lstatSync(fsPath(join(this.root, path)), {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (!info) return false;
+      this.record(current, info);
+    }
+    return current.digest().equals(this.digest.digest());
+  }
+}
+
 type DirectoryOptions = {
+  versions?: Versions;
   replay?: CheckoutReplay;
+  reviewedFiles?: Map<string, string>;
   retained?: readonly string[];
   expected?: ExpectedDigest;
   order?: "component" | "path";
@@ -286,7 +325,14 @@ export async function directoryContentDigest(
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
   git?: string,
-  { replay, expected, order, retained }: DirectoryOptions = {},
+  {
+    replay,
+    expected,
+    order,
+    retained,
+    reviewedFiles,
+    versions,
+  }: DirectoryOptions = {},
 ): Promise<string | undefined> {
   if (resolve(target) !== target) return;
   function inventory(path: string, child?: string) {
@@ -319,6 +365,13 @@ export async function directoryContentDigest(
       );
     }
   }
+  if (reviewedFiles)
+    for (const path of reviewedFiles.keys()) reviewedFiles.set(path, "");
+  const observed =
+    mode === "checkout" ? (versions ?? new Versions(target)) : undefined;
+  const subtree = versions ? relative(versions.root, target) : "";
+  if (!versions)
+    observed?.observe(".", lstatSync(fsPath(target), { bigint: true }));
   const scope = inventory(target);
   if (order && !scope) return;
   // Match the released Git inventory even before a scan ID is known.
@@ -328,9 +381,11 @@ export async function directoryContentDigest(
   field(directory, "format", "codex-security-directory/v1");
   // Buffer only encoded metadata for the path sort, never file contents.
   const records: [string, Buffer][] = [];
+  const scratch = Buffer.allocUnsafe(64 * 1024);
   const reader = openScanReadRoot(target, true);
   try {
     if (!excluded.includes(target) && !(await visit(target, "", scope))) return;
+    if (!versions && observed && !observed.unchanged()) return;
     reader.verify();
   } finally {
     reader.close();
@@ -342,6 +397,7 @@ export async function directoryContentDigest(
     directoryContentDigest(target, excluded, mode, git, {
       replay,
       retained,
+      reviewedFiles,
       order: "component",
     }),
   );
@@ -382,7 +438,13 @@ export async function directoryContentDigest(
         }
         let info;
         try {
-          info = lstatSync(fsPath(child));
+          if (observed) {
+            info = lstatSync(fsPath(child), { bigint: true });
+            observed.observe(
+              subtree ? join(subtree, relative) : relative,
+              info,
+            );
+          } else info = lstatSync(fsPath(child));
         } catch (error) {
           unreadable(error);
         }
@@ -398,7 +460,7 @@ export async function directoryContentDigest(
           "mode",
           snapshotMode(
             name,
-            info.mode,
+            Number(info.mode),
             replay?.modes.get(join(target, relative)),
             link,
           ),
@@ -413,12 +475,16 @@ export async function directoryContentDigest(
           if (!(await visit(child, relative, selected, relative + "/")))
             return false;
         } else if (info.isFile()) {
-          const { size, digest } = await fileHash(reader, relative).catch(
-            unreadable,
-          );
+          const { size, digest } = await fileHash(
+            reader,
+            relative,
+            scratch,
+          ).catch(unreadable);
           field(hash, "kind", "file");
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
+          if (reviewedFiles?.has(relative))
+            reviewedFiles.set(relative, digest.toString("hex"));
         } else throw new Error("Unsupported local file type: " + relative);
         if (Array.isArray(hash))
           records.push([relative.replaceAll("/", sep), Buffer.concat(hash)]);
@@ -567,17 +633,17 @@ async function appendUntracked(
 ) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
-  const versions = [];
-  const keys = ["dev", "ino", "ctimeNs", "mtimeNs", "size"] as const;
-  const stat = (path: string) =>
-    lstatSync(fsPath(path), { bigint: true, throwIfNoEntry: false });
+  const versions = new Versions(root);
   try {
     for (const name of names) {
-      const path = join(root, name.replace(/\/$/u, ""));
-      const info = stat(path);
+      const local = name.replace(/\/$/u, "");
+      const path = join(root, local);
+      const info = lstatSync(fsPath(path), {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
       if (!info) throw new Error("Could not read untracked file: " + name);
-      const { dev, ino, ctimeNs, mtimeNs, size } = info;
-      versions.push({ path, dev, ino, ctimeNs, mtimeNs, size });
+      versions.observe(local, info);
       field(hash, "untracked-path", encodeGitPath(name));
       field(
         hash,
@@ -591,6 +657,7 @@ async function appendUntracked(
       }
       if (info.isDirectory()) {
         const digest = await directoryContentDigest(path, [], "checkout", git, {
+          versions,
           replay,
           order,
         });
@@ -606,13 +673,7 @@ async function appendUntracked(
       field(hash, "untracked-size", String(contents.size));
       field(hash, "untracked-content-sha256", contents.digest);
     }
-    // Reading a later file can yield while an earlier one changes. Recheck
-    // every path together without keeping the file descriptors open.
-    for (const version of versions) {
-      const current = stat(version.path);
-      if (!current) return false;
-      for (const key of keys) if (current[key] !== version[key]) return false;
-    }
+    if (!versions.unchanged()) return false;
     reader.verify();
     return true;
   } finally {

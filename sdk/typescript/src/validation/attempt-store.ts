@@ -1,43 +1,109 @@
+import {
+  storedClaimSchema,
+  type Claim,
+  type LedgerEntry,
+} from "./analyzers/repository/claim-schemas.js";
 import { hash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import { CodexSecurityError } from "../errors.js";
-import { canonicalJson } from "../record.js";
+import { encode } from "./record-hash.js";
+import type { PremiseRef } from "./analyzers/repository/review-queue.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { openSqliteDatabase } from "../sqlite.js";
+import type { z } from "zod";
+import { asRecord, nodeErrorCode } from "../record.js";
+import { investigationSchemas } from "./investigation-schemas.js";
+import { recordSchemas } from "./record-schemas.js";
 
 const applicationId = 0x43534941; // CSIA (Codex Security Investigation Attempt)
 // Version 2 stores source notes as revisioned claims and final reports as v4.
 const schemaVersion = 2;
-type Row = Record<string, string | number>;
+type Row = ReturnType<StatementSync["all"]>[number];
+type Records = typeof recordSchemas;
+type Kind = keyof Records;
+type Investigation = typeof investigationSchemas;
+type InvestigationId = keyof Investigation;
+type RecordId<K extends Kind> = K extends "plan" ? "active" : string;
+
+type RecordKey =
+  | [kind: "investigation", id: InvestigationId]
+  | { [K in Kind]: [kind: K, id: RecordId<K>] }[Kind];
+
+// Each write must match a whole key/value pair, even for union-typed keys.
+type RecordWrite =
+  | {
+      [I in InvestigationId]: [
+        kind: "investigation",
+        id: I,
+        value: z.output<Investigation[I]>,
+      ];
+    }[InvestigationId]
+  | {
+      [K in Kind]: [kind: K, id: RecordId<K>, value: z.output<Records[K]>];
+    }[Kind];
+
+function decode(
+  [kind, id]: RecordKey | RecordWrite | [Kind, unknown],
+  json: unknown,
+) {
+  if (typeof id !== "string")
+    throw new CodexSecurityError(
+      `Invalid investigation record ID for ${kind}.`,
+    );
+  const schema =
+    kind === "investigation"
+      ? Object.hasOwn(investigationSchemas, id) && investigationSchemas[id]
+      : Object.hasOwn(recordSchemas, kind) && recordSchemas[kind];
+  if (!schema || (kind === "plan" && id !== "active"))
+    throw new CodexSecurityError(`Unknown investigation record ${kind}/${id}.`);
+  if (typeof json !== "string")
+    throw new CodexSecurityError(`Invalid investigation record ${kind}/${id}.`);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    throw new CodexSecurityError(
+      `Invalid JSON in investigation record ${kind}/${id}.`,
+    );
+  }
+  const result = schema.safeParse(raw);
+  if (!result.success)
+    throw new CodexSecurityError(`Invalid investigation record ${kind}/${id}.`);
+  // A hosted receipt may wrap evidence after hashing. Bind its saved ID
+  // to the row key without recomputing the digest of the wrapper.
+  if (
+    (kind === "evidence" && asRecord(result.data)?.["sha256"] !== id) ||
+    (kind === "dependency-review" && asRecord(result.data)?.["id"] !== id)
+  )
+    throw new CodexSecurityError(`Mismatched investigation key ${kind}/${id}.`);
+  return result.data;
+}
+
 type SyncCallback<T> = (() => T) &
   ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
 
-function encode(value: unknown): string {
-  const json = canonicalJson(value);
-  if (json === undefined)
-    throw new CodexSecurityError("Investigation records must be JSON values.");
-  return json;
-}
+export { dependencyRecordHash } from "./record-hash.js";
 
-export function dependencyRecordHash(value: unknown): string {
-  return hash("sha256", encode(value));
-}
-
-export interface StoredClaim<T> {
-  id: string;
-  revision: number;
-  hash: string;
+export interface StoredClaim<T> extends PremiseRef {
   value: T;
 }
 
-function readClaim<T>(row: Row): StoredClaim<T> {
-  return {
-    id: String(row["id"]),
-    revision: Number(row["revision"]),
-    hash: String(row["hash"]),
-    value: JSON.parse(String(row["value"])) as T,
-  };
+function readClaim(row: Row): LedgerEntry {
+  const { id, revision, hash: digest, value: json } = row;
+  if (typeof json !== "string" || hash("sha256", json) !== digest)
+    throw new CodexSecurityError("Investigation claim hash mismatch.");
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    throw new CodexSecurityError("Invalid JSON in investigation claim.");
+  }
+  // Validate the original, retaining excerpts and opaque evidence exactly as hashed.
+  const claim = { id, revision, hash: digest, value };
+  if (!storedClaimSchema.validate(claim))
+    throw new CodexSecurityError("Invalid investigation claim.");
+  return claim;
 }
 
 /** Synchronous transactions keep claim revisions and evidence writes atomic across processes. */
@@ -54,7 +120,7 @@ export class DependencyAttemptStore {
         try {
           closeSync(openSync(path, "wx", 0o600));
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          if (nodeErrorCode(error) !== "EEXIST") throw error;
         }
       }
       const file = lstatSync(path);
@@ -105,7 +171,7 @@ export class DependencyAttemptStore {
       statement = this.db.prepare(sql);
       this.statements.set(sql, statement);
     }
-    return statement.all(...parameters) as Row[];
+    return statement.all(...parameters);
   }
 
   private withTransaction<T>(begin: string, fn: () => T): T {
@@ -131,6 +197,20 @@ export class DependencyAttemptStore {
     return this.withTransaction("BEGIN IMMEDIATE", fn);
   }
 
+  assertWritable(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.has("investigation", "final"))
+      throw new CodexSecurityError("This investigation is finalized.");
+  }
+
+  // A different connection can finalize while this one prepares evidence.
+  write<T>(signal: AbortSignal | undefined, fn: SyncCallback<T>): T {
+    return this.withTransaction("BEGIN IMMEDIATE", () => {
+      this.assertWritable(signal);
+      return fn();
+    });
+  }
+
   read<T>(fn: SyncCallback<T>): T {
     return this.depth ? fn() : this.withTransaction("BEGIN", fn);
   }
@@ -149,25 +229,45 @@ export class DependencyAttemptStore {
     });
   }
 
-  get<T>(kind: string, id: string): T | undefined {
+  has(...[kind, id]: RecordKey): boolean {
+    return (
+      this.rows("SELECT 1 FROM records WHERE kind = ? AND id = ?", kind, id)
+        .length > 0
+    );
+  }
+
+  get<I extends InvestigationId>(
+    kind: "investigation",
+    id: I,
+  ): z.output<Investigation[I]> | undefined;
+  get<K extends Kind>(
+    ...key: RecordKey & [kind: K, id: string]
+  ): z.output<Records[K]> | undefined;
+  get(...key: RecordKey) {
+    const [kind, id] = key;
     const row = this.rows(
       "SELECT value FROM records WHERE kind = ? AND id = ?",
       kind,
       id,
     )[0];
-    return row && JSON.parse(String(row["value"]));
+    if (!row) return undefined;
+    return decode(key, row["value"]);
   }
 
-  set(kind: string, id: string, value: unknown): void {
+  set(...entry: RecordWrite): void {
+    const [kind, id, value] = entry;
+    // Validate the serialized shape, but persist the original canonical bytes.
+    const json = encode(value);
+    decode(entry, json);
     this.rows(
       "INSERT INTO records (kind, id, value) VALUES (?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET value = excluded.value",
       kind,
       id,
-      encode(value),
+      json,
     );
   }
 
-  size(kind: string): number {
+  size(kind: Kind | "investigation"): number {
     return Number(
       this.rows("SELECT COUNT(*) AS n FROM records WHERE kind = ?", kind)[0]![
         "n"
@@ -175,14 +275,15 @@ export class DependencyAttemptStore {
     );
   }
 
-  values<T>(kind: string): T[] {
+  values<K extends Kind>(kind: K): z.output<Records[K]>[];
+  values(kind: Kind) {
     return this.rows(
-      "SELECT value FROM records WHERE kind = ? ORDER BY rowid",
+      "SELECT id, value FROM records WHERE kind = ? ORDER BY rowid",
       kind,
-    ).map((row) => JSON.parse(String(row["value"])));
+    ).map((row) => decode([kind, row["id"]], row["value"]));
   }
 
-  claim<T>(id: string, revision?: number): StoredClaim<T> | undefined {
+  claim(id: string, revision?: number): LedgerEntry | undefined {
     const rows =
       revision === undefined
         ? this.rows(
@@ -194,24 +295,34 @@ export class DependencyAttemptStore {
             id,
             revision,
           );
-    return rows[0] && readClaim<T>(rows[0]);
+    return rows[0] && readClaim(rows[0]);
   }
 
-  claims<T>(): StoredClaim<T>[] {
+  claims(): LedgerEntry[] {
     return this.rows(
       "SELECT c.* FROM claims c JOIN (SELECT id, MAX(revision) AS revision FROM claims GROUP BY id) latest USING (id, revision) ORDER BY c.id",
-    ).map(readClaim<T>);
+    ).map(readClaim);
   }
 
-  recordClaim<T>(
+  recordClaim(
     id: string,
-    value: T,
+    value: Claim["value"],
     expectedRevision?: number,
-  ): StoredClaim<T> {
+  ): Claim;
+  recordClaim(
+    id: string,
+    value: LedgerEntry["value"],
+    expectedRevision?: number,
+  ): LedgerEntry;
+  recordClaim(
+    id: string,
+    value: LedgerEntry["value"],
+    expectedRevision?: number,
+  ): LedgerEntry {
     const json = encode(value);
     const digest = hash("sha256", json);
     return this.transaction(() => {
-      const current = this.claim<T>(id);
+      const current = this.claim(id);
       const revision = current?.revision ?? 0;
       if (expectedRevision !== undefined && expectedRevision !== revision)
         throw new CodexSecurityError(
@@ -222,6 +333,12 @@ export class DependencyAttemptStore {
         throw new CodexSecurityError(
           `Replacing claim ${id} requires its expected revision.`,
         );
+      const next = readClaim({
+        id,
+        revision: revision + 1,
+        hash: digest,
+        value: json,
+      });
       this.rows(
         "INSERT INTO claims VALUES (?, ?, ?, ?)",
         id,
@@ -229,12 +346,7 @@ export class DependencyAttemptStore {
         digest,
         json,
       );
-      return {
-        id,
-        revision: revision + 1,
-        hash: digest,
-        value: JSON.parse(json),
-      };
+      return next;
     });
   }
 

@@ -15,6 +15,7 @@ import {
   loopbackModel,
   responseStream,
 } from "./support/loopback-model.js";
+import { nativeTestTimeoutMs } from "./support/native-request.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
 const bytes = "private fixture frame\n".repeat(10_000);
@@ -109,7 +110,7 @@ function toolNames(request: string, server: string) {
 
 const nativeResource =
   "a reviewed CLI check saves the native linked resource without sending its bytes to the model";
-test(nativeResource, checkNativeResource, 30_000);
+test(nativeResource, checkNativeResource, nativeTestTimeoutMs);
 
 async function checkNativeResource() {
   if (runTestInSubprocess(import.meta.path, nativeResource)) return;
@@ -177,7 +178,11 @@ async function checkNativeResource() {
   );
   const reportPath = join(home.path, "report.json");
 
-  const signal = AbortSignal.timeout(investigationBudgetMs);
+  // Reserve time for the native process to exit and the fixture to clean up.
+  const signal =
+    nativeTestTimeoutMs === 0
+      ? undefined
+      : AbortSignal.timeout(Math.floor(nativeTestTimeoutMs * 0.8));
   const { status, stdout, stderr } = await checkPackage(
     repo.path,
     ["--config", config, "--report-file", reportPath, "--json"],

@@ -1,3 +1,4 @@
+import type { Scope } from "./scopes.js";
 import {
   affectedByFrozenVersion,
   anyAffected,
@@ -7,39 +8,39 @@ import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
-import { fail, text, filePath, digest, byteBudget } from "../../schemas.js";
+import { fail, text, byteBudget } from "../../schemas.js";
 import { evidencePreviews } from "../../investigation-session.js";
 import { defaultDependencyCallerScope } from "../../caller-scope.js";
 import {
   assertReviewedPremises,
   premiseProblem,
+  type Decision,
   sameRevision,
   reference,
   claimDependencies,
   claimFinding,
-  dependencyPremiseRefSchema,
   currentApproval,
   premiseKey,
-  type Premise,
+  isReviewClaim,
   type PremiseRef,
   type RejectClaim,
 } from "./review-queue.js";
+import {
+  proposedUse,
+  proposedDisposition,
+  type VerifiedUse,
+  type VerifiedDisposition,
+  type Claim,
+} from "./claim-schemas.js";
+export type { Claim, VerifiedUse, VerifiedDisposition };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
 import { isMap, isScalar, parseDocument, visit } from "yaml";
+import type { DependencyAttemptStore } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
 import {
-  DependencyAttemptStore,
-  dependencyRecordHash,
-  type StoredClaim,
-} from "../../attempt-store.js";
-import {
-  dependencyFindingDetailsShape,
-  repositoryUseProofSchema,
-  dependencyCoverageDispositionSchema,
-  dependencyPlaceSchema,
   type DependencyReviewReference,
   assertDependencyUseProofCitations,
-  dependencyUseSchema,
 } from "../../reachability.js";
 import {
   containsLine,
@@ -53,8 +54,6 @@ import {
 import {
   assertResourceQuote,
   bindReceiptSelections,
-  dependencyCitationRangeSchema,
-  dependencyReceiptSelectionSchema,
   readReceiptPayload,
   selectedReceiptReference,
   selectedReceiptKey,
@@ -65,86 +64,6 @@ import { pythonNameSeparator } from "../../package.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
-const source = dependencyCitationRangeSchema.extend({
-  commit: dependencyCitationRangeSchema.shape.commit.describe(
-    "Omit to cite the checkout under investigation; use an immutable commit for historical context.",
-  ),
-  supports: z.array(
-    z.enum([
-      "affected_copy",
-      "affected_use",
-      "attacker_control",
-      "exclusion",
-      "context",
-    ]),
-  ),
-});
-const receipt = z.strictObject({
-  server: text,
-  tool: text,
-  sha256: digest.describe("The original response ID."),
-  supports: z
-    .array(
-      z.enum(["running", "access", "affected_copy", "exclusion", "context"]),
-    )
-    .length(1),
-  quote: text,
-  reason: text,
-});
-const proposedUse = z.strictObject({
-  scope: text,
-  premises: z.array(dependencyPremiseRefSchema).optional(),
-  embeddedComponent: text
-    .optional()
-    .describe(
-      "Omit for the scoped dependency. For a library inside that artifact, give its name here, even if the names match. Cite the selected parent and the separate library entry with its own version.",
-    ),
-  place: dependencyPlaceSchema
-    .partial()
-    .optional()
-    .describe(
-      "Structured deployment scope and dependency selection established by this use's citations.",
-    ),
-  ...dependencyFindingDetailsShape,
-  location: text
-    .optional()
-    .describe(
-      "Specific consumer, service or build identified by the cited evidence.",
-    ),
-  verdict: dependencyUseSchema.shape.verdict,
-  reason: text,
-  version: text
-    .nullable()
-    .describe(dependencyUseSchema.shape.version.description!),
-  evidence: z.array(source).min(1),
-  observations: z.array(receipt),
-  receiptSelections: z.array(dependencyReceiptSelectionSchema).optional(),
-  proof: repositoryUseProofSchema,
-  remainingQuestions: z.array(text),
-});
-const proposedDisposition = dependencyCoverageDispositionSchema
-  .omit({
-    evidence: true,
-    observationId: true,
-    observations: true,
-    decidingEvidence: true,
-    conclusionClaim: true,
-    supportingClaims: true,
-    locations: true,
-  })
-  .extend({
-    ...dependencyFindingDetailsShape,
-    scope: text,
-    evidence: z.array(source),
-    observations: z.array(receipt),
-    receiptSelections: proposedUse.shape.receiptSelections,
-    premises: proposedUse.shape.premises,
-    locations: z
-      .array(z.strictObject({ path: filePath, line: z.int().positive() }))
-      .describe(
-        "Exact observed caller or dependency selection lines this disposition addresses. An unresolved handoff may have no known location.",
-      ),
-  });
 // Both command surfaces take the same assessment, with different revision rules.
 export function assessmentItems<T extends z.ZodRawShape>(identity: T) {
   return z
@@ -155,6 +74,19 @@ export function assessmentItems<T extends z.ZodRawShape>(identity: T) {
       ]),
     )
     .min(1);
+}
+
+export function prepareAssessments<
+  T extends { use: ProposedUse } | { disposition: DispositionInput },
+>(items: T[], contextForScope: (scope: string, item: T) => AssessmentContext) {
+  return Promise.all(
+    items.map(async (item) => {
+      const proposed = "use" in item ? item.use : item.disposition;
+      const context = contextForScope(proposed.scope, item);
+      const value = await verifyAssessment(context, item);
+      return { item, value };
+    }),
+  );
 }
 
 type FindingInput =
@@ -174,30 +106,6 @@ export const investigationSchema = z.strictObject({
   limitations: z.array(text),
 });
 export type Proposal = z.infer<typeof investigationSchema>;
-export const reviewSchema = z.strictObject({
-  decisions: z.array(
-    z.strictObject({
-      id: text,
-      revision: z.number().int().positive(),
-      hash: text,
-      approved: z.boolean(),
-      evidenceKeys: z
-        .array(text)
-        .describe(
-          "Choose only the source, receipt or approved premise IDs that decided this claim. Use [] for a coverage-only decision.",
-        ),
-      reason: text,
-    }),
-  ),
-});
-export type Decision = z.infer<typeof reviewSchema>["decisions"][number];
-export type Scope = {
-  id: string;
-  component: string;
-  ecosystem: string;
-  revision: string;
-  gitRepository?: string;
-};
 
 /** Only returned content can support a claim. Requests and protocol metadata never do. */
 function containsReplyQuote(record: DependencyEvidenceRecord, quote: string) {
@@ -667,6 +575,18 @@ export type AssessmentContext = FindingContext & {
   indexed?: IndexedStackPacket;
 };
 
+export async function verifyAssessment(
+  context: AssessmentContext,
+  item: { use: ProposedUse } | { disposition: DispositionInput },
+): Promise<Extract<Claim["value"], { kind: "use" | "disposition" }>> {
+  return "use" in item
+    ? { kind: "use", use: await verifyProposedUse(context, item.use) }
+    : {
+        kind: "disposition",
+        disposition: await verifyProposedDisposition(context, item.disposition),
+      };
+}
+
 export function verifyProposedUse(
   context: AssessmentContext,
   use: ProposedUse,
@@ -706,10 +626,10 @@ export function verifyProposedUse(
 }
 
 type DispositionInput = z.infer<typeof proposedDisposition>;
-export async function verifyProposedDisposition(
+async function verifyProposedDisposition(
   options: FindingContext,
   raw: DispositionInput,
-) {
+): Promise<VerifiedDisposition> {
   const { scope, callerScope } = options;
   const bound = await bindFindingEvidence(options, raw);
   const input = bound.use;
@@ -736,16 +656,12 @@ export async function verifyProposedDisposition(
     findingEvidence: bound.findingEvidence,
   };
 }
-export type VerifiedDisposition = Awaited<
-  ReturnType<typeof verifyProposedDisposition>
->;
-
 export async function validateDraftFinding(
   options: FindingContext & {
     use: ProposedUse;
     affectedVersion?: boolean;
   },
-) {
+): Promise<VerifiedUse> {
   const { scope, affectedVersion, capture } = options;
   const {
     use,
@@ -880,16 +796,6 @@ export async function validateDraftFinding(
   };
 }
 
-export type VerifiedUse = Awaited<ReturnType<typeof validateDraftFinding>>;
-type ReviewClaim =
-  | Premise
-  | { kind: "use"; use: VerifiedUse }
-  | {
-      kind: "disposition";
-      disposition: VerifiedDisposition;
-    }
-  | { kind: "coverage"; limitations: string[] };
-export type Claim = StoredClaim<ReviewClaim>;
 export class DependencyReviewRejection extends CodexSecurityError {}
 
 function findingSelectionProblem({ id, value }: Claim, decision: Decision) {
@@ -946,9 +852,9 @@ export function claimInputs(claim: Claim) {
 
 // A rejected correction must not hide the use that a later correction replaces.
 export function previousApprovedUse(store: DependencyAttemptStore, id: string) {
-  const revision = store.get<number>("approved-use", id);
+  const revision = store.get("approved-use", id);
   if (revision === undefined) return;
-  const previous = store.claim<ReviewClaim>(id, revision);
+  const previous = store.claim(id, revision);
   if (previous?.value.kind === "use")
     return { ...reference(previous), payload: previous.value };
 }
@@ -1002,7 +908,7 @@ export function prepareClaimReview(
   const previous: Claim[] = [];
   if (reviewsCoverage) {
     const ids = new Set(outstanding.map((c) => c.id));
-    for (const claim of store.claims<ReviewClaim>()) {
+    for (const claim of store.claims().filter(isReviewClaim)) {
       if (
         !ids.has(claim.id) &&
         claimFinding(claim.value) &&
@@ -1059,7 +965,7 @@ export function approveDependencyClaims(
       if (!claim || !sameRevision(claim, decision))
         fail("Unexpected or repeated claim revision: " + decision.id);
       expected.delete(claim.id);
-      const current = store.claim<ReviewClaim>(claim.id);
+      const current = store.claim(claim.id);
       if (!current || !sameRevision(current, claim)) {
         rejected.set(
           claim,
@@ -1116,7 +1022,8 @@ function approvedPremises(
     const key = premiseKey(ref);
     if (visited.has(key)) return;
     assertReviewedPremises(store, [ref], approvals);
-    const row = store.claim<ReviewClaim>(ref.id, ref.revision)!;
+    const row = store.claim(ref.id, ref.revision);
+    if (!row || !isReviewClaim(row)) fail("Missing reviewed claim " + ref.id);
     visited.set(key, row);
     const keys = approvals.get(key)!.evidenceKeys;
     for (const dep of claimDependencies(row))

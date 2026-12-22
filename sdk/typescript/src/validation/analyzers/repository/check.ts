@@ -1,6 +1,6 @@
 import { fail, text, parseModelJson, byteBudget } from "../../schemas.js";
 import { investigationSkill, repositorySkill } from "../../instructions.js";
-import { issueScopes } from "./scopes.js";
+import { issueScopes, type Scope } from "./scopes.js";
 import { dependencyReceiptSelectionSchema } from "../../evidence.js";
 import { createDependencyBlockEvidence } from "./blocked-evidence.js";
 import {
@@ -9,6 +9,8 @@ import {
   investigationServer,
 } from "../../investigation-session.js";
 import {
+  reviewSchema,
+  type Decision,
   createPremiseQueue,
   claimDependencies,
   premiseProblem,
@@ -64,16 +66,13 @@ import {
   previousApprovedUse,
   selectedPremises,
   DependencyReviewRejection,
-  type Scope,
   investigationSchema,
   assessmentItems,
-  verifyProposedDisposition,
+  prepareAssessments,
   type AssessmentContext,
   isPositiveUse,
-  reviewSchema,
   verifyProposedUse,
   type Claim,
-  type Decision,
   type VerifiedUse,
 } from "./claims.js";
 import {
@@ -311,7 +310,7 @@ function assessmentTool({
   const assessmentInput = z.strictObject({
     assessments: assessmentItems({
       id: text,
-      expectedRevision: z.number().int().nonnegative(),
+      expectedRevision: z.int().nonnegative(),
     }),
   });
   return {
@@ -329,27 +328,12 @@ function assessmentTool({
     }),
     async run(args: unknown) {
       const { assessments } = assessmentInput.parse(args);
-      const prepared = await Promise.all(
-        assessments.map(async (a) => {
-          const proposed = "use" in a ? a.use : a.disposition;
-          const context = contextForScope(proposed.scope);
-          const value: Claim["value"] =
-            "use" in a
-              ? { kind: "use", use: await verifyProposedUse(context, a.use) }
-              : {
-                  kind: "disposition",
-                  disposition: await verifyProposedDisposition(
-                    context,
-                    a.disposition,
-                  ),
-                };
-          const id = "assessment:" + a.id.replace(/^assessment:/u, "");
-          return { id, expectedRevision: a.expectedRevision, value };
-        }),
-      );
+      const prepared = await prepareAssessments(assessments, contextForScope);
       assertWritable();
       const claims = store.transaction(() =>
-        prepared.map(({ id, expectedRevision, value }) => {
+        prepared.map(({ item, value }) => {
+          const id = "assessment:" + item.id.replace(/^assessment:/u, "");
+          const { expectedRevision } = item;
           const finding = value.kind === "use" ? value.use : value.disposition;
           assertReviewedPremises(store, finding.premises ?? []);
           if (value.kind === "disposition" && expectedRevision > 0) {
@@ -377,7 +361,7 @@ function assessmentTool({
 function queuedFindings(store: DependencyAttemptStore) {
   const uses = [],
     dispositions = [];
-  for (const claim of store.claims<Claim["value"]>()) {
+  for (const claim of store.claims()) {
     if (!claim.id.startsWith("assessment:")) continue;
     const { value } = claim;
     // Keep uses before dispositions in the final review, in ledger order within each group.

@@ -1,12 +1,17 @@
 import { progressEvents } from "./support/dependency-cli-fixture.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
-import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
+import { investigationServer } from "../src/validation/evidence-sources.js";
+import { readRuntimeStackCaptures } from "../src/validation/analyzers/stacks/runtime-receipts.js";
+import {
+  DependencyAttemptStore,
+  dependencyRecordHash,
+} from "../src/validation/attempt-store.js";
 import {
   validateTriggerAnalysis,
   lookupDependencyAdvisory,
@@ -26,11 +31,31 @@ import {
   submitDependencyAnswer,
   checkReportSchema,
 } from "./support/dependency-report-fixtures.js";
+import { writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
 const condition = "Caller controls the decoder input.";
+
+test("stored runtime receipts still validate the nested stack payload", () => {
+  const store = new DependencyAttemptStore(":memory:");
+  const read = (result: Record<string, unknown>) => {
+    const data = { server: "trace", tool: "read", arguments: {}, result };
+    const sha256 = dependencyRecordHash(data);
+    store.set("evidence", sha256, { ...data, sha256 });
+    return readRuntimeStackCaptures(store, sha256);
+  };
+  try {
+    const captures = [{ query: {}, stacks: [] }];
+    const packet = { format: "codex-security.stacks/v2", captures };
+    expect(read(packet)).toEqual(captures);
+    expect(read({ structuredContent: packet })).toEqual(captures);
+    expect(() => read({ structuredContent: null })).toThrow();
+  } finally {
+    store.close();
+  }
+});
 
 test("pinned callers resolve only the main Bazel runfiles tree at the selected revision", () => {
   const sourceRevision = "a".repeat(40);
@@ -301,14 +326,8 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
   using lookup = spyOn(globalThis, "fetch").mockRejectedValue(
     new Error("unexpected network access"),
   );
-  let calls = 0;
-  const d = dependencies({
-    currentDirectory: repo,
-    async onCodex() {
-      calls++;
-      return 1;
-    },
-  });
+  const onCodex = mock(() => 1);
+  const deps = dependencies({ currentDirectory: repo, onCodex });
   for (const [pattern, message] of [
     ["no-such-*.json", /no stack capture files/i],
     ["batch-*.json", /batch-broken.json/],
@@ -327,12 +346,12 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
         "--analyzer-input",
         "stacks=../captures/" + pattern,
       ],
-      d,
+      deps,
     );
     expect(code).not.toBe(0);
     expect(io.stderr.text()).toMatch(message);
   }
-  expect(calls).toBe(0);
+  expect(onCodex).not.toHaveBeenCalled();
   expect(lookup).not.toHaveBeenCalled();
 });
 
@@ -444,6 +463,47 @@ test("a glob preserves identical captures from separate files in lexical order",
   ]);
 });
 
+test.each([
+  ["missing", "codex.mcp_servers"],
+  ["disabled", "codex.mcp_servers"],
+  [investigationServer, "built-in investigation tools"],
+] as const)(
+  "invalid evidence source %s blocks both analyzer orders before launch",
+  async (server, reason) => {
+    await using dir = await scopedTemporaryDirectory("evidence-source-order-");
+    const { repo } = await sample(dir.path, false);
+    const config = join(dir.path, "project.json");
+    const stacks = { input: "./stacks.json" };
+    const repository = {};
+    const orders = [
+      { stacks, repository },
+      { repository, stacks },
+    ];
+    const servers = {
+      disabled: { command: "fixture", enabled: false },
+      [investigationServer]: { command: "fixture" },
+    };
+    const source = { server, instructions: "Check builds." };
+    const onCodex = mock(() => 1);
+    const deps = dependencies({ currentDirectory: repo, onCodex });
+    const args = ["validate", "--package", "npm:sample-codec", condition];
+    for (const analyzers of orders) {
+      await writeJson(config, {
+        codex: { mcp_servers: servers },
+        validation: { analyzers, evidence_sources: [source] },
+      });
+      const { stdout, stderr, runCli } = createCliTest(main);
+      const code = await runCli([...args, "-c", config, "--json"], deps);
+      expect(onCodex).not.toHaveBeenCalled();
+      expect(code, stderr.text()).toBe(2);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        status: "blocked",
+        reason: expect.stringContaining(reason),
+      });
+    }
+  },
+);
+
 for (const mode of [
   "correct",
   "duplicate",
@@ -461,18 +521,19 @@ for (const mode of [
     await writeFile(stacksPath, JSON.stringify(raw));
     const scope = "Check external upload requests.";
     const configPath = join(dir.path, "project.json");
-    await writeFile(
-      configPath,
-      JSON.stringify({
-        validation: {
-          analyzers:
-            mode === "combined"
-              ? undefined
-              : { stacks: { input: "./stacks.json" } },
-          scope: { instructions: scope },
-        },
-      }),
-    );
+    await writeJson(configPath, {
+      codex: { mcp_servers: { inventory: { command: "fixture" } } },
+      validation: {
+        analyzers:
+          mode === "combined"
+            ? undefined
+            : { stacks: { input: "./stacks.json" } },
+        scope: { instructions: scope },
+        evidence_sources: [
+          { server: "inventory", instructions: "Check builds." },
+        ],
+      },
+    });
     const destination = join(dir.path, "report.json");
     const progress = join(dir.path, "events.jsonl");
     const advisory = {
@@ -502,6 +563,9 @@ for (const mode of [
           return 0;
         }
         if (!out?.stackTarget && mode === "combined") {
+          expect(out?.investigationServers?.["inventory"] !== undefined).toBe(
+            Boolean(out?.appServer),
+          );
           const { claims } = JSON.parse(message.split("\n\n").at(-1)!);
           await submitDependencyAnswer(
             out,

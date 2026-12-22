@@ -191,25 +191,26 @@ describe("CLI", () => {
 
   test.each(
     [
-      ["--full-output"],
-      ["--filter-output", "findings"],
-      ["--token-count"],
-      ["--token-limit", "1"],
-      ["--token-offset", "1"],
-      ["--format", "jsonl"],
-    ].map((flags) => ({ flags })),
+      ["-", "--full-output"],
+      ["-", "--filter-output", "findings"],
+      ["-", "--token-count"],
+      ["-", "--token-limit", "1"],
+      ["-", "--token-offset", "1"],
+      ["-", "--format", "jsonl"],
+      ["existing.json", "--filter-output=path", "--json"],
+    ].map(([output, ...flags]) => ({ output, flags })),
   )(
-    "refuses $flags on raw artifact stdout before exporting",
-    async ({ flags }) => {
+    "rejects unsupported $flags for export to $output before writing",
+    async ({ output, flags }) => {
       const deps = dependencies();
       deps.exportFindings = mock(async () => Buffer.from("unexpected"));
       const cli = await expectCliExit(
         2,
-        ["export", "scan", "--output", "-", ...flags],
+        ["export", "scan", "--output", output!, ...flags],
         deps,
       );
-      expect(cli.stdout).toBe("");
-      expect(cli.stderr).toContain(flags[0]!);
+      if (output === "-") expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain(flags[0]!.split("=")[0]!);
       expect(deps.exportFindings).not.toHaveBeenCalled();
     },
   );

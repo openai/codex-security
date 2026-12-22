@@ -15,7 +15,7 @@ import type {
 } from "../src/deep-scan/types.js";
 import { after, mock, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   mkdir,
   readFile,
@@ -693,7 +693,8 @@ async function testWaiterDetachAndCancellation() {
   const coordinator = createCoordinator(fixture, store, executor);
   coordinator.start();
   await executor.discoveryStarted.promise;
-  assert.equal(coordinator.snapshot().dispatchedCount, 2);
+  await eventually(() => executor.runningDiscovery === 2);
+  assert.equal(store.run.dispatchedCount, 2);
 
   const waiterAbort = new AbortController();
   const detached = coordinator.wait(waiterAbort.signal);
@@ -727,13 +728,16 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
     "checkpoint-candidate",
     "saved",
   );
+  let checkpoint = "";
   const originalRun = executor.run.bind(executor);
   executor.run = async (request) => {
     const result = await originalRun(request);
     await request.onUsage!(workerUsage(1), "synthetic-turn");
     const checkpointDir = path.join(request.workingDirectory, "checkpoints");
     await mkdir(checkpointDir, { recursive: true });
-    await writeJson(path.join(checkpointDir, "saved.json"), saved);
+    const draft = await readJson(request.workingDirectory, "result.json");
+    checkpoint = hash("sha256", JSON.stringify(draft)) + ".json";
+    await writeJson(path.join(checkpointDir, checkpoint), saved);
     coordinator.cancel("fixture canceled before host validation");
     return result;
   };
@@ -760,7 +764,7 @@ async function testCancellationDropsUnvalidatedDiscoveryResult() {
       code: "ENOENT",
     },
   );
-  assert.deepEqual(await readJson(checkpointDir, "saved.json"), saved);
+  assert.deepEqual(await readJson(checkpointDir, checkpoint), saved);
 }
 
 async function testDiscoveryAcceptanceFailureFinishesWorkerAsFailed() {
@@ -959,9 +963,7 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
     updatedAt: new Date().toISOString(),
   };
   const store = new FakeStore(run);
-  const heartbeatCoordinator = mock.fn(async () => {
-    return structuredClone(store.run);
-  });
+  const heartbeatCoordinator = mock.fn(async () => {});
   store.heartbeatCoordinator = heartbeatCoordinator;
   let reads = 0;
   store.get = async () => {
@@ -1020,7 +1022,6 @@ async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   let reads = 0;
   store.heartbeatCoordinator = async () => {
     heartbeats += 1;
-    return structuredClone(store.run);
   };
   store.get = async () => {
     reads += 1;
@@ -1179,11 +1180,12 @@ for (const point of ["progress", "failure write", "retried finish"]) {
       finishes = 0,
       reads = 0;
     const persisted = new WorkbenchDeepScanStore(
-      async ([command]: string[]) => {
+      async (command: string, fields: Record<string, unknown>) => {
         switch (command) {
           case "claim-deep-scan-coordinator":
             return { deepScan: run, coordinatorDisposition: "claimed" };
           case "update-progress":
+            assert.equal(fields.ackOnly, true);
             if (point === "failure write") throw new Error("original failure");
             throw stale;
           case "finish-deep-scan":

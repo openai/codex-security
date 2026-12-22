@@ -282,11 +282,9 @@ test("a large coverage review keeps every approved caller and can page the origi
               wait: true,
             });
           }
-          return JSON.stringify({ uses: [], limitations: [] });
+          return proposalJson();
         }
-        const { claims, approvedClaims } = JSON.parse(
-          req.prompt.split("\n\n").at(-1)!,
-        );
+        const { claims, approvedClaims } = agentInput(req.prompt);
         if (claims[0].payload.kind === "coverage") {
           reviewed = true;
           expect(
@@ -335,22 +333,77 @@ test("a large coverage review keeps every approved caller and can page the origi
   expect(reviewed, batch.reason).toBe(true);
 });
 
+test("paged input hashes the JSON snapshot and retains opaque result keys", () => {
+  const text = "x".repeat(1_048_576);
+  const result = { text, ["__proto__"]: { retained: true } };
+  const { packet } = dependencyAgentPrompt([], {
+    ...result,
+    omitted: undefined,
+  });
+  const original = {
+    server: investigationServer,
+    tool: "agent_input",
+    arguments: {},
+    result,
+  };
+  expect(packet).toStrictEqual({
+    ...original,
+    sha256: dependencyRecordHash(original),
+  });
+  expect(() => dependencyAgentPrompt([], { toJSON: () => [text] })).toThrow(
+    /result/u,
+  );
+});
+
 test("paged coverage reviews distinguish dismissed and unresolved dispositions", () => {
   const excerpt = "x".repeat(530_000);
-  const approvedClaims = ["dismissed", "unresolved"].map((kind) => ({
+  const commit = "a".repeat(40);
+  const hash = "b".repeat(64);
+  const approvedClaims = (["dismissed", "unresolved"] as const).map((kind) => ({
+    id: kind,
+    hash,
+    revision: 1,
+    decision: undefined,
     payload: {
-      kind: "disposition",
+      kind: "disposition" as const,
       disposition: {
         kind,
+        revision: commit,
+        scope: "app",
+        location: "app.js:1",
+        locations: [{ path: "app.js", line: 1 }],
+        observations: [],
+        boundReceipts: [],
+        findingEvidence: [],
         reason: "Reviewed the caller.",
-        evidence: [{ path: "app.js", startLine: 1, endLine: 1, excerpt }],
+        evidence: [
+          {
+            path: "app.js",
+            startLine: 1,
+            endLine: 1,
+            excerpt,
+            commit,
+            blob: commit,
+            contentSha256: hash,
+            supports: [],
+          },
+        ],
       },
     },
   }));
   const { prompt, packet } = dependencyAgentPrompt([], { approvedClaims });
   expect(packet).toBeDefined();
+  expect(prompt).not.toContain(excerpt);
+  expect(packet?.result["approvedClaims"]).toEqual(
+    JSON.parse(JSON.stringify(approvedClaims)),
+  );
   expect(agentInput(prompt).approvedClaims).toMatchObject([
-    { kind: "disposition", dispositionKind: "dismissed" },
+    {
+      kind: "disposition",
+      dispositionKind: "dismissed",
+      location: "app.js:1",
+      sources: [{ path: "app.js", startLine: 1, endLine: 1 }],
+    },
     { kind: "disposition", dispositionKind: "unresolved" },
   ]);
 });
@@ -1063,7 +1116,7 @@ test("replacing an approved premise invalidates transitive users and preserves i
     receiptIds: string[],
     expectedRevision = 0,
   ) {
-    return store.recordClaim<Claim["value"]>(
+    return store.recordClaim(
       "premise:" + id,
       {
         kind: "premise",
@@ -1076,48 +1129,40 @@ test("replacing an approved premise invalidates transitive users and preserves i
       expectedRevision,
     );
   }
-  function approve(c: Claim, evidenceKeys: string[]) {
-    approveDependencyClaims(
-      store,
-      [c],
-      [
-        {
-          ...reference(c),
-          approved: true,
-          reason: "Verified.",
-          evidenceKeys,
-        },
-      ],
-    );
+  function decision(claim: Claim, key: string, approved = true) {
+    return {
+      ...reference(claim),
+      approved,
+      reason: "Checked.",
+      evidenceKeys: [key],
+    };
+  }
+  function approve(claim: Claim, key: string) {
+    approveDependencyClaims(store, [claim], [decision(claim, key)]);
   }
   try {
     const base = submit("binding", [], [evidence]);
-    expect(() => approve(base, ["foreign-receipt"])).toThrow(
+    expect(() => approve(base, "foreign-receipt")).toThrow(
       "select the deciding evidence",
     );
-    approve(base, [evidence]);
+    approve(base, evidence);
 
     const parent = submit("caller", [reference(base)], []);
-    approve(parent, [premiseKey(base)]);
+    approve(parent, premiseKey(base));
     const leaf = submit("service", [reference(parent)], []);
-    approve(leaf, [premiseKey(parent)]);
+    approve(leaf, premiseKey(parent));
     const sibling = submit("other-service", [], [evidence]);
     expect(currentApproval(store, leaf)?.approved).toBe(true);
     const corrected = submit("binding", [], [evidence], base.revision);
-    approve(corrected, [evidence]);
-    expect(() => approve(base, [evidence])).toThrow("current claim revisions");
+    approve(corrected, evidence);
+    expect(() => approve(base, evidence)).toThrow("current claim revisions");
     expect(currentApproval(store, corrected)?.approved).toBe(true);
     expect(currentApproval(store, leaf)).toBeUndefined();
     expect(() =>
       approveDependencyClaims(
         store,
         [leaf, sibling],
-        [leaf, sibling].map((c) => ({
-          ...reference(c),
-          approved: true,
-          reason: "Verified.",
-          evidenceKeys: [c === leaf ? premiseKey(parent) : evidence],
-        })),
+        [decision(leaf, premiseKey(parent)), decision(sibling, evidence)],
       ),
     ).toThrow("currently approved premise");
     expect(currentApproval(store, leaf)).toBeUndefined();
@@ -1131,12 +1176,7 @@ test("replacing an approved premise invalidates transitive users and preserves i
       approveDependencyClaims(
         store,
         [sibling, rejected],
-        [sibling, rejected].map((c) => ({
-          ...reference(c),
-          approved: c.id === sibling.id,
-          reason: "Check the scoped evidence.",
-          evidenceKeys: [evidence],
-        })),
+        [decision(sibling, evidence), decision(rejected, evidence, false)],
       ),
     ).toThrow("Independent review rejected");
     expect(currentApproval(store, sibling)?.approved).toBe(true);
@@ -1297,13 +1337,12 @@ function returnedEvidence(
   tool: string,
   text: string,
 ): DependencyEvidenceRecord {
-  const record = {
+  return receipt({
     server: "deployments",
     tool,
     arguments: { selector: "only in request" },
     result: { content: [{ type: "text", text }] },
-  };
-  return { ...record, sha256: dependencyRecordHash(record) };
+  });
 }
 
 function deploymentFor(
@@ -1815,12 +1854,16 @@ test("an embedded component has its own selected version, deployment and decidin
   ]);
 });
 
-test("deployment quotes come from reply content, excluding protocol metadata", async () => {
+test("deployment quotes must come from returned content for the requested tool or resource", async () => {
   await using f = await fixture();
   const { positive, records } = deploymentFor(f, "example");
   const { server, quote: text } = positive.observations[0]!;
-  const verify = (result: Record<string, unknown>, tool = "running") => {
-    const deployment = receipt({ server, tool, arguments: {}, result });
+  const verify = (
+    result: Record<string, unknown>,
+    tool = "running",
+    args: object = {},
+  ) => {
+    const deployment = receipt({ server, tool, arguments: args, result });
     return validateDraftFinding({
       ...context(f.path, f.scope, [deployment, records[1]!]),
       use: {
@@ -1843,16 +1886,37 @@ test("deployment quotes come from reply content, excluding protocol metadata", a
     await expect(verify(result)).rejects.toThrow(
       /quote from the recorded reply/,
     );
-  const resource = { uri: "example://deployment", text };
-  const wrapped = (value: unknown) => ({
-    content: [{ type: "text", text: JSON.stringify(value) }],
-  });
-  await expect(
-    verify(wrapped({ uri: text, contents: [] }), "read_mcp_resource"),
-  ).rejects.toThrow(/quote from the recorded reply/);
+  const uri = "release://example";
+  const resource = { uri, text };
   await verify({ content: [{ type: "resource", resource }] });
-  await verify({ contents: [resource] }, "read_mcp_resource");
-  await verify(wrapped({ contents: [resource] }), "read_mcp_resource");
+
+  const args = { server, uri };
+  const imported = { provenance: "caller_imported", arguments: args };
+  const read = (result: Record<string, unknown>, request: object = args) =>
+    verify(result, "read_mcp_resource", request);
+  const wrapped = (response: object) => ({
+    content: [
+      { type: "text", text: "Loading" },
+      { type: "text", text: JSON.stringify(response) },
+    ],
+  });
+  // Even without a requested URI, only the returned text can support a quote.
+  await read(wrapped({ contents: [resource] }), {});
+  await expect(read(wrapped({ uri: text, contents: [] }), {})).rejects.toThrow(
+    /quote from the recorded reply/,
+  );
+  await read({ contents: [resource] });
+  await read(wrapped({ server, uri, contents: [resource] }), imported);
+  const other = { ...resource, uri: "release://other" };
+  await expect(
+    read({ contents: [{ uri, text: "No data." }, other] }),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    read(wrapped({ server, uri: other.uri, contents: [resource] }), imported),
+  ).rejects.toThrow(/requested resource/);
+  await expect(
+    read(wrapped({ server: "other", uri, contents: [resource] })),
+  ).rejects.toThrow(/requested resource/);
 });
 
 test("an investigator tool cannot substitute for a running deployment and provenance selects an actual returned record", async () => {
@@ -1944,7 +2008,7 @@ test("an investigator tool cannot substitute for a running deployment and proven
   expect(verified.services).toEqual(associated.services);
   const store = new DependencyAttemptStore(":memory:");
   try {
-    const claim = store.recordClaim<Claim["value"]>("use-1", {
+    const claim = store.recordClaim("use-1", {
       kind: "use",
       use: verified,
     });
@@ -2022,18 +2086,13 @@ test("a premise carries its cited command into the finding without unrelated com
   const command = `git diff --exit-code ${f.revision}:package-lock.json ${f.revision}:reference.json`;
   const comparison = observe(command, null);
   const unused = observe("git rev-parse HEAD", f.revision);
-  const checked = await runReviewedDependencyCheck(
-    {
-      directory: f.path,
-      subject: "npm:fixture-parser",
-      vulnDescription: "Parser behavior",
-      signal,
-    },
+  const checked = await f.check(
+    { vulnDescription: "Parser behavior" },
     {
       async runAgent(req) {
         const { call } = await req.investigationTools!();
         if (!req.coordinator) {
-          const input = JSON.parse(req.prompt.split("\n\n").at(-1)!);
+          const input = agentInput(req.prompt);
           if (input.claims[0].id === "premise:selection")
             expect(input.evidence).toContainEqual(comparison);
           return approvedReview(input.claims);
@@ -3178,52 +3237,4 @@ test.each([true, false])("summarizes MCP lookups (success %p)", async (ok) => {
       sha256: dependencyRecordHash(original),
     });
   }
-});
-
-test("resource observations cite the text returned for the requested URI", async () => {
-  await using f = await fixture();
-  const { positive, records } = deploymentFor(f, "example");
-  const server = "deployments";
-  const tool = "read_mcp_resource";
-  const uri = "release://example";
-  const args = { server, uri };
-  const resource = { uri, text: positive.observations[0]!.quote };
-  const other = { ...resource, uri: "release://other" };
-  const verify = (result: Record<string, unknown>, imported = false) => {
-    const deployment = receipt({
-      server,
-      tool,
-      arguments: imported
-        ? { provenance: "caller_imported", arguments: args }
-        : args,
-      result,
-    });
-    return validateDraftFinding({
-      ...context(f.path, f.scope, [deployment, records[1]!]),
-      use: {
-        ...positive,
-        observations: [
-          { ...positive.observations[0]!, tool, sha256: deployment.sha256 },
-          positive.observations[1]!,
-        ],
-      },
-    });
-  };
-  const wrapped = (response: object) => ({
-    content: [
-      { type: "text", text: "Loading" },
-      { type: "text", text: JSON.stringify(response) },
-    ],
-  });
-  await verify({ contents: [resource] });
-  await verify(wrapped({ server, uri, contents: [resource] }), true);
-  await expect(
-    verify({ contents: [{ uri, text: "No data." }, other] }),
-  ).rejects.toThrow(/requested resource/);
-  await expect(
-    verify(wrapped({ server, uri: other.uri, contents: [resource] }), true),
-  ).rejects.toThrow(/requested resource/);
-  await expect(
-    verify(wrapped({ server: "other", uri, contents: [resource] })),
-  ).rejects.toThrow(/requested resource/);
 });

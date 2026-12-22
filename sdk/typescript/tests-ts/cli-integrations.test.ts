@@ -1,3 +1,4 @@
+import { parse as parseJsonc } from "jsonc-parser";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import {
   link,
@@ -282,6 +283,9 @@ describe("integration command dispatch", () => {
     );
     expect(projectConfig.mcpServers["codex-security"]).toEqual(defaultLauncher);
     expect(await readdir(home)).toEqual([]);
+    const settings = join(home, ".config", "amp", "settings.json");
+    await mkdir(dirname(settings), { recursive: true });
+    await writeFile(settings, '{"exact":9007199254740993}');
     const global = await run(
       "mcp",
       "add",
@@ -297,9 +301,9 @@ describe("integration command dispatch", () => {
       agents: ["Amp"],
       command: "my-tool --mcp",
     });
-    const userConfig = JSON.parse(
-      await readFile(join(home, ".config", "amp", "settings.json"), "utf8"),
-    );
+    const updated = await readFile(settings, "utf8");
+    expect(updated).toContain("9007199254740993");
+    const userConfig = JSON.parse(updated);
     expect(userConfig["amp.mcpServers"]["codex-security"]).toEqual({
       command: "my-tool",
       args: ["--mcp"],
@@ -473,6 +477,8 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
 
   test.each([
     ["amp", '{"label":"café"}', "UTF-8"],
+    ["amp", '{"label":1,"lab\\u0065l":2}', "Duplicate JSON key"],
+    ["amp", '{"amp.mcpServers":null}', "Invalid Amp settings"],
     ["codex", 'label = "café"', "UTF-8"],
     ["codex", "mcp_servers = 2026-01-01", "Invalid Codex MCP"],
     ["codex", "mcp_servers.codex-security = 2026-01-01", "Invalid Codex MCP"],
@@ -637,4 +643,122 @@ command = "other"
     const defaultList = await run("skills", "list");
     expect(defaultList).toContain("Skill grouping depth: 1");
   });
+});
+
+test("registration combines project edits through a directory alias", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-mcp-alias-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const dir = join(project, ".cursor");
+  await mkdir(dir);
+  await symlink(
+    dir,
+    join(project, ".vscode"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const path = join(dir, "mcp.json");
+  await writeFile(path, "{}");
+  const result = await run(
+    "mcp",
+    "add",
+    "--agent=cursor",
+    "--agent=vscode",
+    "--scope=project",
+    "--json",
+  );
+  expect(result.status, result.stderr).toBe(0);
+  const json = JSON.parse(await readFile(path, "utf8"));
+  for (const key of ["servers", "mcpServers"])
+    expect(json[key]["codex-security"]).toBeDefined();
+});
+
+test("OpenCode keeps JSONC comments and exact neighboring numbers", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-mcp-opencode-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const path = join(project, "opencode.jsonc");
+  for (const body of [
+    "",
+    '{"mcp":{"servers":{"other":{"timeout":9007199254740993}}}}',
+  ]) {
+    await writeFile(path, "// keep\n" + body);
+    const result = await run(
+      "mcp",
+      "add",
+      "--agent=opencode",
+      "--scope=project",
+      "--json",
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const text = await readFile(path, "utf8");
+    expect(text).toContain("// keep");
+    const mcp = parseJsonc(text).mcp;
+    expect((body ? mcp.servers : mcp)["codex-security"]).toBeDefined();
+    if (body) expect(text).toContain("9007199254740993");
+  }
+});
+
+test("registration rejects malformed project config before updating any client", async () => {
+  await using tmp = await scopedTemporaryDirectory("cli-invalid-config-");
+  const { project, run } = await isolatedCli(tmp.path);
+  const dir = join(project, ".cursor");
+  await mkdir(dir);
+  const file = join(dir, "mcp.json");
+  const text = '{ "mcpServers":{ "older":{}';
+  await writeFile(file, text);
+  const result = await run(
+    "mcp",
+    "add",
+    "--scope",
+    "project",
+    "--agent",
+    "codex",
+    "--agent",
+    "cursor",
+    "--json",
+  );
+  expect(result.status).toBe(2);
+  expect(await readdir(project)).toEqual([".cursor"]);
+  expect(await readFile(file, "utf8")).toBe(text);
+});
+
+test("registration preserves unrelated TOML and JSONC entries on first install and refresh", async () => {
+  const { agents } = await import("add-mcp");
+  const { editMcpConfig } = await import("../src/cli-mcp-config.js");
+  const edit = (agent: typeof agents.cursor, text: string, command = "test") =>
+    editMcpConfig(text, agent, "codex-security", { command, args: [] }, true)!;
+  const edited = edit(agents.cursor, '\uFEFF{"theme":{"type":"dark"}}');
+  expect(edited.startsWith("\uFEFF")).toBe(true);
+  expect(JSON.parse(edited.slice(1))).toHaveProperty("theme.type", "dark");
+  expect(() => edit(agents.opencode, "/* incomplete")).toThrow();
+  const nested = edit(agents.openclaw, '{"mcp":{"servers":{}}}');
+  expect(JSON.parse(nested)).toHaveProperty("mcp.servers.codex-security");
+  expect(() => edit(agents.openclaw, '{"mcp":{"servers":null}}')).toThrow();
+  expect(() =>
+    edit(agents["claude-code"], '{"legacy":{"command":"keep"}}'),
+  ).toThrow("Move the existing server map under mcpServers");
+  const number = "9007199254740993";
+  for (const [agent, original] of [
+    [
+      agents.codex,
+      `# keep me\n[mcp_servers.other]\ncommand="safe"\nbig=${number}\n`,
+    ],
+    [
+      agents.codex,
+      `# keep me\n[mcp_servers]\ncodex-security={command="old"}\nother={command="safe",big=${number}}\n`,
+    ],
+    [
+      agents.cursor,
+      `{"mcpServers":{ // keep me\n "other":{"command":"safe","big":${number}}}}`,
+    ],
+  ] as const) {
+    const updated = edit(
+      agent,
+      edit(agent, original, "first-launcher"),
+      "second-launcher",
+    );
+    expect(updated).toContain(number);
+    expect(updated).toContain("keep me");
+    expect(updated).toContain("safe");
+    expect(updated).toContain("second-launcher");
+    expect(updated).not.toContain("first-launcher");
+  }
 });

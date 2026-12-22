@@ -5,18 +5,18 @@ import {
   endpointScope,
   scopeAssumptions,
 } from "./caller-scope.js";
+import {
+  investigationMetadataSchema,
+  type investigationSchemas,
+} from "./investigation-schemas.js";
 import { text, fail } from "./schemas.js";
-import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { canonicalJson, isRecord } from "../record.js";
+import { normalizeRepository } from "../targets.js";
 import {
   resolveCveAdvisories,
-  sinkCatalogSchema,
-  sourceCatalogSchema,
   triggerAnalysisSchema,
   validateTriggerAnalysis,
-  type FrozenDependencyAdvisory,
-  type TriggerAnalysis,
 } from "./advisory.js";
 import {
   claimInputs,
@@ -24,19 +24,19 @@ import {
   premiseEvidence,
   reportedDisposition,
   reportedUse,
-  verifyProposedDisposition,
-  verifyProposedUse,
+  prepareAssessments,
   type Claim,
-  type Scope,
 } from "./analyzers/repository/claims.js";
 import {
   claimDependencies,
+  claimFinding,
   preparePremises,
   reference,
   sameRevision,
   submitPremisesSchema,
   type PremiseRef,
 } from "./analyzers/repository/review-queue.js";
+import type { LedgerEntry } from "./analyzers/repository/claim-schemas.js";
 import { issueScopes } from "./analyzers/repository/scopes.js";
 import {
   indexStackPacket,
@@ -56,7 +56,6 @@ import {
   summarizeObservation,
 } from "./analyzers/stacks/observations.js";
 import {
-  structuredRuntimeResult,
   prepareRuntimeEvidence,
   readRuntimeStackCaptures,
   runtimeEvidenceInputSchema,
@@ -73,17 +72,20 @@ import {
   evidencePageSize,
   type DependencyEvidenceRecord,
 } from "./evidence-sources.js";
-import { selectedReceiptKey, selectedReceiptValue } from "./evidence.js";
 import {
-  createInvestigationWorkspace,
-  planSchema,
-} from "./investigation-workspace.js";
-import { matchesPackage, parseDependencyPackage } from "./package.js";
-import { exploitabilityReportSchema } from "./report/schema.js";
+  receiptBindings,
+  selectedReceiptKey,
+  selectedReceiptValue,
+} from "./evidence.js";
+import { createInvestigationWorkspace } from "./investigation-workspace.js";
+import { planSchema } from "./record-schemas.js";
 import {
-  readDependencyTarget,
-  type DependencyTarget,
-} from "./source-identity.js";
+  matchesPackage,
+  parseDependencyPackage,
+  parseSubject,
+} from "./package.js";
+import { hostedReportSchema, hostedVerdict } from "./report/schema.js";
+import { readDependencyTarget } from "./source-identity.js";
 import { versionTools } from "./version-tools.js";
 
 const readEvidenceInputSchema = z.strictObject({ id: text });
@@ -91,39 +93,25 @@ const recordObservationsInputSchema = z.union([
   stacksSchema,
   z.strictObject({ receiptId: text }),
 ]);
-export const hostedInitSchema = z.strictObject({
-  advisory: sinkCatalogSchema.shape.advisory,
-  callerScope: text.optional(),
-  sources: sourceCatalogSchema.shape.sources.optional(),
-  sinks: sinkCatalogSchema.shape.sinks,
+export const hostedInitSchema = investigationMetadataSchema.extend({
   plan: planSchema.shape.plan.optional(),
   explanation: planSchema.shape.explanation,
 });
-type Metadata = Omit<z.infer<typeof hostedInitSchema>, "plan" | "explanation"> &
-  StackSubject;
+type Context = z.infer<typeof investigationSchemas.context>;
 type Options = EndpointScope & {
   state: string;
   repo?: string;
   input?: unknown;
   signal?: AbortSignal;
   packet?: StackPacket;
-  reviewedDraft?: z.infer<typeof exploitabilityReportSchema>;
+  reviewedDraft?: HostedReport["report"];
   stackInput?: string;
   subject?: StackSubject;
 };
-type Context = {
-  repo: string;
-  target: DependencyTarget;
-  metadata: Metadata;
-  scopes: Scope[];
-  advisoryDetails: FrozenDependencyAdvisory[];
-  triggerAnalysis?: TriggerAnalysis;
-};
-
 const assessments = z.strictObject({
   items: assessmentItems({
     id: text,
-    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedRevision: z.int().nonnegative().optional(),
     observationId: text.optional(),
   }),
 });
@@ -213,7 +201,7 @@ async function initialize(
 ) {
   const { signal } = options;
   if (!options.repo) fail("run init requires --repo.");
-  const repo = await realpath(options.repo);
+  const repo = await normalizeRepository(options.repo, signal);
   const { plan, explanation, ...incoming } = hostedInitSchema.parse(
     options.input ?? {},
   );
@@ -247,7 +235,7 @@ async function initialize(
       endpointScope: endpointScope(options),
     }));
   const { target, endpointScope: endpoints } = packet;
-  const metadata: Metadata = {
+  const metadata: Context["metadata"] = {
     ...subject,
     callerScope,
     sinks: packet.sinks.sinks?.filter(
@@ -306,7 +294,7 @@ async function initialize(
   signal?.throwIfAborted();
   return store.transaction(() => {
     store.bindIdentity({ repo, sha: target.sha });
-    if (store.get("investigation", "context"))
+    if (store.has("investigation", "context"))
       fail(
         "An investigation was initialized concurrently. Run next to resume.",
       );
@@ -314,8 +302,8 @@ async function initialize(
     store.set("investigation", "packet", packet);
     if (packet.stacks.captures.length)
       store.set("observation-batch", "document:" + packet.inputDigest, {
-        observationIds: packet.stacks.captures.flatMap(({ stacks }, index) =>
-          captureEntries(stacks, index).map(({ id }) => id),
+        observationIds: packet.stacks.captures.flatMap((capture, index) =>
+          captureEntries(capture, index).map(({ id }) => id),
         ),
       });
     if (plan) store.set("plan", "active", { plan, explanation });
@@ -323,22 +311,27 @@ async function initialize(
   });
 }
 
-function currentPremises(store: DependencyAttemptStore, refs: PremiseRef[]) {
+function currentPremises(
+  lookup: (id: string) => LedgerEntry | undefined,
+  refs: PremiseRef[],
+) {
   const rows = new Map<string, Claim>();
   const pending = [...refs];
   while (pending.length) {
     const ref = pending.pop()!;
-    const row = store.claim<Claim["value"]>(ref.id);
+    const row = lookup(ref.id);
     if (!row || row.value.kind !== "premise" || !sameRevision(ref, row))
       fail("Missing or stale supporting premise " + ref.id);
     if (rows.has(row.id)) continue;
-    rows.set(row.id, row);
+    rows.set(row.id, { ...row, value: row.value });
     pending.push(...row.value.dependencies);
   }
   return [...rows.values()];
 }
 
-type HostedClaim = Claim & { value: { observationId?: string } };
+type HostedClaim = Claim & {
+  value: Extract<Claim["value"], { kind: "use" | "disposition" }>;
+};
 // Publish cited ranges and bounded projections. Full receipts stay local.
 function citedEvidence(
   claims: Claim[],
@@ -346,11 +339,31 @@ function citedEvidence(
 ) {
   const sources = new Map<string, unknown>();
   const receipts = new Map<string, unknown>();
+  const { bind, payloadDigest } = receiptBindings();
+  const read = (id: string) =>
+    records.get(id) ?? fail("Missing cited receipt " + id);
   for (const claim of claims) {
+    // A receipt ID can identify an import before wrapping. Compare the actual
+    // payload and origin with the evidence saved when verifying the claim.
+    for (const ref of claimFinding(claim.value)?.observations ?? []) {
+      const record = read(ref.sha256);
+      if (
+        record.server !== ref.server ||
+        record.tool !== ref.tool ||
+        payloadDigest(record) !== ref.originalPayloadSha256
+      )
+        fail("Changed cited receipt " + ref.sha256);
+    }
     const inputs = claimInputs(claim);
     for (const { id, source } of inputs.sources) sources.set(id, source);
     for (const id of inputs.wholeReceiptIds) {
-      const record = records.get(id)!;
+      const record = read(id);
+      if (
+        claim.value.kind === "premise" &&
+        claim.value.receiptHashes &&
+        claim.value.receiptHashes[id] !== dependencyRecordHash(record)
+      )
+        fail("Changed cited receipt " + id);
       receipts.set(id, {
         server: record.server,
         tool: record.tool,
@@ -358,20 +371,22 @@ function citedEvidence(
       });
     }
     for (const row of inputs.selected) {
-      const record = records.get(row.receiptId)!;
+      const record = read(row.receiptId);
+      if (canonicalJson(bind(record, row.selection)) !== canonicalJson(row))
+        fail("Changed cited receipt " + row.receiptId);
       const value = selectedReceiptValue(record, row.selection);
+      const frame =
+        record.server === "stack-packet" &&
+        selectedFrameIndex(row.selection.record) !== undefined;
       receipts.set(selectedReceiptKey(row), {
         receiptId: row.receiptId,
         server: record.server,
         tool: record.tool,
         selection: row.selection,
         originalPayloadSha256: row.originalPayloadSha256,
-        ...(value !== undefined &&
-          ((record.server === "stack-packet" &&
-            selectedFrameIndex(row.selection.record) !== undefined) ||
-            JSON.stringify(value).length <= evidencePageSize) && {
-            result: value,
-          }),
+        ...((frame || JSON.stringify(value).length <= evidencePageSize) && {
+          result: value,
+        }),
       });
     }
   }
@@ -477,19 +492,8 @@ function finalize(
     },
     uses,
   );
-  const draft = assembleExploitabilityReport(
-    metadata.cve ?? metadata.hypothesis.package,
-    [{ target, status: "complete", vulnerabilities: [vulnerability] }],
-  );
-  const verdict = uses.some((u) => u.verdict === "exploitable")
-    ? "exploitable"
-    : uses.some((u) => u.verdict === "potentially_exploitable")
-      ? "potentially_exploitable"
-      : uses.some((u) => u.verdict === "unknown") || limitations.length
-        ? "unknown"
-        : "ruled_out";
-  draft.vulnerabilities[0]!.result = {
-    verdict,
+  vulnerability.result = {
+    verdict: hostedVerdict(uses, limitations),
     reason: [...new Set([...uses.map((u) => u.reason), ...limitations])].join(
       "\n",
     ),
@@ -502,14 +506,15 @@ function finalize(
     findingRefs: uses.map((_, i) => i),
     review: { status: "not_reviewed" },
   };
-  return { report: exploitabilityReportSchema.parse(draft) };
+  const draft = assembleExploitabilityReport(
+    metadata.cve ?? metadata.hypothesis.package,
+    [{ target, status: "complete", vulnerabilities: [vulnerability] }],
+  );
+  return { report: hostedReportSchema.parse(draft) };
 }
 
-export function isHostedReport(
-  value: unknown,
-): value is ReturnType<typeof finalize> {
-  return isRecord(value) && "report" in value;
-}
+type ReportCommand = "draft" | "finalize";
+type HostedReport = z.output<typeof investigationSchemas.final>;
 
 async function executeHosted(
   command: string,
@@ -520,43 +525,52 @@ async function executeHosted(
   const { repo, target, advisoryDetails, metadata, scopes } = context;
   const signal = options.signal ?? new AbortController().signal;
   const input = options.input;
-  const finalized = store.get<ReturnType<typeof finalize>>(
-    "investigation",
-    "final",
-  );
-  if (
-    finalized &&
-    finalized.report.schemaVersion !==
-      exploitabilityReportSchema.shape.schemaVersion.value &&
-    ["init", "next", "draft", "finalize"].includes(command)
-  )
-    fail(
-      `This saved report uses unsupported schema version ${finalized.report.schemaVersion}. Export it with the original CLI version or start a new investigation with a new --state file.`,
+  const finalized = ["init", "next", "draft", "finalize"].includes(command)
+    ? store.get("investigation", "final")
+    : undefined;
+  if (finalized) {
+    const { report } = finalized;
+    const [issue] = report.vulnerabilities;
+    const subject = hostedReportSchema.shape.subject.parse(
+      parseSubject(metadata.cve ?? metadata.hypothesis.package),
     );
+    if (
+      canonicalJson(report.target) !== canonicalJson(target) ||
+      canonicalJson(report.subject) !== canonicalJson(subject) ||
+      (issue.kind === "advisory"
+        ? issue.id !== metadata.cve
+        : issue.description !== metadata.hypothesis?.description.trim())
+    )
+      fail("Saved report does not match the pinned investigation.");
+  }
   if ((await readDependencyTarget(repo, signal))?.sha !== target.sha)
     fail("The pinned investigation checkout changed.");
-  const { packet, batchCount } = store.read(() => ({
-    packet: store.get<StackPacket>("investigation", "packet")!,
-    batchCount: store.size("observation-batch"),
-  }));
+  function readPacket() {
+    return (
+      store.get("investigation", "packet") ??
+      fail("The saved investigation is missing its stack packet.")
+    );
+  }
+  const { packet, batchCount, captureSources } = store.read(() => {
+    const packet = readPacket();
+    return {
+      packet,
+      batchCount: store.size("observation-batch"),
+      captureSources: packet.stacks.captures.map((_, index) =>
+        store.get("capture-source", String(index)),
+      ),
+    };
+  });
   const triggerAnalysis =
-    context.triggerAnalysis ??
-    store.get<TriggerAnalysis>("investigation", "triggers");
+    context.triggerAnalysis ?? store.get("investigation", "triggers");
   const indexed = indexStackPacket({
     ...packet,
     sinks: { ...packet.sinks, advisoryDetails, triggerAnalysis },
   });
-  const records = new Map(
-    store
-      .values<DependencyEvidenceRecord>("evidence")
-      .map((r) => [r.sha256, r]),
-  );
+  const records = new Map(store.values("evidence").map((r) => [r.sha256, r]));
   const captures = new Map<string, Capture>();
   const observations = indexed.items.map((item) => {
-    const source = store.get<{ key: string; receiptId?: string }>(
-      "capture-source",
-      String(item.captureIndex),
-    );
+    const source = captureSources[item.captureIndex];
     const receiptId = dependencyRecordHash([
       source?.key ?? packet.inputDigest,
       item.id,
@@ -575,7 +589,6 @@ async function executeHosted(
     repository: repo,
     revision: target.sha,
     signal,
-    assertWritable,
     getRecord: (id) => records.get(id),
     ...(observations.length && { seedGraph: graph.seedGraph }),
   });
@@ -586,16 +599,14 @@ async function executeHosted(
       sinks: metadata.sinks,
       advisoryDetails,
     };
-  const selected = (refs: PremiseRef[]) =>
-    premiseEvidence(
-      currentPremises(store, refs),
-      records,
-      (row) => claimInputs(row).keys,
+  const liveClaim = (id: string) => store.claim(id);
+  const evidenceFor = (rows: Claim[]) =>
+    premiseEvidence(rows, records, (row) => claimInputs(row).keys);
+  function findings(ledger = store.claims()) {
+    return ledger.filter(
+      (c): c is HostedClaim =>
+        c.value.kind === "use" || c.value.kind === "disposition",
     );
-  function findings() {
-    return store
-      .claims<HostedClaim["value"]>()
-      .filter((c) => c.value.kind === "use" || c.value.kind === "disposition");
   }
   function coverage(claims: HostedClaim[]) {
     const remaining = new Set(captures.keys());
@@ -612,15 +623,6 @@ async function executeHosted(
       remainingScopes: [...scopesLeft],
       remainingObservations: [...remaining],
     };
-  }
-  function assertWritable() {
-    signal.throwIfAborted();
-    if (store.get("investigation", "final"))
-      fail("This investigation is finalized.");
-  }
-  function write<T>(fn: () => T) {
-    assertWritable();
-    return fn();
   }
   async function next() {
     const claims = findings();
@@ -655,11 +657,11 @@ async function executeHosted(
     if (command === "finalize" && finalized && !options.reviewedDraft)
       return finalized;
     requireInvestigation();
-    return store.transaction(() => {
-      assertWritable();
+    return store.write(signal, () => {
       if (batchCount !== store.size("observation-batch"))
         fail("Observations changed during export. Review next and retry.");
-      const claims = findings();
+      const ledger = store.claims();
+      const claims = findings(ledger);
       const state = coverage(claims);
       if (state.remainingObservations.length)
         fail("Missing observations: " + state.remainingObservations.join(", "));
@@ -672,10 +674,15 @@ async function executeHosted(
           (id) => "Unassessed: " + scopes.find((s) => s.id === id)!.component,
         ),
       ];
+      // Resolve every reference against the same validated revisions for this export.
+      const latest = new Map(ledger.map((row) => [row.id, row]));
+      const lookup = (id: string) => latest.get(id);
       const premises = currentPremises(
-        store,
+        lookup,
         claims.flatMap(claimDependencies),
       );
+      const selected = (refs: PremiseRef[]) =>
+        evidenceFor(currentPremises(lookup, refs));
       const report = finalize(
         context,
         claims,
@@ -683,7 +690,7 @@ async function executeHosted(
         observations,
         citedEvidence([...claims, ...premises], records),
         gaps,
-        store.values<DependencySearch>("search"),
+        store.values("search"),
         selected,
       );
       if (
@@ -696,13 +703,14 @@ async function executeHosted(
     });
   }
   function requireInvestigation() {
-    assertWritable();
+    store.assertWritable(signal);
     if (pending)
       fail(
         "Record the advisory conditions with record-trigger-analysis first.",
       );
   }
-  const handlers: Record<string, () => unknown> = {
+  const handlers: Record<ReportCommand, () => HostedReport> &
+    Record<string, () => unknown> = {
     init: next,
     next,
     draft: exportReport,
@@ -732,49 +740,37 @@ async function executeHosted(
     "query-claims"() {
       const { ids } = claimsQuery.parse(input);
       return {
-        claims: store
-          .claims<HostedClaim["value"]>()
-          .filter((c) => !ids || ids.includes(c.id)),
+        claims: store.claims().filter((c) => !ids || ids.includes(c.id)),
       };
     },
     "record-observations"() {
       const parsed = recordObservationsInputSchema.parse(input);
-      return store.transaction(() =>
-        write(() => {
-          const packet = store.get<StackPacket>("investigation", "packet")!;
-          const key =
-            "receiptId" in parsed
-              ? "receipt:" + parsed.receiptId
-              : "document:" +
-                dependencyRecordHash({
-                  sources: packet.sources,
-                  sinks: packet.sinks,
-                  stacks: parsed,
-                });
-          const previous = store.get<{ observationIds: string[] }>(
-            "observation-batch",
+      return store.write(signal, () => {
+        const packet = readPacket();
+        const key =
+          "receiptId" in parsed
+            ? "receipt:" + parsed.receiptId
+            : "document:" + stackInputDigest({ ...packet, stacks: parsed });
+        const previous = store.get("observation-batch", key);
+        if (previous) return previous;
+        const incoming =
+          "captures" in parsed
+            ? parsed.captures
+            : readRuntimeStackCaptures(store, parsed.receiptId);
+        const observationIds: string[] = [];
+        for (const capture of incoming) {
+          const index = packet.stacks.captures.push(capture) - 1;
+          store.set("capture-source", String(index), {
             key,
-          );
-          if (previous) return previous;
-          const incoming =
-            "captures" in parsed
-              ? parsed.captures
-              : readRuntimeStackCaptures(store, parsed.receiptId);
-          const observationIds: string[] = [];
-          for (const capture of incoming) {
-            const index = packet.stacks.captures.push(capture) - 1;
-            store.set("capture-source", String(index), {
-              key,
-              ...("receiptId" in parsed && { receiptId: parsed.receiptId }),
-            });
-            for (const item of captureEntries(capture.stacks, index))
-              observationIds.push(item.id);
-          }
-          store.set("investigation", "packet", packet);
-          store.set("observation-batch", key, { observationIds });
-          return { observationIds };
-        }),
-      );
+            ...("receiptId" in parsed && { receiptId: parsed.receiptId }),
+          });
+          for (const item of captureEntries(capture, index))
+            observationIds.push(item.id);
+        }
+        store.set("investigation", "packet", packet);
+        store.set("observation-batch", key, { observationIds });
+        return { observationIds };
+      });
     },
     "record-trigger-analysis"() {
       if (!pending) fail("No advisory trigger analysis is pending.");
@@ -782,38 +778,17 @@ async function executeHosted(
         pending,
         triggers.parse(input).triggerAnalysis,
       );
-      store.transaction(() =>
-        write(() => {
-          if (store.get("investigation", "triggers"))
-            fail("The advisory conditions are already recorded.");
-          store.set("investigation", "triggers", result);
-        }),
-      );
+      store.write(signal, () => {
+        if (store.has("investigation", "triggers"))
+          fail("The advisory conditions are already recorded.");
+        store.set("investigation", "triggers", result);
+      });
       return { stage: "investigation" };
     },
     async "record-evidence"() {
-      const { sha256, record } = await prepareRuntimeEvidence(
-        input,
-        repo,
-        signal,
-      );
-      const result = structuredRuntimeResult(record.result);
-      const receipt = {
-        sha256,
-        server: record.server,
-        tool: record.tool,
-        arguments: {
-          scope: record.scope,
-          arguments: record.arguments,
-          provenance: "caller_imported",
-          verification: "unverified",
-        },
-        result,
-      };
-      store.transaction(() =>
-        write(() => store.set("evidence", sha256, receipt)),
-      );
-      return { receiptId: sha256 };
+      const receipt = await prepareRuntimeEvidence(input, repo, signal);
+      store.write(signal, () => store.set("evidence", receipt.sha256, receipt));
+      return { receiptId: receipt.sha256 };
     },
     async "record-claims"() {
       const prepared = await preparePremises(
@@ -823,68 +798,50 @@ async function executeHosted(
         signal,
         records,
       );
-      return store.transaction(() =>
-        write(() => {
-          const claims = prepared.map((c) =>
-            store.recordClaim(c.id, c.value, c.expectedRevision),
-          );
-          currentPremises(store, claims);
-          return { claims: claims.map(reference) };
-        }),
-      );
+      return store.write(signal, () => {
+        const claims = prepared.map((c) =>
+          store.recordClaim(c.id, c.value, c.expectedRevision),
+        );
+        currentPremises(liveClaim, claims);
+        return { claims: claims.map(reference) };
+      });
     },
     async "record-assessments"() {
       requireInvestigation();
-      const prepared = await Promise.all(
-        assessments.parse(input).items.map(async (item) => {
-          const proposed = "use" in item ? item.use : item.disposition;
-          const scope =
-            scopes.find((s) => s.id === proposed.scope) ??
-            fail("Unknown package scope " + proposed.scope);
-          const premise = (ref: PremiseRef) => selected([ref]).evidence;
-          const context = {
-            directory: repo,
-            scope,
-            indexed,
-            advisoryDetails,
-            signal,
-            records,
-            callerScope: metadata.callerScope,
-            decidingPremiseEvidence: premise,
-            capture: item.observationId
-              ? (captures.get(item.observationId) ??
-                fail("Unknown observation " + item.observationId))
-              : undefined,
-          };
-          const value: Claim["value"] =
-            "use" in item
-              ? { kind: "use", use: await verifyProposedUse(context, item.use) }
-              : {
-                  kind: "disposition",
-                  disposition: await verifyProposedDisposition(
-                    context,
-                    item.disposition,
-                  ),
-                };
-          return { item, value };
+      const prepared = await prepareAssessments(
+        assessments.parse(input).items,
+        (id, item) => ({
+          directory: repo,
+          scope:
+            scopes.find((s) => s.id === id) ??
+            fail("Unknown package scope " + id),
+          indexed,
+          advisoryDetails,
+          signal,
+          records,
+          callerScope: metadata.callerScope,
+          decidingPremiseEvidence: (ref) =>
+            evidenceFor(currentPremises(liveClaim, [ref])).evidence,
+          capture: item.observationId
+            ? (captures.get(item.observationId) ??
+              fail("Unknown observation " + item.observationId))
+            : undefined,
         }),
       );
-      return store.transaction(() =>
-        write(() => {
-          const claims = prepared.map(({ item, value }) => {
-            if (/^(premise|note):/u.test(item.id))
-              fail("Use a distinct assessment ID.");
-            const record = store.recordClaim(
-              item.id,
-              { ...value, observationId: item.observationId },
-              item.expectedRevision,
-            );
-            currentPremises(store, claimDependencies(record));
-            return reference(record);
-          });
-          return { claims, coverage: coverage(findings()) };
-        }),
-      );
+      return store.write(signal, () => {
+        const claims = prepared.map(({ item, value }) => {
+          if (/^(premise|note):/u.test(item.id))
+            fail("Use a distinct assessment ID.");
+          const record = store.recordClaim(
+            item.id,
+            { ...value, observationId: item.observationId },
+            item.expectedRevision,
+          );
+          currentPremises(liveClaim, claimDependencies(record));
+          return reference(record);
+        });
+        return { claims, coverage: coverage(findings()) };
+      });
     },
   };
   try {
@@ -897,6 +854,14 @@ async function executeHosted(
   }
 }
 
+export function executeInvestigationRun(
+  command: ReportCommand,
+  options: Options,
+): Promise<HostedReport>;
+export function executeInvestigationRun(
+  command: string,
+  options: Options,
+): Promise<unknown>;
 export async function executeInvestigationRun(
   command: string,
   options: Options,
@@ -914,7 +879,7 @@ export async function executeInvestigationRun(
     throw error;
   }
   try {
-    const previous = store.get<Context>("investigation", "context");
+    const previous = store.get("investigation", "context");
     if (!previous && command !== "init")
       fail("Run init first to create the investigation.");
     const context =

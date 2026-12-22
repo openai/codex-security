@@ -6,6 +6,8 @@ import type { JsonObject, JsonValue } from "../../../config.js";
 import {
   dependencySourceNoteQuerySchema,
   dependencySourceNoteSchema,
+  queryDependencySourceNotes,
+  recordSourceNote,
 } from "../../evidence.js";
 import { isRecord } from "../../../record.js";
 
@@ -13,12 +15,12 @@ const paths = z.array(nonempty);
 const gapSchema = z.strictObject({ id: label, description: label });
 const resolutionSchema = z.strictObject({ id: label, sourceRef: label });
 
-const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
+export const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
   z.strictObject({
     operation: z.literal("append_roster_page"),
     id: label,
     owner: label,
-    expectedRevision: z.number().int().positive().optional(),
+    expectedRevision: z.int().positive().optional(),
     paths,
     declaredComplete: z.boolean(),
     search: label,
@@ -40,10 +42,12 @@ const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
   }),
 ]);
 
+type SourceWorkMutation = z.infer<typeof sourceWorkMutationSchema>;
+
 const pageSchema = z.strictObject({
-  limit: z.number().int().positive(),
+  limit: z.int().positive(),
   cursor: z
-    .strictObject({ revision: label, offset: z.number().int().positive() })
+    .strictObject({ revision: label, offset: z.int().positive() })
     .optional(),
 });
 
@@ -194,9 +198,10 @@ function partitionSummary(partition: Partition) {
  * files. Reviewed call evidence and the coordinator's plan live elsewhere.
  */
 export function createDependencySourceWorkTools(
+  options: Parameters<typeof recordSourceNote>[0],
   journal?: (
-    apply: (args: unknown) => JsonObject,
-    input?: unknown,
+    apply: (args: SourceWorkMutation) => JsonObject,
+    input?: SourceWorkMutation,
   ) => JsonObject | undefined,
 ) {
   const rosters = new Map<string, Roster>();
@@ -214,8 +219,7 @@ export function createDependencySourceWorkTools(
     return partition;
   }
 
-  function update(args: unknown): JsonObject {
-    const input = sourceWorkMutationSchema.parse(args);
+  function update(input: SourceWorkMutation): JsonObject {
     if (input.operation === "append_roster_page") {
       const old = rosters.get(input.id);
       if (
@@ -431,16 +435,16 @@ export function createDependencySourceWorkTools(
 
   const sourceWork = {
     query,
-    update: (args: unknown) => (journal ? journal(update, args) : update(args)),
-  };
-  function withGraphTools(
-    tools: Tool[],
-    readOnly: boolean,
-    notes: {
-      query(input: unknown): unknown;
-      update(input: unknown): unknown;
+    update(args: unknown) {
+      const input = sourceWorkMutationSchema.parse(args);
+      return journal ? journal(update, input) : update(input);
     },
-  ): Tool[] {
+  };
+  const notes = {
+    query: (raw: unknown) => queryDependencySourceNotes(options.store, raw),
+    update: (raw: unknown) => recordSourceNote(options, raw),
+  };
+  function withGraphTools(tools: Tool[], readOnly: boolean): Tool[] {
     function graphTool(action: keyof typeof graphActions, base?: Tool): Tool {
       const { name, description, fields } = graphActions[action];
       const { properties } = z.toJSONSchema(z.strictObject(fields).partial());

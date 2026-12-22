@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
+import { viaCli } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import {
   DeepScanCoordinatorRegistry,
@@ -42,7 +43,7 @@ test("Deep engine preserves stopped results for an option-shaped thread ID", asy
   const { WorkbenchDeepScanStore } = await importSource(
     "src/deep-scan/store.ts",
   );
-  const persistence = new WorkbenchDeepScanStore(runWorkbench);
+  const persistence = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   Object.assign(store, {
     preserveResults: persistence.preserveResults.bind(persistence),
   });

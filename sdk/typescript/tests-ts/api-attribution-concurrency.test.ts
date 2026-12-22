@@ -14,7 +14,7 @@ import type {
 import { afterEach, expect, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { InternalSecurity } from "./support/internal-security.js";
 import { VERSION } from "../src/version.js";
 import { requestMetadata } from "./support/request-metadata.js";
@@ -24,9 +24,7 @@ import {
   mockWorkbench,
 } from "./support/api-client.js";
 
-const fixtures = createApiTestFixtures();
-
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each([
   ["standard", "root", "unset", true],
@@ -35,7 +33,7 @@ test.each([
 ] as const)(
   "isolates attribution and credentials for overlapping %s CLI (%s) and SDK (%s) scans",
   async (mode, cliSource, sdkSource, selectProgram) => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const ambientHome = join(root, "ambient-home");
     const stateDirectory = join(root, "state");
@@ -118,7 +116,7 @@ test.each([
       await symlink(hostGit, git);
       let recipe: unknown;
       async function observe(
-        options: CodexOptions,
+        options: CodexOptions & { nativeProfile?: string },
         thread: ThreadOptions,
         turn?: TurnOptions,
       ) {
@@ -150,7 +148,21 @@ test.each([
         expect(thread.model ?? options.config?.["model"]).toBe(model);
         expect(turn?.cyberAccessProgram).toBe(program);
         expect(options.config).toMatchObject(telemetry);
-        expect(options.config?.["openai_base_url"]).toBe(endpoint);
+        if (mode === "deep") {
+          expect(options.config).not.toHaveProperty("openai_base_url");
+          expect(options.configOverrides?.join("\n")).not.toContain(
+            "private-password",
+          );
+          const profile = options.nativeProfile
+            ? parseToml(
+                await readFile(
+                  join(credentialHome, `${options.nativeProfile}.config.toml`),
+                  "utf8",
+                ),
+              )
+            : undefined;
+          expect(profile?.["openai_base_url"]).toBe(endpoint);
+        } else expect(options.config?.["openai_base_url"]).toBe(endpoint);
         expect(options.config).not.toHaveProperty("responses_api_metadata");
         const metadata = requestMetadata(options.configOverrides) as Record<
           string,

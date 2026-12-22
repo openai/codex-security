@@ -14,10 +14,9 @@ import { exportHackerOneReports } from "../src/hackerone-reports.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import projection from "./fixtures/hackerone-reports-v1.json";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("h1-export-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "h1-export-");
 
 const environment = {
   HACKERONE_API_USERNAME: "example",

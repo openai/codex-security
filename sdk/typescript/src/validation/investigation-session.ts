@@ -1,17 +1,16 @@
+import type { prepareClaimReview } from "./analyzers/repository/claims.js";
+import type { ExploitabilityVulnerabilityDraft } from "./report/schema.js";
 import { nonempty as text } from "./schemas.js";
 import { z } from "zod";
 import { dependencyScopeChanged } from "./source-identity.js";
 import { contractHelper } from "../bundled-plugin.js";
-import {
-  dependencyRecordHash,
-  type DependencyAttemptStore,
-} from "./attempt-store.js";
+import type { DependencyAttemptStore } from "./attempt-store.js";
+import { dependencyRecordHash } from "./record-hash.js";
 import {
   dependencyReceiptSelectionSchema,
+  receiptBindings,
   selectedReceiptValue,
   requireEvidenceField,
-  recordSourceNote,
-  queryDependencySourceNotes,
 } from "./evidence.js";
 import type { FrozenDependencyAdvisory } from "./advisory.js";
 import { versionTools } from "./version-tools.js";
@@ -22,6 +21,7 @@ import { errorMessage } from "../errors.js";
 import {
   investigationServer,
   isCommandEvidence,
+  dependencyEvidenceRecordSchema,
   type DependencyEvidenceRecord,
   evidencePageSize,
 } from "./evidence-sources.js";
@@ -31,8 +31,10 @@ import { createDependencySourceTools } from "./analyzers/repository/source-evide
 import {
   createDependencyGraphEvidenceTools,
   type DependencyEvidenceGraph,
+  type GraphChange,
 } from "./graph-evidence.js";
 import {
+  claimFinding,
   queryClaimsSchema,
   submitPremisesSchema,
   type createPremiseQueue,
@@ -62,7 +64,10 @@ export interface InvestigationHelpers {
         signal?: AbortSignal,
       ) => Promise<boolean>;
       excludedSourcePaths?: readonly string[];
-      journal?: <E, R>(apply: (entry: E) => R, entry?: E) => R | undefined;
+      journal?: <R>(
+        apply: (entry: GraphChange) => R,
+        entry?: GraphChange,
+      ) => R | undefined;
     },
   ): Promise<Graph>;
   startDependencyToolServer(
@@ -82,18 +87,6 @@ export async function openInvestigationGraph(
     traceScopeChanged: (paths, signal) =>
       dependencyScopeChanged(repository, revision, paths, signal),
   });
-}
-
-export function createInvestigationNotes(options: {
-  store: DependencyAttemptStore;
-  repository: string;
-  revision: string;
-  signal?: AbortSignal;
-}) {
-  return {
-    query: (raw: unknown) => queryDependencySourceNotes(options.store, raw),
-    update: (raw: unknown) => recordSourceNote(options, raw),
-  };
 }
 
 export interface InvestigationTools {
@@ -133,7 +126,7 @@ export { investigationServer };
 const pageRequest = z.strictObject({
   id: text,
   path: dependencyReceiptSelectionSchema.shape.record.optional(),
-  offset: z.number().int().nonnegative().optional(),
+  offset: z.int().nonnegative().optional(),
 });
 const readEvidence = pageRequest
   .extend({
@@ -150,12 +143,31 @@ const readEvidence = pageRequest
     "Use server or tool to filter the receipt list. Supply an id to use selection or path.",
   );
 
+const receiptData = dependencyEvidenceRecordSchema.omit({ sha256: true });
+
+// Snapshot the same JSON an MCP client can receive before validating and hashing.
+function localReceipt(
+  tool: string,
+  args: unknown,
+  result: Record<string, unknown>,
+): DependencyEvidenceRecord {
+  const raw = { server: investigationServer, tool, arguments: args, result };
+  const data = receiptData.parse(JSON.parse(JSON.stringify(raw)));
+  return { ...data, sha256: dependencyRecordHash(data) };
+}
+
 // turn/start accepts at most 1 Mi characters of user text. Page a snapshot
 // scoped to that request so concurrent claim revisions cannot change its input.
 const maxPromptChars = 1_048_576;
+type Analysis = ExploitabilityVulnerabilityDraft["analyses"][number];
+type PromptInput = Record<string, unknown> & {
+  approvedClaims?: ReturnType<typeof prepareClaimReview>["approvedClaims"];
+  analyses?: Pick<Analysis, "coverage">[];
+};
+
 export function dependencyAgentPrompt(
   instructions: string[],
-  input: Record<string, unknown>,
+  input: PromptInput,
 ): { prompt: string; packet?: DependencyEvidenceRecord } {
   const prefix = instructions.join("\n\n") + "\n\n";
   return pagedDependencyPrompt(
@@ -170,43 +182,40 @@ export function dependencyAgentPrompt(
 
 // Measure the rendered request, including the output schema and any review proposal.
 export function pagedDependencyPrompt(
-  input: Record<string, unknown>,
+  input: PromptInput,
   format: (data: Record<string, unknown>, guidance: string) => string,
 ): { prompt: string; packet?: DependencyEvidenceRecord } {
   const original = format(input, "");
   if (original.length <= maxPromptChars) return { prompt: original };
-  const data = {
-    server: investigationServer,
-    tool: "agent_input",
-    arguments: {},
-    result: JSON.parse(JSON.stringify(input)) as Record<string, unknown>,
-  };
-  const packet = { ...data, sha256: dependencyRecordHash(data) };
+  const packet = localReceipt("agent_input", {}, input);
   const guidance =
     "The JSON below indexes a larger input. Use read-evidence with id " +
     packet.sha256 +
     " and path to inspect full entries by field name and zero-based array index. " +
     "Follow next as offset for further pages. Read the original entries for the decision under review. " +
     "The index preserves array order.\n\n";
-  const preview = { ...data.result };
+  const preview = { ...packet.result };
   // A coverage reviewer needs each prior conclusion and its location up
   // front. Its full proof, entire source excerpts and decisions are pageable.
-  const approved = preview["approvedClaims"];
-  if (Array.isArray(approved)) {
+  const approved = input.approvedClaims;
+  if (approved) {
     preview["approvedClaims"] = approved.map(
       ({ payload, decision, ...ref }) => {
-        const finding = payload.use ?? payload.disposition ?? payload;
+        const finding = claimFinding(payload);
+        const disposition =
+          payload.kind === "disposition" ? payload.disposition : undefined;
+        const premise = payload.kind === "premise" ? payload : undefined;
         return {
           ...ref,
           kind: payload.kind,
-          dispositionKind: payload.disposition?.kind,
-          scope: finding.scope,
-          location: finding.location,
-          locations: finding.locations,
-          verdict: finding.verdict,
-          conclusion: finding.statement ?? finding.reason,
-          sources: (finding.sources ?? finding.evidence ?? []).map(
-            ({ path, startLine, endLine }: Record<string, unknown>) => ({
+          dispositionKind: disposition?.kind,
+          scope: premise?.scope ?? finding?.scope,
+          location: finding?.location,
+          locations: disposition?.locations,
+          verdict: payload.kind === "use" ? payload.use.verdict : undefined,
+          conclusion: premise?.statement ?? finding?.reason,
+          sources: (premise?.sources ?? finding?.evidence ?? []).map(
+            ({ path, startLine, endLine }) => ({
               path,
               startLine,
               endLine,
@@ -224,11 +233,11 @@ export function pagedDependencyPrompt(
   const render = () => format(preview, guidance);
   let prompt = render();
   // Keep the unresolved count and the path to the callers in the reviewer's index.
-  const analyses = preview["analyses"];
-  if (prompt.length > maxPromptChars && Array.isArray(analyses)) {
+  const analyses = input.analyses;
+  if (prompt.length > maxPromptChars && analyses) {
     preview["analyses"] = analyses.map((analysis) => {
       const dispositions = analysis.coverage?.dispositions;
-      if (!Array.isArray(dispositions) || !dispositions.length) return analysis;
+      if (!dispositions?.length) return analysis;
       return {
         ...analysis,
         coverage: {
@@ -263,32 +272,28 @@ export function packetReader(
   packet: DependencyEvidenceRecord,
   signal: AbortSignal,
 ): InvestigationToolFactory {
-  const name = "read-evidence";
-  return async () => ({
-    definitions: [
-      {
-        name,
-        description:
-          "Read the original input by id and optional path. Pass next as offset to continue.",
-        inputSchema: z.toJSONSchema(pageRequest),
-      },
-    ],
-    async call(tool, raw) {
-      signal.throwIfAborted();
-      if (tool !== name) throw new Error("Unknown investigation tool: " + tool);
-      const args = pageRequest.parse(raw);
-      if (args.id !== packet.sha256)
-        throw new Error("Unknown evidence ID: " + args.id);
-      return evidencePage(packet, args);
-    },
-  });
+  return async () =>
+    toolRegistry(
+      [
+        {
+          name: "read-evidence",
+          description:
+            "Read the original input by id and optional path. Pass next as offset to continue.",
+          inputSchema: z.toJSONSchema(pageRequest),
+          run: (raw) => evidencePage(packet, pageRequest.parse(raw)),
+        },
+      ],
+      signal,
+    );
 }
 
 /** Keep long original resource responses on the host; return only the requested witness page. */
 export function evidencePage(
-  record: DependencyEvidenceRecord,
+  record: DependencyEvidenceRecord | undefined,
   args: z.infer<typeof readEvidence>,
 ) {
+  if (!record || record.sha256 !== args.id)
+    throw new Error("Unknown evidence ID: " + args.id);
   const payload: unknown = args.selection
     ? selectedReceiptValue(record, args.selection)
     : record.result;
@@ -308,17 +313,12 @@ export function evidencePage(
   };
 }
 // A result can be paged repeatedly across several review turns.
-const payloadHashes = new WeakMap<DependencyEvidenceRecord, string>();
+const { payloadDigest } = receiptBindings();
 function receiptMetadata(record: DependencyEvidenceRecord) {
-  let originalPayloadSha256 = payloadHashes.get(record);
-  if (originalPayloadSha256 === undefined) {
-    originalPayloadSha256 = dependencyRecordHash(record.result);
-    payloadHashes.set(record, originalPayloadSha256);
-  }
   const linked = record as Partial<LinkedDependencyEvidence>;
   return {
     id: record.sha256,
-    originalPayloadSha256,
+    originalPayloadSha256: payloadDigest(record),
     server: record.server,
     tool: record.tool,
     ...(isCommandEvidence(record) && {
@@ -385,7 +385,7 @@ export type SearchSummary = {
   completeness?: DependencySearch["completeness"];
 };
 
-type SearchTool = Definition & {
+export type SearchTool = Definition & {
   run(
     input: unknown,
   ): Record<string, unknown> | Promise<Record<string, unknown>>;
@@ -393,14 +393,12 @@ type SearchTool = Definition & {
   bound?(result: Record<string, unknown>): Record<string, unknown>;
 };
 
+type RememberReceipt = (...args: Parameters<typeof localReceipt>) => string;
+
 export function auditTools(
   tools: SearchTool[],
   onSearch: (search: DependencySearch) => void,
-  remember?: (
-    tool: string,
-    args: unknown,
-    result: Record<string, unknown>,
-  ) => string,
+  remember?: RememberReceipt,
 ): Tool[] {
   return tools.map((tool) => ({
     ...tool,
@@ -446,7 +444,7 @@ export function createInvestigationSession(options: {
   repository: string;
   store: DependencyAttemptStore;
   revision: string;
-  advisoryDetails?: FrozenDependencyAdvisory[];
+  advisoryDetails: FrozenDependencyAdvisory[];
   signal: AbortSignal;
   productionDiscovery: boolean;
   excludedSourcePaths?: readonly string[];
@@ -454,13 +452,13 @@ export function createInvestigationSession(options: {
   evidenceSources: boolean;
   queue: ReturnType<typeof createPremiseQueue>;
   records: ReadonlyMap<string, DependencyEvidenceRecord>;
-  failureRecords?: ReadonlyMap<string, DependencyEvidenceRecord>;
+  failureRecords: ReadonlyMap<string, DependencyEvidenceRecord>;
   record: (r: DependencyEvidenceRecord) => void;
   onSearch: (value: DependencySearch) => void;
   assertWritable: () => void;
 }) {
-  const { queue, records } = options;
-  const sourceWork = createDependencySourceWorkTools();
+  const { queue, records, failureRecords } = options;
+  const sourceWork = createDependencySourceWorkTools(options);
   let graph: Promise<Graph> | undefined;
   function openGraph() {
     return (graph ??= openInvestigationGraph(options, options.evidenceSources, {
@@ -469,31 +467,11 @@ export function createInvestigationSession(options: {
       excludedSourcePaths: options.excludedSourcePaths,
     }));
   }
-  const sourceNotes = createInvestigationNotes(options);
-  const remember = (
-    tool: string,
-    args: unknown,
-    result: Record<string, unknown>,
-  ) => {
-    // Bundled tools return JS objects in process. Capture the same JSON an MCP
-    // client can receive, before hashing or exposing the response to the ledger.
-    const data: Omit<DependencyEvidenceRecord, "sha256"> = JSON.parse(
-      JSON.stringify({
-        server: investigationServer,
-        tool,
-        arguments: args,
-        result,
-      }),
-    );
-    const record = { ...data, sha256: dependencyRecordHash(data) };
+  const remember: RememberReceipt = (tool, args, result) => {
+    const record = localReceipt(tool, args, result);
     options.record(record);
     return record.sha256;
   };
-  function resolveRecord(id: string) {
-    const record = records.get(id) ?? options.failureRecords?.get(id);
-    if (!record) throw new Error("Unknown evidence ID: " + id);
-    return record;
-  }
   const readers = (
     readOnly: boolean,
     packet?: DependencyEvidenceRecord,
@@ -507,15 +485,16 @@ export function createInvestigationSession(options: {
         const args = readEvidence.parse(raw);
         if (args.id)
           return evidencePage(
-            args.id === packet?.sha256 ? packet : resolveRecord(args.id),
+            args.id === packet?.sha256
+              ? packet
+              : (records.get(args.id) ?? failureRecords.get(args.id)),
             args,
           );
         const { server, tool, offset = 0 } = args;
         const page: ReturnType<typeof receiptMetadata>[] = [];
         const pageLength = 40;
         let count = 0;
-        for (const ledger of [records, options.failureRecords]) {
-          if (!ledger) continue;
+        for (const ledger of [records, failureRecords]) {
           for (const r of ledger.values()) {
             if ((server && r.server !== server) || (tool && r.tool !== tool))
               continue;
@@ -566,7 +545,7 @@ export function createInvestigationSession(options: {
           name,
           description,
           inputSchema: z.toJSONSchema(schema),
-          run: (raw) => run(raw, options.advisoryDetails ?? []),
+          run: (raw) => run(raw, options.advisoryDetails),
         });
       }
       if (!readOnly) {
@@ -594,7 +573,7 @@ export function createInvestigationSession(options: {
           ...auditTools(graphTools, options.onSearch, remember),
         );
       }
-      const exposed = sourceWork.withGraphTools(tools, readOnly, sourceNotes);
+      const exposed = sourceWork.withGraphTools(tools, readOnly);
       return toolRegistry(
         exposed,
         options.signal,

@@ -105,13 +105,14 @@ export async function loadContract(
 
 export async function loadContractWithScanDirectory(
   scanDirectory: string,
-  options: LoadContractOptions,
+  options: LoadContractOptions & { validateRecoveryCoverage?: boolean },
 ): Promise<{ contract: LoadedContract; scanDirectory: string }> {
   return translateContractError(options.signal, async (helper) => {
     const result = await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
       expectedManifestDigest: options.expectedManifestDigest,
+      validateRecoveryCoverage: options.validateRecoveryCoverage,
       signal: options.signal,
     });
     if (options.expectation !== undefined)
@@ -159,34 +160,6 @@ export function safeScopePath(value: string): string {
       { cause: error },
     );
   }
-}
-
-export async function readCompletedThreatModelPath(
-  directory: string,
-  manifest: ScanManifest,
-  signal?: AbortSignal,
-  pluginRoot?: string,
-): Promise<string | null> {
-  // Bind the optional document to the manifest the SDK already validated.
-  const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
-  if (!digest) return null;
-  const helper = await contractHelper();
-  if (!manifest.scan.threatModel) {
-    const historical = await helper.readThreatModelExport(
-      directory,
-      signal,
-      "sha256:" + digest,
-      pluginRoot,
-    );
-    return historical.path;
-  }
-  const { threatModelPath } = await helper.loadSealedContract(directory, {
-    pluginRoot,
-    profile: "threat-model",
-    expectedManifestDigest: `sha256:${digest}`,
-    signal,
-  });
-  return threatModelPath;
 }
 
 function validateExpectation(

@@ -1,10 +1,12 @@
 import Ajv2020 from "ajv/dist/2020.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Finding } from "../src/models.ts";
 import { gitText } from "../scripts/git.mjs";
@@ -15,8 +17,20 @@ import {
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
 import { installedPlugin as pluginRoot } from "./support/commands.ts";
-import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
-import { readJson, snapshotScanDraft } from "./support/json.ts";
+import { importSource } from "./import-module.ts";
+import {
+  apiSurface,
+  finding,
+  workerDraft,
+  candidateValidation as validation,
+  candidateAttackPath as attackPath,
+} from "./scan-draft-fixture.ts";
+import {
+  jsonLines,
+  readJson,
+  readJsonLines,
+  snapshotScanDraft,
+} from "./support/json.ts";
 
 type WorkspaceResult = {
   workspace: { id: string; results: { scanId: string; scanDir: string } };
@@ -846,6 +860,126 @@ test("dismissing a finding titled in another script does not hide the next one",
   );
 });
 
+test("a final draft can resolve a task from an overlapping progress save", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const draft = { scanId, handoffClaimToken, findings: [] };
+  const review = { surfaces: [], explicitExclusions: [] };
+  const id = "check-caller";
+  const [progress, final] = await Promise.all([
+    tools.call(recordDraft, {
+      ...draft,
+      complete: false,
+      reviewState: { ...review, deferred: [{ id, reason: "Review caller." }] },
+    }),
+    tools.call(recordDraft, {
+      ...draft,
+      complete: true,
+      reviewState: {
+        ...review,
+        deferred: [],
+        resolvedDeferred: [{ id, reason: "Verified caller checks access." }],
+      },
+    }),
+  ]);
+  assert.equal(progress.complete, false);
+  assert.equal(typeof progress.nextStep, "string");
+  assert.equal(final.complete, true);
+  assert.equal(final.nextStep, undefined);
+  const { scan } = await readJson(scanDir, "scan-manifest.json");
+  assert.notEqual(scan.complete, false);
+  assert.deepEqual(scan.reviewState.deferred, []);
+});
+
+test("a second server waits for an earlier Standard draft before resolving its task", async (t) => {
+  const { root, state, repo, connect } = await artifactFixture(t);
+  const { withScanCompletionLock } = (await importSource(
+    "src/workbench/completion-lock.ts",
+  )) as typeof import("../src/workbench/completion-lock.ts");
+  // Observe actual contention without changing the SQLite result.
+  const observer = path.join(root, "observe-lock.cjs");
+  await writeFile(
+    observer,
+    `
+    const db = require("node:sqlite").DatabaseSync.prototype;
+    const exec = db.exec;
+    db.exec = function(sql) {
+      try { return exec.apply(this, arguments); }
+      catch (error) {
+        if (sql === "BEGIN EXCLUSIVE" && error.errcode === 5)
+          require("node:fs").writeFileSync(process.env.WAIT_MARKER, "");
+        throw error;
+      }
+    };
+    `,
+  );
+  const marker = (complete: boolean) =>
+    path.join(root, complete ? "waiting-final" : "waiting-progress");
+  const writer = (complete: boolean) =>
+    connect({
+      NODE_OPTIONS: `--require ${JSON.stringify(observer.replaceAll("\\", "/"))}`,
+      WAIT_MARKER: marker(complete),
+    });
+  const [first, second] = await Promise.all([writer(false), writer(true)]);
+  const { scanDir, scanId, handoffClaimToken } = await first.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  await second.reject(
+    recordDraft,
+    {
+      scanId,
+      findings: [],
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    },
+    missingClaim,
+    "other",
+  );
+  assert.equal(
+    existsSync(
+      path.join(state, "completion-locks", scanId + ".draft.lock.sqlite"),
+    ),
+    false,
+  );
+  const id = "review-caller";
+  async function save(complete: boolean) {
+    const tools = complete ? second : first;
+    const call = tools.call(recordDraft, {
+      scanId,
+      handoffClaimToken,
+      findings: [],
+      complete,
+      reviewState: {
+        surfaces: [],
+        explicitExclusions: [],
+        deferred: complete ? [] : [{ id, reason: "Review caller." }],
+        ...(complete && {
+          resolvedDeferred: [{ id, reason: "Reviewed caller." }],
+        }),
+      },
+    });
+    while (!existsSync(marker(complete)))
+      assert.equal(await Promise.race([call, delay(20)]), undefined);
+    return { call };
+  }
+  // Hold publication until the first writer is staged and the second writer
+  // has attempted to acquire the first writer's draft lock.
+  const calls = await withScanCompletionLock(state, scanId, async () => [
+    (await save(false)).call,
+    (await save(true)).call,
+  ]);
+  const [progress, final] = await Promise.all(calls);
+  assert.equal(progress.complete, false);
+  assert.equal(final.complete, true);
+  const { scan } = await readJson(scanDir, "scan-manifest.json");
+  assert.notEqual(scan.complete, false);
+  assert.deepEqual(scan.reviewState.deferred, []);
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
@@ -980,6 +1114,7 @@ test("standard checkpoints assign and retain task identities through phase chang
   ]);
   assert.deepEqual(drafted, {
     scanId,
+    complete: true,
     findingCount: 1,
     surfaceCount: 1,
     deferredCount: 3,
@@ -1068,34 +1203,11 @@ test("only the live continuation can read and update a deep scan's saved invento
 
   const candidateId = seededCandidate.candidate_id;
   const second = { ...seededCandidate, candidate_id: "candidate-valid" };
-  const originalLedger = [seededCandidate, second]
-    .map((row) => JSON.stringify(row) + "\n")
-    .join("");
+  const originalLedger = jsonLines([seededCandidate, second]);
   const originalInventory = "./src/fixture.ts\n";
   await mkdir(discovery, { recursive: true });
   await writeFile(inventory, originalInventory);
   await writeFile(ledger, originalLedger);
-  const validation = {
-    disposition: "reportable",
-    method: "Static source-to-sink trace.",
-    confidence: "high",
-    confidence_rationale: "The vulnerable code path is directly visible.",
-    rubric: ["The source is attacker-controlled."],
-    evidence: ["The source line directly reaches the sink."],
-    counterevidence_or_proof_gap: "No effective control was found.",
-    remaining_uncertainty: "",
-  };
-  const attackPath = {
-    decision: "reportable",
-    dataflow: "Request input reaches the SQL sink.",
-    reachability: "The handler is reachable.",
-    counterevidence: "No effective control was found.",
-    impact: "high",
-    likelihood: "medium",
-    severity: "high",
-    severity_rationale: "The sink accepts attacker-controlled input.",
-    change_conditions: "Parameterized queries remove the issue.",
-  };
   const suppressed = { ...validation, disposition: "suppressed" };
   const approved = {
     scanId,
@@ -1141,21 +1253,26 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(next.nextCursor, undefined);
   await tools.reject(listCandidates, { scanId }, missingClaim, null);
   await tools.reject(validate, approved, missingClaim, "other");
-  await tools.reject(
-    validate,
-    {
-      scanId,
-      validations: [
-        { candidateId, validation },
-        {
-          candidateId: second.candidate_id,
-          validation: { ...validation, confidence: "certain" },
-        },
-      ],
-    },
-    /confidence/,
-  );
-  assert.equal(await readFile(ledger, "utf8"), originalLedger);
+  for (const [fields, reason] of [
+    [{ confidence: "certain" }, /confidence/],
+    [{ disposition: "partially_validated" }, /disposition/],
+  ] as const) {
+    await tools.reject(
+      validate,
+      {
+        scanId,
+        validations: [
+          { candidateId, validation },
+          {
+            candidateId: second.candidate_id,
+            validation: { ...validation, ...fields },
+          },
+        ],
+      },
+      reason,
+    );
+    assert.equal(await readFile(ledger, "utf8"), originalLedger);
+  }
   assert.deepEqual(await tools.call(validate, approved), {
     kind: "candidate_validations",
     operation: "replace",
@@ -1186,17 +1303,10 @@ test("only the live continuation can read and update a deep scan's saved invento
     rowsWritten: 1,
   });
   const saved = await readFile(ledger, "utf8");
-  const rows = saved
-    .trimEnd()
-    .split("\n")
-    .map((s) => JSON.parse(s));
-  assert.equal(rows.length, 2);
-  assert.partialDeepStrictEqual(rows[0], {
-    candidate_id: candidateId,
-    validation,
-    attack_path: attackPath,
-  });
-  assert.deepEqual(rows[1], { ...second, validation: suppressed });
+  assert.deepEqual(await readJsonLines(ledger), [
+    { ...seededCandidate, validation, attack_path: attackPath },
+    { ...second, validation: suppressed },
+  ]);
 
   withDatabase(state, (db) => {
     db.prepare("UPDATE scans SET handoff_claim_token = ? WHERE id = ?").run(
