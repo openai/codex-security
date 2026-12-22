@@ -19,7 +19,7 @@ import {
   scanSummary,
   scanSummaryColumns,
 } from "./scan-summary";
-import { caseFold, folderName, stripScanText } from "./scan-text";
+import { caseFold, folded, folderName, stripScanText } from "./scan-text";
 
 export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
   repository?: string;
@@ -43,7 +43,7 @@ function readIndex<T>(
 function matches(query: string, ...fields: (string | null)[]) {
   return (
     !query ||
-    fields.some((field) => field !== null && caseFold(field).includes(query))
+    fields.some((field) => field !== null && folded(field).includes(query))
   );
 }
 
@@ -54,8 +54,8 @@ export function findingSearch(
   query: string,
 ) {
   database.function("finding_matches", { deterministic: true }, (value) => {
-    const folded = caseFold(decoder.decode(value as Uint8Array));
-    return Number(folded.includes(query));
+    const text = folded(decoder.decode(value as Uint8Array));
+    return Number(text.includes(query));
   });
   return `(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
         OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
@@ -94,7 +94,7 @@ export async function listGlobalFindings(
     projectionAvailable: true,
   };
   if (!lstatSync(path, { throwIfNoEntry: false })) return empty;
-  const query = caseFold(stripScanText(request.query ?? ""));
+  const query = folded(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     let repository = request.repository;
     if (request.targetId !== undefined) {
@@ -299,7 +299,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
     };
   }
   if (!lstatSync(path, { throwIfNoEntry: false })) return page([]);
-  const query = caseFold(stripScanText(request.query ?? ""));
+  const query = folded(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     const rows = repositorySummaries(database, decoder);
     const counts = new Map<string, number>();
