@@ -46,10 +46,9 @@ import {
 import { isWithin } from "../trusted-executable.js";
 import type { InvestigationToolFactory } from "./investigation-session.js";
 import type { ScanTokenUsage } from "../cost-model.js";
-import {
-  selectDependencyEvidenceServers,
-  type DependencyEvidenceRecord,
-  type DependencyEvidenceFailure,
+import type {
+  DependencyEvidenceRecord,
+  DependencyEvidenceFailure,
 } from "./evidence-sources.js";
 import { investigationSkill } from "./instructions.js";
 
@@ -333,14 +332,6 @@ export async function runInvestigation(
         const skipped: AnalyzerName[] = [];
         for (const name of enabled) {
           if (name === "repository") {
-            // The repository launch checks its servers. If another analyzer
-            // would run first, catch the configuration error before it starts.
-            const evidenceSources = check?.evidence_sources;
-            if (plans.length && evidenceSources?.length)
-              selectDependencyEvidenceServers(
-                evidenceSources,
-                project?.input.codex?.["mcp_servers"],
-              );
             const { runReviewedDependencyCheck } =
               await import("./analyzers/repository/check.js");
             plans.push({
@@ -354,7 +345,7 @@ export async function runInvestigation(
                     scope: scope?.instructions,
                     excludePaths: scope?.exclude_paths,
                     endpointScope: endpoints,
-                    evidenceSources,
+                    evidenceSources: check?.evidence_sources,
                     onProgress,
                     signal,
                     ...settings,

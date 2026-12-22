@@ -110,43 +110,6 @@ test("check rejects invalid analyzer options before launching an investigation",
   expect(launches).toBe(0);
 });
 
-test("validate rejects an unknown evidence source before launching the stack analyzer", async () => {
-  await using repo = await scopedTemporaryDirectory("dependency-stack-");
-  await using home = await scopedTemporaryDirectory("dependency-config-");
-  preparePackage(repo.path);
-  await writeJson(join(home.path, "stacks.json"), {
-    format: "codex-security.stacks/v2",
-    captures: [{ stacks: [{ frames: [{ name: "decode" }] }] }],
-  });
-  const config = join(home.path, "project.json");
-  const args = ["validate", "--package", "npm:sample", "Decoder issue"];
-  const onCodex = mock(() => 1);
-  for (const builds of [
-    undefined,
-    { command: "fixture-server", enabled: false },
-  ]) {
-    await writeJson(config, {
-      codex: { mcp_servers: { builds } },
-      validation: {
-        analyzers: { stacks: { input: "./stacks.json" }, repository: {} },
-        evidence_sources: [
-          { server: "builds", instructions: "Check deployments." },
-        ],
-      },
-    });
-    const { stderr, runCli } = createCliTest(main);
-    const status = await runCli(
-      [...args, "-c", config, "--json"],
-      dependencies({ currentDirectory: repo.path, onCodex }),
-    );
-    expect(onCodex).not.toHaveBeenCalled();
-    expect(status).toBe(2);
-    expect(stderr.text()).toContain(
-      'Evidence source "builds" needs an enabled server',
-    );
-  }
-});
-
 test.each([
   ["project", { model_provider: "openrouter" }, "--model is required"],
   ["selected profile", { model_provider: "openrouter" }, "--model is required"],
