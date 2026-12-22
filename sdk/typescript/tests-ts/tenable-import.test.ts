@@ -311,6 +311,12 @@ test("normalized Tenable imports reject malformed retained fields before Cloud d
   for (const invalid of [
     { finding: { ...row, state: { active: true } } },
     { finding: { ...row, code_line_number: false } },
+    { finding: { ...row, code_file_path: "../unrelated" } },
+    { finding: { ...row, code_line_number: "7" } },
+    { finding: { ...report.findings[0], code_line_number: "0" } },
+    {
+      finding: { ...report.findings[0], code_line_number: "9007199254740993" },
+    },
     { asset: { ...asset, asset_name: 42 } },
   ]) {
     const input = structuredClone(parsed);

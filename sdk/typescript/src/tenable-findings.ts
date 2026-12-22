@@ -107,6 +107,7 @@ export function tenableSourceRepository(
       throw new CodexSecurityError(
         "Tenable evidence contains invalid native finding or asset fields.",
       );
+    findingLocations(finding.code_file_path, finding.code_line_number);
     if (
       data?.["format"] !== tenableReportFormat ||
       rowAsset.asset_id !== asset.asset_id ||
