@@ -31,6 +31,7 @@ import {
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { asRecord, isRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
 import { resolveLeadSources } from "./scan-leads.js";
@@ -187,7 +188,9 @@ export async function readProjectConfig(
   let value: unknown;
   try {
     if (extension === ".json") {
-      value = JSON.parse(text.replace(/^\uFEFF/u, ""));
+      const json = text.replace(/^\uFEFF/u, "");
+      value = JSON.parse(json);
+      assertUniqueJsonKeys(json);
     } else {
       const { parseDocument } = await import("yaml");
       const document = parseDocument(text, { prettyErrors: false });

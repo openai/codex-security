@@ -297,11 +297,40 @@ test("duplicate retrieval filters before scoring and loads only the stable top 5
   });
 });
 
+test("malformed vectors fail duplicate lookup for either the anchor or a neighbor", (t) => {
+  const database = open(t);
+  const anchor = finding(database, 1);
+  const neighbor = finding(database, 2);
+  const update = database.prepare(
+    "UPDATE finding_embeddings SET vector_json = ? WHERE finding_id = ?",
+  );
+  const huge = [Number.MAX_VALUE, Number.MAX_VALUE];
+  for (const id of [anchor.findingId, neighbor.findingId]) {
+    for (const vector of [
+      null,
+      {},
+      "10",
+      [true, 0],
+      ["1", 0],
+      [null, 0],
+      huge,
+    ]) {
+      update.run(JSON.stringify(vector), id);
+      assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
+        error: "embedding_failed",
+      });
+    }
+    update.run("[1,0]", id);
+  }
+});
+
 test("cosine scoring handles large and scaled vectors without argument spreading", (t) => {
   const database = open(t);
   const vector = Array<number>(150_000).fill(0);
-  vector[0] = Number.MIN_VALUE;
+  // Its cosine with the first axis is 1 / sqrt(3), above the 0.55 threshold.
+  vector.fill(Number.MIN_VALUE, 0, 3);
   const anchor = finding(database, 1, vector);
+  vector.fill(0);
   vector[0] = Number.MAX_VALUE;
   const candidate = finding(database, 2, vector);
   assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
@@ -314,6 +343,7 @@ test("cosine scoring includes the threshold and excludes scores below it", (t) =
   const database = open(t);
   const anchor = finding(database, 1, [7, 0]);
   const candidate = finding(database, 2, [0.55, Math.sqrt(1 - 0.55 ** 2)]);
+  finding(database, 6, [1, 0, 0]); // Different dimensions are not comparable.
   finding(database, 3, [0.54, Math.sqrt(1 - 0.54 ** 2)]);
   const strongest = finding(database, 4, [1, 0]);
   finding(database, 5, [0.549e-161, Math.sqrt(1 - 0.549 ** 2) * 1e-161]);
