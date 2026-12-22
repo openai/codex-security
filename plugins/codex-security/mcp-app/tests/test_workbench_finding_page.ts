@@ -155,18 +155,16 @@ test(
       "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='b' AND sort_order=0",
     );
     for (const stored of ["NFC", "NFD"]) {
-      setTitle.run("Résumé 설정".normalize(stored));
+      setTitle.run("Café 설정".normalize(stored));
       setPath.run("docs/レポート.md".normalize(stored));
       for (const typed of ["NFC", "NFD"]) {
-        await compare({ query: "RÉSUMÉ".normalize(typed) }, ["c"]);
+        await compare({ query: "CAFÉ".normalize(typed) }, ["c"]);
         await compare({ query: "설정".normalize(typed) }, ["c"]);
         await compare({ query: "レポート".normalize(typed) }, ["b"]);
       }
     }
     // A query ending at the base letter must not split a decomposed accent.
-    setTitle.run("Café".normalize("NFD"));
     await compare({ query: "cafe" }, []);
-    await compare({ query: "CAFÉ" }, ["c"]);
     await compare({ severity: "high", status: "open" }, ["c"]);
     await compare({ occurrenceHash: hash("sha256", "b"), status: "closed" }, [
       "b",
