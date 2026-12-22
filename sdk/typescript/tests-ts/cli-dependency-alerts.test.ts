@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -10,7 +9,7 @@ import { osvArchive } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test("dependency help lists the alerts subcommand", async () => {
-  const { runCli, stdout, stderr } = createCliTest(main);
+  const { runCli, stdout, stderr } = createCliTest();
   expect(
     await runCli(["dependency", "--help"], dependencies()),
     stderr.text(),
@@ -39,7 +38,7 @@ test("dependency alerts exports locked releases without inference or source gran
       ],
     });
   };
-  const { runCli, stdout, stderr } = createCliTest(main);
+  const { runCli, stdout, stderr } = createCliTest();
   expect(
     await runCli(["dependency", "alerts", "repo"], deps),
     stderr.text(),
@@ -64,7 +63,7 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
   await using tmp = await scopedTemporaryDirectory("no-dependencies-");
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.requestLeadData = throwing("Unexpected OSV request");
-  const { runCli, stdout, stderr } = createCliTest(main);
+  const { runCli, stdout, stderr } = createCliTest();
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
 });
@@ -79,7 +78,7 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
   });
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.requestLeadData = async () => new Response(null, { status: 503 });
-  const { runCli, stdout, stderr } = createCliTest(main);
+  const { runCli, stdout, stderr } = createCliTest();
   expect(await runCli(["dependency", "alerts"], deps)).toBe(2);
   expect(stdout.text()).toBe("");
   expect(stderr.text()).toContain("OSV advisories for npm (HTTP 503)");

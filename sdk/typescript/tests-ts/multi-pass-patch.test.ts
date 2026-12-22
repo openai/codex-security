@@ -20,7 +20,7 @@ import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import type { LinearClientFactory } from "../src/linear.js";
 import type { JsonObject } from "../src/config.js";
-import { main, runCodexSkillCommand } from "../src/cli.js";
+import { runCodexSkillCommand } from "../src/cli.js";
 import { patchGitCommand as runRepositoryCommand } from "./support/patch-remote.js";
 import {
   capture,
@@ -29,10 +29,9 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch test ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch test ");
 type TestDependencies = ReturnType<typeof dependencies>;
 type Run = TestDependencies["runCodex"];
 
@@ -42,7 +41,7 @@ const parallel = [finding, "--candidates", "2"];
 const checkExisting = [finding, "--candidates", "1", "--allow-no-patch"];
 
 async function fixture({ automaticModel = false } = {}) {
-  const root = await fixtures.temporaryDirectory();
+  const root = await temporaryDirectory();
   const repository = join(root, "source");
   const environment = {
     ...exportEnvironment(),
@@ -93,7 +92,7 @@ async function fixture({ automaticModel = false } = {}) {
   async function cli(
     args: string[] = [finding],
     injected: Partial<TestDependencies> = {},
-    { runCli, stdout, stderr } = createCliTest(main),
+    { runCli, stdout, stderr } = createCliTest(),
   ) {
     const flags = args.includes("--resume-pr")
       ? []
@@ -199,7 +198,7 @@ test("a TTY shows partial review progress before judgment and restores the curso
     }
     return message;
   };
-  const io = createCliTest(main, { stderr: true });
+  const io = createCliTest({ stderr: true });
   const timers = new Map<NodeJS.Timeout, () => void>();
   let now = 0;
   const { exitCode, result, stderr } = await f.cli(
@@ -1011,7 +1010,7 @@ test("the earlier winner is applied at its reassessed score", async () => {
   const { result, exitCode, stderr } = await f.cli(
     [...serial, "--max-rounds", "2"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
-    createCliTest(main, { stderr: true }),
+    createCliTest({ stderr: true }),
   );
   expect(exitCode, stderr).toBe(0);
   expect(result.patches[0]).toMatchObject({
@@ -1184,7 +1183,7 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
     {
       runCodex: interrupted,
     },
-    createCliTest(main, { stderr: true }),
+    createCliTest({ stderr: true }),
   );
   expect(stderr).not.toMatch(/✓ \w+ review/u);
   expect(stderr.lastIndexOf("\u001B[?25h")).toBeGreaterThan(
@@ -1546,7 +1545,7 @@ test("multi-pass preserves a leading U+FEFF in the first new path", async () => 
 
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
-  const outside = await fixtures.temporaryDirectory();
+  const outside = await temporaryDirectory();
   const ignore = join(repository, ".gitignore");
   await writeFile(ignore, "generated\n");
   git(repository, "add", ".gitignore");

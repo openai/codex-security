@@ -1,5 +1,6 @@
 import * as childProcess from "node:child_process";
 import * as filesystem from "node:fs/promises";
+import { writeCompactJson } from "./support/json.js";
 import {
   cp,
   mkdir,
@@ -328,19 +329,19 @@ describe("offline artifact export", () => {
     const manifest = JSON.parse(original);
     const output = new PassThrough();
     manifest.scan.target.snapshotDigest += "\n";
-    await writeFile(path, JSON.stringify(manifest));
+    await writeCompactJson(path, manifest);
     await expect(
       runArtifactExport(projection(dir, "csv"), output),
     ).rejects.toThrow("snapshotDigest");
     manifest.scan.target.snapshotDigest =
       manifest.scan.target.snapshotDigest.trimEnd();
     manifest.scan.artifacts = {};
-    await writeFile(path, JSON.stringify(manifest));
+    await writeCompactJson(path, manifest);
     await expect(
       runArtifactExport(projection(dir, "csv"), output),
     ).rejects.toThrow("artifacts");
     manifest.scan.artifacts = [];
-    await writeFile(path, JSON.stringify(manifest));
+    await writeCompactJson(path, manifest);
     for (const format of formats) {
       const purpose =
         format === "sarif"
@@ -637,7 +638,7 @@ describe("offline artifact export", () => {
       manifest.scan.status = "interrupted";
       manifest.scan.startedAt = "2026-05-31t17:30:00-00:30";
       manifest.scan.completedAt = "2026-05-31t18:09:00.123456789z";
-      await writeFile(manifestPath, JSON.stringify(manifest));
+      await writeCompactJson(manifestPath, manifest);
       await writeFile(join(scanDir, "threatmodel.md"), "stale projection");
       await rm(join(scanDir, "report.md"), { force: true });
       const args = { scanDir, ...markdown };
@@ -687,7 +688,7 @@ describe("offline artifact export", () => {
       if (field === "snapshotDigest")
         manifest.scan.target.snapshotDigest += "\n";
       else manifest.scan.startedAt = "2026-05-31T18:00:00+00:60";
-      await writeFile(path, JSON.stringify(manifest));
+      await writeCompactJson(path, manifest);
       const stdout = new PassThrough();
       await expect(
         runArtifactExport({ scanDir, ...markdown }, stdout),
@@ -701,26 +702,20 @@ describe("offline artifact export", () => {
     const print = () => runArtifactExport({ scanDir: root, ...markdown });
     await writeFile(join(root, "threat_model.md"), "# Legacy\r\n");
     expect(await print()).toBe("# Legacy\r\n");
-    await writeFile(
-      join(root, "policy-draft.json"),
-      JSON.stringify({
-        documentType: "codex-security.policy-draft",
-        threatModel: { format: "markdown", content: "# Policy" },
-      }),
-    );
+    await writeCompactJson(join(root, "policy-draft.json"), {
+      documentType: "codex-security.policy-draft",
+      threatModel: { format: "markdown", content: "# Policy" },
+    });
     expect(await print()).toStartWith("# Policy");
-    await writeFile(
-      join(root, "scan-manifest.json"),
-      JSON.stringify({
-        scan: {
-          status: "completed",
-          sealedAt: "legacy timestamp",
-          artifacts: [],
-          path: "\udcff",
-          threatModel: { format: "markdown", content: "# Draft" },
-        },
-      }),
-    );
+    await writeCompactJson(join(root, "scan-manifest.json"), {
+      scan: {
+        status: "completed",
+        sealedAt: "legacy timestamp",
+        artifacts: [],
+        path: "\udcff",
+        threatModel: { format: "markdown", content: "# Draft" },
+      },
+    });
     expect(await print()).toStartWith("# Draft");
   });
 
@@ -746,22 +741,16 @@ describe("offline artifact export", () => {
         await reseal(scanDir, manifest);
         await writeFile(join(scanDir, "threatmodel.md"), "unindexed, stale");
       } else if (kind === "draft") {
-        await writeFile(
-          manifestPath,
-          JSON.stringify({
-            scan: { threatModel, status: "completed", oldPath: "\udcff" },
-          }),
-        );
+        await writeCompactJson(manifestPath, {
+          scan: { threatModel, status: "completed", oldPath: "\udcff" },
+        });
       } else if (kind === "policy") {
-        await writeFile(
-          join(scanDir, "policy-draft.json"),
-          JSON.stringify({
-            documentType: "codex-security.policy-draft",
-            scope: "svc",
-            status: "pending",
-            threatModel,
-          }),
-        );
+        await writeCompactJson(join(scanDir, "policy-draft.json"), {
+          documentType: "codex-security.policy-draft",
+          scope: "svc",
+          status: "pending",
+          threatModel,
+        });
       }
       const args = { scanDir, ...markdown };
       const reference = join(root, "reference.md");
@@ -818,7 +807,7 @@ describe("offline artifact export", () => {
       displayName: "example.com/repo_name",
     });
     draft.scan.threatModel = { summary: "Service boundaries." };
-    await writeFile(path, JSON.stringify(draft));
+    await writeCompactJson(path, draft);
     const options = { pluginRoot: PLUGIN_ROOT };
     await writeThreatModel(directory);
     const { manifest } = await loadContract(directory, options);
@@ -848,11 +837,11 @@ describe("offline artifact export", () => {
       status: "completed",
       threatModel: { format: "markdown", content: "# Original model\n" },
     };
-    await writeFile(join(root, "policy-draft.json"), JSON.stringify(manifest));
+    await writeCompactJson(join(root, "policy-draft.json"), manifest);
     await writeThreatModel(root);
     expect(await readThreatModelPath(root)).toBe(modelPath);
     manifest.threatModel.content = "# Updated model\n";
-    await writeFile(join(root, "policy-draft.json"), JSON.stringify(manifest));
+    await writeCompactJson(join(root, "policy-draft.json"), manifest);
     expect(await readThreatModelPath(root)).toBeNull();
     expect(await readFile(modelPath, "utf8")).toContain("Original model");
     await writeThreatModel(root);
@@ -879,7 +868,7 @@ describe("offline artifact export", () => {
         summary: "https://example.com/a_b/_next",
       },
     };
-    await writeFile(path, JSON.stringify(draft));
+    await writeCompactJson(path, draft);
     const options = { pluginRoot: PLUGIN_ROOT };
     await writeThreatModel(directory);
     const { manifest } = await loadContract(directory, options);

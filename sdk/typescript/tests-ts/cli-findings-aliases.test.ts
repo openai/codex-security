@@ -9,7 +9,6 @@ import {
 } from "node:fs/promises";
 import { delimiter, join, relative } from "node:path";
 import { expect, test } from "bun:test";
-import { main } from "../src/cli.js";
 import { createCliTest } from "./support/cli-run.js";
 import { dependencies, mustNotInitializeCodex } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -29,7 +28,7 @@ function saveAliases(
 ) {
   const onWorkbench = seedAliasFindings(state, repository, alias, stale);
   return async (command: string[], requested: string, error?: string) => {
-    const cli = createCliTest(main);
+    const cli = createCliTest();
     const deps = dependencies({ onWorkbench, currentDirectory: requested });
     deps.createSecurity = mustNotInitializeCodex;
     const status = await cli.runCli([...command, "--json"], deps);

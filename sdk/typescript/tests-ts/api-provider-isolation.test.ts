@@ -20,9 +20,8 @@ import {
   type CodexSecurityConfig,
   type JsonObject,
 } from "../src/config.js";
-import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -1518,8 +1517,8 @@ test.each([
     expect(recipe).not.toContain("synthetic-assignment");
     expect(recipe).not.toContain("log_user_prompt");
     expect(recipe).not.toContain("synthetic-workspace");
-    const { runCli, stderr, stdout } = createCliTest(main);
-    const status = await runCli(
+    const { stdout } = await expectCliExit(
+      2,
       ["scans", command, registration!["scanId"] as string, "--json"],
       {
         ...dependencies({
@@ -1536,10 +1535,7 @@ test.each([
         },
       },
     );
-    expect(status, stderr.text()).toBe(2);
-    expect(JSON.parse(stdout.text()).message).toContain(
-      "worker snapshot ready",
-    );
+    expect(JSON.parse(stdout).message).toContain("worker snapshot ready");
     expect(environment.TENZAI_SERVICE_ACCOUNT_TOKEN).toBe(
       "synthetic-tenzai-token",
     );

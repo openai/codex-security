@@ -3,7 +3,6 @@ import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { parse as parseYaml } from "yaml";
-import { main } from "../src/cli.js";
 import { loadContract } from "../src/index.js";
 import {
   FakeSignals,
@@ -12,7 +11,6 @@ import {
   savedRecipe,
 } from "./cli-fixtures.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { captureCli } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -267,11 +265,12 @@ test.each([
 ])(
   "documents failure codes in the %j output schema",
   async (command, codes) => {
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run([...command, "--schema", "--json"], dependencies()),
-    ).toBe(0);
-    const schema = JSON.parse(stdout.text());
+    const { stdout } = await expectCliExit(
+      0,
+      [...command, "--schema", "--json"],
+      dependencies(),
+    );
+    const schema = JSON.parse(stdout);
     const failure = schema.output.anyOf.find(
       (variant: { properties?: { status?: { const?: string } } }) =>
         variant.properties?.status?.const === "failed",
@@ -323,23 +322,21 @@ test("applies token controls to the complete failure despite a success-only filt
 });
 
 test("filters a successful saved scan to the requested fields", async () => {
-  const stdout = captureCli(main, "stdout");
   const result = fakeResult(["high"]);
   const deps = dependencies({ result, onWorkbench: savedLaunch });
-  expect(
-    await stdout.run(
-      [
-        "scans",
-        "resume",
-        "saved",
-        "--json",
-        "--filter-output",
-        "manifest,findings",
-      ],
-      deps,
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toEqual({
+  const { stdout } = await expectCliExit(
+    0,
+    [
+      "scans",
+      "resume",
+      "saved",
+      "--json",
+      "--filter-output",
+      "manifest,findings",
+    ],
+    deps,
+  );
+  expect(JSON.parse(stdout)).toEqual({
     manifest: result.manifest,
     findings: result.findings,
   });

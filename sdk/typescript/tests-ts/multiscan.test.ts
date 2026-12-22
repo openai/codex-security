@@ -2,6 +2,7 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { DiffTarget } from "../src/targets.js";
 import type { ScanResult } from "../src/result.js";
 import { loadContract } from "../src/contract.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   lstat,
   appendFile,
@@ -14,12 +15,10 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { createCliTest, captureCli } from "./support/cli-run.js";
 import * as filesystem from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { workflowDigest } from "../src/finding-workflow.js";
-import { main } from "../src/cli.js";
 import { ScanCostLimitExceededError } from "../src/errors.js";
 import { runMultiscan } from "../src/multiscan.js";
 import { OperationTelemetry } from "../src/operation-telemetry.js";
@@ -337,22 +336,20 @@ second,${source.path},${source.revision}
         "--json",
       ];
       if (recover) {
-        const initial = createCliTest(main);
-        expect(
-          await initial.runCli(
-            args,
-            dependencies({
-              currentDirectory: paths.root,
-              onTurn: () => {
-                throw new Error("Initial failure");
-              },
-            }),
-          ),
-        ).toBe(2);
-        expect(JSON.parse(initial.stdout.text())).toMatchObject({ failed: 2 });
+        const initial = await expectCliExit(
+          2,
+          args,
+          dependencies({
+            currentDirectory: paths.root,
+            onTurn: () => {
+              throw new Error("Initial failure");
+            },
+          }),
+        );
+        expect(JSON.parse(initial.stdout)).toMatchObject({ failed: 2 });
       }
-      const { runCli, stderr, stdout } = createCliTest(main);
-      const code = await runCli(
+      const { stderr, stdout } = await expectCliExit(
+        2,
         recover ? [...args, "--recover"] : args,
         dependencies({
           currentDirectory: paths.root,
@@ -368,17 +365,16 @@ second,${source.path},${source.revision}
           }),
         }),
       );
-      expect(code).toBe(2);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         completed: 1,
         failed: 0,
         deferred: 1,
       });
-      expect(stderr.text()).toContain("$3.00");
-      expect(stderr.text()).toContain("Model-based finding matching");
-      expect(stderr.text()).toContain("cannot be matched later by scan ID");
-      expect(stderr.text()).toContain("Use --recover");
-      expect(stderr.text()).toContain("without --recover");
+      expect(stderr).toContain("$3.00");
+      expect(stderr).toContain("Model-based finding matching");
+      expect(stderr).toContain("cannot be matched later by scan ID");
+      expect(stderr).toContain("Use --recover");
+      expect(stderr).toContain("without --recover");
       const receipts = await results(join(paths.output, "results.jsonl"));
       expect(receipts.filter((row) => row["id"] === "deep")).toHaveLength(
         recover ? 1 : 0,
@@ -959,63 +955,56 @@ second,${source.path},${source.revision}
       "--json",
     ];
     for (const skipped of [0, 2]) {
-      const { runCli, stdout, stderr } = createCliTest(main);
-      expect(
-        await runCli(args, {
-          ...deps,
-          createSecurity: (config) => ({
-            ...deps.createSecurity(config),
-            run: setup.createSecurity(config).run,
-          }),
+      const { stdout, stderr } = await expectCliExit(0, args, {
+        ...deps,
+        createSecurity: (config) => ({
+          ...deps.createSecurity(config),
+          run: setup.createSecurity(config).run,
         }),
-      ).toBe(0);
-      const summary = JSON.parse(stdout.text());
+      });
+      const summary = JSON.parse(stdout);
       expect(summary).toMatchObject({ completed: 2, failed: 0, skipped });
       expect(await results(summary.resultsPath)).toMatchObject([
         { id: "standard", deferredCount: 0 },
         { id: "deep", deferredCount: 2 },
       ]);
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(
         "deep completed (attempt 1, 2 review items deferred)",
       );
-      expect(stderr.text()).not.toContain("0 review items deferred");
+      expect(stderr).not.toContain("0 review items deferred");
       expect(run).toHaveBeenCalledTimes(2);
     }
   });
 
   test("forwards a bulk CLI cost limit and rejects zero", async () => {
     const { paths } = await repositoryFixture("sample");
-    const { runCli } = createCliTest(main);
 
     let scanOptions: unknown;
 
-    expect(
-      await runCli(
-        [
-          "bulk-scan",
-          "repositories.csv",
-          "--output-dir",
-          "results",
-          "--max-cost",
-          "12.5",
-          "--json",
-        ],
-        dependencies({
-          currentDirectory: paths.root,
-          onTurn: (_repository, options) => (scanOptions = options),
-        }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      [
+        "bulk-scan",
+        "repositories.csv",
+        "--output-dir",
+        "results",
+        "--max-cost",
+        "12.5",
+        "--json",
+      ],
+      dependencies({
+        currentDirectory: paths.root,
+        onTurn: (_repository, options) => (scanOptions = options),
+      }),
+    );
     expect(scanOptions).toMatchObject({ maxCostUsd: 12.5 });
 
-    const invalid = captureCli(main, "stderr");
-    expect(
-      await invalid.run(
-        ["bulk-scan", "--max-cost=0"],
-        dependencies({ currentDirectory: paths.root }),
-      ),
-    ).toBe(2);
-    expect(invalid.text()).toContain("expected number to be >0");
+    const { stderr: invalid } = await expectCliExit(
+      2,
+      ["bulk-scan", "--max-cost=0"],
+      dependencies({ currentDirectory: paths.root }),
+    );
+    expect(invalid).toContain("expected number to be >0");
   });
 
   test("records and replays warnings while tolerating synchronous and asynchronous observer errors", async () => {

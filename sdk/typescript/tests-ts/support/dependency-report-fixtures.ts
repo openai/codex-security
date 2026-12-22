@@ -1,9 +1,8 @@
 import { prepareDependencyReport } from "../../src/validation/report/model.js";
 import { summarizeDependencyReport } from "../../src/validation/report/text.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { main } from "../../src/cli.js";
 import { dependencies } from "../cli-fixtures.js";
-import { createCliTest } from "./cli-run.js";
+import { expectCliExit } from "./cli-expect.js";
 import type { OnCodex } from "../cli-fixtures.js";
 import { expect } from "bun:test";
 import {
@@ -326,18 +325,15 @@ export async function submitDependencyAnswer(
 }
 
 export async function checkReportSchema(report: unknown) {
-  const { stdout, stderr, runCli } = createCliTest(main);
-  expect(
-    await runCli(
-      ["exploitability", "check", "--schema", "--json"],
-      dependencies(),
-    ),
-    stderr.text(),
-  ).toBe(0);
+  const { stdout } = await expectCliExit(
+    0,
+    ["exploitability", "check", "--schema", "--json"],
+    dependencies(),
+  );
   const validate = new Ajv2020({
     strict: false,
     validateFormats: false,
-  }).compile(JSON.parse(stdout.text()).output);
+  }).compile(JSON.parse(stdout).output);
   expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
 }
 

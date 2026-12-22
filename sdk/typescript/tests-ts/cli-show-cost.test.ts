@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { main } from "../src/cli.js";
 import {
   ScanResult,
   type ScanOptions,
@@ -11,7 +10,8 @@ import {
   fakeSecurity,
   savedRecipe,
 } from "./cli-fixtures.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 
 const result = fakeResult([], "complete", {
   input_tokens: 1250,
@@ -25,24 +25,21 @@ test.each([false, true])("scan cost visibility with TTY %p", async (tty) => {
     ["--show-cost"],
     ["--show-cost=false", "--max-cost", "20"],
   ]) {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: tty });
-
-    expect(
-      await runCli(
-        ["scan", ".", ...costFlags, ...(tty ? [] : ["--json"])],
-        dependencies({
-          result,
-          costUpdates: [result.cost!],
-        }),
-      ),
-    ).toBe(0);
-    const text = stderr.text();
+    const { stdout, stderr: text } = await expectCliExit(
+      0,
+      ["scan", ".", ...costFlags, ...(tty ? [] : ["--json"])],
+      dependencies({
+        result,
+        reportCost: true,
+      }),
+      { stderr: tty },
+    );
     const showCost = costFlags.length > 0;
     expect(text.includes("COST")).toBe(showCost);
     expect(text).toContain("1,280 total");
     const progress = text.split("REPORT")[0]!;
     expect(progress.includes("$0.00625")).toBe(showCost);
-    if (!tty) expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+    if (!tty) expect(JSON.parse(stdout)).toEqual(result.toJSON());
   }
 });
 
@@ -54,25 +51,23 @@ test.each(["resume", "rerun"])(
       [["--show-cost"], undefined, true],
       [[], 20, true],
     ] as const) {
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["scans", command, "scan-original", ...flags],
-          dependencies({
-            result,
-            costUpdates: [result.cost!],
-            onWorkbench: () => ({
-              ...savedRecipe(),
-              scanDir: "/tmp/scan",
-              recipe: {
-                ...savedRecipe().recipe,
-                ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
-              },
-            }),
+      const { stderr } = await expectCliExit(
+        0,
+        ["scans", command, "scan-original", ...flags],
+        dependencies({
+          result,
+          reportCost: true,
+          onWorkbench: () => ({
+            ...savedRecipe(),
+            scanDir: "/tmp/scan",
+            recipe: {
+              ...savedRecipe().recipe,
+              ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+            },
           }),
-        ),
-      ).toBe(0);
-      expect(stderr.text().includes("$0.00625")).toBe(showCost);
+        }),
+      );
+      expect(stderr.includes("$0.00625")).toBe(showCost);
     }
   },
 );
@@ -80,15 +75,13 @@ test.each(["resume", "rerun"])(
 test.each([false, true])(
   "missing pricing follows cost visibility: %j",
   async (showCost) => {
-    const stderr = captureCli(main, "stderr");
+    const { stderr } = await expectCliExit(
+      0,
+      ["scan", ...(showCost ? ["--show-cost"] : [])],
+      dependencies(),
+    );
     expect(
-      await stderr.run(
-        ["scan", ...(showCost ? ["--show-cost"] : [])],
-        dependencies(),
-      ),
-    ).toBe(0);
-    expect(
-      stderr.text().includes("unavailable (model pricing or usage missing)"),
+      stderr.includes("unavailable (model pricing or usage missing)"),
     ).toBe(showCost);
   },
 );
@@ -115,15 +108,12 @@ test.each([
       cache_write_input_tokens: writes,
       cache_write_input_tokens_reported: reported,
     });
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scan", "--verbose"],
-        dependencies({ result: scan, costUpdates: [scan.cost!] }),
-      ),
-    ).toBe(0);
+    const { stderr } = await expectCliExit(
+      0,
+      ["scan", "--verbose"],
+      dependencies({ result: scan, reportCost: true }),
+    );
     const update = stderr
-      .text()
       .split("\n")
       .find((line) => line.includes("debug: cost.updated "));
     expect(update).toContain(`cache_write_input_tokens=${writes} `);
@@ -133,7 +123,7 @@ test.each([
 );
 
 test("headless scan reports account limits independently of token receipts", async () => {
-  const { stdout, stderr, runCli } = createCliTest(main);
+  const { stdout, stderr, runCli } = createCliTest();
   const deps = dependencies();
   deps.createSecurity = () =>
     fakeSecurity(async (_repository, options = {}) => {
@@ -199,7 +189,7 @@ async function runProgress(
   finalResult = result,
   flags: readonly string[] = ["--show-cost"],
 ) {
-  const { stderr, runCli } = createCliTest(main);
+  const { stderr, runCli } = createCliTest();
   const deps = dependencies();
   deps.createSecurity = () =>
     fakeSecurity(async (_repository, options = {}) => {

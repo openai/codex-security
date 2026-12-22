@@ -8,7 +8,7 @@ import {
   workbenchCommand,
 } from "./support/workbench-command.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { jsonLines } from "./support/json.js";
+import { writeCompactJson, jsonLines } from "./support/json.js";
 import { execFile, spawnSync } from "node:child_process";
 import * as childProcess from "node:child_process";
 import { once } from "node:events";
@@ -213,10 +213,10 @@ function acquireCredentialHomeLockWithTimeout(home: string) {
 async function plugin(root: string, version = "1.2.3"): Promise<string> {
   const path = join(root, "plugin");
   await mkdir(join(path, ".codex-plugin"), { recursive: true });
-  await writeFile(
-    join(path, ".codex-plugin", "plugin.json"),
-    JSON.stringify({ name: "codex-security", version }),
-  );
+  await writeCompactJson(join(path, ".codex-plugin", "plugin.json"), {
+    name: "codex-security",
+    version,
+  });
   await mkdir(join(path, "scripts"));
   await writeFile(join(path, "scripts", "helper.mjs"), "console.log('ok')\n");
   return path;
@@ -351,16 +351,14 @@ describe("plugin runtime preparation", () => {
     const cause = new PluginBootstrapError(
       "Plugin projection failed for a local network directory.",
     );
-    const copy = spyOn(fsPromises, "cp").mockRejectedValue(cause);
-    try {
+    {
+      using _copy = spyOn(fsPromises, "cp").mockRejectedValue(cause);
       const result = bootstrapPlugin(home, selected, options);
       await expect(result).rejects.toBeInstanceOf(LocalPluginBootstrapError);
       await expect(result).rejects.toMatchObject({
         message: cause.message,
         cause,
       });
-    } finally {
-      copy.mockRestore();
     }
     expect(installerCalls).toBe(0);
 
@@ -413,7 +411,7 @@ describe("plugin runtime preparation", () => {
           },
         },
       };
-      await writeFile(join(selected, ".mcp.json"), JSON.stringify(mcp));
+      await writeCompactJson(join(selected, ".mcp.json"), mcp);
       for (const launcher of [
         "launch_codex_security_mcp",
         "launch_codex_security_mcp.cmd",
@@ -606,7 +604,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         "codex-security",
       );
       await mkdir(dirname(contract), { recursive: true });
-      await writeFile(contract, JSON.stringify({ shippedExact: [] }));
+      await writeCompactJson(contract, { shippedExact: [] });
       await writeFile(outside, "OUTSIDE_SECRET");
       await rm(helper);
       await symlink(outside, helper);
@@ -666,10 +664,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         const outside = join(root, "outside-manifest");
         await mkdir(dirname(manifest), { recursive: true });
         await mkdir(workspace);
-        await writeFile(
-          outside,
-          JSON.stringify({ name: "codex-security", version: "1.2.3" }),
-        );
+        await writeCompactJson(outside, {
+          name: "codex-security",
+          version: "1.2.3",
+        });
         if (kind === "fifo") {
           expect(Bun.spawnSync(["mkfifo", manifest]).exitCode).toBe(0);
         } else {
@@ -688,14 +686,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     const workspace = join(root, "workspace");
     const source = await plugin(root);
     await mkdir(workspace);
-    await writeFile(
-      join(source, ".codex-plugin", "plugin.json"),
-      JSON.stringify({
-        name: "codex-security",
-        version: "1.2.3",
-        description: "x".repeat(1024 * 1024),
-      }),
-    );
+    await writeCompactJson(join(source, ".codex-plugin", "plugin.json"), {
+      name: "codex-security",
+      version: "1.2.3",
+      description: "x".repeat(1024 * 1024),
+    });
 
     expect(await resolvePluginPath(source, workspace)).toBe(
       await realpath(source),
@@ -1166,7 +1161,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const mcp = JSON.parse(
       await readFile(join(PLUGIN_ROOT, ".mcp.json"), "utf8"),
     );
-    await writeFile(join(selected, ".mcp.json"), JSON.stringify(mcp));
+    await writeCompactJson(join(selected, ".mcp.json"), mcp);
     for (const launcher of [name, name + ".cmd"]) {
       await copyFile(
         join(PLUGIN_ROOT, "scripts", launcher),
@@ -1203,7 +1198,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const server = mcp.mcpServers["codex-security"];
     server.args = ["literal ! % & diagnostic"];
     server.cwd = root;
-    await writeFile(join(selected, ".mcp.json"), JSON.stringify(mcp));
+    await writeCompactJson(join(selected, ".mcp.json"), mcp);
     await install();
     const installed = JSON.parse(
       await readFile(join(installedRoot, ".mcp.json"), "utf8"),
@@ -2275,14 +2270,11 @@ describe("runtime directories and plugin execution", () => {
     const manifest = join(pluginRoot, ".codex-plugin", "plugin.json");
     await mkdir(dirname(manifest));
     const declare = (workbenchCli?: number) =>
-      writeFile(
-        manifest,
-        JSON.stringify({
-          name: "codex-security",
-          version: BUNDLED_PLUGIN_VERSION,
-          codexSecurity: { workbenchCli },
-        }),
-      );
+      writeCompactJson(manifest, {
+        name: "codex-security",
+        version: BUNDLED_PLUGIN_VERSION,
+        codexSecurity: { workbenchCli },
+      });
     const helper = join(pluginRoot, "mcp", "helpers.mjs");
     const calls = join(pluginRoot, "calls");
     await mkdir(dirname(helper));

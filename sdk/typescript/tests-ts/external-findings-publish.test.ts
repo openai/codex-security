@@ -39,6 +39,7 @@ import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
+import { writeCompactJson } from "./support/json.js";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
@@ -94,6 +95,7 @@ import {
   importedAlert,
   importedAdvisory,
 } from "./support/github-import-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { normalizeTrivyFindings } from "../src/trivy-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
@@ -144,8 +146,7 @@ import {
 
 const exampleRepository = "https://github.com/example/project";
 const otherRepository = "https://github.com/example/other";
-const cleanups: (() => Promise<void>)[] = [];
-const fixture = createPublicationFixture(cleanups);
+const fixture = createPublicationFixture();
 
 function rejectCloudAccess(environment: NodeJS.ProcessEnv = {}) {
   const unexpected = mock(async () => {
@@ -159,9 +160,8 @@ async function runJson(
   deps: Parameters<typeof main>[3],
   exit = 0,
 ) {
-  const cli = createCliTest(main);
-  expect(await cli.runCli(args, deps), cli.stderr.text()).toBe(exit);
-  return JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(exit, args, deps);
+  return JSON.parse(cli.stdout);
 }
 
 function selectedRows(
@@ -450,7 +450,7 @@ test("stored Trivy and Guardian findings survive source deletion and independent
   const report = trivyReportWithManyLocations();
   const repeated = report.Results[1]!;
   const trivyFile = cloud.file;
-  await writeFile(trivyFile, JSON.stringify(report));
+  await writeCompactJson(trivyFile, report);
   const prepareTrivy = () =>
     prepareLocalExternalImport(
       trivyFile,
@@ -464,7 +464,7 @@ test("stored Trivy and Guardian findings survive source deletion and independent
     );
   expect((await (await prepareTrivy()).import()).counts.created).toBe(2);
   repeated.Vulnerabilities[0]!.Title = "Updated local evidence";
-  await writeFile(trivyFile, JSON.stringify(report));
+  await writeCompactJson(trivyFile, report);
   expect((await (await prepareTrivy()).import()).counts).toEqual({
     created: 0,
     updated: 1,
@@ -855,11 +855,12 @@ test("an entirely excluded report fails with all positions intact and a short di
     ),
   );
   await rm(f.environment.CODEX_HOME, { recursive: true });
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli([...f.command, "--dry-run", "--full-output"], f.cliDeps),
-  ).toBe(2);
-  const output = JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(
+    2,
+    [...f.command, "--dry-run", "--full-output"],
+    f.cliDeps,
+  );
+  const output = JSON.parse(cli.stdout);
   expect(output).toMatchObject({
     ok: false,
     error: { code: "IMPORT_FAILED" },
@@ -872,16 +873,17 @@ test("an entirely excluded report fails with all positions intact and a short di
     source_finding_id: "id-\x1b[2J499",
     reason: expect.any(String),
   });
-  expect(cli.stderr.text()).not.toContain("Item 500");
+  expect(cli.stderr).not.toContain("Item 500");
   expect(output.error.message).not.toContain("Item 500");
-  const terminal = createCliTest(main);
-  expect(
-    await terminal.runCli([...f.command.slice(0, -2), "--yes"], f.cliDeps),
-  ).toBe(2);
-  expect(terminal.stderr.text()).toContain("Excluded item 1:");
-  expect(terminal.stderr.text()).toContain("Showing 5 of 500 exclusions");
-  expect(terminal.stderr.text()).not.toContain("Excluded item 6:");
-  expect(terminal.stderr.text()).not.toContain("\x1b");
+  const terminal = await expectCliExit(
+    2,
+    [...f.command.slice(0, -2), "--yes"],
+    f.cliDeps,
+  );
+  expect(terminal.stderr).toContain("Excluded item 1:");
+  expect(terminal.stderr).toContain("Showing 5 of 500 exclusions");
+  expect(terminal.stderr).not.toContain("Excluded item 6:");
+  expect(terminal.stderr).not.toContain("\x1b");
   for (const full of [false, true]) {
     const filtered = await runJson(
       [
@@ -1457,7 +1459,7 @@ test("a GitLab mapping preserves Semgrep project case in the catalog and on retr
     repository: { url },
     severity: "high",
   });
-  const write = (input = report) => writeFile(f.file, JSON.stringify(input));
+  const write = (input = report) => writeCompactJson(f.file, input);
   await write();
   await f.loseResponse(await strict.prepareFile());
   await write({ ...report, sourceRepositoryUrl: alias });
@@ -1581,7 +1583,7 @@ test("Semgrep checks the explicit port on a native finding and the operator's ma
   await expect(
     f.prepareNormalized(normalizeSemgrepFindings(report, {}, "local")),
   ).rejects.toThrow(/repository/i);
-  await writeFile(f.file, JSON.stringify(selectedSemgrepReport(scmProject)));
+  await writeCompactJson(f.file, selectedSemgrepReport(scmProject));
   await expect(f.prepareFile(different)).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
   await f.loseResponse(await f.prepareFile(url));
@@ -2246,7 +2248,7 @@ test("a private Snyk GitHub project uses its authenticated catalog alias", async
 
   project.attributes.origin = "gitlab";
   report.projectJson = JSON.stringify(project);
-  await writeFile(f.file, JSON.stringify(report));
+  await writeCompactJson(f.file, report);
   await expect(f.prepareFile()).rejects.toThrow(/repository/i);
   expect(f.posts).toHaveLength(0);
 });
@@ -2314,14 +2316,11 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   expect(JSON.parse(await readFile(capture, "utf8"))).toEqual(source);
 
   const preview = command(capture, "--to", "cloud", "--dry-run");
-  const noRemotes = createCliTest(main);
-  expect(
-    await noRemotes.runCli(preview, {
-      ...deps,
-      currentDirectory: () => f.root,
-    }),
-  ).toBe(2);
-  expect(noRemotes.stderr.text()).toContain("--source-repository-url");
+  const noRemotes = await expectCliExit(2, preview, {
+    ...deps,
+    currentDirectory: () => f.root,
+  });
+  expect(noRemotes.stderr).toContain("--source-repository-url");
 
   const reviewed = await runJson(preview, deps);
   expect(reviewed.cloud.destination.url).toBe(repo);
@@ -2380,7 +2379,7 @@ test("Sonar replays the selected evidence locally and to Cloud without signing i
   const changed = structuredClone(source);
   changed.pages[0]!.issues[0]!.message += " (changed)";
   const changedPath = join(f.root, "changed.json");
-  await writeFile(changedPath, JSON.stringify(changed));
+  await writeCompactJson(changedPath, changed);
   const changedPreview = await runJson(command(changedPath, "--dry-run"), deps);
   await runJson(command(changedPreview.capture, "--yes"), deps);
   const fresh = await runJson(preview, deps);
@@ -2685,22 +2684,16 @@ test("Cloud previews the findings file selected through a directory link and par
     process.platform === "win32" ? "junction" : "dir",
   );
   const name = basename(f.file);
-  await writeFile(
-    join(f.root, "physical", name),
-    JSON.stringify([normalized("other")]),
-  );
+  await writeCompactJson(join(f.root, "physical", name), [normalized("other")]);
   const input = `link/../${name}`;
   const [expected] = JSON.parse(await readFile(`${f.root}/${input}`, "utf8"));
-  const cli = createCliTest(main);
   const args = [...f.command];
   args[2] = input;
-  expect(
-    await cli.runCli([...args, "--dry-run"], {
-      ...f.cliDeps,
-      currentDirectory: () => f.root,
-    }),
-  ).toBe(0);
-  expect(JSON.parse(cli.stdout.text()).findings).toMatchObject([
+  const cli = await expectCliExit(0, [...args, "--dry-run"], {
+    ...f.cliDeps,
+    currentDirectory: () => f.root,
+  });
+  expect(JSON.parse(cli.stdout).findings).toMatchObject([
     { source_finding_id: expected.source_finding_id },
   ]);
 });
@@ -3076,7 +3069,7 @@ test("Continuum reimports use the reviewed source revision, including after a lo
   expect(jobs).toMatchObject([{ source_checkpoint: "first" }]);
 
   report.issues[0]!.issue.summary = "Updated issue evidence";
-  await writeFile(f.file, JSON.stringify(report));
+  await writeCompactJson(f.file, report);
   const updated = await prepareFile();
   expect(updated.preview.resumed).toBe(false);
   expect(updated.preview.privateImport?.sourceCheckpoint).toBe("concurrent");
@@ -3096,7 +3089,7 @@ test("noninteractive Continuum approval requires the previewed revision and evid
     continuumRepository,
   );
   const invoke = (option: string) =>
-    createCliTest(main).runCli([...f.commandFor("continuum"), option], {
+    createCliTest().runCli([...f.commandFor("continuum"), option], {
       ...f.cliDeps,
       cloudFetch: deps.fetch,
     });
@@ -3294,7 +3287,7 @@ test.each(["Inspector", "Trivy"] as const)(
     await f.verifyReplay(await f.prepareFile());
 
     record.vendorSeverity = "MEDIUM";
-    await writeFile(f.file, JSON.stringify([record]));
+    await writeCompactJson(f.file, [record]);
     const updated = await f.prepareNormalized(await readVendorFindings(f.file));
     expect((await updated.publish()).counts.updated).toBe(1);
     expect(f.reports.get(record.id)?.evidence.source_data).toEqual(record);
@@ -3633,7 +3626,7 @@ test("interactive publication summarizes the input and confirms exclusions befor
     source_data: { detail: "Original vendor detail" },
   });
   const f = await fixture([normalized("unsupported", "unsupported"), selected]);
-  const cli = createCliTest(main);
+  const cli = createCliTest();
   const confirm = mock(async (question: string, defaultValue: boolean) => {
     expect(question).toBe("Publish this finding and skip 1 excluded record?");
     expect(defaultValue).toBe(false);
@@ -3816,7 +3809,7 @@ test.each(["receipt", "readback"] as const)(
     await using active = await pauseAtPublication(f, stage);
     const path = await f.pendingPath();
     const before = await readFile(path, "utf8");
-    const cli = createCliTest(main);
+    const cli = createCliTest();
     const { result: exit } = await startWaiting(() =>
       cli.runCli([...f.command, "--yes"], f.cliDeps),
     );
@@ -3992,9 +3985,9 @@ test("an older pending receipt can resume after newer evidence without rolling i
   const f = await fixture();
   await f.loseResponse(await f.prepareFile());
   const original = f.posts[0];
-  await writeFile(f.file, JSON.stringify([normalized("vendor-1", "critical")]));
+  await writeCompactJson(f.file, [normalized("vendor-1", "critical")]);
   expect((await (await f.prepareFile()).publish()).counts.updated).toBe(1);
-  await writeFile(f.file, JSON.stringify([normalized()]));
+  await writeCompactJson(f.file, [normalized()]);
   const replay = await (await f.prepareFile()).publish();
   expect(f.posts.at(-1)).toBe(original);
   expect(replay.receipts[0]!.results[0]!.version).toBe(1);
@@ -4008,7 +4001,7 @@ test.each(["environment-example", "replacement-environment", null])(
   "repository reset retires a pending request with environment %p",
   async (environmentId) => {
     const f = await fixture();
-    f.state.throttle = true;
+    f.state.postBudget = 0;
     await expect((await f.prepareFile()).publish()).rejects.toThrow(
       "Retry-After: 1",
     );
@@ -4022,7 +4015,7 @@ test.each(["environment-example", "replacement-environment", null])(
       );
       f.state.environmentId = "replacement-environment";
     }
-    f.state.throttle = false;
+    f.state.postBudget = Infinity;
     const fresh = await f.prepareFile();
     expect(fresh.preview.resumed).toBe(false);
     expect(fresh.preview.requests[0]!.repository).toMatchObject({
@@ -4162,7 +4155,7 @@ test("a pending receipt must match its request and counts before readback resume
     await expect((await f.prepareFile()).publish()).rejects.toThrow(message);
     expect(await readFile(file, "utf8")).toBe(invalid);
   }
-  await writeFile(file, JSON.stringify(saved));
+  await writeCompactJson(file, saved);
   const result = await (await f.prepareFile()).publish();
   expect(result.receipts).toEqual([receipt]);
   expect(f.posts).toHaveLength(1);
@@ -4217,10 +4210,7 @@ test("a held retry returns its completed result until it is replaced or removed,
   const staged = await readFile(path, "utf8");
   const completedPath = path.replace(/\.pending\.json$/, ".result.json");
   const savedResult = await readFile(completedPath, "utf8");
-  await writeFile(
-    completedPath,
-    JSON.stringify({ ...completed, verified: "101" }),
-  );
+  await writeCompactJson(completedPath, { ...completed, verified: "101" });
   expect((await publicationFailure(held)).result.status).toBe("interrupted");
   await writeFile(completedPath, savedResult);
   expect(await held.publish()).toEqual(completed);
@@ -4410,14 +4400,11 @@ test("mixed environments preserve input order and are shown before confirmation"
   const f = await fixture([normalized("existing-a"), normalized("existing-c")]);
   await (await f.prepareFile()).publish();
   f.state.environmentId = "replacement-environment";
-  await writeFile(
-    f.file,
-    JSON.stringify([
-      normalized("existing-a", "critical"),
-      normalized("new-b"),
-      normalized("existing-c", "critical"),
-    ]),
-  );
+  await writeCompactJson(f.file, [
+    normalized("existing-a", "critical"),
+    normalized("new-b"),
+    normalized("existing-c", "critical"),
+  ]);
   const prepared = await f.prepareFile();
   expect(
     prepared.preview.requests.flatMap(({ items, repository }) =>
@@ -4432,11 +4419,11 @@ test("mixed environments preserve input order and are shown before confirmation"
     ["new-b", 0, "replacement-environment"],
     ["existing-c", 1, "environment-example"],
   ]);
-  f.state.throttle = true;
+  f.state.postBudget = 0;
   await expect(prepared.publish()).rejects.toThrow("Retry-After");
-  f.state.throttle = false;
+  f.state.postBudget = Infinity;
   f.state.environmentId = "changed-default";
-  const cli = createCliTest(main);
+  const cli = createCliTest();
   expect(
     await cli.runCli(f.command, {
       ...f.cliDeps,
@@ -4469,14 +4456,14 @@ test("existing source updates do not need a newly discovered default environment
   const f = await fixture();
   await (await f.prepareFile()).publish();
   f.state.environmentId = null;
-  await writeFile(f.file, JSON.stringify([normalized("vendor-1", "critical")]));
+  await writeCompactJson(f.file, [normalized("vendor-1", "critical")]);
   const prepared = await f.prepareFile();
   expect(prepared.preview.requests[0]!.repository.environment_id).toBe(
     "environment-example",
   );
   expect((await prepared.publish()).counts.updated).toBe(1);
   const posts = f.posts.length;
-  await writeFile(f.file, JSON.stringify([normalized("new-vendor")]));
+  await writeCompactJson(f.file, [normalized("new-vendor")]);
   await expect(f.prepareFile()).rejects.toThrow(
     "Configure an authorized Cloud environment",
   );
@@ -4655,7 +4642,7 @@ test("Cloud row failures produce partial results with or without local exclusion
     ...expected,
     excluded: [{ position: 1 }],
   });
-  await writeFile(f.file, JSON.stringify([row]));
+  await writeCompactJson(f.file, [row]);
   expect(await submit()).toMatchObject({ ...expected, excluded: [] });
   const filtered = await runJson(
     [...f.command, "--yes", "--filter-output=counts"],
@@ -4746,11 +4733,11 @@ test("readback retry preserves acknowledged findings and scanner diagnostics", a
   (result.report!["errors"] as unknown[]).pop();
   const changed = structuredClone(input);
   changed.errors[0]!.message = "A different scanner diagnostic";
-  await writeFile(f.file, JSON.stringify(changed));
+  await writeCompactJson(f.file, changed);
   const different = await f.prepareFile(settings);
   expect(different.preview.resumed).toBe(false);
   expect(different.preview.report?.["errors"]).toEqual(changed.errors);
-  await writeFile(f.file, JSON.stringify(input));
+  await writeCompactJson(f.file, input);
   const retried = await f.verifyAcknowledged(await f.prepareFile(settings));
   expect(retried.report?.["errors"]).toEqual(input.errors);
 });
@@ -4903,17 +4890,15 @@ test("a separate Cloud app URL follows the resolved repository without changing 
     ),
   ).toBe(true);
 
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      f.command
-        .filter((value) => !["--format", "json"].includes(value))
-        .concat("--yes"),
-      { ...f.cliDeps, environment },
-    ),
-  ).toBe(1);
-  expect(cli.stdout.text()).toMatch(/Excluded item 2 \(excluded\): .*severity/);
-  expect(cli.stdout.text()).toContain(`View Cloud repository: ${link}`);
+  const cli = await expectCliExit(
+    1,
+    f.command
+      .filter((value) => !["--format", "json"].includes(value))
+      .concat("--yes"),
+    { ...f.cliDeps, environment },
+  );
+  expect(cli.stdout).toMatch(/Excluded item 2 \(excluded\): .*severity/);
+  expect(cli.stdout).toContain(`View Cloud repository: ${link}`);
 });
 
 test("invalid Cloud endpoints fail before authentication", async () => {
@@ -5011,13 +4996,14 @@ test("human previews stay compact while JSON previews retain complete evidence",
     },
   }));
   const f = await fixture(records);
-  const human = createCliTest(main);
-  expect(
-    await human.runCli([...f.command.slice(0, -2), "--dry-run"], f.cliDeps),
-  ).toBe(0);
-  expect(human.stderr.text()).toContain("Showing 5 of 6 findings");
-  expect(human.stderr.text()).not.toContain("complete-vendor-evidence-");
-  expect(human.stdout.text()).not.toContain("request_id");
+  const human = await expectCliExit(
+    0,
+    [...f.command.slice(0, -2), "--dry-run"],
+    f.cliDeps,
+  );
+  expect(human.stderr).toContain("Showing 5 of 6 findings");
+  expect(human.stderr).not.toContain("complete-vendor-evidence-");
+  expect(human.stdout).not.toContain("request_id");
   const preview = await runJson(
     ["--json", ...f.command, "--dry-run", "--yes"],
     f.cliDeps,
@@ -5049,9 +5035,8 @@ test("publication requires an affirmative confirmation to write findings", async
     },
   });
   expect(declined.published).toBe(false);
-  const headless = createCliTest(main);
-  expect(await headless.runCli(f.command, f.cliDeps)).toBe(2);
-  expect(headless.stderr.text()).toContain("needs confirmation");
+  const headless = await expectCliExit(2, f.command, f.cliDeps);
+  expect(headless.stderr).toContain("needs confirmation");
   expect(f.posts).toHaveLength(0);
   expect(await readdir(join(f.root, "state")).catch(() => [])).toEqual([]);
 });
@@ -5163,14 +5148,16 @@ test("normalized SDK publication preserves caller evidence and exclusion account
 test("GitHub publication resumes a changed alert and creates a separate occurrence for another ref", async () => {
   const imported = importedAlert();
   const f = await hostedFixture("github", [imported]);
-  const cli = createCliTest(main, { stderr: true });
-  expect(
-    await cli.runCli([...f.commandFor("github"), "--yes"], f.cliDeps),
-  ).toBe(0);
-  expect(cli.stderr.text()).toContain("Preparing findings");
-  expect(cli.stderr.text()).toContain("Verifying source records: 1/1");
-  expect(cli.stderr.text()).not.toContain("Selected findings and evidence:");
-  expect(JSON.parse(cli.stdout.text())).toMatchObject({
+  const cli = await expectCliExit(
+    0,
+    [...f.commandFor("github"), "--yes"],
+    f.cliDeps,
+    { stderr: true },
+  );
+  expect(cli.stderr).toContain("Preparing findings");
+  expect(cli.stderr).toContain("Verifying source records: 1/1");
+  expect(cli.stderr).not.toContain("Selected findings and evidence:");
+  expect(JSON.parse(cli.stdout)).toMatchObject({
     counts: { created: 1 },
     verified: 1,
   });
@@ -5178,7 +5165,7 @@ test("GitHub publication resumes a changed alert and creates a separate occurren
   expect(repeated.preview.resumed).toBe(false);
   expect((await repeated.publish()).counts.unchanged).toBe(1);
   imported.alert.most_recent_instance.state = "fixed";
-  await writeFile(f.file, JSON.stringify([imported]));
+  await writeCompactJson(f.file, [imported]);
   const changed = await f.prepareFile();
   expect(changed.preview.requests[0]!.items[0]!.expected_version).toBe(1);
   await f.loseResponse(changed);
@@ -5195,7 +5182,7 @@ test("GitHub publication resumes a changed alert and creates a separate occurren
     evidence: { details: { source_status: "fixed" }, source_data: imported },
     assessment: { state: "not_assessed" },
   });
-  await writeFile(f.file, JSON.stringify([importedAlert("refs/heads/review")]));
+  await writeCompactJson(f.file, [importedAlert("refs/heads/review")]);
   const differentRef = await (await f.prepareFile()).publish();
   expect(differentRef.counts.created).toBe(1);
   expect(f.reports.size).toBe(2);
@@ -5259,7 +5246,7 @@ test("global GHSA publication retains unassessed applicability through repeat im
     ...imported,
     advisory: { ...imported.advisory, withdrawn_at: "2026-01-03T00:00:00Z" },
   };
-  await writeFile(f.file, JSON.stringify([withdrawn]));
+  await writeCompactJson(f.file, [withdrawn]);
   const result = await (await f.prepareFile(selected)).publish();
   expect(result.counts.updated).toBe(1);
   expect(result.verified).toBe(1);
@@ -5329,26 +5316,21 @@ test("normalized publication omits only new null fields to match canonical Cloud
   expect(sent.details).not.toHaveProperty("repository");
   expect(evidence.details.repository).toBeNull();
 
-  await writeFile(
-    f.file,
-    JSON.stringify([
-      {
-        source_finding_id: "synthetic-sast",
-        evidence: {
-          title: "Synthetic SAST evidence",
-          severity: "high",
-          packages: [
-            { name: "example-package", vulnerable_version_range: null },
-          ],
-          details: {
-            kind: "sast",
-            repository: { url: "https://github.com/example/project" },
-            advisory: null,
-          },
+  await writeCompactJson(f.file, [
+    {
+      source_finding_id: "synthetic-sast",
+      evidence: {
+        title: "Synthetic SAST evidence",
+        severity: "high",
+        packages: [{ name: "example-package", vulnerable_version_range: null }],
+        details: {
+          kind: "sast",
+          repository: { url: "https://github.com/example/project" },
+          advisory: null,
         },
       },
-    ]),
-  );
+    },
+  ]);
   const wiz = await f.prepareFile();
   expect(wiz.preview.findings[0]!.evidence.details).not.toHaveProperty(
     "advisory",
@@ -5396,7 +5378,7 @@ test("normalized SDK publication detaches raw evidence aliases before validating
   expect(prepared.preview.findings[1]!.evidence.source_data).toEqual({
     earlier_package: { name: "example-package" },
   });
-  await writeFile(f.file, JSON.stringify(input.findings));
+  await writeCompactJson(f.file, input.findings);
   const fromFile = await f.prepareFile();
   expect(prepared.preview.findings).toEqual(fromFile.preview.findings);
 });
@@ -5476,7 +5458,7 @@ test("a boxed false flag remains independent of an approved empty object", async
     Object.assign(input.findings[0]!.evidence.source_data, { flag });
     return f.prepareNormalized(input);
   };
-  f.state.throttle = true;
+  f.state.postBudget = 0;
   const original = await prepare(1, {});
   await expect(original.publish()).rejects.toThrow("Slow down");
   const boxed = await prepare(new Number(1), new Boolean(false));
@@ -5491,7 +5473,7 @@ test("a boxed false flag remains independent of an approved empty object", async
   });
   const primitive = await prepare(1, false);
   expect(primitive.preview.resumed).toBe(true);
-  f.state.throttle = false;
+  f.state.postBudget = Infinity;
   expect((await primitive.publish()).receipts[0]!.id).toBe(
     boxed.preview.requests[0]!.request_id,
   );
@@ -5648,7 +5630,7 @@ for (const [provider, report, normalize] of [
     expect((await prepare()).preview.findings).toHaveLength(1);
 
     run.versionControlProvenance[0]!.repositoryUri = otherRepository;
-    await writeFile(f.file, JSON.stringify(input));
+    await writeCompactJson(f.file, input);
     await expect(prepare()).rejects.toThrow(
       "does not match the selected Cloud repository",
     );
@@ -5678,7 +5660,7 @@ for (const [provider, report, normalize] of [
           { repositoryUri },
         ],
       });
-      await writeFile(f.file, JSON.stringify(input));
+      await writeCompactJson(f.file, input);
       await expect(f.prepareFile()).rejects.toThrow(
         "does not match the selected Cloud repository",
       );
@@ -5714,7 +5696,7 @@ test("native Snyk remote tests bind file and normalized imports to the reported 
     project: { path: input.path },
   });
   input.path = "https://github.com/other/project#release/v1";
-  await writeFile(f.file, JSON.stringify(input));
+  await writeCompactJson(f.file, input);
   await expect(f.prepareFile(selected)).rejects.toThrow(
     "does not match the selected Cloud repository",
   );
@@ -5724,7 +5706,7 @@ test("native Snyk remote tests bind file and normalized imports to the reported 
   expect(f.posts).toHaveLength(0);
 
   input.path = "https://github.com/example/project.git#release/v1";
-  await writeFile(f.file, JSON.stringify(input));
+  await writeCompactJson(f.file, input);
   const prepared = await f.prepareFile(selected);
   expect((await prepared.publish()).verified).toBe(1);
   expect([...f.reports.values()][0]!.evidence).toMatchObject({
@@ -5777,7 +5759,7 @@ test("Trivy CLI keeps corroborated HTTP origins and refuses a report that omits 
     ".",
     "--yes",
   ];
-  const cli = createCliTest(main);
+  const cli = createCliTest();
   expect(await cli.runCli(args, cloud.cliDeps)).toBe(0);
   const request = JSON.parse(cloud.posts[0]!);
   expect(request.source.provider).toBe("trivy");
@@ -5789,7 +5771,7 @@ test("Trivy CLI keeps corroborated HTTP origins and refuses a report that omits 
     ArtifactName: "ssh://tenant-a@git.example.test/example/project",
     Metadata: { RepoURL: "ssh://git.example.test/example/project" },
   };
-  await writeFile(cloud.file, JSON.stringify(missingUser));
+  await writeCompactJson(cloud.file, missingUser);
   expect(await cli.runCli(args, cloud.cliDeps)).toBe(2);
   expect(cli.stderr.text()).toContain("Trivy omitted the SSH user");
   expect(cloud.posts).toHaveLength(1);
@@ -5805,9 +5787,10 @@ function selectedTrivyRows(report: unknown = trivyReport()) {
 }
 
 async function trivyBoundaries() {
-  const local = await localFindingsFixture({ remote: gitHubProject });
-  cleanups.push(() => local[Symbol.asyncDispose]());
   const cloud = await fixture();
+  const local = cloud.cleanup.use(
+    await localFindingsFixture({ remote: gitHubProject }),
+  );
   return async (
     rows: ExternalFindings,
     error?: RegExp,
@@ -6128,7 +6111,7 @@ test("Snyk plugin evidence retains the approved tenant SSH remote when the SDK r
   target.repository = "unknown";
   expect((await select()).preview.findings).toHaveLength(1);
   target.repository = "other@tenant.ghe.com:example/project.git";
-  await writeFile(cloud.file, JSON.stringify(plugin));
+  await writeCompactJson(cloud.file, plugin);
   await expect(cloud.prepareFile(snykSettings)).rejects.toThrow(mismatch);
   await expect(select()).rejects.toThrow(mismatch);
 });
@@ -6262,7 +6245,7 @@ test("OpenGrep publication retains grouped evidence through Cloud readback and r
 
   input.results[0]!.extra.message = "Updated OpenGrep evidence";
   input.results[0]!.extra.fingerprint = "new-scanner-fingerprint_9";
-  await writeFile(f.file, JSON.stringify(input));
+  await writeCompactJson(f.file, input);
   const changed = await (await f.prepareFile(settings)).publish();
   expect(changed.counts.updated).toBe(1);
   expect(changed.verified).toBe(1);
@@ -6370,9 +6353,8 @@ test("OpenGrep CLI Cloud preview forwards source provenance without uploading", 
     ],
   });
   const humanCommand = [...command.slice(0, -2), ...flags];
-  const human = createCliTest(main);
-  expect(await human.runCli(humanCommand, f.cliDeps)).toBe(0);
-  expect(human.stderr.text()).toContain(input.errors[0]!.message);
+  const human = await expectCliExit(0, humanCommand, f.cliDeps);
+  expect(human.stderr).toContain(input.errors[0]!.message);
   expect(f.posts).toHaveLength(0);
 });
 
@@ -6391,7 +6373,7 @@ test("Semgrep native percent paths retain CE records through JSON-to-SARIF publi
   const originalIds = [...f.reports.values()]
     .map((report) => [report.id, report.canonical_finding_id])
     .sort();
-  await writeFile(f.file, JSON.stringify(sarif));
+  await writeCompactJson(f.file, sarif);
   const changed = await (await f.prepareFile(settings)).publish();
   expect(changed.counts.created).toBe(0);
   expect(changed.counts.updated).toBe(paths.length);
@@ -6437,7 +6419,7 @@ test("Semgrep publication retains unsupported SARIF bases without repository loc
   expect(JSON.parse(f.posts[0]!).items[0].evidence.locations).toEqual([]);
 
   run.originalUriBaseIds.ROOT.uri = "subproject/";
-  await writeFile(f.file, JSON.stringify(input));
+  await writeCompactJson(f.file, input);
   const changed = await (await f.prepareFile(settings)).publish();
   expect(changed.counts.updated).toBe(1);
   const updated = [...f.reports.values()][0]!;
@@ -6488,7 +6470,7 @@ test.each([
     const first = JSON.parse(f.posts[0]!);
     expect(first.source).toEqual({ provider, source_key: options.sourceKey });
     expect((await publish()).counts.unchanged).toBe(1);
-    await writeFile(f.file, JSON.stringify(sarif));
+    await writeCompactJson(f.file, sarif);
     expect((await publish()).counts.updated).toBe(1);
     const last = JSON.parse(f.posts[2]!);
     expect(last.items).toMatchObject([
@@ -6521,12 +6503,12 @@ test("Trivy checks the original source on both entrypoints until a renamed repos
     report.ArtifactName,
   );
 
-  await writeFile(
-    cloud.file,
-    JSON.stringify({ ...report, ArtifactName: foreignArtifactUrl }),
-  );
+  await writeCompactJson(cloud.file, {
+    ...report,
+    ArtifactName: foreignArtifactUrl,
+  });
   await expect(cloud.fileImport()).rejects.toThrow(wrongRepository);
-  await writeFile(cloud.file, JSON.stringify(report));
+  await writeCompactJson(cloud.file, report);
   cloud.state.repositoryUrl = "https://github.com/example/renamed";
   await expect(selected(cloud.state.repositoryUrl)).rejects.toThrow(
     wrongRepository,
@@ -6592,9 +6574,8 @@ test("publication rejects malformed options without writing findings", async () 
     ],
   ] as const;
   for (const [args, message] of malformed) {
-    const cli = createCliTest(main);
-    expect(await cli.runCli([...args], f.cliDeps)).toBe(2);
-    expect(cli.stderr.text()).toContain(message);
+    const cli = await expectCliExit(2, [...args], f.cliDeps);
+    expect(cli.stderr).toContain(message);
   }
   expect(f.posts).toHaveLength(0);
 });
@@ -6808,11 +6789,11 @@ test("a private dry run shows the reviewed bytes and a changed inbox needs fresh
   const approved = await prepareFile();
   const dryRun = [...f.command, "--dry-run"];
   dryRun[dryRun.indexOf("--format") + 1] = "toon";
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(dryRun, { ...f.cliDeps, cloudFetch: deps.fetch }),
-  ).toBe(0);
-  expect(cli.stderr.text()).toContain(
+  const cli = await expectCliExit(0, dryRun, {
+    ...f.cliDeps,
+    cloudFetch: deps.fetch,
+  });
+  expect(cli.stderr).toContain(
     `Report: security.findings.v1 (${approved.preview.privateImport!.bytes} bytes)`,
   );
   inbox.version = "different-inbox";
@@ -7496,8 +7477,7 @@ async function crowdstrikePublicationFixture() {
     exampleRepository,
   );
   const { f, deps } = cloud;
-  const local = await storedPublicationFixture(f);
-  cleanups.push(() => local[Symbol.asyncDispose]());
+  const local = f.cleanup.use(await storedPublicationFixture(f));
   await writeFile(join(local.repository, "main.tf"), "");
   const prepare = (fetch = deps.fetch) =>
     prepareExternalPublication(

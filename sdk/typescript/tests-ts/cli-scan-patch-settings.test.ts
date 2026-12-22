@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { main, runCodexSkillCommand } from "../src/cli.js";
+import { runCodexSkillCommand } from "../src/cli.js";
 import {
   DEFAULT_CODEX_CONFIG,
   inlineToml,
@@ -72,7 +72,7 @@ async function patchSettings(
     requestedCyberAccessProgram: options.scanProgram,
   });
   result.findings.findings[0]!.locations[0]!.path = "app.ts";
-  const { stderr, stdout, runCli } = createCliTest(main);
+  const { stderr, stdout, runCli } = createCliTest();
   const receipt = capture();
   const status = await runCli(
     [
@@ -509,7 +509,7 @@ test.each([
 );
 
 test("standalone patch rejects a scan-only service tier", async () => {
-  const { stderr, runCli } = createCliTest(main);
+  const { stderr, runCli } = createCliTest();
   expect(
     await runCli(
       ["patch", "issue", "--codex", 'service_tier="fast"'],

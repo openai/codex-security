@@ -9,7 +9,6 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parse, stringify } from "smol-toml";
-import { main } from "../src/cli.js";
 import {
   mergedCodexConfig,
   resolveCodexProfile,
@@ -22,7 +21,7 @@ import {
 } from "../src/provider-profile.js";
 import { codexSecurityCredentialHome, runWorkbench } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
@@ -58,8 +57,8 @@ async function replayOverrides(
   scanId = "saved",
 ) {
   let replay: JsonObject | undefined;
-  const { runCli, stderr } = createCliTest(main);
-  const status = await runCli(
+  await expectCliExit(
+    0,
     ["scans", command, scanId, "--json"],
     dependencies({
       currentDirectory: repository,
@@ -70,7 +69,6 @@ async function replayOverrides(
       },
     }),
   );
-  expect(status, stderr.text()).toBe(0);
   expect(replay).toBeDefined();
   return replay!;
 }

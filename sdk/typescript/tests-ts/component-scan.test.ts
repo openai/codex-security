@@ -25,7 +25,6 @@ import { afterEach, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import type { ScanOptions } from "../src/api.js";
 import { writeThreatModel } from "../src/artifact-export.js";
-import { main } from "../src/cli.js";
 import {
   componentPlanningBatches,
   normalizeComponentPlan,
@@ -66,7 +65,7 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { parseJsonLines, readJson, writeJson } from "./support/json.js";
 import {
   buildNodeModule,
@@ -76,8 +75,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("component-scan-");
+const temporaryDirectory = useTestDirectory(afterEach, "component-scan-");
 const components: ComponentPlan["components"] = [
   { name: "API", paths: ["apps/api"] },
   { name: "Web", paths: ["apps/web"] },
@@ -85,8 +83,6 @@ const components: ComponentPlan["components"] = [
 ];
 const noMatches: ScanComparisonResult = { matches: [], uncertain: [] };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
-
-afterEach(cleanup);
 
 async function fixture() {
   const root = await temporaryDirectory();
@@ -221,7 +217,7 @@ async function cli(
   overrides: Partial<ReturnType<typeof dependencies>> = {},
   tty = false,
 ) {
-  const { stdout, stderr, runCli } = createCliTest(main, { stderr: tty });
+  const { stdout, stderr, runCli } = createCliTest({ stderr: tty });
 
   const code = await runCli(
     [

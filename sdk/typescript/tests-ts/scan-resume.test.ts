@@ -15,6 +15,7 @@ import {
   legacyUsageRecord,
   appendRecord,
 } from "./support/usage-rollout.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
@@ -286,7 +287,7 @@ async function interruptedScan({
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
     : ["scans", "resume", scanId, "--json"];
   async function resume(deps: Parameters<typeof main>[3], ...flags: string[]) {
-    const cli = createCliTest(main);
+    const cli = createCliTest();
     const code = await cli.runCli([...args, ...flags], deps);
     return { code, output: cli.stdout.text(), error: cli.stderr.text() };
   }
@@ -807,19 +808,16 @@ test("Standard resume preserves checkpoints through another disconnect and compl
       };
     },
   }));
-  const interrupted = createCliTest(main);
-  expect(
-    await interrupted.runCli(["scans", "resume", f.scanId, "--json"], deps),
-  ).toBe(2);
-  expect(interrupted.stderr.text()).toContain(
+  const interrupted = await expectCliExit(
+    2,
+    ["scans", "resume", f.scanId, "--json"],
+    deps,
+  );
+  expect(interrupted.stderr).toContain(
     `codex-security scans resume ${f.scanId}`,
   );
   expect(await f.scanCommand("get-cli-scan-resume")).toEqual(initial);
-  const completed = createCliTest(main);
-  expect(
-    await completed.runCli(["scans", "resume", f.scanId, "--json"], deps),
-    completed.stderr.text(),
-  ).toBe(0);
+  await expectCliExit(0, ["scans", "resume", f.scanId, "--json"], deps);
   expect(attempts).toBe(2);
   expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
     scanId: f.scanId,
@@ -979,8 +977,8 @@ test.each(["access", "local"])(
   "a Standard resume %s failure stops the scan",
   async (kind) => {
     const f = await interruptedScan({ mode: "standard" });
-    const cli = createCliTest(main);
-    const code = await cli.runCli(
+    const cli = await expectCliExit(
+      2,
       ["scans", "resume", f.scanId, "--json"],
       resumeDependencies(f, () =>
         resumingCodex(f.threadId, async () => {
@@ -990,16 +988,13 @@ test.each(["access", "local"])(
         }),
       ),
     );
-    expect(code).toBe(2);
-    expect(cli.stderr.text()).toContain(
+    expect(cli.stderr).toContain(
       kind === "local" ? "Invalid network configuration" : "403 forbidden",
     );
     expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
       progress: { status: "failed" },
     });
-    expect(cli.stderr.text()).not.toContain(
-      `codex-security scans resume ${f.scanId}`,
-    );
+    expect(cli.stderr).not.toContain(`codex-security scans resume ${f.scanId}`);
   },
 );
 
@@ -1311,24 +1306,21 @@ test("an already finished coordinator resumes with terminal progress and cleared
   await clearContext(f);
   await finishDiscovery(f);
   await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10000, 2000)));
-  const cli = createCliTest(main, { stderr: true });
-  const code = await cli.runCli(
+  const cli = await expectCliExit(
+    0,
     f.args,
     resumeTurn(f, async (prompt) => {
       expect(prompt).not.toContain(context);
       expect(prompt).not.toContain("false_positive_feedback.json");
       return completed(f);
     }),
+    { stderr: true },
   );
-  expect(code, cli.stderr.text()).toBe(0);
-  const text = stripVTControlCharacters(cli.stderr.text()).replace(
-    /\s+/gu,
-    " ",
-  );
+  const text = stripVTControlCharacters(cli.stderr).replace(/\s+/gu, " ");
   expect(text).toContain("consolidating results");
   expect(text).toContain("Reviews: 0 completed, 0 active, cap 40");
   expect(text).not.toContain("Scan phase: discovery");
-  const result = JSON.parse(cli.stdout.text());
+  const result = JSON.parse(cli.stdout);
   expect(result.manifest.scan.id).toBe(f.scanId);
   expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
   expect(result.manifest.scan).not.toHaveProperty("sealedAt");
@@ -1585,11 +1577,12 @@ test("an upgraded plugin validates historical sealed artifacts before either res
     const path = join(f.scanDir, names[index]!);
     await writeFile(path, invalid);
     const fixture = await artifacts();
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["scans", "resume", f.scanId], noLaunch(f))).toBe(
+    const cli = await expectCliExit(
       2,
+      ["scans", "resume", f.scanId],
+      noLaunch(f),
     );
-    expect(cli.stderr.text()).toContain("Cannot resume sealed scan");
+    expect(cli.stderr).toContain("Cannot resume sealed scan");
     expect(await artifacts()).toEqual(fixture);
     expect(await f.scanCommand("get-scan")).toEqual(before);
     await writeFile(path, original[index]!);
@@ -1623,9 +1616,9 @@ test.each(["chatgpt", "api-key"] as const)(
     const promptFile = join(root, "post-scan.md");
     const postScanPrompt = "Keep these original post-scan instructions.\n";
     await writeFile(promptFile, postScanPrompt);
-    const { stderr, runCli } = createCliTest(main);
 
-    const code = await runCli(
+    const { stderr } = await expectCliExit(
+      2,
       [
         "scan",
         repository,
@@ -1642,11 +1635,9 @@ test.each(["chatgpt", "api-key"] as const)(
         promptFile,
         "--json",
       ],
-
       resumeDependencies(f, () => fail("Synthetic stop after registration")),
     );
-    expect(code).toBe(2);
-    expect(stderr.text()).toContain("Synthetic stop after registration");
+    expect(stderr).toContain("Synthetic stop after registration");
     await rm(promptFile);
     const scans = (await command(["list-scans", "--repository", repository]))[
       "scans"

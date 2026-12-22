@@ -18,7 +18,6 @@ import { parse as parseToml } from "smol-toml";
 import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { parse as parseYaml } from "yaml";
 import {
-  main,
   readSkillCommandOutput,
   runCodexSkillCommand as runNativeSkillCommand,
   skillCommandFailure,
@@ -34,11 +33,6 @@ import {
   createApiTestFixtures,
   scopedTemporaryDirectory,
 } from "./support/temporary-directories.js";
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-} from "./support/cli-run.js";
 
 const skillState = createApiTestFixtures("cli-skill-process-state-");
 afterEach(skillState.cleanup);
@@ -125,23 +119,21 @@ describe("CLI skill commands", () => {
           },
         ),
       );
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          [
-            "validate",
-            "Candidate A",
-            "--context-file",
-            "context.md",
-            "--output-schema=result schema.json",
-            "Candidate B",
-          ],
-          dependencies({
-            currentDirectory: directory,
-            onCodex,
-          }),
-        ),
-      ).toBe(status);
+      const { stdout, stderr } = await expectCliExit(
+        status,
+        [
+          "validate",
+          "Candidate A",
+          "--context-file",
+          "context.md",
+          "--output-schema=result schema.json",
+          "Candidate B",
+        ],
+        dependencies({
+          currentDirectory: directory,
+          onCodex,
+        }),
+      );
       const [args, , , input] = onCodex.mock.lastCall!;
       const { events } = await readOperationTelemetry(state);
       expect(events.at(-1)).toMatchObject({
@@ -159,12 +151,12 @@ describe("CLI skill commands", () => {
         "Candidate B",
       ]);
       if (status === 0) {
-        expect(stdout.text()).not.toContain("\u009f");
-        expect(JSON.parse(stdout.text())).toEqual(JSON.parse(response));
-        expect(stderr.text()).toBe("");
+        expect(stdout).not.toContain("\u009f");
+        expect(JSON.parse(stdout)).toEqual(JSON.parse(response));
+        expect(stderr).toBe("");
       } else {
-        expect(stdout.text()).toBe("");
-        expect(stderr.text()).not.toBe("");
+        expect(stdout).toBe("");
+        expect(stderr).not.toBe("");
       }
     },
   );
@@ -186,19 +178,17 @@ describe("CLI skill commands", () => {
         Buffer.from('{"const":"café"}', "latin1"),
       );
       const onCodex = mock(() => 0);
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["validate", "Candidate", flag!, file!],
-          dependencies({
-            currentDirectory: directory,
-            onCodex,
-          }),
-        ),
-      ).toBe(2);
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["validate", "Candidate", flag!, file!],
+        dependencies({
+          currentDirectory: directory,
+          onCodex,
+        }),
+      );
       expect(onCodex).not.toHaveBeenCalled();
-      expect(stdout.text()).toBe("");
-      if (file === "latin1.json") expect(stderr.text()).toContain("UTF-8");
+      expect(stdout).toBe("");
+      if (file === "latin1.json") expect(stderr).toContain("UTF-8");
     },
   );
 
@@ -224,59 +214,57 @@ describe("CLI skill commands", () => {
         "Cross-tenant access is prohibited.",
       );
       let preparedPath = "";
-      const { runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          [
-            "validate",
-            "Candidate A",
-            "--context",
-            "Focus on tenant boundaries.",
-            "--context-file",
-            "policy.md",
-            "--knowledge-base",
-            "context",
-            "--knowledge-base=feedback.json",
-            "Candidate B",
-          ],
-          dependencies({
-            currentDirectory: directory,
-            onCodex: async (args, output, _environment, input) => {
-              expect(args).not.toContain("--output-schema");
-              expect(output?.responseSchema).toBeUndefined();
-              expect(input).toMatch(/assessment in prose/i);
-              expect(input).not.toMatch(/supplied output schema/i);
-              expect(input).toContain(
-                JSON.stringify(
-                  "Focus on tenant boundaries.\n\nCross-tenant access is prohibited.",
-                ),
-              );
-              preparedPath = JSON.parse(
-                input!
-                  .split("\n")
-                  .find((line) => line.includes("codex-security-knowledge-"))!,
-              );
-              const documents = await Promise.all(
-                (await filesystem.readdir(preparedPath)).map((file) =>
-                  filesystem.readFile(join(preparedPath, file), "utf8"),
-                ),
-              );
-              expect(new Set(documents)).toEqual(
-                new Set([
-                  "Tenant isolation design.",
-                  "Internal service.",
-                  '{"reason":"Check the tenant guard."}',
-                ]),
-              );
-              expect(JSON.parse(input!.split("\n").at(-1)!)).toEqual([
-                "Candidate A",
-                "Candidate B",
-              ]);
-              return status;
-            },
-          }),
-        ),
-      ).toBe(status);
+      await expectCliExit(
+        status,
+        [
+          "validate",
+          "Candidate A",
+          "--context",
+          "Focus on tenant boundaries.",
+          "--context-file",
+          "policy.md",
+          "--knowledge-base",
+          "context",
+          "--knowledge-base=feedback.json",
+          "Candidate B",
+        ],
+        dependencies({
+          currentDirectory: directory,
+          onCodex: async (args, output, _environment, input) => {
+            expect(args).not.toContain("--output-schema");
+            expect(output?.responseSchema).toBeUndefined();
+            expect(input).toMatch(/assessment in prose/i);
+            expect(input).not.toMatch(/supplied output schema/i);
+            expect(input).toContain(
+              JSON.stringify(
+                "Focus on tenant boundaries.\n\nCross-tenant access is prohibited.",
+              ),
+            );
+            preparedPath = JSON.parse(
+              input!
+                .split("\n")
+                .find((line) => line.includes("codex-security-knowledge-"))!,
+            );
+            const documents = await Promise.all(
+              (await filesystem.readdir(preparedPath)).map((file) =>
+                filesystem.readFile(join(preparedPath, file), "utf8"),
+              ),
+            );
+            expect(new Set(documents)).toEqual(
+              new Set([
+                "Tenant isolation design.",
+                "Internal service.",
+                '{"reason":"Check the tenant guard."}',
+              ]),
+            );
+            expect(JSON.parse(input!.split("\n").at(-1)!)).toEqual([
+              "Candidate A",
+              "Candidate B",
+            ]);
+            return status;
+          },
+        }),
+      );
       expect(preparedPath).not.toBe("");
       expect(await filesystem.stat(preparedPath).catch(() => null)).toBeNull();
     },
@@ -293,31 +281,29 @@ describe("CLI skill commands", () => {
       await writeFile(file, `${command} file contents\n`);
       let invocation: readonly string[] = [];
       let prompt = "";
-      const { stdout, stderr, runCli } = createCliTest(main);
 
-      expect(
-        await runCli(
-          [
-            command,
-            `${command}.txt`,
-            `${command} literal`,
-            "text:C:\\tmp\\finding one.txt",
-            "\\\\server\\share\\issue.txt",
-          ],
-          dependencies({
-            currentDirectory: directory,
-            onCodex: (args, output, _environment, input) => {
-              invocation = args;
-              prompt = output?.appServer?.prompt ?? input ?? "";
-              expect(input).toBe(command === "patch" ? undefined : prompt);
-              expect(output?.appServer?.threadSource).toBe(
-                command === "patch" ? "security_remediation" : undefined,
-              );
-              return status;
-            },
-          }),
-        ),
-      ).toBe(status);
+      const { stdout, stderr } = await expectCliExit(
+        status,
+        [
+          command,
+          `${command}.txt`,
+          `${command} literal`,
+          "text:C:\\tmp\\finding one.txt",
+          "\\\\server\\share\\issue.txt",
+        ],
+        dependencies({
+          currentDirectory: directory,
+          onCodex: (args, output, _environment, input) => {
+            invocation = args;
+            prompt = output?.appServer?.prompt ?? input ?? "";
+            expect(input).toBe(command === "patch" ? undefined : prompt);
+            expect(output?.appServer?.threadSource).toBe(
+              command === "patch" ? "security_remediation" : undefined,
+            );
+            return status;
+          },
+        }),
+      );
       expect(invocation[0]).toBe(command === "patch" ? "app-server" : "exec");
       expect(invocation[invocation.indexOf("--disable") + 1]).toBe("plugins");
       for (const option of [
@@ -383,8 +369,8 @@ describe("CLI skill commands", () => {
         "C:\\tmp\\finding one.txt",
         "\\\\server\\share\\issue.txt",
       ]);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toBe(
+      expect(stdout).toBe("");
+      expect(stderr).toBe(
         command === "patch"
           ? "codex-security: Patch command exited with status 7.\n"
           : "",
@@ -401,50 +387,48 @@ describe("CLI skill commands", () => {
     let inputs: string[] = [];
     let environment: NodeJS.ProcessEnv | undefined;
 
-    expect(
-      await runCapturedCli(
-        main,
-        [
-          "patch",
-          "--linear-issue",
-          "SEC-123",
-          "--linear-issue",
-          "https://linear.app/example/issue/SEC-124/a-synthetic-finding",
-          "--linear-api-key",
-          "lin_api_SYNTHETIC_EXPLICIT",
-        ],
-        dependencies({
-          environment: {
-            CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
-            LINEAR_API_KEY: "lin_api_SYNTHETIC_FALLBACK",
-            LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN",
-            OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
-          },
-          linearClient: ({ apiKey, redirect }) => {
-            expect(apiKey).toBe("lin_api_SYNTHETIC_EXPLICIT");
-            expect(redirect).toBe("error");
-            return {
-              issue: async (id: string) => {
-                requests.push(id);
-                return {
-                  ...linearIssue(id, [
-                    `Additional evidence for ${id}`,
-                    "Reproduced on the latest build.",
-                    laterComment,
-                  ]),
-                  description,
-                };
-              },
-            } as ReturnType<LinearClientFactory>;
-          },
-          onCodex: (_args, output, processEnvironment) => {
-            inputs = JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!);
-            environment = processEnvironment;
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      [
+        "patch",
+        "--linear-issue",
+        "SEC-123",
+        "--linear-issue",
+        "https://linear.app/example/issue/SEC-124/a-synthetic-finding",
+        "--linear-api-key",
+        "lin_api_SYNTHETIC_EXPLICIT",
+      ],
+      dependencies({
+        environment: {
+          CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
+          LINEAR_API_KEY: "lin_api_SYNTHETIC_FALLBACK",
+          LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN",
+          OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
+        },
+        linearClient: ({ apiKey, redirect }) => {
+          expect(apiKey).toBe("lin_api_SYNTHETIC_EXPLICIT");
+          expect(redirect).toBe("error");
+          return {
+            issue: async (id: string) => {
+              requests.push(id);
+              return {
+                ...linearIssue(id, [
+                  `Additional evidence for ${id}`,
+                  "Reproduced on the latest build.",
+                  laterComment,
+                ]),
+                description,
+              };
+            },
+          } as ReturnType<LinearClientFactory>;
+        },
+        onCodex: (_args, output, processEnvironment) => {
+          inputs = JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!);
+          environment = processEnvironment;
+          return 0;
+        },
+      }),
+    );
 
     expect(requests).toEqual(["SEC-123", "SEC-124"]);
     expect(inputs).toHaveLength(2);
@@ -478,26 +462,24 @@ describe("CLI skill commands", () => {
     }));
     const onCodex = mock<OnCodex>(() => 0);
     using inspecting = spyOn(filesystem, "lstat");
-    expect(
-      await runCapturedCli(
-        main,
-        [
-          "patch",
-          "selected.txt",
-          ...issues.flatMap((issue) => ["--linear-issue", issue.identifier]),
-        ],
-        dependencies({
-          currentDirectory: directory,
-          environment: { LINEAR_API_KEY: "synthetic-key" },
-          linearClient: () =>
-            ({
-              issue: async (id: string) =>
-                issues.find((issue) => issue.identifier === id),
-            }) as ReturnType<LinearClientFactory>,
-          onCodex,
-        }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      [
+        "patch",
+        "selected.txt",
+        ...issues.flatMap((issue) => ["--linear-issue", issue.identifier]),
+      ],
+      dependencies({
+        currentDirectory: directory,
+        environment: { LINEAR_API_KEY: "synthetic-key" },
+        linearClient: () =>
+          ({
+            issue: async (id: string) =>
+              issues.find((issue) => issue.identifier === id),
+          }) as ReturnType<LinearClientFactory>,
+        onCodex,
+      }),
+    );
     const paths = inspecting.mock.calls.map(([path]) => String(path));
     expect(paths).toContain(join(directory, "selected.txt"));
     expect(paths.join("\n")).not.toContain("remote-linear-finding");
@@ -521,30 +503,28 @@ describe("CLI skill commands", () => {
     const projects = mock(async () => ({ nodes: [{ issues }] }));
     let inputs: string[] = [];
 
-    expect(
-      await runCapturedCli(
-        main,
-        [
-          "patch",
-          "--linear-project",
-          "Security backlog",
-          "--linear-filter",
-          '{"labels":{"name":{"eq":"security"}}}',
-        ],
-        dependencies({
-          environment: { LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN" },
-          linearClient: ({ accessToken }) => {
-            expect(accessToken).toBe("SYNTHETIC_OAUTH_TOKEN");
-            return { projects } as unknown as ReturnType<LinearClientFactory>;
-          },
-          onCodex: (_args, output, environment) => {
-            inputs = JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!);
-            expect(environment).toEqual({});
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      [
+        "patch",
+        "--linear-project",
+        "Security backlog",
+        "--linear-filter",
+        '{"labels":{"name":{"eq":"security"}}}',
+      ],
+      dependencies({
+        environment: { LINEAR_ACCESS_TOKEN: "SYNTHETIC_OAUTH_TOKEN" },
+        linearClient: ({ accessToken }) => {
+          expect(accessToken).toBe("SYNTHETIC_OAUTH_TOKEN");
+          return { projects } as unknown as ReturnType<LinearClientFactory>;
+        },
+        onCodex: (_args, output, environment) => {
+          inputs = JSON.parse(output!.appServer!.prompt.split("\n").at(-1)!);
+          expect(environment).toEqual({});
+          return 0;
+        },
+      }),
+    );
 
     expect(projects).toHaveBeenCalledWith({
       filter: { name: { eqIgnoreCase: "Security backlog" } },
@@ -607,20 +587,18 @@ describe("CLI skill commands", () => {
 
     for (const [args, message, environment] of cases) {
       const onCodex = mock<() => number>().mockReturnValue(0);
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          args,
-          dependencies({
-            environment: environment ?? {
-              CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
-            },
-            onCodex,
-          }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(message);
-      expect(stderr.text()).not.toContain("lin_api_SYNTHETIC_SECRET");
+      const { stderr } = await expectCliExit(
+        2,
+        args,
+        dependencies({
+          environment: environment ?? {
+            CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
+          },
+          onCodex,
+        }),
+      );
+      expect(stderr).toContain(message);
+      expect(stderr).not.toContain("lin_api_SYNTHETIC_SECRET");
       expect(onCodex).not.toHaveBeenCalled();
     }
   });
@@ -655,9 +633,8 @@ describe("CLI skill commands", () => {
       ["validate", "linked-finding.txt"],
       ["patch", join("linked-directory", "finding.txt")],
     ]) {
-      const cli = createCliTest(main);
-      expect(await cli.runCli(args, deps)).toBe(2);
-      expect(cli.stderr.text()).not.toContain("SYNTHETIC_EXTERNAL_FINDING");
+      const cli = await expectCliExit(2, args, deps);
+      expect(cli.stderr).not.toContain("SYNTHETIC_EXTERNAL_FINDING");
     }
     expect(onCodex).not.toHaveBeenCalled();
 
@@ -666,7 +643,7 @@ describe("CLI skill commands", () => {
       join("..", "external", "finding.txt"),
       join(linkedDirectory, "finding.txt"),
     ];
-    expect(await runCapturedCli(main, ["validate", ...paths], deps)).toBe(0);
+    await expectCliExit(0, ["validate", ...paths], deps);
     const prompt = onCodex.mock.lastCall![3]!;
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(
       paths.map(() => "SYNTHETIC_EXTERNAL_FINDING\n"),
@@ -719,15 +696,13 @@ describe("CLI skill commands", () => {
       },
     );
     const onCodex = mock(() => 0);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["validate", "finding.txt"],
-        dependencies({ currentDirectory: directory, onCodex }),
-      ),
-    ).toBe(2);
+    const cli = await expectCliExit(
+      2,
+      ["validate", "finding.txt"],
+      dependencies({ currentDirectory: directory, onCodex }),
+    );
     expect(replaced).toBe(true);
-    expect(cli.stderr.text()).not.toContain("SYNTHETIC_REPLACEMENT_FINDING");
+    expect(cli.stderr).not.toContain("SYNTHETIC_REPLACEMENT_FINDING");
     expect(onCodex).not.toHaveBeenCalled();
   });
 
@@ -796,23 +771,21 @@ describe("CLI skill commands", () => {
     }
 
     const onCodex = mock<OnCodex>().mockReturnValue(0);
-    const { stdout, stderr, runCli } = createCliTest(main);
 
-    expect(
-      await runCli(
-        [
-          "validate",
-          localFile,
-          ...localDrivePaths,
-          ...posixDoubleSlashPaths,
-          ...networkPaths,
-        ],
-        dependencies({
-          currentDirectory: directory,
-          onCodex,
-        }),
-      ),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [
+        "validate",
+        localFile,
+        ...localDrivePaths,
+        ...posixDoubleSlashPaths,
+        ...networkPaths,
+      ],
+      dependencies({
+        currentDirectory: directory,
+        onCodex,
+      }),
+    );
     const prompt = onCodex.mock.lastCall?.[3] ?? "";
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual([
       "local finding contents\n",
@@ -822,8 +795,8 @@ describe("CLI skill commands", () => {
       ...posixDoubleSlashPaths.map(() => "local finding contents\n"),
       ...networkPaths,
     ]);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toBe("");
+    expect(stdout).toBe("");
+    expect(stderr).toBe("");
   });
 
   test("validate keeps all findings after -- literal", async () => {
@@ -979,27 +952,24 @@ describe("CLI skill commands", () => {
           output!.stdout.write(fixedFindingJson("Verified."));
         return 0;
       });
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [
-            command,
-            "issue",
-            ...flags,
+      await expectCliExit(
+        0,
+        [
+          command,
+          "issue",
+          ...flags,
+          "--codex",
+          'model_provider="gateway"',
+          ...Object.entries(gateway).flatMap(([key, value]) => [
             "--codex",
-            'model_provider="gateway"',
-            ...Object.entries(gateway).flatMap(([key, value]) => [
-              "--codex",
-              `model_providers.gateway.${key}=${JSON.stringify(value)}`,
-            ]),
-          ],
-          dependencies({
-            onCodex,
-            environment: { SYNTHETIC_GATEWAY_KEY: "key" },
-          }),
-        ),
-        cli.stderr.text(),
-      ).toBe(0);
+            `model_providers.gateway.${key}=${JSON.stringify(value)}`,
+          ]),
+        ],
+        dependencies({
+          onCodex,
+          environment: { SYNTHETIC_GATEWAY_KEY: "key" },
+        }),
+      );
       const [args, output, env] = onCodex.mock.lastCall!;
       const config = parseToml(
         args.filter((_, index) => args[index - 1] === "--config").join("\n"),
@@ -1069,14 +1039,12 @@ describe("CLI skill commands", () => {
     "rejects unsupported or conflicting options before %s: %j",
     async (command, flags, message) => {
       const onCodex = mock(() => 0);
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [command, "issue", ...flags],
-          dependencies({ onCodex }),
-        ),
-      ).toBe(2);
-      expect(cli.stderr.text()).toContain(message);
+      const cli = await expectCliExit(
+        2,
+        [command, "issue", ...flags],
+        dependencies({ onCodex }),
+      );
+      expect(cli.stderr).toContain(message);
       expect(onCodex).not.toHaveBeenCalled();
     },
   );
@@ -1095,17 +1063,15 @@ describe("CLI skill commands", () => {
     ];
     for (const [input, expected] of invalidInputs) {
       const onCodex = mock<() => number>().mockReturnValue(0);
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["validate", input!],
-          dependencies({
-            currentDirectory: directory,
-            onCodex,
-          }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(expected!);
+      const { stderr } = await expectCliExit(
+        2,
+        ["validate", input!],
+        dependencies({
+          currentDirectory: directory,
+          onCodex,
+        }),
+      );
+      expect(stderr).toContain(expected!);
       expect(onCodex).not.toHaveBeenCalled();
     }
   });
@@ -1127,24 +1093,22 @@ describe("CLI skill commands", () => {
       ],
     ] as const) {
       let received = "";
-      expect(
-        await runCapturedCli(
-          main,
-          ["validate", ...inputs],
-          dependencies({
-            currentDirectory: directory,
-            onCodex: async (args, _output, _environment, input) => {
-              expect(args.at(-1)).toBe("-");
-              const file = input!.match(/^".*finding\.json"$/m);
-              received =
-                file === null
-                  ? input!.split("\n").at(-1)!
-                  : await filesystem.readFile(JSON.parse(file[0]), "utf8");
-              return 0;
-            },
-          }),
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        ["validate", ...inputs],
+        dependencies({
+          currentDirectory: directory,
+          onCodex: async (args, _output, _environment, input) => {
+            expect(args.at(-1)).toBe("-");
+            const file = input!.match(/^".*finding\.json"$/m);
+            received =
+              file === null
+                ? input!.split("\n").at(-1)!
+                : await filesystem.readFile(JSON.parse(file[0]), "utf8");
+            return 0;
+          },
+        }),
+      );
       expect(received).toBe(expected);
     }
   });
@@ -1420,22 +1384,20 @@ process.stdout.write(JSON.stringify({
   ] as const)(
     "retains validation output for exit %i",
     async (status, flags) => {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          ["validate", "issue", ...flags],
-          dependencies({
-            onCodex: (_args, output) => {
-              output!.stdout.write("Partial\u001b assessment.\n");
-              return status;
-            },
-          }),
-        ),
-      ).toBe(status);
+      const cli = await expectCliExit(
+        status,
+        ["validate", "issue", ...flags],
+        dependencies({
+          onCodex: (_args, output) => {
+            output!.stdout.write("Partial\u001b assessment.\n");
+            return status;
+          },
+        }),
+      );
       if (flags[0] === "--token-count")
-        expect(cli.stdout.text().trim()).toMatch(/^[1-9]\d*$/u);
-      else expect(cli.stdout.text()).toBe("Partial\\u001b assessment.\n");
-      expect(cli.stderr.text()).toBe("");
+        expect(cli.stdout.trim()).toMatch(/^[1-9]\d*$/u);
+      else expect(cli.stdout).toBe("Partial\\u001b assessment.\n");
+      expect(cli.stderr).toBe("");
     },
   );
 
@@ -1448,28 +1410,18 @@ process.stdout.write(JSON.stringify({
         ["--token-limit", "1"],
         ["--token-count"],
       ]) {
-        const cli = createCliTest(main);
-        expect(
-          await cli.runCli(
-            [
-              "validate",
-              "issue",
-              "--full-output",
-              "--format",
-              format,
-              ...flags,
-            ],
-            dependencies({
-              onCodex: (_args, output) => {
-                output!.stdout.write("Partial assessment with several words.");
-                output!.stderr.write("Interrupted.\n");
-                return 130;
-              },
-            }),
-          ),
-        ).toBe(130);
-        expect(cli.stderr.text()).toBe("Interrupted.\n");
-        const text = cli.stdout.text();
+        const { stdout: text, stderr } = await expectCliExit(
+          130,
+          ["validate", "issue", "--full-output", "--format", format, ...flags],
+          dependencies({
+            onCodex: (_args, output) => {
+              output!.stdout.write("Partial assessment with several words.");
+              output!.stderr.write("Interrupted.\n");
+              return 130;
+            },
+          }),
+        );
+        expect(stderr).toBe("Interrupted.\n");
         if (flags[0] === "--token-count") {
           expect(text.trim()).toMatch(/^[1-9]\d*$/u);
           continue;
@@ -1493,42 +1445,41 @@ process.stdout.write(JSON.stringify({
       ["validate", "issue", "--full-output", "--format", "yaml"],
       ["scans", "list", "--token-count"],
     ]) {
-      const cli = createCliTest(main);
-      expect(await cli.runCli([...flags, "--unknown"], dependencies())).toBe(2);
-      expect(cli.stdout.text()).toBe("");
-      expect(cli.stderr.text()).toContain("--unknown");
-      expect(cli.stderr.text()).not.toContain('"meta"');
+      const cli = await expectCliExit(
+        2,
+        [...flags, "--unknown"],
+        dependencies(),
+      );
+      expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain("--unknown");
+      expect(cli.stderr).not.toContain('"meta"');
     }
   });
 
   test("does not emit a success envelope for validation failure without a report", async () => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["validate", "issue", "--full-output"],
-        dependencies({ onCodex: () => 7 }),
-      ),
-    ).toBe(7);
-    expect(cli.stdout.text()).toBe("");
+    const cli = await expectCliExit(
+      7,
+      ["validate", "issue", "--full-output"],
+      dependencies({ onCodex: () => 7 }),
+    );
+    expect(cli.stdout).toBe("");
   });
 
   test("preserves split UTF-8 and validation prose on a late failure", async () => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["validate", "issue"],
-        dependencies({
-          onCodex: (_args, output) => {
-            const bytes = new TextEncoder().encode("é\u009f\n");
-            output!.stdout.write(bytes.subarray(0, 1));
-            output!.stdout.write(bytes.subarray(1));
-            throw new Error("Synthetic cleanup failure");
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(cli.stdout.text()).toBe("é\\u009f\n");
-    expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
+    const cli = await expectCliExit(
+      2,
+      ["validate", "issue"],
+      dependencies({
+        onCodex: (_args, output) => {
+          const bytes = new TextEncoder().encode("é\u009f\n");
+          output!.stdout.write(bytes.subarray(0, 1));
+          output!.stdout.write(bytes.subarray(1));
+          throw new Error("Synthetic cleanup failure");
+        },
+      }),
+    );
+    expect(cli.stdout).toBe("é\\u009f\n");
+    expect(cli.stderr).toContain("Synthetic cleanup failure");
   });
 
   async function filteredReport(
@@ -1536,7 +1487,6 @@ process.stdout.write(JSON.stringify({
     flags: readonly string[],
     status = 0,
   ) {
-    const { runCli, stdout } = createCliTest(main);
     const deps = dependencies({
       onCodex: (_args, output) => {
         output!.stdout.write(report);
@@ -1544,8 +1494,8 @@ process.stdout.write(JSON.stringify({
       },
     });
     const args = ["validate", "issue", "--filter-output", "report", ...flags];
-    expect(await runCli(args, deps)).toBe(status);
-    return stdout.text();
+    const { stdout } = await expectCliExit(status, args, deps);
+    return stdout;
   }
 
   const toon = ["--format", "toon"];
@@ -1587,29 +1537,27 @@ process.stdout.write(JSON.stringify({
       "validation-launch-failure-",
     );
     const directory = temp.path;
-    const { stdout, stderr, runCli } = createCliTest(main);
     const command = join(directory, "missing-codex\u001b[31m\rnext\nline-café");
-    expect(
-      await runCli(
-        ["validate", "Synthetic finding"],
-        dependencies({
-          currentDirectory: await skillState.temporaryDirectory(),
-          environment: {
-            PATH: process.env["PATH"],
-            CODEX_HOME: join(directory, "home"),
-            CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-            OPENAI_API_KEY: "synthetic-validation-key",
-          },
-          onCodex: (_args, output, environment) =>
-            runNativeSkillCommand([], output, { command }, environment),
-        }),
-      ),
-    ).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("missing-codex");
-    expect(stderr.text()).toContain("line-café");
-    expect(stderr.text()).not.toContain("\u001b");
-    expect(stderr.text()).not.toContain("\r");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["validate", "Synthetic finding"],
+      dependencies({
+        currentDirectory: await skillState.temporaryDirectory(),
+        environment: {
+          PATH: process.env["PATH"],
+          CODEX_HOME: join(directory, "home"),
+          CODEX_SECURITY_STATE_DIR: join(directory, "state"),
+          OPENAI_API_KEY: "synthetic-validation-key",
+        },
+        onCodex: (_args, output, environment) =>
+          runNativeSkillCommand([], output, { command }, environment),
+      }),
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain("missing-codex");
+    expect(stderr).toContain("line-café");
+    expect(stderr).not.toContain("\u001b");
+    expect(stderr).not.toContain("\r");
   });
 
   test("keeps unknown credential failures neutral", () => {

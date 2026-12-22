@@ -10,9 +10,9 @@ import {
   stageResult,
 } from "./support/security-policy.js";
 import { rejecting, throwing } from "./support/errors.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import {
   createCliTest,
-  captureCli,
   selectionPrompt,
   failingOutput,
 } from "./support/cli-run.js";
@@ -60,12 +60,15 @@ function credentials(deps: ReturnType<typeof dependencies>) {
 }
 
 test("documents how to generate an unapplied policy draft", async () => {
-  const stdout = captureCli(main, "stdout");
-  expect(await stdout.run(["policy", "--help"], dependencies())).toBe(0);
-  expect(stdout.text()).toContain("SECURITY.md");
-  expect(stdout.text()).not.toMatch(/--(?:apply|write|outputDir)/u);
-  expect(stdout.text()).toContain("--headless");
-  expect(stdout.text()).toContain(
+  const { stdout } = await expectCliExit(
+    0,
+    ["policy", "--help"],
+    dependencies(),
+  );
+  expect(stdout).toContain("SECURITY.md");
+  expect(stdout).not.toMatch(/--(?:apply|write|outputDir)/u);
+  expect(stdout).toContain("--headless");
+  expect(stdout).toContain(
     "codex-security policy . --output-dir ../policy-draft --json",
   );
 });
@@ -89,12 +92,12 @@ test("preflights and generates a component policy with the selected model and ef
     "--knowledge-base",
     "../knowledge.md",
   ];
-  const { stdout, stderr, runCli } = createCliTest(main);
-  expect(
-    await runCli([...args, "--dry-run", "--json"], f.deps),
-    stderr.text(),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toMatchObject({
+  const { stdout } = await expectCliExit(
+    0,
+    [...args, "--dry-run", "--json"],
+    f.deps,
+  );
+  expect(JSON.parse(stdout)).toMatchObject({
     dryRun: true,
     model: "gpt-5.6-terra",
     reasoningEffort: "high",
@@ -104,12 +107,8 @@ test("preflights and generates a component policy with the selected model and ef
   expect(f.client()!.prepare).not.toHaveBeenCalled();
   expect(await readdir(f.outputDir)).toEqual([]);
 
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli([...args, ...envelope], f.deps),
-    cli.stderr.text(),
-  ).toBe(0);
-  const result = JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(0, [...args, ...envelope], f.deps);
+  const result = JSON.parse(cli.stdout);
   expect(result).toMatchObject({
     ok: true,
     data: {
@@ -125,11 +124,9 @@ test("preflights and generates a component policy with the selected model and ef
     "threat_model",
   );
   expect(await readdir(component)).toEqual([]);
-  expect(cli.stderr.text()).toContain("[1/3]");
-  expect(cli.stderr.text()).toContain(
-    "$0.00096–$0.00174 (standard, context unknown)",
-  );
-  expect(cli.stderr.text()).not.toContain("Requests must be authorized");
+  expect(cli.stderr).toContain("[1/3]");
+  expect(cli.stderr).toContain("$0.00096–$0.00174 (standard, context unknown)");
+  expect(cli.stderr).not.toContain("Requests must be authorized");
   expect(select).not.toHaveBeenCalled();
   expect(f.client()!.configuration().apiKey).toBe("synthetic-private-key");
   expect(f.client()!.configuration().config).toMatchObject({
@@ -161,19 +158,17 @@ test("file profiles with command authentication and automated calls skip the cre
       'command = "synthetic-auth"',
     ].join("\n"),
   );
-  const stderr = captureCli(main, "stderr", true);
+  const { stderr, runCli } = createCliTest({ stderr: true });
   for (const flags of [
     ["--codex", 'profile="review"'],
     ["--headless"],
     ["--dry-run"],
     ["--auth", "api-key"],
   ]) {
-    expect(await stderr.run(["policy", ...flags], f.deps), stderr.text()).toBe(
-      0,
-    );
+    expect(await runCli(["policy", ...flags], f.deps), stderr.text()).toBe(0);
   }
   f.deps.environment = { ...f.deps.environment, CI: "1" };
-  expect(await stderr.run(["policy"], f.deps)).toBe(0);
+  expect(await runCli(["policy"], f.deps)).toBe(0);
   expect(select).not.toHaveBeenCalled();
 });
 
@@ -188,9 +183,7 @@ test("SIGTERM cancels credential selection before creating a policy client", asy
       return new Promise<never>(() => {});
     },
   );
-  expect(await captureCli(main, "stderr", true).run(["policy"], f.deps)).toBe(
-    143,
-  );
+  await expectCliExit(143, ["policy"], f.deps, { stderr: true });
   expect(signal?.aborted).toBe(true);
   expect(f.client()).toBeUndefined();
   expect(f.signals.listeners.get("SIGTERM")?.size).toBe(0);
@@ -208,10 +201,13 @@ test("a missing final usage measurement keeps the estimate incomplete", async ()
       }
     },
   });
-  const { stdout, stderr, runCli } = createCliTest(main);
-  expect(await runCli(["policy", "--json"], f.deps), stderr.text()).toBe(0);
-  expect(JSON.parse(stdout.text()).cost).toBeNull();
-  expect(stderr.text()).not.toContain("estimated cost:");
+  const { stdout, stderr } = await expectCliExit(
+    0,
+    ["policy", "--json"],
+    f.deps,
+  );
+  expect(JSON.parse(stdout).cost).toBeNull();
+  expect(stderr).not.toContain("estimated cost:");
 });
 
 test.each(["sync", "async"] as const)(
@@ -247,14 +243,15 @@ test("reports preview and cleanup failures while keeping the completed draft", a
       throw new Error("synthetic cleanup failure");
     };
   });
-  const stderr = captureCli(main, "stderr");
-  expect(
-    await stderr.run(["policy", "--output-dir", "../policy"], f.deps),
-  ).toBe(0);
-  expect(stderr.text()).toContain("Python preview failed");
-  expect(stderr.text()).toContain("Could not clean up the policy runtime");
+  const { stderr } = await expectCliExit(
+    0,
+    ["policy", "--output-dir", "../policy"],
+    f.deps,
+  );
+  expect(stderr).toContain("Python preview failed");
+  expect(stderr).toContain("Could not clean up the policy runtime");
   const path = join(f.outputDir, "SECURITY.md");
-  expect(stderr.text()).toContain(path);
+  expect(stderr).toContain(path);
   expect(await readFile(path, "utf8")).toBe(POLICY);
 });
 
@@ -275,17 +272,18 @@ test("uses the selected credential and owner answer in the policy workflow", asy
     expect(question).toContain("internet-facing");
     return "Private service";
   };
-  const stderr = captureCli(main, "stderr", true);
-  expect(await stderr.run(["policy"], f.deps), stderr.text()).toBe(0);
+  const { stderr } = await expectCliExit(0, ["policy"], f.deps, {
+    stderr: true,
+  });
   expect(f.client()!.configuration().apiKey).toBeUndefined();
   expect(f.client()!.configuration().env?.["CODEX_API_KEY"]).toBeUndefined();
   expect(f.client()!.prompts[1]).toContain("Private service");
-  expect(stderr.text()).toContain("CODEX_API_KEY");
-  expect(stderr.text()).not.toContain("synthetic-private-key");
-  expect(stderr.text()).toContain("--- /dev/null");
-  expect(stderr.text()).toContain("+Requests must be authorized");
-  expect(stderr.text()).toContain("Review notes:");
-  expect(stderr.text()).toContain("No repository files changed");
+  expect(stderr).toContain("CODEX_API_KEY");
+  expect(stderr).not.toContain("synthetic-private-key");
+  expect(stderr).toContain("--- /dev/null");
+  expect(stderr).toContain("+Requests must be authorized");
+  expect(stderr).toContain("Review notes:");
+  expect(stderr).toContain("No repository files changed");
   expect(await readdir(f.repository)).toEqual([]);
 });
 
@@ -300,10 +298,13 @@ test("cancels a dry run even if preflight returns after SIGTERM", async () => {
       return result;
     };
   });
-  const stdout = captureCli(main, "stdout");
-  expect(await stdout.run(["policy", "--dry-run", "--json"], f.deps)).toBe(143);
+  const { stdout } = await expectCliExit(
+    143,
+    ["policy", "--dry-run", "--json"],
+    f.deps,
+  );
   expect(signal?.aborted).toBe(true);
-  expect(stdout.text()).toBe("");
+  expect(stdout).toBe("");
   expect(f.signals.listeners.get("SIGTERM")?.size).toBe(0);
   await expect(f.client()!.preflight()).rejects.toThrow("closed");
 });
@@ -326,24 +327,27 @@ test("terminal displays escape controls while machine formats preserve policy by
     run: async (stage) => stageResult(stage, content, note),
   });
   const args = ["policy", "--path", scope];
-  const preview = captureCli(main, "stderr");
-  expect(await preview.run(args, f.deps)).toBe(0);
-  expect(preview.text()).not.toMatch(/[\u001b\p{Bidi_Control}]/u);
-  expect(preview.text()).toContain("\\u001b[2J");
-  expect(preview.text()).toContain("+Trailing spaces  ");
+  const { stderr: preview } = await expectCliExit(0, args, f.deps);
+  expect(preview).not.toMatch(/[\u001b\p{Bidi_Control}]/u);
+  expect(preview).toContain("\\u001b[2J");
+  expect(preview).toContain("+Trailing spaces  ");
   for (const char of controls)
-    expect(preview.text()).toContain(
+    expect(preview).toContain(
       `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
     );
   credentials(f.deps);
   const run = async (...flags: string[]) => {
-    const { stdout, stderr, runCli } = createCliTest(main, {
-      stdout: true,
-      stderr: true,
-    });
-    expect(await runCli([...args, ...flags], f.deps), stderr.text()).toBe(0);
-    expect(stderr.text()).not.toContain("Policy target:");
-    return stdout.text();
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [...args, ...flags],
+      f.deps,
+      {
+        stdout: true,
+        stderr: true,
+      },
+    );
+    expect(stderr).not.toContain("Policy target:");
+    return stdout;
   };
   for (const output of [await run("--dry-run"), await run("--format=toon")]) {
     expect(output).not.toMatch(/[\u001b\p{Bidi_Control}]/u);
@@ -391,15 +395,13 @@ test.each([false, true])(
         yield* policyEvents(stage);
       },
     });
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["policy", "--output-dir", "../policy", ...envelope],
-        f.deps,
-      ),
-    ).toBe(interrupted ? 130 : 2);
+    const { stdout, stderr } = await expectCliExit(
+      interrupted ? 130 : 2,
+      ["policy", "--output-dir", "../policy", ...envelope],
+      f.deps,
+    );
     if (interrupted) expect(signal?.aborted).toBe(true);
-    const result = JSON.parse(stdout.text());
+    const result = JSON.parse(stdout);
     expect(result).toMatchObject({
       ok: false,
       error: { code: "POLICY_FAILED" },
@@ -408,8 +410,8 @@ test.each([false, true])(
       interrupted ? "Ctrl-C" : "Synthetic generation failure",
     );
     expect(result).not.toHaveProperty("data");
-    expect(stderr.text()).toContain(result.error.message);
-    expect(stderr.text()).toContain(`Saved artifacts: ${f.outputDir}`);
+    expect(stderr).toContain(result.error.message);
+    expect(stderr).toContain(`Saved artifacts: ${f.outputDir}`);
     expect(await readdir(f.outputDir)).toContain("threatmodel.md");
     expect(await readdir(f.repository)).toEqual([]);
     await expect(f.client()!.preflight()).rejects.toThrow("closed");
@@ -430,10 +432,9 @@ test("argument and setup errors reach full-output stdout before policy initializ
     [[...envelope, "policy", ".", "extra"], "Unexpected positional argument"],
     [["policy", "--max-cost", "0", ...envelope], "Too small"],
   ] as const) {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, deps)).toBe(2);
-    expect(stderr.text()).not.toContain('"ok": false');
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(2, args, deps);
+    expect(stderr).not.toContain('"ok": false');
+    expect(JSON.parse(stdout)).toMatchObject({
       ok: false,
       error: { message: expect.stringContaining(message) },
     });
@@ -467,9 +468,10 @@ test("Ctrl-C at an owner question cancels policy generation without a process si
       });
     },
   };
-  const stderr = captureCli(main, "stderr", true);
-  expect(await stderr.run(["policy"], f.deps)).toBe(130);
-  expect(stderr.text()).toContain("canceled by Ctrl-C");
+  const { stderr } = await expectCliExit(130, ["policy"], f.deps, {
+    stderr: true,
+  });
+  expect(stderr).toContain("canceled by Ctrl-C");
   expect(f.client()!.prompts).toHaveLength(1);
   expect(await readdir(f.repository)).toEqual([]);
 });

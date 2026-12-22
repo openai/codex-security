@@ -16,7 +16,8 @@ import { main } from "../src/cli.js";
 import type { ExternalFindingEvidence } from "../src/external-import-models.js";
 import { readVendorFindings, normalizeWizJson } from "../src/wiz-findings.js";
 import { capture } from "./cli-fixtures.js";
-import { createCliTest, failingOutput } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { failingOutput } from "./support/cli-run.js";
 import roundtripFixtures from "./fixtures/wiz-details-roundtrip.json" with { type: "json" };
 
 const wizPackage = {
@@ -432,19 +433,18 @@ test("the CLI publishes all three Wiz families with separate IDs for one vendor 
   };
   const f = await cloudFixture({ data });
   const ids = ["sast:occurrence-1", "secret:occurrence-1", "iac:occurrence-1"];
-  const preview = createCliTest(main);
-  expect(await preview.runCli([...f.command, "--dry-run"], f.cliDeps)).toBe(0);
+  const preview = await expectCliExit(
+    0,
+    [...f.command, "--dry-run"],
+    f.cliDeps,
+  );
   expect(
-    JSON.parse(preview.stdout.text()).findings.map(
+    JSON.parse(preview.stdout).findings.map(
       (row: { source_finding_id: string }) => row.source_finding_id,
     ),
   ).toEqual(ids);
   expect(f.posts).toBeEmpty();
-  const upload = createCliTest(main);
-  expect(
-    await upload.runCli([...f.command, "--yes"], f.cliDeps),
-    upload.stderr.text(),
-  ).toBe(0);
+  await expectCliExit(0, [...f.command, "--yes"], f.cliDeps);
   const request = JSON.parse(f.posts[0]!);
   expect(request.items).toMatchObject([
     { source_finding_id: ids[0], evidence: { source_data: sast } },
@@ -874,14 +874,12 @@ test("failed CLI preparations keep diagnostics with output filters and full outp
   const f = await cloudFixture();
   await rm(f.file);
   const fail = async (...flags: string[]) => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [...f.command.slice(0, -2), ...flags, "--yes"],
-        f.cliDeps,
-      ),
-    ).toBe(2);
-    return cli.stdout.text() || cli.stderr.text();
+    const cli = await expectCliExit(
+      2,
+      [...f.command.slice(0, -2), ...flags, "--yes"],
+      f.cliDeps,
+    );
+    return cli.stdout || cli.stderr;
   };
   expect(
     JSON.parse(await fail("--format", "json", "--filter-output", "counts")),
@@ -910,9 +908,8 @@ test("interrupted full output preserves acknowledged receipts and resumes", asyn
   f.state.brokenReadback = true;
   const command = [...f.command, "--full-output", "--yes"];
   const run = async (exit: number) => {
-    const cli = createCliTest(main);
-    expect(await cli.runCli(command, f.cliDeps)).toBe(exit);
-    return JSON.parse(cli.stdout.text());
+    const cli = await expectCliExit(exit, command, f.cliDeps);
+    return JSON.parse(cli.stdout);
   };
   const first = await run(2);
   expect(first).toMatchObject({

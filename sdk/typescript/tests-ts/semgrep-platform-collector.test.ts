@@ -4,7 +4,6 @@ import {
   collectSemgrepPlatformFindings,
   type SemgrepPlatformOptions,
 } from "../src/semgrep-platform-collector.js";
-import { main } from "../src/cli.js";
 import {
   normalizeSelectedSemgrepPlatformFindings,
   normalizeSemgrepPlatformFindings,
@@ -14,7 +13,7 @@ import {
 import { selectLocalExternalFindings } from "../src/external-findings-local.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
 import { dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { projectedSemgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 
@@ -904,19 +903,21 @@ const cliArgs = [
 
 test("CLI emits a replayable report for the requested product", async () => {
   const fetch = mock(projectFetch({ ...project, url: null }, [native]));
-  const cli = createCliTest(main);
   const flags = cliArgs.map((flag) =>
     flag
       .replace("--semgrep-deployment", "--deployment")
       .replace("--semgrep-ref", "--ref"),
   );
-  const code = await cli.runCli([...flags, "--source-repository-url", url], {
-    ...dependencies({ environment }),
-    hostedScannerFetch: fetch,
-  });
-  expect(code).toBe(0);
-  expect(cli.stderr.text()).toBe("");
-  const report = JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(
+    0,
+    [...flags, "--source-repository-url", url],
+    {
+      ...dependencies({ environment }),
+      hostedScannerFetch: fetch,
+    },
+  );
+  expect(cli.stderr).toBe("");
+  const report = JSON.parse(cli.stdout);
   expect(report).toMatchObject({
     project: { id: "77", name: project.name, url },
     ref: options.ref,
@@ -944,15 +945,17 @@ test("CLI escapes human-readable output while retaining native JSON and YAML", a
     ["json", true],
     ["yaml", false],
   ] as const) {
-    const cli = createCliTest(main, { stdout: tty });
     const args =
       format === undefined ? cliArgs.slice(0, -2) : cliArgs.with(-1, format);
-    const code = await cli.runCli(args, {
-      ...dependencies({ environment }),
-      hostedScannerFetch: responses(Response.json({ findings: [row] })).fetch,
-    });
-    expect(code).toBe(0);
-    const output = cli.stdout.text();
+    const { stdout: output } = await expectCliExit(
+      0,
+      args,
+      {
+        ...dependencies({ environment }),
+        hostedScannerFetch: responses(Response.json({ findings: [row] })).fetch,
+      },
+      { stdout: tty },
+    );
     if (format === undefined || format === "md" || (format === "toon" && tty)) {
       expect(output).not.toContain("\u001b");
       expect(output).not.toContain("\u009b");
@@ -969,15 +972,13 @@ test("CLI escapes human-readable output while retaining native JSON and YAML", a
 });
 
 test("CLI preserves native Semgrep error details in structured output and escapes the terminal diagnostic", async () => {
-  const cli = createCliTest(main);
   const detail = "scope \u202edenied\npermissions:\tread";
-  const code = await cli.runCli([...cliArgs, "--full-output"], {
+  const cli = await expectCliExit(2, [...cliArgs, "--full-output"], {
     ...dependencies({ environment }),
     hostedScannerFetch: responses(new Response(detail, { status: 403 })).fetch,
   });
-  expect(code).toBe(2);
-  expect(cli.stderr.text()).toContain("scope \\u202edenied permissions: read");
-  expect(JSON.parse(cli.stdout.text()).error.message).toContain(detail);
+  expect(cli.stderr).toContain("scope \\u202edenied permissions: read");
+  expect(JSON.parse(cli.stdout).error.message).toContain(detail);
 });
 
 test("CLI checks the token and its origin before fetching", async () => {
@@ -991,13 +992,11 @@ test("CLI checks the token and its origin before fetching", async () => {
       "SEMGREP_URL",
     ],
   ] as const) {
-    const cli = createCliTest(main);
-    const code = await cli.runCli(cliArgs, {
+    const cli = await expectCliExit(2, cliArgs, {
       ...dependencies({ environment: env }),
       hostedScannerFetch: fetch,
     });
-    expect(code).toBe(2);
-    expect(cli.stdout.text() + cli.stderr.text()).toContain(diagnostic);
+    expect(cli.stdout + cli.stderr).toContain(diagnostic);
   }
   expect(fetch).not.toHaveBeenCalled();
 });

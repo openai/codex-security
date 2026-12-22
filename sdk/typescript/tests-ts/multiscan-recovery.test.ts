@@ -4,6 +4,8 @@ import type { ScanResult } from "../src/result.js";
 import * as artifactExport from "../src/artifact-export.js";
 import { zipSync } from "fflate";
 import { fileURLToPath } from "node:url";
+import { expectCliExit } from "./support/cli-expect.js";
+import { writeCompactJson } from "./support/json.js";
 import {
   access,
   appendFile,
@@ -20,7 +22,6 @@ import {
 } from "node:fs/promises";
 import type { CoverageDocument } from "../src/models.js";
 import { Database } from "bun:sqlite";
-import { createCliTest, captureCli } from "./support/cli-run.js";
 import { resolving } from "./support/promises.js";
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -28,7 +29,6 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
 import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { BATCH_COST_EXHAUSTED } from "../src/batch-cost.js";
-import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import { loadContract } from "../src/contract.js";
 import * as contracts from "../src/contract.js";
@@ -80,8 +80,8 @@ function bulkCli(
     environment: setup.environment,
   });
   return async (extra: string[] = [], expected = 0) => {
-    const cli = createCliTest(main);
-    const code = await cli.runCli(
+    const { stdout, stderr } = await expectCliExit(
+      expected,
       [
         "bulk-scan",
         paths.input,
@@ -100,9 +100,6 @@ function bulkCli(
         }),
       },
     );
-    const stderr = cli.stderr.text();
-    expect(code, stderr).toBe(expected);
-    const stdout = cli.stdout.text();
     return { stderr, summary: stdout ? JSON.parse(stdout) : undefined };
   };
 }
@@ -1337,14 +1334,11 @@ describe("multiscan", () => {
         path = join(dir, "threatmodel.md");
         const draft = join(dir, "policy-draft.json");
         const save = (content: string) =>
-          writeFile(
-            draft,
-            JSON.stringify({
-              documentType: "codex-security.policy-draft",
-              status: "threat_model_ready",
-              threatModel: { format: "markdown", content },
-            }),
-          );
+          writeCompactJson(draft, {
+            documentType: "codex-security.policy-draft",
+            status: "threat_model_ready",
+            threatModel: { format: "markdown", content },
+          });
         await mkdir(dir, { recursive: true });
         await save("# Model\n");
         await writeThreatModel(dir);
@@ -1991,10 +1985,10 @@ describe("multiscan", () => {
       mode: "standard",
     }));
     await mkdir(paths.output);
-    await writeFile(
-      join(paths.output, "manifest.json"),
-      JSON.stringify({ version: 2, tasks }),
-    );
+    await writeCompactJson(join(paths.output, "manifest.json"), {
+      version: 2,
+      tasks,
+    });
     // Only an attempt with a representable number can be resumed.
     await mkdir(
       join(paths.output, "artifacts", "untouched", "attempt-9007199254740992"),
@@ -2296,10 +2290,12 @@ describe("multiscan", () => {
       ["--recover"],
       [paths.input, "--output-dir", paths.output, "--recover"],
     ]) {
-      const error = captureCli(main, "stderr");
-      const code = await error.run(["bulk-scan", ...args], dependencies());
-      expect(code).toBe(2);
-      expect(error.text()).toMatch(/recovery requires/i);
+      const { stderr: error } = await expectCliExit(
+        2,
+        ["bulk-scan", ...args],
+        dependencies(),
+      );
+      expect(error).toMatch(/recovery requires/i);
     }
   });
 
@@ -2565,13 +2561,10 @@ describe("multiscan", () => {
     const { paths, source } = await repositoryFixture("project");
     const report = join(paths.root, "input.sarif");
     const sarif = snykSarif();
-    const save = () => writeFile(report, JSON.stringify(sarif));
+    const save = () => writeCompactJson(report, sarif);
     await save();
     const config = join(paths.root, "scan.json");
-    await writeFile(
-      config,
-      JSON.stringify({ scan: { inputs: ["input.sarif"] } }),
-    );
+    await writeCompactJson(config, { scan: { inputs: ["input.sarif"] } });
     const run = mock(completeRun);
     const bulk = bulkCli(paths, run, ["-c", config]);
     expect((await bulk()).summary.completed).toBe(1);
@@ -2645,7 +2638,7 @@ describe("multiscan", () => {
         if (problem === "different revision")
           value.scan.target.revision = "0".repeat(40);
         else value.scan.status = problem;
-        await writeFile(manifest, JSON.stringify(value));
+        await writeCompactJson(manifest, value);
         expect(
           (await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT })).manifest
             .scan.status,
@@ -2784,10 +2777,7 @@ describe("multiscan", () => {
   async function useCustomCoverage(scanDir: string) {
     const path = join(scanDir, "coverage.json");
     const coverage = JSON.parse(await readFile(path, "utf8"));
-    await writeFile(
-      path,
-      JSON.stringify({ ...coverage, schemaVersion: "custom-test" }),
-    );
+    await writeCompactJson(path, { ...coverage, schemaVersion: "custom-test" });
     await reseal(scanDir);
   }
 

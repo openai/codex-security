@@ -1,3 +1,4 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest, failingOutput } from "./support/cli-run.js";
 import {
   copyFileSync,
@@ -52,28 +53,25 @@ test("interactive update checks read the latest tag from the selected registry a
     const fetch = mock(async (_url: unknown) =>
       Response.json({ version: "0.2.0" }),
     );
-    const cli = createCliTest(main, { stderr: true });
     const deps = dependencies({
       environment,
       onUpdateCheck: (signal) =>
         checkForUpdate({ environment, currentVersion, fetch, signal }),
     });
-    expect(await cli.runCli(info, deps)).toBe(0);
+    const cli = await expectCliExit(0, info, deps, { stderr: true });
     expect(fetch.mock.lastCall?.[0]?.toString()).toBe(
       registry + "/%40openai%2Fcodex-security/latest",
     );
-    expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
-    expect(cli.stderr.text()).toContain("0.1.0 → 0.2.0");
-    expect(cli.stderr.text()).toContain(
-      "Run: npx @openai/codex-security@latest",
-    );
+    expect(JSON.parse(cli.stdout)).toHaveProperty("cliVersion");
+    expect(cli.stderr).toContain("0.1.0 → 0.2.0");
+    expect(cli.stderr).toContain("Run: npx @openai/codex-security@latest");
   }
 });
 
 test("finishing the command aborts the registry request without waiting for it to settle", async () => {
   let requestSignal: AbortSignal | undefined;
-  const cli = createCliTest(main, { stderr: true });
-  const code = await cli.runCli(
+  const cli = await expectCliExit(
+    0,
     info,
     dependencies({
       onUpdateCheck: (signal) =>
@@ -86,12 +84,12 @@ test("finishing the command aborts the registry request without waiting for it t
           },
         }),
     }),
+    { stderr: true },
   );
-  expect(code).toBe(0);
   expect(requestSignal?.aborted).toBe(true);
   expect(requestSignal?.reason.name).toBe("AbortError");
-  expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
-  expect(cli.stderr.text()).toBe("");
+  expect(JSON.parse(cli.stdout)).toHaveProperty("cliVersion");
+  expect(cli.stderr).toBe("");
 });
 
 test("update instructions follow the installation layout ahead of the invoking package manager", () => {
@@ -262,17 +260,15 @@ test("global npm updates support nvm checkouts and isolate npm from the invoking
 
 test("metadata takes precedence over an explicit update", async () => {
   for (const flag of ["--help", "--version", "--schema", "--llms"]) {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["--update", flag],
-        dependencies({
-          environment: { npm_command: "exec" },
-        }),
-      ),
-    ).toBe(0);
-    expect(stdout.text()).not.toBe("");
-    expect(stderr.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["--update", flag],
+      dependencies({
+        environment: { npm_command: "exec" },
+      }),
+    );
+    expect(stdout).not.toBe("");
+    expect(stderr).toBe("");
   }
 });
 
@@ -353,8 +349,8 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
   const check = mock(async () => notice);
   const deps = dependencies({ onUpdateCheck: check });
   await using dir = await scopedTemporaryDirectory("offline-init-");
-  await createCliTest(main).runCli(info, deps);
-  const cli = createCliTest(main, { stderr: true });
+  await createCliTest().runCli(info, deps);
+  const cli = createCliTest({ stderr: true });
   for (const args of [
     ["--help"],
     ["--version"],
@@ -382,11 +378,10 @@ test("disabled notices, noninteractive output and metadata skip registry calls",
 });
 
 test("a failed registry lookup or banner write preserves command results and cancellation", async () => {
-  const cli = createCliTest(main, { stderr: true });
   const offline = dependencies({ onUpdateCheck: rejecting("offline") });
-  expect(await cli.runCli(info, offline)).toBe(0);
-  expect(JSON.parse(cli.stdout.text())).toHaveProperty("cliVersion");
-  expect(cli.stderr.text()).toBe("");
+  const cli = await expectCliExit(0, info, offline, { stderr: true });
+  expect(JSON.parse(cli.stdout)).toHaveProperty("cliVersion");
+  expect(cli.stderr).toBe("");
   const stderr = capture(true);
   const write = stderr.stream.write;
   const failBanner = mock(throwing("banner failed"));

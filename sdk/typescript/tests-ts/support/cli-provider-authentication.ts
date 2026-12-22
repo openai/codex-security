@@ -4,11 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect } from "bun:test";
 import { initGitFixture } from "../git-fixture.js";
-import {
-  main,
-  runCodexSkillCommand,
-  runRepositoryCommand,
-} from "../../src/cli.js";
+import { runCodexSkillCommand, runRepositoryCommand } from "../../src/cli.js";
 import type { JsonObject } from "../../src/index.js";
 import { dependencies as cliDependencies } from "../cli-fixtures.js";
 import { createCliTest } from "./cli-run.js";
@@ -53,7 +49,7 @@ export async function runProviderSkill(
       { mode: 0o600 },
     );
   }
-  const { stdout, stderr, runCli } = createCliTest(main);
+  const { stdout, stderr, runCli } = createCliTest();
 
   const status = await runCli(
     [

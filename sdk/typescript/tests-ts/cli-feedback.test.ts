@@ -4,7 +4,6 @@ import { Database } from "bun:sqlite";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, mock, test } from "bun:test";
-import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
@@ -15,7 +14,7 @@ import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 
 async function run(args: string[], deps = dependencies()) {
-  const { stdout, stderr, runCli } = createCliTest(main);
+  const { stdout, stderr, runCli } = createCliTest();
   deps.sendFeedback ??= async ({ scan, includeLogs, reason }) => {
     expect(reason).toBe("Scan stopped");
     return {

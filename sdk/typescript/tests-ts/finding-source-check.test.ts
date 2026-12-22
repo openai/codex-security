@@ -1,17 +1,14 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { main } from "../src/cli.js";
 import * as targets from "../src/targets.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("finding-source-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "finding-source-");
 
 const path = "src/api.ts";
 const service = "services/payments";
@@ -47,7 +44,7 @@ async function fixture(count = 1) {
     })),
   );
   async function validate(onCodex: OnCodex, ...flags: string[]) {
-    const cli = createCliTest(main);
+    const cli = createCliTest();
     const status = await cli.runCli(
       ["validate", "findings.json", "--json", ...flags],
       dependencies({ currentDirectory: root, onCodex }),

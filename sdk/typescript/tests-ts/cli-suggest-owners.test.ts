@@ -1,7 +1,6 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
-import { main } from "../src/cli.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import {
@@ -10,14 +9,16 @@ import {
   PLUGIN_ROOT,
 } from "./plugin-root.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "owner-cli-");
 
-async function run(args: string[], deps = dependencies()) {
-  const { stdout, stderr, runCli } = createCliTest(main);
-  const code = await runCli(["suggest-owners", ...args, "--json"], deps);
-  return { code, stdout: stdout.text(), stderr: stderr.text() };
+function run(expectedExit: number, args: string[], deps = dependencies()) {
+  return expectCliExit(
+    expectedExit,
+    ["suggest-owners", ...args, "--json"],
+    deps,
+  );
 }
 
 test("resolves exported findings against the selected Git checkout and reports lookup failures per finding", async () => {
@@ -62,6 +63,7 @@ test("resolves exported findings against the selected Git checkout and reports l
     ],
   };
   const result = await run(
+    0,
     [
       "findings.json",
       "--source-root",
@@ -73,7 +75,6 @@ test("resolves exported findings against the selected Git checkout and reports l
     ],
     dependencies({ currentDirectory: directory, environment }),
   );
-  expect(result.code, result.stderr).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({
     revision,
     model: "selected-model",
@@ -86,10 +87,10 @@ test("resolves exported findings against the selected Git checkout and reports l
     join(repository, ".git", "objects", blob.slice(0, 2), blob.slice(2)),
   );
   const partial = await run(
+    2,
     [input],
     dependencies({ currentDirectory: repository, environment }),
   );
-  expect(partial.code, partial.stderr).toBe(2);
   expect(JSON.parse(partial.stdout)).toMatchObject({
     revision,
     results: [identified, { ...other, status: "error", owner: null }],
@@ -109,7 +110,7 @@ test("rejects malformed finding input and extra paths before model execution", a
   });
   deps.suggestOwners = lookup;
   for (const args of [["invalid.json"], [LEGACY_FINDINGS_PATH, "extra"]]) {
-    expect((await run(args, deps)).code).toBe(2);
+    await run(2, args, deps);
   }
   expect(lookup).not.toHaveBeenCalled();
 });
@@ -131,8 +132,7 @@ test.each([
       reason = options?.signal?.reason;
       throw new Error("Owner lookup failed.");
     };
-    const result = await run([LEGACY_FINDINGS_PATH], deps);
-    expect(result.code).toBe(code);
+    const result = await run(code, [LEGACY_FINDINGS_PATH], deps);
     expect(reason).toBe(signal ?? undefined);
     expect(result.stderr).toContain(
       signal ? "Owner suggestions canceled." : "Owner lookup failed.",

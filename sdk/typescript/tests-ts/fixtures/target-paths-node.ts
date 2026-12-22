@@ -12,7 +12,6 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { main } from "../../src/cli.js";
 import { runComponentScans } from "../../src/component-scan.js";
 import { runWorkbench } from "../../src/runtime.js";
 import { runArtifactExport } from "../../src/artifact-export.js";
@@ -60,7 +59,7 @@ async function cli(
     interactive = false,
   }: { error?: RegExp; interactive?: boolean } = {},
 ) {
-  const { runCli, stderr, stdout } = createCliTest(main, {
+  const { runCli, stderr, stdout } = createCliTest({
     stderr: interactive,
   });
   const code = await runCli(args, { ...deps(), ...overrides });

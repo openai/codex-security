@@ -5,7 +5,6 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 import { join, sep } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import modelscan from "../../../examples/modelscan/report.json";
-import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
   prepareNormalizedLocalImport,
@@ -17,6 +16,7 @@ import {
   FakeSignals,
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
 import { trivyReport } from "./support/trivy-import-fixtures.js";
@@ -85,10 +85,8 @@ async function fixture(provider = "wiz", destination = "local") {
     "tenant-example/findings",
     ...(provider === "opengrep" ? ["--source-repository-url", url] : []),
   ];
-  async function run(args: string[], exit = 0, tty = false) {
-    const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
-    expect(await runCli(args, deps), stderr.text()).toBe(exit);
-    return { stdout: stdout.text(), stderr: stderr.text() };
+  function run(args: string[], exit = 0, tty = false) {
+    return expectCliExit(exit, args, deps, { stdout: tty });
   }
   return {
     root,
@@ -214,7 +212,7 @@ test("a local preview, declined confirmation or excluded batch does not open the
     ],
   });
   expect((await f.run(f.command, 2)).stderr).toContain("needs confirmation");
-  const cli = createCliTest(main);
+  const cli = createCliTest();
   const confirm = mock(async (question: string, defaultValue: boolean) => {
     expect(question).toBe("Store this finding locally?");
     expect(defaultValue).toBe(false);
@@ -239,7 +237,7 @@ test("a local preview, declined confirmation or excluded batch does not open the
 
 test("a partial local import stores only accepted findings and updates their existing identities", async () => {
   const f = await fixture();
-  const first = createCliTest(main);
+  const first = createCliTest();
   await f.write([
     f.record,
     { ...f.record, id: "excluded", vendorSeverity: "not-a-severity" },
@@ -531,17 +529,18 @@ test.skipIf(process.platform === "win32")(
     const replacement = join(entry, "replacement");
     await symlink(join(f.repository, "child"), link);
     await symlink(join(other, "child"), replacement);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(["findings", "imported", `${link}${sep}..`, "--json"], {
+    const cli = await expectCliExit(
+      0,
+      ["findings", "imported", `${link}${sep}..`, "--json"],
+      {
         ...f.deps,
         readLocalExternalFindings: async (selection, settings) => {
           await rename(replacement, link);
           return readLocalExternalFindings(selection, settings);
         },
-      }),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual({
+      },
+    );
+    expect(JSON.parse(cli.stdout)).toEqual({
       repository: other,
       findings: [],
     });

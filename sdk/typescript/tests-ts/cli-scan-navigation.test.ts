@@ -14,6 +14,7 @@ import {
   fakeResult,
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { writeJsonLines } from "./support/json.js";
@@ -92,7 +93,7 @@ describe("scan navigation", () => {
   test.each(["patch", "verify-fix", "publish scan"])(
     "%s --scan latest refuses to fall back to a sibling worktree",
     async (command) => {
-      const cli = createCliTest(main);
+      const cli = createCliTest();
       const args = [...command.split(" "), "--scan", "latest"];
       if (command === "publish scan")
         args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");
@@ -173,20 +174,27 @@ describe("scan navigation", () => {
       await using temp = await scopedTemporaryDirectory("scan-navigation-");
       const deps = await history(temp.path, status);
       const selector = tty ? ["latest"] : [];
-      const show = createCliTest(main, { stdout: tty });
-      expect(await show.runCli(["scans", "show", ...selector], deps)).toBe(0);
-      expect(show.stderr.text()).toContain(`Scan ${completedId} · complete`);
-      expect(show.stderr.text()).toContain("Selected latest completed scan");
-      expect(show.stderr.text()).toContain(`updated ${completed.updatedAt}`);
-      expect(show.stderr.text()).not.toContain("scans logs");
-      const logs = createCliTest(main, { stdout: tty });
-      expect(await logs.runCli(["scans", "logs", ...selector], deps)).toBe(0);
-      expect(logs.stderr.text()).toContain(`Scan ${latestId} · ${status}`);
-      expect(logs.stderr.text()).toContain("including failed and active runs");
-      expect(logs.stderr.text()).toContain(`scans show ${latestId}`);
-      const json = createCliTest(main);
-      expect(await json.runCli(["scans", "logs", "--json"], deps)).toBe(0);
-      const text = json.stdout.text();
+      const show = await expectCliExit(
+        0,
+        ["scans", "show", ...selector],
+        deps,
+        { stdout: tty },
+      );
+      expect(show.stderr).toContain(`Scan ${completedId} · complete`);
+      expect(show.stderr).toContain("Selected latest completed scan");
+      expect(show.stderr).toContain(`updated ${completed.updatedAt}`);
+      expect(show.stderr).not.toContain("scans logs");
+      const logs = await expectCliExit(
+        0,
+        ["scans", "logs", ...selector],
+        deps,
+        { stdout: tty },
+      );
+      expect(logs.stderr).toContain(`Scan ${latestId} · ${status}`);
+      expect(logs.stderr).toContain("including failed and active runs");
+      expect(logs.stderr).toContain(`scans show ${latestId}`);
+      const json = await expectCliExit(0, ["scans", "logs", "--json"], deps);
+      const text = json.stdout;
       const { threadId, sessions } = JSON.parse(text);
       expect(threadId).toBe("latest-thread");
       const ids = sessions.map((s: { threadId: string }) => s.threadId);
@@ -197,7 +205,7 @@ describe("scan navigation", () => {
       );
       expect(text).toContain("Bearer SYNTHETIC_TOKEN");
       expect(text.includes("PRIVATE LATER SESSION")).toBe(status === "running");
-      expect(json.stderr.text()).toBe("");
+      expect(json.stderr).toBe("");
     },
   );
 
@@ -205,36 +213,38 @@ describe("scan navigation", () => {
     await using temp = await scopedTemporaryDirectory("scan-navigation-");
     const deps = await history(temp.path);
     for (const command of ["show", "logs"]) {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(["scans", command, latestId.slice(0, 8)], deps),
-      ).toBe(0);
-      expect(cli.stderr.text()).toContain(`scans show ${latestId}`);
-      expect(cli.stderr.text()).toContain(`scans logs ${latestId}`);
-      expect(cli.stderr.text()).not.toContain("Selected latest");
+      const cli = await expectCliExit(
+        0,
+        ["scans", command, latestId.slice(0, 8)],
+        deps,
+      );
+      expect(cli.stderr).toContain(`scans show ${latestId}`);
+      expect(cli.stderr).toContain(`scans logs ${latestId}`);
+      expect(cli.stderr).not.toContain("Selected latest");
     }
-    const json = createCliTest(main);
-    expect(await json.runCli(["scans", "show", "--json"], deps)).toBe(0);
-    expect(JSON.parse(json.stdout.text())).toEqual(completed);
-    expect(json.stderr.text()).toBe("");
+    const json = await expectCliExit(0, ["scans", "show", "--json"], deps);
+    expect(JSON.parse(json.stdout)).toEqual(completed);
+    expect(json.stderr).toBe("");
   });
 
   test("uses the lifecycle start in navigation and interactive saved details", async () => {
     const startedAt = "2026-01-01T10:00:00Z";
     const scan = { ...completed, lifecycle: { startedAt } };
     const deps = dependencies({ onWorkbench: () => ({ scan }) });
-    const cli = createCliTest(main, { stdout: true });
-    expect(await cli.runCli(["scans", "show", completedId], deps)).toBe(0);
-    expect(cli.stderr.text()).toContain(`started ${startedAt}`);
-    expect(stripVTControlCharacters(cli.stdout.text())).toContain(
+    const cli = await expectCliExit(0, ["scans", "show", completedId], deps, {
+      stdout: true,
+    });
+    expect(cli.stderr).toContain(`started ${startedAt}`);
+    expect(stripVTControlCharacters(cli.stdout)).toContain(
       `STARTED  ${startedAt}`,
     );
 
-    const json = createCliTest(main);
-    expect(
-      await json.runCli(["scans", "show", completedId, "--json"], deps),
-    ).toBe(0);
-    expect(JSON.parse(json.stdout.text())).toEqual(scan);
+    const json = await expectCliExit(
+      0,
+      ["scans", "show", completedId, "--json"],
+      deps,
+    );
+    expect(JSON.parse(json.stdout)).toEqual(scan);
   });
 
   test.each(["json", "jsonl", "yaml", "toon", "md"])(
@@ -272,10 +282,9 @@ describe("scan navigation", () => {
         ],
         [[...publish, "--to", "linear", "--linear-team", "team"], preview],
       ] as const) {
-        const cli = createCliTest(main, { stdout: true });
         const args = [...command, "--format", format];
-        expect(await cli.runCli(args, deps)).toBe(0);
-        const text = cli.stdout.text();
+        const cli = await expectCliExit(0, args, deps, { stdout: true });
+        const text = cli.stdout;
         expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
         if (format === "yaml") expect(parseYaml(text)).toEqual(result);
         else if (format === "json" || format === "jsonl")
@@ -298,23 +307,21 @@ describe("scan navigation", () => {
       };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
       const run = async (...flags: string[]) => {
-        const cli = createCliTest(main);
-        expect(
-          await cli.runCli(
-            [
-              "scans",
-              "show",
-              completedId,
-              "--format",
-              format,
-              "--filter-output",
-              "title,label,note",
-              ...flags,
-            ],
-            deps,
-          ),
-        ).toBe(0);
-        return cli.stdout.text().trimEnd();
+        const cli = await expectCliExit(
+          0,
+          [
+            "scans",
+            "show",
+            completedId,
+            "--format",
+            format,
+            "--filter-output",
+            "title,label,note",
+            ...flags,
+          ],
+          deps,
+        );
+        return cli.stdout.trimEnd();
       };
       const text = await run();
       const total = estimateTokenCount(text);
@@ -336,66 +343,63 @@ describe("scan navigation", () => {
     const deps = dependencies({
       onWorkbench: () => ({ scan: { ...completed, label } }),
     });
-    const cli = createCliTest(main, { stdout: true });
-    expect(
-      await cli.runCli(
-        [
-          "scans",
-          "show",
-          completedId,
-          "--format",
-          "toon",
-          "--filter-output",
-          "label",
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    expect(cli.stdout.text()).toBe(
+    const cli = await expectCliExit(
+      0,
+      [
+        "scans",
+        "show",
+        completedId,
+        "--format",
+        "toon",
+        "--filter-output",
+        "label",
+      ],
+      deps,
+      { stdout: true },
+    );
+    expect(cli.stdout).toBe(
       '"Sample: \\"\\\\\\",\\u0008\\u000c\\u001b\\u009f\\u000a"\n',
     );
   });
 
   test("points to saved history when there are no completed scans", async () => {
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["scans", "show"], dependencies())).toBe(2);
-    expect(cli.stderr.text()).toContain("No completed scans");
-    expect(cli.stderr.text()).toContain("codex-security scans list");
-    expect(cli.stderr.text()).toContain("failed or active scans");
+    const cli = await expectCliExit(2, ["scans", "show"], dependencies());
+    expect(cli.stderr).toContain("No completed scans");
+    expect(cli.stderr).toContain("codex-security scans list");
+    expect(cli.stderr).toContain("failed or active scans");
   });
 
   test("completion navigation uses the complete scan ID without changing JSON", async () => {
     const result = new ScanResult({ ...fakeResult(["high"]), threadId: "" });
     result.manifest.scan.id = completedId;
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["scan", "--json"], dependencies({ result }))).toBe(
+    const cli = await expectCliExit(
       0,
+      ["scan", "--json"],
+      dependencies({ result }),
     );
-    expect(JSON.parse(cli.stdout.text())).toEqual(result.toJSON());
-    expect(cli.stderr.text()).toContain(`Scan ${completedId} · complete`);
-    expect(cli.stderr.text()).toContain(
-      `started ${result.manifest.scan.startedAt}`,
-    );
-    expect(cli.stderr.text()).toContain(`scans show ${completedId}`);
-    expect(cli.stderr.text()).toContain(`scans logs ${completedId}`);
-    expect(cli.stderr.text()).toContain(result.scanDir);
+    expect(JSON.parse(cli.stdout)).toEqual(result.toJSON());
+    expect(cli.stderr).toContain(`Scan ${completedId} · complete`);
+    expect(cli.stderr).toContain(`started ${result.manifest.scan.startedAt}`);
+    expect(cli.stderr).toContain(`scans show ${completedId}`);
+    expect(cli.stderr).toContain(`scans logs ${completedId}`);
+    expect(cli.stderr).toContain(result.scanDir);
   });
 
   test("mock scan completion points to its saved result without offering session logs", async () => {
     const result = new ScanResult({ ...fakeResult(), threadId: "" });
     result.manifest.scan.scope.runtimeStatus = "mock";
-    const cli = createCliTest(main, { stderr: true });
-    expect(await cli.runCli(["scan", "--mock"], dependencies({ result }))).toBe(
+    const cli = await expectCliExit(
       0,
+      ["scan", "--mock"],
+      dependencies({ result }),
+      { stderr: true },
     );
-    expect(cli.stderr.text()).toContain(
-      `scans show ${result.manifest.scan.id}`,
-    );
-    expect(cli.stderr.text()).toContain("MOCK FINDINGS");
-    const warning = cli.stderr.text().indexOf("Mock scan");
+    expect(cli.stderr).toContain(`scans show ${result.manifest.scan.id}`);
+    expect(cli.stderr).toContain("MOCK FINDINGS");
+    const warning = cli.stderr.indexOf("Mock scan");
     expect(warning).toBeGreaterThanOrEqual(0);
-    expect(cli.stderr.text().indexOf("\u001B[?1049h")).toBeGreaterThan(warning);
-    expect(cli.stderr.text()).not.toContain("scans logs");
+    expect(cli.stderr.indexOf("\u001B[?1049h")).toBeGreaterThan(warning);
+    expect(cli.stderr).not.toContain("scans logs");
   });
 
   test("identifies the registered scan and required custom prompts without a history lookup", async () => {
@@ -410,7 +414,6 @@ describe("scan navigation", () => {
     const promptFile = join(root, "instructions.md");
     await writeFile(promptFile, "Review the authorized source.");
     const failure = "Reducer could not record its result";
-    const cli = createCliTest(main);
     let lookups = 0;
     const deps = dependencies({
       currentDirectory: repository,
@@ -433,46 +436,42 @@ describe("scan navigation", () => {
         throw new Error("History unavailable");
       },
     });
-    expect(
-      await cli.runCli(
-        [
-          "scan",
-          "--json",
-          "--verbose",
+    const cli = await expectCliExit(
+      2,
+      [
+        "scan",
+        "--json",
+        "--verbose",
 
-          "--scan-prompt-file",
-          promptFile,
-          "--validation-prompt-file",
-          promptFile,
-        ],
-        deps,
-      ),
-    ).toBe(2);
+        "--scan-prompt-file",
+        promptFile,
+        "--validation-prompt-file",
+        promptFile,
+      ],
+      deps,
+    );
     expect(lookups).toBe(0);
-    expect(cli.stderr.text()).toContain(failure);
-    expect(cli.stderr.text()).toContain(`Scan ${latestId}`);
-    expect(cli.stderr.text()).toContain(startedAt);
-    expect(cli.stderr.text()).toContain("Last observed phase: reviewing files");
-    expect(
-      cli.stderr.text().split(`Output directory: ${scanDir}`),
-    ).toHaveLength(2);
-    expect(cli.stderr.text()).not.toContain("partial_output=");
-    expect(cli.stderr.text()).not.toContain("Partial output was kept");
-    expect(cli.stderr.text()).not.toContain("Retained results:");
-    expect(cli.stderr.text()).toContain(`scans show ${latestId}`);
-    expect(cli.stderr.text()).toContain(`scans logs ${latestId}`);
-    expect(cli.stderr.text()).toContain("Inspect the saved scan status");
-    expect(cli.stderr.text()).not.toContain("scans rerun");
-    expect(cli.stderr.text()).not.toContain("scans resume");
+    expect(cli.stderr).toContain(failure);
+    expect(cli.stderr).toContain(`Scan ${latestId}`);
+    expect(cli.stderr).toContain(startedAt);
+    expect(cli.stderr).toContain("Last observed phase: reviewing files");
+    expect(cli.stderr.split(`Output directory: ${scanDir}`)).toHaveLength(2);
+    expect(cli.stderr).not.toContain("partial_output=");
+    expect(cli.stderr).not.toContain("Partial output was kept");
+    expect(cli.stderr).not.toContain("Retained results:");
+    expect(cli.stderr).toContain(`scans show ${latestId}`);
+    expect(cli.stderr).toContain(`scans logs ${latestId}`);
+    expect(cli.stderr).toContain("Inspect the saved scan status");
+    expect(cli.stderr).not.toContain("scans rerun");
+    expect(cli.stderr).not.toContain("scans resume");
 
-    expect(cli.stderr.text()).toContain(
+    expect(cli.stderr).toContain(
       "original instructions via --scan-prompt-file and --validation-prompt-file",
     );
   });
 
   test("does not adopt another scan in the same directory before registration", async () => {
     const scanDir = join("/tmp", "shared-output-directory");
-    const cli = createCliTest(main);
     let lookups = 0;
     const deps = dependencies({
       onTurn: (_repository, options) => {
@@ -484,10 +483,10 @@ describe("scan navigation", () => {
         return { scans: [{ scanId: completedId, scanDir, startedAt }] };
       },
     });
-    expect(await cli.runCli(["scan", "--json"], deps)).toBe(2);
-    expect(cli.stderr.text()).toContain("Original scan registration failed");
-    expect(cli.stderr.text()).not.toContain("scans show");
-    expect(cli.stderr.text()).not.toContain(completedId);
+    const cli = await expectCliExit(2, ["scan", "--json"], deps);
+    expect(cli.stderr).toContain("Original scan registration failed");
+    expect(cli.stderr).not.toContain("scans show");
+    expect(cli.stderr).not.toContain(completedId);
     expect(lookups).toBe(0);
   });
 });
@@ -510,14 +509,12 @@ test("full scan output retrieves dismissed occurrences beyond the preview", asyn
       };
     },
   });
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      ["scans", "show", completedId.slice(0, 8), "--json", "--full-output"],
-      deps,
-    ),
-  ).toBe(0);
-  expect(JSON.parse(cli.stdout.text()).data).toMatchObject({
+  const cli = await expectCliExit(
+    0,
+    ["scans", "show", completedId.slice(0, 8), "--json", "--full-output"],
+    deps,
+  );
+  expect(JSON.parse(cli.stdout).data).toMatchObject({
     findingsTruncated: false,
     findings: [{}, dismissed],
   });

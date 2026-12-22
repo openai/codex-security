@@ -1,7 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -14,10 +13,9 @@ import {
 import { checkReportSchema } from "./support/dependency-report-fixtures.js";
 import { throwing } from "./support/errors.js";
 import { readJson, writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("finding-check-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
 
 async function fixture() {
   const repo = await temporaryDirectory();
@@ -32,7 +30,7 @@ async function fixture() {
     onCodex: OnCodex,
     environment?: NodeJS.ProcessEnv,
   ) {
-    const { stdout, stderr, runCli } = createCliTest(main);
+    const { stdout, stderr, runCli } = createCliTest();
     const status = await runCli(
       args,
       dependencies({ currentDirectory: repo, onCodex, environment }),

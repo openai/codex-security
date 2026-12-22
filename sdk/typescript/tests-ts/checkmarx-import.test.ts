@@ -3,7 +3,6 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { readCheckmarxFindings } from "../src/checkmarx-findings.js";
-import { main } from "../src/cli.js";
 import type { ExternalFinding } from "../src/external-findings.js";
 import { dependencies } from "./cli-fixtures.js";
 import {
@@ -70,7 +69,7 @@ test("previews gzipped CxSAST XML in the CLI without storing a finding", async (
     { remote: repositoryUrl },
   );
   await writeFile(fixture.file, gzipSync(xmlReport("High")));
-  const cli = createCliTest(main);
+  const cli = createCliTest();
   const code = await cli.runCli(
     [
       "publish",

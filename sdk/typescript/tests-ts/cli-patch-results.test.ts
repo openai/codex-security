@@ -11,11 +11,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
-import {
-  main,
-  runCodexSkillCommand,
-  runRepositoryCommand,
-} from "../src/cli.js";
+import { runCodexSkillCommand, runRepositoryCommand } from "../src/cli.js";
 import {
   dependencies,
   completePatch,
@@ -57,7 +53,7 @@ async function repositoryFixture(
     throw error;
   }
   async function patch(args: string[], options: FixtureOptions = {}) {
-    const { stdout, stderr, runCli } = createCliTest(main);
+    const { stdout, stderr, runCli } = createCliTest();
     const status = await runCli(
       ["patch", ...args, "--json"],
       dependencies({

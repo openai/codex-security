@@ -15,17 +15,14 @@ import {
   installStaleSkill,
   savedRecipe,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 
 type CliOptions = Parameters<typeof dependencies>[0];
 
 async function run(args: string[], options: CliOptions = {}, expectedExit = 0) {
-  const { runCli, stdout, stderr } = createCliTest(main);
-  expect(await runCli(args, dependencies(options)), stderr.text()).toBe(
-    expectedExit,
-  );
-  return { stdout: stdout.text(), stderr: stderr.text() };
+  return expectCliExit(expectedExit, args, dependencies(options));
 }
 
 let validate: ValidateFunction;
@@ -287,7 +284,7 @@ describe("scan argument errors", () => {
   test.each(["sync", "async"] as const)(
     "keeps the argument exit status when stderr fails (%s)",
     async (kind) => {
-      const { stdout } = createCliTest(main);
+      const { stdout } = createCliTest();
       const stderr = failingOutput(kind);
       const code = await main(
         ["scan", "--dry-run", "--mode", "bogus", "--json", "--full-output"],
