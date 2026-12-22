@@ -8,7 +8,7 @@ Use Node.js 22 or later. From the repository root with SDK dependencies installe
 
 ```sh
 node --test evals/optimize-container/test-eval.mjs
-pnpm --dir sdk/typescript run build:ci
+pnpm --dir sdk/typescript run build
 ```
 
 Review the fixtures before running them. Use a disposable Linux Docker daemon, BuildKit and a private directory outside the checkout. Point Docker at the intended Unix socket. The example assumes the system socket belongs to this executor. Do not run on a production machine. The builds may download pinned base images. Workloads run without network access.
