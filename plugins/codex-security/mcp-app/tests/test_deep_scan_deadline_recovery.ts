@@ -437,12 +437,8 @@ test(
       w.current,
     );
 
-    const { findings, review } = await f.finish();
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "current",
-      "parent",
-      "prior",
-    ]);
+    const { anchors, review } = await f.finish();
+    assert.deepEqual(anchors, ["current", "parent", "prior"]);
     assert.deepEqual(
       review.deferred
         .filter((row: { workerId: string }) => row.workerId === w.id)
@@ -471,11 +467,8 @@ test(
     // A result with host-owned fields cannot supersede the pending report.
     await w.result(true, [{ ...report, ...staleIds }], {});
 
-    const { findings } = await f.finish();
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "pending",
-      "prior",
-    ]);
+    const { anchors } = await f.finish();
+    assert.deepEqual(anchors, ["pending", "prior"]);
   },
 );
 
@@ -561,12 +554,8 @@ test(
     const { remediation: _, ...invalid } = finding("invalid", "fixture.py");
     await w.result(true, [finding("prior", "fixture.py"), invalid], {});
     await w.checkpoint([finding("current", "fixture.py")], {}, w.current);
-    const { findings, warnings } = await f.finish();
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "current",
-      "parent",
-      "prior",
-    ]);
+    const { anchors, warnings } = await f.finish();
+    assert.deepEqual(anchors, ["current", "parent", "prior"]);
     assert.ok(warnings.some((text) => text.includes("remediation")));
   },
 );
@@ -1054,12 +1043,12 @@ for (const marker of [true, false, "false", 0, undefined]) {
           { id: "verify", reason: "Review completed." },
         ],
       });
-      const { findings, review, warnings } = await f.finish();
-      const titles = findings.map((item) => item.identity.anchor);
+      const { anchors, review, warnings } = await f.finish();
       const terminal = marker === true || marker === undefined;
-      assert.ok(titles.includes("latest"));
-      assert.ok(!titles.includes("rejected"));
-      assert.equal(titles.includes("earlier"), !terminal);
+      assert.deepEqual(
+        anchors,
+        terminal ? ["latest", "parent"] : ["earlier", "latest", "parent"],
+      );
       assert.partialDeepStrictEqual(review.deferred, [{ candidateId: "open" }]);
       assert.equal(
         review.deferred.some(
@@ -1092,10 +1081,8 @@ test(
       explicitExclusions: [],
       resolvedDeferred: [{ id: "review", reason: "Review completed." }],
     });
-    const { findings, review } = await f.finish();
-    const anchors = findings.map((item) => item.identity.anchor);
-    assert.ok(anchors.includes("earlier"));
-    assert.ok(anchors.includes("latest"));
+    const { anchors, review } = await f.finish();
+    assert.deepEqual(anchors, ["earlier", "latest", "parent"]);
     assert.equal(
       review.deferred.some(
         (row: { reason: string }) => row.reason === "Review remains.",
@@ -1132,35 +1119,26 @@ test(
       deferred: [{ candidateId: "settled", reason: "Reopened task" }],
       explicitExclusions: [],
     });
-    const { findings, review } = await f.finish();
+    const { anchors, review } = await f.finish();
     assert.partialDeepStrictEqual(review.deferred, [
       { reason: "Reopened task" },
     ]);
-    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
-      "missing",
-      "reopened",
-    ]);
+    assert.deepEqual(anchors, ["missing", "reopened"]);
   },
 );
 
-for (const copy of [true, false]) {
-  test(
-    `a deadline keeps distinct reports and counts an exact parent copy once, copy=${copy}`,
-    linux,
-    async (t) => {
-      const f = await fixture(t, false);
-      const report = finding("same", "fixture.py");
-      await f.findings([report]);
-      const w = await f.worker("one");
-      await w.checkpoint([copy ? report : finding("different", "fixture.py")]);
-      const { findings } = await f.finish();
-      assert.deepEqual(
-        findings.map((item) => item.identity.anchor).sort(),
-        copy ? ["same"] : ["different", "same"],
-      );
-    },
-  );
-}
+test(
+  "a deadline keeps distinct reports and counts an exact parent copy once",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const report = finding("same", "fixture.py");
+    await f.findings([report]);
+    const w = await f.worker("one");
+    await w.checkpoint([finding("different", "fixture.py"), report]);
+    assert.deepEqual((await f.finish()).anchors, ["different", "same"]);
+  },
+);
 
 test(
   "a deadline keeps different evidence at the same anchor and location",
