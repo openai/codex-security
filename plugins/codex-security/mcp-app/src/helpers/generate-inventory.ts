@@ -168,7 +168,7 @@ function listFiles(repo: string, scope: string, mode: "scoped" | "inventory") {
 async function scopeCandidates(
   repo: string,
   scope: string,
-  excluded?: (path: string) => boolean,
+  excluded: ReturnType<typeof exclusionMatcher>,
 ): Promise<string[]> {
   if (regular(scope)) return [scope];
   const indexed = await directoryPaths(

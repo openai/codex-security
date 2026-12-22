@@ -154,7 +154,7 @@ export async function appliedDigest(
     path,
     digest,
     true,
-  ).catch((cause) => {
+  ).catch((cause: unknown) => {
     const reason = cause instanceof Error ? cause.message : String(cause);
     throw new Error(
       `Apply was not recorded. ${reason} The checkout may already contain the edit. Do not reapply it. Restore access to the original reviewed patch and retry recording the existing change.`,

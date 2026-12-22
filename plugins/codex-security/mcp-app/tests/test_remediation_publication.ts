@@ -155,7 +155,7 @@ test("failed remediation retries preserve ownership and verify only the exact re
   const file = join(targetPath, "fixture.py");
   await writeFile(file, "console.log('fixed');\n");
   await rename(saved, saved + ".moved");
-  const error = await update("applied", appliedAction.version, {
+  const error: unknown = await update("applied", appliedAction.version, {
     baseRevision: "unversioned",
     patchPath: generated.patchPath,
   }).catch((cause) => cause);

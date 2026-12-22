@@ -166,15 +166,6 @@ export async function prepareWorker(
     }
   }
   const base = optionalText(request.baseRevision, 512);
-  let reviewed = bytes;
-  if (action && action !== "apply" && !bytes)
-    reviewed = await requireMatchingPatchDigest(
-      database,
-      scanId,
-      patch.path,
-      patch.digest,
-      action === "generate",
-    );
   if (
     (action === "apply" || action === "verify") &&
     base !== current.base_revision
@@ -182,26 +173,33 @@ export async function prepareWorker(
     throw new Error(
       "The remediation base revision changed. Regenerate the patch before applying it.",
     );
+  let replay = current.replay_paths_json;
   if (action === "generate" || action === "verify") {
-    const expected =
-      action === "verify"
-        ? current.applied_content_digest
-        : current.base_content_digest;
+    const generate = action === "generate";
+    const reviewed =
+      bytes ??
+      (await requireMatchingPatchDigest(
+        database,
+        scanId,
+        patch.path,
+        patch.digest,
+        generate,
+      ));
     if (
       !(await remediationCheckoutSnapshot(
         database,
         scanId,
         current.base_revision,
-        expected,
-        action === "verify" ? current.replay_paths_json : null,
+        generate ? current.base_content_digest : current.applied_content_digest,
+        generate ? null : replay,
       ))
     )
       return;
+    if (generate) {
+      if (!reviewed) return;
+      replay = validateNewPatch(database, scanId, reviewed);
+    }
   }
-  const replay =
-    action === "generate"
-      ? validateNewPatch(database, scanId, reviewed!)
-      : current.replay_paths_json;
   if (state === "verified" && !verification)
     throw new Error("Verified remediation requires a verification summary.");
   const applied =
