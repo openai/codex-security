@@ -54,7 +54,7 @@ function applyRepairStatement(database: DatabaseSync, statement: string): void {
   else
     database.exec(
       statement.replace(
-        /^CREATE (UNIQUE INDEX|INDEX|TABLE|TRIGGER) /u,
+        /^CREATE (UNIQUE INDEX|INDEX|TABLE|TRIGGER) (?!IF NOT EXISTS )/u,
         "CREATE $1 IF NOT EXISTS ",
       ),
     );
