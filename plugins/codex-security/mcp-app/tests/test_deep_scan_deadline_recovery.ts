@@ -71,6 +71,24 @@ test("deadline checkpoints accept omitted bound paths but reject conflicting sco
   assert.ok(!matches({ limitations: ["Different"] }));
 });
 
+test("legacy worker coverage and publication links are separate checkpoint exceptions", async () => {
+  const { onlyDraftFields } = (await importSource(
+    "src/workbench/parent-checkpoints.ts",
+  )) as typeof import("../src/workbench/parent-checkpoints");
+  for (const extra of [undefined, "coverage", "publication"] as const) {
+    assert.equal(
+      onlyDraftFields({ coverage: {} }, extra),
+      extra === "coverage",
+    );
+    assert.equal(
+      onlyDraftFields({ publication: {} }, extra),
+      extra === "publication",
+    );
+    assert.ok(!onlyDraftFields({ handoffClaimToken: "fixture" }, extra));
+    assert.ok(!onlyDraftFields({ constructor: {} }, extra));
+  }
+});
+
 function task(candidateId: string, id = candidateId) {
   return { id, candidateId, reason: "Check " + id };
 }

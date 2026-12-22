@@ -12,19 +12,22 @@ export interface DiscoveryBoardContext {
   author: string;
 }
 
+export interface WorkerFindingScope {
+  scope?: string;
+  includePaths?: readonly string[];
+  excludePaths?: readonly string[];
+  filePaths?: readonly string[];
+}
+
 /**
  * Host-bound artifact state. Never construct this object from model tool input.
  */
-interface ArtifactContextBase {
+interface ArtifactContextBase extends WorkerFindingScope {
   root: string;
   /** The owning scan directory when recovering a saved worker layout. */
   scanRoot?: string;
   repoRoot: string;
   discoveryBoard?: DiscoveryBoardContext;
-  scope?: string;
-  includePaths?: readonly string[];
-  excludePaths?: readonly string[];
-  filePaths?: readonly string[];
   pluginRoot?: string;
   targetContract?: Readonly<Record<string, unknown>>;
   targetRevision?: string;
