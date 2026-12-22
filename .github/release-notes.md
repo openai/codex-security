@@ -4,183 +4,11 @@
 
 ## Highlights
 
-<details>
-<summary>Changes to review for highlights</summary>
+`cs optimize-container` is now a regular CLI command. It can compare services deployed together, test batch jobs and estimate storage across hosts.
 
-- reject incomplete Endor lists without a next-page token ([#3958](https://github.com/openai/codex-security/pull/3958))
-- skip self-matches and reject overlapping groups on replay ([#3950](https://github.com/openai/codex-security/pull/3950))
-- read the complete changed path list on large pull requests ([#3955](https://github.com/openai/codex-security/pull/3955))
-- stop checkpoint writes when the output directory changes ([#3967](https://github.com/openai/codex-security/pull/3967))
-- guide interrupted callers back to the pending scan ([#3989](https://github.com/openai/codex-security/pull/3989))
-- detect Checkmarx prologs and alternate ArmorCode IDs ([#4056](https://github.com/openai/codex-security/pull/4056))
-- recognize empty Black Duck and Veracode reports ([#4076](https://github.com/openai/codex-security/pull/4076))
-- recheck directory entries before accepting a snapshot ([#4075](https://github.com/openai/codex-security/pull/4075))
-- honor cancellation while reading an automatic scanner snapshot ([#4067](https://github.com/openai/codex-security/pull/4067))
-- record the active instruction digest with custom validation ([#4072](https://github.com/openai/codex-security/pull/4072))
-- use consistent checkout paths for report files ([#4082](https://github.com/openai/codex-security/pull/4082))
-- keep different callers separate across lead reviews ([#4059](https://github.com/openai/codex-security/pull/4059))
-- handle rejected dependency tool requests and cleanup ([#4125](https://github.com/openai/codex-security/pull/4125))
-- tighten TypeScript checks for the GitHub Action, examples and tooling ([#4131](https://github.com/openai/codex-security/pull/4131))
-- check bulk receipts against the submitted finding IDs ([#4149](https://github.com/openai/codex-security/pull/4149))
-- isolate prepared import credentials and retry results ([#4150](https://github.com/openai/codex-security/pull/4150))
-- validate local deduplication requests and replies before use ([#4143](https://github.com/openai/codex-security/pull/4143))
-- preserve literal operation names and checkout paths ([#3962](https://github.com/openai/codex-security/pull/3962))
-- stop partial scanner imports on stack exhaustion ([#3991](https://github.com/openai/codex-security/pull/3991))
-- share scan completion, worker and filter types in the workbench ([#4132](https://github.com/openai/codex-security/pull/4132))
-- correlate app-server replies and completions with active turns ([#4137](https://github.com/openai/codex-security/pull/4137))
-- keep private parent settings in native profiles ([#4130](https://github.com/openai/codex-security/pull/4130))
-- keep explicit shell policies when resuming or rerunning scans ([#4108](https://github.com/openai/codex-security/pull/4108))
-- validate SQLite investigation records by key and narrow stack observations ([#4134](https://github.com/openai/codex-security/pull/4134))
-- keep patch and verification on the current worktree for latest ([#4099](https://github.com/openai/codex-security/pull/4099))
-- reject saved IDs excluded from verification ([#4100](https://github.com/openai/codex-security/pull/4100))
-- reject conflicting publication options before dispatch ([#4101](https://github.com/openai/codex-security/pull/4101))
-- isolate progress and authentication callbacks from scan state ([#3957](https://github.com/openai/codex-security/pull/3957))
-- keep confirmed matches when a later source comparison fails ([#3961](https://github.com/openai/codex-security/pull/3961))
-- keep dashboard scroll and later replies visible across nested updates ([#3992](https://github.com/openai/codex-security/pull/3992))
-- honor the project Cyber access program in local validation ([#4098](https://github.com/openai/codex-security/pull/4098))
-- share grapheme-aware terminal clipping ([#4102](https://github.com/openai/codex-security/pull/4102))
-- reuse Zod predicates for identifiers and evidence ([#4103](https://github.com/openai/codex-security/pull/4103))
-- reject missing JSON finding files in validation, patch and verify-fix ([#4106](https://github.com/openai/codex-security/pull/4106))
-- reject saved finding IDs mixed with patch or verification text ([#4107](https://github.com/openai/codex-security/pull/4107))
-- reject a blank Linear team before publication ([#4111](https://github.com/openai/codex-security/pull/4111))
-- reject separate booleans for execution flags ([#4112](https://github.com/openai/codex-security/pull/4112))
-- clarify validation errors and use Zod 4 APIs ([#4124](https://github.com/openai/codex-security/pull/4124))
-- avoid repeated scans when parsing fenced JSON ([#4126](https://github.com/openai/codex-security/pull/4126))
-- follow directory links in session checkout paths ([#4066](https://github.com/openai/codex-security/pull/4066))
-- restore the dashboard screen when input cleanup fails ([#4073](https://github.com/openai/codex-security/pull/4073))
-- share deferred outcome checks and preserve worker surface links ([#3941](https://github.com/openai/codex-security/pull/3941))
-- share typed tool registration across server modules ([#3942](https://github.com/openai/codex-security/pull/3942))
-- verify DOCX text and prevent knowledge document overwrites ([#3959](https://github.com/openai/codex-security/pull/3959))
-- release canceled Deep Scan workers during executable checks ([#3960](https://github.com/openai/codex-security/pull/3960))
-- match escaped clone paths using Git transport rules ([#3963](https://github.com/openai/codex-security/pull/3963))
-- preserve validation score reasons from custom launchers ([#4001](https://github.com/openai/codex-security/pull/4001))
-- preserve Snyk SARIF updates with large file lists ([#4011](https://github.com/openai/codex-security/pull/4011))
-- recover late worker evidence after a scan stops ([#4061](https://github.com/openai/codex-security/pull/4061))
-- preserve worker evidence and completion during cancellation ([#4062](https://github.com/openai/codex-security/pull/4062))
-- derive profile and usage types from the pinned SDK ([#4104](https://github.com/openai/codex-security/pull/4104))
-- let add-mcp format Amp launchers ([#4105](https://github.com/openai/codex-security/pull/4105))
-- preserve structured Snyk scan error messages ([#4127](https://github.com/openai/codex-security/pull/4127))
-- validate workbench review bindings and share finding workflow contracts ([#4133](https://github.com/openai/codex-security/pull/4133))
-- derive SDK scan and import types from validated data ([#4135](https://github.com/openai/codex-security/pull/4135))
-- validate finding entries and SARIF messages before upload ([#4136](https://github.com/openai/codex-security/pull/4136))
-- check normalized import metadata before publication ([#4138](https://github.com/openai/codex-security/pull/4138))
-- validate hosted executor events before notifying observers ([#4139](https://github.com/openai/codex-security/pull/4139))
-- validate live repository findings with the saved result schema ([#4140](https://github.com/openai/codex-security/pull/4140))
-- validate supplemental provider assessments and batch alignment ([#4141](https://github.com/openai/codex-security/pull/4141))
-- check revisioned investigation claims before reuse ([#4142](https://github.com/openai/codex-security/pull/4142))
-- check exact optional properties in the GitHub Action ([#4147](https://github.com/openai/codex-security/pull/4147))
-- preserve deduplication settings and evidence across callbacks ([#4151](https://github.com/openai/codex-security/pull/4151))
-- prefer Daybreak Blue for local patch, verify-fix, and validate ([#4097](https://github.com/openai/codex-security/pull/4097))
-- render only the activity rows needed for the dashboard viewport ([#3948](https://github.com/openai/codex-security/pull/3948))
-- retain the last reported phase when a Standard scan stops ([#3964](https://github.com/openai/codex-security/pull/3964))
-- reject conflicting scan selectors and execution flags ([#4113](https://github.com/openai/codex-security/pull/4113))
-- preserve explicit login, telemetry and feature settings on replay ([#4114](https://github.com/openai/codex-security/pull/4114))
-- reject partial patch selections for explicit finding IDs ([#4109](https://github.com/openai/codex-security/pull/4109))
-- limit latest to this worktree for publication and provider validation ([#4110](https://github.com/openai/codex-security/pull/4110))
-- support parallel Daybreak npm releases ([#4002](https://github.com/openai/codex-security/pull/4002))
-- expose missing usage in session callback types ([#4158](https://github.com/openai/codex-security/pull/4158))
-- share the streamed Codex client across eval harnesses ([#4162](https://github.com/openai/codex-security/pull/4162))
-- check unused TypeScript declarations in the Action and MCP app ([#4163](https://github.com/openai/codex-security/pull/4163))
-- share XML byte-order detection with the SDK ([#4164](https://github.com/openai/codex-security/pull/4164))
-- narrow optional project settings after validation ([#4176](https://github.com/openai/codex-security/pull/4176))
-- share verification of investigation assessments ([#4180](https://github.com/openai/codex-security/pull/4180))
-- derive results and refusals from the saved schema ([#4175](https://github.com/openai/codex-security/pull/4175))
-- serialize overlapping draft saves for the same scan ([#4182](https://github.com/openai/codex-security/pull/4182))
-- validate persisted operation telemetry before counting events ([#4161](https://github.com/openai/codex-security/pull/4161))
-- validate local import replies and bind them to the selected repository ([#4167](https://github.com/openai/codex-security/pull/4167))
-- carry reportable finding types into interactive patch review ([#4168](https://github.com/openai/codex-security/pull/4168))
-- keep artifact metadata structured until text output ([#4173](https://github.com/openai/codex-security/pull/4173))
-- bind review decisions to the confirmed ephemeral Codex turn ([#4170](https://github.com/openai/codex-security/pull/4170))
-- validate severity checkpoints and bind saved assessments to the requested scan ([#4169](https://github.com/openai/codex-security/pull/4169))
-- reject findings from another scan when a Standard scan stops ([#4183](https://github.com/openai/codex-security/pull/4183))
-- check app-server RPC errors and sandbox preflight replies ([#4165](https://github.com/openai/codex-security/pull/4165))
-- narrow the scan coverage projection to its draft inputs ([#4166](https://github.com/openai/codex-security/pull/4166))
-- type retained code evidence with the generated finding model ([#4171](https://github.com/openai/codex-security/pull/4171))
-- decode scan matching plans and pairwise comparison inputs ([#4174](https://github.com/openai/codex-security/pull/4174))
-- validate workbench workspace replies before reporting success ([#4159](https://github.com/openai/codex-security/pull/4159))
-- preserve native TOML types until settings cross a JSON boundary ([#4178](https://github.com/openai/codex-security/pull/4178))
-- infer finding actions and workflow stages from checked keys ([#4177](https://github.com/openai/codex-security/pull/4177))
-- share remediation actions and states across MCP and workbench commands ([#4181](https://github.com/openai/codex-security/pull/4181))
-- validate recovered scan prices and workflow bindings ([#4172](https://github.com/openai/codex-security/pull/4172))
-- let SECURITY.md delegate standalone token alerts ([#2278](https://github.com/openai/codex-security/pull/2278))
-- coordinate Standard draft saves across MCP servers ([#4184](https://github.com/openai/codex-security/pull/4184))
-- require verified fixes and sealed coverage for resolved findings ([#3965](https://github.com/openai/codex-security/pull/3965))
-- publish verified CrowdStrike findings to Cloud ([#2719](https://github.com/openai/codex-security/pull/2719))
-- validate cached assessment timestamps before replay ([#4179](https://github.com/openai/codex-security/pull/4179))
-- share patch file checks with hosted remediation ([#4160](https://github.com/openai/codex-security/pull/4160))
-- share Deep Scan comparison retries ([#3988](https://github.com/openai/codex-security/pull/3988))
-- keep the selected Git checkout and remote when publishing ([#1262](https://github.com/openai/codex-security/pull/1262))
-- publish verified Tenable repository findings to Cloud ([#3056](https://github.com/openai/codex-security/pull/3056))
-- protect campaign directories, Git sources and unfamiliar locks ([#4013](https://github.com/openai/codex-security/pull/4013))
-- publish saved scanner imports by ID with receipts ([#3076](https://github.com/openai/codex-security/pull/3076))
-- verify saved results before reusing them on resume ([#466](https://github.com/openai/codex-security/pull/466))
-- validate scan decisions, saved evidence and reporting inputs ([#4188](https://github.com/openai/codex-security/pull/4188))
-- validate JSON keys in project settings and patch assessments ([#3695](https://github.com/openai/codex-security/pull/3695))
-- preserve keyboard focus and emit valid SVG ([#3701](https://github.com/openai/codex-security/pull/3701))
-- bind dependency tracing to the checkout for the session ([#3795](https://github.com/openai/codex-security/pull/3795))
-- validate input records and stop waiting on disconnected scans ([#3699](https://github.com/openai/codex-security/pull/3699))
-- check hidden paths in the active Git index ([#3704](https://github.com/openai/codex-security/pull/3704))
-- reject working-tree attribution and normalize owner paths ([#3708](https://github.com/openai/codex-security/pull/3708))
-- count resumed and retried work once per attempt ([#3192](https://github.com/openai/codex-security/pull/3192))
-- show how to preview scanner findings in Codex and the CLI ([#3832](https://github.com/openai/codex-security/pull/3832))
-- keep actions and scan status visible in narrow terminals ([#3710](https://github.com/openai/codex-security/pull/3710))
-- reuse the scan artifact writer for custom validation ([#3794](https://github.com/openai/codex-security/pull/3794))
-- preserve imported rule metadata in SARIF results ([#4014](https://github.com/openai/codex-security/pull/4014))
-- preserve neighboring TOML and JSONC settings ([#3707](https://github.com/openai/codex-security/pull/3707))
-- recheck overlapping edits before publication ([#3698](https://github.com/openai/codex-security/pull/3698))
-- save acknowledged issue IDs before fetching details ([#3700](https://github.com/openai/codex-security/pull/3700))
-- preserve batch failures and reject unsupported filters early ([#3706](https://github.com/openai/codex-security/pull/3706))
-- exclude linked Git object and ref directories from tool lookup ([#3151](https://github.com/openai/codex-security/pull/3151))
-- share inventory selection and size previews before rendering ([#3940](https://github.com/openai/codex-security/pull/3940))
-- simplify catalogue requests and group matches in selection order ([#3939](https://github.com/openai/codex-security/pull/3939))
-- account for shared layers and updates in container optimization ([#4187](https://github.com/openai/codex-security/pull/4187))
-- bind publication receipts to unambiguous stored findings ([#4189](https://github.com/openai/codex-security/pull/4189))
-- validate retained Tenable fields against the native schema ([#4190](https://github.com/openai/codex-security/pull/4190))
-- resolve the publication destination before committing ([#4191](https://github.com/openai/codex-security/pull/4191))
-- validate SQLite registrations before recovery ([#4193](https://github.com/openai/codex-security/pull/4193))
-- validate saved reports against their investigation and findings ([#4194](https://github.com/openai/codex-security/pull/4194))
-- bind replays and finding pages to the selected scan ([#4195](https://github.com/openai/codex-security/pull/4195))
-- reuse native preflight and remove redundant assertions ([#4196](https://github.com/openai/codex-security/pull/4196))
-- share worker scope, checkpoint fields and external finding types ([#4197](https://github.com/openai/codex-security/pull/4197))
-- count files explicitly reviewed in Standard scans ([#2688](https://github.com/openai/codex-security/pull/2688))
-- preserve delimiters in quoted go.mod replacement paths ([#3983](https://github.com/openai/codex-security/pull/3983))
-- preserve unrelated pnpm releases when duplicate IDs trigger warnings ([#3982](https://github.com/openai/codex-security/pull/3982))
-- scan Jenkins plugin archives for Maven releases ([#3981](https://github.com/openai/codex-security/pull/3981))
-- recognize the legacy PyPI index in uv lockfiles ([#3980](https://github.com/openai/codex-security/pull/3980))
-- split Python metadata headers only at CR and LF boundaries ([#3978](https://github.com/openai/codex-security/pull/3978))
-- treat a blank project configuration variable as unset ([#4157](https://github.com/openai/codex-security/pull/4157))
-- reject unknown evidence sources before starting the stack analyzer ([#4152](https://github.com/openai/codex-security/pull/4152))
-- reject invalid UTF-8 in native login settings ([#3977](https://github.com/openai/codex-security/pull/3977))
-- allow one trailing comma in Python version ranges ([#3976](https://github.com/openai/codex-security/pull/3976))
-- match equivalent PyPI versions in captured frames ([#4023](https://github.com/openai/codex-security/pull/4023))
-- avoid creating the database for findings list --scan on a fresh profile ([#4123](https://github.com/openai/codex-security/pull/4123))
-- recognize compact timestamps in scan lists and linked findings ([#4026](https://github.com/openai/codex-security/pull/4026))
-- exclude impossible Sonar update dates before UTC conversion ([#4020](https://github.com/openai/codex-security/pull/4020))
-- escape terminal controls in suggest-owners, classify-severity and dedupe ([#4088](https://github.com/openai/codex-security/pull/4088))
-- skip fence parsing when output contains no status marker ([#4025](https://github.com/openai/codex-security/pull/4025))
-- recognize flags before apt-get install and apk add ([#4087](https://github.com/openai/codex-security/pull/4087))
-- accept one leading UTF-8 BOM in package.json ([#4086](https://github.com/openai/codex-security/pull/4086))
-- split EPSS fields only for requested CVEs ([#3984](https://github.com/openai/codex-security/pull/3984))
-- recognize instance slugs named next to CJK text ([#4145](https://github.com/openai/codex-security/pull/4145))
-- make tool installation and source compilation explicit ([#4206](https://github.com/openai/codex-security/pull/4206))
-- validate tar members and package listings together ([#4207](https://github.com/openai/codex-security/pull/4207))
-- import finding types directly from the store ([#4208](https://github.com/openai/codex-security/pull/4208))
-- parse Bun timeout arguments alongside optional flags ([#4210](https://github.com/openai/codex-security/pull/4210))
-- derive migration repairs from names and versions ([#4212](https://github.com/openai/codex-security/pull/4212))
-- share argument parsing and runtime setup ([#4213](https://github.com/openai/codex-security/pull/4213))
-- keep existing worker inputs when exclusive creation fails ([#4215](https://github.com/openai/codex-security/pull/4215))
-- isolate worker configuration and runtime cleanup ([#4217](https://github.com/openai/codex-security/pull/4217))
-- preserve the selected authentication method during setup ([#4218](https://github.com/openai/codex-security/pull/4218))
-- share signal handling and listener cleanup ([#4221](https://github.com/openai/codex-security/pull/4221))
-- give the coordinator ownership of completion ([#4222](https://github.com/openai/codex-security/pull/4222))
-- consolidate scanner evidence normalization ([#4225](https://github.com/openai/codex-security/pull/4225))
-- reject evidence writes after an investigation closes ([#4226](https://github.com/openai/codex-security/pull/4226))
-- preserve existing files on write failures and verify exports ([#4228](https://github.com/openai/codex-security/pull/4228))
-- restore explicit reviews when upgrading Standard previews ([#4234](https://github.com/openai/codex-security/pull/4234))
-- speed up repository listing ([#4156](https://github.com/openai/codex-security/pull/4156))
-- default multi-pass to GPT-6 Sol and allow per-role models ([#4243](https://github.com/openai/codex-security/pull/4243))
-
-</details>
+- **Scan results.** Standard scans count each explicitly reviewed file once. [Scan comparisons](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#matching-saved-scans) mark a finding `resolved` only when every prior occurrence has a documented fix at the scanned commit and the review covered every affected location.
+- **Credential alerts.** Standard, Deep and diff scans can [skip standalone alerts for known-format API keys and tokens](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#checked-in-credentials) via `SECURITY.md`. Passwords and runtime leaks remain in scope. Diff scans use the base commit’s policy.
+- **Cloud publishing.** Preview and publish a [saved scanner import](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#import-vendor-findings-locally) with `--import-id` without the original export. Cloud now accepts verified CrowdStrike Falcon Cloud Security 4.x IaC and Tenable One Code Repository findings.
 
 <!-- release-section: highlights:end -->
 
@@ -188,8 +16,30 @@
 
 ## Upgrade notes
 
-<!-- Replace each candidate with the affected users and the action they need to take. -->
+**Container jobs.** Remove `--experimental` from `--plan`, `--demo` and `--skill` invocations. The old syntax exits with status 2.
 
-- make optimize-container a regular CLI command ([#4021](https://github.com/openai/codex-security/pull/4021))
+```sh
+# Before (0.15.1)
+cs optimize-container --experimental --plan plan.json
+
+# After (0.16.0)
+cs optimize-container --plan plan.json
+```
+
+- **Probes.** Both app and dev images must pass the workload. Return boolean `true` for each check, list string results under `observations` and add `stateRead` and `stateWrite` for stateful plans.
+- **Selection.** By default, the app must shrink without increasing either combined app/dev storage or the bytes needed to install and update the app once. Shared layers count once. Unknown costs block selection. If no pair qualifies (exit 1), check `savings.blockers` on compatible pairs. See the [plan guide](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#optimize-a-container-image).
+
+**OpenAI defaults.** Local `patch`, `verify-fix` and `validate` prefer Daybreak Blue when available. Use `--codex daybreak=false` for Standard access. [Multi-pass CLI patches](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#choose-a-patch-model) default to `gpt-6-sol`. Use `--model` for all roles or set `--solver-model`, `--reviewer-model` and `--judge-model` separately. Changing models starts a new checkpoint.
+
+**CI scripts.** For patching, fix verification, publishing and validation provider submissions, `--scan latest` stays in the current worktree. Pass a scan ID to select another checkout. Use `--dry-run=false` instead of `--dry-run false`. The same rule applies to `--mock`, `--create-pr` and `--external-sandbox`.
+
+<details>
+<summary>Other checks for scan runners</summary>
+
+- **Deep Scan.** Temporary profiles can contain credentials. After a crash, wait for all scans sharing `CODEX_HOME` to stop before [removing leftover profiles](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#configure-deep-scans).
+- **Bulk scans.** If a saved request can’t be verified, restore its registration and receipt. [`--recover`](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#recovering-failed-or-interrupted-bulk-scans) can start a new, billable attempt.
+- **Pre-commit hooks.** [Reinstall generated hooks](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#local-pre-commit-checks) to check staged files marked `assume-unchanged` or `skip-worktree`.
+
+</details>
 
 <!-- release-section: upgrades:end -->
