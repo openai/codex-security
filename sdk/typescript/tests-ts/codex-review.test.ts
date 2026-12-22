@@ -26,7 +26,7 @@ import { parseJsonLines } from "./support/json.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { storedReviews } from "./support/workflow-fixture.js";
-import { workflowFixture } from "./support/workflow-fixture.js";
+import { legacyFindings } from "./plugin-root.js";
 
 const fixture = fileURLToPath(
   new URL("fixtures/codex-review.mjs", import.meta.url),
@@ -737,8 +737,8 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
 });
 
 test("honors the configured model while keeping the stage's approval policy", async () => {
-  await using f = await workflowFixture();
-  const findings = [f.document.findings[0]!, f.document.findings[0]!];
+  const first = (await legacyFindings()).findings[0]!;
+  const findings = [first, { ...first, findingId: `csf_${"f".repeat(24)}` }];
   const decision = { ...distinct, rationale: "Independent fixes" };
   const server = await reviewServer([
     { turns: [[submit({ decisions: { "pair-1": decision } }), completed]] },

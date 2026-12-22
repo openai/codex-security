@@ -55,6 +55,12 @@ const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
 
+function isolatedTest(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    if (!runTestInSubprocess(import.meta.path, name)) await run();
+  });
+}
+
 function failRemoval(path: string | RegExp, before?: () => Promise<void>) {
   const remove = filesystem.rm;
   return spyOn(filesystem, "rm").mockImplementation(async (...args) => {
@@ -861,14 +867,7 @@ describe("multiscan", () => {
     },
   );
 
-  test("ignores repository-local Git shims while preserving credential configuration", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "ignores repository-local Git shims while preserving credential configuration",
-      )
-    )
-      return;
+  isolatedTest("skips repository shims and keeps Git credentials", async () => {
     const paths = await fixture();
     const first = await repository(paths.root, "first");
     const second = await repository(paths.root, "second");
@@ -990,14 +989,7 @@ describe("multiscan", () => {
     }
   });
 
-  test("fetch excludes mixed-case repository variables and scopes credentials to the selected host", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "fetch excludes mixed-case repository variables and scopes credentials to the selected host",
-      )
-    )
-      return;
+  isolatedTest("fetch isolates Git variables and credentials", async () => {
     const { paths } = await repositoryFixture("isolated");
     const trace = join(paths.root, "git-events.jsonl");
 
@@ -1217,14 +1209,7 @@ describe("multiscan", () => {
   });
 });
 
-test("uses the pinned object format over conflicting Git defaults, including older SHA-1 clients", async () => {
-  if (
-    runTestInSubprocess(
-      import.meta.path,
-      "uses the pinned object format over conflicting Git defaults, including older SHA-1 clients",
-    )
-  )
-    return;
+isolatedTest("pins the Git object format over client defaults", async () => {
   for (const [format, fallback] of [
     ["sha256", "sha1"],
     ["sha1", "sha256"],

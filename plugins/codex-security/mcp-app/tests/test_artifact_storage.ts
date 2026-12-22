@@ -221,7 +221,7 @@ test("supplemental writes respect reserved files and a sealed scan awaiting acce
   assert.equal((await tools.call(read, proof)).content, content);
 });
 test(
-  "scan and temporary roots must resolve to UTF-8 paths",
+  "scan, standalone and temporary roots must resolve to UTF-8 paths",
   { skip: windows },
   async (t) => {
     const { root, repo, connect } = await artifactFixture(t, sourceServer);
@@ -241,6 +241,9 @@ test(
     const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
     const error = /scan artifact root.*UTF-8/i;
     await tools.reject(start, { targetPath: repo }, error);
+    const location = { targetPath: repo, ...retained, path: file };
+    await tools.reject(save, { ...location, content }, /UTF-8/);
+    await tools.reject(read, location, /UTF-8/);
     assert.deepEqual(await readdir(directory), []);
     const sibling = directory.toString();
     await assert.rejects(stat(sibling), { code: "ENOENT" });
@@ -431,23 +434,6 @@ test("temporary evidence survives a blocked persistent root and can be imported 
   });
   assert.equal(await readFile(imported.path, "utf8"), content);
 });
-test(
-  "standalone storage requires a lossless root for reads and writes",
-  { skip: process.platform !== "linux" },
-  async (t) => {
-    const { repo, root, connect } = await artifactFixture(t, sourceServer);
-    const alias = path.join(root, "alias");
-    const raw = Buffer.concat([Buffer.from(root + "/scans-"), Buffer.of(0xff)]);
-    await mkdir(raw);
-    await symlink(raw, alias);
-    const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
-    const location = { targetPath: repo, ...retained, path: file };
-    await tools.reject(save, { ...location, content }, /UTF-8/);
-    await tools.reject(read, location, /UTF-8/);
-    assert.deepEqual(await readdir(raw), []);
-    await assert.rejects(stat(raw.toString()), { code: "ENOENT" });
-  },
-);
 test("scan and standalone storage agree on named homes, relative settings and aliased roots", async (t) => {
   const { repo, root, connect } = await artifactFixture(t, sourceServer);
   const relative = path.join(root, "relative-settings");

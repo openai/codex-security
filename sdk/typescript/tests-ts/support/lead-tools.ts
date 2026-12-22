@@ -43,10 +43,8 @@ export async function exampleLeadFinding() {
   });
 }
 
-export function toolServer(
-  overrides: readonly string[],
-  name = "dependency_investigation",
-) {
+export function toolServer(overrides: readonly string[]) {
+  const name = "dependency_investigation";
   const override = overrides.find(
     (value) => value.startsWith("mcp_servers") && value.includes(name),
   );
@@ -77,7 +75,8 @@ export function toolServer(
     const { result } = (await response.json()) as {
       result: { isError?: boolean; content: { text: string }[] };
     };
-    if (result.isError) throw new Error(result.content[0]!.text);
-    return true;
+    const text = result.content[0]!.text;
+    if (result.isError) throw new Error(text);
+    return JSON.parse(text) as unknown;
   };
 }

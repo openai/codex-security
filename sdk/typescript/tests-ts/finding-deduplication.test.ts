@@ -6,7 +6,7 @@ import type { Finding } from "../src/models.js";
 import type {
   FindingNeighborhood,
   FindingSourceSnapshot,
-} from "../src/finding-retrieval.js";
+} from "../src/finding-store.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import {
   contradictionFreeSubgroups,
