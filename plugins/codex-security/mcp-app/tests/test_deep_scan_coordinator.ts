@@ -126,6 +126,8 @@ test("a transient execution failure resumes the same logical worker with its con
   assert.match(continuation, /complete:false/);
   assert.doesNotMatch(continuation, /Deterministic validation retry/);
   for (const turn of [prompt, continuation]) {
+    assert.match(turn, /top-level scanId, findings and reviewState/);
+    assert.match(turn, /Reuse saved surface and deferred task IDs/);
     assert.ok(turn.includes(JSON.stringify(feedbackPath)));
     assert.ok(turn.includes(rubric.markdown));
     assert.ok(turn.includes("severityRubric.markdown"));
