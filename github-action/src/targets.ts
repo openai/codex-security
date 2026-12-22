@@ -41,6 +41,7 @@ export function validateEvent(event: EventContext) {
       throw new Error('Pull request context does not identify valid immutable revisions.');
     return {head: pr.head.sha, base: pr.base.sha, number};
   }
+  return undefined;
 }
 export function gitEnvironment(): NodeJS.ProcessEnv {
   return {
@@ -156,5 +157,6 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
-  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff, diffBase };
+  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff,
+    ...(diffBase !== undefined && {diffBase}) };
 }

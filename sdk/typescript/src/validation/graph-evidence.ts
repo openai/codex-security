@@ -1,7 +1,7 @@
-import type { SearchSummary } from "./investigation-session.js";
+import type { SearchSummary, SearchTool } from "./investigation-session.js";
 import { z } from "zod";
 import { safeRelativePath } from "../contract-values.js";
-import { type DependencyEvidenceRecord } from "./evidence-sources.js";
+import type { DependencyEvidenceRecord } from "./evidence-sources.js";
 import { asRecord, isRecord } from "../record.js";
 
 import {
@@ -92,6 +92,12 @@ export const sampledGraphMetadata = z.unknown().refine((raw) => {
   );
 }, "An inferred graph join is not a captured call stack.");
 
+const traceEntity = z.object({
+  kind: z.string().min(1),
+  name: z.string(),
+  scope: z.string().optional(),
+});
+
 export const dependencyGraphEvidenceDocument = z.object({
   format: z.literal(dependencyGraphEvidenceFormat),
   metadata: sampledGraphMetadata.optional(),
@@ -101,46 +107,81 @@ export const dependencyGraphEvidenceDocument = z.object({
       id: z.string().min(1),
       kind: z.literal("sampled_stack"),
       scope: z.record(z.string(), z.json()),
-      frames: z.array(
-        z.object({
-          kind: z.string().min(1),
-          name: z.string(),
-          scope: z.string().optional(),
-        }),
-      ),
+      frames: z.array(traceEntity),
     }),
   ),
 });
 
 type FieldPath = z.infer<typeof path>;
-type Service = {
-  name: string;
-  scope: string;
-  source: string;
-  receiptSelections: DependencyReceiptSelection[];
-};
+const catalogServiceSchema = z.strictObject({
+  name: z.string(),
+  scope: z.string(),
+  source: z.string(),
+  receiptSelections: z.array(dependencyReceiptSelectionSchema),
+});
+type Service = z.infer<typeof catalogServiceSchema>;
+
+const catalogAnswerSchema = z.strictObject({
+  path: z.string(),
+  project: z.string().optional(),
+  services: z.array(catalogServiceSchema),
+  complete: z.boolean(),
+  receiptSelections: catalogServiceSchema.shape.receiptSelections,
+  source: z.string(),
+});
+
+// Check the fields needed for replay. Leave provider-specific details intact.
+const traceLocation = { source: z.string(), line: z.number().optional() };
+const traceScope = z.looseObject({
+  evidence: z.array(
+    z.looseObject({
+      ...traceLocation,
+      step: z.looseObject({
+        from: traceEntity,
+        relation: z.string(),
+        to: traceEntity.optional(),
+      }),
+    }),
+  ),
+  textMatches: z
+    .array(z.looseObject({ ...traceLocation, text: z.string() }))
+    .optional(),
+  ruleExecution: z.looseObject({ id: z.string() }).optional(),
+});
+export const graphChangeSchema = z.union([
+  z.strictObject({
+    trace: z.tuple([
+      z.looseObject({ scopes: z.array(traceScope) }),
+      z.boolean(),
+    ]),
+    files: z.array(z.string()).optional(),
+  }),
+  z.strictObject({
+    paths: z.array(z.string()),
+    project: z.string().optional(),
+  }),
+  z.strictObject({ answer: catalogAnswerSchema }),
+  z.strictObject({
+    observations: z.tuple([
+      dependencyGraphEvidenceDocument.shape.observations,
+      receipt.shape.receiptId,
+      path,
+      block,
+    ]),
+  }),
+]);
+export type GraphChange = z.infer<typeof graphChangeSchema>;
 
 export interface DependencyEvidenceGraph {
-  tools: {
-    name: string;
-    description: string;
-    inputSchema: object;
-    search(response: Record<string, unknown>, input: unknown): SearchSummary;
-    bound?(result: Record<string, unknown>): Record<string, unknown>;
-  }[];
+  tools: Omit<SearchTool, "run">[];
   call(
     name: string,
     args: unknown,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>>;
-  recordCatalogResolution(answer: {
-    path: string;
-    project?: string;
-    services: Service[];
-    complete: boolean;
-    receiptSelections: DependencyReceiptSelection[];
-    source: string;
-  }): Record<string, unknown>;
+  recordCatalogResolution(
+    answer: z.infer<typeof catalogAnswerSchema>,
+  ): Record<string, unknown>;
   recordObservations(
     rows: z.infer<typeof dependencyGraphEvidenceDocument>["observations"],
     receiptId: string,

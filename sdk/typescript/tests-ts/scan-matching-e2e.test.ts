@@ -9,7 +9,7 @@ import {
   matchScanFindings,
   resolveMatchingBatch,
   saveMatchingBatch,
-  type ScanMatchingPlan,
+  parseMatchingPlan,
   type ScanComparisonInput,
   type ScanComparisonOptions,
   type ScanComparisonResult,
@@ -130,11 +130,9 @@ async function matchHistory() {
       artifacts.map(async (path) => hash("sha256", await readFile(path))),
     );
   const originalArtifacts = await digest();
-  const plan = (await workbench([
-    "list-unmatched-scan-pairs",
-    "--repository",
-    repository,
-  ])) as ScanMatchingPlan;
+  const plan = parseMatchingPlan(
+    await workbench(["list-unmatched-scan-pairs", "--repository", repository]),
+  );
   const pending = resolveMatchingBatch(
     plan.batches.find((batch) => batch.afterScanId === second.scanId)!,
     plan.findingsByScanId,

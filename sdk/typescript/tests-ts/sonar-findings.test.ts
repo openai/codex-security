@@ -336,7 +336,9 @@ test("verified source paths must be repository-relative before projecting an iss
     { path: primary.path, line: 2 },
   ]);
   for (const projectBase of ["../outside", "/absolute", "C:/absolute"])
-    expect(() => evidence({ ...monorepo, projectBase })).toThrow();
+    expect(() => evidence({ ...monorepo, projectBase })).toThrow(
+      "repository-relative projectBase",
+    );
   const outside = { ...primary, path: "../outside/app.ts" };
   const escaped = capture([{ ...raw, components: [outside, secondary] }]);
   for (const [input, component] of [

@@ -13,6 +13,7 @@ import {
 import {
   saveValidationAssessments,
   savedValidationAssessments,
+  validationHistory,
 } from "../src/saved-validation-assessments.js";
 
 import { assessPluginFindings } from "../src/plugin-validation.js";
@@ -1013,4 +1014,36 @@ test("a pending linked score survives transport failures until a move is observe
     verdict: "UNAVAILABLE",
     validationArtifactId: undefined,
   });
+});
+
+test("snapshot timestamps are optional and must fit the JavaScript Date range", async () => {
+  await saveCli([conclusion]);
+  const dir = await cliDirectory();
+  const name = (await fs.readdir(dir)).find((name) => name.endsWith(".json"))!;
+  const file = join(dir, name);
+  const saved = JSON.parse(await fs.readFile(file, "utf8"));
+  const entry = saved.entries[0];
+  async function rewrite() {
+    saved.checksum = hash("sha256", JSON.stringify(saved.entries));
+    await fs.writeFile(file, JSON.stringify(saved));
+  }
+  const environment = { CODEX_SECURITY_STATE_DIR: root };
+  const limit = 8_640_000_000_000_000;
+  for (const time of [undefined, 0.5, -limit, limit]) {
+    entry.requestedAt = time;
+    entry.completedAt = time;
+    await rewrite();
+    expect(await selected()).toEqual(expected);
+  }
+  for (const field of ["requestedAt", "completedAt"]) {
+    for (const invalid of [limit + 1, -limit - 1, "yesterday"]) {
+      entry[field] = invalid;
+      await rewrite();
+      await expect(
+        validationHistory(environment, "scan", repo, ["occ_a"]),
+      ).rejects.toThrow("Cannot verify the saved validation history.");
+      expect(await selected()).toBeUndefined();
+    }
+    delete entry[field];
+  }
 });

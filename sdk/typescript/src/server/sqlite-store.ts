@@ -1,11 +1,20 @@
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { isNumberObject } from "node:util/types";
+import { z } from "zod";
+import {
+  matchesStoredGroups,
+  requireNeighborhood,
+  serviceFinding,
+  serviceNeighborhood,
+  storedGroups,
+} from "../deduplication/finding-schema.js";
 import {
   bundledPluginRoot,
   workbenchEnvironment,
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "../runtime.js";
+import { checkEmittedJsonNumber } from "../external-import-contract.js";
 import { FindingsError } from "./errors.js";
 import type {
   EmbeddedFinding,
@@ -14,6 +23,82 @@ import type {
   FindingStoreCommands,
 } from "../finding-store.js";
 import type { FindingsStore } from "./storage.js";
+
+const id = z.string().min(1);
+const count = z.int().nonnegative();
+const database = z.object({ databasePath: id });
+const inserted = z.object({ findingIds: z.array(id) });
+const selection = z.object({ findingId: id });
+const submission = z.object({
+  entries: z.array(z.object({ finding: selection })),
+});
+const groups = z.object({ groups: z.array(z.array(id)) });
+const pagination = z.object({ limit: count, offset: count });
+const page = pagination.extend({
+  findings: z.array(serviceFinding),
+  total: count,
+  nextOffset: count.nullable(),
+});
+
+// The server promises complete findings, even when local historical rows are sparse.
+const replies: {
+  [K in keyof FindingStoreCommands]: (
+    body: unknown,
+    input: unknown,
+  ) => FindingStoreCommands[K]["output"] | undefined;
+} = {
+  "database-info": (body) => (database.validate(body) ? body : undefined),
+  "store-findings": (body, input) =>
+    inserted.validate(body) &&
+    submission.validate(input) &&
+    body.findingIds.length === input.entries.length &&
+    input.entries.every(
+      (entry, i) => entry.finding.findingId === body.findingIds[i],
+    )
+      ? body
+      : undefined,
+  "store-dedupe-groups": (body, input) =>
+    groups.validate(input) && matchesStoredGroups(body, input.groups)
+      ? body
+      : undefined,
+  "list-dedupe-groups": (body, input) =>
+    selection.validate(input) &&
+    storedGroups.validate(body) &&
+    body.groups.every((group) => group.findingIds.includes(input.findingId))
+      ? body
+      : undefined,
+  "list-stored-findings": (body, input) => {
+    if (!pagination.validate(input)) return;
+    const { limit, offset } = input;
+    if (!page.validate(body) || body.limit !== limit || body.offset !== offset)
+      return;
+    const size = Math.min(limit, Math.max(0, body.total - offset));
+    const end = offset + size;
+    if (
+      body.findings.length === size &&
+      body.nextOffset === (end < body.total ? end : null)
+    )
+      return body;
+  },
+  "find-potential-duplicates": (body, input) => {
+    if (!selection.validate(input)) return;
+    requireNeighborhood(body, input.findingId, serviceNeighborhood);
+    return body;
+  },
+};
+
+function storedField(_key: string, value: unknown) {
+  if (isNumberObject(value)) value = +value;
+  checkEmittedJsonNumber(value, checkStoredNumber);
+  return value;
+}
+
+function checkStoredNumber(value: number) {
+  if (!Number.isFinite(value))
+    throw new TypeError(
+      "Stored finding JSON cannot contain non-finite numbers.",
+    );
+}
 
 export class SqliteFindingsStore implements FindingsStore {
   private options?: Promise<WorkbenchCommandOptions>;
@@ -44,7 +129,8 @@ export class SqliteFindingsStore implements FindingsStore {
   }
 
   async storeDedupeGroups(groups: readonly string[][]) {
-    return (await this.run("store-dedupe-groups", { groups })).groups;
+    const reply = await this.run("store-dedupe-groups", { groups });
+    return reply.groups;
   }
 
   async listDedupeGroups(findingId: string) {
@@ -57,16 +143,7 @@ export class SqliteFindingsStore implements FindingsStore {
   ): Promise<FindingStoreCommands[K]["output"]> {
     const input = JSON.stringify(
       payload,
-      command === "store-findings"
-        ? (_key, value: unknown) => {
-            if (isNumberObject(value)) value = +value;
-            if (typeof value === "number" && !Number.isFinite(value))
-              throw new TypeError(
-                "Stored finding JSON cannot contain non-finite numbers.",
-              );
-            return value;
-          }
-        : undefined,
+      command === "store-findings" ? storedField : undefined,
     );
     const options = await (this.options ??= this.resolveOptions().catch(
       (error: unknown) => {
@@ -76,7 +153,17 @@ export class SqliteFindingsStore implements FindingsStore {
     ));
     const result = await runWorkbench(options, [command], input);
     const error = result["error"];
-    if (error === undefined) return result as FindingStoreCommands[K]["output"];
+    if (error === undefined) {
+      // Reading the caller's object again can rerun getters or observe later edits.
+      const request: unknown =
+        input === undefined ? undefined : JSON.parse(input);
+      const reply = replies[command](result, request);
+      if (reply) return reply;
+      throw new FindingsError(
+        "internal_error",
+        `Invalid findings database reply for ${command}.`,
+      );
+    }
     if (error === "finding_conflict")
       throw new FindingsError(
         error,

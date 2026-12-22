@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFile,
+  cp,
   mkdir,
   readFile,
   symlink,
@@ -33,6 +34,35 @@ describe("CLI launcher", () => {
     expect(status, stderr).toBe(0);
     expect(stdout).toBe(`${VERSION}\n`);
     expect(stderr).toBe("");
+  });
+
+  test("the Daybreak launcher uses its installed package for standalone guidance", async () => {
+    await using temp = await scopedTemporaryDirectory("daybreak-launcher-");
+    const bin = join(temp.path, "bin");
+    await cp(join(packageRoot, "bin"), bin, { recursive: true });
+    await writeFile(
+      join(temp.path, "package.json"),
+      JSON.stringify({ name: "@openai/daybreak" }),
+    );
+    const launcher = join(bin, "codex-security.mjs");
+    const help = await runCommand("node", [
+      launcher,
+      "optimize-container",
+      "--help",
+    ]);
+    expect(help.status, help.stderr).toBe(0);
+    expect(help.stdout).toStartWith("daybreak optimize-container ");
+    const skill = await runCommand("node", [
+      launcher,
+      "optimize-container",
+      "--skill",
+    ]);
+    expect(skill.status, skill.stderr).toBe(0);
+    expect(skill.stdout).toContain("daybreak optimize-container --plan");
+    expect(skill.stdout).not.toContain("codex-security optimize-container");
+    const missing = await runCommand("node", [launcher, "--version"]);
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain("daybreak: Failed to start Daybreak:");
   });
 
   test("maps unexpected source-entrypoint failures to exit 2", async () => {

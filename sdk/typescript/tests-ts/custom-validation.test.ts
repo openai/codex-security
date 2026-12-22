@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { resolveCodexProfile } from "../src/config.js";
+import { resolveCodexProfile, type JsonValue } from "../src/config.js";
 import { git } from "./git-fixture.js";
 import { sha256 } from "./support/finding-identity.js";
 import type { ScanOptions } from "../src/api.js";
@@ -658,10 +658,15 @@ describe("custom validation", () => {
       validate: async (): Promise<AsyncGenerator<ThreadEvent>> =>
         responseEvents(result("reportable")),
     };
-    const workbench = (args: readonly string[], input?: string) =>
+    const workbench = (
+      args: readonly string[],
+      input?: string,
+      instructionRoot?: string,
+    ) =>
       runWorkbench(
         {
           pluginRoot: PLUGIN_ROOT,
+          instructionRoot,
           environment: {
             PATH: process.env["PATH"],
             CODEX_SECURITY_STATE_DIR: stateDir,
@@ -733,9 +738,9 @@ describe("custom validation", () => {
             };
           },
         }),
-        runWorkbench: async (_options, args, input) => {
+        runWorkbench: async (options, args, input) => {
           commands.push(args[0]!);
-          const value = await workbench(args, input);
+          const value = await workbench(args, input, options.instructionRoot);
           if (args[0] === "register-cli-scan") scanId = String(value["scanId"]);
           if (args[0] === "get-scan-feedback")
             value["falsePositives"] = feedback;
@@ -978,7 +983,8 @@ describe("custom validation", () => {
 
   test("completes empty discovery without a validation turn", async () => {
     await using f = await validationScan({ count: 0 });
-    const completed = await f.run();
+    const completed = await f.run({ chaining: false });
+    expect(completed.manifest.scan.producer.instructionDigests).toHaveLength(1);
     expect(f.turns).toHaveLength(1);
     expect(await f.receipt()).toMatchObject({
       status: "complete",
@@ -1148,6 +1154,35 @@ describe("custom validation", () => {
     );
     expect(ordinary.disabled_tools).toBeNull();
   });
+});
+
+test("custom validation rejects invalid MCP settings instead of losing tool restrictions", async () => {
+  const plugin = await temporaryDirectory();
+  const manifest = (server: JsonValue) =>
+    writeFile(
+      join(plugin, ".mcp.json"),
+      JSON.stringify({ mcpServers: { "codex-security": server } }),
+    );
+  await manifest({});
+  await expect(
+    customValidationConfig({ mcp_servers: [] }, plugin),
+  ).rejects.toThrow("Invalid custom validation MCP server table");
+  const invalid: JsonValue[] = [
+    "server",
+    { disabled_tools: "user_disabled_tool" },
+    { disabled_tools: [42] },
+    { cwd: 42 },
+  ];
+  for (const server of invalid) {
+    const mcp_servers = { "codex-security": server };
+    await expect(
+      customValidationConfig({ mcp_servers }, plugin),
+    ).rejects.toThrow("Invalid custom validation MCP server settings");
+  }
+  await manifest({ disabled_tools: "disabled" });
+  await expect(customValidationConfig({}, plugin)).rejects.toThrow(
+    "Invalid custom validation plugin MCP server",
+  );
 });
 
 const unexpectedValidation = rejecting("unexpected validation");
