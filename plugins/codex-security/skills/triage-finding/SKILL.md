@@ -31,7 +31,7 @@ Read `references/ticket-intake.md` for issue URLs, identifiers, queries, or sear
 
 ### GitHub intake
 
-Read `references/github-rest-intake.md` before repository intake. It owns repository and source selection, authorized transport and credentials, retrieval, and revision alignment. Retrieve the selected findings before inspecting code or emitting the contract.
+Read `references/github-rest-intake.md` before repository intake. It owns repository and source selection, authorized transport and credentials, retrieval, and revision alignment. If the repository comes from the attached Codex project, say so. Retrieve the selected findings before inspecting code or emitting the contract.
 
 ## Normalize the inputs
 
