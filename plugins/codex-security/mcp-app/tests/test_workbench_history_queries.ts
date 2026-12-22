@@ -176,10 +176,11 @@ test("scan, repository and finding search, status and target filters precede pag
       const all = await query();
       assert.deepEqual(Object.keys(all), [key]);
       assert.equal(all[key].length, 3);
-      const sorted = await query({ sort: "name_desc", limit: 1, offset: 1 });
+      const sorted = await query({ sort: "name_desc", limit: 2 });
       assert.equal(sorted.nextOffset, 2);
       assert.equal(sorted.total, 3);
-      assert.equal(sorted[key][0].targetId, "target1");
+      assert.equal(sorted[key][0].targetId, "target2");
+      assert.equal(sorted[key][1].targetId, "target1");
     }
   }
   assert.deepEqual((await findings({ severity: "low" })).findings, []);
