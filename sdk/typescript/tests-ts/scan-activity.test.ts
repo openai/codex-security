@@ -336,17 +336,6 @@ describe("scan activity", () => {
     expect(call("exec_command", { cmd })?.paths).toEqual(["c"]);
   });
 
-  test.each(["/opt/homebrew/bin/zsh", "/nix/store/abc-bash-5.3/bin/bash"])(
-    "keeps paths in live and saved commands launched by %s",
-    (shell) => {
-      const script = 'cat "/repo/source file.ts"';
-      const cmd = `${shell} -lc '${script}'`;
-      const expected = { description: script, paths: ["source file.ts"] };
-      expect(command(cmd)).toMatchObject(expected);
-      expect(call("exec_command", { cmd })).toMatchObject(expected);
-    },
-  );
-
   test("unwraps shell launchers before attributing paths and normalizing display whitespace", () => {
     const python = "python -c 'print(1)'";
     expect(command(python)?.description).toBe(python);
@@ -358,16 +347,16 @@ describe("scan activity", () => {
         'cat "/code/scan project/src/a b.ts" "$CODEX_SECURITY_REPOSITORY/src/a b.ts"',
       paths: ["src/a  b.ts", "src/a\u00a0b.ts"],
     };
-    expect(
-      command("/bin/zsh -lc '" + script + "'", undefined, repository),
-    ).toMatchObject(expected);
-    expect(
-      call(
-        "exec_command",
-        { cmd: "/usr/bin/sh -c '" + script + "'" },
-        repository,
-      ),
-    ).toMatchObject(expected);
+    for (const launcher of [
+      "/bin/zsh -lc",
+      "/usr/bin/sh -c",
+      "/opt/homebrew/bin/zsh -lc",
+      "/nix/store/abc-bash-5.3/bin/bash -lc",
+    ]) {
+      const cmd = `${launcher} '${script}'`;
+      expect(command(cmd, undefined, repository)).toMatchObject(expected);
+      expect(call("exec_command", { cmd }, repository)).toMatchObject(expected);
+    }
   });
 
   test("extracts operands from partially quoted launcher output", () => {
