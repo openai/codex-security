@@ -13,7 +13,7 @@ import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
   DUPLICATE_SIGNAL_WINDOW_MS,
-  listenForAbort,
+  commandSignal,
   listenForSignals,
   type SignalName,
 } from "./cli-signals.js";
@@ -166,14 +166,13 @@ import {
   environmentValue,
   formatEnvironmentVariableRemovalGuidance,
   initialCredentialsAvailable,
-  scanCodexHome,
   findingPages,
   readFindingPage,
   type FindingQuery,
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
-  runtimeScanAuthentication,
+  withStoredCredentialType,
   selectedScanEnvironment,
   type DeepScanOptions,
   type ScanAuthMode,
@@ -762,6 +761,25 @@ const CREATE_PR_OPTION = optInFlag(
 const ASSESS_PATCH_RISK_OPTION = optInFlag(
   "Assess the completed patch and return the risk report.",
 );
+const DEFAULT_MULTI_PASS_MODEL = "gpt-6-sol";
+const MULTI_PASS_OPTIONS = commandOptions({
+  candidates: positiveInteger
+    .optional()
+    .describe(
+      "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
+    ),
+  allowNoPatch: optInFlag(
+    "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
+  ),
+  maxRounds: positiveInteger
+    .optional()
+    .meta({ default: 3 })
+    .describe("Maximum rounds per finding in multi-pass mode (default: 3)."),
+  solverModel: "Override --model for all multi-pass solvers.",
+  reviewerModel: "Override --model for all three multi-pass reviewers.",
+  judgeModel:
+    "Override --model for the multi-pass judge, including reassessment.",
+});
 
 function optionValue(flag: string) {
   return z
@@ -2425,7 +2443,9 @@ async function runCodexSkillProcess(
           ...resolved.configOverrides.flatMap((value) => ["--config", value]),
         ];
       const stored =
-        authentication.method === "stored_credentials" && requiresOpenAiAuth;
+        authentication.method === "stored_credentials" && requiresOpenAiAuth
+          ? authentication
+          : undefined;
       const isolated =
         !stored &&
         (validationProvider ||
@@ -2492,22 +2512,14 @@ async function runCodexSkillProcess(
         ) {
           throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
         }
-        authentication = await runtimeScanAuthentication(
-          selected,
-          codexHome,
-          output.auth,
-          provider,
-        );
+        authentication = await withStoredCredentialType(stored, codexHome);
         checkPatchAccount =
-          authentication.method === "stored_credentials" &&
           output.appServer?.threadSource ===
-            CODEX_SECURITY_THREAD_SOURCES.remediation;
+          CODEX_SECURITY_THREAD_SOURCES.remediation;
         if (output.appServer !== undefined) {
-          const controller = new AbortController();
-          const signal = output.signal ?? controller.signal;
-          const removeSignals = output.signal
-            ? undefined
-            : listenForAbort(DEFAULT_DEPENDENCIES, controller);
+          const { signal, removeSignals } = output.signal
+            ? { signal: output.signal, removeSignals: undefined }
+            : commandSignal(DEFAULT_DEPENDENCIES);
           try {
             args = [
               ...args,
@@ -3488,9 +3500,8 @@ export async function main(
     operation: (options: ScanComparisonOptions) => Promise<JsonObject>,
     selection: ModelCliOptions,
   ): Promise<JsonObject> => {
-    const controller = new AbortController();
-    const removeListeners = listenForAbort(dependencies, controller, (signal) =>
-      dependencies.forceExit(signal),
+    const { signal, removeSignals } = commandSignal(dependencies, (name) =>
+      dependencies.forceExit(name),
     );
     let previousProgress = "";
     try {
@@ -3501,7 +3512,7 @@ export async function main(
           : { reasoningEffort: selection.effort }),
         environment: dependencies.environment,
         workingDirectory: dependencies.currentDirectory(),
-        signal: controller.signal,
+        signal,
         onProgress(progress) {
           if (errorOutput.isTTY !== true || progress.phase === "complete")
             return;
@@ -3514,11 +3525,11 @@ export async function main(
           errorOutput.write(`${CLI_NAME}: ${message}\n`);
         },
       });
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       return result;
     } catch (error) {
-      const interrupted = controller.signal.reason;
-      exitCode = interruptedExitCode(controller.signal) ?? 2;
+      const interrupted = signal.reason;
+      exitCode = interruptedExitCode(signal) ?? 2;
       const message =
         interrupted === "SIGINT"
           ? "Finding matching canceled by Ctrl-C. Saved comparisons are preserved."
@@ -3528,7 +3539,7 @@ export async function main(
       errorOutput.write(`${CLI_NAME}: ${diagnosticLines(message)}\n`);
       throw error;
     } finally {
-      removeListeners();
+      removeSignals();
     }
   };
   const matchScanPair = async (
@@ -3884,21 +3895,20 @@ export async function main(
     options: z.object({}),
     output: jsonDocument,
     async run({ args }) {
-      const controller = new AbortController();
-      const remove = listenForAbort(dependencies, controller);
+      const { signal, removeSignals } = commandSignal(dependencies);
       try {
         const repository = await normalizeRepository(
           resolveRepositoryPath(
             args.repository ?? ".",
             dependencies.currentDirectory(),
           ),
-          controller.signal,
+          signal,
         );
         const { exportDependencyAlerts } =
           await import("./dependency-tools.js");
         return await exportDependencyAlerts(
           repository,
-          controller.signal,
+          signal,
           (warning) =>
             writeOptionalDiagnostic(
               errorOutput,
@@ -3907,11 +3917,11 @@ export async function main(
           dependencies.requestLeadData,
         );
       } catch (error) {
-        exitCode = interruptedExitCode(controller.signal) ?? 2;
+        exitCode = interruptedExitCode(signal) ?? 2;
         errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`);
         throw error;
       } finally {
-        remove();
+        removeSignals();
       }
     },
   });
@@ -4637,7 +4647,10 @@ export async function main(
                   dependencies.environment,
                 )
               : undefined;
-          removeSignalListeners = listenForSignals(dependencies, cancel).remove;
+          removeSignalListeners = listenForSignals(
+            dependencies,
+            cancel,
+          ).removeSignals;
           if (csvPath !== undefined) {
             const result = await (
               dependencies.publishFindingsCsvToCloud ??
@@ -6370,7 +6383,7 @@ export async function main(
                 chooseAuthentication: async (config, auth, signal) => {
                   const effectiveConfig = await mergedCodexConfig(
                     config,
-                    scanCodexHome(dependencies.environment),
+                    configuredCodexHome(dependencies.environment),
                   );
                   return await chooseInteractiveAuthentication(
                     {
@@ -7213,7 +7226,6 @@ export async function main(
       ),
       output: jsonDocument.optional(),
       async run({ args, options, format }) {
-        const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
         const measuredComponents = new Set<string>();
@@ -7222,10 +7234,8 @@ export async function main(
             dashboard?.stop();
           } catch {}
         };
-        const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
-          dependencies,
-          (signal) => controller.abort(signal),
-        );
+        const { signal, onInterrupt, removeSignals } =
+          commandSignal(dependencies);
         try {
           const directory = dependencies.currentDirectory();
           const repository = resolveInputPath(
@@ -7281,7 +7291,7 @@ export async function main(
           ) {
             const dashboardConfig = await mergedCodexConfig(
               config,
-              scanCodexHome(dependencies.environment),
+              configuredCodexHome(dependencies.environment),
             );
             const candidate = new ScanDashboard(errorOutput, {
               repository,
@@ -7374,7 +7384,7 @@ export async function main(
                 );
             },
             environment: dependencies.environment,
-            signal: controller.signal,
+            signal,
             onProgress: (component) => {
               if (dashboard !== null) dashboard.updateComponent(component);
               else {
@@ -7448,7 +7458,7 @@ export async function main(
             };
           }
           exitCode =
-            interruptedExitCode(controller.signal) ??
+            interruptedExitCode(signal) ??
             (result.failed || result.deduplication?.status === "failed"
               ? 2
               : result.policyFailed
@@ -7464,10 +7474,10 @@ export async function main(
           return { ...result };
         } catch (error) {
           stopDashboard();
-          failCommand(error, interruptedExitCode(controller.signal));
+          failCommand(error, interruptedExitCode(signal));
         } finally {
           stopDashboard();
-          removeSignalListeners();
+          removeSignals();
         }
       },
     })
@@ -8464,11 +8474,9 @@ export async function main(
                   repository,
                   identifiers.length,
                 );
-            const controller = batchedVerification
-              ? new AbortController()
+            const command = batchedVerification
+              ? commandSignal(dependencies)
               : undefined;
-            const removeSignals =
-              controller && listenForAbort(dependencies, controller);
             try {
               progress?.startVerification();
               for (const findings of batches) {
@@ -8493,7 +8501,7 @@ export async function main(
                     auth: options.auth,
                     cyberAccessProgram: "auto",
                     verificationIds: batchIds,
-                    signal: controller?.signal,
+                    signal: command?.signal,
                     verificationMode: options.verificationMode,
                     environment,
                     onEvent: progress?.observe,
@@ -8503,7 +8511,7 @@ export async function main(
                   frameworkExit = exitCode;
                   return undefined;
                 }
-                controller?.signal.throwIfAborted();
+                command?.signal.throwIfAborted();
                 if (exitCode !== 0) {
                   const diagnostic = diagnostics.text();
                   const message = diagnostic.trim();
@@ -8524,13 +8532,13 @@ export async function main(
                   ? 1
                   : 0;
             } catch (error) {
-              if (!controller?.signal.aborted) throw error;
+              if (!command?.signal.aborted) throw error;
             } finally {
               progress?.stop();
-              removeSignals?.();
+              command?.removeSignals();
             }
-            if (controller?.signal.aborted) {
-              exitCode = controller.signal.reason === "SIGINT" ? 130 : 143;
+            if (command?.signal.aborted) {
+              exitCode = command.signal.reason === "SIGINT" ? 130 : 143;
               frameworkExit = exitCode;
               return undefined;
             }
@@ -8602,24 +8610,11 @@ export async function main(
           .describe(
             "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
-        candidates: positiveInteger
-          .optional()
-          .describe(
-            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
-          ),
-        allowNoPatch: optInFlag(
-          "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
-        ),
-        maxRounds: positiveInteger
-          .optional()
-          .meta({ default: 3 })
-          .describe(
-            "Maximum rounds per finding in multi-pass mode (default: 3).",
-          ),
+        ...MULTI_PASS_OPTIONS.shape,
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
         ...modelOptions(
-          `Pin the patch model. On OpenAI, prefer Daybreak Blue when available and ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
+          `Set the shared patch model. On OpenAI, multi-pass defaults to ${DEFAULT_MULTI_PASS_MODEL}. Standard patches use ${PREFERRED_PATCH_MODEL} when compatible and ${DEFAULT_SCAN_MODEL_CONFIGURATION.model} otherwise. The CLI requests Daybreak Blue when available. Use --codex daybreak=false for Standard access.`,
         ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
@@ -8692,14 +8687,14 @@ export async function main(
               throw new CodexSecurityError(
                 "--external-sandbox, --verification-mode and --validation-prompt-file require standard patch mode.",
               );
-          } else if (
-            options.candidates !== undefined ||
-            options.allowNoPatch ||
-            options.maxRounds !== undefined
-          ) {
-            throw new CodexSecurityError(
-              "--candidates, --allow-no-patch and --max-rounds require --mode multi-pass.",
+          } else {
+            const key = MULTI_PASS_OPTIONS.keyof().options.find(
+              (key) => options[key],
             );
+            if (key)
+              throw new CodexSecurityError(
+                `${cliOptionFlag(key)} requires --mode multi-pass.`,
+              );
           }
           const { savedFindings, linear } = resolveRemediationInputs(
             options,
@@ -8750,8 +8745,7 @@ export async function main(
             patchAccess: "auto" as const,
           };
           if (options.mode === "multi-pass") {
-            const controller = new AbortController();
-            const removeSignals = listenForAbort(dependencies, controller);
+            const { signal, removeSignals } = commandSignal(dependencies);
             try {
               const findings = selected
                 ? await remediationFindings(selected, dependencies)
@@ -8769,7 +8763,7 @@ export async function main(
                   ...patchConfiguration,
                   repository,
                   environment,
-                  signal: controller.signal,
+                  signal,
                   snapshots,
                   supplied: selected
                     ? undefined
@@ -8784,7 +8778,7 @@ export async function main(
               return structuredOutput ? patchResult : undefined;
             } catch (error) {
               exitCode =
-                interruptedExitCode(controller.signal) ??
+                interruptedExitCode(signal) ??
                 (error instanceof PatchCommandError ? 1 : 2);
               throw error;
             } finally {
@@ -9027,7 +9021,7 @@ export async function main(
             await prepareLoginConfig(
               environment.CODEX_HOME,
               await readCodexAuthConfig(
-                scanCodexHome(dependencies.environment),
+                configuredCodexHome(dependencies.environment),
                 true,
               ),
             );
@@ -9085,7 +9079,7 @@ export async function main(
             if (authentication.method !== "api_key")
               await initialCredentialsAvailable(
                 dependencies.environment,
-                scanCodexHome(dependencies.environment),
+                configuredCodexHome(dependencies.environment),
                 environment.CODEX_HOME,
               );
             if (!structured)
@@ -9139,7 +9133,7 @@ export async function main(
         exitCode = await withLoginEnvironment((environment) =>
           logoutCredentialHome(
             environment.CODEX_HOME,
-            scanCodexHome(dependencies.environment),
+            configuredCodexHome(dependencies.environment),
             (store) =>
               dependencies.runCodex(
                 nativeLogoutArgs(store),
@@ -9265,7 +9259,7 @@ export async function main(
         );
         const resolved = resolveScanSettings(project, {}, directory);
         deepScanOptions(resolved.options);
-        const home = scanCodexHome(dependencies.environment);
+        const home = configuredCodexHome(dependencies.environment);
         const overrides = resolved.config.codexOverrides;
         const effective = mergeCodexOverrides(
           await readCodexFileProfile(overrides, home),
@@ -12328,9 +12322,7 @@ async function verifySavedPatchTree(
   stderr: Writable,
   dependencies: CliDependencies,
 ) {
-  const controller = new AbortController();
-  const removeSignals = listenForAbort(dependencies, controller);
-  const { signal } = controller;
+  const { signal, removeSignals } = commandSignal(dependencies);
   let exit = 0;
   const target =
     tree === undefined ? "the final checkout" : "the tree to publish";
@@ -12445,7 +12437,7 @@ async function investigationSettings(
   checkoutOwned: boolean,
 ) {
   const projectCodex = project?.input.codex ?? {};
-  const home = scanCodexHome(environment);
+  const home = configuredCodexHome(environment);
   const ambient = resolveCodexProfile(await readCodexHomeConfig(environment));
   // The launcher loads ambient provider definitions directly from the private home.
   delete ambient["model_providers"];
@@ -12853,10 +12845,8 @@ async function executeDependencyAgent(
 }
 
 type MultiPassOptions = SkillConfiguration &
-  Pick<
-    MultiPassPatchInput,
-    "repository" | "signal" | "candidates" | "allowNoPatch" | "maxRounds"
-  > & {
+  z.infer<typeof MULTI_PASS_OPTIONS> &
+  Pick<MultiPassPatchInput, "repository" | "signal"> & {
     patchId: string;
     supplied?: readonly { id: string; label?: string }[];
     auth: ScanAuthMode;
@@ -12913,12 +12903,23 @@ async function prepareMultiPassRuntime(
   );
   const effective = mergeCodexOverrides(ambient, overrides);
   const provider = String(effective["model_provider"] ?? "openai");
+  if (provider === "openai" && overrides["model"] === undefined) {
+    // Final verification and optional risk assessment use the shared model.
+    options.model = DEFAULT_MULTI_PASS_MODEL;
+    overrides["model"] = options.model;
+  }
+  const config = scanModelConfiguration(
+    await mergedCodexConfig({ codexOverrides: overrides }),
+  );
+  const models = {
+    solver: options.solverModel ?? config.model,
+    reviewer: options.reviewerModel ?? config.model,
+    judge: options.judgeModel ?? config.model,
+  };
   // Only a digest crosses into the controller or binds a checkpoint.
   const digest = workflowDigest({
-    ...scanModelConfiguration(
-      await mergedCodexConfig({ codexOverrides: overrides }),
-    ),
-    automaticPatchModel: overrides["model"] === undefined,
+    ...config,
+    models,
     provider,
     providerConfiguration: asRecord(effective["model_providers"])?.[provider],
     auth,
@@ -12935,13 +12936,15 @@ async function prepareMultiPassRuntime(
     onEvent,
     ...patchRole
   }) => {
+    const { role } = patchRole;
+    const model =
+      models[role === "solver" || role === "judge" ? role : "reviewer"];
     const response = captureOutput();
     const diagnostic = captureOutput();
     const status = await runSkill(
       "fix-finding",
       [],
-      // Automatic selection by a solver must not pin later or resumed roles.
-      { ...options },
+      options,
       response.stream,
       diagnostic.stream,
       dependencies,
@@ -12952,7 +12955,7 @@ async function prepareMultiPassRuntime(
         signal,
         onEvent,
         patchRole,
-        skillOverrides: overrides,
+        skillOverrides: { ...overrides, model },
       },
     );
     signal.throwIfAborted();
@@ -13429,7 +13432,7 @@ async function runSkill(
   }
   const effectiveOverrides = resolveCommandAuthConfig(
     overrides,
-    scanCodexHome(options.environment ?? dependencies.environment),
+    configuredCodexHome(options.environment ?? dependencies.environment),
   );
   const directory = options.directory ?? dependencies.currentDirectory();
   const context = await readValidationContext(directory, options);
@@ -14604,10 +14607,8 @@ async function executeScan(
     firstSignalAt = dependencies.now();
     preparationAbortController.abort(signal);
   };
-  const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
-    dependencies,
-    handleSignal,
-  );
+  const { onInterrupt, removeSignals: removeSignalListeners } =
+    listenForSignals(dependencies, handleSignal);
 
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
@@ -14658,7 +14659,10 @@ async function executeScan(
       (inlineProfiles === undefined ||
         !isJsonObject(inlineProfiles) ||
         !isJsonObject(inlineProfiles[selectedProfileName] ?? null))
-        ? await loadCodexConfig(config, scanCodexHome(dependencies.environment))
+        ? await loadCodexConfig(
+            config,
+            configuredCodexHome(dependencies.environment),
+          )
         : {
             config: { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides },
             overrides: config.codexOverrides ?? {},
@@ -16708,7 +16712,7 @@ async function parseScanCodexOverrides(
     return explicit;
   const profile = await readCodexFileProfile(
     overrides,
-    scanCodexHome(environment),
+    configuredCodexHome(environment),
   );
   return completeProviderOverrides(
     explicit,
@@ -17049,12 +17053,6 @@ function invokedAsMain(): boolean {
   } catch {
     return false;
   }
-}
-
-function commandSignal(dependencies: CliDependencies) {
-  const controller = new AbortController();
-  const removeSignals = listenForAbort(dependencies, controller);
-  return { signal: controller.signal, removeSignals };
 }
 
 const interruptedExitCode = (signal: AbortSignal): number | undefined =>

@@ -18,8 +18,19 @@ import {
 } from "./artifact-server-fixture.ts";
 import { installedPlugin as pluginRoot } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
-import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
-import { readJson, snapshotScanDraft } from "./support/json.ts";
+import {
+  apiSurface,
+  finding,
+  workerDraft,
+  candidateValidation as validation,
+  candidateAttackPath as attackPath,
+} from "./scan-draft-fixture.ts";
+import {
+  jsonLines,
+  readJson,
+  readJsonLines,
+  snapshotScanDraft,
+} from "./support/json.ts";
 
 type WorkspaceResult = {
   workspace: { id: string; results: { scanId: string; scanDir: string } };
@@ -1192,34 +1203,11 @@ test("only the live continuation can read and update a deep scan's saved invento
 
   const candidateId = seededCandidate.candidate_id;
   const second = { ...seededCandidate, candidate_id: "candidate-valid" };
-  const originalLedger = [seededCandidate, second]
-    .map((row) => JSON.stringify(row) + "\n")
-    .join("");
+  const originalLedger = jsonLines([seededCandidate, second]);
   const originalInventory = "./src/fixture.ts\n";
   await mkdir(discovery, { recursive: true });
   await writeFile(inventory, originalInventory);
   await writeFile(ledger, originalLedger);
-  const validation = {
-    disposition: "reportable",
-    method: "Static source-to-sink trace.",
-    confidence: "high",
-    confidence_rationale: "The vulnerable code path is directly visible.",
-    rubric: ["The source is attacker-controlled."],
-    evidence: ["The source line directly reaches the sink."],
-    counterevidence_or_proof_gap: "No effective control was found.",
-    remaining_uncertainty: "",
-  };
-  const attackPath = {
-    decision: "reportable",
-    dataflow: "Request input reaches the SQL sink.",
-    reachability: "The handler is reachable.",
-    counterevidence: "No effective control was found.",
-    impact: "high",
-    likelihood: "medium",
-    severity: "high",
-    severity_rationale: "The sink accepts attacker-controlled input.",
-    change_conditions: "Parameterized queries remove the issue.",
-  };
   const suppressed = { ...validation, disposition: "suppressed" };
   const approved = {
     scanId,
@@ -1265,21 +1253,26 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(next.nextCursor, undefined);
   await tools.reject(listCandidates, { scanId }, missingClaim, null);
   await tools.reject(validate, approved, missingClaim, "other");
-  await tools.reject(
-    validate,
-    {
-      scanId,
-      validations: [
-        { candidateId, validation },
-        {
-          candidateId: second.candidate_id,
-          validation: { ...validation, confidence: "certain" },
-        },
-      ],
-    },
-    /confidence/,
-  );
-  assert.equal(await readFile(ledger, "utf8"), originalLedger);
+  for (const [fields, reason] of [
+    [{ confidence: "certain" }, /confidence/],
+    [{ disposition: "partially_validated" }, /disposition/],
+  ] as const) {
+    await tools.reject(
+      validate,
+      {
+        scanId,
+        validations: [
+          { candidateId, validation },
+          {
+            candidateId: second.candidate_id,
+            validation: { ...validation, ...fields },
+          },
+        ],
+      },
+      reason,
+    );
+    assert.equal(await readFile(ledger, "utf8"), originalLedger);
+  }
   assert.deepEqual(await tools.call(validate, approved), {
     kind: "candidate_validations",
     operation: "replace",
@@ -1310,17 +1303,10 @@ test("only the live continuation can read and update a deep scan's saved invento
     rowsWritten: 1,
   });
   const saved = await readFile(ledger, "utf8");
-  const rows = saved
-    .trimEnd()
-    .split("\n")
-    .map((s) => JSON.parse(s));
-  assert.equal(rows.length, 2);
-  assert.partialDeepStrictEqual(rows[0], {
-    candidate_id: candidateId,
-    validation,
-    attack_path: attackPath,
-  });
-  assert.deepEqual(rows[1], { ...second, validation: suppressed });
+  assert.deepEqual(await readJsonLines(ledger), [
+    { ...seededCandidate, validation, attack_path: attackPath },
+    { ...second, validation: suppressed },
+  ]);
 
   withDatabase(state, (db) => {
     db.prepare("UPDATE scans SET handoff_claim_token = ? WHERE id = ?").run(

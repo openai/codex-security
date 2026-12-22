@@ -162,17 +162,8 @@ export async function recoverAndFinalize(
     warnings.push(...prepared.warnings);
     const rows: FinalizedFinding[] = prepared.findings.findings;
     return rows.map((row): RecoveredFinding => {
-      const {
-        title,
-        summary,
-        locations,
-        severity,
-        identity,
-        fingerprints,
-        findingId,
-        occurrenceId,
-        provenance = {},
-      } = row;
+      // Interrupted and published writes can have different revision histories.
+      const { provenance = {}, ...finding } = row;
       const {
         sourceFindingIds = [],
         sourceFindings = [],
@@ -180,15 +171,7 @@ export async function recoverAndFinalize(
         originalCandidates = [],
       } = provenance;
       return {
-        title,
-        summary,
-        locations,
-        severity,
-        identity,
-        fingerprints,
-        findingId,
-        occurrenceId,
-        ...("extensions" in row && { extensions: row.extensions }),
+        ...finding,
         workerMetadata: provenance.workerId ?? null,
         candidateId: provenance.candidateId ?? null,
         preservedIdentity: provenance.preservedIdentity ?? null,

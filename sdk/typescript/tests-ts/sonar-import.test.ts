@@ -160,7 +160,7 @@ test.skipIf(process.platform !== "linux")(
     };
     let change: (() => Promise<void>) | undefined = replace;
     let denied = false;
-    const lookup = spyOn(files, "readlink").mockImplementation((async (
+    using _lookup = spyOn(files, "readlink").mockImplementation((async (
       ...args: Parameters<typeof original>
     ) => {
       const name = await original(...args);
@@ -175,22 +175,18 @@ test.skipIf(process.platform !== "linux")(
       }
       return name;
     }) as typeof original);
-    try {
-      f.report.pages[0]!.issues[0]!.message = "Replacement";
-      const description = async () =>
-        (await f.prepare()).local.findings[0]!.evidence.description;
-      expect(await description()).toBe("Reviewed evidence");
-      denied = true;
-      expect(await description()).toBe("Replacement");
-      change = replace;
-      await expect(f.prepare()).rejects.toThrow("changed while being opened");
-      change = () => rm(f.capture);
-      await expect(f.prepare()).rejects.toThrow(
-        "Could not verify the unlinked Sonar capture",
-      );
-    } finally {
-      lookup.mockRestore();
-    }
+    f.report.pages[0]!.issues[0]!.message = "Replacement";
+    const description = async () =>
+      (await f.prepare()).local.findings[0]!.evidence.description;
+    expect(await description()).toBe("Reviewed evidence");
+    denied = true;
+    expect(await description()).toBe("Replacement");
+    change = replace;
+    await expect(f.prepare()).rejects.toThrow("changed while being opened");
+    change = () => rm(f.capture);
+    await expect(f.prepare()).rejects.toThrow(
+      "Could not verify the unlinked Sonar capture",
+    );
   },
 );
 
