@@ -295,7 +295,7 @@ test.each(["scoped_path", "repository"] as const)(
       )
     )["scan"];
     expect(scan).toMatchObject({
-      progress: { status: "complete" },
+      progress: { status: "failed" },
       warnings: expect.arrayContaining([warning]),
     });
     const json = async (name: string) =>
@@ -303,7 +303,7 @@ test.each(["scoped_path", "repository"] as const)(
     expect((await json("findings.json")).findings).toEqual([]);
     const { surfaces, deferred } = await readReviewState(f.scanDir);
     expect((await json("scan-manifest.json")).scan).toMatchObject({
-      status: "completed",
+      status: "failed",
       scope: { includePaths: scoped ? ["src"] : ["."] },
       review: { deferredCount: deferred.length },
     });
@@ -343,7 +343,9 @@ test.each(["scoped_path", "repository"] as const)(
         },
       ]);
     }
-    expect(await f.report()).toContain("No findings were reported.");
+    expect(await f.report()).toContain(
+      "No vulnerability conclusion can be drawn.",
+    );
   },
 );
 

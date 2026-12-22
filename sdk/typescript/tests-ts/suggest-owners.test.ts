@@ -266,6 +266,27 @@ test("owner evidence requires all linked and recursive object stores to remain i
   expect(calls).toHaveLength(1);
 });
 
+test("invalid owner input identifies blank fields and explains line ranges", async () => {
+  const repo = await repository();
+  await expect(
+    suggestOwners(repo.path, [
+      {
+        ...finding,
+        title: "  ",
+        locations: [{ path: "handler.ts", startLine: 3, endLine: 2 }],
+      },
+    ]),
+  ).rejects.toMatchObject({
+    issues: [
+      { path: [0, "title"], message: expect.stringContaining("blank") },
+      {
+        path: [0, "locations", 0, "endLine"],
+        message: expect.stringContaining("startLine"),
+      },
+    ],
+  });
+});
+
 test("absent locations, invalid ranges and non-source entries abstain before inference", async () => {
   const repo = await repository();
   repo.git(
@@ -423,9 +444,17 @@ test("renamed-file hints require the cited author and original blame commit but 
     restore: (name: string, bytes: Uint8Array) =>
       writeFile(join(result.scanDir, name), bytes),
   };
-  const output = await writeScanOwnerSuggestions(repo.path, result, writer, {
+  const options = {
+    model: "recorded-model",
+    reasoningEffort: "recorded-effort",
     codex,
-  });
+  };
+  const output = await writeScanOwnerSuggestions(
+    repo.path,
+    result,
+    writer,
+    options,
+  );
   const report = JSON.parse(await readFile(output, "utf8"));
   const blame = (line: number) => ({
     kind: "blame",

@@ -3,6 +3,7 @@ import { writeSession } from "./support/usage-rollout.js";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
 import { planComponents } from "../src/component-plan.js";
 import { matchScanFindings } from "../src/scan-comparison.js";
+import { resolveNativeConfig } from "../src/project-config.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { nativeRequest } from "./support/native-request.js";
 import { modelCatalog } from "./support/native-skill.js";
@@ -48,6 +49,34 @@ const temporaryDirectory = useTestDirectory(afterEach);
 async function readProviderProfile(home: string, name: string) {
   return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
 }
+
+test("worker snapshots keep string environment values separate and reject other TOML types", async () => {
+  const root = await temporaryDirectory();
+  const config = join(root, "config.toml");
+  const snapshot = join(root, "deep.toml");
+  const environment = {
+    CODEX_SECURITY_CONFIG_PATH: config,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: snapshot,
+  };
+  await writeFile(config, 'model = "custom"');
+  const strings = { EMPTY: "", FEATURE: "false", PORT: "123" };
+  await writeFile(
+    snapshot,
+    stringifyToml({ worker_runtime: { environment: strings } }),
+  );
+  const settings = await workerRuntimeSettings(environment);
+  expect(settings.environment).toEqual(strings);
+  expect(settings.config).not.toHaveProperty("environment");
+  for (const invalid of [false, ["str"], { FEATURE: false }, { PORT: 123 }]) {
+    await writeFile(
+      snapshot,
+      stringifyToml({ worker_runtime: { environment: invalid } }),
+    );
+    await expect(workerRuntimeSettings(environment)).rejects.toThrow(
+      "worker_runtime.environment",
+    );
+  }
+});
 
 test("native worker override tables retain inherited features and MCP servers", async () => {
   const root = await temporaryDirectory();
@@ -260,6 +289,7 @@ test.each([
       Promise.withResolvers<void>(),
     ] as const;
     const snapshots: string[] = [];
+    const parentProfiles: string[] = [];
     async function run(index: 0 | 1, source: ProviderSource) {
       const scan = join(root, `scan-${index}`);
       await mkdir(scan, { mode: 0o700 });
@@ -334,15 +364,35 @@ test.each([
         },
         shell_environment_policy: {
           inherit: "none",
-          set: { SYNTHETIC_WORKER_VALUE: `shell-value-${index}` },
+          set: { SYNTHETIC_WORKER_VALUE: `synthetic-key-shell-value-${index}` },
         },
         web_search: index === 0 ? "disabled" : "cached",
+        chatgpt_base_url: `http://127.0.0.1:1/?token=synthetic-key-url-${index}`,
+        otel: {
+          exporter: {
+            "otlp-http": {
+              endpoint: "http://127.0.0.1:1",
+              protocol: "binary",
+              headers: { "X-Test": `synthetic-key-otel-${index}` },
+            },
+          },
+        },
       };
       const overrides = await providerOverrides(
         source,
         sourceHome,
         index,
-        { ...settings, agents, skills: { config: initialSkills } },
+        {
+          ...settings,
+          environment: { WORKER_ONLY: "synthetic-key-environment" },
+          shell_environment_policy: {
+            inherit: "none",
+            "set.SYNTHETIC_WORKER_VALUE":
+              settings.shell_environment_policy.set.SYNTHETIC_WORKER_VALUE,
+          },
+          agents,
+          skills: { config: initialSkills },
+        },
         routing,
       );
       await using client = new TestClient(
@@ -381,9 +431,11 @@ test.each([
                   },
                 },
               });
+              const { features, web_search, ...privateSettings } = settings;
+              const publicSettings = { features, web_search };
               expect(options.config).toMatchObject({
                 ...(fileProfile && { model: "gpt-5.6-terra" }),
-                ...settings,
+                ...publicSettings,
                 agents: fileProfile ? resolvedAgents : agents,
                 skills: {
                   config: expect.arrayContaining(
@@ -393,15 +445,20 @@ test.each([
               });
               expect(initialSkills[0]!.path).toBe(relativeSkill);
               expect(environment).toMatchObject(credentials);
-              expect(
-                JSON.stringify([options.config, options.configOverrides]),
-              ).not.toContain("synthetic-key-");
+              const parentFlags = [
+                ...profileConfigOverrides(options.config ?? {}),
+                ...(options.configOverrides ?? []),
+              ];
+              expect(parentFlags.join("\n")).not.toContain("synthetic-key-");
               if (process.platform !== "win32")
                 expect((await stat(snapshot)).mode & 0o777).toBe(0o600);
               const worker = await workerRuntimeSettings(environment);
               expect(worker.environment).toEqual(credentials);
+              expect(JSON.stringify(worker.config)).not.toContain(
+                "synthetic-key-",
+              );
               expect(worker.config).toMatchObject({
-                ...settings,
+                ...publicSettings,
                 model_provider: providerId,
                 agents: resolvedAgents,
                 skills: {
@@ -409,11 +466,23 @@ test.each([
                 },
               });
               expect(worker.nativeProfile).toBeDefined();
-              expect(worker.nativeProfile).toBe(options.nativeProfile);
+              expect(worker.nativeProfile).not.toBe(options.nativeProfile);
               const native = await readProviderProfile(
                 sharedHome,
                 worker.nativeProfile!,
               );
+              const parent = join(
+                sharedHome,
+                `${options.nativeProfile}.config.toml`,
+              );
+              parentProfiles.push(parent);
+              if (process.platform !== "win32")
+                expect((await stat(parent)).mode & 0o777).toBe(0o600);
+              const expected = { ...native, ...privateSettings };
+              expect(parseToml(await readFile(parent, "utf8"))).toMatchObject(
+                expected,
+              );
+              expect(worker).toMatchObject({ profileOverlay: expected });
               const actual = (native["model_providers"] as JsonObject)[
                 providerId
               ] as JsonObject;
@@ -454,6 +523,7 @@ test.each([
     ]);
     for (const outcome of outcomes)
       if (outcome.status === "rejected") throw outcome.reason;
+    for (const path of parentProfiles) expect(existsSync(path)).toBe(false);
     expect(snapshots).toHaveLength(2);
     expect(snapshots[0]).not.toBe(snapshots[1]);
     for (const path of snapshots) expect(existsSync(dirname(path))).toBe(false);
@@ -931,7 +1001,7 @@ test.each([
   },
 );
 
-test("standard scans do not require Deep Scan plugin capabilities", async () => {
+test("standard scans do not require Deep Scan capabilities or validate worker settings", async () => {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const plugin = await copyCredentialTestPlugin(root);
@@ -943,16 +1013,23 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   delete manifest.codexSecurity;
   await writeFile(manifestPath, JSON.stringify(manifest));
   const runtime = preparedRuntime(home);
-  await using client = TestClient.withDependencies({
-    prepareRuntime: async () => ({
-      ...runtime,
-      deepScanConfigPath: undefined,
-      plugin: { ...runtime.plugin, pluginRoot: plugin, installedRoot: plugin },
-    }),
-    createCodex: codexFactory(async () => {
-      throw new Error("standard scan started");
-    }),
-  });
+  await using client = new TestClient(
+    { codexOverrides: { environment: { enabled: false } } },
+    {
+      prepareRuntime: async () => ({
+        ...runtime,
+        deepScanConfigPath: undefined,
+        plugin: {
+          ...runtime.plugin,
+          pluginRoot: plugin,
+          installedRoot: plugin,
+        },
+      }),
+      createCodex: codexFactory(async () => {
+        throw new Error("standard scan started");
+      }),
+    },
+  );
   await expect(
     client.run(repository, { outputDir: join(root, "scan") }),
   ).rejects.toThrow("standard scan started");
@@ -981,18 +1058,20 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
     { mode: 0o600 },
   );
   const inference: (string | null)[] = [];
+  const modes: (string | null)[] = [];
   const accountRequests: string[] = [];
   using server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
-      const path = new URL(request.url).pathname;
+      const { pathname: path, searchParams } = new URL(request.url);
       const hasAccount =
         request.headers.has("authorization") ||
         request.headers.has("chatgpt-account-id");
       if (hasAccount) accountRequests.push(path);
       if (path !== "/v1/responses") return Response.json({});
       inference.push(request.headers.get("x-api-key"));
+      modes.push(searchParams.get("mode"));
       return new Response(
         'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
         { headers: { "content-type": "text/event-stream" } },
@@ -1009,16 +1088,24 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
   const { CodexSdkWorkerExecutor } = await import(workerExecutorUrl);
   const promptPath = join(repository, "prompt");
   await writeFile(promptPath, "Inspect the synthetic source.");
+  const project = {
+    profiles: {
+      selected: {
+        "model_providers.gateway": { query_params: { mode: "project" } },
+      },
+    },
+  };
   await using client = new TestClient(
     {
       pluginPath: PLUGIN_ROOT,
-      codexOverrides: {
+      codexOverrides: resolveNativeConfig(project, {
         model: "gpt-test",
         model_catalog_json: modelCatalog,
         profile: "selected",
         profiles: {
           selected: {
             model_provider: "gateway",
+            model_providers: { gateway: { query_params: { mode: "cli" } } },
             chatgpt_base_url: new URL("/project", server.url).href,
           },
         },
@@ -1036,7 +1123,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
             env_http_headers: { "X-Other": "OPENAI_API_KEY" },
           },
         },
-      },
+      }).codexOverrides,
     },
     {
       environment: {
@@ -1085,6 +1172,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         process.env[header] = "synthetic-other";
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
         expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
+        expect(modes).toEqual(["cli", "cli"]);
         expect(options.env).not.toHaveProperty("CODEX_API_KEY");
         expect(Object.values(options.env!)).not.toContain("synthetic-openai");
         expect(accountRequests.length).toBeGreaterThan(0);
@@ -1227,6 +1315,16 @@ test.each([
         ? {
             openai_base_url: endpoint,
             chatgpt_base_url: "https://account.example.test",
+            shell_environment_policy: { exclude: ["SYNTHETIC_PRIVATE_*"] },
+            otel: { exporter: "none", log_user_prompt: false },
+            ...(auth === "chatgpt"
+              ? { "features.view_image": false }
+              : { features: { view_image: false } }),
+            ...(auth === "api-key" && {
+              cli_auth_credentials_store: "ephemeral",
+              forced_login_method: "api",
+              forced_chatgpt_workspace_id: "synthetic-workspace",
+            }),
           }
         : {
             ...(probe && {
@@ -1268,11 +1366,18 @@ test.each([
       Codex_Security_Embeddings_Api_Key: "mixed-case-key",
       TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
       Tenzai_Service_Account_Token: "mixed-case-token",
+      HACKERONE_API_TOKEN: "synthetic-hackerone-token",
+      HackerOne_Api_Username: "synthetic-identifier",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
       NO_PROXY: "example.invalid",
     };
     await mkdir(environment.CODEX_HOME, { mode: 0o700 });
+    if (auth === "chatgpt")
+      await writeFile(
+        join(environment.CODEX_HOME, "config.toml"),
+        'cli_auth_credentials_store = "file"\nforced_chatgpt_workspace_id = "synthetic-ambient"',
+      );
     await writeFile(
       join(environment.CODEX_HOME, "auth.json"),
       JSON.stringify({ auth_mode: "chatgpt", tokens: chatGptTokens }),
@@ -1302,6 +1407,20 @@ test.each([
             const worker = await workerRuntimeSettings(options.env!);
             const keys = Object.keys({ ...options.env, ...worker.environment });
             if (provider === "openai") {
+              const key = "shell_environment_policy.set.EXPLICIT";
+              expect(worker).toHaveProperty(
+                `profileOverlay.${key}`,
+                "synthetic-assignment",
+              );
+              if (options.nativeProfile) {
+                const parent = await readProviderProfile(
+                  options.env!["CODEX_HOME"]!,
+                  options.nativeProfile,
+                );
+                expect(parent).toHaveProperty(key, "synthetic-assignment");
+              } else {
+                expect(options.config?.[key]).toBe("synthetic-assignment");
+              }
               expect(keys).not.toContain("OpenAI_Api_Key");
               expect(options.apiKey).toBe(
                 auth === "api-key" ? "synthetic-openai-key" : undefined,
@@ -1312,6 +1431,8 @@ test.each([
               "CODEX_SECURITY_EMBEDDINGS_API_KEY",
             );
             expect(inherited).not.toContain("TENZAI_SERVICE_ACCOUNT_TOKEN");
+            expect(inherited).not.toContain("HACKERONE_API_TOKEN");
+            expect(inherited).not.toContain("HACKERONE_API_USERNAME");
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
@@ -1331,6 +1452,12 @@ test.each([
               expect(launched["chatgpt_base_url"]).toBe(
                 auth === "chatgpt" ? chatgpt_base_url : undefined,
               );
+              if (auth === "chatgpt") {
+                expect(launched["cli_auth_credentials_store"]).toBe("file");
+                expect(launched).not.toHaveProperty(
+                  "forced_chatgpt_workspace_id",
+                );
+              }
             }
             if (probe) {
               const flags = [
@@ -1369,6 +1496,10 @@ test.each([
     await using client = createSecurity({
       codexOverrides: {
         ...(probe && { "model_providers.xai.base_url": overridden }),
+        ...(auth === "chatgpt" && { forced_chatgpt_workspace_id: null }),
+        ...(provider === "openai" && {
+          "shell_environment_policy.set.EXPLICIT": "synthetic-assignment",
+        }),
         ...(selection === "root"
           ? routing
           : {
@@ -1381,7 +1512,12 @@ test.each([
     await expect(
       client.run(repository, { mode: "deep", outputDir: scan, auth }),
     ).rejects.toThrow("worker snapshot ready");
-    expect(JSON.stringify(registration!["recipe"])).not.toContain(endpoint);
+    const recipe = JSON.stringify(registration!["recipe"]);
+    expect(recipe).not.toContain(endpoint);
+    expect(recipe).not.toContain("SYNTHETIC_PRIVATE_*");
+    expect(recipe).not.toContain("synthetic-assignment");
+    expect(recipe).not.toContain("log_user_prompt");
+    expect(recipe).not.toContain("synthetic-workspace");
     const { runCli, stderr, stdout } = createCliTest(main);
     const status = await runCli(
       ["scans", command, registration!["scanId"] as string, "--json"],
@@ -1391,7 +1527,13 @@ test.each([
           environment,
           onWorkbench: () => registration,
         }),
-        createSecurity,
+        createSecurity: (config) => {
+          if (auth === "chatgpt")
+            expect(config.codexOverrides).not.toHaveProperty(
+              "cli_auth_credentials_store",
+            );
+          return createSecurity(config);
+        },
       },
     );
     expect(status, stderr.text()).toBe(2);

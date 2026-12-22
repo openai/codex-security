@@ -1,12 +1,19 @@
 import { basename, dirname, join, sep, win32 } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openSqliteDatabase } from "../sqlite";
 import * as z from "zod/v4";
 import { isWithin, relativeWithin } from "../trusted-executable";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { rolloutLines, rolloutPath } from "./rollout-files";
 import { sessionMetadata } from "./rollout-usage";
-import { resolveScanId, scanThreads, threads } from "./scan-thread";
+import {
+  resolveScanId,
+  scanThreads,
+  threads,
+  textColumn,
+  scanTextReader,
+} from "./scan-thread";
 import { previousSibling } from "./scan-archive";
 import { parseUsageJson, timestamp } from "./usage-values";
 
@@ -33,18 +40,17 @@ export function usageScan(
   const row = db
     .prepare(
       `
-    SELECT json_object('mode', mode, 'scanDir', scan_dir, 'startedAt', started_at)
-      AS scan, recipe_json FROM scans WHERE id = ?
+    SELECT mode, ${textColumn("started_at")} AS started,
+      ${textColumn("scan_dir")} AS scanDir, recipe_json FROM scans WHERE id = ?
   `,
     )
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
-  const data = JSON.parse(String(row.scan)) as {
-    mode: string;
-    scanDir: string;
-    startedAt: string;
-  };
-  const { owners, workers, dedicated } = scanThreads(db, id);
+  const mode = String(row.mode);
+  const warnings = new Set<string>();
+  const read = scanTextReader(db, warnings);
+  const scanDir = read(row.scanDir);
+  const { owners, workers, dedicated } = scanThreads(db, id, read);
   const [continuation, owner] = owners;
   // Explicit sessions are required even before their cwd is indexed.
   const additional = request.validationThreadId ?? [];
@@ -54,9 +60,14 @@ export function usageScan(
     ...(typeof additional === "string" ? [additional] : additional),
   ]);
   const roots = threads([...parents, ...workers]);
-  const warnings = new Set<string>();
   const directories = new Map<string, boolean>();
-  if (data.mode === "deep") {
+  // Only a directory used for discovery can make the measurement incomplete.
+  function addDirectory(path: string | null, required = false) {
+    if (path) directories.set(path, required);
+    else warnings.add("worker_directories_unavailable");
+  }
+  const artifacts = scanDir && join(scanDir, "artifacts");
+  if (mode === "deep") {
     if (
       db
         .prepare(
@@ -65,12 +76,11 @@ export function usageScan(
         .get(id)
     )
       warnings.add("worker_thread_unavailable");
-    const artifacts = join(data.scanDir, "artifacts");
-    directories.set(join(artifacts, "deep_discovery"), false);
+    addDirectory(artifacts && join(artifacts, "deep_discovery"));
     for (const worker of db
       .prepare(
         `
-        SELECT kind, json_quote(artifact_dir) AS directory, attempt,
+        SELECT kind, ${textColumn("artifact_dir")} AS directory, attempt,
           started_at IS NOT NULL AND started_at != '' AS started,
           sdk_thread_id IS NOT NULL AND sdk_thread_id != '' AS identified
         FROM deep_scan_workers WHERE scan_id = ? AND kind IN ('discovery', 'dedup')
@@ -80,9 +90,9 @@ export function usageScan(
       const missing = !!worker.started && !worker.identified;
       if (missing && Number(worker.attempt) > 1)
         warnings.add("worker_thread_unavailable");
-      if (worker.kind === "dedup") directories.set(artifacts, false);
+      if (worker.kind === "dedup") addDirectory(artifacts);
       else if (!worker.identified || worker.attempt !== 1)
-        directories.set(JSON.parse(String(worker.directory)), missing);
+        addDirectory(read(worker.directory), missing);
     }
   } else if (
     typeof row.recipe_json === "string" &&
@@ -92,14 +102,15 @@ export function usageScan(
     if (Array.isArray(recipe.leadSources) && recipe.leadSources.length) {
       // Independent review and validation attempts have no spawn edges.
       if (recipe.leadSources.includes("dependencies"))
-        directories.set(join(state, "lead-review-" + id), false);
-      if (recipe.validationMode === "custom")
-        directories.set(join(data.scanDir, "artifacts"), false);
+        addDirectory(join(state, "lead-review-" + id));
+      if (recipe.validationMode === "custom") addDirectory(artifacts);
     }
   }
   return {
     id,
-    ...data,
+    mode,
+    startedAt: read(row.started),
+    scanDir,
     owner,
     continuation,
     dedicated,
@@ -120,7 +131,8 @@ const descendantQuery = `
       instr(ancestry, '|' || e.child_thread_id || '|') > 0
     FROM children JOIN thread_spawn_edges e ON e.parent_thread_id = child WHERE NOT cycle
   )
-  SELECT json_array(parent, child, cycle, rollout_path) AS session
+  SELECT ${textColumn("parent")} AS parentId, ${textColumn("child")} AS childId,
+    cycle, ${textColumn("rollout_path")} AS path
   FROM children LEFT JOIN threads ON threads.id = child ORDER BY depth, child`;
 
 async function sessionCreatedAt(path: string, id: string) {
@@ -134,22 +146,22 @@ async function sessionCreatedAt(path: string, id: string) {
 function directorySources(
   db: DatabaseSync,
   { directories, roots, scanDir }: UsageScan,
+  read: ReturnType<typeof scanTextReader>,
 ) {
   const sources = new Map(
     [...directories.keys()].map((dir) => [dir, new Set([dir])]),
   );
-  if (!basename(scanDir).includes(".previous-")) return sources;
-  // Some Node SQLite versions truncate text at NUL, which can match a different scan.
-  const bound = new Set(
-    db
-      .prepare(
-        `SELECT DISTINCT cwd FROM threads
-         WHERE typeof(cwd) = 'text' AND instr(cwd, char(0)) = 0
-           AND id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify([...roots]))
-      .map((row) => workerPath(String(row.cwd))),
-  );
+  if (!scanDir || !basename(scanDir).includes(".previous-")) return sources;
+  const bound = new Set<string>();
+  for (const row of db
+    .prepare(
+      `SELECT DISTINCT ${textColumn("cwd")} AS cwd FROM threads
+     WHERE id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(JSON.stringify([...roots]))) {
+    const cwd = read(row.cwd, "worker_directories_unavailable");
+    if (cwd && !cwd.includes("\0")) bound.add(workerPath(cwd));
+  }
   const boundPaths = new Set([...bound].map(workerDirectory));
   const parent = dirname(scanDir);
   const candidates = new Set<string>();
@@ -213,11 +225,12 @@ export async function discoverRollouts(
   ended: bigint,
 ) {
   const { directories, roots, warnings } = scan;
-  const db = new DatabaseSync(path, { readOnly: true });
+  const db = openSqliteDatabase(path, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON");
+    const read = scanTextReader(db, warnings);
     const session = db.prepare(
-      "SELECT json_quote(rollout_path) AS path FROM threads WHERE id=?",
+      `SELECT ${textColumn("rollout_path")} AS path FROM threads WHERE id=?`,
     );
     const children = db.prepare(descendantQuery);
     const rootIds = new Map<string, string | undefined>(
@@ -235,25 +248,27 @@ export async function discoverRollouts(
       else {
         let column = "cwd";
         if (process.platform === "win32") {
-          db.function("worker_directory", { deterministic: true }, (value) =>
-            typeof value === "string" ? workerDirectory(value) : null,
-          );
-          // Older Node SQLite versions truncate text at embedded NULs.
-          column = "instr(cwd, char(0)) = 0 AND worker_directory(cwd)";
+          db.function("worker_directory", { deterministic: true }, (value) => {
+            const cwd = read(value);
+            return cwd && !cwd.includes("\0") ? workerDirectory(cwd) : null;
+          });
+          column = `worker_directory(${textColumn("cwd")})`;
         }
         const byDirectory = db.prepare(`
-          SELECT json_quote(id) AS id FROM threads WHERE ${column} = ?
-            AND created_at >= ? AND created_at <= ? ORDER BY id
+          SELECT ${textColumn("id")} AS id FROM threads WHERE ${column} = ?
+            AND created_at >= ? AND created_at <= ? ORDER BY threads.id
         `);
-        sources = directorySources(db, scan);
+        sources = directorySources(db, scan, read);
         for (const cwd of [...sources.keys()].sort(compareCodePoints)) {
           if (directories.get(cwd)) unmatched.add(cwd);
           for (const row of byDirectory.all(
             workerDirectory(cwd),
             started / 1_000_000n,
             ended / 1_000_000n,
-          ))
-            rootIds.set(JSON.parse(String(row.id)), cwd);
+          )) {
+            const id = read(row.id, "worker_thread_unavailable");
+            if (id !== null) rootIds.set(id, cwd);
+          }
         }
       }
     }
@@ -270,7 +285,7 @@ export async function discoverRollouts(
         unavailable(id, "scan_root_unavailable");
         continue;
       }
-      const path = rolloutPath(JSON.parse(String(row.path)));
+      const path = rolloutPath(read(row.path));
       if (!path) {
         unavailable(id, "rollout_unavailable");
         continue;
@@ -292,20 +307,17 @@ export async function discoverRollouts(
         for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
       sessions.set(id, { path });
       for (const row of iterateRows(children, [id])) {
-        const [parent, child, cycle, file] = JSON.parse(String(row.session));
-        if (typeof child !== "string" || typeof parent !== "string") {
+        const parent = read(row.parentId);
+        const child = read(row.childId);
+        if (child === null || parent === null) {
           warnings.add("thread_lineage_incomplete");
           continue;
         }
-        if (cycle) unavailable(child, "thread_lineage_cycle");
+        if (row.cycle) unavailable(child, "thread_lineage_cycle");
         else if (!sessions.has(child)) {
-          const path = rolloutPath(file);
+          const path = rolloutPath(read(row.path));
           if (!path) unavailable(child, "rollout_unavailable");
-          else
-            sessions.set(child, {
-              parentThreadId: parent,
-              path,
-            });
+          else sessions.set(child, { parentThreadId: parent, path });
         }
       }
     }

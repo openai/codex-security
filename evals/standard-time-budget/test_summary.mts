@@ -47,6 +47,10 @@ test("arm subtotals count measured tokens without filling gaps in paired results
       }),
       usage: {
         coverage: "partial",
+        // Stale top-level totals must not supersede the explicit subtotal.
+        input_tokens: 5,
+        output_tokens: 4,
+        cached_input_tokens: 1,
         knownUsage: {
           input_tokens: 1000,
           cached_input_tokens: 400,
@@ -71,6 +75,17 @@ test("arm subtotals count measured tokens without filling gaps in paired results
   assert.equal(arms.baseline.usage.missingUsageRuns, 1);
   assert.equal(arms["time-aware"].usage.known_tokens, null);
   assert.equal(paired.meanDelta.total_tokens, null);
+});
+
+test("an unlabeled known subtotal does not imply complete usage", () => {
+  const { arms } = summarizeRuns([
+    {
+      ...completed(1, "baseline"),
+      usage: { knownUsage: { input_tokens: 17, output_tokens: 5 } },
+    },
+  ]);
+  assert.equal(arms.baseline.usage.known_tokens, 22);
+  assert.equal(arms.baseline.usage.total_tokens, null);
 });
 
 test("measured zero differs from absent usage", () => {

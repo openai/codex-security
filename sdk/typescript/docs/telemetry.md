@@ -23,10 +23,14 @@ private profile for these helpers without changing authentication/state identity
 The wrapper does not copy inherited exporter headers into arguments or
 temporarily rewrite shared settings.
 
-Request metadata includes command, surface, package/plugin versions, configured
-provider family, and scan mode when available. Wrapper operations and workers add
-opaque operation, attempt, and parent-attempt IDs. IDs are join keys, not metric
-labels. Hosted scan execution receives the same attribution in
+Request metadata includes the command, surface, package/plugin versions,
+provider family and scan mode when available. Patches add
+`codex_security_patch_mode` (`standard` or `multi-pass`). `scan --patch` keeps
+the scan mode and uses `standard` for patching.
+
+Use opaque operation, attempt and parent-attempt IDs to join records.
+Keep them out of metric labels.
+Hosted scan execution receives the same attribution in
 `request.runtime.requestMetadata`. Provider selection and forwarding belong
 to the executor. Hosted receipts omit the provider family when it is unknown.
 Native analytics opt-out does not remove request attribution or configure an OTel
@@ -55,12 +59,19 @@ use this SDK path. Standalone CLI patch, validation, verification, and patch-ris
 assessment also record native invocation starts and outcomes. Mock scans and
 preflight-only calls are excluded.
 
+Patch receipts record `mode`. SDK patches use `standard`. In `multi-pass`,
+each role records its own start and outcome. Check `applied` for local edits.
+
 Policy generation notifies observers immediately but waits to persist its start
 until path validation establishes all protected Git stores. A policy attempt
 rejected before that point is visible only through `onTelemetry` and creates no
 local state. Finding workflows also wait until explicit and saved artifact paths
 are protected. Their journal cannot write into either artifact tree, including
 when the selected artifact directory occupies the journal path.
+
+External providers receive the submitted finding while the SDK checks knowledge
+paths. If a workflow skips review lookup, its receipts go only to the observer
+because the journal could otherwise add files to a saved evidence directory.
 
 Each receipt has a schema version, stable event ID, random operation/attempt IDs,
 occurrence and local observation times, command, surface, package version, and
@@ -89,6 +100,13 @@ manifest records completion. When the scan reports how many review items it
 deferred, the terminal receipt includes `deferredCount`, including zero. A
 missing count means the number is unknown. Older receipts can also contain
 model-reported reviewed surface and deferred counts.
+
+Workflow retries and cached returns reuse the operation ID saved at scan
+registration, including caller-supplied IDs. Native validation retries share
+an operation ID for the same review and evidence destination. Changing the
+finding, source, settings or explicit destination starts a separate operation.
+Observers wait for the binding lookup. Each retry gets a new attempt ID and
+usage scope. Missing or damaged bindings can leave earlier attempts unlinked.
 
 Resuming a saved scan keeps its operation ID but creates a new attempt ID.
 `usageScopeId` identifies cumulative accounting across those attempts. Do not sum
@@ -130,11 +148,15 @@ const summary = summarizeOperationTelemetry(events);
 console.log({ ...summary, parseFailures });
 ```
 
-The reader reports corrupt/truncated records separately from usable receipts. The
-summary deduplicates event IDs, counts attempts and logical operations separately,
-retains unresolved attempts, and reports usage coverage and priced-attempt counts
-beside observed cost. Duration samples can be pooled into histograms or
-percentiles; do not average percentiles from separate groups.
+The reader reports corrupt or truncated records separately from usable receipts.
+This includes starts with terminal fields and terminal records with invalid
+durations. An invalid estimate leaves the attempt unpriced. A valid start
+without a usable terminal remains unresolved. The summary skips invalid
+records before deduplicating event IDs and counts attempts and operations
+separately. The first valid terminal receipt settles an attempt, so late
+cancellation cannot replace a completed result. It reports usage coverage and
+priced-attempt counts alongside observed cost. Pool duration samples to compute
+percentiles for multiple groups.
 
 `onTelemetry` is an optional SDK observer for these same receipts. An observer
 cannot delay or fail a scan. It is not an acknowledgement from a remote collector.

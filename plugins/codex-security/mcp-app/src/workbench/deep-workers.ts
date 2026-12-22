@@ -1,4 +1,9 @@
-import { replaceableFailureKinds } from "../deep-scan/types.js";
+import { recordDeepIterationUpdates } from "./finding-updates";
+import { workerKindSchema, workerStatusSchema } from "../deep-scan/response.js";
+import {
+  type PersistedDeepScanWorker,
+  replaceableFailureKinds,
+} from "../deep-scan/types.js";
 import type { DeepState } from "./deep-state";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -26,8 +31,8 @@ const mutation = {
 };
 export const upsert = z.strictObject({
   ...mutation,
-  kind: z.enum(["setup", "discovery", "dedup"]),
-  status: z.enum(["queued", "running", "failed", "succeeded", "canceled"]),
+  kind: workerKindSchema,
+  status: workerStatusSchema,
   promptPath: path,
   artifactDir: path,
   resultManifestPath: path.optional(),
@@ -45,18 +50,23 @@ export const iteration = z.strictObject({
   consecutiveErrors: z.int().nonnegative(),
 });
 
-export interface Worker {
+export interface Worker extends Pick<
+  PersistedDeepScanWorker,
+  | "id"
+  | "kind"
+  | "status"
+  | "promptPath"
+  | "artifactDir"
+  | "attempt"
+  | "mergeState"
+> {
   scanId?: string;
-  kind: string;
-  status: string;
-  promptPath: string;
-  artifactDir: string;
-  attempt: number;
   sdkThreadId: string | null;
   error: string | null;
   resultManifestPath: string | null;
   completionSequence: number | null;
-  mergeState: string;
+  createdAt: string;
+  updatedAt: string;
   completedAt: string | null;
   startedAt: string | null;
 }
@@ -102,8 +112,8 @@ export function checkedPath(
 
 const checkpointMessage =
   "Deep Scan checkpoints are recorded with record-deep-scan-iteration.";
-const terminal = (status: string) =>
-  ["succeeded", "failed", "canceled"].includes(status);
+const terminal = (status: Worker["status"] | DeepState["status"]) =>
+  status === "succeeded" || status === "failed" || status === "canceled";
 // Keep the persisted fractional width when ordering workers by creation time.
 export const timestamp = () => new Date().toISOString().replace("Z", "000Z");
 
@@ -113,6 +123,7 @@ export function upsertWorker(
   args: z.infer<typeof upsert>,
   run: DeepState,
   existing: Worker | undefined,
+  digest: string | null,
   requireRunning: () => void,
 ) {
   const {
@@ -185,7 +196,7 @@ export function upsertWorker(
     }
     db.prepare(
       `INSERT INTO deep_scan_workers (id, scan_id, kind, status, prompt_path, artifact_dir, attempt,
-      sdk_thread_id, result_manifest_path, error_message, created_at, started_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      sdk_thread_id, result_manifest_path, error_message, created_at, started_at, updated_at,instruction_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(
       workerId,
       scanId,
@@ -200,6 +211,7 @@ export function upsertWorker(
       now,
       running ? now : null,
       now,
+      digest,
     );
     return;
   }
@@ -276,7 +288,7 @@ export function upsertWorker(
   }
   db.prepare(
     `UPDATE deep_scan_workers SET status = ?, result_manifest_path = ?, attempt = ?, sdk_thread_id = ?,
-    completion_sequence = ?, merge_state = ?, error_message = ?, started_at = ?, completed_at = ?, updated_at = ?
+    completion_sequence = ?, merge_state = ?, error_message = ?, instruction_digest = CASE WHEN started_at IS NULL THEN ? ELSE instruction_digest END, started_at = ?, completed_at = ?, updated_at = ?
     WHERE id = ?`,
   ).run(
     status,
@@ -286,6 +298,7 @@ export function upsertWorker(
     completionSequence,
     mergeState,
     error ?? (status === "succeeded" ? null : existing.error),
+    digest,
     existing.startedAt || (running ? now : null),
     terminal(status) ? now : existing.completedAt,
     now,
@@ -349,4 +362,5 @@ export function recordIteration(
     `UPDATE scan_progress SET deep_review_pass = COALESCE(deep_review_pass,0) + 1, updated_at = ?
     WHERE scan_id = ?`,
   ).run(now, scanId);
+  recordDeepIterationUpdates(db, scanId, root, result);
 }

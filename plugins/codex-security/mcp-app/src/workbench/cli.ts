@@ -12,7 +12,7 @@ import { dispatchWorkbench, pollProgress } from "./commands";
 import { databaseInfo, workbenchDatabasePath } from "./database";
 
 const flags = new Set(
-  "user-context-stdin join-only terminal-failure progress-only check-target include-coverage-details prefer-worktree force recipe-json-stdin registration-json-stdin archive-existing previous-scan-absent allow-unavailable require-matches save-if-missing matches-json-stdin model-update refresh-scope-file-count return-context take-over-stale assigned-finding patch-stdin validate-only".split(
+  "user-context-stdin join-only include-dependencies terminal-failure progress-only check-target include-coverage-details prefer-worktree force recipe-json-stdin registration-json-stdin archive-existing previous-scan-absent allow-unavailable require-matches save-if-missing matches-json-stdin model-update refresh-scope-file-count return-context take-over-stale assigned-finding patch-stdin validate-only".split(
     " ",
   ),
 );
@@ -23,7 +23,7 @@ const repeat = new Set([
   "validation-thread-id",
 ]);
 const nonnegative = new Set(
-  "attempt no-new-streak consecutive-errors offset phase-items-total phase-items-completed review-items-total review-items-completed reportable-findings-count".split(
+  "attempt no-new-streak consecutive-errors after-cursor offset phase-items-total phase-items-completed review-items-total review-items-completed reportable-findings-count".split(
     " ",
   ),
 );

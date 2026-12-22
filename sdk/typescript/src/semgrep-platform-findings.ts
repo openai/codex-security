@@ -1,7 +1,6 @@
 import {
   DEFAULT_CLOUD_STRING_BYTES,
   canonicalNumber,
-  validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type {
@@ -19,8 +18,8 @@ import {
 import { isGitHubCloudHost, qualifiedBranch } from "./git-remote.js";
 import { position, weaknessIds } from "./native-json-findings.js";
 import {
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   record,
   relativePath,
   repositoryFilePath,
@@ -456,6 +455,8 @@ export function checkSemgrepPlatformRow(
   repositoryUrl = hostedNativeRepositoryUrl,
   capture = false,
 ) {
+  const repositoryMismatch =
+    "Semgrep finding repository does not match the selected project and ref.";
   const repo = responseRecord(
     finding["repository"] ?? (aliases ? {} : undefined),
     "Semgrep finding repository",
@@ -484,18 +485,13 @@ export function checkSemgrepPlatformRow(
       matchesQualifiedName(repository.name));
   if (!aliases) {
     readId(finding["id"]);
-    if (!selectionRepositoryMatches)
-      throw new Error(
-        "Semgrep finding repository does not match the selected project and ref.",
-      );
+    if (!selectionRepositoryMatches) throw new Error(repositoryMismatch);
   }
   if (
     repositoryId !== undefined &&
     repositoryId !== semgrepPlatformId(wireJson.rawJSON(scope.project.id))
   )
-    throw new Error(
-      "Semgrep finding repository does not match the selected project and ref.",
-    );
+    throw new Error(repositoryMismatch);
   const declaredProduct =
     scope.product === "sast" ? ["sast", "code"] : [scope.product];
   for (const product of [finding["issue_type"], finding["product"]]) {
@@ -527,9 +523,7 @@ export function checkSemgrepPlatformRow(
         : undefined,
     );
     if (repository.key(url) !== repository.key(scope.project.url))
-      throw new Error(
-        "Semgrep finding repository does not match the selected project and ref.",
-      );
+      throw new Error(repositoryMismatch);
   }
   // A verified ID or URL can identify a bulk row whose optional display name is blank.
   const alias =
@@ -541,9 +535,7 @@ export function checkSemgrepPlatformRow(
     alias != null &&
     !aliases.has(requiredText(alias, "Semgrep repository name"))
   )
-    throw new Error(
-      "Semgrep finding repository does not match the selected project and ref.",
-    );
+    throw new Error(repositoryMismatch);
   if (
     (scope.product === "sast" &&
       !capture &&
@@ -786,7 +778,7 @@ function readScope(
     );
   if (mapping && projectUrl != null) {
     const key = native && repositoryContext(native, references, target).key;
-    if (key ? key(native!) !== key(mapping) : projectUrl !== mapping)
+    if (key ? key(native) !== key(mapping) : projectUrl !== mapping)
       throw new Error(
         "Semgrep project does not match its recorded source repository URL.",
       );
@@ -1306,7 +1298,7 @@ function normalizePlatformRows(
   target: ExternalImportTarget,
   projectNames?: Pick<ReadonlySet<string>, "has">,
 ) {
-  return normalizeRecords(
+  return normalizeScannerFindings(
     rows,
     ({ finding, selectable }) => {
       const rule = responseRecord(finding["rule"] ?? {}, "Semgrep rule");
@@ -1379,35 +1371,29 @@ function normalizePlatformRows(
           });
         }
         const advisory = text(finding["vulnerability_identifier"]);
-        return validateExternalEvidence(
-          {
-            ...common,
-            title: requiredText(
-              name ?? advisory ?? packages[0]?.name ?? messageTitle,
-              "Semgrep finding title",
-            ),
-            advisory_ids: advisory ? [advisory] : [],
-            packages,
-          },
-          target,
-        );
-      }
-      return validateExternalEvidence(
-        {
+        return {
           ...common,
-          title: requiredText(name ?? messageTitle, "Semgrep finding title"),
-          details: {
-            kind: "sast",
-            repository: { url: scope.project.url },
-            scanner_origin: "Semgrep",
-            rule: name ? { id: name } : null,
-            source_status: text(finding["status"]),
-            weakness_ids: weaknessIds(rule["cwe_names"]),
-            code: { end_line: endLine },
-          },
+          title: requiredText(
+            name ?? advisory ?? packages[0]?.name ?? messageTitle,
+            "Semgrep finding title",
+          ),
+          advisory_ids: advisory ? [advisory] : [],
+          packages,
+        };
+      }
+      return {
+        ...common,
+        title: requiredText(name ?? messageTitle, "Semgrep finding title"),
+        details: {
+          kind: "sast",
+          repository: { url: scope.project.url },
+          scanner_origin: "Semgrep",
+          rule: name ? { id: name } : null,
+          source_status: text(finding["status"]),
+          weakness_ids: weaknessIds(rule["cwe_names"]),
+          code: { end_line: endLine },
         },
-        target,
-      );
+      };
     },
     ({ finding }) => sourceId(scope, finding),
     target,

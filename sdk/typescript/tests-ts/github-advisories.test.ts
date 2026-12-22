@@ -47,42 +47,45 @@ test("distinguishes a secondary rate limit from an advisory permission error", a
 });
 
 test("carries only the next cursor onto the authenticated repository route", async () => {
-  const second = {
-    ...defaultAdvisory.advisory,
-    ghsa_id: "GHSA-2222-3333-4444",
-  };
-  const pages = (last: () => Response) =>
-    collect((url) => {
+  const target =
+    "https://elsewhere.test/repositories/1/security-advisories?state=draft";
+  const next = `<${target}&after=two%3D>; rel="next"`;
+  const prev = `<${target}&before=one%3D>; rel="prev"`;
+  const first = defaultAdvisory.advisory;
+  const second = { ...first, ghsa_id: "GHSA-2222-3333-4444" };
+  const third = { ...first, ghsa_id: "GHSA-3333-4444-5555" };
+  const pages = (middle: string, middleStatus = 200) => {
+    const pending = [
+      { after: null, link: next, advisory: first },
+      { after: "two=", link: middle, advisory: second, status: middleStatus },
+      { after: "three=", link: prev, advisory: third },
+    ];
+    return collect((url) => {
+      const { after, link, advisory, status = 200 } = pending.shift()!;
       expect(url.origin + url.pathname).toBe("https://api.github.com" + path);
       expect(url.searchParams.get("state")).toBe("published");
-      if (!url.searchParams.has("after"))
-        return Response.json([defaultAdvisory.advisory], {
-          headers: {
-            link: '<https://elsewhere.test/other?after=cursor-2&state=draft>; rel="next"',
-          },
-        });
-      expect(url.searchParams.get("after")).toBe("cursor-2");
-      return last();
+      expect(url.searchParams.get("per_page")).toBe("100");
+      expect(url.searchParams.get("after")).toBe(after);
+      return Response.json([advisory], { status, headers: { link } });
     });
-  const rows = await pages(() => Response.json([second]));
-  expect(rows.map((row) => row.advisory)).toEqual([
-    defaultAdvisory.advisory,
-    second,
-  ]);
-  await expect(pages(() => Response.json({}, { status: 429 }))).rejects.toThrow(
-    "rate limited",
-  );
+  };
+  const rows = await pages(`<${target}&after=three%3D>; rel="next", ${prev}`);
+  expect(rows.map((row) => row.advisory)).toEqual([first, second, third]);
+  for (const link of [next, `<${target}>; rel="next"`])
+    await expect(pages(link)).rejects.toThrow("invalid advisory pagination");
+  await expect(pages(prev, 429)).rejects.toThrow("rate limited");
 });
 
-test.each(["repository", "global"] as const)(
-  "an exact %s advisory must match the returned GHSA ID",
-  async (source) => {
-    const other = {
-      ...defaultAdvisory.advisory,
-      ghsa_id: "GHSA-2222-3333-4444",
-    };
+test.each([
+  ["repository", id, "GHSA-2222-3333-4444"],
+  ["global", id, "GHSA-2222-3333-4444"],
+  ["repository", "GHSA-2345-6789-kfgh", "GHSA-2345-6789-Kfgh"],
+] as const)(
+  "an exact %s advisory %s must reject %s",
+  async (source, requested, returned) => {
+    const other = { ...defaultAdvisory.advisory, ghsa_id: returned };
     await expect(
-      collect(() => Response.json(other), { source, advisoryIds: [id] }),
+      collect(() => Response.json(other), { source, advisoryIds: [requested] }),
     ).rejects.toThrow("advisory ID");
   },
 );
@@ -91,33 +94,30 @@ test("an explicit repository ID can retrieve a private draft", async () => {
   const draft = { ...defaultAdvisory.advisory, state: "draft" as const };
   const rows = await collect(
     (url) => {
-      expect(url.pathname).toBe(path + "/" + id);
+      expect(url.pathname).toBe(
+        `/repos/Example/Project/security-advisories/${id}`,
+      );
       expect(url.searchParams.has("state")).toBe(false);
       return Response.json(draft);
     },
-    { advisoryIds: [id] },
+    { repository: "Example/Project", advisoryIds: [` ${id} `] },
   );
   expect(rows[0]!.advisory).toEqual(draft);
 });
 
-test("global crawl and misleading exact-ID state filters fail before GitHub authentication", async () => {
+test("invalid advisory selectors fail before GitHub authentication", async () => {
   const createGitHub = mock(async () => githubClient(() => Response.json([])));
-  await expect(
-    importGitHubAdvisories(
-      { repository, source: "global" },
-      { environment: {}, createGitHub },
-    ),
-  ).rejects.toThrow("explicit GHSA IDs");
-  await expect(
-    importGitHubAdvisories(
-      {
-        repository,
-        advisoryIds: [id],
-        state: "draft",
-      },
-      { environment: {}, createGitHub },
-    ),
-  ).rejects.toThrow("only filters repository lists");
+  for (const [options, message] of [
+    [{ source: "global" }, "explicit GHSA IDs"],
+    [{ advisoryIds: [id], state: "draft" }, "only filters repository lists"],
+    [{ repository: "Example/Kit" }, "OWNER/REPO"],
+    [{ repository: "ſample/project" }, "OWNER/REPO"],
+    [{ advisoryIds: ["GHſA-2345-6789-cfgh"] }, "GHSA-xxxx"],
+    [{ advisoryIds: ["GHSA-2345-6789-Kfgh"] }, "GHSA-xxxx"],
+  ] as const)
+    await expect(
+      importGitHubAdvisories({ repository, ...options }, { createGitHub }),
+    ).rejects.toThrow(message);
   expect(createGitHub).not.toHaveBeenCalled();
 });
 
@@ -129,7 +129,7 @@ test("advisory CLI selects each exact public ID once", async () => {
     "--github-advisory-source",
     "global",
     "--github-advisory",
-    id,
+    id.toUpperCase(),
     "--github-advisory",
     id.toLowerCase(),
     "--json",

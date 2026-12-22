@@ -66,14 +66,16 @@ test("every Git file section and both sides of each hunk must be present", async
 test("mail headers and quoted prose cannot hide omitted binary sections or gitlinks", async (t) => {
   const { validate } = await fixture(t);
   const message = mail + "Subject: sample\n\n" + header + "example\n\n";
-  validate(message + header + "index 6a69f92..3e75765 100644\n" + edit);
-  validate(
-    message +
-      "---\n file | 2 +-\n\n" +
-      header +
-      edit +
-      "-- \nOnly in dir: missing\n",
-  );
+  const indexed = header + "index 6a69f92..3e75765 100644\n" + edit;
+  const diffstat = message + "---\n file | 2 +-\n\n";
+  validate(message + indexed);
+  validate(diffstat + header + edit + "-- \nOnly in dir: missing\n");
+  let prefix = "";
+  for (const line of (diffstat + indexed).trimEnd().split("\n")) {
+    assert.throws(() => validate(prefix), incomplete, prefix);
+    prefix += line + "\n";
+  }
+  assert.deepEqual(validate(prefix), ["file"]);
   for (const mode of [
     "new file mode 160000",
     "deleted file mode 160000",

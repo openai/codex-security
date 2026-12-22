@@ -1,8 +1,10 @@
+import { instructionDigest } from "./instruction-digest";
 import { requireClaim } from "./scan-owner";
 import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
+import type { DeepScanRunState } from "../deep-scan/types.js";
 import { parseJson } from "../helpers/json";
 import {
   databaseDecoder,
@@ -120,7 +122,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     coordinatorGeneration: number;
     dispatchedCount: number;
     completionSequence: number;
-    status: string;
+    status: DeepScanRunState["status"];
     phase: string;
     manifestPath: string | null;
     createdAt: string;
@@ -159,10 +161,11 @@ export async function deepScanCommand(
   stateDirectory: string,
   payload: unknown,
 ) {
-  const parsed = requests[command].safeParse(payload);
-  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
   type Request = z.infer<(typeof requests)[DeepScanCommand]>;
-  const request = parsed.data as Request;
+  const schema: z.ZodType<Request> = requests[command];
+  const parsed = schema.safeParse(payload);
+  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
+  const request = parsed.data;
   const writing = command !== "get-deep-scan";
   const locked =
     command === "claim-deep-scan-coordinator" ||
@@ -175,6 +178,22 @@ export async function deepScanCommand(
   );
   async function run(db: DatabaseSync) {
     const decode = databaseDecoder(db);
+    // Read the bundle before acquiring the write lock. The update preserves
+    // the first measurement even if another request has started this worker.
+    const discoveryDigest = process.env._CODEX_SECURITY_DISCOVERY_DIGEST;
+    const digest =
+      "kind" in request &&
+      request.status === "running" &&
+      request.kind !== "setup" &&
+      discoveryDigest &&
+      /^[0-9a-f]{64}$/u.test(discoveryDigest) &&
+      !db
+        .prepare(
+          "SELECT 1 FROM deep_scan_workers WHERE id=? AND started_at IS NOT NULL",
+        )
+        .get(request.workerId)
+        ? instructionDigest(undefined, discoveryDigest)
+        : null;
     let promotion: ReturnType<typeof promoteManifest> | undefined;
     const mutation = (
       request: Exclude<Request, { targetPath: string }>,
@@ -261,7 +280,7 @@ export async function deepScanCommand(
         throw new DeepStateUnavailable();
       let plan: DeepPublication | undefined;
       if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
-        const lease = request as z.infer<typeof claim>;
+        const lease: z.infer<typeof claim> = request;
         const token =
           row.token === null ? null : decode.decode(row.token as Uint8Array);
         requireClaim({ row, token }, lease.claimToken, deepClaimError);
@@ -272,6 +291,8 @@ export async function deepScanCommand(
           lease,
           state,
         );
+        if (extra.coordinatorDisposition !== "observing")
+          extra.workbenchDatabasePath = workbenchDatabasePath(stateDirectory);
       } else if ("terminalReason" in request)
         plan = finishDeepScan(db, scan.scanDir, request, state, requireRunning);
       else if ("message" in request)
@@ -298,6 +319,7 @@ export async function deepScanCommand(
             request,
             state,
             current,
+            digest,
             requireRunning,
           );
         else recordIteration(db, scan.scanDir, request, current);

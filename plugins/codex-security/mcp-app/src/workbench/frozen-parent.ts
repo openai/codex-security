@@ -1,3 +1,4 @@
+import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { contractJson } from "../contract-json";
@@ -7,30 +8,37 @@ import {
   readCompletionFile,
   readCompletionArtifact,
   type CompletionScan,
-  type workbenchCompletionBinding,
+  type CompletionBinding,
 } from "./completion-binding";
 import { completionDocument, simpleParent } from "./completion-parent";
 
 export const publicationWarning =
   "Saved scan evidence remains on disk; result publication needs follow-up:";
 
-export function frozenInputs(sources: unknown, heads: unknown) {
-  if (
-    !isRecord(sources) ||
-    !Object.values(sources).every((value) => typeof value === "string")
-  )
+export type CheckpointSelection = {
+  frozenSourceDigests: Record<string, string>;
+  checkpointHeads: Record<string, string | null>;
+  pendingSnapshots?: ReadonlyMap<string, Buffer>;
+};
+
+function isRecordOf<T>(
+  input: unknown,
+  valid: (value: unknown) => value is T,
+): input is Record<string, T> {
+  return isRecord(input) && Object.values(input).every(valid);
+}
+
+export function frozenInputs(
+  sources: unknown,
+  heads: unknown,
+): CheckpointSelection {
+  if (!isRecordOf(sources, (value) => typeof value === "string"))
     throw new Error("Invalid saved source digest.");
   if (
-    !isRecord(heads) ||
-    !Object.values(heads).every(
-      (value) => value === null || typeof value === "string",
-    )
+    !isRecordOf(heads, (value) => value === null || typeof value === "string")
   )
     throw new Error("Invalid saved checkpoint head.");
-  return {
-    frozenSourceDigests: sources as Record<string, string>,
-    checkpointHeads: heads as Record<string, string | null>,
-  };
+  return { frozenSourceDigests: sources, checkpointHeads: heads };
 }
 
 export function retainedEvidence(scan: CompletionScan) {
@@ -56,6 +64,7 @@ export function retainedEvidence(scan: CompletionScan) {
     throw new Error("Missing saved threat model source.");
   return {
     ...frozenInputs(sources, heads),
+    sealedAggregate: state.sealedAggregate === true,
     replayingRecovery: isRecord(selected?.heads),
     modelSource: state.threatModelSource,
     pendingOrder:
@@ -183,6 +192,14 @@ export function publishedSelection(scan: CompletionScan) {
   if (!bytes || "sha256:" + hash("sha256", bytes) !== scan.seal_manifest_digest)
     return;
   const body = completionDocument(bytes)?.scan;
+  if (isRecord(body) && body.id === scan.id && committedBudgetStop(scan)) {
+    const retained = retainedEvidence(scan);
+    return {
+      ...body,
+      preservedSources: retained?.frozenSourceDigests,
+      preservedCheckpointHeads: retained?.checkpointHeads,
+    };
+  }
   if (
     !isRecord(body) ||
     body.id !== scan.id ||
@@ -192,9 +209,7 @@ export function publishedSelection(scan: CompletionScan) {
   return body;
 }
 
-export function retainedTarget(
-  binding: ReturnType<typeof workbenchCompletionBinding>,
-) {
+export function retainedTarget(binding: CompletionBinding) {
   const target = binding.target;
   const kind =
     binding.allowedTargetKinds[0] === "git_worktree" &&

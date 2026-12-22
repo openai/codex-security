@@ -758,7 +758,9 @@ export function spawnTool(
   return { child, failureMarker };
 }
 
-function inheritedToolPaths(additional: string[] = []): Record<string, string> {
+export function inheritedToolPaths(
+  additional: string[] = [],
+): Record<string, string> {
   const keys = Object.keys(process.env).sort();
   const toolConfiguration = keys.filter((name) => {
     const key = windows ? name.toUpperCase() : name;
@@ -961,7 +963,7 @@ export function encodeGitPath(value: string): Buffer {
   return windows ? Buffer.from(value) : encodePosixPath(value);
 }
 
-function gitLine(data: Buffer): string {
+export function gitLine(data: Buffer): string {
   return decodeGitPath(data).replace(windows ? /\r?\n$/u : /\n$/u, "");
 }
 
@@ -999,8 +1001,69 @@ export async function ignoredTrackedPaths(repo: string, scope: string) {
   }
 }
 
+export function scopedGitListing(
+  repository: string,
+  target: string,
+  prefix: string,
+  ignoreCase: Buffer,
+  excluded?: (path: string) => boolean,
+) {
+  const scopeParts = prefix ? prefix.split("/") : [];
+  const depth = scopeParts.length;
+  // Git's ASCII case folding does not cover Unicode directory aliases.
+  const unicodeCase = [...prefix].some(
+    (character) =>
+      character.charCodeAt(0) > 127 &&
+      character.toLowerCase() !== character.toUpperCase(),
+  );
+  // Node replaces undecodable filename bytes in argv. Filter those paths
+  // after decoding the NUL-separated listing instead.
+  const scoped = depth > 0 && prefix.isWellFormed() && !unicodeCase;
+  const args = [
+    ...(scoped ? ["--no-literal-pathspecs"] : []),
+    "ls-files",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    scoped ? `:(icase,literal)${prefix}` : ".",
+  ];
+  const matching = new Map<string, boolean>();
+  function scopedPath(parts: string[]) {
+    // A case collision can occur in an ancestor of the requested directory.
+    const length = Math.min(parts.length, depth);
+    if (length) {
+      const indexed = append(repository, parts.slice(0, length).join(sep));
+      if (!matching.has(indexed)) {
+        const requested = append(
+          repository,
+          scopeParts.slice(0, length).join(sep),
+        );
+        matching.set(indexed, sameFile(indexed, requested));
+      }
+      if (!matching.get(indexed)) return;
+    }
+    const local = parts.slice(depth);
+    if (!excluded?.(append(target, local.join(sep)))) return local;
+  }
+  const resolvePath = gitPathResolver(
+    repository,
+    ignoreCase,
+    (parts) => scopedPath(parts) !== undefined,
+  );
+  function selected(name: string) {
+    const parts = resolvePath(name);
+    if (parts.length < depth || parts.some((part) => sourceMetadata.has(part)))
+      return;
+    return scopedPath(parts);
+  }
+  return { args, selected };
+}
+
 export async function directoryPaths(
   target: string,
+  excluded?: (path: string) => boolean,
 ): Promise<string[] | undefined> {
   const root = await git(target, ["rev-parse", "--show-toplevel"]);
   if (root.status !== 0 || !root.stdout.length) return undefined;
@@ -1014,44 +1077,19 @@ export async function directoryPaths(
   inside(repository, canonical(scope));
   if (!sameFile(scope, target))
     throw new Error("Scan target must stay inside its Git working tree.");
-  const depth = prefix ? prefix.split("/").length : 0;
-  // Git's ASCII case folding does not cover Unicode directory aliases.
-  const unicodeCase = [...prefix].some(
-    (character) =>
-      character.charCodeAt(0) > 127 &&
-      character.toLowerCase() !== character.toUpperCase(),
-  );
-  const listing = paths(
-    requireSuccess(
-      await git(repository, [
-        ...(depth && !unicodeCase ? ["--no-literal-pathspecs"] : []),
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "-z",
-        "--",
-        depth && !unicodeCase ? `:(icase,literal)${prefix}` : ".",
-      ]),
-    ),
-  );
-  const found = new Set<string>(),
-    matching = new Map<string, boolean>();
-  const resolvePath = gitPathResolver(
+  const { args, selected } = scopedGitListing(
     repository,
+    target,
+    prefix,
     (await git(repository, ["config", "--bool", "core.ignorecase"])).stdout,
+    excluded,
   );
+  const listing = paths(requireSuccess(await git(repository, args)));
+  const found = new Set<string>();
   for (const name of listing) {
-    const parts = resolvePath(name);
-    if (parts.some((part) => sourceMetadata.has(part))) continue;
-    if (parts.length <= depth) continue;
-    if (depth) {
-      const indexedPrefix = append(repository, parts.slice(0, depth).join(sep));
-      if (!matching.has(indexedPrefix))
-        matching.set(indexedPrefix, sameFile(indexedPrefix, scope));
-      if (!matching.get(indexedPrefix)) continue;
-    }
-    const path = append(target, parts.slice(depth).join(sep));
+    const parts = selected(name);
+    if (!parts?.length) continue;
+    const path = append(target, parts.join(sep));
     let metadata;
     try {
       if (linkedParent(target, path)) continue;
@@ -1066,7 +1104,7 @@ export async function directoryPaths(
       const nestedRoot = await git(path, ["rev-parse", "--show-toplevel"]);
       const nested =
         nestedRoot.status === 0 && sameFile(gitLine(nestedRoot.stdout), path)
-          ? await directoryPaths(path)
+          ? await directoryPaths(path, excluded)
           : undefined;
       for (const child of nested ?? walk(path, true)) found.add(child);
     }

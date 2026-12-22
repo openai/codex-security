@@ -15,6 +15,7 @@ import {
   decodePosixBytes,
   encodePosixPath,
   normalizePosixPath,
+  resolvePosixPath,
 } from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
@@ -58,6 +59,15 @@ export function resolvedPathText(path: string, strict = true): string {
   return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
 }
 
+export function resolvedStoragePath(
+  path: string,
+  kind: "directory" | "snapshot",
+) {
+  if (process.platform === "win32") return resolvedPathText(path, false);
+  if (kind === "directory") path = normalizePosixPath(path);
+  return decodePosixBytes(resolvePosixPath(encodePosixPath(path), false, kind));
+}
+
 // child_process.spawnSync serializes process.env through UTF-8, which loses
 // undecodable bytes before a child can read them. Omitting envPairs from
 // Node's built-in spawn request lets the child inherit the OS environment.
@@ -90,14 +100,38 @@ function inheritedLinuxValue(name: string): Buffer | undefined {
     return Buffer.from(entry.slice(prefix.length), "latin1");
 }
 
+// Child processes get UTF-8 strings. Carry the original bytes privately only
+// for inherited profile paths that would otherwise name a different file.
+const rawProfile = "_CODEX_SECURITY_RAW_";
+const profileKeys = [
+  "HOME",
+  "CODEX_HOME",
+  "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
+  "CODEX_SQLITE_HOME",
+  "CODEX_STATE_DB",
+];
+export function preserveProfilePaths(env: NodeJS.ProcessEnv) {
+  for (const name of profileKeys) {
+    const value = env[name];
+    delete env[rawProfile + name];
+    if (!value?.includes("\ufffd") || value !== process.env[name]) continue;
+    const original = environmentValue(name);
+    if (original && !original.isWellFormed())
+      env[rawProfile + name] = encodePosixPath(original).toString("base64");
+  }
+}
+
 export function environmentValue(name: string): string | undefined {
   const value = process.env[name];
   if (!value?.includes("\ufffd")) return value;
   // A replacement character can also be literal. Only recover bytes
   // that decode to the value observed by this caller.
+  const inherited =
+    profileKeys.includes(name) && process.env[rawProfile + name];
   let original: Buffer | undefined;
-  if (process.platform === "linux") original = inheritedLinuxValue(name);
-  if (process.platform === "darwin") original = inheritedMacValue(name);
+  if (inherited) original = Buffer.from(inherited, "base64");
+  else if (process.platform === "linux") original = inheritedLinuxValue(name);
+  else if (process.platform === "darwin") original = inheritedMacValue(name);
   return original?.toString() === value ? decodePosixBytes(original) : value;
 }
 

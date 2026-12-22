@@ -3,12 +3,12 @@ import { hash } from "node:crypto";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { join } from "node:path";
 import { findingCandidateId } from "../artifact-scan-draft";
+import { normalizedScanRelativePath } from "../contract-values";
 import { nonblank } from "../finding-evidence";
 import { asRecord, isRecord } from "../record";
 import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
-import type { CoverageDocument, ScanManifest } from "../models";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
   expectedCoverageMode,
   completionTarget,
@@ -16,7 +16,7 @@ import {
   type CompletionScan,
 } from "./completion-binding";
 import { completionDocument, usesExternalCoverage } from "./completion-parent";
-import { scanContract } from "./scan-contract";
+import { scanContract, scanRecipe } from "./scan-contract";
 
 type Row = Record<string, unknown>;
 const deferredReason =
@@ -28,11 +28,7 @@ function locationPath(loc: unknown) {
       "Canonical Deep Scan candidate location must be an object.",
     );
   const path = loc.path;
-  if (
-    typeof path !== "string" ||
-    /[\\\0]|^[A-Za-z]:/u.test(path) ||
-    path.split("/").some((part) => !part || part === "." || part === "..")
-  )
+  if (typeof path !== "string" || normalizedScanRelativePath(path) !== path)
     throw new Error(
       "Canonical Deep Scan candidate location must be repository-relative.",
     );
@@ -67,7 +63,7 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
         requireFiniteNumbers(row);
       } catch (cause) {
         throw new Error(
-          `candidate_ledger.jsonl line ${index + 1}: ${(cause as Error).message}`,
+          `candidate_ledger.jsonl line ${index + 1}: ${cause instanceof Error ? cause.message : String(cause)}`,
           { cause },
         );
       }
@@ -97,15 +93,15 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
           "Canonical Deep Scan candidate must include a location in its in-scope inventory.",
         );
       const validation = asRecord(row.validation)?.disposition;
-      const attack = asRecord(row.attack_path)?.decision;
+      // Older ledgers can retain an attack path after revalidation.
       const disposition =
-        validation === "deferred" || attack === "deferred"
-          ? "needs_follow_up"
-          : validation === "not_applicable"
-            ? "not_applicable"
-            : validation === "suppressed" || attack === "ignore"
-              ? "rejected"
-              : "needs_follow_up";
+        validation === "not_applicable"
+          ? "not_applicable"
+          : validation === "suppressed" ||
+              (validation === "reportable" &&
+                asRecord(row.attack_path)?.decision === "ignore")
+            ? "rejected"
+            : "needs_follow_up";
       return { id, paths, evidence, summary, disposition };
     });
 }
@@ -122,26 +118,35 @@ export function budgetDraft(
     throw new Error(
       "Budget-exhausted scan completion requires the measured scan cost.",
     );
-  if (scan.status !== "running" || scan.mode !== "deep" || !scan.recipe_json)
+  if (
+    scan.status !== "running" ||
+    scan.mode !== "deep" ||
+    typeof scan.recipe_json !== "string" ||
+    !scan.recipe_json ||
+    typeof scan.scan_dir !== "string"
+  )
     throw new Error(
       "Only a running CLI Deep Scan can complete after its cost limit.",
     );
-  const recipe = JSON.parse(String(scan.recipe_json));
-  if (recipe.mode !== "deep")
+  const recipe = scanRecipe(scan);
+  if (recipe?.mode !== "deep")
     throw new Error(
       "Budget-exhausted scan completion requires a Deep Scan launch recipe.",
     );
+  const { maxCostUsd } = recipe;
   const price = measured.estimatedUsd;
   if (
-    typeof recipe.maxCostUsd !== "number" ||
+    (typeof maxCostUsd !== "number" && typeof maxCostUsd !== "bigint") ||
     typeof price !== "number" ||
-    price <= recipe.maxCostUsd
+    !Number.isFinite(price) ||
+    price <= maxCostUsd
   )
     throw new Error("Deep Scan has not exceeded its configured cost limit.");
   if (
     !run ||
     run.status !== "succeeded" ||
-    !["capped", "saturated"].includes(String(run.terminal_reason)) ||
+    (run.terminal_reason !== "capped" && run.terminal_reason !== "saturated") ||
+    typeof run.manifest_path !== "string" ||
     !run.manifest_path
   )
     throw new Error(
@@ -150,7 +155,7 @@ export function budgetDraft(
   const warning =
     stripScanText(message ?? "") ||
     `Deep Scan reached its cost limit after an estimated $${price}; completed discovery was preserved.`;
-  const dir = String(scan.scan_dir),
+  const dir = scan.scan_dir,
     mode = expectedCoverageMode(scan);
   const inputDigests = new Map<string, string>();
   const ledger =
@@ -173,7 +178,7 @@ export function budgetDraft(
     throw new Error(
       "Budget-exhausted scan contains an invalid canonical scan draft.",
     );
-  const { target } = scanContract(scan);
+  const { target } = scanContract(scan, recipe);
   const body: Row = asRecord(manifest?.scan) ?? {
     target: { kind: target.allowedKinds[0], ...completionTarget(scan, target) },
     scope: { limitations: [warning] },
@@ -196,10 +201,7 @@ export function budgetDraft(
   const scope = asRecord(body.scope) ?? {};
   const coverage: Row | undefined = coverageBytes
     ? completionDocument(coverageBytes)
-    : trackingReviewState({
-        ...body,
-        scope,
-      } as unknown as ScanManifest["scan"]);
+    : draftReviewState({ ...body, scope: body.scope ?? scope });
   if (
     !coverage ||
     !Array.isArray(coverage.surfaces) ||
@@ -248,14 +250,14 @@ export function budgetDraft(
     !deferred.some(
       (row) =>
         row?.reason === reason ||
-        String(row?.reason).startsWith(deferredReason + ": "),
+        (typeof row?.reason === "string" &&
+          row.reason.startsWith(deferredReason + ": ")),
     )
   )
     deferred.push({ id: "scan-cost-limit", reason });
-  const reviewState = checkpointReviewState(
-    coverage as unknown as CoverageDocument,
-  );
+  const reviewState = checkpointReviewState(coverage);
   delete body.coverageRef;
+  delete body.complete;
   const updated = {
     ...body,
     mode,
@@ -268,7 +270,7 @@ export function budgetDraft(
     documents: [
       { ...manifest, scan: updated },
       findings,
-      trackingReviewState(updated as unknown as ScanManifest["scan"]),
+      draftReviewState(updated),
     ] as const,
   };
 }

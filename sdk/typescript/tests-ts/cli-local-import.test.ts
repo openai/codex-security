@@ -4,9 +4,13 @@ import { git } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { join, sep } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
+import modelscan from "../../../examples/modelscan/report.json";
 import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { readLocalExternalFindings } from "../src/external-findings-local.js";
+import {
+  prepareNormalizedLocalImport,
+  readLocalExternalFindings,
+} from "../src/external-findings-local.js";
 import { rejecting } from "./support/errors.js";
 import {
   dependencies,
@@ -15,6 +19,7 @@ import {
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
 import {
   inspectorReport,
   inspectorRepositoryUrl,
@@ -101,6 +106,65 @@ async function fixture(provider = "wiz", destination = "local") {
       expect(readdir(state)).rejects.toThrow("ENOENT"),
   };
 }
+
+test.each([
+  { total_issues: 1 },
+  { total_issues_by_severity: { CRITICAL: 1, MEDIUM: 0 } },
+  { scanned: { total_scanned: 1, scanned_files: [] } },
+  { skipped: { total_skipped: 0, skipped_files: [{ source: "file" }] } },
+  { scanned: { total_scanned: "0" } },
+  { scanned: { total_scanned: -1 } },
+  { skipped: { total_skipped: 0.5 } },
+])("ModelScan rejects inconsistent counts in %j", async (counts) => {
+  const f = await fixture("modelscan");
+  await f.write({ summary: { ...modelscan.summary, ...counts }, issues: [] });
+  const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  expect((await f.json(args, 2)).error).toContain("total_");
+});
+
+test("ModelScan distinguishes no coverage, a clean scan and partial findings", async () => {
+  const f = await fixture("modelscan");
+  const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  await f.write({ summary: modelscan.summary, issues: [], errors: [] });
+  expect(await f.json(args, 2)).toMatchObject({
+    error: expect.stringContaining("total_scanned or scanned_files"),
+  });
+  const summary = { ...modelscan.summary, scanned: { total_scanned: 0 } };
+  await f.write({ summary, issues: [], errors: [] });
+  expect(await f.json(args, 2)).toMatchObject({
+    error: expect.stringContaining("scanned no files"),
+    report: { total_scanned: 0 },
+  });
+  summary.scanned.total_scanned = 1;
+  await f.write({ summary, issues: [], errors: [] });
+  expect(await f.json(args)).toMatchObject({ read: 0, report: { errors: [] } });
+
+  await writeJson(join(f.repository, "encoder.keras"), {});
+  const errors = [{ source: "broken.pkl", description: "Parsing error" }];
+  const skipped = { total_skipped: 1, skipped_files: [{ source: "file" }] };
+  const issue = modelscan.issues[0]!;
+  const invalid = { ...issue, scanner: "" };
+  const issues = [issue, issue, invalid, { ...issue, module: "" }, invalid];
+  const totals = {
+    total_issues: issues.length,
+    total_issues_by_severity: { MEDIUM: issues.length, HIGH: 0 },
+  };
+  await f.write({
+    issues,
+    summary: { ...summary, ...totals, skipped },
+    errors,
+  });
+  expect(await f.json(args)).toMatchObject({
+    read: 5,
+    findings: [{ evidence: { source_data: { occurrences: 2 } } }],
+    excluded: [{ position: 3 }, { position: 4 }, { position: 5 }],
+    report: { issue_count: 5, total_scanned: 1, total_skipped: 1, errors },
+  });
+  const { stderr } = await f.run(args);
+  expect(stderr).toContain("skipped 1 file");
+  expect(stderr).toContain("Scan coverage may be incomplete");
+  expect(stderr).toContain(errors[0]!.source);
+});
 
 test.each(["local", "cloud"])(
   "zero-record OpenGrep imports to %s preserve scanner diagnostics",
@@ -321,6 +385,77 @@ test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner o
   );
 });
 
+test("the terminal groups imported packages only when their primary advisory is known", async () => {
+  const f = await fixture("trivy");
+  await f.write(trivyReport());
+  await f.json([...f.command, "--trivy-scan-root", ".", "--yes"]);
+  const id = "CVE-2099-0001";
+  const ghsa = "GHSA-2345-6789-cfgh";
+  function grype(
+    source_finding_id: string,
+    advisory_ids: string[],
+    source_data = {},
+  ) {
+    return {
+      source_finding_id,
+      evidence: {
+        title: "Synthetic dependency",
+        severity: "high" as const,
+        advisory_ids,
+        packages: [
+          { name: "example" },
+          { name: "other", fixed_versions: [" "] },
+        ],
+        source_data,
+      },
+    };
+  }
+  const match = { vulnerability: { id: ` ${id} ` } };
+  const findings = [
+    grype("omitted-primary", [ghsa], { match }),
+    grype("ambiguous", [ghsa, id]),
+    grype("conflict", [ghsa, id], { match, vulnerability: { id: ghsa } }),
+    grype("reordered", [ghsa, id.toLowerCase()], { match }),
+    grype("single-id", [id]),
+    grype("direct", [ghsa, id], { vulnerability: { id: ghsa.toUpperCase() } }),
+    grype("duplicates", [ghsa, ghsa.toUpperCase()]),
+  ];
+  const prepared = await prepareNormalizedLocalImport(
+    { findings, read: findings.length, excluded: [] },
+    { repository: f.repository, provider: "grype", sourceKey: "sample" },
+    { environment: f.deps.environment },
+  );
+  await prepared.import();
+  const { stdout } = await f.run(readback, 0, true);
+  const [grouped, other] = stdout.split("Other imported findings");
+  expect(grouped).toContain(`${id} · 3 package findings`);
+  expect(grouped).toContain(`${ghsa} · 2 package findings`);
+  expect(grouped).toContain("Source: trivy");
+  expect(grouped).toContain(
+    "Source to confirm: package-lock.json\n  Once confirmed: Generate a patch",
+  );
+  expect(grouped).toContain(
+    "Package: other\n  Next: Identify the consuming repository and build input.\n  Once confirmed: Investigate exposure",
+  );
+  expect(grouped).toContain("Finding ID: reordered");
+  expect(grouped).toContain("Finding ID: single-id");
+  expect(other).toContain("Finding ID: omitted-primary");
+  expect(other).toContain("Finding ID: ambiguous");
+  expect(other).toContain("Finding ID: conflict");
+  expect(other).not.toContain("Once confirmed:");
+  const saved = await f.json(readback);
+  expect(saved.findings).toHaveLength(findings.length + 1);
+  expect(saved.findings).toContainEqual(
+    expect.objectContaining({
+      sourceFindingId: "reordered",
+      evidence: expect.objectContaining({
+        advisory_ids: [ghsa, id.toLowerCase()],
+      }),
+      assessment: { state: "not_assessed" },
+    }),
+  );
+});
+
 test("the terminal summarizes only known package fields while machine output preserves details", async () => {
   const f = await fixture();
   const reference = "https://github.com/example/project/alerts/42";
@@ -335,6 +470,7 @@ test("the terminal summarizes only known package fields while machine output pre
   const evidence = {
     title: "Dependency\nissue",
     severity: "high",
+    advisory_ids: ["CVE-2099-0001"],
     url: reference,
     details: { kind: "sast", repository: { url }, file_url: reference },
     packages: [pkg],

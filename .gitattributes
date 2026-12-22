@@ -8,6 +8,7 @@
 *.sh text eol=lf
 *.ts text eol=lf
 *.tsx text eol=lf
+plugins/codex-security/multi-pass/**/*.txt text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
 
@@ -15,6 +16,9 @@ plugins/codex-security/scripts/dispatch_inventory_tool text eol=lf
 plugins/codex-security/scripts/launch_codex_security_mcp text eol=lf
 plugins/codex-security/scripts/launch_codex_security_mcp.cmd text eol=lf
 plugins/codex-security/skills/*/assets/* text=auto eol=lf
+
+# Copies of shared documents for readers that load one skill at a time.
+plugins/codex-security/skills/security-references/assets/** linguist-generated=true
 
 # The encryption eval verifies fixture bytes against the reviewed SHA-256 manifest.
 evals/encryption-pqc-audit/fixtures/**/*.conf text eol=lf

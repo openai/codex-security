@@ -1,4 +1,4 @@
-import type { PayloadCommand } from "./workbench/cli-options.js";
+import { commands, type PayloadCommand } from "./workbench/cli-options.js";
 import { execFile } from "node:child_process";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -8,12 +8,14 @@ import {
   unsupportedWorkbenchResponse,
   type WorkbenchFields,
 } from "./workbench-arguments.js";
+import { preserveProfilePaths } from "./helpers/helper-files.js";
 import { workbenchRequest } from "./workbench-request.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
+import { environmentValue } from "./helpers/helper-files.js";
 import { canonicalScanRoot, statePath } from "./workbench/state-path.js";
 
 const execFileAsync = promisify(execFile);
-const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
+const configuredScanRoot = environmentValue("CODEX_SECURITY_SCAN_ROOT");
 // A padded absolute or home-relative override must keep its original base.
 const CONFIGURED_SCAN_ROOT =
   process.platform !== "win32" &&
@@ -37,6 +39,9 @@ async function resolveScanRoot(): Promise<string> {
     return CONFIGURED_SCAN_ROOT
       ? canonicalScanRoot(CONFIGURED_SCAN_ROOT, true, PLUGIN_ROOT)
       : join(statePath(PLUGIN_ROOT).stateDirectory, "scans");
+  // An alternate workbench receives Unicode arguments over JSON.
+  if (CONFIGURED_SCAN_ROOT && !CONFIGURED_SCAN_ROOT.isWellFormed())
+    return CONFIGURED_SCAN_ROOT;
   const result = await runWorkbench([
     "resolve-scan-root",
     ...(CONFIGURED_SCAN_ROOT ? [`--scan-root=${CONFIGURED_SCAN_ROOT}`] : []),
@@ -111,33 +116,8 @@ function workbenchExitMessage(error: unknown, command: string) {
 
 function workbenchTimeout(command: string, returnsContext: boolean): number {
   const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
-  const longRunningCommand = [
-    "begin-deep-scan",
-    "cancel-scan",
-    "fail-scan",
-    "record-deep-scan-iteration",
-    "complete-scan",
-    "export-findings",
-    "finish-deep-scan",
-    "finding-issues",
-    "get-scan",
-    "get-deep-scan",
-    "get-workspace",
-    "inspect-setup",
-    "list-findings",
-    "prepare-scan-draft",
-    "preserve-scan-results",
-    "recover-scan-results",
-    "request-finding-remediation",
-    "request-finding-remediation-action",
-    "save-workspace",
-    "set-finding-triage",
-    "set-finding-remediation",
-    "start-headless-standard-scan",
-    "start-prompt-only-scan",
-    "start-scan",
-    "upsert-deep-scan-worker",
-  ].includes(command);
+  const longRunningCommand =
+    Object.hasOwn(commands, command) && commands[command].longRunning;
   return contextHandoff || longRunningCommand ? 300_000 : 30_000;
 }
 
@@ -152,6 +132,16 @@ async function executeWorkbench(
     command,
     native || request.includes("--return-context"),
   );
+  const env = {
+    ...process.env,
+    CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH || process.execPath,
+    // The coordinator can outlive a plugin update. Use its compiled template.
+    _CODEX_SECURITY_DISCOVERY_DIGEST:
+      command === "upsert-deep-scan-worker"
+        ? (await import("./deep-scan/templates.js")).deepRoleDigests.discovery
+        : undefined,
+  };
+  preserveProfilePaths(env);
   const execution = execFileAsync(
     process.execPath,
     [
@@ -162,11 +152,7 @@ async function executeWorkbench(
     {
       cwd: PLUGIN_ROOT,
       windowsHide: true,
-      env: {
-        ...process.env,
-        CODEX_MCP_NODE_PATH:
-          process.env.CODEX_MCP_NODE_PATH || process.execPath,
-      },
+      env,
       encoding: "utf8" as const,
       maxBuffer: Infinity,
       timeout,

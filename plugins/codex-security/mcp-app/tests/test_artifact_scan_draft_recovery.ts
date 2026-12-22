@@ -24,10 +24,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import {
   draftApi,
+  scanId,
   fixture,
   interruptDraftWrite,
   snapshotFiles,
@@ -44,6 +45,481 @@ const findingFor = (candidateId: string) =>
   finding("Synthetic review finding", {
     provenance: { source: "local_plugin", candidateId },
   });
+
+test("recover severity change conditions from a frozen legacy worker checkpoint", async (t) => {
+  const f = await fixture(t, "worker");
+  const row = findingFor("legacy");
+  const replay = async (changeConditions: unknown, legacy = true) => {
+    const value = {
+      scanId,
+      complete: false,
+      findings: [{ ...row, severity: { ...row.severity, changeConditions } }],
+      [legacy ? "coverage" : "reviewState"]: {
+        surfaces: [],
+        deferred: [],
+        explicitExclusions: [],
+      },
+    };
+    const contents = JSON.stringify(value);
+    const name = hash("sha256", contents) + ".json";
+    const warnings: string[] = [];
+    const { input } = await draftApi.recoverSavedDraft(f.context, warnings, {
+      checkpoints: [{ modifiedMs: 100, name, contents, value }],
+    });
+    assert.ok(
+      warnings.includes(
+        "Recovered finding 1: normalized severity change conditions.",
+      ),
+    );
+    assert.equal(JSON.stringify(value), contents);
+    return input.findings[0].severity.changeConditions;
+  };
+  const conditions = ["  Raise if exposed.", "Lower if isolated. "];
+  assert.equal(
+    await replay(conditions),
+    "Raise if exposed. Lower if isolated.",
+  );
+  await assert.rejects(replay(["Raise if exposed.", null]), /changeConditions/);
+  await assert.rejects(replay(conditions, false), /changeConditions/);
+});
+
+test("standard rejects candidate substitutions before saving and replays old task IDs once", async (t) => {
+  const f = await fixture(t, "standard");
+  const old = await fixture(t, "standard");
+  const rows = Array.from({ length: 12 }, (_, index) => ({
+    ...findingFor("c" + index),
+    locations: [{ path: "src/example.py", startLine: index + 1 }],
+  }));
+  const pending = {
+    ...f.draft({
+      deferred: rows.map((row, index) => ({
+        id: "task-" + index,
+        ...generic,
+        candidate: {
+          candidateId: "c" + index,
+          locations: row.locations,
+          title: row.title,
+        },
+      })),
+    }),
+    findings: rows,
+  };
+  await f.write(pending);
+  await old.write(pending);
+  await dateDraftFiles(old.root, 100);
+  const aliases = rows.map((row, index) => ({
+    ...row,
+    provenance: { ...row.provenance, candidateId: "task-" + index },
+  }));
+  const before = await snapshotFiles(f.root);
+  for (const invalid of [
+    aliases,
+    rows.map((row, index) => ({
+      ...row,
+      extensions: { candidateId: "task-" + index },
+    })),
+    rows.map((row, index) => ({
+      ...row,
+      extensions: { candidateId: "task-" + index, reportId: "report-" + index },
+    })),
+    rows.map((row, index) => ({
+      ...row,
+      provenance: rows[(index + 1) % rows.length]!.provenance,
+    })),
+  ])
+    await assert.rejects(
+      f.writeFindings(invalid, { complete: true }),
+      /deferral\.candidate\.candidateId \(c0\)/,
+    );
+  assert.deepEqual(await snapshotFiles(f.root), before);
+  await old.checkpoint(old.findingsDraft(aliases, { complete: true }));
+  await f.writeFindings(rows, { complete: true });
+  const result = await recoverAndFinalize(f, old);
+  const bySite = (items: typeof result.normal) =>
+    items
+      .map((row) => [
+        row.locations[0]!.startLine,
+        row.candidateId,
+        row.findingId,
+      ])
+      .sort();
+  assert.deepEqual(bySite(result.recovered), bySite(result.normal));
+  for (let retry = 0; retry < 2; retry++) {
+    const saved = await old.writeFindings(rows, { complete: true });
+    assert.equal(saved.findingCount, rows.length);
+    assert.equal((await old.read()).deferred.length, 0);
+  }
+});
+
+test("standard preserves independent report IDs through draft recovery", async (t) => {
+  const f = await fixture(t, "standard");
+  const rows = [{ reportId: "first" }, { ledgerRowId: "second" }].map(
+    (ids) => ({
+      ...findingFor("discovery"),
+      extensions: { candidateId: "shared", ...ids },
+    }),
+  );
+  await f.writeFindings(rows, { complete: true });
+  const { normal, recovered, warnings } = await recoverAndFinalize(f, f);
+  assert.deepEqual(warnings, []);
+  assert.equal(recovered.length, 2);
+  assert.deepEqual(
+    recovered.map((row) => [row.candidateId, row.identity]),
+    [
+      ["discovery", { anchor: "shared", instance: "first" }],
+      ["discovery", { anchor: "shared", instance: "second" }],
+    ],
+  );
+  assert.deepEqual(
+    recovered.map((row) => row.findingId),
+    normal.map((row) => row.findingId),
+  );
+});
+
+test("opaque nested candidate IDs round-trip through Standard drafts", async (t) => {
+  const f = await fixture(t, "standard");
+  const deferred = ["api/file.py:42", ".", "x".repeat(513)].map(
+    (candidateId, i) => ({
+      ...generic,
+      id: "task-" + i,
+      candidate: { candidateId },
+    }),
+  );
+  await f.writeReviewState({ deferred });
+  const saved = (await f.read()).deferred;
+  assert.deepEqual(saved, deferred);
+  await f.writeReviewState({ deferred: saved });
+});
+
+test("a later checkpoint cannot exchange two anchored pending candidates", async (t) => {
+  const f = await fixture(t, "standard");
+  const rows = ["read", "write"].map((id) => ({
+    ...findingFor(id),
+    identity: { anchor: "access", instance: id },
+  }));
+  await f.write({
+    ...f.draft({
+      deferred: rows.map(({ provenance: { candidateId } }) => ({
+        ...generic,
+        id: "task-" + candidateId,
+        candidate: { candidateId },
+      })),
+    }),
+    findings: rows,
+  });
+  await dateDraftFiles(f.root, 100);
+  const swapped = rows.map((row, i) => ({
+    ...row,
+    provenance: rows[1 - i]!.provenance,
+  }));
+  await assert.rejects(
+    f.writeFindings(swapped),
+    /deferral\.candidate\.candidateId/,
+  );
+  const annotated = swapped.map((row) => ({
+    ...row,
+    identity: { ...row.identity, description: "Updated description" },
+  }));
+  await assert.rejects(
+    f.writeFindings(annotated),
+    /deferral\.candidate\.candidateId/,
+  );
+  await f.checkpoint(f.findingsDraft(annotated, { complete: true }));
+  await assert.rejects(
+    draftApi.recoverSavedDraft(f.context, []),
+    /Ambiguous saved candidate identity/,
+  );
+  const result = await recoverAndFinalize(f, f);
+  assert.deepEqual(
+    result.recovered
+      .map((row) => [row.candidateId, row.identity.instance])
+      .sort(),
+    [
+      ["read", "read"],
+      ["write", "write"],
+    ],
+  );
+  assert.match(
+    JSON.stringify(result.warnings),
+    /Withheld conflicting evidence/,
+  );
+});
+
+for (const interrupted of [false, true])
+  for (const anchored of [false, true])
+    test(`Standard candidates at one site retain separate instances, interrupted=${interrupted}, anchored=${anchored}`, async (t) => {
+      const normal = await fixture(t, "standard");
+      const f = await fixture(t, "standard");
+      const rows = ["read", "write"].map((id) => ({
+        ...findingFor(id),
+        summary: "Check the " + id + " parameter.",
+        ...(anchored && { identity: { anchor: "access", instance: id } }),
+      }));
+      await normal.writeFindings(rows, { complete: true });
+      if (interrupted) rows.reverse();
+      await f.write({
+        ...f.draft({
+          deferred: rows.map((row) => ({
+            ...generic,
+            id: "task-" + row.provenance.candidateId,
+            candidate: {
+              candidateId: row.provenance.candidateId,
+              locations: row.locations,
+              title: row.title,
+            },
+          })),
+        }),
+        findings: [rows[0]],
+      });
+      await dateDraftFiles(f.root, 100);
+      if (interrupted) {
+        await f.checkpoint(f.findingsDraft(rows, { complete: true }));
+      } else {
+        await f.writeFindings(rows, { complete: true });
+        await dateDraftFiles(f.root, 200, true);
+        await f.writeFindings(
+          rows.map(({ identity, ...row }) => ({
+            ...row,
+            summary: row.summary + " Updated.",
+          })),
+          { complete: true },
+        );
+      }
+      const result = await recoverAndFinalize(normal, f);
+      const ids = (items: typeof result.normal) =>
+        items.map((row) => [row.candidateId, row.findingId]).sort();
+      assert.deepEqual(ids(result.recovered), ids(result.normal));
+      assert.deepEqual(result.warnings, []);
+    });
+
+test("standard task names do not capture independent anchored findings", async (t) => {
+  const f = await fixture(t, "standard");
+  const first = { ...findingFor("first"), identity: { anchor: "one" } };
+  const second = {
+    ...findingFor("second"),
+    identity: { anchor: "two" },
+    summary: "Independent evidence for another finding.",
+  };
+  const pending = {
+    ...f.draft({
+      deferred: [
+        { id: "second", ...generic, candidate: { candidateId: "first" } },
+      ],
+    }),
+    findings: [first, second],
+  };
+  const prior = await fixture(t, "standard");
+  await prior.writeFindings([second]);
+  await dateDraftFiles(prior.root, 100);
+  assert.equal(
+    (await prior.write({ ...pending, findings: [first] })).findingCount,
+    2,
+  );
+  await dateDraftFiles(prior.root, 200, true);
+  const moved = {
+    ...second,
+    locations: [{ path: "src/example.py", startLine: 23 }],
+  };
+  assert.equal(
+    (await prior.writeFindings([moved], { complete: true })).findingCount,
+    2,
+  );
+  await f.write({ ...pending, findings: [] });
+  await assert.rejects(
+    f.writeFindings([{ ...first, provenance: second.provenance }]),
+    /deferral\.candidate\.candidateId/,
+  );
+  await f.write(pending);
+  await assert.rejects(
+    f.writeFindings([{ ...first, provenance: second.provenance }, second]),
+    /deferral\.candidate\.candidateId/,
+  );
+  await f.writeFindings([first, second], { complete: true });
+  assert.deepEqual(
+    (await readJson(f.findingsPath)).findings.map(
+      (row: FixtureFinding) => row.identity?.anchor,
+    ),
+    ["one", "two"],
+  );
+});
+
+async function swappedCandidates(t: TestContext) {
+  const old = await fixture(t, "standard");
+  const anchored = [0, 1].map((i) => ({
+    ...findingFor("c" + i),
+    locations: [{ path: "src/example.py", startLine: i + 1 }],
+    identity: { anchor: "site-" + i },
+  }));
+  await old.writeFindings(
+    anchored.map((row, i) => ({
+      ...row,
+      provenance: anchored[1 - i]!.provenance,
+    })),
+  );
+  await dateDraftFiles(old.root, 100);
+  return { old, anchored };
+}
+
+for (const stage of ["raw", "projected", "reanchored"] as const)
+  test(`an interrupted Standard correction restores each site's original anchor (${stage})`, async (t) => {
+    const normal = await fixture(t, "standard");
+    const { old, anchored } = await swappedCandidates(t);
+    await normal.writeFindings(anchored, { complete: true });
+    const corrected = anchored.map(({ identity, ...row }, i) =>
+      stage === "projected" && i === 1
+        ? { ...row, identity }
+        : stage === "raw"
+          ? { ...row, title: "Updated assessment" }
+          : row,
+    );
+    await old.checkpoint(old.findingsDraft(corrected, { complete: true }));
+    if (stage === "projected") {
+      // An older host kept the first site under its old candidate as well
+      // as projecting a new anchor for the unanchored correction.
+      await dateDraftFiles(old.root, 200, true);
+      await old.checkpoint({
+        ...old.draft(await old.read(), true),
+        findings: [
+          { ...corrected[0], identity: { anchor: "c0" } },
+          corrected[1],
+          { ...anchored[0], provenance: anchored[1]!.provenance },
+        ],
+      });
+    }
+    if (stage === "reanchored") {
+      await dateDraftFiles(old.root, 200, true);
+      const update = [
+        { ...anchored[0], identity: { anchor: "later" } },
+        anchored[1]!,
+      ];
+      await old.writeFindings(update, { complete: true });
+      const result = await recoverAndFinalize(old, old);
+      assert.deepEqual(
+        result.recovered.map((row) => row.identity.anchor),
+        result.normal.map((row) => row.identity.anchor),
+      );
+      assert.ok(
+        result.recovered.some((row) => row.identity.anchor === "later"),
+      );
+      return;
+    }
+    const result = await recoverAndFinalize(normal, old);
+    const byLine = (rows: typeof result.normal) =>
+      rows
+        .map((row) => [
+          row.locations[0]!.startLine,
+          row.candidateId,
+          row.identity.anchor,
+          row.findingId,
+        ])
+        .sort();
+    assert.deepEqual(byLine(result.recovered), byLine(result.normal));
+  });
+
+test("Standard accepts a partial retry after an unanchored correction", async (t) => {
+  const { old, anchored } = await swappedCandidates(t);
+  const corrected = anchored.map(({ identity, ...row }) => row);
+  await old.writeFindings(corrected);
+  await dateDraftFiles(old.root, 200, true);
+  await old.writeFindings(
+    [{ ...corrected[0]!, summary: "Updated assessment." }],
+    {
+      complete: true,
+    },
+  );
+  const { normal, recovered } = await recoverAndFinalize(old, old);
+  for (const results of [normal, recovered]) {
+    assert.deepEqual(
+      results.map((row) => [row.candidateId, row.identity.anchor]).sort(),
+      anchored.map((row) => [row.provenance.candidateId, row.identity.anchor]),
+    );
+    assert.equal(
+      results.find((row) => row.identity.anchor === "site-0")?.summary,
+      "Updated assessment.",
+    );
+  }
+});
+
+test("a conflicting checkpoint cannot vouch for its own revised evidence", async (t) => {
+  const f = await fixture(t, "standard");
+  const original = findingFor("first");
+  await f.write({
+    ...f.draft({
+      deferred: [
+        { id: "review", ...generic, candidate: { candidateId: "first" } },
+      ],
+    }),
+    findings: [original],
+  });
+  await dateDraftFiles(f.root, 100);
+  await f.checkpoint(
+    f.findingsDraft(
+      [
+        {
+          ...findingFor("review"),
+          extensions: { candidateId: "first" },
+          summary: "Different evidence without an original checkpoint.",
+        },
+      ],
+      { complete: true },
+    ),
+  );
+  await assert.rejects(
+    draftApi.recoverSavedDraft(f.context, []),
+    /Ambiguous saved candidate identity/,
+  );
+  const result = await recoverAndFinalize(f, f);
+  assert.deepEqual(
+    result.recovered.map((row) => row.summary),
+    [original.summary],
+  );
+  assert.match(
+    JSON.stringify(result.warnings),
+    /Withheld conflicting evidence/,
+  );
+});
+
+test("an authored task-like anchor is ambiguous, even if it looks generated", async (t) => {
+  const f = await fixture(t, "standard");
+  const old = await fixture(t, "standard");
+  const first = findingFor("first");
+  const pending = {
+    ...f.draft({
+      deferred: [
+        { id: "review", ...generic, candidate: { candidateId: "first" } },
+      ],
+    }),
+    findings: [first],
+  };
+  await f.write(pending);
+  await old.write(pending);
+  await dateDraftFiles(old.root, 100);
+  await old.checkpoint(
+    old.findingsDraft(
+      [{ ...findingFor("review"), identity: { anchor: "review" } }],
+      { complete: true },
+    ),
+  );
+  await assert.rejects(
+    old.writeFindings([first], { complete: true }),
+    /ambiguous saved candidate identity/,
+  );
+  const before = await snapshotFiles(old.root);
+  await assert.rejects(
+    draftApi.recoverSavedDraft({ ...old.context, status: "completed" }, []),
+    /Ambiguous saved candidate identity/,
+  );
+  assert.deepEqual(await snapshotFiles(old.root), before);
+  const result = await recoverAndFinalize(f, old);
+  assert.deepEqual(
+    result.recovered.map((row) => row.candidateId),
+    ["first"],
+  );
+  assert.match(
+    JSON.stringify(result.warnings),
+    /Ambiguous saved candidate identity/,
+  );
+});
 
 async function finalizeParentFindings({
   root,
@@ -187,6 +663,31 @@ test("standard: malformed deferred identity cannot poison subsequent writes", as
   assert.equal(saved.findings[0].identity.anchor, "review");
 });
 
+test("summary-only recovery requires an exclusion list and retains each pattern", async (t) => {
+  const f = await fixture(t, "standard");
+  await writeJson(f.findingsPath, { scanId, findings: [] });
+  const recover = async (excludedPaths: unknown) => {
+    await writeJson(path.join(f.root, "scan-manifest.json"), {
+      scan: { id: scanId, review: { excludedPaths } },
+    });
+    return draftApi.recoverSavedDraft(f.context, []);
+  };
+  for (const paths of [[], ["vendor/", "docs/**"]]) {
+    const { canonical } = await recover(paths);
+    assert.deepEqual(canonical.reviewState, {
+      surfaces: [],
+      deferred: [],
+      explicitExclusions: paths.map((pattern) => ({
+        pattern,
+        reason: "Excluded from review",
+      })),
+    });
+  }
+  await assert.rejects(recover(undefined), /missing excludedPaths/);
+  for (const invalid of [null, "vendor/", [42]])
+    await assert.rejects(recover(invalid), /Invalid inline review/);
+});
+
 test("standard: parent checkpoint updates retain semantic scope metadata", async (t) => {
   const f = await fixture(t, "standard");
   await f.write({ ...f.draft(), scope: { summary: "Archive handling" } });
@@ -283,6 +784,12 @@ test("diff: parent writes return receipt repairs and workbench warnings", async 
 
 test("title, candidate and sibling metadata generate stable valid semantic identifiers", async (t) => {
   const f = await fixture(t, "standard");
+  await assert.rejects(
+    f.writeFindings([
+      { ...findingFor("first"), extensions: { candidateId: "other" } },
+    ]),
+    /provenance\.candidateId and extensions\.candidateId/,
+  );
   const rows = [
     finding("._/Résumé review-"),
     finding("安全检查"),
@@ -299,7 +806,7 @@ test("title, candidate and sibling metadata generate stable valid semantic ident
       saved.findings.map((row: FixtureFinding) => row.identity),
       [
         { anchor: "resume-review" },
-        { anchor: "finding-2" },
+        { anchor: "finding-b16cf917405dd423" },
         { anchor: "source-id", instance: "9valid._/instance" },
         { anchor: "fallback", instance: "finding-4" },
       ],
@@ -1966,3 +2473,100 @@ for (const [what, surfaces, deferred, expected] of [
     assert.deepEqual(checkpoint.reviewState.surfaces, expected);
   });
 }
+
+test("Standard file declarations reach the workbench only in the submitted checkpoint", async (t) => {
+  const scan = await fixture(t, "standard");
+  await scan.checkpoint(scan.draft({ reviewedFiles: ["previous.py"] }));
+  const paths = ["-source.py", "src/auth check.py"];
+  for (const reviewedFiles of [paths, undefined]) {
+    const input = scan.draft(
+      reviewedFiles === undefined ? {} : { reviewedFiles },
+    );
+    await recordCodexSecurityScanDraftViaWorkbench(
+      scan.context,
+      input,
+      async (args: string[]) => {
+        const staged = await readJson(args[args.indexOf("--draft-path") + 1]);
+        const submitted = await readJson(
+          args[args.indexOf("--checkpoint-path") + 1],
+        );
+        assert.deepEqual(submitted.reviewState.reviewedFiles, reviewedFiles);
+        assert.equal(Object.hasOwn(staged.reviewState, "reviewedFiles"), false);
+        return {};
+      },
+    );
+  }
+  assert.equal(
+    draftApi.scanDraftInputSchema.safeParse(scan.draft({ reviewedFiles: [1] }))
+      .success,
+    false,
+  );
+});
+
+test("finding scope distinguishes exact files, directories, excluded branches and frozen diffs", () => {
+  const file = {
+    locations: [{ path: "src/api" }],
+    extension: { retained: true },
+  };
+  const child = { locations: [{ path: "src/api/file.ts" }] };
+  const nested = { locations: [{ path: "src/admin/login.ts" }] };
+  const mixed = { locations: [...nested.locations, { path: "lib/a.ts" }] };
+  const rows = [file, child, nested, mixed];
+  const { findingsWithinScope } = draftApi;
+  assert.deepEqual(
+    findingsWithinScope(rows, {
+      includePaths: ["src/api"],
+      filePaths: ["src/api"],
+    }),
+    [file],
+  );
+  assert.deepEqual(findingsWithinScope(rows, { includePaths: ["src/api"] }), [
+    file,
+    child,
+  ]);
+  assert.deepEqual(
+    findingsWithinScope(rows, {
+      includePaths: ["."],
+      excludePaths: ["src/admin"],
+    }),
+    [file, child, mixed],
+  );
+  assert.deepEqual(
+    findingsWithinScope(rows, {
+      includePaths: new Set(["src/api", "src/admin/login.ts"]),
+      excludePaths: ["src/admin"],
+    }),
+    [file],
+  );
+});
+
+test("canonical drafts preserve legacy evidence and extensions before assigning IDs", () => {
+  const row = finding("Legacy review", {
+    code_evidence: [{ id: "entry", code: "run()" }],
+    root_cause: "Legacy explanation",
+    extensions: { retained: true },
+  });
+  const reviewState = {
+    surfaces: [{ label: "RPC", disposition: "needs_follow_up", extra: 123 }],
+    deferred: [{ reason: "Review remains.", extra: true }],
+    explicitExclusions: [],
+  };
+  const parsed = draftApi.parseCanonicalScanDraft({
+    scanId,
+    manifest: { scan: {} },
+    findings: { findings: [row] },
+    reviewState,
+  });
+  assert.deepEqual(parsed.findings, [row]);
+  assert.deepEqual(parsed.reviewState, reviewState);
+  assert.throws(() => draftApi.parseScanDraft(parsed));
+  const { reviewState: normalized } = draftApi.parseScanDraft({
+    ...parsed,
+    findings: [],
+  });
+  assert.equal(typeof normalized.surfaces[0].id, "string");
+  assert.deepEqual(normalized.surfaces[0].receiptRefs, []);
+  assert.equal(normalized.surfaces[0].extra, 123);
+  assert.equal(typeof normalized.deferred[0].id, "string");
+  assert.equal(normalized.deferred[0].extra, true);
+});

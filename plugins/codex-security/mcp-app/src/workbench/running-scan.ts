@@ -56,6 +56,7 @@ export function createScanDirectory(
 }
 
 function needsFeedback(db: DatabaseSync, binding: Binding) {
+  const generations = [binding.generation, ...(binding.aliases ?? [])];
   return !!db
     .prepare(
       `
@@ -63,10 +64,10 @@ function needsFeedback(db: DatabaseSync, binding: Binding) {
     JOIN finding_occurrences o ON o.id=t.occurrence_id
     JOIN scans s ON s.id=o.scan_id
     WHERE t.close_reason='false_positive'
-      AND (s.target_id=? OR s.repository_generation=? OR s.repository_generation IS NULL) LIMIT 1
+      AND (s.target_id=? OR s.repository_generation IN (${generations.map(() => "?").join(",")}) OR s.repository_generation IS NULL) LIMIT 1
   `,
     )
-    .get(binding.id, binding.generation);
+    .get(binding.id, ...generations);
 }
 
 // Use the same target and setup fields when inserting or rejoining a scan.
@@ -86,9 +87,16 @@ function workspaceValues(args: ScanRequest) {
 }
 
 export function scanValues(args: ScanRequest) {
-  const { device, inode } = args.binding;
+  const { device, inode, volume } = args.binding;
   const { revision, snapshot } = args.identity;
-  return { ...workspaceValues(args), device, inode, revision, snapshot };
+  return {
+    ...workspaceValues(args),
+    device,
+    inode,
+    volume,
+    revision,
+    snapshot,
+  };
 }
 
 export function insertWorkspace(
@@ -114,9 +122,11 @@ export function insertWorkspace(
 }
 
 type RunningScan = ScanWorkspace & {
+  instructions: string | null;
   scanId: string;
   scanDir: string;
   handoffStatus: "pending" | "delivered";
+  includeDependencies?: boolean;
   model?: string | null;
   reasoningEffort?: string | null;
   cli?: {
@@ -163,15 +173,15 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
   db.prepare(
     `
       INSERT INTO scans(id,workspace_id,target_id,repository_generation,target_path,target_revision,
-        target_snapshot_digest,target_device,target_inode,source_scopes_json,scope,mode,
+        target_snapshot_digest,target_device,target_inode,target_volume_uuid,source_scopes_json,scope,mode,
         diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest,scan_dir,model,reasoning_effort,
         target_summary,user_context,deep_scan_owner_thread_id,status,phase,handoff_status,started_at,created_at,updated_at,
-        launch_surface,launch_package_version,launch_plugin_version,launch_kind)
+        launch_surface,launch_package_version,launch_plugin_version,launch_kind,include_dependencies,instruction_digest)
       VALUES ($scanId,$workspaceId,$target,$generation,$path,$revision,
-        $snapshot,$device,$inode,$scopes,$scope,$mode,
+        $snapshot,$device,$inode,$volume,$scopes,$scope,$mode,
         $diff,$base,$head,$digest,$scanDir,$model,$effort,
         $summary,$context,$owner,'running',$phase,$handoff,$now,$now,$now,
-        $surface,$version,$plugin,$kind)`,
+        $surface,$version,$plugin,$kind,$includeDependencies,$instructions)`,
   ).run({
     ...scanValues(args),
     scanId,
@@ -187,9 +197,11 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
     effort: args.reasoningEffort ?? null,
     owner: mode === "deep" ? (args.threadId ?? null) : null,
     handoff: args.handoffStatus,
+    includeDependencies: args.includeDependencies ? 1 : 0,
     surface: cli ? cli.surface : "plugin",
     version: cli?.packageVersion ?? null,
     plugin: loadedPluginVersion(),
+    instructions: args.instructions,
   });
   db.prepare(
     "INSERT INTO scan_progress(scan_id,review_items_total,review_items_completed,reportable_findings_count,updated_at) VALUES (?,0,0,0,?)",
@@ -203,6 +215,7 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
       binding.generation ?? null,
       scanId,
       binding.id,
+      binding.aliases,
     );
     if (falsePositives.length) {
       const root = openScanReadRoot(scanDir, true);

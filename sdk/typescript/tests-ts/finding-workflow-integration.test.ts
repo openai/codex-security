@@ -166,9 +166,18 @@ function restoreLegacyWorkflow(
 test("a terminated workflow resumes the unfinished stage and reuses the completed stage", async () => {
   const { environment } = await fixture();
   const path = new URL("../src/finding-workflow.ts", import.meta.url).href;
+  const publish = {
+    status: "completed",
+    result: {
+      scanId: "scan",
+      repositoryId: "repo",
+      findingCount: 1,
+      findingIds: ["first"],
+    },
+  };
   const source = `import { FindingWorkflow } from ${JSON.stringify(path)};
 const workflow = new FindingWorkflow("interrupted");
-await workflow.run("publish", async () => ({ findingIds: ["first"] }));
+await workflow.run("publish", async () => (${JSON.stringify(publish.result)}));
 await workflow.run("dedupe", async () => {
   setInterval(() => {}, 1000);
   process.stdout.write("ready");
@@ -188,15 +197,19 @@ await workflow.run("dedupe", async () => {
     await child.exited;
   }
   const workflow = new FindingWorkflow("interrupted", environment);
-  const publish = { status: "completed", result: { findingIds: ["first"] } };
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
     dedupe: { status: "running" },
   });
-  expect(
-    (await workflow.run("publish", rejecting("Already published"))) as unknown,
-  ).toEqual(publish.result);
-  const result = { uniqueFindingIds: ["first"] };
+  expect(await workflow.run("publish", rejecting("Already published"))).toEqual(
+    publish.result,
+  );
+  const result = {
+    scanId: "scan",
+    uniqueFindingIds: ["first"],
+    duplicateGroups: [],
+    deduplicationStatus: "completed" as const,
+  };
   expect(await workflow.run("dedupe", async () => result)).toEqual(result);
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
@@ -268,6 +281,18 @@ test("a preview preserves a failed publication and a successful retry is reused"
     },
   });
   expect(reused.telemetry!.attemptId).not.toBe(receipt.telemetry!.attemptId);
+  using db = openWorkflowStore(environment);
+  for (const change of [
+    { findingIds: ids.map(() => "another-finding") },
+    { repositoryId: "another-repository" },
+  ]) {
+    db.query(
+      "UPDATE finding_workflows SET results_json = json_set(results_json, '$.publish', json(?)) WHERE id = ?",
+    ).run(JSON.stringify({ ...receipt, ...change }), options.workflowId);
+    await expect(
+      publishScanToCustomInternal(scanDir, options, dependencies),
+    ).rejects.toThrow("does not match the sealed scan");
+  }
   expect(posts).toBe(2);
 });
 
@@ -602,6 +627,39 @@ test.each([true, false])(
   },
 );
 
+test("replay never sends unrelated, overlapping or malformed groups to the findings service", async () => {
+  const f = await groupWrite();
+  await f.run();
+  const state = (await f.workflow.get())!;
+  const members = f.result.duplicateGroups.flat();
+  const overlap = [
+    ...f.result.uniqueFindingIds,
+    ...f.result.scanRepresentativeFindingIds,
+  ];
+  const unrelated = [members, ["outside", "unrelated"]];
+  for (const groups of [
+    unrelated,
+    [members, overlap],
+    [[...members, ...members]],
+    [[...members, ""]],
+  ]) {
+    state.stages.dedupe = {
+      status: "failed",
+      error: "Interrupted",
+      result: { ...f.result, duplicateGroups: groups },
+      pendingWrite: { groups },
+    };
+    // Keep one real legacy upgrade and exercise the same SDK checks for each
+    // additional receipt without restarting the workbench.
+    if (groups === unrelated) restoreLegacyWorkflow(f.environment, state);
+    const replay = async () => JSON.parse(JSON.stringify({ workflow: state }));
+    await expect(
+      f.run(undefined, groups === unrelated ? undefined : replay),
+    ).rejects.toThrow("sealed scan");
+  }
+  f.expectWrites(1);
+});
+
 test("an interrupted request replays a legacy pending write and prepares only the scan-local representative for publication", async () => {
   const f = await groupWrite();
   const controller = new AbortController();
@@ -615,8 +673,7 @@ test("an interrupted request replays a legacy pending write and prepares only th
   expect(state.stages.dedupe).toMatchObject({ status: "failed", ...f.pending });
   // The old scan-ID workflow omitted the checkout path and stored only the global representative.
   delete state.repositoryPath;
-  delete (state.stages.dedupe.result as Partial<typeof f.result>)
-    .scanRepresentativeFindingIds;
+  delete state.stages.dedupe.result!.scanRepresentativeFindingIds;
   restoreLegacyWorkflow(f.environment, state);
   expect(await f.run()).toEqual(f.result);
   const cached = await f.run();

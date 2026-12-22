@@ -1,6 +1,8 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ContractHelpers } from "./contract-helpers.js";
+import type { InvestigationHelpers } from "./validation/investigation-session.js";
 import { PluginBootstrapError } from "./errors.js";
 
 export function bundledPluginCandidates(moduleUrl: string): string[] {
@@ -37,7 +39,9 @@ export async function bundledPluginRoot(): Promise<string> {
   );
 }
 
-export async function contractHelper() {
+export async function contractHelper(): Promise<
+  ContractHelpers & InvestigationHelpers
+> {
   const root = await bundledPluginRoot();
   return (await import(pathToFileURL(join(root, "mcp/helpers.mjs")).href))
     .default;

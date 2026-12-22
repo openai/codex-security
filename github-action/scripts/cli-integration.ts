@@ -10,6 +10,8 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { parseInputs, scanArguments } from '../src/inputs.ts';
+import { asRecord, isRecord } from '../src/json.ts';
+import { parseSarif } from '../src/sarif.ts';
 import { analyzeResults } from '../src/results.ts';
 import { captureRunnerPath, checkSandbox, prepareLegacyCli, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
@@ -62,14 +64,14 @@ try {
   }
   git('add', '.');
   git('commit', '-m', 'Literal paths');
-  const diffHead = git('rev-parse', 'HEAD');
+  const scannedSha = git('rev-parse', 'HEAD');
   const scopes = ['--help', 'src/[slug]', ...literalFiles.slice(2)];
   const paths = scopes.join('\n');
 
   type Values = Record<string, string>;
   function scan(values: Values, output: string) {
     const inputs = parseInputs(name => values[name] ?? '', repository);
-    const target = inputs.scope === 'diff' ? {repository, diffBase, diffHead} : {repository};
+    const target = {repository, scannedSha, ...(inputs.scope === 'diff' && {diffBase})};
     return scanArguments(inputs, target, output);
   }
   function run(args: string[], exitCode = 0, environment: NodeJS.ProcessEnv = env) {
@@ -87,27 +89,33 @@ try {
     const values: Values = {'fail-on-severity': policy};
     if (policy === 'high') Object.assign(values, {paths, 'cyber-access-program': 'standard'});
     const stdout = run([...scan(values, resultsDirectory), '--mock'], exitCode);
-    const report = JSON.parse(stdout);
-    assert.equal(report.turn.mock, true);
+    const report = asRecord(JSON.parse(stdout));
+    assert.ok(report);
+    assert.equal(asRecord(report.turn)?.mock, true);
     assert.equal(report.sarifPath, join(resultsDirectory, 'exports/results.sarif'));
     if (policy === 'high') {
-      assert.deepEqual(report.manifest.scan.scope.includePaths, scopes);
+      const scan = asRecord(report.manifest)?.scan;
+      assert.ok(isRecord(scan));
+      assert.deepEqual(asRecord(scan.scope)?.includePaths, scopes);
       await rm(report.sarifPath);
       run(['export', resultsDirectory, '--export-format', 'sarif', '--source-root', repository, '--output', report.sarifPath]);
     }
-    const result = await analyzeResults({stdout, resultsDirectory, exitCode, publishable: true, scannedSha: diffHead});
+    const result = await analyzeResults({stdout, resultsDirectory, exitCode, publishable: true, scannedSha});
     assert.equal(result.scanStatus, 'completed', result.errors.join('\n'));
     assert.equal(result.policyStatus, policy === 'none' ? 'passed' : 'failed');
     assert.equal(result.reportStatus, 'ready');
     assert.equal(result.sarifUploadReady, true);
-    const sarif = JSON.parse(await readFile(result.paths.sarifPath, 'utf8'));
-    const findings = report.findings.findings;
-    const ids = findings.map((f: any) => [f.occurrenceId, f.ruleId]);
-    assert.ok(ids.length && ids.flat().every((id: unknown) => typeof id === 'string' && id.length));
-    assert.deepEqual(sarif.runs.flatMap((run: any) => run.results.map((r: any) =>
-      [r.properties?.occurrenceId, r.ruleId])).sort(), ids.sort());
-    assert.ok(sarif.runs.every((run: any) => run.automationDetails === undefined));
-    assert.deepEqual(result.findings.map(f => [f.title, f.severity]), findings.map((f: any) => [f.title, f.severity.level]));
+    const sarif = parseSarif(await readFile(result.paths.sarifPath));
+    const findings = asRecord(report.findings)?.findings;
+    assert.ok(Array.isArray(findings) && findings.every(isRecord));
+    const ids = findings.map(f => [f.occurrenceId, f.ruleId]);
+    assert.ok(ids.length && ids.flat().every(id => typeof id === 'string' && id.length));
+    assert.deepEqual(sarif.runs.flatMap(run => {
+      assert.ok(Array.isArray(run.results) && run.results.every(isRecord));
+      return run.results.map(r => [asRecord(r.properties)?.occurrenceId, r.ruleId]);
+    }).sort(), ids.sort());
+    assert.ok(sarif.runs.every(run => run.automationDetails === undefined));
+    assert.deepEqual(result.findings.map(f => [f.title, f.severity]), findings.map(f => [f.title, asRecord(f.severity)?.level]));
     assert.equal(result.estimatedCost, 0);
     assert.equal(result.estimatedCostRange?.min, 0);
     assert.equal(result.estimatedCostRange?.max, 0);
@@ -135,12 +143,12 @@ try {
   const diff = await example('pull-request', {'cyber-access-program': 'daybreak_red'});
   assert.equal(diff.mode, 'standard');
   assert.equal(diff.target.base, diffBase);
-  assert.equal(diff.target.head, diffHead);
+  assert.equal(diff.target.head, scannedSha);
   git('commit', '--allow-empty', '-m', 'Checkout advances past requested diff');
   const stale = scan({scope: 'diff', 'dry-run': 'true'}, join(root, 'stale'));
   const {message} = JSON.parse(run(stale, 2));
-  assert.ok(message.includes(diffHead) && message.includes(git('rev-parse', 'HEAD')), message);
-  for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']]) {
+  assert.ok(message.includes(scannedSha) && message.includes(git('rev-parse', 'HEAD')), message);
+  for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']] as const) {
     const result = dryRun({provider, mode, model: 'synthetic/model', effort: 'medium'});
     assert.equal(result.mode, mode);
     assert.equal(result.model, 'synthetic/model');
@@ -153,7 +161,7 @@ try {
 
   // Exercise Action arguments through the installed CLI and native request serializer.
   // A terminal fixture error stops each scan before any model output or tool execution.
-  const requests: Array<{headers: IncomingHttpHeaders; body: any}> = [];
+  const requests: Array<{headers: IncomingHttpHeaders; body: unknown}> = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -194,12 +202,14 @@ try {
       }).then(() => assert.fail('The synthetic request must fail'), error => error);
       assert.equal(failure.code, 2, failure.stderr);
       assert.equal(requests.length, 1, failure.stderr);
-      const request = requests[0];
+      const [request] = requests;
+      assert.ok(request);
       assert.equal(request.headers.authorization, 'Bearer synthetic-' + provider);
-      for (const metadata of [
-        JSON.parse(String(request.headers['x-codex-turn-metadata'])),
-        JSON.parse(request.body.client_metadata['x-codex-turn-metadata']),
-      ]) {
+      assert.ok(isRecord(request.body) && isRecord(request.body.client_metadata));
+      for (const raw of [request.headers['x-codex-turn-metadata'], request.body.client_metadata['x-codex-turn-metadata']]) {
+        assert.ok(typeof raw === 'string');
+        const metadata = asRecord(JSON.parse(raw));
+        assert.ok(metadata);
         assert.equal(metadata.codex_security_integration, 'github_action');
         assert.equal(metadata.codex_security_provider, provider);
         assert.equal(metadata.analytics_enabled, false);
@@ -331,7 +341,7 @@ try {
   const stdout = run([...scan({}, resultsDirectory), '--mock'], 2);
   const cliError = JSON.parse(stdout);
   assert.equal(cliError.status, 'failed');
-  const result = await analyzeResults({ stdout, resultsDirectory, exitCode: 2, publishable: true, scannedSha: diffHead });
+  const result = await analyzeResults({ stdout, resultsDirectory, exitCode: 2, publishable: true, scannedSha });
   assert.equal(result.scanStatus, 'failed');
   assert.equal(result.policyStatus, 'not-evaluated');
   assert.equal(result.sarifUploadReady, false);

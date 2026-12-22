@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { databaseDecoder } from "./database";
@@ -14,12 +15,24 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-export function resolveScanId(database: DatabaseSync, requested: string) {
-  const id = scanUuid(requested, "lookup");
-  if (id) return id;
+function prefixLength(requested: string) {
   const length = Array.from(requested).length;
   if (length < 8)
     throw new Error("Scan ID prefixes must be at least eight characters.");
+  return length;
+}
+
+// Opening a missing profile would initialize it even when the scan lookup fails.
+export function requireScanHistory(path: string, requested: string) {
+  if (lstatSync(path, { throwIfNoEntry: false })) return;
+  prefixLength(requested);
+  throw new Error("Codex Security scan not found.");
+}
+
+export function resolveScanId(database: DatabaseSync, requested: string) {
+  const id = scanUuid(requested, "lookup");
+  if (id) return id;
+  const length = prefixLength(requested);
   const matches = database
     .prepare(
       "SELECT json_quote(id) AS id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",
@@ -34,7 +47,7 @@ export function resolveScanId(database: DatabaseSync, requested: string) {
 }
 
 const bindThread = `UPDATE scans SET continuation_thread_id = CASE
-    WHEN json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
+    WHEN mode='standard' AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
     THEN coalesce(continuation_thread_id, :threadId) ELSE :threadId END,
     updated_at = :timestamp,
     recipe_json = CASE WHEN :timeBudgetStartedAt IS NULL THEN recipe_json
@@ -55,28 +68,59 @@ export function bindScanThread(database: DatabaseSync, payload: unknown) {
   return { scanId, threadId: JSON.parse(String(row.thread)) as string };
 }
 
-export function scanThreads(database: DatabaseSync, scanId: string) {
+// A malformed SQLite value must not select a different thread or file after
+// replacement decoding. Keep NULL distinct from a non-text storage class.
+export function textColumn(column: string) {
+  return `CASE typeof(${column}) WHEN 'text' THEN CAST(${column} AS BLOB)
+    WHEN 'null' THEN NULL ELSE 0 END`;
+}
+
+export function scanTextReader(database: DatabaseSync, warnings?: Set<string>) {
+  const decoder = databaseDecoder(database);
+  return (value: unknown, warning?: string) => {
+    if (value === null) return null;
+    if (value instanceof Uint8Array) {
+      try {
+        return decoder.decode(value);
+      } catch {
+        // Retain valid measurements for the rest of the graph.
+      }
+    }
+    if (warning) warnings?.add(warning);
+    return null;
+  };
+}
+
+export function scanThreads(
+  database: DatabaseSync,
+  scanId: string,
+  read = scanTextReader(database),
+) {
   const scan = database
     .prepare(
       `
-    SELECT json_array(s.continuation_thread_id,s.deep_scan_owner_thread_id,w.thread_id) AS owners,
+    SELECT ${textColumn("s.continuation_thread_id")} AS continuation,
+      ${textColumn("s.deep_scan_owner_thread_id")} AS owner,
+      ${textColumn("w.thread_id")} AS workspace,
       s.mode, s.recipe_json IS NOT NULL AS dedicated
     FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?
   `,
     )
     .get(scanId)!;
-  const owners = JSON.parse(String(scan.owners)) as (string | null)[];
+  const owners = [scan.continuation, scan.owner, scan.workspace].map((value) =>
+    read(value, "scan_root_unavailable"),
+  );
   const workers =
     scan.mode === "deep"
       ? database
           .prepare(
             `
-      SELECT DISTINCT json_quote(sdk_thread_id) AS thread
+      SELECT DISTINCT ${textColumn("sdk_thread_id")} AS thread
       FROM deep_scan_worker_threads WHERE scan_id=? ORDER BY sdk_thread_id
     `,
           )
           .all(scanId)
-          .map((row) => JSON.parse(String(row.thread)) as string)
+          .map((row) => read(row.thread, "worker_thread_unavailable"))
       : [];
   return { owners, workers, dedicated: !!scan.dedicated };
 }

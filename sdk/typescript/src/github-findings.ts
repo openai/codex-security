@@ -2,7 +2,7 @@ import type { ExternalImportTarget } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { isProxy } from "node:util/types";
 import validSemver from "semver/functions/valid.js";
-import { GHSA_ID, githubRepositoryParts } from "./github-identifiers.js";
+import { githubRepositoryParts, isGhsaId } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   cloudRepositoryUrlKey,
@@ -18,6 +18,7 @@ import {
 } from "./github-dependabot-findings.js";
 import { asRecord } from "./record.js";
 import {
+  exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
   scannerSeverity,
@@ -168,14 +169,9 @@ function advisorySourceId(
 function advisorySource(record: Record<string, unknown>) {
   const name = repositoryName(record["repository"]);
   const advisory = asRecord(record["advisory"]);
-  const id = text(record["ghsaId"]);
+  const id = record["ghsaId"];
   const selection = record["selection"];
-  if (
-    !advisory ||
-    !id ||
-    !GHSA_ID.test(id) ||
-    text(advisory["ghsa_id"])?.toUpperCase() !== id.toUpperCase()
-  )
+  if (!advisory || !isGhsaId(id) || !isGhsaId(advisory["ghsa_id"], id))
     throw new Error(
       "Expected a GitHub advisory import with matching GHSA IDs.",
     );
@@ -336,7 +332,8 @@ function ownData(value: unknown, key: string): unknown {
     return Object.getOwnPropertyDescriptor(value, key)?.value;
 }
 
-function normalizeRecords(
+/** @internal */
+export function normalizeGitHubRecords(
   records: readonly unknown[],
   target: ExternalImportTarget,
   snapshot = false,
@@ -372,7 +369,7 @@ function normalizeRecords(
       result.excluded.push({
         position: index + 1,
         source_finding_id: text(url),
-        reason: errorMessage(error),
+        reason: exclusionReason(error),
       });
     }
   }
@@ -384,7 +381,7 @@ export function normalizeGitHubCodeScanningAlerts(
   alerts: readonly ImportedGitHubCodeScanningAlert[],
   target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
-  return normalizeRecords(alerts, target, true);
+  return normalizeGitHubRecords(alerts, target, true);
 }
 
 /** Map advisory disclosures without asserting an installed vulnerable dependency. */
@@ -392,7 +389,7 @@ export function normalizeGitHubAdvisories(
   advisories: readonly ImportedGitHubAdvisory[],
   target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
-  return normalizeRecords(advisories, target, true);
+  return normalizeGitHubRecords(advisories, target, true);
 }
 
 /** Read unfiltered JSON/JSONL output saved by the read-only GitHub import commands. */
@@ -412,7 +409,7 @@ export async function readGitHubFindings(
       )
     )
       return normalizeGitHubDependabotAlerts(payload, target);
-    return normalizeRecords(rows, target);
+    return normalizeGitHubRecords(rows, target);
   } catch (cause) {
     throw new CodexSecurityError(
       `Could not read GitHub findings as UTF-8 JSON or JSONL: ${errorMessage(cause)}`,

@@ -7,19 +7,23 @@ import {
   readHistory,
   requireSupportedHistory,
 } from "./database";
-import { repositoryScope, scanFilter } from "./repository-scope";
-import { findingGroups, indexedScans, type ScanFilter } from "./finding-groups";
+import {
+  matchesGeneration,
+  repositoryScope,
+  scanFilter,
+} from "./repository-scope";
+import { findingGroups, indexedScans } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
 
 // Rank every eligible occurrence before filtering. A newer, unreviewed
 // occurrence can displace an older dismissal of the same finding.
-const sources = (scope: ScanFilter) => `
-  ${indexedScans(scope)}, ranked AS (
+const sources = (scans: string) => `
+  ${scans}, ranked AS (
     SELECT o.id, o.finding_id, s.id AS scan_id, l.id AS location_id,
       feedback_time(COALESCE(t.updated_at, s.completed_at)) AS updated,
       feedback_time(s.completed_at) AS completed,
       ROW_NUMBER() OVER (
-        PARTITION BY o.finding_id
+        PARTITION BY o.finding_id, feedback_group(json_quote(o.id))
         ORDER BY feedback_time(COALESCE(t.updated_at, s.completed_at)) DESC,
           feedback_time(s.completed_at) DESC, s.id DESC, o.id DESC
       ) AS rank
@@ -71,8 +75,9 @@ export function reviewedFeedback(
   generation: string | null,
   scanId: string,
   targetId: string,
+  aliases?: Set<string>,
 ) {
-  const scope = scanFilter(generation, targetId);
+  const scope = scanFilter(generation, targetId, aliases);
   const { root, groups, times } = findingGroups(database, scope);
   if (
     ![...groups.values()].some(
@@ -85,9 +90,13 @@ export function reviewedFeedback(
     { deterministic: true },
     (value) => times.get(String(value)) ?? null,
   );
+  database.function("feedback_group", { deterministic: true }, (id) =>
+    root(JSON.parse(String(id))),
+  );
   const falsePositives = [];
-  for (const row of iterateRows(database.prepare(sources(scope)), [
-    ...scope.values,
+  const scans = indexedScans(scope);
+  for (const row of iterateRows(database.prepare(sources(scans.sql)), [
+    ...scans.values,
     scanId,
   ])) {
     // SQLite JSON quoting preserves text after embedded NULs on Node 22.
@@ -159,10 +168,16 @@ export function scanFeedback(path: string, requested: string) {
     if (
       !scope ||
       (generation
-        ? scope.generation !== generation
+        ? !matchesGeneration(scope, generation)
         : scope.targetId !== targetId)
     )
       return empty;
-    return reviewedFeedback(database, generation, scanId, targetId);
+    return reviewedFeedback(
+      database,
+      generation ? (scope.generation ?? generation) : null,
+      scanId,
+      targetId,
+      scope.aliases,
+    );
   });
 }

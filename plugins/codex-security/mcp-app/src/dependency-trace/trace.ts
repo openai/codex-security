@@ -59,9 +59,12 @@ export async function processTrace(
   const interrupted = Promise.withResolvers<undefined>();
   const onStop = () => interrupted.resolve(undefined);
   stopped.addEventListener("abort", onStop, { once: true });
-  const scopes: TraceResult["scopes"] = [];
-  const scheduled = new Map<string, number>();
-  const children: TraceScope[][] = [];
+  type Scheduled = {
+    node: TraceResult["scopes"][number];
+    children: TraceScope[];
+  };
+  const scheduled = new Map<string, Scheduled>();
+  const pending = new Set<Scheduled>();
   const frontier = new Map<string, TraceScope>();
   const limits = new Set<string>();
 
@@ -71,8 +74,8 @@ export async function processTrace(
     if (existing !== undefined) {
       // A later completion can reveal a shorter path to an already visited
       // scope. Reuse its children at the new depth without another lookup.
-      if (hops < scopes[existing].hops) {
-        scopes[existing].hops = hops;
+      if (hops < existing.node.hops) {
+        existing.node.hops = hops;
         expand(existing);
       }
       return;
@@ -82,21 +85,23 @@ export async function processTrace(
       return;
     }
     frontier.delete(key);
-    scheduled.set(key, scopes.length);
-    scopes.push({ scope, hops, evidence: [], complete: false });
+    const entry: Scheduled = {
+      node: { scope, hops, evidence: [], complete: false },
+      children: [],
+    };
+    scheduled.set(key, entry);
+    pending.add(entry);
   }
 
-  function expand(id: number) {
-    const { scope, hops } = scopes[id];
+  function expand({ node: { scope, hops }, children }: Scheduled) {
     // Scanning a discovered file batch is part of the same search.
     const discovery = scope.kind === "search" && scope.source_terms;
-    for (const child of children[id] ?? [])
-      schedule(child, discovery ? hops : hops + 1);
+    for (const child of children) schedule(child, discovery ? hops : hops + 1);
   }
 
   const running = new Map<
-    number,
-    Promise<{ id: number; result: ScopeResult }>
+    Scheduled,
+    Promise<{ entry: Scheduled; result: ScopeResult }>
   >();
   try {
     const base = { package: request.package, version: request.version };
@@ -105,7 +110,7 @@ export async function processTrace(
       source_symbol: request.source_symbol,
       ...(request.rules === undefined
         ? {}
-        : { rules: JSON.parse(JSON.stringify(request.rules)) }),
+        : { rules: structuredClone(request.rules) }),
     };
     for (const path of request.paths ?? (request.files ? [] : ["."])) {
       schedule(
@@ -126,11 +131,11 @@ export async function processTrace(
       request.files ?? [],
     ))
       schedule(scope, 0);
-    let nextId = 0;
-    while (!stopped.aborted && (nextId < scopes.length || running.size)) {
-      while (nextId < scopes.length && running.size < concurrency) {
-        const id = nextId++;
-        const task = lookup(scopes[id].scope, stopped).catch(
+    while (!stopped.aborted && (pending.size || running.size)) {
+      for (const entry of pending) {
+        if (running.size >= concurrency) break;
+        pending.delete(entry);
+        const task = lookup(entry.node.scope, stopped).catch(
           (error: unknown): ScopeResult => ({
             evidence: [],
             next: [],
@@ -139,8 +144,8 @@ export async function processTrace(
           }),
         );
         running.set(
-          id,
-          task.then((result) => ({ id, result })),
+          entry,
+          task.then((result) => ({ entry, result })),
         );
       }
       const done = await Promise.race([
@@ -148,24 +153,24 @@ export async function processTrace(
         ...running.values(),
       ]);
       if (!done || stopped.aborted) break;
-      const { id, result } = done;
-      running.delete(id);
-      const node = scopes[id];
+      const { entry, result } = done;
+      running.delete(entry);
+      const { node } = entry;
       node.complete = result.complete;
       node.reason = result.reason;
       node.evidence = result.evidence;
       if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
       if (result.textMatches?.length) node.textMatches = result.textMatches;
       if (result.omissions?.length) node.omissions = result.omissions;
-      children[id] = result.next;
-      expand(id);
+      entry.children = result.next;
+      expand(entry);
     }
     signal?.throwIfAborted();
     if (request.source_terms) {
       // Deduplicate overlapping directories without depending on scan timing.
       const seen = new Set<string>();
       for (const scopeId of [...scheduled.keys()].sort()) {
-        const node = scopes[scheduled.get(scopeId)!];
+        const { node } = scheduled.get(scopeId)!;
         node.evidence = node.evidence.filter((item) => {
           const key = JSON.stringify(item);
           if (seen.has(key)) return false;
@@ -174,6 +179,7 @@ export async function processTrace(
         });
       }
     }
+    const scopes = Array.from(scheduled.values(), ({ node }) => node);
     if (stopped.aborted) limits.add("time budget");
     if (frontier.size) limits.add("hop limit");
     return {
@@ -252,6 +258,7 @@ export function createDependencyTracer(
       lifetime.abort();
       await Promise.allSettled(running);
       cache.clear();
+      provider.close?.();
     },
   };
 }

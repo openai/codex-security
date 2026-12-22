@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
-import { checkoutFailure } from "./scan-target";
+import { checkoutFailure, savedVolume } from "./scan-target";
 import { openScanReadRoot, requireScanParents } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
 import {
@@ -23,7 +23,7 @@ const patchError = "Patch path must identify a scan-local regular file.";
 
 export function readScan(database: DatabaseSync, scanId: string) {
   const query = database.prepare(`
-    SELECT target_device, target_inode, CAST(json_array(target_path,target_revision,scan_dir,repository_generation,target_id)
+    SELECT target_device, target_inode, target_volume_uuid, CAST(json_array(target_path,target_revision,scan_dir,repository_generation,target_id)
       AS BLOB) AS data FROM scans WHERE id=?`);
   query.setReadBigInts(true);
   const row = query.get(scanId);
@@ -41,6 +41,7 @@ export function readScan(database: DatabaseSync, scanId: string) {
     decoder,
     inode: row.target_inode,
     device: row.target_device,
+    volume: savedVolume(database, path, row.target_volume_uuid, revision),
   };
 }
 
@@ -96,7 +97,12 @@ export function prepareCheckoutSnapshot(
 ) {
   const scan = typeof source === "string" ? readScan(database, source) : source;
   function verified() {
-    const reason = checkoutFailure(scan.path, scan.inode, scan.device);
+    const reason = checkoutFailure(
+      scan.path,
+      scan.inode,
+      scan.device,
+      scan.volume,
+    );
     if (reason) throw new Error(reason);
     return reason === null;
   }
@@ -124,7 +130,7 @@ export function prepareCheckoutSnapshot(
     // existing digest when all retained files are still visible. Outside
     // Git the replay list contains only pre-existing parent directories.
     const git = scope?.checkout?.git ?? directoryGit;
-    let reviewed;
+    let reviewed: string | undefined;
     if (
       git &&
       validation?.replayPaths &&
@@ -148,8 +154,16 @@ export function prepareCheckoutSnapshot(
         if (!reviewed) return;
       }
     }
-    // A combined digest cannot select a legacy serialization of the ordinary snapshot.
-    const expected = reviewed ? undefined : expectedDigest;
+    // Bind the same hidden paths to every ordering of the ordinary snapshot.
+    const applied = (digest: string) =>
+      reviewed
+        ? "codex-security-snapshot/v1:sha256:" +
+          hash("sha256", digest + "\0" + reviewed)
+        : digest;
+    const expected =
+      reviewed && expectedDigest
+        ? (digest: string) => applied(digest) === expectedDigest
+        : expectedDigest;
     let digest;
     if (!scope?.checkout) {
       const check = () => {
@@ -200,12 +214,8 @@ export function prepareCheckoutSnapshot(
         if (/(?:^|\0)h /u.test(entries)) verifyAssumedUnchanged(git, scan.path);
       }
     }
-    if (reviewed && digest)
-      digest =
-        "codex-security-snapshot/v1:sha256:" +
-        hash("sha256", digest + "\0" + reviewed);
     if (!digest || !verified()) return;
-    return { revision, digest };
+    return { revision, digest: applied(digest) };
   };
 }
 

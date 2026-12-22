@@ -1,3 +1,4 @@
+import type { ContractHelpers } from "./contract-helpers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
@@ -13,14 +14,8 @@ import {
   sep,
 } from "node:path";
 
-/** These credentials are consumed by the host, never by child processes. */
-export function isHostCredential(name: string): boolean {
-  const key = name.toUpperCase();
-  return (
-    key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
-    key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
-  );
-}
+import { isHostCredential } from "./multi-pass/environment.ts";
+export { isHostCredential };
 
 export interface TrustedExecutable {
   executable: string;
@@ -32,21 +27,12 @@ export interface InspectedExecutable {
   environment: Record<string, string | undefined>;
 }
 
-interface ToolPathView {
-  path: string;
-  cleanup(): void;
-  allows: (path: string) => boolean;
-}
+type ToolPathView = ReturnType<ContractHelpers["inventoryToolPath"]>;
 
 const campaignScope = new AsyncLocalStorage<{
   roots: readonly string[];
   views: Map<string, ToolPathView>;
-  project: (
-    path: string,
-    cwd: string,
-    roots: readonly string[],
-    mode: "campaign",
-  ) => ToolPathView;
+  project: ContractHelpers["inventoryToolPath"];
 }>();
 
 function canonicalRoot(root: string): Promise<string> {
@@ -68,25 +54,32 @@ export async function trustedHostPathResolver(
   return protectedHostPathResolver(cwd, roots);
 }
 
-async function campaignPathHelper() {
-  const { inventoryToolPath: project } = await bundledToolHelpers();
-  if (typeof project !== "function")
-    throw new Error("The bundled plugin is missing campaign tool lookup.");
-  return project;
-}
-
 /** Include every selected source when a campaign launches tools from a new checkout. */
 export async function withProtectedExecutableRoots<T>(
-  roots: readonly string[],
+  roots: readonly (string | Buffer)[],
   run: () => Promise<T>,
 ): Promise<T> {
-  const canonical = await Promise.all(roots.map(canonicalRoot));
+  const { inventoryToolPath: project, decodePosixBytes } =
+    await bundledToolHelpers();
+  if (typeof project !== "function")
+    throw new Error("The bundled plugin is missing campaign tool lookup.");
+  const canonical = await Promise.all(
+    roots.map(async (root) => {
+      if (process.platform === "win32") return canonicalRoot(root.toString());
+      const bytes = await realpath(root, { encoding: "buffer" }).catch(() =>
+        Buffer.isBuffer(root)
+          ? Buffer.from(resolve(root.toString("latin1")), "latin1")
+          : Buffer.from(resolve(root)),
+      );
+      return decodePosixBytes(bytes);
+    }),
+  );
   const scope = {
     roots: [
       ...new Set([...(campaignScope.getStore()?.roots ?? []), ...canonical]),
     ],
     views: new Map<string, ToolPathView>(),
-    project: await campaignPathHelper(),
+    project,
   };
   try {
     return await campaignScope.run(scope, run);

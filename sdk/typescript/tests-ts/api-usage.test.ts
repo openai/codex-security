@@ -329,6 +329,8 @@ test("a direct scan needs measured workers in addition to its control thread", a
   const read = () =>
     readScanBudgetUsage(workbench, "scan", "controller", undefined, true);
   expect((await read()).complete).toBe(false);
+  workerCount = 0.5;
+  expect((await read()).complete).toBe(false);
   workerCount = 1;
   expect(await read()).toEqual({
     complete: true,
@@ -384,7 +386,7 @@ const patchResult = {
 };
 
 test.each([100, 0])(
-  "SDK cache-write uncertainty with %i input tokens",
+  "patch observers cannot change cache-write estimates with %i input tokens",
   async (input) => {
     const fixture = await completedUsageFixture(
       await temporaryDirectory(),
@@ -394,8 +396,21 @@ test.each([100, 0])(
       basicUsage(input, 0),
     );
     await using client = fixture.client;
-    const { cost } = await client.patch(fixture.request);
+    let minimum: number | undefined;
+    const { cost } = await client.patch({
+      ...fixture.request,
+      onMeasurement({ cost }) {
+        if (cost?.estimatedUsdRange) cost.estimatedUsdRange.min = -1;
+      },
+      onCost({ estimatedUsdRange }) {
+        minimum = estimatedUsdRange?.min;
+        if (estimatedUsdRange) estimatedUsdRange.min = -2;
+      },
+    });
     const { measurement } = await fixture.readTerminalEvent();
+    expect(minimum).toBe(cost?.estimatedUsd);
+    expect(cost?.estimatedUsdRange?.min).toBe(minimum);
+    expect(measurement?.cost).toEqual(cost);
     expect(measurement?.usage?.total_tokens).toBe(input);
     expect(
       measurement?.usage?.cache_write_input_tokens_reported === false,

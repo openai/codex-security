@@ -1,8 +1,10 @@
+import type { CoverageDocument } from "../models";
 import { hash } from "node:crypto";
 import { posix, resolve } from "node:path";
 import { expectedCoverageMode } from "./completion-binding";
 import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { SealedContractError } from "../contract-values";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -11,10 +13,10 @@ import {
   legacyModelPaths,
   loadSealedContract,
   readThreatModelExport,
-  trackingReviewState,
+  draftReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
-import { scanContract } from "./scan-contract";
+import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
 
 type Row = Record<string, SQLOutputValue>;
 type ObjectValue = Record<string, unknown>;
@@ -30,12 +32,6 @@ async function readDocument(reader: Reader, name: string) {
   if (isRecord(value)) return { value, digest: hash("sha256", bytes) };
 }
 
-function paths(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((path) => typeof path === "string")
-  );
-}
-
 export function manifestBound(scan: Row, saved: ObjectValue) {
   const { target, scope } = saved;
   if (saved.id !== scan.id || !isRecord(target) || !isRecord(scope))
@@ -44,7 +40,7 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
   if (
     target.targetId !== expected.target.targetId ||
     target.displayName !== expected.target.displayName ||
-    !expected.target.allowedKinds.includes(target.kind as string)
+    !expected.target.allowedKinds.some((kind) => kind === target.kind)
   )
     return false;
   if (scan.mode === "diff") {
@@ -81,16 +77,14 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
       scope.excludePaths,
       expected.scope.requiredExcludePaths,
     ) ||
-    !paths(scope.includePaths)
+    !isPathList(scope.includePaths)
   )
     return false;
-  const parts = (path: string) =>
-    path.split("/").filter((part) => part && part !== ".");
-  const prefix = parts(String(scan.scope));
+  const prefix = registeredPathParts(String(scan.scope));
   return (
     !String(scan.scope).startsWith("/") &&
     scope.includePaths.every((path) => {
-      const names = parts(path);
+      const names = registeredPathParts(path);
       return (
         !path.startsWith("/") &&
         !names.includes("..") &&
@@ -119,18 +113,43 @@ export async function recoverableReport(scan: Row) {
   }
 }
 
-export function finalizedReview(scan: Row) {
-  if (scan.seal_manifest_digest === null) return;
+export function finalizedReview(scan: Row, digest = scan.seal_manifest_digest) {
+  if (digest === null) return;
   try {
     const state = parseJson(String(scan.finalized_review_json));
-    if (isRecord(state) && state.manifestDigest === scan.seal_manifest_digest)
-      return state;
+    if (isRecord(state) && state.manifestDigest === digest) return state;
   } catch {
     // Invalid or stale finalized state has no authority over sealed metadata.
   }
 }
 
-function deferredFields(state: unknown, count: unknown) {
+// The seal can reach disk just before the last database transaction fails.
+// Commit this update only once the caller has verified the sealed artifacts.
+export function verifiedReviewUpdate(scan: Row, digest: string) {
+  if (scan.finalized_review_json === null) return;
+  const saved = finalizedReview(scan, digest);
+  if (!saved)
+    throw new SealedContractError("The prepared Deep Scan manifest changed.");
+  if (!saved.pendingDraft) return;
+  delete saved.pendingDraft;
+  return saved;
+}
+
+// A surface can remain open without a deferred task. In that case no
+// task paths bound the unfinished review to a particular part of the tree.
+export function unlinkedFollowUp(coverage: CoverageDocument) {
+  const pending = new Set(
+    coverage.surfaces
+      .filter((row) => row.disposition === "needs_follow_up")
+      .map((row) => row.id),
+  );
+  if (!pending.size) return false;
+  for (const task of coverage.deferred)
+    for (const id of task.surfaceIds ?? []) pending.delete(id);
+  return pending.size > 0;
+}
+
+export function deferredFields(state: unknown, count: unknown) {
   const deferred = isRecord(state) && state.deferred;
   if (
     Array.isArray(deferred) &&
@@ -138,7 +157,7 @@ function deferredFields(state: unknown, count: unknown) {
       (entry) =>
         isRecord(entry) &&
         typeof entry.reason === "string" &&
-        (entry.paths === undefined || paths(entry.paths)),
+        (entry.paths === undefined || isPathList(entry.paths)),
     )
   )
     return {
@@ -193,9 +212,7 @@ async function coverageFields(
     coverage = file.value;
     if (includeDetails) deferred = deferredFields(file.value, undefined);
   } else {
-    coverage = trackingReviewState(
-      saved as Parameters<typeof trackingReviewState>[0],
-    );
+    coverage = draftReviewState(saved);
     if (includeDetails && scan.seal_manifest_digest)
       deferred = deferredFields(
         finalizedReview(scan) ?? saved.reviewState,
@@ -205,8 +222,8 @@ async function coverageFields(
   const { mode, includePaths, excludePaths, explicitExclusions } = coverage;
   if (
     typeof mode !== "string" ||
-    !paths(includePaths) ||
-    !paths(excludePaths) ||
+    !isPathList(includePaths) ||
+    !isPathList(excludePaths) ||
     !Array.isArray(explicitExclusions)
   )
     return;

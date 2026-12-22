@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
+import { prepareLoginConfig, readNativeCodexHomeConfig } from "../src/auth.js";
 import { scanRuntimeCodexConfig } from "../src/api.js";
 import {
   type JsonObject,
@@ -14,6 +15,8 @@ import {
   quoteTomlString,
   modelProviderConfigOverride,
   resolveCodexProfile,
+  parseCodexSettings,
+  readCodexAuthConfig,
   resolveCommandAuthConfig,
   scanPricingContext,
   scanModelConfiguration,
@@ -27,6 +30,7 @@ import {
 } from "../src/index.js";
 import {
   prepareCodexSecurityCredentialHome,
+  preserveCredentialHomeSettings,
   prepareOutputDir,
   requireSecureCredentialHome,
 } from "../src/runtime.js";
@@ -312,16 +316,45 @@ async function scanSandboxFixture() {
 }
 
 describe("Codex configuration", () => {
-  test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {
+  test("native rewrites preserve dates and all integer digits outside sign-in settings", async () => {
     const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
+    const original =
+      'cli_auth_credentials_store = "file"\n[unknown]\ndate = 2026-04-05\nsize = 9223372036854775807';
+    await writeFile(path, original);
+    expect(await readCodexAuthConfig(home)).toEqual({
+      cli_auth_credentials_store: "file",
+    });
+    await prepareLoginConfig(home, { forced_login_method: "chatgpt" });
+    const raw = await readNativeCodexHomeConfig({ CODEX_HOME: home });
+    expect(raw).toEqual({
+      ...parseCodexSettings(original),
+      forced_login_method: "chatgpt",
+    });
+    expect(raw["unknown"]).toMatchObject({
+      size: 9223372036854775807n,
+      date: expect.any(Date),
+    });
+    await writeFile(path, "chatgpt_base_url = 2026-04-05");
+    await expect(preserveCredentialHomeSettings(home, {})).rejects.toThrow(
+      /chatgpt_base_url/,
+    );
+    await writeFile(path, "forced_chatgpt_workspace_id = 9223372036854775807");
+    await expect(readCodexAuthConfig(home)).rejects.toThrow(/JSON-compatible/);
+  });
+
+  test("native sign-in settings respect overrides and require UTF-8 only at login", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
     expect(
       (await mergedCodexConfig({}, home))["cli_auth_credentials_store"],
     ).toBe("auto");
     await writeFile(
-      join(home, "config.toml"),
+      path,
       [
         'cli_auth_credentials_store = "file"',
         'forced_login_method = "chatgpt"',
+        'forced_chatgpt_workspace_id = "example"',
         'model = "ambient-model"',
       ].join("\n"),
     );
@@ -330,16 +363,19 @@ describe("Codex configuration", () => {
     expect(config).toMatchObject({
       cli_auth_credentials_store: "file",
       forced_login_method: "chatgpt",
+      forced_chatgpt_workspace_id: "example",
+      model: DEFAULT_CODEX_CONFIG["model"],
     });
-    expect(config["model"]).toBe(DEFAULT_CODEX_CONFIG["model"]);
-    expect(
-      (
-        await mergedCodexConfig(
-          { codexOverrides: { cli_auth_credentials_store: "keyring" } },
-          home,
-        )
-      )["cli_auth_credentials_store"],
-    ).toBe("keyring");
+    const codexOverrides = { cli_auth_credentials_store: "keyring" };
+    const overridden = await mergedCodexConfig({ codexOverrides }, home);
+    expect(overridden["cli_auth_credentials_store"]).toBe("keyring");
+
+    await writeFile(path, "\n# café", { encoding: "latin1", flag: "a" });
+    await expect(mergedCodexConfig({}, home, "login")).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    expect(await mergedCodexConfig({}, home, "scan")).toEqual(config);
   });
 
   test("anchors inherited file paths to the native profile and preserves explicit path origins", async () => {
@@ -549,6 +585,13 @@ ca-certificate = "~/certificates/ca.pem"
     const path = join(home, "review.config.toml");
     const load = () =>
       mergedCodexConfig({ codexOverrides: { profile: "review" } }, home);
+    await writeFile(path, 'model = "café"', "latin1");
+    await expect(load()).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    await writeFile(path, '\uFEFFmodel = "café"');
+    expect((await load())["model"]).toBe("café");
     await writeFile(path, "[invalid");
     await expect(load()).rejects.toThrow("Could not read Codex profile review");
     await writeFile(path, 'profile = "another"');

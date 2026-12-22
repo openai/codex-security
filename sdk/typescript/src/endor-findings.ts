@@ -1,11 +1,12 @@
 import {
   type ExternalImportTarget,
   validateEnrichedExternalEvidence,
-  validateExternalEvidence,
 } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { asRecord } from "./record.js";
 import {
+  locationLine,
+  normalizeScannerFindings,
   array,
   normalizeRecords,
   scannerJsonReader,
@@ -40,13 +41,6 @@ export function endorRepositoryUrls(
   return sarifRunRepositories(run, "Endor").map((ref) => ref.url);
 }
 
-function positiveCount(value: unknown): boolean {
-  return (
-    (typeof value === "number" || typeof value === "string") &&
-    Number(value) > 0
-  );
-}
-
 function endorListObjects(root: Record<string, unknown>): unknown[] {
   const list = record(root["list"], "Endor list");
   const response = record(list["response"] ?? {}, "Endor list response");
@@ -65,40 +59,47 @@ function endorListObjects(root: Record<string, unknown>): unknown[] {
       "The Endor list response has another page. Supply a complete export or an explicitly selected array.",
     );
   const values = array(list["objects"] ?? [], "Endor list.objects");
+  const { count } = record(
+    root["count_response"] ?? {},
+    "Endor count response",
+  );
+  for (const reported of [total, count]) {
+    const size = typeof reported === "string" ? Number(reported) : reported;
+    if (typeof size === "number" && size > values.length)
+      throw new Error(
+        `Endor list.objects contains fewer findings (${values.length}) than the summary reports (${size}). Supply a complete export or an explicitly selected array.`,
+      );
+  }
   if (values.length) return values;
 
   // Protobuf can omit an empty repeated field. Recognize only its known
   // pagination envelope; don't mistake an unrecognized payload for no matches.
   if (
-    positiveCount(total) ||
-    (list["objects"] == null &&
-      (Object.keys(list).some(
-        (key) => key !== "response" && key !== "objects",
-      ) ||
-        Object.keys(response).some(
-          (key) =>
-            !["next_page_token", "next_page_id"].includes(key) &&
-            !(key === "total_size" && (total === 0 || total === "0")),
-        )))
+    list["objects"] == null &&
+    (Object.keys(list).some((key) => key !== "response" && key !== "objects") ||
+      Object.keys(response).some(
+        (key) =>
+          !["next_page_token", "next_page_id"].includes(key) &&
+          !(key === "total_size" && (total === 0 || total === "0")),
+      ))
   )
     throw new Error("Expected Endor list.objects in the finding export.");
 
-  const { count } = record(
-    root["count_response"] ?? {},
-    "Endor count response",
-  );
   const { groups } = record(
     root["group_response"] ?? {},
     "Endor group response",
   );
-  if (
-    positiveCount(count) ||
-    (groups != null && Object.keys(record(groups, "Endor groups")).length)
-  )
+  if (groups != null && Object.keys(record(groups, "Endor groups")).length)
     throw new Error(
       "The Endor report contains a summary without finding objects. Supply the complete finding export.",
     );
   return values;
+}
+
+function uniqueLocations(locations: { path: string; line: number | null }[]) {
+  return new Map(
+    locations.map((location) => [JSON.stringify(location), location]),
+  ).values();
 }
 
 /** Saved Endor Finding objects, an array, or an unmasked ListFindingsResponse. */
@@ -152,16 +153,7 @@ export function normalizeEndorObjects(
         );
         const path = relativePath(location["relative_path"]);
         if (path === null) return [];
-        const line = location["start_line"];
-        return [
-          {
-            path,
-            line:
-              typeof line === "number" && Number.isSafeInteger(line) && line > 0
-                ? line
-                : null,
-          },
-        ];
+        return [{ path, line: locationLine(location["start_line"]) }];
       });
       const locations = [
         ...paths
@@ -169,9 +161,7 @@ export function normalizeEndorObjects(
             (path) => !codeLocations.some((location) => location.path === path),
           )
           .map((path) => ({ path })),
-        ...new Map(
-          codeLocations.map((location) => [JSON.stringify(location), location]),
-        ).values(),
+        ...uniqueLocations(codeLocations),
       ];
       const vulnerability = record(
         metadata["vulnerability"] ?? {},
@@ -270,7 +260,7 @@ export function normalizeEndorSarif(
     if (driver["name"] !== "endorctl")
       throw new Error("Expected the endorctl SARIF producer.");
   });
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ result: value, context }) => {
       const result = record(value, "Endor result");
@@ -311,38 +301,23 @@ export function normalizeEndorSarif(
         const line = hasCodeLocations
           ? record(physical["region"] ?? {}, "Endor region")["startLine"]
           : null;
-        return [
-          {
-            path,
-            line:
-              typeof line === "number" && Number.isSafeInteger(line) && line > 0
-                ? line
-                : null,
-          },
-        ];
+        return [{ path, line: locationLine(line) }];
       });
-      return validateExternalEvidence(
-        {
-          title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
-          url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
-          description: [
-            text(message["markdown"]) ?? text(message["text"]),
-            text(full["text"]),
-            text(help["markdown"]) ?? text(help["text"]),
-          ]
-            .filter(Boolean)
-            .join("\n\n"),
-          // Diagnostic level and CVSS are not Endor's finding severity. Keep both as source evidence.
-          severity: "unknown",
-          locations: [
-            ...new Map(
-              locations.map((location) => [JSON.stringify(location), location]),
-            ).values(),
-          ],
-          source_data: sourceData(),
-        },
-        target,
-      );
+      return {
+        title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
+        url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
+        description: [
+          text(message["markdown"]) ?? text(message["text"]),
+          text(full["text"]),
+          text(help["markdown"]) ?? text(help["text"]),
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        // Diagnostic level and CVSS are not Endor's finding severity. Keep both as source evidence.
+        severity: "unknown",
+        locations: [...uniqueLocations(locations)],
+        source_data: sourceData(),
+      };
     },
     ({ result }) =>
       requiredText(

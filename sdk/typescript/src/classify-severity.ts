@@ -18,7 +18,7 @@ import {
   severityDecisionSchema as decisionSchema,
   severityReviewInstructions,
   parseSeverityDecision,
-  matchesDisposition,
+  isRubricDecision,
   reviewSeverity,
   classificationRunsSchema,
   reviewRunsOption,
@@ -52,24 +52,14 @@ export interface ClassifySeverityOptions extends Pick<
   codex?: ReadOnlyCodexOptions["codex"];
 }
 
-export interface SeverityAssessment extends z.infer<typeof decisionSchema> {
-  occurrenceId: string | null;
-  inputSha256: string;
-  source: "existing-severity" | "rubric";
-}
-
-export interface SeverityClassification {
-  schemaVersion: 1;
-  assessedAt: string;
-  /** Absent on legacy results whose review count was not recorded. */
-  classificationRuns?: number;
-  /** SHA-256 of the exact policy text, or the ordered document digest for collections and legacy results. */
-  rubricSha256: string | null;
-  /** Revision of the bundled or remote rubric. Unversioned file inputs and legacy results omit it. */
-  rubricRevision?: number;
-  knowledgeBaseSha256: string | null;
+export interface SeverityClassification extends z.infer<
+  typeof severityClassificationSchema
+> {
   assessments: SeverityAssessment[];
 }
+export interface SeverityAssessment extends z.infer<
+  typeof severityAssessmentSchema
+> {}
 
 /** @internal Document collections retain their original checkpoint key. */
 export type SeverityClassificationBinding = Omit<
@@ -89,27 +79,24 @@ export interface SeverityClassificationCheckpoint {
   ): Promise<void>;
 }
 
-const textSchema = z
-  .string()
-  .min(1)
-  .refine((value) => value.trim().length > 0);
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
-/** @internal */
+const severityAssessmentSchema = decisionSchema.extend({
+  occurrenceId: decisionSchema.shape.findingId.nullable(),
+  inputSha256: digestSchema,
+  source: z.enum(["existing-severity", "rubric"]),
+});
 export const severityClassificationSchema = z.strictObject({
   schemaVersion: z.literal(1),
-  assessedAt: z.string().datetime(),
+  assessedAt: z.iso.datetime(),
+  /** Absent on legacy results whose review count was not recorded. */
   classificationRuns: classificationRunsSchema.optional(),
+  /** SHA-256 of the exact policy text, or the ordered document digest for collections and legacy results. */
   rubricSha256: digestSchema.nullable(),
-  rubricRevision: z.number().int().positive().optional(),
+  /** Unversioned file inputs and legacy results omit the rubric revision. */
+  rubricRevision: z.int().positive().optional(),
   knowledgeBaseSha256: digestSchema.nullable(),
-  assessments: z.array(
-    decisionSchema.extend({
-      occurrenceId: textSchema.nullable(),
-      inputSha256: digestSchema,
-      source: z.enum(["existing-severity", "rubric"]),
-    }),
-  ),
-}) satisfies z.ZodType<SeverityClassification>;
+  assessments: z.array(severityAssessmentSchema),
+});
 
 /** Classify each supplied report independently, without scanning or writing findings. */
 export async function classifySeverity(
@@ -121,7 +108,7 @@ export async function classifySeverity(
 
 /** @internal */
 export async function classifySeverityInternal(
-  findings: readonly SeverityClassificationFinding[],
+  input: readonly SeverityClassificationFinding[],
   options: ClassifySeverityOptions = {},
   surface: "sdk" | "cli" = "sdk",
   checkpoint?: SeverityClassificationCheckpoint,
@@ -129,6 +116,8 @@ export async function classifySeverityInternal(
 ): Promise<SeverityClassification> {
   options.signal?.throwIfAborted();
   const classificationRuns = reviewRunsOption.parse(options.classificationRuns);
+  // Keep each prompt, digest and checkpoint bound to the same caller evidence.
+  const findings = structuredClone(input);
   const ids = new Set<string>();
   for (const finding of findings) {
     if (!finding.findingId?.trim() || ids.has(finding.findingId)) {
@@ -248,10 +237,11 @@ export function validateSeverityClassification(
       assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
       assessment.inputSha256 !== workflowDigest(finding) ||
       (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
-      !matchesDisposition(assessment, assessment.source) ||
-      (assessment.source === "existing-severity" &&
-        (assessment.decision !== "assessed" ||
-          assessment.level !== finding.severity?.level))
+      (assessment.source === "rubric"
+        ? !isRubricDecision(assessment)
+        : assessment.decision !== "assessed" ||
+          assessment.level === null ||
+          assessment.level !== finding.severity?.level)
     ) {
       throw new CodexSecurityError(
         "Severity assessment does not match the supplied findings. Classify the findings again.",

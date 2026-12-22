@@ -7,24 +7,26 @@ import {
   findingsWithinScope,
   isDuplicateUnidentifiedFinding,
   validateFindingSemantics,
-  type ScanDraftInput,
 } from "../artifact-scan-draft";
+import type { FindingCodeEvidence } from "../models";
 import type { FinalizationOptions } from "../scan-finalization";
 import {
   deriveFindingIdentity,
-  hasRequiredFindingText,
   portableRelativePath,
   safeRelativePath,
   SealedContractError,
 } from "../contract-values";
-import { normalizePersistedFindingDetails } from "../finding-normalization";
-import type { Finding, FindingsDocument, ScanManifest } from "../models";
+import { nonblank, snippets } from "../finding-evidence";
+import {
+  normalizePersistedFindingDetails,
+  recoverChangeConditions,
+} from "../finding-normalization";
+import type { Finding, FindingsDocument, ScanScope } from "../models";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { defaultPluginRoot } from "../helpers/helper-files";
 import { validateFindingRows } from "../sealed-contract";
 import { validateParsedJson } from "../validate-json";
-import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
 const slug = /^[a-z0-9][a-z0-9._/-]*$/u;
@@ -47,8 +49,7 @@ function normalize(row: Fields) {
   ] as const) {
     if (key === "instance" && !(key in owner)) continue;
     const raw = owner[key];
-    if (typeof raw !== "string" || !hasRequiredFindingText(raw))
-      throw new Error(key + ": expected a non-empty string");
+    if (!nonblank(raw)) throw new Error(key + ": expected a non-empty string");
     if (slug.test(raw)) continue;
     const value = raw
       .toLowerCase()
@@ -59,28 +60,18 @@ function normalize(row: Fields) {
     owner[key] = value;
     changed.push(label);
   }
-  if (isRecord(row.severity)) {
-    const changes = row.severity.changeConditions;
-    if (
-      Array.isArray(changes) &&
-      changes.length &&
-      changes.every(hasRequiredFindingText)
-    ) {
-      row.severity.changeConditions = changes.map(stripScanText).join(" ");
-      changed.push("severity change conditions");
-    }
-  }
+  if (recoverChangeConditions(row)) changed.push("severity change conditions");
   return changed;
 }
 
 function salvageEvidence(
   row: Fields,
-  valid: ValidateFunction,
+  valid: ValidateFunction<FindingCodeEvidence>,
   warnings: string[],
 ) {
   if (!("codeEvidence" in row)) return;
   const evidence = row.codeEvidence;
-  const entries = new Map<string, Fields | null>();
+  const entries = new Map<string, FindingCodeEvidence | null>();
   if (!Array.isArray(evidence))
     warnings.push("Skipped malformed codeEvidence: expected an array.");
   else
@@ -89,12 +80,12 @@ function salvageEvidence(
         if (
           !isRecord(item) ||
           !valid(item) ||
-          !hasRequiredFindingText(item.code) ||
+          !nonblank(item.code) ||
           typeof item.id !== "string"
         )
           throw new Error("Invalid evidence row");
         validateParsedJson(item, "codeEvidence");
-        safeRelativePath(item.path as string, "evidence path");
+        safeRelativePath(item.path, "evidence path");
         if (entries.has(item.id)) {
           // Conflicting excerpts cannot both support the same evidence reference.
           if (!isDeepStrictEqual(entries.get(item.id), item))
@@ -104,11 +95,7 @@ function salvageEvidence(
         entries.set(item.id, item);
       } catch (error) {
         warnings.push(
-          "Skipped malformed codeEvidence: row " +
-            (i + 1) +
-            ": " +
-            (error as Error).message +
-            ".",
+          `Skipped malformed codeEvidence: row ${i + 1}: ${(error as Error).message}.`,
         );
       }
     }
@@ -119,31 +106,27 @@ function salvageEvidence(
 }
 
 function evidenceStrength(row: Fields) {
-  const ids = new Set<string>(),
-    codes = new Set<string>();
+  const ids = new Set<string>();
+  const codes = new Set<string>();
   let count = 0;
-  function accept(item: unknown, embedded: boolean) {
-    if (
-      !isRecord(item) ||
-      !hasRequiredFindingText(item.code) ||
-      (embedded && codes.has(item.code))
-    )
-      return;
-    if (hasRequiredFindingText(item.id)) {
-      if (ids.has(item.id)) return;
-      ids.add(item.id);
-    }
-    codes.add(item.code);
-    count++;
-  }
+  // Top-level rows may reuse code under distinct IDs. Inline excerpts only
+  // add strength when they supply previously unseen code.
   for (const section of [row, row.rootCause, row.root_cause]) {
     if (!isRecord(section)) continue;
-    for (const key of ["codeEvidence", "code_evidence"]) {
-      const rows = section[key];
-      if (Array.isArray(rows))
-        for (const item of rows) accept(item, section !== row);
+    for (const item of snippets(section)) {
+      if (section !== row && codes.has(item.code)) continue;
+      if (nonblank(item.id)) {
+        if (ids.has(item.id)) continue;
+        ids.add(item.id);
+      }
+      codes.add(item.code);
+      count++;
     }
-    if (section !== row) accept({ code: section.code }, true);
+    const inline = section !== row && section.code;
+    if (nonblank(inline) && !codes.has(inline)) {
+      codes.add(inline);
+      count++;
+    }
   }
   return count;
 }
@@ -177,7 +160,7 @@ function retainHistory(winner: Finding, loser: Finding) {
 // Stopped scans can retain independently valid findings. New completed scans
 // must instead repair every invalid record before crossing the seal boundary.
 export async function recoverUnsealedFindings(
-  scan: ScanManifest["scan"],
+  scan: Parameters<typeof validateFindingRows>[0] & { scope: ScanScope },
   findings: FindingsDocument,
   dir: string,
   warnings: string[],
@@ -201,13 +184,15 @@ export async function recoverUnsealedFindings(
   );
   const ajv = new Ajv2020({ strict: false });
   ajv.addSchema(schema, "findings");
-  function validator(path: string) {
-    const rule = ajv.getSchema("findings#/properties/findings/items" + path);
+  function validator<T>(path: string) {
+    const rule = ajv.getSchema<T>("findings#/properties/findings/items" + path);
     if (!rule) throw new SealedContractError("Missing finding schema: " + path);
     return rule;
   }
   const valid = validator("");
-  const evidence = validator("/properties/codeEvidence/items");
+  const evidence = validator<FindingCodeEvidence>(
+    "/properties/codeEvidence/items",
+  );
   const optional = ["writeup", "remediationTests", "preventiveControls"].map(
     (field) => [field, validator("/properties/" + field)] as const,
   );
@@ -263,8 +248,7 @@ export async function recoverUnsealedFindings(
         validateParsedJson(row, "finding");
         if (!valid(row)) throw new Error(ajv.errorsText(valid.errors));
         validateFindingRows(scan, [value], "tracking");
-        if (beforeReconciliation)
-          validateFindingSemantics([row] as ScanDraftInput["findings"]);
+        if (beforeReconciliation) validateFindingSemantics([value]);
         if (derive) delete row.identity;
         if (changed.length)
           notes.push(
@@ -280,7 +264,10 @@ export async function recoverUnsealedFindings(
       // Check each valid row before a duplicate can become retained history.
       if (
         diff &&
-        !findingsWithinScope([value], diff, [], scan.scope.excludePaths).length
+        !findingsWithinScope([value], {
+          includePaths: diff,
+          excludePaths: scan.scope.excludePaths,
+        }).length
       )
         throw new SealedContractError(
           "The stopped scan contains findings outside the registered diff.",

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import { rename, symlink } from "node:fs/promises";
 import { join } from "node:path";
+import { StatementSync } from "node:sqlite";
 import { test } from "node:test";
+import { importSource } from "./import-module.ts";
 import {
   createDeepScan,
   writePrivateFile,
@@ -66,6 +68,67 @@ test(
       VALUES ('attempt','b','generated',1,'unversioned','changes.patch',?,?,?)`,
     ).run("sha256:" + hash("sha256", patch), time, time);
 
+    // Equal timestamps are resolved by insertion order, independently of
+    // how many locations belong to this occurrence.
+    db.prepare(
+      `INSERT INTO finding_remediation_attempts
+      (request_id,occurrence_id,state,version,base_revision,created_at,updated_at)
+      VALUES ('older','a','failed',1,'unversioned',?,?), ('newest','a','generated',1,'unversioned',?,?)`,
+    ).run(time, time, time, time);
+    for (let n = 1; n <= 10; n++) {
+      db.prepare(
+        "INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,role,sort_order) VALUES('a','fixture.py',?,?,?,?)",
+      ).run(n + 1, n + 1, n === 10 ? "root_control" : "sink", n);
+    }
+    const { findingsPage } = await command("list-findings", { scanId });
+    const [first, empty, last] = findingsPage.findings;
+    assert.equal(first.triage.note, "Before\0After");
+    assert.equal(first.remediationState.requestId, "attempt");
+    assert.deepEqual(empty.locations, []);
+    assert.deepEqual(empty.remediationState, { state: "idle" });
+    assert.deepEqual(
+      last.locations.map((site: { startLine: number }) => site.startLine),
+      [11, 1, 2, 3, 4, 5, 6, 7],
+    );
+    assert.equal(last.remediationState.requestId, "newest");
+    await t.test(
+      "the number of detail reads is independent of page size",
+      async (t) => {
+        const { renderFindings } = await importSource(
+          "src/workbench/finding-result.ts",
+        );
+        const rows = db
+          .prepare(
+            "SELECT * FROM finding_occurrences WHERE scan_id=? ORDER BY id",
+          )
+          .all(scanId);
+        const reads = [
+          t.mock.method(StatementSync.prototype, "all"),
+          t.mock.method(StatementSync.prototype, "get"),
+        ];
+        const count = () =>
+          reads.reduce((n, read) => n + read.mock.callCount(), 0);
+        function render(length: number) {
+          const before = count();
+          assert.equal(
+            renderFindings(db, scanId, rows.slice(0, length))?.length,
+            length,
+          );
+          return count() - before;
+        }
+        const one = render(1);
+        assert.ok(one > 0);
+        assert.equal(render(3), one);
+      },
+    );
+    assert.deepEqual(
+      (await command("list-findings", { scanId, limit: 1, offset: 2 }))
+        .findingsPage.findings,
+      [last],
+    );
+    db.exec(
+      "DELETE FROM finding_remediation_attempts WHERE occurrence_id='a'; DELETE FROM finding_locations WHERE occurrence_id='a' AND sort_order > 0",
+    );
     type Filters = Record<string, string | number>;
     async function compare(filters: Filters, ids: string[]) {
       const fields = { scanId: scanId.slice(0, 12).toUpperCase(), ...filters };
@@ -119,17 +182,39 @@ test(
       assert.equal(finding.remediationState.patchStats, null);
     });
 
+    async function checkUnavailableSource() {
+      const { scan } = await command("get-scan", { scanId });
+      assert.equal(scan.remediationAvailable, false);
+      const [finding] = scan.findings;
+      assert.equal(finding.occurrenceId, "b");
+      assert.equal(finding.locations[0].absolutePath, undefined);
+      assert.equal(finding.sourceExcerpt, undefined);
+    }
+
+    await t.test(
+      "a noncanonical legacy path hides only live source",
+      async (t) => {
+        const setPath = db.prepare("UPDATE scans SET target_path=? WHERE id=?");
+        setPath.run(targetPath + "/./", scanId);
+        t.after(() => {
+          setPath.run(targetPath, scanId);
+        });
+        await checkUnavailableSource();
+        await command("set-finding-triage", {
+          occurrenceId: "b",
+          status: "closed",
+          closeReason: "already_fixed",
+        });
+        await compare({ status: "closed" }, ["b"]);
+      },
+    );
+
     await t.test(
       "an inaccessible checkout keeps findings readable",
       async () => {
         await rename(targetPath, targetPath + "-moved");
         await symlink(targetPath, targetPath);
-        const { scan } = await command("get-scan", { scanId });
-        assert.equal(scan.remediationAvailable, false);
-        const [finding] = scan.findings;
-        assert.equal(finding.occurrenceId, "b");
-        assert.equal(finding.locations[0].absolutePath, undefined);
-        assert.equal(finding.sourceExcerpt, undefined);
+        await checkUnavailableSource();
         await command("set-finding-triage", {
           occurrenceId: "b",
           status: "open",

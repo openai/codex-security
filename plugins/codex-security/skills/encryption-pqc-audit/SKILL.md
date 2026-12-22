@@ -7,6 +7,8 @@ description: Audit a repository or selected paths for encryption vulnerabilities
 
 Choose the [workflow](references/codex-security-integration.md) before reading the target. Ask for scope only if missing.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 - **Existing scan or assignment.** Continue the registered scan under its existing contract. Workers return assigned work to the parent. Never start a nested scan.
 - **New audit.** Follow [Standard scan](../security-scan/SKILL.md) once for the exact scope. The workbench accepts a repository or one directory. For individual files, follow the [scoping guidance](references/codex-security-integration.md#repository-audits). Focus the baseline, worker assignments and native findings on encryption, keys and credential protection unless the user requests a broader review.
 - **Saved evidence, planning or a narrow question.** Answer directly without starting a scan. Respect explicit requests to avoid scanning or saving results.

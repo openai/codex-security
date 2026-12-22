@@ -18,6 +18,7 @@ import {
   createProviderProfile,
   nativePermissionPreflight,
   nativeProfileClient,
+  privateReplayOverrides,
   providerPreflightCommand,
   restoreProviderProfile,
 } from "../src/provider-profile.js";
@@ -50,6 +51,21 @@ const config = {
   model_provider: "synthetic.gateway",
   model_providers: { "synthetic.gateway": provider },
 };
+
+test("private replay retains omitted nested settings and explicit resets", () => {
+  const omitted = ["lookup"];
+  const selected = {
+    tools: { disabled: omitted, enabled: true },
+    model: null,
+  };
+  const saved = { tools: { enabled: false }, model: "previous" };
+  const overrides = privateReplayOverrides(selected, saved);
+  omitted.push("another");
+  expect(overrides).toEqual({
+    tools: { disabled: ["lookup"] },
+    model: null,
+  });
+});
 
 const startupProvider = {
   ...provider,
@@ -176,6 +192,9 @@ test.each([false, true])(
       if (process.platform !== "win32")
         expect((await stat(profile.path)).mode & 0o777).toBe(0o600);
     }
+    const data = replay ? '{"model":"café"}' : 'model = "café"';
+    await writeFile(profiles[0]!.path, data, "latin1");
+    await expect(restore(0)).rejects.toThrow("UTF-8");
     await profiles[0]!.cleanup();
     expect(await restore(1)).toEqual(restored[1]);
     await expect(

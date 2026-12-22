@@ -3,7 +3,8 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
-import { isLinearIssueIdentifier, linearIssueReference } from "./linear.js";
+import { isLinearIssueIdentifier } from "./linear.js";
+import { linearIssueReferenceFromUrl } from "./publication-events.js";
 import type { PreparedScanPublication } from "./publication.js";
 import type { PublishedScanIssue } from "./publish.js";
 import {
@@ -104,9 +105,14 @@ async function findingIssues(
       })),
     }),
   );
+  const destination = result["destination"];
   const receipts = publicationRecordsSchema.safeParse(result["receipts"]);
   if (
-    !matchesPublication(result, publication) ||
+    result["scanId"] !== publication.scanId ||
+    !isRecord(destination) ||
+    destination["type"] !== publication.destination.type ||
+    destination["teamId"] !== publication.destination.teamId ||
+    destination["projectId"] !== publication.destination.projectId ||
     result["findingCount"] !== publication.issues.length ||
     !receipts.success ||
     (issues && receipts.data.length !== issues.length)
@@ -132,8 +138,9 @@ async function findingIssues(
     if (receipt.occurrenceId !== item.occurrenceId)
       throw invalidPublicationRecords();
     if (issues) {
-      const expected = issues[index]!;
+      const expected = issues[index];
       if (
+        !expected ||
         item.receipt ||
         receipt.findingId !== expected.findingId ||
         receipt.occurrenceId !== expected.occurrenceId ||
@@ -152,44 +159,24 @@ async function findingIssues(
   return ordered;
 }
 
-function validIssueIdentity({ issueIdentifier, url }: StoredIssue): boolean {
-  if (!isLinearIssueIdentifier(issueIdentifier)) return false;
-  if (url === undefined) return true;
-  const link = URL.parse(url);
-  if (!link || link.username || link.password || !/^https?:\/\//iu.test(url))
-    return false;
-  // The CLI accepts app subdomains. Parse the issue path with the same
-  // rules as a direct Linear link without changing the stored URL.
-  if (link.hostname.endsWith(".linear.app")) link.hostname = "linear.app";
-  try {
-    return linearIssueReference(link.href).id === issueIdentifier;
-  } catch {
-    return false;
-  }
-}
-
-function publishedIssue(issue: StoredIssue): PublishedScanIssue {
-  if (!validIssueIdentity(issue)) throw invalidPublicationRecords();
+function publishedIssue({
+  findingId,
+  occurrenceId,
+  issueIdentifier,
+  url,
+}: StoredIssue): PublishedScanIssue {
+  if (
+    !isLinearIssueIdentifier(issueIdentifier) ||
+    (url !== undefined &&
+      linearIssueReferenceFromUrl(url)?.id !== issueIdentifier)
+  )
+    throw invalidPublicationRecords();
   return {
-    findingId: issue.findingId,
-    occurrenceId: issue.occurrenceId,
-    issueIdentifier: issue.issueIdentifier,
-    ...(issue.url === undefined ? {} : { url: issue.url }),
+    findingId,
+    occurrenceId,
+    issueIdentifier,
+    ...(url === undefined ? {} : { url }),
   };
-}
-
-function matchesPublication(
-  result: Record<string, unknown>,
-  publication: PreparedScanPublication,
-): boolean {
-  const destination = result["destination"];
-  return (
-    result["scanId"] === publication.scanId &&
-    isRecord(destination) &&
-    destination["type"] === publication.destination.type &&
-    destination["teamId"] === publication.destination.teamId &&
-    destination["projectId"] === publication.destination.projectId
-  );
 }
 
 const publicationRecordsSchema = z

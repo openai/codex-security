@@ -2,7 +2,7 @@ import { which } from '@actions/io';
 import fs from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
-import { runProcess, safeLogLines } from './process.ts';
+import { runProcess, safeLogLines, type ProcessOptions } from './process.ts';
 import { cleanupRuntime, MARKER, ROOT_PREFIX } from './runtime-cleanup.ts';
 export { cleanupRuntime } from './runtime-cleanup.ts';
 import runtimeManifest from '../runtime/package.json' with { type: 'json' };
@@ -34,14 +34,13 @@ export function scanCredentials(provider: ScanCredentials['provider'], source: N
   return {provider, environment};
 }
 
-export interface RuntimeOptions {
+export interface RuntimeOptions extends Pick<ProcessOptions, 'log'> {
   actionRoot: string;
   tempRoot: string;
   repository: string;
   provider: ScanCredentials['provider'];
   model: string;
   useRunnerNpmConfig?: boolean;
-  log?: (line: string) => void;
 }
 export interface Runtime {
   nodePath: string;
@@ -143,12 +142,9 @@ export async function resolveNpm(runnerPath = captureRunnerPath()): Promise<stri
 const SANDBOX_UNAVAILABLE_EXIT = 75;
 export class SandboxUnavailableError extends Error {}
 
-export async function ensureSandbox(options: {
-  cwd: string;
-  env: NodeJS.ProcessEnv;
+export async function ensureSandbox(options: Pick<ProcessOptions, 'cwd' | 'env' | 'log'> & {
   runnerEnvironment?: string;
   imageOS?: string;
-  log?: (line: string) => void;
 }, probe: () => Promise<void>, execute = runProcess): Promise<void> {
   let initialError: SandboxUnavailableError;
   try { await probe(); return; }
@@ -255,7 +251,7 @@ export async function prepareLegacyCli(cliPackage: string, repository: string,
 
 export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Codex Security Action currently supports Linux x64 runners only.');
-  if (Number(process.versions.node.split('.')[0]) !== 24) throw new Error('Codex Security Action requires the Node 24 GitHub Actions runtime.');
+  if (!process.versions.node.startsWith('24.')) throw new Error('Codex Security Action requires the Node 24 GitHub Actions runtime.');
   if (!isAbsolute(options.actionRoot) || !isAbsolute(options.tempRoot)) throw new Error('Action and temporary roots must be absolute.');
   const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), options.repository);
   const runnerTrackingId = process.env.RUNNER_TRACKING_ID;
@@ -270,7 +266,9 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
   const home = join(root, 'home');
   const codexHome = join(root, 'codex-home');
   const stateDirectory = join(root, 'state');
-  const paths = { root, home, codexHome, stateDirectory, runnerPath, runnerTrackingId, runnerLibraryPath };
+  const paths = { root, home, codexHome, stateDirectory, runnerPath,
+    ...(runnerTrackingId !== undefined && {runnerTrackingId}),
+    ...(runnerLibraryPath !== undefined && {runnerLibraryPath}) };
   try {
     for (const dir of [home, codexHome, stateDirectory, join(root, 'tmp'), join(root, 'bin'), join(root, 'install')]) await mkdir(dir, { mode: 0o700 });
     if (runnerTrackingId === undefined) await symlink(nodePath, join(root, 'bin', 'node'));
@@ -291,8 +289,9 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const args = ['ci', '--ignore-scripts', '--include=optional', '--no-audit', '--no-fund', '--loglevel=error',
       `--userconfig=${userConfig ?? '/dev/null'}`, `--globalconfig=${globalConfig}`, `--cache=${join(root, 'npm-cache')}`];
     if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const diagnostics = options.log ? {log: options.log} : {};
     const install = await runProcess(npmPath, args, {
-      cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, log: options.log,
+      cwd: destination, env: {...env, NODE_EXTRA_CA_CERTS: caCerts}, timeoutMs: 10 * 60 * 1000, ...diagnostics,
     });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       // npm can write lockfile diagnostics to stdout.
@@ -304,8 +303,10 @@ export async function setupRuntime(options: RuntimeOptions): Promise<Runtime> {
     const legacyPython = await prepareLegacyCli(cliPackage, options.repository, paths, env);
     // parseInputs supplies the OpenAI default. The CLI reports missing external-provider models.
     if (options.model) {
+      const {RUNNER_ENVIRONMENT: runnerEnvironment, ImageOS: imageOS} = process.env;
       // Codex excludes executables under its working directory during sandbox startup.
-      await ensureSandbox({cwd: root, env, runnerEnvironment: process.env.RUNNER_ENVIRONMENT, imageOS: process.env.ImageOS, log: options.log},
+      await ensureSandbox({cwd: root, env, ...diagnostics,
+        ...(runnerEnvironment !== undefined && {runnerEnvironment}), ...(imageOS !== undefined && {imageOS})},
         () => checkSandbox(nodePath, cliPath, options, {...env, CODEX_HOME: join(root, 'probe-home')}));
       try { options.log?.('Codex sandbox probe succeeded without model calls.'); }
       catch { /* Optional progress must not interrupt runtime preparation. */ }

@@ -17,7 +17,7 @@ COPY plugins/codex-security/mcp-app/package.json plugins/codex-security/mcp-app/
 RUN npm install --global --no-audit --no-fund corepack@0.36.0 \
     && corepack enable \
     && corepack prepare "$(node --print 'require("/build/package.json").packageManager')" --activate \
-    && pnpm install --frozen-lockfile \
+    && pnpm install --frozen-lockfile --ignore-scripts \
     && pnpm --dir /build/plugins/codex-security/mcp-app install --frozen-lockfile
 
 COPY sdk/typescript/ ./

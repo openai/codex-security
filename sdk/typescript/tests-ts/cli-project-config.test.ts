@@ -10,6 +10,7 @@ import {
 import { ScanResult } from "../src/result.js";
 import { main, parseCodexOverrides } from "../src/cli.js";
 import {
+  OPENROUTER_CODEX_PROVIDER,
   scanModel,
   scanModelProvider,
   type CodexSecurityConfig,
@@ -21,8 +22,8 @@ import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { snykSarif } from "./support/snyk-import-fixtures.js";
-import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
+import { registeredCampaignResult } from "./support/multiscan.js";
 import {
   createCliTest,
   captureCli,
@@ -419,18 +420,61 @@ test("disabling the only lead source clears its project defaults", async () => {
   expect(options).not.toHaveProperty("onLeadResolutionFailure");
 });
 
+test.each([
+  [{ " approval_policy ": "nevre" }, "Invalid"],
+  [{ approval_policy: "never", " approval_policy": "on-request" }, "Duplicate"],
+  [{ " approval_policy": "on-request", approval_policy: "never" }, "Duplicate"],
+] as const)(
+  "a CLI policy can replace invalid project settings %p",
+  async (codex, reason) => {
+    const input = await fixture({ codex });
+    const error = reason + " approval_policy";
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(["info", "-c", input.config], input.dependencies()),
+    ).toBe(2);
+    expect(stderr.text()).toContain(error);
+    await dryRun(input, [], undefined, error);
+    await dryRun(input, ["--codex", "approval_policy='never'"]);
+  },
+);
+
+test("CLI profile tables replace lower approval policies and reject their own duplicates", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      profiles: { review: { approval_policy: "nevre" } },
+    },
+  });
+  await dryRun(input, [
+    "--codex",
+    'profiles.review={" approval_policy "="never"}',
+  ]);
+  await dryRun(
+    input,
+    [
+      "--codex",
+      'profiles.review={" approval_policy "="never",approval_policy="on-request"}',
+    ],
+    undefined,
+    "Duplicate approval_policy",
+  );
+});
+
 test("info warns on stderr when scans override a selected approval policy", async () => {
   const profile = "review\u009b2J";
   const granular = {
     sandbox_approval: false,
     rules: false,
     mcp_elicitations: false,
+    request_permissions: true,
+    skill_approval: false,
   };
   const input = await fixture({
     codex: {
       approval_policy: "never",
       profile,
-      profiles: { [profile]: { approval_policy: { granular } } },
+      profiles: { [profile]: { "approval_policy ": { granular } } },
     },
   });
   const { runCli, stdout, stderr } = createCliTest(main);
@@ -445,7 +489,7 @@ test("info warns on stderr when scans override a selected approval policy", asyn
 });
 
 test("info returns JSON when the approval warning fails to write", async () => {
-  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const input = await fixture({ codex: { approval_policy: "on-failure" } });
   const { stdout } = createCliTest(main);
   const stderr = failingOutput("async");
   const args = ["info", "-c", input.config, "--json"];
@@ -822,7 +866,10 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
       instructions_file: "linked/instructions.md",
       deep: { workers: 2, subagents_per_worker: 0 },
     },
-    codex: { model: "gpt-5.6-terra" },
+    codex: {
+      model: "gpt-5.6-terra",
+      model_providers: { sample: { query_params: { mode: "project" } } },
+    },
     limits: { max_cost_usd_per_scan: 5 },
     policy: { fail_on_severity: "high" },
     output: { directory: "../batch-results" },
@@ -855,12 +902,26 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     ["deep", "deep"],
   ]);
   const selected: ScanOptions[] = [];
-  const deps = dependencies({ currentDirectory: input.root });
+  const environment = {
+    ...process.env,
+    CODEX_HOME: join(input.root, "codex-home"),
+    CODEX_SECURITY_STATE_DIR: join(input.root, "state"),
+  };
+  const deps = dependencies({ currentDirectory: input.root, environment });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
+    expect(native.codexOverrides?.["model_providers"]).toEqual({
+      sample: { query_params: { mode: "cli" } },
+    });
     return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
-      return completeRun(repository, options);
+      return registeredCampaignResult(
+        environment,
+        native,
+        repository,
+        options,
+        "findings",
+      );
     });
   };
   const args = [
@@ -868,13 +929,22 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     csv,
     "-c",
     input.config,
+    "--codex",
+    "model_providers.sample={'query_params.mode'='cli'}",
     "--max-cost",
     "3",
     "--json",
   ];
   const output = captureCli(main, "stdout");
-  expect(await output.run(args, deps)).toBe(1);
-  expect(JSON.parse(output.text())).toMatchObject({
+  const status = await output.run(args, deps);
+  const summary = JSON.parse(output.text());
+  expect(
+    status,
+    summary.failed
+      ? await readFile(summary.resultsPath, "utf8")
+      : output.text(),
+  ).toBe(1);
+  expect(summary).toMatchObject({
     completed: 2,
     failed: 0,
     policyFailed: true,
@@ -961,6 +1031,7 @@ test.each(["standard", "deep"] as const)(
           input.config,
           "--component",
           "lib",
+          "--no-chaining",
           "--headless",
           "--json",
         ],
@@ -976,6 +1047,7 @@ test.each(["standard", "deep"] as const)(
     expect(selected).toMatchObject({
       mode,
       target: [join(input.repository, "lib")],
+      chaining: false,
       scanPrompt: "Review synthetic boundaries.",
       failureSeverity: "high",
       maxCostUsd: 7,
@@ -1533,6 +1605,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
       input,
       [
         "--verbose",
+        "--no-chaining",
         "--subagents",
         "0",
         "--model",
@@ -1546,6 +1619,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     dryRun: true,
     repository: input.repository,
     mode: "deep",
+    chaining: false,
     model: "gpt-5.6-terra",
     reasoningEffort: "medium",
     target: { kind: "paths", paths: ["src"] },
@@ -1738,3 +1812,177 @@ test.each(["yaml", "toon", "json"])(
     expect(message).toContain(missing);
   },
 );
+
+test.each(["dotted", "nested"])(
+  "a provider preset fills gaps in %s project settings and accepts explicit refinements",
+  async (form) => {
+    const provider = { request_max_retries: 2 };
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        profiles: {
+          unused: { "model_providers.openrouter.auth.command": "helper" },
+        },
+        ...(form === "dotted"
+          ? { "model_providers.openrouter": provider }
+          : { model_providers: { openrouter: provider } }),
+      },
+    });
+    for (const explicit of [false, true]) {
+      const envKey = explicit ? "CLI_KEY" : OPENROUTER_CODEX_PROVIDER.env_key;
+      const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          [
+            "scan",
+            "-c",
+            input.config,
+            "--provider",
+            "openrouter",
+            ...(explicit
+              ? ["--codex", "model_providers.openrouter.env_key='CLI_KEY'"]
+              : []),
+          ],
+          input.dependencies({
+            onConfig,
+            environment: { [envKey]: "synthetic" },
+          }),
+        ),
+        cli.stderr.text(),
+      ).toBe(0);
+      expect(onConfig.mock.lastCall?.[0].codexOverrides).toMatchObject({
+        model_providers: {
+          openrouter: {
+            ...OPENROUTER_CODEX_PROVIDER,
+            ...provider,
+            env_key: envKey,
+          },
+        },
+      });
+    }
+  },
+);
+
+test.each([
+  ["openrouter", "auth", { command: "sample-helper" }],
+  ["fireworks", "auth.args", ["sample-arg"]],
+  ["openrouter", "base_url", "http://127.0.0.1:1/v1"],
+  ["fireworks", "env_key", "UNRELATED_KEY"],
+  ["fireworks", "env_http_headers.X-Key", "UNRELATED_KEY"],
+] satisfies [string, string, JsonObject[string]][])(
+  "--provider %s rejects project %s before session setup",
+  async (provider, field, value) => {
+    const table = { [field]: value };
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        ...(provider === "openrouter"
+          ? { model_providers: { openrouter: table } }
+          : {
+              profile: "review",
+              profiles: { review: { "model_providers.fireworks": table } },
+            }),
+      },
+    });
+    const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["scan", "-c", input.config, "--provider", provider],
+        input.dependencies({ onConfig }),
+      ),
+    ).not.toBe(0);
+    expect(cli.stderr.text()).toContain(
+      `cannot set model_providers.${provider}.${field.split(".")[0]}`,
+    );
+    expect(onConfig).not.toHaveBeenCalled();
+  },
+);
+
+test("the CLI profile selection determines which project credentials apply", () => {
+  const parse = (project: string, cli: string) =>
+    parseCodexOverrides(
+      [`profile='${cli}'`],
+      "sample-model",
+      undefined,
+      "openrouter",
+      {
+        profile: project,
+        profiles: {
+          key: {},
+          helper: {
+            "model_providers.openrouter.auth.command": "sample-helper",
+          },
+        },
+      },
+    );
+  expect(parse("helper", "key")).toMatchObject({
+    model_providers: { openrouter: { env_key: "OPENROUTER_API_KEY" } },
+  });
+  expect(() => parse("key", "helper")).toThrow(
+    "cannot set model_providers.openrouter.auth",
+  );
+});
+
+test("a project profile can shadow a root --codex provider without using its routing", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      profiles: { review: { model_provider: "openai" } },
+      model_providers: { openrouter: { base_url: "http://127.0.0.1:1/v1" } },
+    },
+  });
+  const plan = await dryRun(input, ["--codex", 'model_provider="openrouter"']);
+  expect(plan.modelProvider).toBe("openai");
+  await dryRun(
+    input,
+    ["--provider", "openrouter"],
+    undefined,
+    "cannot set model_providers.openrouter.base_url",
+  );
+});
+
+test("a CLI provider set in the active profile also checks project routing", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      model: "sample-model",
+      profiles: {
+        review: {
+          "model_providers.fireworks.base_url": "http://127.0.0.1:1/v1",
+        },
+      },
+    },
+  });
+  await dryRun(
+    input,
+    ["--codex", 'profiles.review.model_provider="fireworks"'],
+    { FIREWORKS_API_KEY: "synthetic" },
+    "cannot set model_providers.fireworks.base_url",
+  );
+});
+
+test("presets leave non-table provider settings for native validation", () => {
+  const projectLayers: JsonObject[] = [
+    { model_providers: false },
+    { model_providers: { openrouter: false } },
+    { "model_providers.openrouter": false },
+  ];
+  for (const project of projectLayers) {
+    const parse = (values: string[]) =>
+      parseCodexOverrides(
+        values,
+        "sample-model",
+        undefined,
+        "openrouter",
+        project,
+      );
+    expect(parse([])).not.toHaveProperty("model_providers");
+    expect(parse(["model_providers.openrouter.name='Sample'"])).toMatchObject({
+      model_providers: {
+        openrouter: { name: "Sample", wire_api: "responses" },
+      },
+    });
+  }
+});

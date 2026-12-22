@@ -2,11 +2,12 @@ import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
-import { findingsWithinScope } from "../artifact-scan-draft";
+import { recordSealedFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
 import {
+  bindFinalizationInputs,
   prepareScanFinalization,
   RecoverableContractError,
   writePreparedScanFinalization,
@@ -18,21 +19,35 @@ import {
   indexScan,
   publishedManifestDigest,
   readCompletionFile,
+  registeredFindings,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
   type CompletionScan,
+  type CompletionBinding,
 } from "./completion-binding";
 import { budgetDraft } from "./completion-budget";
+import {
+  budgetStopRecord,
+  budgetStopSources,
+  pendingBudgetStop,
+  committedBudgetStop,
+} from "./completion-stop";
 import { withScanCompletionLock } from "./completion-lock";
 import { captureSavedResults } from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
 import {
   captureParent,
   completionDocument,
+  matchesPendingDraft,
   readCompletionDraft,
+  verifyLegacySurfaceCount,
 } from "./completion-parent";
-import { targetWarning, targetWarnings } from "./completion-target";
+import {
+  findingSourceWarnings,
+  targetWarning,
+  targetWarnings,
+} from "./completion-target";
 import { requireDeepScanWorkersFinished } from "./deep-finish";
 import { timestamp } from "./deep-workers";
 import { canPreviewFindings } from "./finding-page";
@@ -47,7 +62,7 @@ import {
 import { failScanLocked } from "./scan-stop";
 import { collectScanUsage } from "./scan-usage";
 import { resolveScanId } from "./scan-thread";
-import { scanContract } from "./scan-contract";
+import { unlinkedFollowUp, verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
 import {
@@ -67,16 +82,7 @@ export function checkFindingScope(
       ? locations.filter((location) => typeof location?.path === "string")
       : [],
   }));
-  const scope = requestedFindingScope(scan);
-  const diff = "has" in scope;
-  const included = new Set(
-    findingsWithinScope(
-      findings,
-      diff ? scope : scope.includePaths,
-      diff ? undefined : scope.filePaths,
-      scanContract(scan).scope.requiredExcludePaths as string[],
-    ),
-  );
+  const included = new Set(registeredFindings(scan, findings));
   return {
     included: findings.map(
       (row) => row.locations.length > 0 && included.has(row),
@@ -127,7 +133,8 @@ function requireDiscovery(db: DatabaseSync, scan: CompletionScan) {
   if (scan.mode !== "deep") return;
   const run = db
     .prepare(
-      "SELECT status,terminal_reason,json_quote(manifest_path) AS path FROM deep_scan_runs WHERE scan_id=?",
+      `SELECT status,terminal_reason,json_quote(manifest_path) AS path,
+       terminal_reviewed_surface_count FROM deep_scan_runs WHERE scan_id=?`,
     )
     .get(scan.id);
   if (!run || run.status !== "succeeded" || run.path === "null")
@@ -191,7 +198,7 @@ async function measuredCost(
   return encodeScanCost(fields);
 }
 
-async function completeLocked(
+export async function completeLocked(
   db: DatabaseSync,
   state: string,
   command: CompletionCommand,
@@ -202,11 +209,26 @@ async function completeLocked(
     exhausted = command === "complete-budget-exhausted-scan";
   const scan = completionScan(db, id),
     dir = String(scan.scan_dir);
+  if (exhausted && committedBudgetStop(scan)) {
+    requireClaim(
+      scanOwner(db, id),
+      req.claimToken,
+      "Scan completion is owned by another continuation.",
+    );
+    return completionContext(
+      db,
+      id,
+      JSON.parse(String(scan.completion_warnings_json)),
+    );
+  }
   authorize(db, req);
   const completed = scan.status === "complete";
   const run = completed ? undefined : requireDiscovery(db, scan);
   const time = timestamp();
   const draft = readCompletionDraft(scan);
+  const pending = pendingBudgetStop(scan);
+  if (prepare && pending)
+    throw new Error("This scan already stopped at its cost limit.");
   const { bytes, manifest, versions } = draft;
   if (bytes && !manifest)
     throw new SealedContractError("scan-manifest.json: expected an object.");
@@ -214,6 +236,8 @@ async function completeLocked(
   if (manifest && !isRecord(body))
     throw new SealedContractError("manifest.scan: expected an object.");
   const sealed = isRecord(body) && manifestIsSealed(body);
+  if (run && !pending && !sealed && !matchesPendingDraft(scan, bytes))
+    throw new SealedContractError("The prepared Deep Scan draft changed.");
   if (completed) {
     verifyManifestBinding(scan, manifest);
     if (!sealed)
@@ -229,12 +253,14 @@ async function completeLocked(
   };
   let cost: string | null = null;
   const receipt = parseScanCost(req.costJson);
-  const budget = exhausted
-    ? budgetDraft(scan, run, receipt.cost, req.message, manifest)
-    : undefined;
-  if (budget) warn(budget.warning);
+  const budget =
+    exhausted && !pending
+      ? budgetDraft(scan, run, receipt.cost, req.message, manifest)
+      : undefined;
+  const stop = pending?.warning ?? budget?.warning;
+  if (stop) warn(stop);
   if (!completed) warn(await targetWarning(db, scan));
-  if (!budget && !completed && scan.recipe_json !== null) {
+  if (!stop && !completed && scan.recipe_json !== null) {
     const missing = [];
     if (!bytes) missing.push("scan-manifest.json");
     if (!versions.get("findings.json")) missing.push("findings.json");
@@ -245,11 +271,14 @@ async function completeLocked(
           ". Check that the scan agent can run shell commands and write to the scan directory before retrying.",
       );
   }
-  if (!manifest && !budget)
+  if (!manifest && !stop)
     throw new SealedContractError(
       "scan-manifest.json: expected a file inside the scan directory.",
     );
-  const binding = workbenchCompletionBinding(scan, time, manifest);
+  const binding: CompletionBinding = {
+    ...workbenchCompletionBinding(scan, time, pending?.manifest ?? manifest),
+    ...(stop && { status: "failed" }),
+  };
   const findingScope = completed ? undefined : requestedFindingScope(scan);
   const fresh = !!manifest && !completed && !sealed && scan.mode !== "deep";
   const workers = fresh ? savedWorkers(db, id) : [];
@@ -269,7 +298,8 @@ async function completeLocked(
       scanMode: String(scan.mode),
       findingScope,
     });
-  const draftDocuments = budget?.documents ?? captured?.documents;
+  const draftDocuments =
+    pending?.documents ?? budget?.documents ?? captured?.documents;
   const selected = draftDocuments?.[0].scan ?? body;
   if (!completed && isRecord(selected) && selected.complete === false)
     throw new RecoverableContractError(
@@ -293,6 +323,7 @@ async function completeLocked(
             completionBinding: binding,
             findingScope,
             recoverUnsealed: scan.mode !== "deep",
+            requireDependencyChainReview: !!scan.include_dependencies && !stop,
             allowMissingWriteups: true,
             draftDocuments,
           }
@@ -302,6 +333,7 @@ async function completeLocked(
     // A repairable finding error leaves discovery available for correction.
     if (
       !sealed &&
+      !pending &&
       scan.mode === "deep" &&
       error instanceof SealedContractError &&
       !(error instanceof RecoverableContractError)
@@ -324,16 +356,51 @@ async function completeLocked(
     for (const [name, digest] of budget.inputDigests)
       prepared.inputDigests.set(name, digest);
   verifyManifestBinding(scan, prepared.manifest);
+  const { coverageRef: external, artifacts } = prepared.manifest.scan;
+  const { surfaces } = prepared.coverage;
+  const draftDigest = prepared.inputDigests.get("scan-manifest.json");
+  // Separate coverage already binds the deferred work. Inline publication
+  // has to keep it alongside the selected checkpoint.
+  let selection: Record<string, unknown> | undefined;
+  if (!prepared.wasSealed) {
+    if (!external)
+      selection = {
+        deferred: prepared.coverage.deferred,
+        unlinkedFollowUp: unlinkedFollowUp(prepared.coverage),
+      };
+    else if (run) selection = {};
+  } else if (run && !stop) {
+    selection = verifiedReviewUpdate(scan, "sha256:" + draftDigest);
+    if (external && scan.finalized_review_json === null) {
+      verifyLegacySurfaceCount(run, surfaces.length);
+      selection = {};
+    }
+  }
   if (
     prepared.wasSealed &&
     scan.seal_manifest_digest == null &&
     !bytes?.equals(canonicalManifestBytes(prepared.manifest))
-  )
-    throw new RecoverableContractError(
+  ) {
+    const error = new RecoverableContractError(
       "Sealed scan-manifest.json does not match the canonical manifest. Restore the original sealed file or save a new scan draft before retrying.",
     );
+    if (prepare && !completed && scan.mode === "standard") {
+      // Signal a retry only if the rejected seal and its inputs still match
+      // the files that passed validation.
+      await bindFinalizationInputs(prepared, versions);
+      draft.verify();
+      throw Object.assign(error, { exitCode: 75 });
+    }
+    throw error;
+  }
   for (const message of prepared.warnings) warn(message);
+  // Attribute missing source to a citation only if both target checks agree.
+  const references = targetWarnings(warnings).length
+    ? []
+    : await findingSourceWarnings(scan, findingScope, prepared);
   if (!completed) warn(await targetWarning(db, scan));
+  if (!targetWarnings(warnings).length)
+    for (const message of references) warn(message);
   if (
     !scanContext(db, id) ||
     (!prepare &&
@@ -345,7 +412,8 @@ async function completeLocked(
     throw new Error(
       "Could not validate the saved scan context before completion.",
     );
-  if (
+  if (pending) cost = pending.cost;
+  else if (
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
@@ -366,6 +434,11 @@ async function completeLocked(
   current();
   draft.verify();
   if (captured) await captured.publishCheckpoint();
+  function saveSurfaceCount() {
+    db.prepare(
+      "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
+    ).run(surfaces.length, id);
+  }
   if (!completed)
     transaction(db, "BEGIN IMMEDIATE", () => {
       current();
@@ -373,73 +446,104 @@ async function completeLocked(
         JSON.stringify(warnings),
         id,
       );
-      const saved = prepared.manifest.scan;
       if (
         run &&
-        (!prepared.wasSealed ||
-          saved.coverageRef ||
-          saved.reviewState?.surfaces)
+        (prepared.wasSealed
+          ? external || prepared.manifest.scan.reviewState?.surfaces
+          : stop)
       )
-        db.prepare(
-          "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
-        ).run(prepared.coverage.surfaces.length, id);
+        saveSurfaceCount();
     });
-  // The inline Deep checkpoint exists only after writing the aggregate.
-  // Commit its content-addressed selection before the seal becomes visible.
-  const inlineDeep = run && !prepared.manifest.scan.coverageRef;
-  const { deferred } = prepared.coverage;
-  const draftDigest = prepared.inputDigests.get("scan-manifest.json");
-  const findingsDigest = prepared.manifest.scan.artifacts.find(
-    (artifact) => artifact.path === "findings.json",
-  )?.sha256;
-  let selection: Record<string, unknown> | undefined;
   function beforeSeal(bytes: Buffer) {
-    if (!inlineDeep) return;
-    const head = readCompletionFile(dir, "checkpoint-head.json");
-    const chosen = head && completionDocument(head);
-    selection = {
+    if (!run || !selection || stop) return;
+    const digestOf = (path: string) =>
+      artifacts.find((row) => row.path === path)?.sha256;
+    const head = external
+      ? null
+      : readCompletionFile(dir, "checkpoint-head.json");
+    if (!external) {
+      const chosen = head && completionDocument(head);
       // Old records omit the field. Null must never admit a later head.
-      checkpoint: chosen?.checkpoint ?? null,
-      inputCheckpoint: chosen?.inputCheckpoint,
-    };
+      selection.checkpoint = chosen?.checkpoint ?? null;
+      selection.inputCheckpoint = chosen?.inputCheckpoint;
+    }
     transaction(db, "BEGIN IMMEDIATE", () => {
       current();
+      saveSurfaceCount();
       db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
         JSON.stringify({
           manifestDigest: "sha256:" + hash("sha256", bytes),
-          deferred,
           ...selection,
           pendingDraft: {
             manifest: draftDigest,
-            findings: findingsDigest,
+            findings: digestOf("findings.json"),
             head: head && hash("sha256", head),
+            coverage: external ? digestOf(external) : undefined,
           },
         }),
         id,
       );
     });
   }
+  let checkpoint = pending?.checkpoint;
+  const beforeBudgetStop = stop
+    ? (bytes: Buffer, name: string) => {
+        if (pending) {
+          if (pending.seal !== bytes.toString() || pending.checkpoint !== name)
+            throw new Error(
+              "The pending cost-stop manifest changed after preparation.",
+            );
+          return;
+        }
+        const record = budgetStopRecord(
+          dir,
+          bytes,
+          name,
+          prepared.findings,
+          cost!,
+          stop,
+        );
+        transaction(db, "BEGIN IMMEDIATE", () => {
+          current();
+          draft.verify();
+          db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
+            JSON.stringify({ budgetStop: record }),
+            id,
+          );
+        });
+        checkpoint = name;
+      }
+    : undefined;
   try {
     await writePreparedScanFinalization(
-      { ...prepared, beforeSeal },
+      { ...prepared, beforeSeal, beforeBudgetStop },
       undefined,
       warnings,
       versions,
     );
   } catch (error) {
-    if (!completed && run?.manifest_path !== join(dir, "scan-manifest.json"))
+    if (
+      !stop &&
+      !completed &&
+      run?.manifest_path !== join(dir, "scan-manifest.json")
+    )
       await fail(error);
     throw error;
   }
   const digest = publishedManifestDigest(dir, prepared.manifest);
   const count = scopeCount(db, id, dir);
-  const review =
-    !prepared.wasSealed && !prepared.manifest.scan.coverageRef
-      ? JSON.stringify({
-          manifestDigest: digest,
-          deferred,
-          ...selection,
-        })
+  const retained = checkpoint
+    ? budgetStopSources(dir, id, checkpoint, versions)
+    : undefined;
+  const review = checkpoint
+    ? JSON.stringify({
+        manifestDigest: digest,
+        deferred: pending?.review.deferred ?? prepared.coverage.deferred,
+        checkpoint,
+        costStopCheckpoint: checkpoint,
+      })
+    : selection
+      ? JSON.stringify({ ...selection, manifestDigest: digest })
       : null;
   transaction(db, "BEGIN IMMEDIATE", () => {
     current();
@@ -466,6 +570,8 @@ async function completeLocked(
     } else {
       const when = prepared.manifest.scan.completedAt;
       const total = indexScan(db, id, dir, prepared, when);
+      if (!stop)
+        recordSealedFindingUpdates(db, scan, prepared, "final", warnings);
       db.prepare(
         `UPDATE scan_progress SET reportable_findings_count=?,phase_items_total=?,phase_items_completed=?,
         phase_progress_unit='report_artifacts',scope_file_count=COALESCE(?,scope_file_count),updated_at=? WHERE scan_id=?`,
@@ -477,14 +583,38 @@ async function completeLocked(
         when,
         id,
       );
+      if (retained)
+        db.prepare(
+          "UPDATE scans SET retained_source_digests_json=?,retained_checkpoint_heads_json=? WHERE id=?",
+        ).run(retained.sources, retained.heads, id);
       db.prepare(
-        `UPDATE scans SET status='complete',phase='reporting',completed_at=?,updated_at=?,log_completed_at=?,
+        `UPDATE scans SET status=?,failure_message=?,phase='reporting',completed_at=?,updated_at=?,log_completed_at=?,
         seal_manifest_digest=?,cost_json=?,completion_warnings_json=?,finalized_review_json=COALESCE(?,finalized_review_json),
         completed_scope_file_count=? WHERE id=?`,
-      ).run(when, when, timestamp(), digest, cost, encoded, review, count, id);
+      ).run(
+        stop ? "failed" : "complete",
+        stop ?? null,
+        when,
+        when,
+        timestamp(),
+        digest,
+        cost,
+        JSON.stringify(warnings),
+        review,
+        count,
+        id,
+      );
     }
     draft.verify();
   });
+  return completionContext(db, id, warnings);
+}
+
+async function completionContext(
+  db: DatabaseSync,
+  id: string,
+  warnings: string[],
+) {
   const read = transaction(db, "BEGIN", () => scanContext(db, id));
   const result = await read?.();
   if (!result)

@@ -1,4 +1,5 @@
 import { readScanFile, type ScanFile } from "./scan-read-root.js";
+import { isRecord } from "./record.js";
 import { canonicalDirectory } from "./artifact-context.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
@@ -11,21 +12,22 @@ export interface DiscoveryBoardContext {
   author: string;
 }
 
-/**
- * Host-bound artifact state. Never construct this object from model tool input.
- */
-export interface ArtifactContext {
-  root: string;
-  /** The owning scan directory when recovering a saved worker layout. */
-  scanRoot?: string;
-  repoRoot: string;
-  layout: "scan" | "worker";
-  discoveryBoard?: DiscoveryBoardContext;
-  scanId?: string;
+export interface WorkerFindingScope {
   scope?: string;
   includePaths?: readonly string[];
   excludePaths?: readonly string[];
   filePaths?: readonly string[];
+}
+
+/**
+ * Host-bound artifact state. Never construct this object from model tool input.
+ */
+interface ArtifactContextBase extends WorkerFindingScope {
+  root: string;
+  /** The owning scan directory when recovering a saved worker layout. */
+  scanRoot?: string;
+  repoRoot: string;
+  discoveryBoard?: DiscoveryBoardContext;
   pluginRoot?: string;
   targetContract?: Readonly<Record<string, unknown>>;
   targetRevision?: string;
@@ -34,6 +36,22 @@ export interface ArtifactContext {
   status?: string;
   mode?: string;
 }
+
+export type StandaloneArtifactContext = ArtifactContextBase & {
+  layout: "scan";
+  scanId?: never;
+};
+export type ParentArtifactContext = ArtifactContextBase & {
+  layout: "scan";
+  scanId: string;
+};
+export type WorkerArtifactContext = ArtifactContextBase & {
+  layout: "worker";
+  // Receipt and checkpoint readers can open a worker before a scan is bound.
+  scanId?: string;
+};
+export type ArtifactContext =
+  StandaloneArtifactContext | ParentArtifactContext | WorkerArtifactContext;
 
 export interface ArtifactPage {
   cursor?: string;
@@ -127,10 +145,10 @@ export async function readArtifactJsonObject(
   } catch {
     throw new Error(label + ": stored JSON is malformed.");
   }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new Error(label + ": stored JSON must contain an object.");
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 export async function readArtifactJsonl<Row>(

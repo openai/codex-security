@@ -5,7 +5,7 @@ import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { deepClaimError, requireOrchestrator } from "./deep-coordinator";
 import { timestamp, upsert } from "./deep-workers";
-import { repositoryScope } from "./repository-scope";
+import { matchesGeneration, repositoryScope } from "./repository-scope";
 import { saved } from "./running-scan";
 import { targetBinding } from "./workspace-setup";
 import { inspectTarget, deepSetup } from "./setup-inspection";
@@ -87,7 +87,7 @@ export function beginRegistered(
   const { path, generation, owner, workspace } = registration;
   if (generation) {
     const live = repositoryScope(db, path, decode);
-    if (live?.path !== path || live.generation !== generation)
+    if (live?.path !== path || !matchesGeneration(live, generation))
       throw new Error(mismatch);
   } else {
     const inspected = inspectTarget(path, db);

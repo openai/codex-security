@@ -41,6 +41,7 @@ import {
   failingSecurity,
 } from "./cli-fixtures.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
+import { initGitFixture } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 
@@ -352,14 +353,22 @@ describe("CLI authentication", () => {
     });
     await rm(source);
     expect(await runCli(["login"], deps)).toBe(0);
-    expect(parseToml(await readFile(managed, "utf8"))).toEqual({
+    const saved = await readFile(managed, "utf8");
+    expect(parseToml(saved)).toEqual({
       cli_auth_credentials_store: "ephemeral",
       model: "kept",
     });
-    await writeFile(source, 'forced_login_method = "chatgpt"\ninvalid = [');
+
     run.mockClear();
-    expect(await runCli(["login"], deps)).toBe(2);
-    expect(run).not.toHaveBeenCalled();
+    for (const invalid of [
+      'forced_login_method = "chatgpt"\ninvalid = [',
+      'forced_chatgpt_workspace_id = "café"',
+    ]) {
+      await writeFile(source, invalid, "latin1");
+      expect(await runCli(["login"], deps)).toBe(2);
+      expect(run).not.toHaveBeenCalled();
+      expect(await readFile(managed, "utf8")).toBe(saved);
+    }
   });
 
   test("logout detaches only a separate ambient hard link before native failure", async () => {
@@ -1187,6 +1196,107 @@ describe("CLI authentication", () => {
 });
 
 describe("skill authentication", () => {
+  const refreshFailure =
+    "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
+  const routingFailure = "Workspace routing discovery unauthorized (401)";
+  test("patch checks routing before requesting a stored account", async () => {
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      overrides: [],
+      storedCredentials: true,
+      environment: {
+        SYNTHETIC_CONFIG_RESPONSE: JSON.stringify({
+          config: { chatgpt_base_url: "https://workspace.example.test" },
+          origins: {
+            chatgpt_base_url: { name: { type: "project" }, version: "fixture" },
+          },
+        }),
+      },
+    });
+    expect(result.requests.map(({ method }) => method)).toEqual([
+      "initialize",
+      "initialized",
+      "config/read",
+    ]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("trusted patch catalog route");
+  });
+
+  test.each([
+    [refreshFailure, false, false],
+    [null, false, false],
+    [routingFailure, true, false],
+    [routingFailure, true, true],
+  ] as const)(
+    "patch reads the stored account before remediation (%p, starts=%p, rate-limited=%p)",
+    async (detail, starts, limited) => {
+      const result = await runProviderSkill(stateDirectory, {
+        auth: "auto",
+        overrides: [],
+        storedCredentials: true,
+        environment: {
+          SYNTHETIC_AUTH_ERRORS: JSON.stringify({
+            "account/read": detail,
+            "thread/start": limited ? "Rate limit exceeded" : undefined,
+          }),
+        },
+      });
+      const methods = result.requests.map(({ method }) => method);
+      expect(methods.slice(0, 4)).toEqual([
+        "initialize",
+        "initialized",
+        "config/read",
+        "account/read",
+      ]);
+      expect(result.requests[3]?.params).toEqual({ refreshToken: false });
+      expect(methods.includes("thread/start")).toBe(starts);
+      expect(result.status, result.stderr).toBe(starts && !limited ? 0 : 1);
+      if (!starts) expect(result.stderr).toContain("codex-security login");
+      if (limited)
+        expect(result.stderr).toContain("The request was rate limited.");
+      if (detail)
+        expect(result.stderr.split(detail)).toHaveLength(result.status ? 2 : 1);
+    },
+  );
+
+  test("a multi-pass solver stops before remediation when the stored account is missing", async () => {
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      overrides: [],
+      multiPass: true,
+      storedCredentials: true,
+      environment: {
+        PATH: process.env["PATH"],
+        SYNTHETIC_AUTH_ERRORS: JSON.stringify({ "account/read": null }),
+      },
+    });
+    const methods = result.requests.map(({ method }) => method);
+    expect(methods, result.stderr).toContain("account/read");
+    expect(methods).not.toContain("thread/start");
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("codex-security login");
+  });
+
+  test.each([0, 1])(
+    "retains the account diagnostic without treating it as the cause of an unexplained worker exit (%i)",
+    async (exitCode) => {
+      const result = await runProviderSkill(stateDirectory, {
+        auth: "chatgpt",
+        overrides: [],
+        storedCredentials: true,
+        environment: {
+          SYNTHETIC_AUTH_ERRORS: JSON.stringify({
+            "account/read": routingFailure,
+          }),
+          SYNTHETIC_EXIT_AT_THREAD: String(exitCode),
+        },
+      });
+      expect(result.status).toBe(exitCode || 2);
+      expect(result.stderr).toContain(routingFailure);
+      expect(result.stderr).not.toContain("codex-security login");
+    },
+  );
+
   test("verify-fix inherits ambient command authentication through a null override", async () => {
     const result = await runProviderSkill(stateDirectory, {
       command: "verify-fix",
@@ -1218,6 +1328,67 @@ describe("skill authentication", () => {
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("CODEX_HOME");
     expect(result.launch).toBeUndefined();
+  });
+
+  test.each([
+    ["validate", [], "daybreak_blue"],
+    ["validate", ["--json"], "daybreak_blue"],
+    ["verify-fix", [], "daybreak_blue"],
+    ["validate", ["--codex", "daybreak=false"], "standard"],
+    ["verify-fix", ["--codex", "daybreak=false"], "standard"],
+  ] as const)("%s with %p requests %s", async (command, flags, program) => {
+    // Inspect the native inference request from both exec and app-server.
+    const programs: unknown[] = [];
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (request.method === "POST" && request.url.endsWith("/responses")) {
+          const body = (await request.json()) as {
+            access_programs?: { cyber?: string };
+          };
+          programs.push(body.access_programs?.cyber);
+        }
+        return new Response(null, {
+          status: request.method === "POST" ? 400 : 426,
+        });
+      },
+    });
+    const environment = nativeSkillEnvironment(stateDirectory);
+    const config = [
+      `openai_base_url="${server.url.origin}/v1"`,
+      `chatgpt_base_url="${server.url.origin}/backend-api"`,
+    ];
+    await mkdir(environment.CODEX_HOME);
+    await writeFile(
+      join(environment.CODEX_HOME, "catalog.json"),
+      await readFile(modelCatalog),
+    );
+    await writeFile(
+      join(environment.CODEX_HOME, "config.toml"),
+      'model_catalog_json="catalog.json"',
+    );
+    if (flags[0] === "--json")
+      initGitFixture(skillDirectory, {
+        "example.ts": "export const value = 1;\n",
+      });
+    const { runCli, stderr } = createCliTest(main);
+    await runCli(
+      [command, "Synthetic issue", "--model", "gpt-test", ...flags],
+      dependencies({
+        currentDirectory: skillDirectory,
+        environment: { ...environment, OPENAI_API_KEY: "SYNTHETIC_KEY" },
+        onCodex: (args, output, env, input) =>
+          runCodexSkillCommand(
+            [...args, ...config.flatMap((value) => ["--config", value])],
+            output,
+            undefined,
+            env,
+            input,
+          ),
+      }),
+    );
+    expect(programs, stderr.text()).toEqual([program]);
   });
 
   test.each([false, true])(
@@ -1601,9 +1772,9 @@ describe("skill authentication", () => {
         },
       });
       expect(result.status, result.stderr).toBe(0);
-      expect(result.requests.map((request) => request.method)).not.toContain(
-        "account/login/start",
-      );
+      const methods = result.requests.map((request) => request.method);
+      expect(methods).not.toContain("account/login/start");
+      expect(methods).not.toContain("model/list");
       expect(result.launch.environment[envKey]).toBe(
         envKey === "OPENAI_API_KEY"
           ? "SYNTHETIC_OPENAI_KEY"
@@ -1815,6 +1986,10 @@ describe("skill authentication", () => {
       const login = result.requests.find(
         ({ method }) => method === "account/login/start",
       );
+      if (!stored)
+        expect(
+          result.requests.some(({ method }) => method === "account/read"),
+        ).toBe(false);
       if (stored) {
         expect(login).toBeUndefined();
         const config = parseToml(result.launch.config);

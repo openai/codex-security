@@ -85,7 +85,11 @@ export const sourceMetadata = new Set([".git", ".svn"]);
 // Git can keep the spelling from the index after a case-only rename. Walk
 // components, never links, so both the inventory and its consumers use the
 // actual names. An exact entry always wins on a case-sensitive filesystem.
-export function gitPathResolver(root: string, ignoreCase?: Buffer) {
+export function gitPathResolver(
+  root: string,
+  ignoreCase?: Buffer,
+  selected?: (prefix: string[]) => boolean,
+) {
   type Entry = { name: string; directory: boolean };
   const cache = new Map<string, Map<string, Entry[]>>();
   const fold = ignoreCase?.toString().trim() === "true";
@@ -136,8 +140,18 @@ export function gitPathResolver(root: string, ignoreCase?: Buffer) {
           const actual = info(append(parent, name));
           return actual?.dev === expected.dev && actual.ino === expected.ino;
         });
-        if (aliases.length > 1)
+        if (aliases.length > 1) {
+          // Never guess between aliases. An unrelated collision can be
+          // skipped only when none of its spellings can enter the inventory.
+          if (
+            selected &&
+            !aliases.some(({ name }) =>
+              selected([...parts.slice(0, index), name]),
+            )
+          )
+            return [];
           throw new Error("Ambiguous Git working tree path: " + part);
+        }
         entry = aliases[0];
       }
       if (!entry) break;

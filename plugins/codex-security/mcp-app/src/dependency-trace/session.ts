@@ -1,5 +1,4 @@
 import * as z from "zod/v4";
-import { canonicalDirectory } from "../artifact-context.js";
 import { safeRelativePath } from "../contract-values.js";
 import { createDiscoveryScope } from "./discovery-scope.js";
 import {
@@ -7,12 +6,13 @@ import {
   boundGraphResponse,
   type ServiceResolution,
 } from "./graph.js";
-import { findProjectReferences, localProvider } from "./provider.js";
+import { localProvider, openTraceCheckout } from "./provider.js";
 import {
   boundTraceResponse,
   traceHistory,
   traceResponse,
   traceSearch,
+  traceSummary,
 } from "./response.js";
 import {
   graphQuerySchema,
@@ -87,19 +87,22 @@ export async function createDependencyGraphSession(
     ) => T | undefined;
   } = {},
 ) {
-  const root = await canonicalDirectory(checkout, "Dependency trace checkout");
+  const bound = openTraceCheckout(checkout);
+  const { root, readRoot } = bound;
   const sourceScope =
     productionDiscovery || excludedSourcePaths?.length
       ? await createDiscoveryScope(
           root,
+          readRoot,
           excludedSourcePaths ?? [],
           productionDiscovery,
-        )
+        ).catch((error) => {
+          readRoot.close();
+          throw error;
+        })
       : undefined;
-  const tracer = createDependencyTracer(
-    root,
-    sourceScope ? localProvider(root, sourceScope) : undefined,
-  );
+  const provider = localProvider(bound, sourceScope);
+  const tracer = createDependencyTracer(root, provider);
   const graph = new EvidenceGraph();
 
   function apply(entry: GraphChange) {
@@ -172,8 +175,10 @@ export async function createDependencyGraphSession(
             trace: [result, catalogConfigured && !request.source_only],
             files,
           });
-          const response = reply(traceResponse(result));
-          return fullTraceReply ? response : boundTraceResponse(response);
+          const response = traceResponse(result);
+          return fullTraceReply
+            ? reply(response)
+            : boundGraphResponse(reply(traceSummary(response)));
         }
         case "resolve-services": {
           const { paths, project } = catalogInput(args);
@@ -183,7 +188,7 @@ export async function createDependencyGraphSession(
           }
           return reply({
             project,
-            ...(await findProjectReferences(root, project!, signal)),
+            ...(await provider.findProjectReferences(project!, signal)),
           });
         }
         case "query-graph": {

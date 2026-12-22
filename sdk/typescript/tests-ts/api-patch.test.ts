@@ -297,6 +297,7 @@ describe("CodexSecurity headless patching", () => {
     });
     expect(requestMetadata(captured.codex?.configOverrides)).toMatchObject({
       codex_security_surface: "sdk",
+      codex_security_patch_mode: "standard",
     });
     expect(captured.thread).not.toHaveProperty("sandboxMode");
     expect(captured.thread).not.toHaveProperty("networkAccessEnabled");
@@ -488,12 +489,24 @@ describe("CodexSecurity headless patching", () => {
     "C:\\outside.ts",
     "C:outside.ts",
     "\\\\server\\share\\outside.ts",
-  ])("rejects a non-relative changed-file path: %s", async (changedFile) => {
+    "src/../",
+    "dir/",
+    "dir/.",
+    "src/dir/..",
+    "dir\\",
+    "dir\\.",
+    "src\\dir\\..",
+    "src/a\0.ts",
+  ])("rejects an invalid changed-file path: %p", async (changedFile) => {
     const { client, options } = await patchClient(() =>
       patchEvents({ ...verifiedResponse, changedFiles: [changedFile] }),
     );
     await using security = client;
-    await expect(security.patch(options)).rejects.toThrow("invalid result");
+    const result = security.patch(options);
+    await expect(result).rejects.toThrow(
+      "relative file path inside the repository",
+    );
+    await expect(result).rejects.not.toThrow(changedFile);
   });
 
   test("rejects invalid inputs and malformed or incomplete patch results", async () => {
@@ -556,6 +569,21 @@ describe("CodexSecurity headless patching", () => {
           changedFiles: [],
           verificationReport: null,
           reason: null,
+        },
+        true,
+        "invalid result",
+      ],
+      [
+        { ...verifiedResponse, verificationReport: "\x1b[0m" },
+        true,
+        "invalid result",
+      ],
+      [
+        {
+          status: "failed",
+          changedFiles: [],
+          verificationReport: null,
+          reason: "\x1b[31m\x1b[0m",
         },
         true,
         "invalid result",

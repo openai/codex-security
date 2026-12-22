@@ -55,53 +55,54 @@ export function renderFindings(
     string,
     string,
   ];
+  const occurrenceIds = rows.map((row) => row.id);
   const related =
     assignedAction !== undefined
       ? undefined
-      : findingRelations(
-          database,
-          scanId,
-          startedAt,
-          rows.map((row) => row.id),
-        );
+      : findingRelations(database, scanId, startedAt, occurrenceIds);
   if (!related && assignedAction === undefined) return;
   const source = sourceForScan(database, scanId);
   if (!source) return;
 
-  const sites = database.prepare(`
-    SELECT json_object('path',relative_path,'role',role,'startLine',start_line,'endLine',end_line) AS location
-    FROM finding_locations WHERE occurrence_id=?
-    ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT ${locationLimit}`);
-  const triage = database.prepare(`
-    SELECT json_object('status',status,'closeReason',close_reason,'note',note,'updatedAt',updated_at) AS decision
-    FROM finding_triage WHERE occurrence_id=?`);
-  const remediation = database.prepare(`
-    SELECT json_object('requestId',request_id,'state',state,'version',version,
-      'baseRevision',base_revision,'pendingAction',pending_action,
-      'actionClaimedAt',pending_action_claimed_at,'actionClaimToken',pending_action_claim_token,
-      'actionDeliveredAt',pending_action_delivered_at,'patchPath',patch_path,
-      'patchDigest',patch_digest,'summary',summary,'verificationSummary',verification_summary,
-      'updatedAt',updated_at) AS attempt
-    FROM finding_remediation_attempts WHERE occurrence_id=?
-    ORDER BY created_at DESC, rowid DESC LIMIT 1`);
+  // Each subquery returns one value per page entry. Joining locations to
+  // remediation history would duplicate rows before applying the limits.
+  const page = database
+    .prepare(
+      `
+    SELECT
+      (SELECT json_group_array(json_object('path',relative_path,'role',role,'startLine',start_line,'endLine',end_line))
+       FROM (SELECT relative_path,role,start_line,end_line
+             FROM finding_locations WHERE occurrence_id=page.value
+             ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT ${locationLimit})) AS sites,
+      (SELECT json_patch(json_object('status',status,'closeReason',close_reason,'note',note,'updatedAt',updated_at),
+                          json_object('fixedRevision',fixed_revision))
+       FROM finding_triage WHERE occurrence_id=page.value) AS decision,
+      (SELECT json_object('requestId',request_id,'state',state,'version',version,
+         'baseRevision',base_revision,'pendingAction',pending_action,
+         'actionClaimedAt',pending_action_claimed_at,'actionClaimToken',pending_action_claim_token,
+         'actionDeliveredAt',pending_action_delivered_at,'patchPath',patch_path,
+         'patchDigest',patch_digest,'summary',summary,'verificationSummary',verification_summary,
+         'updatedAt',updated_at)
+       FROM finding_remediation_attempts WHERE occurrence_id=page.value
+       ORDER BY created_at DESC, rowid DESC LIMIT 1) AS attempt
+    FROM json_each(?) page ORDER BY page.key`,
+    )
+    .all(JSON.stringify(occurrenceIds));
 
   const findings = [];
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
+    const { sites, decision, attempt } = page[index];
     const details = boundedFindingDetails(
       row.details_json,
       assignedAction === "generate" || assignedAction === "verify",
     );
     const { locations, sourceExcerpt } = previewLocations(
       source,
-      sites
-        .all(row.id)
-        .map((site) => parseJson(String(site.location)) as Location),
+      parseJson(String(sites)) as Location[],
     );
-    const decision = triage.get(row.id);
-    const attempt = remediation.get(row.id);
     let remediationState: Record<string, unknown> = { state: "idle" };
     if (attempt) {
-      const saved = parseJson(String(attempt.attempt)) as {
+      const saved = parseJson(String(attempt)) as {
         patchPath: string | null;
         patchDigest: string | null;
       };
@@ -120,9 +121,7 @@ export function renderFindings(
       severity: level(details.severity, row.severity),
       summary: truncateUtf8(row.summary, 2000),
       title: truncateUtf8(row.title, 512),
-      triage: decision
-        ? parseJson(String(decision.decision))
-        : { status: "open" },
+      triage: decision ? parseJson(String(decision)) : { status: "open" },
       ...related?.get(row.id),
       ...(sourceExcerpt ? { sourceExcerpt } : {}),
       artifactPaths: artifactPaths(scanDir, details) ?? [],

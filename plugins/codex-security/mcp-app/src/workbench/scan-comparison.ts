@@ -86,12 +86,17 @@ async function coverage(
     throw new SealedContractError(
       "Expected a canonical absolute scan directory.",
     );
-  const { contract } = await read(scan.dir, scan.id, scan.digest);
+  const { contract, coverage } = await read(scan.dir, scan.id, scan.digest);
   const { includePaths, excludePaths } = contract.manifest.scan.scope;
   return {
     includePaths,
     excludePaths,
     patterns: contract.review.excludedPaths,
+    sealed: {
+      scan: contract.manifest.scan,
+      mode: contract.mode,
+      coverage,
+    },
   };
 }
 

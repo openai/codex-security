@@ -4,7 +4,11 @@
 
 Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.
 
+Pass project, file and graph node names exactly as they appear in the checkout. Leading and trailing spaces are significant. Directory discovery treats dollar signs in operation names such as `api.$read` literally.
+
 File and directory lists have no count cutoff. Collection does not cap the total number of files, calls, scopes, evidence items, or expansions. Native scan output, cancellation, requested time or hop budgets, and graph retention limits can leave coverage incomplete; a large file count alone cannot.
+
+A session binds its reads to the original checkout. If the checkout or search directory is replaced during discovery, start a new session. An incomplete filename list leaves coverage incomplete even when some files matched.
 
 The host graph and candidate registry receive the full collected results before the model's view is limited to pages of 128 items and 32 KiB.
 Paging does not discard candidates or mark completed collection incomplete.
@@ -27,7 +31,7 @@ Direct and batch cache identities include the serialized rule configuration and 
 A matched call is a syntactic candidate, not proof of execution or access.
 
 Trace citations retain `source` and `lines` and add `matches` with the native `start`/`end` line, column (`col`), byte offset, and native rule and rule-execution references.
-Grouped citations retain each distinct match.
+Grouped citations retain each distinct match. The grouped call includes `nativeRuleId` or `ruleExecutionId` only when all contributing steps agree on that field.
 Static graph facts expose the same range as `match`.
 These ranges are exact: a receiver-only focus is not widened to a whole call.
 

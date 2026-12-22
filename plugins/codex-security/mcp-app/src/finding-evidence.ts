@@ -16,8 +16,23 @@ export function evidenceRefs(section: Fields) {
   return refKeys.flatMap((key) => stringValues(section[key]));
 }
 
-export function codeCatalogs(section: Fields): unknown[][] {
+function codeCatalogs(section: Fields): unknown[][] {
   return codeKeys.map((key) => section[key]).filter(Array.isArray);
+}
+
+export type Evidence = Fields & { code: string };
+
+// Canonical rows precede historical ones. SARIF also uses rows without a
+// snippet for coordinates, while reports and duplicate ranking need code.
+export function* evidenceRows(section: Fields) {
+  for (const rows of codeCatalogs(section))
+    for (const row of rows) if (isRecord(row)) yield row;
+}
+
+export function snippets(section: Fields) {
+  return evidenceRows(section).filter((row): row is Evidence =>
+    nonblank(row.code),
+  );
 }
 
 export function mergeCauses(value: Fields) {

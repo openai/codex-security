@@ -42,6 +42,11 @@ test(
       action: "bind",
       binding: { repositoryPath: repository, scanDir, scanId },
     });
+    for (const stage of [undefined, "toString", ["scan"]])
+      await assert.rejects(
+        direct({ action: "begin", stage }),
+        /Unknown workflow stage/,
+      );
     const replay = { action: "get", replay: true, binding: { scanId } };
     assert.deepEqual(await direct(replay), await cli(replay));
     const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
@@ -185,6 +190,12 @@ test("stage replay preserves completed results, pending writes and workflow owne
     { action: "begin", stage: "unknown" },
     { action: "bind", binding: { extra: true } },
     { action: "invalid", stage: "publish" },
+    {
+      action: "prepare-dedupe",
+      stage: "publish",
+      result: {},
+      pendingWrite: { groups: [] },
+    },
   ]) {
     await assert.rejects(apply(args.action, args), /Unknown workflow/);
     // BEGIN rejects a nested transaction, including on Node 22.13.
@@ -219,8 +230,18 @@ test("stage replay preserves completed results, pending writes and workflow owne
   await apply("prepare-dedupe", { stage, result, pendingWrite });
   await apply("fail", { stage, error: "Lost acknowledgement" });
   const resumed = (await apply("begin", { stage }))!.stages.dedupe;
-  assert.deepEqual(resumed.pendingWrite, pendingWrite);
-  assert.deepEqual(resumed.result, result);
+  assert.deepEqual(resumed, {
+    status: "running",
+    previousError: "Lost acknowledgement",
+    pendingWrite,
+    result,
+  });
+  assert.deepEqual((await apply("get"))!.stages.dedupe, resumed);
+  assert.deepEqual((await apply("begin", { stage }))!.stages.dedupe, resumed);
+  assert.deepEqual(
+    (await apply("fail", { stage, error: "Retry failed" }))!.stages.dedupe,
+    { status: "failed", error: "Retry failed", pendingWrite, result },
+  );
   assert.deepEqual(
     (await apply("complete", { stage, result }))!.stages.dedupe,
     { status: "completed", result },
@@ -272,6 +293,25 @@ test("workflow review checkpoints belong to one workflow and require explicit va
   assert.deepEqual(get(), { decision: "DISTINCT" });
   save("DUPLICATE", true, "scan-validation");
   assert.deepEqual(get(), { decision: "DUPLICATE" });
+  for (const invalid of [
+    { version: "1" },
+    { source: { repository: "/repo" } },
+    { scope: { repositoryId: "repo", allRepositories: true } },
+  ]) {
+    assert.throws(
+      () =>
+        workflowReview(db, {
+          id,
+          key,
+          action: "save-review",
+          replace: true,
+          binding: { ...binding, stage: "scan-validation", ...invalid },
+          result: {},
+        }),
+      /Invalid workflow review binding/,
+    );
+    assert.deepEqual(get(), { decision: "DUPLICATE" });
+  }
 });
 
 test("concurrent scan registrations cannot replace the workflow severity rubric", async (t) => {

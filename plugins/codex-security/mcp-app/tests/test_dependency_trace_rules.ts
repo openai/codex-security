@@ -1,6 +1,6 @@
 import { available } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { writeFile, chmod, readFile } from "node:fs/promises";
+import { writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { TraceResult } from "../src/dependency-trace/types.ts";
@@ -12,7 +12,12 @@ import {
   boundTraceResponse,
   traceResponse,
 } from "../src/dependency-trace/response.ts";
-import { traceDirectories } from "./support/dependency-trace.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import {
+  trace,
+  traceDirectories,
+  writeSources,
+} from "./support/dependency-trace.ts";
 
 const basic = (pattern: string, id = "model.arbitrary.operation") => ({
   id,
@@ -35,12 +40,11 @@ const native = { skip: !(await available("opengrep")) && "opengrep required" };
 async function setup(t: TestContext, files: Record<string, string>) {
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-custom-rules-");
-  for (const [name, text] of Object.entries(files))
-    await writeFile(join(root, name), text);
+  await writeSources(root, files);
   const provider = localProvider(root);
   const tracer = createDependencyTracer(root, provider, 2);
   t.after(() => tracer.close());
-  return { root, provider, tracer };
+  return { provider, tracer };
 }
 const evidence = (result: TraceResult) =>
   result.scopes.flatMap(({ evidence }) => evidence);
@@ -200,17 +204,16 @@ test(
         assert.match(reason, /patterns/);
         assert.match(reason, /mutually exclusive|only one|one of/i);
       }
-      assert.equal(traceResponse(result).ruleExecutions!.length, 1);
-      assert.ok(
-        traceResponse(result).coverage.partial.every(
-          (scope) => !("rules" in scope) && "ruleConfigSha256" in scope,
-        ),
-      );
-      assert.equal(
-        JSON.stringify(boundTraceResponse(traceResponse(result))).includes(
-          '"pattern"',
-        ),
-        false,
+      const response = traceResponse(result);
+      assert.equal(response.ruleExecutions!.length, 1);
+      assert.ok(response.coverage.partial.length > 0);
+      for (const scope of response.coverage.partial) {
+        assert.ok(!("rules" in scope));
+        assert.ok("ruleConfigSha256" in scope);
+      }
+      assert.doesNotMatch(
+        JSON.stringify(boundTraceResponse(response)),
+        /"pattern"/,
       );
     }
   },
@@ -374,14 +377,7 @@ test(
 
 test("only supplied rules invoke OpenGrep and failed attempts retain their diagnostics", async (t) => {
   if (process.platform === "win32") return t.skip("POSIX executable fixture");
-  const dirs = traceDirectories(t);
-  const root = await dirs.create("trace-mandatory-rules-");
-  const tools = await dirs.create("trusted-rule-tool-");
-  await writeFile(join(root, "calls.py"), "decode(data)\n");
-  await writeFile(
-    join(root, "package.json"),
-    '{"dependencies":{"sample":"1.0.0"}}',
-  );
+  const tools = await traceDirectories(t).create("trusted-rule-tool-");
   const marker = join(tools, "invocations.jsonl");
   const executable = join(tools, "opengrep");
   await writeFile(
@@ -406,15 +402,13 @@ if(process.argv.includes("--version")) {
   }
 }
 `,
+    { mode: 0o700 },
   );
-  await chmod(executable, 0o700);
-  const previous = process.env.PATH;
-  process.env.PATH = tools;
-  t.after(() => {
-    if (previous === undefined) delete process.env.PATH;
-    else process.env.PATH = previous;
+  t.after(replaceEnvironment({ PATH: tools }));
+  const { provider, tracer } = await setup(t, {
+    "calls.py": "decode(data)\n",
+    "package.json": '{"dependencies":{"sample":"1.0.0"}}',
   });
-  const provider = localProvider(root);
   const signal = new AbortController().signal;
   const file = {
     kind: "file" as const,
@@ -429,8 +423,6 @@ if(process.argv.includes("--version")) {
     assert.equal(result.complete, false);
     assert.match(result.reason ?? "", /model-authored rules/);
   }
-  const tracer = createDependencyTracer(root, provider, 2);
-  t.after(() => tracer.close());
   const result = await tracer.trace(input(["calls.py"]));
   assert.equal(result.complete, false);
   assert.match(result.scopes[0].reason ?? "", /model-authored rules/);
@@ -443,17 +435,23 @@ if(process.argv.includes("--version")) {
     manifest.evidence.some(({ step }) => step.relation === "depends_on"),
   );
   await assert.rejects(readFile(marker), { code: "ENOENT" });
-  const rejected = await provider.run(
-    { ...file, rules: [basic("decode(...)")] },
-    signal,
+  const failed = await tracer.trace(
+    input(["calls.py"], [basic("decode(...)")]),
   );
-  assert.equal(rejected.complete, false);
+  const { coverage, ruleExecutions } = traceResponse(failed);
+  assert.equal(coverage.complete, false);
+  assert.equal(ruleExecutions?.length, 1);
+  assert.equal(coverage.partial.length, 1);
+  const [rejected] = coverage.partial;
+  assert.deepEqual(rejected.files ?? [rejected.path], ["calls.py"]);
+  assert.equal(rejected.ruleConfigSha256, ruleExecutions![0].configSha256);
+  assert.ok(!("rules" in rejected));
   assert.ok(
-    rejected.reason!.includes("native-syntax-error:" + "x".repeat(2200)),
+    rejected.reason.includes("native-syntax-error:" + "x".repeat(2200)),
     "native syntax diagnostics remain complete",
   );
-  assert.match(rejected.reason ?? "", /deciding-stdout-only-context/);
-  assert.match(rejected.reason ?? "", /all-error-fields-retained/);
+  assert.match(rejected.reason, /deciding-stdout-only-context/);
+  assert.match(rejected.reason, /all-error-fields-retained/);
   const partial = await provider.run(
     { ...file, rules: [basic("decode(...)", "partial-analysis")] },
     signal,
@@ -474,4 +472,59 @@ if(process.argv.includes("--version")) {
     "output-limit",
     "a completed native attempt retains configuration even when output is too large",
   );
+});
+
+test("a grouped call identifies only rule metadata common to every match", () => {
+  const execution = {
+    id: "run",
+    configSha256: "0".repeat(64),
+    config: { rules: [{ id: "A" }, { id: "B" }] },
+    engine: "opengrep",
+    taintIntrafile: false,
+  };
+  function call(nativeRuleId: string, offset: number, ruleExecutionId = "run") {
+    const provenance = { nativeRuleId, ruleExecutionId };
+    return {
+      source: "consumer.py",
+      step: {
+        ...provenance,
+        from: { kind: "file", name: "consumer.py" },
+        relation: "candidate_call",
+        calleeText: "decode",
+      },
+      match: {
+        ...provenance,
+        start: { line: 1, col: offset + 1, offset },
+        end: { line: 1, col: offset + 7, offset: offset + 6 },
+      },
+    };
+  }
+  const a = call("A", 0);
+  const b = call("B", 8);
+  for (const evidence of [
+    [a, b],
+    [b, a],
+  ]) {
+    const result = trace(...evidence);
+    result.scopes[0]!.ruleExecution = execution;
+    const full = traceResponse(result);
+    const view = boundTraceResponse(full);
+    assert.equal(view.trace.length, 1);
+    const [row] = view.trace;
+    assert.equal(row.ruleExecutionId, "run");
+    assert.equal(row.nativeRuleId, undefined);
+    assert.deepEqual(
+      row.evidence[0].matches,
+      evidence.map((item) => item.match),
+    );
+    assert.deepEqual(view.ruleExecutions?.[0].ruleIds, ["A", "B"]);
+    // @ts-expect-error Only the full response has a configuration.
+    assert.equal(view.ruleExecutions?.[0].config, undefined);
+    assert.deepEqual(full.ruleExecutions?.[0].config, execution.config);
+    assert.equal(a.step.nativeRuleId, "A");
+    assert.equal(b.step.nativeRuleId, "B");
+  }
+  const [row] = traceResponse(trace(a, call("A", 8, "other"))).trace;
+  assert.equal(row.nativeRuleId, "A");
+  assert.equal(row.ruleExecutionId, undefined);
 });

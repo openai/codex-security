@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseContractJson } from "../contract-json";
@@ -11,6 +12,26 @@ export function reducerIteration(output: string) {
     basename(output) === "output" ? dirname(output) : output,
   );
   return BigInt(/^dedup-(\d+)$/u.exec(label)?.[1] ?? "0");
+}
+
+export function latestResult(db: DatabaseSync, id: string) {
+  let latest = -1n,
+    selected = null;
+  for (const row of db
+    .prepare(
+      `SELECT json_quote(result_manifest_path) AS path FROM deep_scan_workers
+    WHERE scan_id=? AND kind='dedup' AND status='succeeded' AND result_manifest_path!=''
+    ORDER BY coalesce(completed_at,'') DESC,id DESC`,
+    )
+    .all(id)) {
+    const path: string = JSON.parse(String(row.path));
+    const iteration = reducerIteration(dirname(path));
+    if (iteration > latest) {
+      latest = iteration;
+      selected = path;
+    }
+  }
+  return selected;
 }
 
 interface Reducer {

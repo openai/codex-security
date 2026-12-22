@@ -1,4 +1,3 @@
-import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
 import {
   lstat,
@@ -20,6 +19,7 @@ import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
 import { isWithin } from "./trusted-executable.js";
+import { decodeUtf8Input } from "./utf8.js";
 import type { ScanPromptSettings } from "./scan-settings.js";
 
 /** Canonical source directories, or null when a checkout cannot be verified. */
@@ -111,12 +111,6 @@ export async function checkDocumentPath(
     const target = await readlink(entry);
     directories.add(isAbsolute(target) ? target : `${owner}${sep}${target}`);
   }
-}
-
-export function decodeUtf8Input(bytes: Buffer, path: string): string {
-  if (!isUtf8(bytes))
-    throw new CodexSecurityError(`Input file must be valid UTF-8: ${path}`);
-  return bytes.toString("utf8");
 }
 
 export async function readUtf8InputFile(

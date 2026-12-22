@@ -22,9 +22,13 @@ test.each([
   async (levels, winner) => {
     const answers: SeverityDecision[] = levels.map((level, i) => ({
       findingId: "finding",
-      decision: level === null ? "excluded" : "assessed",
-      level,
-      rubricLabel: level === null ? null : `${level}-${i}`,
+      ...(level === null
+        ? { decision: "excluded" as const, level, rubricLabel: null }
+        : {
+            decision: "assessed" as const,
+            level,
+            rubricLabel: `${level}-${i}`,
+          }),
       rationale: `Review ${i}`,
       confidence: i === 0 ? "low" : "high",
       reviewTrigger: `Missing fact ${i}`,

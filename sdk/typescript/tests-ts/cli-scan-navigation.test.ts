@@ -89,6 +89,27 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
+  test.each(["patch", "verify-fix", "publish scan"])(
+    "%s --scan latest refuses to fall back to a sibling worktree",
+    async (command) => {
+      const cli = createCliTest(main);
+      const args = [...command.split(" "), "--scan", "latest"];
+      if (command === "publish scan")
+        args.push("--to", "linear", "--linear-team", "EXAMPLE", "--dry-run");
+      const requests: string[][] = [];
+      const deps = dependencies({
+        onWorkbench: (args) => {
+          requests.push([...args]);
+          return { scans: [{ scanId: latestId, inCurrentWorktree: false }] };
+        },
+      });
+      expect(await cli.runCli(args, deps)).toBe(2);
+      expect(requests.map(([name]) => name)).toEqual(["list-scans"]);
+      expect(requests[0]).toContain("--prefer-worktree");
+      expect(cli.stderr.text()).toContain(`--scan ${latestId}`);
+    },
+  );
+
   test.each(["sync", "async"] as const)(
     "returns the saved result or history error after a %s stderr failure",
     async (kind) => {
@@ -223,12 +244,57 @@ describe("scan navigation", () => {
       const summary =
         '"quoted", \u001b]0;test\u0007 and \u007f\u009d0;test\u009c';
       const scan = { ...completed, findings: [{ title, summary }] };
+      const preview = {
+        scanId: completedId,
+        uploadId: completedId,
+        destination: { type: "linear" as const, teamId: "team" },
+        created: [],
+        failed: [],
+        counts: { findings: 1, created: 0, failed: 0 },
+        issues: [
+          {
+            findingId: "finding-1",
+            occurrenceId: "occ-1",
+            title,
+            description: summary,
+          },
+        ],
+        dryRun: true,
+      };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
-      for (const command of [
-        ["scans", "show", completedId],
-        ["findings", "false-positive", "occ-1", "--reason", "Unreachable"],
-      ]) {
-        const result = command[0] === "scans" ? scan : { scan };
+      deps.publishScan = async () => preview;
+      const severity = {
+        schemaVersion: 1 as const,
+        assessedAt: startedAt,
+        scanId: completedId,
+        rubricSha256: null,
+        knowledgeBaseSha256: null,
+        assessments: [
+          {
+            findingId: "finding-1",
+            occurrenceId: "occ-1",
+            inputSha256: "a".repeat(64),
+            source: "rubric" as const,
+            decision: "assessed" as const,
+            level: "high" as const,
+            rubricLabel: null,
+            rationale: title,
+            confidence: "high" as const,
+            reviewTrigger: summary,
+          },
+        ],
+      };
+      deps.classifyScanSeverity = async () => severity;
+      const publish = ["publish", "scan", "completed-scan", "--dry-run"];
+      for (const [command, result] of [
+        [["scans", "show", completedId], scan],
+        [
+          ["findings", "false-positive", "occ-1", "--reason", "Unreachable"],
+          { scan },
+        ],
+        [[...publish, "--to", "linear", "--linear-team", "team"], preview],
+        [["classify-severity", "--scan", "latest"], severity],
+      ] as const) {
         const cli = createCliTest(main, { stdout: true });
         const args = [...command, "--format", format];
         expect(await cli.runCli(args, deps)).toBe(0);
@@ -462,8 +528,8 @@ test("full scan output retrieves dismissed occurrences beyond the preview", asyn
       expect(args[args.indexOf("--scan-id") + 1]).toBe(completedId);
       return {
         findingsPage: args.includes("--offset")
-          ? { findings: [dismissed] }
-          : { findings: [{}], nextOffset: 1 },
+          ? { scanId: completedId, findings: [dismissed] }
+          : { scanId: completedId, findings: [{}], nextOffset: 1 },
       };
     },
   });

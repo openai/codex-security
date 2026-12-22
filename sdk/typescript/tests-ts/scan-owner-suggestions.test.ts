@@ -9,7 +9,7 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "scan-owners-");
 
-async function fixture() {
+async function fixture(mode: ScanResult["mode"] = "repository") {
   const root = await temporaryDirectory();
   const repository = join(root, "service");
   await mkdir(repository);
@@ -23,6 +23,7 @@ async function fixture() {
   const revision = git(root, "rev-parse", "HEAD");
   const result = new ScanResult({
     ...fakeResult(["high"]),
+    mode,
     scanDir: await temporaryDirectory(),
   });
   const target = result.manifest.scan.target;
@@ -31,7 +32,7 @@ async function fixture() {
   Object.assign(result.findings.findings[0]!, {
     findingId: "first",
     occurrenceId: "first-occurrence",
-    locations: [{ path: "handler.ts", startLine: 1 }],
+    locations: [{ path: "./handler.ts", startLine: 1 }],
     title: "Handler",
     summary: "Handler issue.",
   });
@@ -52,9 +53,20 @@ async function fixture() {
       join(result.scanDir, "findings.json"),
     ];
     await Promise.all(sealed.map((file) => writeFile(file, "Original bytes")));
-    const path = await writeScanOwnerSuggestions(repository, result, writer, {
+    const options = {
+      model: "recorded-model",
+      reasoningEffort: "recorded-effort",
+      environment: { ...process.env, CODEX_HOME: result.scanDir },
       codex,
-    });
+    };
+    // Sealed scans already have a resolved model and never read ambient inference settings.
+    await writeFile(join(result.scanDir, "config.toml"), "invalid = [");
+    const path = await writeScanOwnerSuggestions(
+      repository,
+      result,
+      writer,
+      options,
+    );
     expect(result.findings).toEqual(before);
     expect(codex.startThread).not.toHaveBeenCalled();
     expect(path).toBe(join(result.scanDir, "owner-suggestions.json"));
@@ -69,7 +81,7 @@ async function fixture() {
 }
 
 test("uses the diff head and service path to resolve colliding CODEOWNERS entries", async () => {
-  const { root, revision, target, write } = await fixture();
+  const { root, revision, target, write } = await fixture("diff");
   await writeFile(join(root, "handler.ts"), "export const root = 1;\n");
   await writeFile(
     join(root, "CODEOWNERS"),
@@ -78,11 +90,12 @@ test("uses the diff head and service path to resolve colliding CODEOWNERS entrie
   git(root, "add", ".");
   git(root, "commit", "-qm", "Declare owners");
   target.kind = "git_diff";
-  delete target.revision;
   target.baseRevision = revision;
   target.headRevision = git(root, "rev-parse", "HEAD");
   expect(await write()).toMatchObject({
     schemaVersion: 2,
+    model: "recorded-model",
+    reasoningEffort: "recorded-effort",
     revision: target.headRevision,
     results: [
       {
@@ -105,5 +118,15 @@ test("uncommitted targets and a moved checkout permit neither inference nor writ
   git(root, "commit", "--allow-empty", "-qm", "Moved checkout");
   await expect(write()).rejects.toThrow("checkout does not match");
   expect(codex.startThread).not.toHaveBeenCalled();
+  expect(writer.restore).not.toHaveBeenCalled();
+});
+
+test("working-tree diffs cannot use the committed owners even at the same head", async () => {
+  const { target, revision, writer, write } = await fixture("working_tree");
+  target.kind = "git_diff";
+  delete target.revision;
+  target.headRevision = revision;
+  target.baseRevision = revision;
+  await expect(write()).rejects.toThrow("committed Git content");
   expect(writer.restore).not.toHaveBeenCalled();
 });

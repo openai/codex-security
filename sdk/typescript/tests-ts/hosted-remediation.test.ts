@@ -4,10 +4,11 @@ import { readFile } from "node:fs/promises";
 import { afterEach, expect, mock, test } from "bun:test";
 import {
   runHostedRemediation,
+  runHostedRemediationProtocol,
   type HostedRemediationInput,
   type RemediationExecutor,
 } from "../src/index.js";
-import { parseFindingPatch } from "../src/remediation.js";
+import { parseFindingPatch, type FindingPatch } from "../src/remediation.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -204,6 +205,18 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
 
 test.each([
   { status: "verified", verification: undefined },
+  { status: "verified", verification: "Checked", files: [] },
+  { status: "no_change", verification: "Checked", files: ["guard.ts"] },
+  {
+    status: "verified",
+    verification: "Checked",
+    files: ["src/../../outside.ts"],
+  },
+  { status: "verified", verification: "Checked", files: ["C:outside.ts"] },
+  { status: "verified", verification: "Checked", files: ["./"] },
+  { status: "verified", verification: "Checked", files: ["src\\..\\"] },
+  { status: "verified", verification: "Checked", files: ["a\0.ts"] },
+  { status: "failed", reason: "Test failed", files: ["..\\outside.ts"] },
   { status: "no_change", verification: " " },
   { status: "verified", verification: "\x1b[0m" },
   { status: "blocked", reason: undefined },
@@ -217,11 +230,47 @@ test.each([
   expect(() =>
     parseFindingPatch(
       JSON.stringify({
-        patches: [{ occurrenceId: "finding-1", files: [], ...patch }],
+        patches: [
+          {
+            occurrenceId: "finding-1",
+            files: patch.status === "verified" ? ["guard.ts"] : [],
+            ...patch,
+          },
+        ],
       }),
       "finding-1",
     ),
   ).toThrow();
+});
+
+test.each([
+  { status: "verified", files: ["./src/a.ts"], verification: "Checked" },
+  { status: "no_change", files: [], verification: "Already safe" },
+  { status: "blocked", files: [], reason: "Unavailable source" },
+  { status: "failed", files: ["src/guard.ts"], reason: "Test failed" },
+] satisfies Omit<FindingPatch, "occurrenceId">[])(
+  "accepts the reported files for a $status patch",
+  (patch) => {
+    const result = { occurrenceId: "finding-1", ...patch };
+    expect(
+      parseFindingPatch(JSON.stringify({ patches: [result] }), "finding-1"),
+    ).toEqual(result);
+  },
+);
+
+test("hosted patch receipts reject additional occurrences", () => {
+  const patch = {
+    occurrenceId: "finding-1",
+    status: "no_change",
+    verification: "Already safe",
+    files: [],
+  };
+  const response = JSON.stringify({
+    patches: [patch, { ...patch, occurrenceId: "other" }],
+  });
+  expect(() => parseFindingPatch(response, patch.occurrenceId)).toThrow(
+    "No complete patch result",
+  );
 });
 
 test("malformed patch and verification results and unsuccessful executions keep their single host receipt", async () => {
@@ -246,6 +295,57 @@ test("malformed patch and verification results and unsuccessful executions keep 
   }
 });
 
+test.each(["non-object", "missing session"])(
+  "keeps a malformed host reply separate from the receipt (%s)",
+  async (scenario) => {
+    const params = await fixture("verify");
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const send = (frame: object) =>
+      input.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+    let rawExecution: unknown;
+    let result: unknown;
+    let requests = 0;
+    output.on("data", (line) => {
+      const frame = JSON.parse(String(line));
+      if (frame.method === "execution.run") {
+        requests++;
+        rawExecution =
+          scenario === "non-object"
+            ? 123
+            : {
+                requestId: frame.id,
+                status: "completed",
+                usage: { input_tokens: 2 },
+              };
+        send({ id: frame.id, result: rawExecution });
+      } else if (frame.id === "run") result = frame.result;
+    });
+    const run = runHostedRemediationProtocol(input, output);
+    send({ id: "run", method: "run", params });
+    const code = await run;
+    input.destroy();
+    output.destroy();
+    expect(requests).toBe(1);
+    expect(code).toBe(1);
+    expect(result).toMatchObject({
+      status: "failed",
+      error: { code: "INVALID_RESULT" },
+      rawExecution,
+    });
+    if (scenario === "missing session")
+      expect(result).toMatchObject({
+        error: {
+          message: expect.stringContaining(
+            "Completed execution requires a sessionId.",
+          ),
+        },
+      });
+    expect(result).not.toHaveProperty("execution");
+    expect(result).not.toHaveProperty("verification");
+  },
+);
+
 test("the revision is pinned before dispatch and after either operation", async () => {
   const input = await fixture();
   const run = mock(rejecting("Unexpected execution"));
@@ -266,6 +366,25 @@ test("the revision is pinned before dispatch and after either operation", async 
       error: { code: "INVALID_RESULT", reason: "revision_changed" },
     });
   }
+});
+
+test("mutating the dispatched request cannot rebind its receipt or identity", async () => {
+  const input = await fixture("verify");
+  const result = await runHostedRemediation(input, {
+    executor: {
+      async run(request) {
+        request.requestId = "other";
+        request.identity.attemptId = "other";
+        return receipt(request);
+      },
+    },
+  });
+  expect(result).toMatchObject({
+    status: "failed",
+    identity: input.identity,
+    execution: { requestId: "other" },
+    error: { code: "INVALID_RESULT" },
+  });
 });
 
 test("mismatched receipts and unreadable HEAD remain distinct from revision changes", async () => {

@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { importGitHubCodeScanningAlerts } from "../src/github.js";
@@ -90,7 +91,7 @@ test("an exported summary hides its repeated subgraph", () => {
 test.each(["cloud", "local"] as const)(
   "checks exported JSON numbers and isolates invalid siblings on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const score = Object.assign(new Number(2 ** 53), {
       toJSON: (key: string) => (key === "score" ? "9007199254740992" : 7),
     });
@@ -293,6 +294,16 @@ test("SARIF levels do not fabricate security severity and malformed siblings rem
       reason: "GitHub finding must be an object.",
     },
   ]);
+});
+
+test("malformed repository and GHSA aliases exclude only the affected rows", () => {
+  const row = importedAdvisory();
+  row.advisory.ghsa_id = "GHſA-2345-6789-cfgh";
+  const alias = { ...importedAdvisory(), repository: "example/Kit" };
+  const result = advisories([alias, row, importedAdvisory()]);
+  expect(result.findings).toHaveLength(1);
+  expect(result.excluded[0]?.reason).toContain("OWNER/REPO");
+  expect(result.excluded[1]?.reason).toContain("matching GHSA IDs");
 });
 
 test("repository and global disclosures for the same GHSA keep separate provenance", () => {

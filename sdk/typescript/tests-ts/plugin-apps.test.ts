@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, sep } from "node:path";
+import { join, posix, sep } from "node:path";
 import { expect, test } from "bun:test";
 import { parse } from "yaml";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -63,12 +63,13 @@ test("the packaged plugin declares metadata and includes its assets", () => {
   }
 });
 
+const source = new URL("../../../plugins/codex-security/", import.meta.url);
+const shipped = new Set<string>(
+  JSON.parse(readFileSync(new URL("plugin-files.json", source), "utf8"))
+    .shippedExact,
+);
+
 test("all source skills ship with matching frontmatter and agent interfaces", () => {
-  const source = new URL("../../../plugins/codex-security/", import.meta.url);
-  const shipped = new Set<string>(
-    JSON.parse(readFileSync(new URL("plugin-files.json", source), "utf8"))
-      .shippedExact,
-  );
   const skills = readdirSync(new URL("skills/", source), {
     withFileTypes: true,
   })
@@ -91,6 +92,46 @@ test("all source skills ship with matching frontmatter and agent interfaces", ()
     );
     for (const field of ["display_name", "short_description", "default_prompt"])
       expect(ui[field], agent + " " + field).toMatch(/\S/u);
+  }
+});
+
+const library = "skills/security-references/assets/";
+
+test("the reference skill mirrors the plugin’s shared files", () => {
+  const shared = [...shipped].filter((path) =>
+    /^(references|schemas|examples|templates)\//u.test(path),
+  );
+  const copies = [...shipped].filter((path) => path.startsWith(library));
+  expect(copies.sort()).toEqual(shared.map((path) => library + path).sort());
+  for (const path of shared) {
+    expect(readFileSync(join(PLUGIN_ROOT, library, path)), path).toEqual(
+      readFileSync(join(PLUGIN_ROOT, path)),
+    );
+  }
+});
+
+test("single-skill readers can follow external references in skills and shared guides", () => {
+  for (const path of shipped) {
+    if (!path.endsWith(".md") || path.startsWith("skills/security-references/"))
+      continue;
+    const skill = /^skills\/[^/]+\//u.exec(path)?.[0];
+    const markdown = readFileSync(join(PLUGIN_ROOT, path), "utf8");
+    const links =
+      /(?:\]\(|`)((?:\.\.\/|schemas\/|<plugin_dir>\/)[\w./-]+\.(?:md|json))/gu;
+    for (const [, link] of markdown.matchAll(links)) {
+      const target = link!.startsWith("../")
+        ? posix.join(posix.dirname(path), link!)
+        : link!.replace("<plugin_dir>/", "");
+      if (skill && !target.startsWith(skill)) {
+        const entry = readFileSync(
+          join(PLUGIN_ROOT, skill, "SKILL.md"),
+          "utf8",
+        );
+        expect(entry, path).toContain("$codex-security:security-references");
+      }
+      const resource = target.startsWith("skills/") ? target : library + target;
+      expect(shipped, `${path} -> ${link}`).toContain(resource);
+    }
   }
 });
 

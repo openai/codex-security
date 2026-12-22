@@ -1,3 +1,4 @@
+import { macOwner } from "./mac-history.ts";
 import { hash } from "node:crypto";
 import { parse, sep, resolve } from "node:path";
 import { statSync } from "node:fs";
@@ -97,7 +98,7 @@ function repositoryEvidence(database: DatabaseSync, preview: boolean) {
     if (!tools) return;
     const metadata = statSync(path, { bigint: true, throwIfNoEntry: false });
     if (!metadata?.isDirectory()) return;
-    const identity = gitGeneration(path, tools.git, tools.stat);
+    const identity = gitGeneration(path, tools.git, tools.stat, false);
     if (!identity) return;
     const rows = scans.all(id, path);
     const strict = rows.every(
@@ -237,13 +238,38 @@ export function upgradeRepositoryGenerations(database: DatabaseSync) {
   }
 }
 
+export function upgradeMacVolumes(database: DatabaseSync) {
+  const targets = database
+    .prepare(
+      `SELECT id,current_path,repository_identity FROM security_targets
+       WHERE repository_identity GLOB 'repository_sha256_*' OR EXISTS (
+         SELECT 1 FROM scans WHERE target_id=security_targets.id AND repository_generation GLOB 'repository_sha256_*')`,
+    )
+    .all();
+  if (!targets.length) return;
+  const tools = migrationTools(database);
+  if (!tools) return;
+  for (const target of targets) {
+    const path = String(target.current_path);
+    const live = gitGeneration(path, tools.git, tools.stat);
+    if (live?.volumes)
+      macOwner(
+        database,
+        String(target.id),
+        path,
+        target.repository_identity as string | null,
+        live,
+      )?.upgrade?.();
+  }
+}
+
 export function stableTargetId(path: string): string {
   return "target_sha256_" + hash("sha256", "local-workspace\0" + path);
 }
 
 // Match str(Path(path)) when hashing old rows. Resolving '..' could silently
 // reassign scans beneath a symlink to a different checkout.
-function targetPath(path: string): string {
+export function legacyTargetPath(path: string): string {
   if (sep === "\\") path = path.replaceAll("/", sep);
   const root =
     sep === "/" && /^\/\/(?!\/)/u.test(path) ? "//" : parse(path).root;
@@ -306,7 +332,7 @@ export function backfillTargets(database: DatabaseSync): void {
     const path = String(row.target_path);
     let id = lookup.get(path)?.id;
     if (id === undefined) {
-      const canonical = targetPath(path);
+      const canonical = legacyTargetPath(path);
       id = stableTargetId(canonical);
       const timestamp = new Date().toISOString();
       const name = canonical === "." ? "" : parse(canonical).base;
@@ -316,7 +342,7 @@ export function backfillTargets(database: DatabaseSync): void {
           .get(id);
         if (
           !existing ||
-          !samePath(targetPath(String(existing.current_path)), canonical)
+          !samePath(legacyTargetPath(String(existing.current_path)), canonical)
         )
           throw new Error(
             "The repository target changed while it was being registered.",

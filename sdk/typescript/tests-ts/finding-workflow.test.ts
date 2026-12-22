@@ -1,7 +1,13 @@
+import type { JsonValue, JsonObject } from "../src/config.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, spyOn } from "bun:test";
 import { FindingWorkflow, workflowDigest } from "../src/finding-workflow.js";
+import {
+  workflowStages,
+  type WorkflowReceipts,
+  type WorkflowStages,
+} from "../src/workflow-receipts.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import {
   CheckpointedReviewRunner,
@@ -110,4 +116,135 @@ test(blankHome, async () => {
   expect(await reviewSettingsDigest({ ...environment, CODEX_HOME: "  " })).toBe(
     second,
   );
+});
+
+test("workflow digests retain canonical JSON bytes", () => {
+  const input = {
+    z: undefined,
+    a: [{ b: "雪", a: null }, undefined],
+    "10": 10,
+    "2": 2,
+  };
+  expect(workflowDigest(input)).toBe(
+    new Bun.CryptoHasher("sha256")
+      .update('{"2":2,"10":10,"a":[{"a":null,"b":"雪"},null]}')
+      .digest("hex"),
+  );
+});
+
+const published = {
+  scanId: "scan",
+  repositoryId: "repo",
+  findingIds: ["id"],
+  findingCount: 1,
+};
+const deduped = {
+  scanId: "scan",
+  uniqueFindingIds: ["a"],
+  duplicateGroups: [["a", "b"]],
+  deduplicationStatus: "completed",
+} satisfies WorkflowReceipts["dedupe"];
+
+test.each([
+  ["incomplete publication", { findingIds: ["id"] }, deduped],
+  ["preview", { ...published, dryRun: true }, deduped],
+  ["foreign publication", { ...published, scanId: "other" }, deduped],
+  ["foreign deduplication", published, { ...deduped, scanId: "other" }],
+  [
+    "missing representative",
+    published,
+    { ...deduped, scanRepresentativeFindingIds: [] },
+  ],
+])(
+  "replay rejects %s before any operation can run",
+  async (_, publish, dedupe) => {
+    const run = mock(async () => {
+      throw new Error("Unexpected operation");
+    });
+    const workflow = new FindingWorkflow(
+      "invalid",
+      process.env,
+      async () => ({
+        workflow: {
+          id: "invalid",
+          scanId: "scan",
+          stages: {
+            scan: { status: "completed", result: null },
+            publish: { status: "completed", result: publish },
+            dedupe: { status: "completed", result: dedupe },
+          },
+        },
+      }),
+      { workbenchOptions: { pluginRoot: ".", environment: {} } },
+    );
+    await expect(workflow.run("publish", run)).rejects.toThrow(
+      "Invalid saved findings workflow receipt",
+    );
+    expect(run).not.toHaveBeenCalled();
+  },
+);
+
+test("workflow recovery requires the registered ID and rejects malformed seal metadata", async () => {
+  const scanId = "workflow-scan";
+  const recover = (scan: JsonObject, recipe: JsonValue = null) =>
+    new FindingWorkflow("workflow", {}, async () => ({ scan, recipe }), {
+      workbenchOptions: { pluginRoot: ".", environment: {} },
+    }).registeredScan(scanId);
+  await expect(recover({ scanId: scanId + "-other" })).rejects.toThrow(
+    "different scan",
+  );
+  await expect(recover({ scanId, sealManifestDigest: 42 })).rejects.toThrow(
+    "Invalid registered workflow scan",
+  );
+  await expect(recover({ scanId }, [])).rejects.toThrow(
+    "Invalid registered workflow scan",
+  );
+  const legacy = {
+    scanId,
+    progress: { status: "complete" },
+    lifecycle: { scanId },
+  };
+  expect((await recover(legacy)).scan).toEqual(legacy);
+});
+
+test("a pending group write must agree with its saved deduplication", () => {
+  const stages = {
+    scan: { status: "completed", result: null },
+    publish: { status: "pending" },
+    dedupe: {
+      status: "running",
+      previousError: "Lost acknowledgement",
+      result: deduped,
+      pendingWrite: { groups: [["a", "b"]] },
+    },
+  } satisfies WorkflowStages;
+  expect(workflowStages.parse(stages)).toEqual(stages);
+  stages.dedupe.pendingWrite.groups = [["a", "c"]];
+  expect(workflowStages.safeParse(stages).success).toBe(false);
+});
+
+test("review snapshots preserve extensions and reject malformed required fields and paths", async () => {
+  const source = {
+    repository: "/repo",
+    revision: "head",
+    refsDigest: "refs",
+    content: "tree",
+    extra: "retained for digest",
+  };
+  const snapshot = (reply: JsonValue) =>
+    new FindingWorkflow(
+      "review",
+      process.env,
+      async () => ({ source: reply }),
+      {
+        workbenchOptions: { pluginRoot: ".", environment: {} },
+      },
+    ).sourceSnapshot("/repo", { optional: true });
+
+  expect(await snapshot(null)).toBeNull();
+  expect(await snapshot(source)).toEqual(source);
+  for (const invalid of [{}, { ...source, privateStatePaths: [1] }])
+    await expect(snapshot(invalid)).rejects.toThrow(
+      "Invalid workflow source snapshot",
+    );
 });

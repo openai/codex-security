@@ -133,6 +133,14 @@ test("credits a skill only when a successful command returns identifying content
   }
 });
 
+test("listing other headings alongside a scan does not load those skills", () => {
+  const headings = prepared.skills.map((entry) => entry.heading).join("\n");
+  const event = read(scan, {
+    aggregated_output: `${headings}\n${scan.heading}\n\n${scan.introduction}`,
+  });
+  assert.deepEqual(finish(scan.name, event).loadedSkills, [scan.name]);
+});
+
 test("requires exactly the intended workflow, including no workflow for ordinary requests", () => {
   const fix = skill("fix-finding");
   assert.equal(finish(null).passed, true);

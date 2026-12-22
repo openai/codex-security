@@ -32,6 +32,67 @@ function directory(t: TestContext) {
   return dir;
 }
 
+test(
+  "scoped Git inventories reject ambiguous case changes only inside the selection",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { generateInventory } = await importSource(
+      "src/helpers/generate-inventory.ts",
+      { define },
+    );
+    const root = directory(t);
+    const repo = join(root, "repo");
+    const scopesFile = join(root, "scopes.json");
+    const out = join(root, "files.jsonl");
+    const git = (...args: string[]) =>
+      childProcess.execFileSync("git", args, { cwd: repo });
+    fs.mkdirSync(join(repo, "src"), { recursive: true });
+    fs.mkdirSync(join(repo, "Équipe"));
+    fs.writeFileSync(join(repo, "Équipe/normal.ts"), "selected");
+    fs.writeFileSync(join(repo, "src/Routes.ts"), "original");
+    git("init", "-q");
+    git("config", "core.ignorecase", "true");
+    git("add", ".");
+    fs.renameSync(join(repo, "src/Routes.ts"), join(repo, "src/routes.ts"));
+    fs.writeFileSync(join(repo, "src/ROUTES.ts"), "other");
+
+    async function inventory(
+      scope: string,
+      excludePaths: string[] = [],
+      hosted = false,
+    ) {
+      fs.writeFileSync(scopesFile, JSON.stringify([scope]));
+      await generateInventory(
+        hosted ? "make-hosted-repo-scope-input" : "make-repo-scope-input",
+        { repo, scopesFile, out, excludePaths },
+      );
+      return JSON.parse(fs.readFileSync(out, "utf8"));
+    }
+
+    const expected = { path: "Équipe/normal.ts" };
+    assert.deepEqual(await inventory("Équipe"), expected);
+    assert.deepEqual(await inventory("Équipe", [], true), expected);
+    assert.deepEqual(await inventory(".", ["src"]), expected);
+    assert.deepEqual(
+      await inventory(".", ["src/ROUTES.ts", "src/routes.ts"]),
+      expected,
+    );
+    assert.deepEqual(await inventory("src/routes.ts"), {
+      path: "src/routes.ts",
+    });
+    await assert.rejects(inventory("src"), /Ambiguous Git working tree path/);
+    await assert.rejects(
+      inventory(".", ["src/ROUTES.ts"]),
+      /Ambiguous Git working tree path/,
+    );
+
+    fs.renameSync(join(repo, "src"), join(repo, "Src"));
+    fs.mkdirSync(join(repo, "SRC"));
+    assert.deepEqual(await inventory("Équipe"), expected);
+    await assert.rejects(inventory("Src"), /Ambiguous Git working tree path/);
+  },
+);
+
 test("inventory keeps a competing writer's temporary file", async (t) => {
   const { generateInventory } = await importSource(
     "src/helpers/generate-inventory.ts",
@@ -368,4 +429,14 @@ test("Git returns only requested preview text and checks the whole blob for bina
       { binary: false, preview: "ré" },
     ],
   );
+});
+
+test("multiline previews keep whole code points and literal ellipses within the shared budget", () => {
+  const data = Buffer.from(" \r\nαβ\rx\n...\n😀😃\n  ");
+  assert.equal(renderTextPreview(data, 11), "α\nx\n...\n");
+  assert.equal(renderTextPreview(data, 14), "α\nx\n...\n");
+  assert.equal(renderTextPreview(data, 15), "αβ\nx\n...\n😀");
+  const literals = Buffer.from("...\n...\nx");
+  assert.equal(renderTextPreview(literals, 8), "...\n...\n");
+  assert.equal(renderTextPreview(literals, 7), "...\n...");
 });

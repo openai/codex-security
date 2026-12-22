@@ -114,6 +114,31 @@ test(
     assert.deepEqual(details(), original);
     assert.deepEqual(await readFile(report), refreshed);
 
+    await t.test(
+      "legacy repair retries a busy writer before updating details",
+      async (t) => {
+        const { backfillLegacyDetails } = await importPluginSource(
+          "src/workbench/legacy-findings.ts",
+        );
+        clear();
+        const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
+        t.after(() => writer.close());
+        writer.exec("BEGIN IMMEDIATE");
+        const exec = db.exec.bind(db);
+        // Release the competing writer only after SQLite has reported contention.
+        t.mock.method(db, "exec", (sql: string) => {
+          try {
+            exec(sql);
+          } catch (error) {
+            writer.exec("ROLLBACK");
+            throw error;
+          }
+        });
+        assert.equal(await backfillLegacyDetails(db, scanId), true);
+        assert.deepEqual(details(), original);
+      },
+    );
+
     clear();
     const bytes = await readFile(manifest);
     await writeFile(manifest, Buffer.concat([bytes, Buffer.from(" ")]));

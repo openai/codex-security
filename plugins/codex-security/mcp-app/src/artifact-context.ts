@@ -2,9 +2,13 @@ import { workbenchArgs } from "./workbench-arguments.js";
 import { asRecord } from "./record.js";
 import { promises as fs } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import type { ArtifactContext } from "./artifact-io.js";
+import type { ParentArtifactContext } from "./artifact-io.js";
 
-export type { ArtifactContext } from "./artifact-io.js";
+export type {
+  ArtifactContext,
+  ParentArtifactContext,
+  WorkerArtifactContext,
+} from "./artifact-io.js";
 
 export type RunArtifactWorkbench = (
   arguments_: string[],
@@ -26,7 +30,7 @@ export async function createScanArtifactContext(
   scanId: string,
   runWorkbench: RunArtifactWorkbench,
   options: ScanArtifactContextOptions = {},
-): Promise<ArtifactContext> {
+): Promise<ParentArtifactContext> {
   if (!scanId.trim()) {
     throw new Error(
       "Codex Security artifact context requires a scan identity.",

@@ -4,8 +4,8 @@ import { parseJson } from "../helpers/json";
 import { bomEncoding, truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
-import { repositoryScope } from "./repository-scope";
-import { checkoutFailure } from "./scan-target";
+import { matchesGeneration, repositoryScope } from "./repository-scope";
+import { checkoutFailure, savedVolume } from "./scan-target";
 
 // The v1 empty tracked diff.
 export const cleanWorktreeDigest =
@@ -106,7 +106,7 @@ function priority(role: string | null) {
 /** Only sealed Git blobs can supply source bytes. */
 export function sourceForScan(database: DatabaseSync, scanId: string) {
   const statement = database.prepare(`
-    SELECT target_device, target_inode, CAST(json_object('path',target_path, 'revision',target_revision,
+    SELECT target_device, target_inode, target_volume_uuid, CAST(json_object('path',target_path, 'revision',target_revision,
       'generation',repository_generation,'scope',scope,'mode',mode,'diff',diff_target_kind,
       'snapshot',target_snapshot_digest,'scopes',source_scopes_json,'recipe',recipe_json
     ) AS BLOB) AS data FROM scans WHERE id=?`);
@@ -121,6 +121,7 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     return;
   }
   const unavailable = {
+    committedSelection: () => undefined,
     absolutePath: (_path: string) => undefined,
     excerpt: (_locations: Location[]) => null,
   };
@@ -128,14 +129,15 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     scan.path,
     row.target_inode,
     row.target_device,
+    savedVolume(database, scan.path, row.target_volume_uuid, scan.revision),
   );
-  if (failure === undefined) return;
+  // A noncanonical legacy path cannot supply source, but the indexed findings remain readable.
   if (failure !== null) return unavailable;
   return scanSource(scan, () => {
     const scope = repositoryScope(database, scan.path, decoder);
     if (
       scope?.checkout &&
-      (scan.generation === null || scope.generation === scan.generation)
+      (scan.generation === null || matchesGeneration(scope, scan.generation))
     )
       return scope.checkout;
   });
@@ -151,6 +153,21 @@ export function scanSource(
     if (resolved?.isWellFormed()) return resolved;
   }
   let reader: ReturnType<typeof sourceReader>;
+  function open() {
+    if (!reader && requested) {
+      const selected = checkout();
+      if (selected)
+        reader = sourceReader(
+          selected,
+          scan.path,
+          scan.revision,
+          requested.paths,
+          scan.scopes,
+          requested.legacyFiles,
+        );
+    }
+    return reader;
+  }
   let previous: string | undefined;
   let lines: string[] = [];
   function excerpt(locations: Location[]) {
@@ -172,26 +189,15 @@ export function scanSource(
         absolutePath(location.path) !== undefined,
     );
     if (!candidates.length) return null;
-    if (!reader) {
-      const selected = checkout();
-      if (!selected) return null;
-      reader = sourceReader(
-        selected,
-        scan.path,
-        scan.revision,
-        requested.paths,
-        scan.scopes,
-        requested.legacyFiles,
-      );
-      if (!reader) return null;
-    }
+    const source = open();
+    if (!source) return null;
     candidates.sort((a, b) => priority(a.role) - priority(b.role));
     for (const location of candidates) {
       try {
-        const id = reader.blob(location.path);
+        const id = source.blob(location.path);
         if (!id) continue;
         if (id !== previous) {
-          lines = linesOf(reader.read(id));
+          lines = linesOf(source.read(id));
           previous = id;
         }
         const result = numbered(lines, location);
@@ -204,6 +210,7 @@ export function scanSource(
   }
   return {
     absolutePath,
+    committedSelection: () => open()?.committedSelection(),
     excerpt(locations: Location[]) {
       try {
         return excerpt(locations);

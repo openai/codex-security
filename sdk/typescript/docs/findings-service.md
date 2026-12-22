@@ -467,7 +467,9 @@ moves to another origin, set `--findings-url` to its new base URL.
 | `POST` | `/v1/dedupe-groups`                     | A successful JSON acknowledgement, such as `{}`.                         |
 
 Publication sends `{findings, repositoryId}`. Candidate requests include either
-`repositoryId` or `allRepositories=true`. Group writes send
+`repositoryId` or `allRepositories=true`. The returned `finding.findingId` must
+match the requested ID. The SDK rejects mismatches and incomplete candidate
+records before starting reviews or saving groups. Group writes send
 `{groups: [[findingId, ...], ...]}`; repeated membership must be idempotent for
 workflow retries. Both POST endpoints must persist their writes before
 acknowledging them and return a JSON body. Supply your service’s base URL to use

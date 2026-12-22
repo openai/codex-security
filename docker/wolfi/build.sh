@@ -5,8 +5,8 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: ./build.sh [NEW_OUTPUT_DIR]   (default: ./build next to this script)
-Requires Linux with an x86_64-capable melange/bubblewrap runner, melange 0.61.1,
-apko 1.4.13, Node 24.15+, npm 11, and OpenSSL.
+Requires Linux with an x86_64-capable melange/bubblewrap runner, melange 0.66.3,
+apko 1.5.15, Node 24.15+, npm 11, and OpenSSL.
 APKO and MELANGE optionally name the installed tool executables.
 Local builds use pnpm pack with the SDK and plugin dependencies installed.
 STAGED_PAYLOAD optionally names a verified payload for a scanner OS update.
@@ -20,8 +20,8 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 root=$(cd "$(dirname "$0")" && pwd -P)
 out=${1:-"$root/build"}
 apko=${APKO:-apko}; melange=${MELANGE:-melange}
-"$apko" version | grep -Eq '^GitVersion:[[:space:]]+v1\.4\.13$' || die 'Expected apko 1.4.13'
-"$melange" version | grep -Eq '^GitVersion:[[:space:]]+v0\.61\.1$' || die 'Expected melange 0.61.1'
+"$apko" version | grep -Eq '^GitVersion:[[:space:]]+v1\.5\.15$' || die 'Expected apko 1.5.15'
+"$melange" version | grep -Eq '^GitVersion:[[:space:]]+v0\.66\.3$' || die 'Expected melange 0.66.3'
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 24 || (major === 24 && minor < 15)) throw Error("Node 24.15+ required")'
 if [[ -n ${STAGED_PAYLOAD:-} ]]; then
   : "${SCANNER_TARBALL:?Missing scanner release for OS update}"
@@ -60,7 +60,7 @@ node "$root/build-inputs.mts" key
 "$apko" lock builder.yaml --arch x86_64 --output builder.lock.json --cache-dir "$scratch/cache"
 # Sign an index over exactly the APK bytes authenticated by the builder lock.
 snapshot=$scratch/builder-repo
-pins=$(node "$root/build-inputs.mts" builder builder.lock.json "$snapshot")
+pins=$(node "$root/build-inputs.mts" builder builder.lock.json "$snapshot" "$scratch/cache")
 "$melange" index --arch x86_64 --signing-key "$scratch/melange.rsa" \
   --output "$snapshot/x86_64/APKINDEX.tar.gz" "$snapshot"/x86_64/*.apk
 # Stage the scanner and render its digest. The reviewed OS locks stay fixed.

@@ -1,9 +1,10 @@
+import type { WorkflowSource } from "../finding-store";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
-import * as z from "zod/v4";
+import { recoveredScanCost } from "../scan-cost-schema";
 import { resolvedPathText } from "../helpers/helper-files";
 import {
   parseJson,
@@ -17,7 +18,7 @@ import { prepareTargetCheck } from "./checked-target";
 import { targetWarnings } from "./completion-target";
 import { stripScanText } from "./scan-text";
 import { dataVersion, transaction } from "./transaction";
-import { costWarning, recordedEstimate } from "./usage-schema";
+import { costWarning } from "./usage-schema";
 import { parseUsageJson } from "./usage-values";
 
 const bindings = {
@@ -31,41 +32,19 @@ const bindings = {
 const stages = ["scan", "publish", "dedupe"] as const;
 type Stage = (typeof stages)[number];
 type RecordValue = Record<string, unknown>;
+type StageState = {
+  status: "pending" | "running" | "completed" | "failed";
+  result?: unknown;
+  error?: string;
+  previousError?: string;
+};
 type State = RecordValue & {
   id: string;
-  stages: Record<Stage, RecordValue>;
+  stages: Record<Stage, StageState> & {
+    dedupe: StageState & { pendingWrite?: unknown };
+  };
   scope?: { repositoryId?: string; allRepositories?: boolean };
 };
-const amount = z.number().nonnegative();
-const bounds = z
-  .object({
-    context: z.literal("unknown"),
-    min: amount,
-    max: amount.nullable(),
-  })
-  .refine((v) => v.max === null || v.min <= v.max);
-const rates = z.object({
-  input: amount,
-  cacheRead: amount,
-  cacheWrite: amount,
-  output: amount,
-});
-const pricing = z.object({
-  asOf: z.string(),
-  source: z.string(),
-  context: z.literal("short"),
-  serviceTier: z.literal("standard"),
-  usdPerMillionTokens: rates,
-  longContextUsdPerMillionTokens: rates.optional().catch(undefined),
-});
-
-// Older receipts can carry independently invalid pricing and range metadata.
-const recorded = recordedEstimate.safeExtend({
-  cacheWriteInputTokensReported: z.boolean().optional().catch(undefined),
-  estimatedUsdRange: bounds.optional().catch(undefined),
-  pricing: pricing.optional().catch(undefined),
-});
-
 function recordedCost(json: string | null) {
   if (!json) return {};
   let saved: unknown;
@@ -83,7 +62,9 @@ function recordedCost(json: string | null) {
       (Array.isArray(usage.warnings) && usage.warnings.includes(costWarning)))
   )
     return { recordedCost: null };
-  const checked = recorded.safeParse("usage" in saved ? saved.cost : saved);
+  const checked = recoveredScanCost.safeParse(
+    "usage" in saved ? saved.cost : saved,
+  );
   return checked.success ? { recordedCost: checked.data } : {};
 }
 
@@ -126,7 +107,11 @@ function read(db: DatabaseSync, id: string): State | null {
   for (const stage of stages) {
     const value = state.stages[stage];
     value.status = saved[stage + "_status"];
-    if (saved[stage + "_error"] !== null) value.error = saved[stage + "_error"];
+    const error = saved[stage + "_error"];
+    if (error !== null) {
+      if (value.status === "running") value.previousError = error;
+      else value.error = error;
+    }
     if (stage in results) value.result = results[stage];
   }
   if ("dedupePendingWrite" in results)
@@ -150,7 +135,7 @@ function save(db: DatabaseSync, state: State, now: string) {
       : Number(state.scope.allRepositories),
     ...stages.flatMap((k) => [
       state.stages[k].status,
-      state.stages[k].error ?? null,
+      state.stages[k].error ?? state.stages[k].previousError ?? null,
     ]),
     stringifyJson(results, 0),
   ] as SQLInputValue[];
@@ -199,7 +184,10 @@ export function registerWorkflowScan(
   save(db, { ...state, scanId, scanDir }, now);
 }
 
-async function source(db: DatabaseSync, args: RecordValue) {
+async function source(
+  db: DatabaseSync,
+  args: RecordValue,
+): Promise<{ source: WorkflowSource | null }> {
   if (typeof args.repository !== "string")
     throw new Error("A workflow source repository is required.");
   const evidence = args.evidence === true;
@@ -293,24 +281,29 @@ function change(
     state[field] = value;
   }
   if (args.action !== "bind") {
-    const stage = args.stage as Stage;
-    if (!stages.includes(stage)) throw new Error("Unknown workflow stage.");
+    const stage = stages.find((candidate) => candidate === args.stage);
+    if (!stage) throw new Error("Unknown workflow stage.");
     const current = state.stages[stage];
     if (current.status !== "completed") {
-      if (args.action === "begin") current.status = "running";
-      else if (args.action === "complete" && "result" in args)
+      if (args.action === "begin") {
+        if (current.error !== undefined) current.previousError = current.error;
+        delete current.error;
+        current.status = "running";
+      } else if (args.action === "complete" && "result" in args)
         state.stages[stage] = { status: "completed", result: args.result };
-      else if (args.action === "fail" && "error" in args) {
+      else if (args.action === "fail" && typeof args.error === "string") {
         current.status = "failed";
+        delete current.previousError;
         current.error = args.error;
         if ("result" in args) current.result = args.result;
       } else if (
         args.action === "prepare-dedupe" &&
+        stage === "dedupe" &&
         "pendingWrite" in args &&
         "result" in args
       ) {
         current.result = args.result;
-        current.pendingWrite = args.pendingWrite;
+        state.stages.dedupe.pendingWrite = args.pendingWrite;
       } else throw new Error("Unknown workflow action.");
     }
   }

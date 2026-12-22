@@ -1,7 +1,9 @@
+import { confirmedOccurrences } from "./comparison-history";
+import { leadFlag, preservedLeadIds } from "./finding-groups";
 import { iterateRows } from "./sqlite-rows";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { microsecondKey, scanStartKey } from "./scan-summary";
+import { scanStartKey } from "./scan-summary";
 
 type Link = {
   scanId: string;
@@ -45,7 +47,7 @@ const linked = (seed: string) => `
     CROSS JOIN finding_occurrences dst ON dst.id =
       CASE WHEN m.before_occurrence_id = src.id THEN m.after_occurrence_id ELSE m.before_occurrence_id END
   )
-  SELECT json_array(c.selected, s.started_at, json_object(${linkFields}, 'reason', COALESCE(direct.reason, ?))) AS item
+  SELECT json_array(c.selected, s.started_at, json_object(${linkFields}, 'reason', COALESCE(direct.reason, ?)), ${leadFlag}) AS item
   FROM component c
   LEFT JOIN finding_occurrences o ON o.finding_id = c.finding
   LEFT JOIN scans s ON s.id = o.scan_id
@@ -92,7 +94,7 @@ export function findingRelations(
   // the same confirmed links from each prospective stable finding ID.
   const start = scanStartKey(startedAt);
   if (!start) return;
-  starts.set(scanId, { timestamp: startedAt, key: microsecondKey(start) });
+  starts.set(scanId, { timestamp: startedAt, key: start });
   const rows = proposed
     ? iterateRows(database.prepare(linked(proposedPage)), [
         JSON.stringify(page),
@@ -103,12 +105,14 @@ export function findingRelations(
         scanId,
         sharedReason,
       ]);
+  const peers = new Set<string>();
+  let lead = false;
   for (const row of rows) {
-    const [selected, timestamp, link] = JSON.parse(String(row.item)) as [
-      string,
-      string | null,
-      Link,
-    ];
+    const [selected, timestamp, link, isLead] = JSON.parse(
+      String(row.item),
+    ) as [string, string | null, Link, number | null];
+    if (isLead) lead = true;
+    peers.add(link.findingId);
     const owner = link.scanId;
     // A NULL timestamp also signals a link with inconsistent scan ownership.
     if (timestamp === null || (owner === scanId && timestamp !== startedAt))
@@ -116,11 +120,7 @@ export function findingRelations(
     if (!starts.has(owner)) {
       const key = scanStartKey(timestamp);
       if (!key) return;
-      // Compare historical timestamps at microsecond precision.
-      starts.set(owner, {
-        timestamp,
-        key: microsecondKey(key),
-      });
+      starts.set(owner, { timestamp, key });
     }
     const group = groups.get(selected)!;
     const previous = group.get(link.occurrenceId);
@@ -128,7 +128,21 @@ export function findingRelations(
     group.set(link.occurrenceId, link);
   }
 
+  // A stable ID can bridge distinct callers. Restrict the displayed
+  // relations to the same occurrence component as the comparison.
+  const originals =
+    !proposed && starts.size > 1
+      ? preservedLeadIds(database, [...starts.keys()], peers)
+      : [];
+  const aliases =
+    !proposed && (lead || originals.length)
+      ? confirmedOccurrences(database, occurrenceIds, originals)
+      : undefined;
   for (const [id, group] of groups) {
+    if (aliases) {
+      for (const other of group.keys())
+        if (aliases.root(id) !== aliases.root(other)) group.delete(other);
+    }
     if (!group.has(id) && !proposed) return;
     const matches = [...group.values()].filter(
       (link) => link.occurrenceId !== id,

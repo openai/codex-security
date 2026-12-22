@@ -12,7 +12,7 @@ gh() {
       --pattern) pattern="$2"; shift ;;
       --dir) destination="$2"; shift ;;
       --title) shift ;;
-      --json) [[ "$2" == *assets* && "$2" == *isDraft* ]] || return 90; shift ;;
+      --json) [[ "$2" == *assets* && "$2" == *isDraft* && "$2" == *isPrerelease* ]] || return 90; shift ;;
       --verify-tag) verify=true ;;
       --latest=false) latest=false ;;
       --draft=false) draft=false ;;
@@ -26,7 +26,10 @@ gh() {
     view)
       [[ -d "$dir" ]] || return 1
       [[ -f "$dir/published" ]] && draft=false
-      ls "$dir/assets" | jq -Rn --argjson draft "$draft" '{isDraft: $draft, assets: [inputs | {name: .}]}'
+      local prerelease=false
+      [[ -f "$dir/prerelease" ]] && prerelease=true
+      ls "$dir/assets" | jq -Rn --argjson draft "$draft" --argjson prerelease "$prerelease" \
+        '{isDraft: $draft, isPrerelease: $prerelease, assets: [inputs | {name: .}]}'
       return ;;
     download) cp "$dir/assets/$pattern" "$destination"; return ;;
   esac

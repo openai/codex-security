@@ -84,12 +84,15 @@ test(
 
     // Exact timestamps pick c over b. Finding IDs break the remaining ties.
     await compare(["d", "c"]);
-    // Component decisions tie at microsecond precision. The running scan's
-    // larger occurrence ID reopens a, which also suppresses c through b.
+    // Only an exact tie lets z's larger occurrence ID reopen a and suppress c.
     add.run("z", "a", current, earlier);
     db.prepare(
       "INSERT INTO finding_triage (occurrence_id,status,updated_at) VALUES ('z','open',?)",
     ).run(earlier);
+    await compare(["d", "c"]);
+    db.prepare(
+      "UPDATE finding_triage SET updated_at=? WHERE occurrence_id='z'",
+    ).run(later);
     await compare(["d"]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");

@@ -124,7 +124,9 @@ test("update instructions follow the installation layout ahead of the invoking p
       "D:/release/.install/node_modules/pkg",
       "D:/release/.install/node.exe",
     ),
-  ).toContain("download and extract");
+  ).toContain(
+    "download and extract the latest Codex Security CLI archive (npm-v",
+  );
 });
 
 test("project updates preserve dependency type, manager and pnpm workspace scope", async () => {

@@ -4,8 +4,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutGit } from "./checkout-digest";
 import { isRecord } from "../record";
-import type { ScanManifest } from "../models";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import { readCompletionFile } from "./completion-binding";
 import {
   completionDocument,
@@ -18,7 +17,7 @@ import { observeWorkers, savedWorkers } from "./worker-observation";
 import { publicationWarning, retainedEvidence } from "./frozen-parent";
 import { scanCheckoutScope, setupTools } from "./repository-scope";
 import { recoverableReport } from "./scan-manifest";
-import { checkoutFailure } from "./scan-target";
+import { checkoutFailure, savedVolume } from "./scan-target";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -47,7 +46,12 @@ export const remediationStatusError =
 export function remediationReason(database: DatabaseSync, scan: Row) {
   if (scan.status !== "complete") return remediationStatusError;
   const path = String(scan.target_path);
-  const failure = checkoutFailure(path, scan.target_inode, scan.target_device);
+  const failure = checkoutFailure(
+    path,
+    scan.target_inode,
+    scan.target_device,
+    savedVolume(database, path, scan.target_volume_uuid, scan.target_revision),
+  );
   if (failure !== null) return failure;
   const revision = currentRevision(database, scan);
   if (revision === undefined)
@@ -93,7 +97,7 @@ function recoverableParent(dir: string, id: string) {
     if (!isRecord(scan) || !Array.isArray(findings?.findings)) return false;
     const coverage = usesExternalCoverage(scan)
       ? read("coverage.json")
-      : trackingReviewState(scan as unknown as ScanManifest["scan"]);
+      : draftReviewState(scan);
     if (!coverage) return false;
     return (
       !manifestIsSealed(scan) ||

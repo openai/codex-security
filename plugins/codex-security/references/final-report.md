@@ -6,6 +6,10 @@ The canonical inputs are `scan-manifest.json` and `findings.json`. The host vali
 
 Use the scan runtime's checkpoint writer and completion owner. Preserve authoritative metadata and identity throughout. Save the threat model, findings and pending candidates in early checkpoints. A checkpoint keeps the review open. Submit the final draft only when the assigned review is finished.
 
+Check the draft receipt for warnings about missing files or line ranges beyond the end of a file. Standard scans and Deep discovery workers check in-scope `locations` and `codeEvidence` against the current checkout. Reopen the cited source and correct the draft before finishing. Follow the identity correction rules below if the primary location changes. Keep the finding and describe any unresolved uncertainty if you cannot verify the source.
+
+Completion records remaining citation warnings in the manifest when it can verify the original checkout. These checks skip diff scans, imported reports and previously sealed results. They do not establish that a quoted snippet matches the source or that the finding is valid.
+
 Completion validates existing artifacts; it does not perform missing phases or create an absent draft. Do not claim completion or finish an existing scan goal until finalization succeeds and the generated report exists. No new goal is required by this reference.
 
 If completion includes supplemental `validation`, link its report and summarize its conclusions separately from the sealed source findings. An unavailable provider does not invalidate the completed source scan.
@@ -22,7 +26,7 @@ Use `schemas/tools/scan-draft.schema.json` for new drafts and `finding-detail-fi
 
 Use `scope` for reviewed context, artifacts, runtime/test status, validation mode, and limitations. Preserve the completed canonical `threatModel`, including source citations and uncertainty; do not reconstruct it from the final findings. A supplied or completed Markdown model is retained as `{ "format": "markdown", "content": "<exact model text>" }`. A historical context file can supply missing content but must not replace a newer canonical model.
 
-The generated `report.md` counts informational findings and omits their details. Read those findings in `findings.json` or export them as SARIF or CSV.
+The generated `report.md` counts informational findings and omits their details. Read those findings in `findings.json` or export them as SARIF, CSV, or HTML.
 
 ## Review State And Pending Work
 
@@ -51,7 +55,7 @@ Detailed vulnerability writeups and hardening proposals are derived, unsealed ou
 
 An MCP `-32602` or `isError: true` input-validation rejection makes no draft write. Correct the rejected fields in the same draft, preserving valid evidence and pending work, then resubmit. Do not repeat an unchanged failing request or blindly retry an ambiguous transport/write failure.
 
-For a required phase, artifact, or completion failure, preserve and report the actual diagnostic. Resolve a recoverable cause when the tool's state makes retry safe; do not claim a final report, a no-findings conclusion, or a successful structured result while completion remains unresolved. Preserve the durable scan for continuation rather than canceling or failing it merely because assembly is blocked. Do not resubmit an accepted final draft or repeat successful completion.
+For a required phase, artifact, or completion failure, preserve and report the actual diagnostic. Resolve a recoverable cause when the tool's state makes retry safe. Do not claim a final report, a no-findings conclusion, or a successful structured result while completion remains unresolved. Preserve the durable scan for continuation when assembly is blocked. Do not resubmit an accepted final draft or repeat successful completion. If a later save reopens a Standard draft, review the newly pending work and submit an updated final draft once the review finishes.
 
 On explicit cancellation, stop additional model work. Use retained results and exports, distinguishing validated findings from pending candidates and recording incomplete scope. A stopped scan with no findings is not a clean-scan conclusion.
 

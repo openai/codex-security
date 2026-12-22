@@ -1,4 +1,4 @@
-import { usesScanAdmissions } from "./database";
+import { usesScanAdmissions, waitForBusyDatabase } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -97,7 +97,15 @@ export async function backfillLegacyDetails(
   }
 
   if (!updates.length) return false;
-  db.exec("BEGIN IMMEDIATE");
+  // Retry only the lock acquisition. Repeating the repair could rewrite reports.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      break;
+    } catch (error) {
+      await waitForBusyDatabase(error, attempt);
+    }
+  }
   let committed = false;
   try {
     // Another scan's progress also changes data_version. Recheck the repair

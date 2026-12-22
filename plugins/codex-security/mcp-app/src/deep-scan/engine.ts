@@ -3,6 +3,7 @@ import {
   type RunArtifactWorkbench,
 } from "../artifact-context.js";
 import { recordCodexSecurityScanDraftViaWorkbench } from "../artifact-scan-draft.js";
+import { inheritedToolPaths } from "../helpers/inventory-git.js";
 import { runHelperWithInput } from "../run-helper.js";
 import { CodexSdkWorkerExecutor } from "./executor.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
@@ -60,7 +61,7 @@ export function startDeepScanEngine(options: {
       onStart: options.onStart,
       handoffClaimToken,
       threadId,
-      checkFreshTarget: (state, signal) => checkFreshTarget(state, signal),
+      checkFreshTarget,
       onComplete: async (draft, signal, publication) => {
         const context = await createScanArtifactContext(
           run.scanId,
@@ -97,12 +98,15 @@ export function startDeepScanEngine(options: {
 export async function checkFreshTarget(
   run: DeepScanRunState,
   signal: AbortSignal,
+  workbenchDatabasePath?: string,
 ): Promise<void> {
   if (signal.aborted) return;
   const input = JSON.stringify({
     targetPath: run.targetPath,
     includePaths: run.includePaths ?? [run.scope],
     filePaths: run.filePaths ?? [],
+    excludePaths: run.excludePaths,
+    workbenchDatabasePath,
   });
   const label = "Deep Scan target check";
   try {
@@ -113,7 +117,15 @@ export async function checkFreshTarget(
       input,
       label,
       signal,
-      {},
+      // Match inventory's Git settings and loader paths without Node startup overrides.
+      inheritedToolPaths([
+        "USERPROFILE",
+        "SystemRoot",
+        "ProgramFiles",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_COUNT",
+        "CODEX_SECURITY_GIT",
+      ]),
     );
     if (result !== "ok" && !signal.aborted)
       throw new Error("Missing Deep Scan target check result.");

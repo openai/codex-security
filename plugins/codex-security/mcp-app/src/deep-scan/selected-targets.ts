@@ -8,14 +8,21 @@ import {
   openSync,
   readlinkSync,
 } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path.js";
 import { fsPath, resolvedPathText } from "../helpers/helper-files.js";
+
+import { sourceMetadata } from "../helpers/inventory-paths.js";
+import { withReadOnlyDatabase } from "../workbench/database.js";
+import { setupTools } from "../workbench/repository-scope.js";
+import { inventoryFor, type Inventory } from "./target-inventory.js";
 
 interface Selection {
   targetPath: string;
   includePaths: string[];
   filePaths: string[];
+  excludePaths?: string[];
+  workbenchDatabasePath?: string;
 }
 
 // Linux O_PATH requires no read permission on selected files and never
@@ -43,7 +50,12 @@ function inspect(
   root: number | undefined,
   selection: string,
   file: boolean,
-  pending?: string[],
+  search?: {
+    inventory: () => Inventory | undefined;
+    pending: { path: string; parent?: Inventory }[];
+    excluded: Set<string>;
+    report: (error: unknown) => void;
+  },
 ): boolean {
   const parts = selection.split(windows ? /[\\/]/u : "/");
   if (
@@ -90,7 +102,14 @@ function inspect(
       );
     if (!info.isDirectory())
       throw new Error(`Expected a regular file or directory: '${current}'`);
-    if (!pending) return false;
+    if (!search) return false;
+    let inventory;
+    try {
+      inventory = search.inventory();
+    } catch (error) {
+      search.report(error);
+      return false;
+    }
 
     // Links encountered during enumeration count as content. Keep raw
     // POSIX filename bytes for subsequent lookups.
@@ -102,11 +121,22 @@ function inspect(
     );
     try {
       for (let entry; (entry = directory.readSync());) {
-        if (!entry.isDirectory()) return true;
         const name = windows
           ? entry.name
           : decodePosixBytes(Buffer.from(entry.name));
-        pending.push(join(selection, name));
+        if (sourceMetadata.has(name)) continue;
+        const child = join(selection, name);
+        if (search.excluded.has(child)) continue;
+        if (
+          inventory &&
+          !inventory.files.includes(
+            relative(inventory.root, join(current, name)).split(sep).join("/"),
+          )
+        )
+          continue;
+        if (entry.isFile() || entry.isSymbolicLink()) return true;
+        if (entry.isDirectory())
+          search.pending.push({ path: child, parent: inventory });
       }
     } finally {
       directory.closeSync();
@@ -129,24 +159,63 @@ export function checkSelectedTargets({
   targetPath,
   includePaths,
   filePaths,
+  excludePaths = [],
+  workbenchDatabasePath,
 }: Selection): "ok" {
   const files = new Set(filePaths);
+  const excluded = new Set(excludePaths.map((path) => join(path)));
   const root = openRoot(targetPath);
   try {
     // Validate every selection before accepting content from any of them.
-    for (const path of includePaths)
-      inspect(targetPath, root, path, files.has(path));
-
+    const selected = includePaths
+      .map((path) => ({
+        path,
+        file: inspect(targetPath, root, path, files.has(path)),
+      }))
+      .filter(({ path }) => {
+        const parts = join(path).split(sep);
+        return (
+          !excluded.has(".") &&
+          !parts.some((_, i) => excluded.has(parts.slice(0, i + 1).join(sep)))
+        );
+      });
+    // Explicitly selected files need not appear in the ordinary Git inventory.
+    if (selected.some(({ file }) => file)) return "ok";
+    const { git } = workbenchDatabasePath
+      ? withReadOnlyDatabase(workbenchDatabasePath, (db) =>
+          setupTools(targetPath, db),
+        )
+      : setupTools(targetPath);
     let failure: unknown;
-    for (const selected of includePaths) {
-      const pending = [selected];
+    const report = (error: unknown) => {
+      failure ??= error;
+    };
+    for (const { path: selectedPath } of selected) {
+      const pending: { path: string; parent?: Inventory }[] = [
+        { path: selectedPath },
+      ];
       while (pending.length) {
-        const path = pending.pop()!;
+        const { path, parent } = pending.pop()!;
         try {
-          if (inspect(targetPath, root, path, files.has(path), pending))
+          const inventory = () =>
+            inventoryFor(
+              git,
+              join(targetPath, path),
+              report,
+              parent,
+              path === selectedPath,
+            );
+          if (
+            inspect(targetPath, root, path, false, {
+              pending,
+              excluded,
+              inventory,
+              report,
+            })
+          )
             return "ok";
         } catch (error) {
-          if (files.has(selected) || !filesystemFailure(error)) throw error;
+          if (!filesystemFailure(error)) throw error;
           failure ??= error;
         }
       }

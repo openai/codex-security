@@ -4,7 +4,7 @@ import {
   startInvestigationTools,
   toolRegistry,
   type Tool,
-} from "./exploitability/investigation-session.js";
+} from "./validation/investigation-session.js";
 
 export type LeadRun = (
   prompt: string,

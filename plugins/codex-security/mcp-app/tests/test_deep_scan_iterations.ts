@@ -22,8 +22,12 @@ import {
 const { recordCodexSecurityWorkerScanDraft } = await importSource(
   "src/artifact-scan-draft.ts",
 );
-const { parseScanUnion, persistedScanUnion, scanUnionToDraft } =
-  await importSource("src/deep-scan/artifact-validation.ts");
+const {
+  allocatePublicationIdentities,
+  parseScanUnion,
+  persistedScanUnion,
+  scanUnionToDraft,
+} = await importSource("src/deep-scan/artifact-validation.ts");
 const { mergeBatch } = await importSource("src/deep-scan/iteration.ts");
 after(() => temporaryDirectories.cleanup());
 
@@ -349,6 +353,14 @@ test("an instance named only in one description distinguishes reports with diffe
     ["raw.packet/id", "Leaks raw.packet/id.", 1],
     ["raw-packet", "Input is raw. Packet leaks", 0],
     ["raw-packet", "Draw-packet or raw-packets", 0],
+    ["raw.packet/id", "draw.packet/idの後にRAW.PACKET/IDが続く", 1],
+    ["raw-packet", "ヘッダーraw-packetがそのまま転送される", 1],
+    ["raw-packet", "未经验证的raw-packet被直接转发", 1],
+    ["raw-packet", "검증되지 않은 raw-packet이 전달된다", 1],
+    ["raw-packet", "未検証のdraw-packetsが転送される", 0],
+    ["server", "serverα and βserver share a socket", 0],
+    ["s", "Delayed by 500µs", 0],
+    ["raw-packet", "raw-packet〇", 0],
   ] as const) {
     const packet = {
       ...base,
@@ -711,6 +723,30 @@ test("a report too large for even pairwise comparison cannot block later merges"
   assert.match(result.scope?.limitations?.join(" ") ?? "", /context window/);
 });
 
+test("a failed smaller assignment keeps earlier matches and explains the interrupted retry", async () => {
+  const result = empty();
+  await merge(
+    result,
+    { worker: [read, alias, broad] },
+    {
+      grade(rows) {
+        if (rows.length === 3 && rows[0].title === read.title) throw tooLarge;
+        if (rows[0].title === broad.title) throw unavailable;
+        return all(rows);
+      },
+      review: () => [],
+    },
+  );
+  assert.deepEqual(sourceTitles(result), [
+    [read.title, alias.title],
+    [broad.title],
+  ]);
+  assert.match(
+    result.scope?.limitations?.join(" ") ?? "",
+    /Smaller comparisons stopped: comparison unavailable/,
+  );
+});
+
 async function mergedCheckpoint() {
   const result = empty();
   assert.deepEqual(
@@ -954,3 +990,27 @@ for (const partial of [0, 1]) {
     );
   });
 }
+
+test("a legacy finding keeps its published identity after adoption and a collision", async () => {
+  const first = {
+    ...lookup,
+    title: "First",
+    identity: undefined,
+    provenance: { ...lookup.provenance, candidateId: "shared" },
+  };
+  const result = parseScanUnion({ scanId: randomUUID(), findings: [first] });
+  allocatePublicationIdentities(result.findings);
+  await merge(
+    result,
+    { w2: [first, { ...first, title: "Second" }] },
+    { grade: uncertain },
+  );
+  allocatePublicationIdentities(result.findings);
+  const restored = restore(result);
+  assert.ok(restored.findings.every((f: Finding) => !f.identity));
+  allocatePublicationIdentities(restored.findings);
+  assert.deepEqual(
+    scanUnionToDraft(restored).findings.map((f: Finding) => f.identity),
+    [{ anchor: "shared" }, { anchor: "shared", instance: "second" }],
+  );
+});

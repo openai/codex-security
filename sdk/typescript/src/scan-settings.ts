@@ -21,20 +21,28 @@ export const REPORTABLE_SEVERITIES = [
 export const SCAN_SEVERITIES = [
   ...REPORTABLE_SEVERITIES,
   "informational",
-] as const;
+] as const satisfies readonly SeverityLevel[];
 export const FailureSeveritySchema = z.enum(REPORTABLE_SEVERITIES);
 export type FailureSeverity = z.infer<typeof FailureSeveritySchema>;
+
+export type ReportableFinding = Finding & {
+  severity: { level: FailureSeverity };
+};
+
+export function isReportableFinding(
+  finding: Finding,
+): finding is ReportableFinding {
+  return FailureSeveritySchema.validate(finding.severity.level);
+}
 
 export { DEEP_SCAN_SETTINGS } from "./deep-scan-defaults.js";
 
 const positiveIntegerError = "must be a positive integer";
 const positiveInteger = z
-  .number({ error: positiveIntegerError })
   .int({ error: positiveIntegerError })
   .positive({ error: positiveIntegerError });
 const nonnegativeIntegerError = "must be a non-negative integer";
 const nonnegativeInteger = z
-  .number({ error: nonnegativeIntegerError })
   .int({ error: nonnegativeIntegerError })
   .nonnegative({ error: nonnegativeIntegerError });
 const maximumHours = 96;
@@ -117,6 +125,11 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
       "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
     ),
   mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
+  chaining: z.boolean().optional().meta({
+    default: true,
+    description:
+      "By default, check whether one finding makes another exploitable. Use --no-chaining to skip this review.",
+  }),
   leadSources: z
     .array(inputPath)
     .optional()
@@ -189,34 +202,29 @@ export type ScanPromptSettings = Pick<
   | "postScanPromptFile"
 >;
 
+const settingKeys: (keyof ScanSettings)[] = [
+  "target",
+  ...ScanSettingsSchema.keyof().options,
+];
+
 /** Pick defined scan settings without copying callbacks or workflow controls. */
 export function pickScanSettings(settings: ScanSettings): ScanSettings {
-  const keys = [
-    "target",
-    ...Object.keys(ScanSettingsSchema.shape),
-  ] as (keyof ScanSettings)[];
-  return Object.fromEntries(
-    keys
-      .filter((key) => settings[key] !== undefined)
-      .map((key) => [key, settings[key]]),
-  ) as ScanSettings;
+  const selected: ScanSettings = {};
+  settingKeys.forEach(<K extends keyof ScanSettings>(key: K) => {
+    const value = settings[key];
+    if (value !== undefined) selected[key] = value;
+  });
+  return selected;
 }
 
-export function meetsSeverity(
-  finding: Pick<Finding, "severity">,
-  threshold: SeverityLevel,
-): boolean {
-  const thresholdRank = severityThresholdRank(threshold);
-  const severity = SCAN_SEVERITIES.indexOf(finding.severity.level);
-  return severity >= 0 && severity <= thresholdRank;
-}
-
-export function severityThresholdRank(threshold: SeverityLevel): number {
+export function atOrAboveSeverity(threshold: SeverityLevel) {
   const rank = SCAN_SEVERITIES.indexOf(threshold);
-  if (rank < 0) {
+  if (rank < 0)
     throw new ConfigurationError(
       `Unknown severity threshold: ${String(threshold)}.`,
     );
-  }
-  return rank;
+  return ({ severity }: Pick<Finding, "severity">) => {
+    const current = SCAN_SEVERITIES.indexOf(severity.level);
+    return current >= 0 && current <= rank;
+  };
 }

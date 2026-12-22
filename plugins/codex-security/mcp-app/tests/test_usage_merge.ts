@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 
-const { mergeScanUsageFields: merge, parseScanCost } = await importSource(
-  "src/workbench/usage-merge.ts",
-);
+const {
+  mergeScanUsageFields: merge,
+  encodeScanCost,
+  parseScanCost,
+} = await importSource("src/workbench/usage-merge.ts");
 const counts = (inputTokens: number, outputTokens = 0) => ({
   inputTokens,
   cachedInputTokens: 0,
@@ -28,6 +30,36 @@ function scoped(
     ...counts(input, output),
   };
 }
+
+test("replaying a partial cache count preserves the stronger lower bound", () => {
+  const reading = (seconds: number, writes: number, reported = false) => ({
+    usage: {
+      ...scoped(["owner", "worker"], seconds, 250),
+      cacheWriteInputTokens: writes,
+      cacheWriteInputTokensReported: reported,
+    },
+  });
+  const sdk = reading(0, 15);
+  const rollout = reading(1, 0);
+  const merged = merge(sdk, rollout);
+  assert.equal(merged.usage.cacheWriteInputTokens, 15);
+  assert.equal(merged.usage.cacheWriteInputTokensReported, false);
+  assert.deepEqual(merge(rollout, sdk), merged);
+  const saved = parseScanCost(encodeScanCost(merged));
+  assert.deepEqual(merge(saved, rollout), merged);
+  assert.equal(merge(saved, reading(2, 20)).usage.cacheWriteInputTokens, 20);
+  assert.equal(
+    merge(saved, reading(2, 0, true)).usage.cacheWriteInputTokens,
+    0,
+  );
+  const changed = reading(2, 0);
+  changed.usage.cachedInputTokens = 240;
+  assert.equal(merge(saved, changed).usage.cachedInputTokens, 240);
+  const stale = reading(0, 0);
+  stale.usage.cachedInputTokens = 240;
+  const restored = merge(reading(1, 15), stale, reading(2, 0));
+  assert.equal(restored.usage.cacheWriteInputTokens, 15);
+});
 
 for (const [input, output, roles] of [
   [21, 8, true],
@@ -159,4 +191,36 @@ test("unscoped observations cannot erase known or unknown gaps", () => {
   const resolved = merge(merged, { usage: { ...complete, coverageScope } });
   assert.equal(resolved.usage.coverage, "complete");
   assert.ok(!resolved.usage.missingThreadCount);
+});
+
+test("merged diagnostics can exceed the input limit without losing the estimate", () => {
+  const cost = { model: "m", ...counts(10), estimatedUsd: 0.02 };
+  const observedAt = "2026-01-01T00:00:01Z";
+  const receipt = (warnings: string[]) =>
+    parseScanCost(
+      JSON.stringify({
+        usage: {
+          ...counts(10),
+          threadCount: 1,
+          coverage: "partial",
+          source: "codex_runtime",
+          warnings,
+          observedAt,
+        },
+        cost,
+      }),
+    );
+  const codes = Array.from({ length: 32 }, (_, index) => "warning_" + index);
+  assert.throws(() => receipt([...codes, "extra"]));
+  assert.throws(() => receipt(["extra", "extra"]));
+  const merged = merge(receipt(codes), receipt([codes[0], "extra"]));
+  const saved = JSON.parse(encodeScanCost(merged));
+  assert.deepEqual(saved.usage.warnings, [...codes, "extra"].sort());
+  assert.equal(saved.usage.inputTokens, 10);
+  assert.deepEqual(saved.cost, cost);
+  assert.equal(saved.costObservedAt, observedAt);
+  saved.usage.warnings.push("turn_in_progress");
+  assert.deepEqual(JSON.parse(encodeScanCost(saved)), saved);
+  saved.usage.warnings.push("extra");
+  assert.throws(() => encodeScanCost(saved));
 });

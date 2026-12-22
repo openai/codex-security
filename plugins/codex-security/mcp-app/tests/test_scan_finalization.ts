@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
 import {
   cp,
   link,
@@ -13,17 +14,48 @@ import {
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Finding } from "../src/models.js";
-import { importPluginSource, importSource } from "./import-module.ts";
+import type { CompletionBinding } from "../src/scan-finalization.js";
+import {
+  importPluginSource,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { apiSurface, finding, scanId } from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { helpersPath, runHelper } from "./support/commands.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 
-const { prepareScanFinalization, writePreparedScanFinalization } =
-  await importPluginSource("src/scan-finalization.ts");
+const {
+  checkpointReviewState,
+  prepareScanFinalization,
+  writePreparedScanFinalization,
+} = await importPluginSource("src/scan-finalization.ts");
 const { readThreatModelExport } = await importSource("src/sealed-contract.ts");
 const linux = { skip: process.platform !== "linux" };
 const receipt = "artifacts/receipt.txt";
+
+test("checkpoint projection accepts partial reviews and rejects malformed surface rows", () => {
+  const defaults = { surfaces: [], deferred: [], explicitExclusions: [] };
+  assert.deepEqual(checkpointReviewState({}), defaults);
+  assert.deepEqual(checkpointReviewState({ surfaces: null }), defaults);
+  const review = {
+    surfaces: [
+      { id: "surface", riskArea: "internal", label: "Partial review" },
+    ],
+    openQuestions: ["Where?"],
+  };
+  assert.deepEqual(checkpointReviewState(review), {
+    ...defaults,
+    surfaces: [{ id: "surface", label: "Partial review" }],
+    openQuestions: review.openQuestions,
+  });
+  assert.equal(review.surfaces[0].riskArea, "internal");
+  for (const surfaces of ["bad", {}, [null], ["bad"], [1], [[]]])
+    assert.throws(
+      () => checkpointReviewState({ surfaces }),
+      /coverage.surfaces: expected an array of objects/,
+    );
+});
 
 async function fixture(t: TestContext, separate = false) {
   const temporary = createTemporaryDirectories(true);
@@ -97,6 +129,20 @@ async function snapshot(path: string) {
   return files;
 }
 
+test("inline review defaults only an omitted scan mode", async (t) => {
+  const { directory } = await fixture(t);
+  const path = join(directory, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  delete manifest.scan.mode;
+  await writeFile(path, JSON.stringify(manifest));
+  const prepared = await prepareScanFinalization(directory);
+  assert.equal(prepared?.manifest.scan.mode, "repository");
+
+  manifest.scan.mode = null;
+  await writeFile(path, JSON.stringify(manifest));
+  await assert.rejects(prepareScanFinalization(directory), /mode/);
+});
+
 for (const separate of [false, true]) {
   test(
     "finalize and replay " +
@@ -116,6 +162,16 @@ for (const separate of [false, true]) {
         const prepared = await prepareScanFinalization(directory);
         assert.equal(prepared?.wasSealed, sealed);
         await writePreparedScanFinalization(prepared);
+        if (!sealed) {
+          const summary = { excludedPaths: ["docs/"], deferredCount: 1 };
+          if (!separate)
+            assert.deepEqual(prepared.manifest.scan.review, summary);
+          const { contract } = await prepared.readSealed(directory, {});
+          assert.deepEqual(
+            contract.review,
+            separate ? summary : { excludedPaths: ["docs/"] },
+          );
+        }
         execFileSync(
           process.execPath,
           [helpersPath, "finalize-scan-contract", "--scan-dir", cli],
@@ -136,6 +192,55 @@ for (const separate of [false, true]) {
     },
   );
 }
+
+test("each finalization loads its own installed schemas once, including SARIF and replay", async (t) => {
+  const { directory } = await fixture(t);
+  const reads = t.mock.method(fs, "readFile");
+  syncBuiltinMocks(t);
+  for (const sealed of [false, true]) {
+    reads.mock.resetCalls();
+    const prepared = await prepareScanFinalization(directory);
+    assert.equal(prepared.wasSealed, sealed);
+    await writePreparedScanFinalization(prepared);
+    const sarif = await readFile(
+      join(directory, "exports/results.sarif"),
+      "utf8",
+    );
+    assert.equal(JSON.parse(sarif).runs[0].results.length, 2);
+    const schemas = reads.mock.calls
+      .map(({ arguments: [path] }) => String(path))
+      .filter((path) => path.endsWith(".schema.json"));
+    assert.deepEqual(
+      schemas.sort(),
+      ["coverage", "findings", "scan-manifest"].map((name) =>
+        join(pluginRoot, "schemas", name + ".schema.json"),
+      ),
+    );
+  }
+});
+
+test("automatic export rechecks an explicit schema directory", async (t) => {
+  const { root, directory } = await fixture(t);
+  const schemaDirectory = join(root, "schemas");
+  await cp(join(pluginRoot, "schemas"), schemaDirectory, { recursive: true });
+  const prepared = await prepareScanFinalization(directory, {
+    schemaDirectory,
+  });
+  await rm(join(schemaDirectory, "findings.schema.json"));
+  const warnings = t.mock.method(console, "error", () => {});
+  await writePreparedScanFinalization(prepared);
+  assert.match(
+    String(warnings.mock.calls[0].arguments[0]),
+    /automatic SARIF export failed: .*findings\.schema\.json/,
+  );
+  await assert.rejects(readFile(join(directory, "exports/results.sarif")), {
+    code: "ENOENT",
+  });
+  const replay = await prepareScanFinalization(directory);
+  assert.equal(replay.wasSealed, true);
+  await writePreparedScanFinalization(replay);
+  assert.ok((await readFile(join(directory, "exports/results.sarif"))).length);
+});
 
 test(
   "scoping, changed receipts, and symlinked outputs fail safely",
@@ -182,7 +287,7 @@ test(
         revision: "b".repeat(40),
       },
       scope: { includePaths: ["src"], excludePaths: ["src/deps"] },
-    };
+    } satisfies CompletionBinding;
     {
       const path = join(directory, "findings.json");
       const rows = ["outside.js/child", "src/app.js", "src/deps/v.js"].map(
@@ -257,7 +362,7 @@ const stopped = {
       revision: "b".repeat(40),
     },
     scope: { includePaths: ["."], excludePaths: [] },
-  },
+  } satisfies CompletionBinding,
 };
 
 async function draftFindings(directory: string, rows: unknown[]) {
@@ -305,6 +410,41 @@ test("fresh drafts derive stable identities and reject malformed required fields
       prepareScanFinalization(directory, { recoverUnsealed: true }),
     );
     assert.deepEqual(await snapshot(directory), before);
+  }
+});
+
+test("draft repair errors identify the original finding and nested location", async (t) => {
+  const { directory } = await fixture(t);
+  const first = finding("first", "src/first.ts");
+  const second = finding("second", "src/second.ts");
+  for (const [invalid, message] of [
+    [null, /findings\[1\]: expected an object/],
+    [first, /findings\[1\]: Duplicate occurrence identity/],
+    [{ ...second, identity: undefined }, /findings\[1\]\.identity/],
+    [
+      { ...second, remediation: undefined },
+      /"path":\s*\[\s*1,\s*"remediation"\s*\]/,
+    ],
+    [
+      {
+        ...second,
+        locations: [{ ...second.locations[0], startLine: "invalid" }],
+      },
+      /"path":\s*\[\s*1,\s*"locations",\s*0,\s*"startLine"\s*\]/,
+    ],
+    [
+      {
+        ...second,
+        locations: [{ ...second.locations[0], startLine: 3, endLine: 2 }],
+      },
+      /findings\[1\]\.locations\[0\]\.endLine/,
+    ],
+  ] as const) {
+    await draftFindings(directory, [first, invalid]);
+    await assert.rejects(prepareScanFinalization(directory), {
+      name: "RecoverableContractError",
+      message,
+    });
   }
 });
 
@@ -368,13 +508,14 @@ test("stopped scans retain valid evidence and remove ambiguous or unsafe referen
   const { directory } = await fixture(t);
   const legacy = { id: "legacy", code: "read_legacy()" };
   const duplicate = { ...sourceEvidence, id: "ambiguous" };
-  const refs = ["outside", "legacy", {}, "ambiguous", "source"];
+  const refs = ["malformed", "outside", "legacy", {}, "ambiguous", "source"];
   await draftFindings(directory, [
     {
       ...finding("example", "src/request.ts"),
       codeEvidence: [
         sourceEvidence,
         { id: "legacy" },
+        { ...sourceEvidence, id: "malformed", path: 42 },
         { ...sourceEvidence, id: "outside", path: "../escape" },
         duplicate,
         { ...duplicate, startLine: 99 },
@@ -443,6 +584,26 @@ test("stopped scans prefer stronger duplicates without losing the original obser
   }
 });
 
+test("recovered legacy reviews assign stable IDs to unnamed pending work", async (t) => {
+  const { directory } = await fixture(t, true);
+  const path = join(directory, "coverage.json");
+  const coverage = JSON.parse(await readFile(path, "utf8"));
+  const pending = { reason: "Discovery timed out." };
+  coverage.deferred = [pending];
+  await writeFile(path, JSON.stringify(coverage));
+  const recover = async () =>
+    (await prepareScanFinalization(directory, stopped)).coverage.deferred;
+  const [row] = await recover();
+  assert.match(row.id, /^deferred-[0-9a-f]{16}$/u);
+  assert.deepEqual(await recover(), [{ ...pending, id: row.id }]);
+  coverage.deferred.push({ id: row.id, reason: "An existing task." });
+  await writeFile(path, JSON.stringify(coverage));
+  assert.deepEqual(await recover(), [
+    { ...pending, id: row.id + "-2" },
+    coverage.deferred[1],
+  ]);
+});
+
 test("stopped scans drop unsafe deferred paths and preserve the remaining review", async (t) => {
   const { directory } = await fixture(t, true);
   const path = join(directory, "coverage.json");
@@ -469,6 +630,25 @@ test("stopped scans drop unsafe deferred paths and preserve the remaining review
   assert.match(prepared.warnings.join("\n"), /deferred coverage item/);
 });
 
+test("the standalone finalizer exits with status 2 for rejected drafts", async (t) => {
+  const { directory } = await fixture(t);
+  const file = join(directory, "findings.json");
+  const draft = JSON.parse(await readFile(file, "utf8"));
+  draft.findings[0].locations[0].startLine = 3;
+  for (const [contents, diagnostic] of [
+    [JSON.stringify(draft), /endLine must not precede startLine/],
+    ["{", /JSON/],
+  ] as const) {
+    await writeFile(file, contents);
+    const before = await snapshot(directory);
+    await assert.rejects(
+      runHelper("finalize-scan-contract", "--scan-dir", directory),
+      { code: 2, stdout: "", stderr: diagnostic },
+    );
+    assert.deepEqual(await snapshot(directory), before);
+  }
+});
+
 test("packaged exports validate the seal, respect custom schemas and preserve existing files", async (t) => {
   const { root, directory } = await fixture(t);
   const run = (...args: string[]) =>
@@ -490,6 +670,10 @@ test("packaged exports validate the seal, respect custom schemas and preserve ex
   assert.equal(json.stdout, sealed.get("findings.json"));
   const csv = await run("--export-format", "csv");
   assert.match(csv.stdout, /src\/app\.js/);
+  const html = await run("--export-format", "html");
+  assert.match(html.stdout, /Deferred review items: 1/);
+  assert.match(html.stderr, /Deferred review items: 1/);
+  assert.match(html.stdout, /omits details of deferred review/);
   const sarif = await run("--sarif-only");
   assert.equal(JSON.parse(sarif.stdout).runs[0].results.length, 2);
   const output = join(root, "external.sarif");
@@ -518,6 +702,8 @@ test("packaged exports validate the seal, respect custom schemas and preserve ex
     "--export-metadata",
   );
   assert.equal(JSON.parse(info.stdout).path, target);
+  assert.ok(info.stdout.includes("Protect caf\\u00e9 \\u2603"));
+  assert.ok(info.stdout.endsWith("\n"));
   assert.match(await readFile(target, "utf8"), /Protect café/);
   assert.deepEqual(await snapshot(directory), sealed);
   await writeFile(join(directory, "findings.json"), json.stdout + " ");

@@ -3,14 +3,13 @@ import {
   cloudRepositoryUrlKey,
   type ExternalImportTarget,
   repositoryUrlKey,
-  validateExternalEvidence,
 } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import type { Provider, Severity } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   scannerJsonReader,
   record,
   relativePath,
@@ -20,7 +19,12 @@ import {
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 const sonarFormat = "sonar-issues/v1";
-const captureText = z.string().refine((value) => Boolean(value.trim()));
+const captureText = z
+  .string()
+  .refine(
+    (value) => Boolean(value.trim()),
+    "Sonar capture text must not be blank.",
+  );
 const captureSchema = z.object({
   format: z.literal(sonarFormat),
   server: captureText,
@@ -31,7 +35,10 @@ const captureSchema = z.object({
   repositoryUrl: captureText.optional(),
   projectBase: z
     .string()
-    .refine((path) => path === "" || relativePath(path) === path)
+    .refine(
+      (path) => path === "" || relativePath(path) === path,
+      "Use a repository-relative projectBase with forward slashes and no '..' segments, or an empty string for the repository root.",
+    )
     .optional(),
   pages: z.array(z.unknown()).min(1),
   queryPageCounts: z.array(z.int().positive()).min(1).optional(),
@@ -349,7 +356,7 @@ export function normalizeSonarFindings(
     ...scope,
     repositoryUrl: repository,
   };
-  return normalizeRecords(
+  const result = normalizeScannerFindings(
     rows,
     ({ issue, page }, id) => {
       const component = requiredText(
@@ -374,49 +381,50 @@ export function normalizeSonarFindings(
       const rule = requiredText(issue["rule"], "Sonar issue rule");
       const descriptor = page.rules.get(rule);
       const name = text(descriptor?.["name"]);
-      const updated = text(issue["updateDate"]);
       const severity = securitySeverity(issue);
-      return validateExternalEvidence(
-        {
-          title: name ?? rule,
-          severity,
-          description: text(issue["message"]),
-          url: capture
-            ? issueLink(
-                capture.server,
-                capture.project,
-                id,
-                scope.branch,
-                scope.pullRequest,
-              )
-            : null,
-          locations: path ? [{ path, line }] : [],
-          branch: scope.branch ?? null,
-          source_updated_at: updated
-            ? Math.floor(Date.parse(updated) / 1000)
-            : null,
-          details: {
-            kind: "sast",
-            scanner_origin: "SonarQube",
-            repository: { url: repository },
-            source_status: text(issue["issueStatus"]) ?? text(issue["status"]),
-            rule: { id: rule, name },
-            code: { end_line: path ? (range?.["endLine"] ?? null) : null },
-          },
-          source_data: structuredClone({
-            ...context,
-            issue,
-            components: relatedComponents(issue, component, page.components),
-            ...(descriptor && { rule: descriptor }),
-          }),
+      const updated = text(issue["updateDate"]);
+      // Date.parse rolls impossible days into the next month. Check the
+      // reported day before applying Sonar's offset, which can cross midnight.
+      if (updated && !z.regexes.date.test(updated.trimStart().slice(0, 10)))
+        throw new Error("Invalid Sonar updateDate.");
+      return {
+        title: name ?? rule,
+        severity,
+        description: text(issue["message"]),
+        url: capture
+          ? issueLink(
+              capture.server,
+              capture.project,
+              id,
+              scope.branch,
+              scope.pullRequest,
+            )
+          : null,
+        locations: path ? [{ path, line }] : [],
+        branch: scope.branch ?? null,
+        source_updated_at: updated
+          ? Math.floor(Date.parse(updated) / 1000)
+          : null,
+        details: {
+          kind: "sast",
+          scanner_origin: "SonarQube",
+          repository: { url: repository },
+          source_status: text(issue["issueStatus"]) ?? text(issue["status"]),
+          rule: { id: rule, name },
+          code: { end_line: path ? (range?.["endLine"] ?? null) : null },
         },
-        target,
-      );
+        source_data: structuredClone({
+          ...context,
+          issue,
+          components: relatedComponents(issue, component, page.components),
+          ...(descriptor && { rule: descriptor }),
+        }),
+      };
     },
     ({ issue }) => requiredText(issue["key"], "Sonar issue key"),
     target,
-    { report: context },
-  ) as ExternalFindings & { report: typeof context };
+  );
+  return Object.assign(result, { report: context });
 }
 
 export const readSonarFindings = scannerJsonReader(normalizeSonarFindings);

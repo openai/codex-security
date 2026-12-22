@@ -1,4 +1,6 @@
 import { isNativeError, isNumberObject } from "node:util/types";
+import { z } from "zod";
+import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
 import {
@@ -28,17 +30,102 @@ export function snapshotSourceRepositories(
   return references.map(({ url, platform }) => ({ url, platform }));
 }
 
+const invalidCount =
+  "Every source record must be accounted for by a finding or exclusion.";
+const invalidPosition =
+  "An excluded position must be unique and within the reported record count.";
+const excludedRecord = z.object({
+  position: z.int({ error: invalidPosition }),
+  source_finding_id: z.string().nullable(),
+  reason: z.string(),
+});
+const sourceRecords = z.object({
+  read: z.int({ error: invalidCount }),
+  report: z
+    .unknown()
+    .refine(isRecord, "Report metadata must be an object.")
+    .optional(),
+  findings: z.array(z.object({ source_finding_id: z.string() })),
+  excluded: z.array(excludedRecord),
+});
+
 export interface ExternalFindings {
   read: number;
   /** Reader-retained run metadata, including diagnostics for empty reports. */
   report?: Record<string, unknown>;
   findings: ExternalFinding[];
-  excluded: {
-    position: number;
-    source_finding_id: string | null;
-    reason: string;
-  }[];
+  excluded: z.infer<typeof excludedRecord>[];
 }
+
+/** Reader totals retained by both local import and Cloud publication results. */
+export interface ExternalImportSummary extends Pick<
+  ExternalFindings,
+  "read" | "excluded"
+> {
+  ready: number;
+  report?: ExternalFindings["report"];
+}
+
+export function requireIdentity(
+  value: unknown,
+  field: string,
+): asserts value is string {
+  if (typeof value !== "string" || !value.trim() || value.includes("\0"))
+    throw new CodexSecurityError(
+      `${field} must be nonempty and contain no NUL characters.`,
+    );
+  if (!value.isWellFormed())
+    throw new CodexSecurityError(`${field} must contain valid Unicode.`);
+}
+
+/** Assign one-based source positions while retaining earlier exclusions. */
+export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
+  const skipped = new Set(excluded.map(({ position }) => position));
+  let position = 0;
+  return () => {
+    do {
+      position++;
+    } while (skipped.has(position));
+    return position;
+  };
+}
+
+export function validateSourceEnvelope(input: ExternalFindings) {
+  // Check the snapshot in place. Keep reader metadata and native diagnostics,
+  // and let the import contract validate each finding's evidence.
+  const checked = sourceRecords.safeParse(input);
+  if (!checked.success)
+    throw new CodexSecurityError(z.prettifyError(checked.error));
+}
+
+export function validateSourceRecords(
+  {
+    read,
+    findings,
+    excluded,
+  }: Pick<ExternalFindings, "read" | "excluded"> & {
+    findings: readonly unknown[];
+  },
+  mode: "reader" | "custom",
+) {
+  // A reader can group traces or return a subset of the records it read.
+  const selected = findings.length + excluded.length;
+  if (mode === "reader" ? read < selected : read !== selected)
+    throw new CodexSecurityError(invalidCount);
+  const positions = new Set<number>();
+  for (const { position, source_finding_id, reason } of excluded) {
+    if (position < 1 || position > read || positions.has(position))
+      throw new CodexSecurityError(invalidPosition);
+    positions.add(position);
+    if (mode === "custom") {
+      requireIdentity(reason, "Exclusion reason");
+      if (source_finding_id !== null)
+        requireIdentity(source_finding_id, "Excluded source finding id");
+    }
+  }
+}
+
+export const sourceSummarySchema = sourceRecords.omit({ findings: true });
 
 export function hasNoExternalRecords(input: ExternalFindings): boolean {
   return input.read === 0 && !input.findings.length && !input.excluded.length;
@@ -215,6 +302,16 @@ export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
   return result;
 }
 
+export function importSummary(input: ExternalFindings) {
+  const { read, report, excluded, findings } = input;
+  return {
+    read,
+    ...(report === undefined ? {} : snapshotNormalizedFindings({ report })),
+    excluded: structuredClone(excluded),
+    ready: findings.length,
+  };
+}
+
 /** @internal Clone owned values without serializing the evidence again in every preview view. */
 export function cloneImportPreview<T extends ExternalFindings>(input: T): T {
   if (input.report === undefined) return structuredClone(input);
@@ -224,15 +321,37 @@ export function cloneImportPreview<T extends ExternalFindings>(input: T): T {
   };
 }
 
+type ImportOptions<P extends string> = Omit<
+  LocalExternalImportOptions,
+  "provider"
+> & { provider: P };
+type ReaderOptions<P extends string> = ImportOptions<P> &
+  (
+    | {
+        provider: "trivy";
+        sourceRepositoryUrl?: never;
+        inspectorProjectMap?: never;
+      }
+    | { provider: "inspector"; trivyScanRoot?: never }
+    | {
+        provider: Exclude<P, "trivy" | "inspector">;
+        trivyScanRoot?: never;
+        inspectorProjectMap?: never;
+      }
+  );
+
 /** Capture the caller's import settings before reading an export or resolving its destination. */
-export function snapshotImportOptions<P extends string>({
+export function snapshotImportOptions<P extends string>(
+  options: ImportOptions<P>,
+): ReaderOptions<P>;
+export function snapshotImportOptions({
   repository,
   provider,
   sourceKey,
   sourceRepositoryUrl,
   trivyScanRoot,
   inspectorProjectMap,
-}: Omit<LocalExternalImportOptions, "provider"> & { provider: P }) {
+}: ImportOptions<string>) {
   if (provider === "trivy" && sourceRepositoryUrl !== undefined)
     throw new CodexSecurityError(
       "Trivy reads repository provenance from the report; do not supply --source-repository-url.",
@@ -245,12 +364,13 @@ export function snapshotImportOptions<P extends string>({
     throw new CodexSecurityError(
       "An Inspector project map requires the inspector provider.",
     );
-  return {
-    repository,
-    provider,
-    sourceKey,
-    sourceRepositoryUrl,
-    trivyScanRoot,
-    inspectorProjectMap: inspectorProjectMap && new Map(inspectorProjectMap),
-  };
+  const source = { repository, provider, sourceKey };
+  if (provider === "trivy") return { ...source, trivyScanRoot };
+  if (provider === "inspector" && inspectorProjectMap)
+    return {
+      ...source,
+      sourceRepositoryUrl,
+      inspectorProjectMap: new Map(inspectorProjectMap),
+    };
+  return { ...source, sourceRepositoryUrl };
 }

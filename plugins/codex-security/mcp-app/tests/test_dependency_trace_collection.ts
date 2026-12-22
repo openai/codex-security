@@ -134,6 +134,7 @@ test(
     const root = await traceDirectories(t).create("trace-ignored-");
     const { files } = await trackedIgnoredFiles(root, 641);
     const provider = localProvider(root);
+    t.after(provider.close);
     const lookup = async () => {
       const result = await provider.run(
         imageSearch(),
@@ -146,7 +147,7 @@ test(
       );
       assert(
         result.next.every(
-          (scope) => scope.kind === "source_batch" && scope.files!.length <= 16,
+          (scope) => scope.kind === "source_batch" && scope.files.length <= 16,
         ),
       );
     };
@@ -177,10 +178,11 @@ test("collection completes beyond 256 batches and projection preserves the full 
             scope.path === "." ? files : files.slice(0, 1),
           ),
         };
+      assert.equal(scope.kind, "source_batch");
       return {
         complete: true,
         next: [],
-        evidence: scope.files!.map((source) => ({
+        evidence: scope.files.map((source) => ({
           source,
           line: 2,
           step: {
@@ -189,7 +191,7 @@ test("collection completes beyond 256 batches and projection preserves the full 
             calleeText: "decode",
           },
         })),
-        textMatches: scope.files!.map((source) => ({
+        textMatches: scope.files.map((source) => ({
           source,
           line: 1,
           text: "image_lib",
@@ -237,7 +239,9 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
   });
-  const result = await localProvider(root).run(
+  const provider = localProvider(root);
+  t.after(provider.close);
+  const result = await provider.run(
     imageSearch(),
     new AbortController().signal,
   );
@@ -254,6 +258,40 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
   assert.equal(files.length, 8000);
   assert.ok(files.at(-1)?.endsWith("consumer-999.py"));
 });
+
+test(
+  "incomplete filename lists retain verified entries and report a gap",
+  posix,
+  async (t) => {
+    const dirs = traceDirectories(t);
+    const root = await dirs.create("partial-list-");
+    const tools = await dirs.create("partial-list-tool-");
+    const output = join(root, "match.py") + "\0" + join(root, "partial");
+    await writeFile(
+      join(tools, "rg"),
+      `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(output)});\n`,
+      { mode: 0o755 },
+    );
+    const originalPath = process.env.PATH;
+    process.env.PATH = [tools, originalPath].join(delimiter);
+    t.after(() => {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    });
+    const provider = localProvider(root);
+    t.after(provider.close);
+    const result = await provider.run(
+      imageSearch(),
+      new AbortController().signal,
+    );
+    assert.equal(result.complete, false);
+    assert.match(result.reason ?? "", /Incomplete filename list/);
+    assert.deepEqual(
+      result.next.flatMap((scope) => scope.files ?? []),
+      ["match.py"],
+    );
+  },
+);
 
 async function descriptorLauncherFixture(
   t: TestContext,
@@ -301,8 +339,10 @@ if (mode==='abort' && stdin) {
   const identities = await Promise.all(
     [...files, ...nonmatches].map((file) => stat(join(root, file))),
   );
+  const provider = localProvider(root);
+  t.after(provider.close);
   return {
-    root,
+    provider,
     files,
     started,
     calls: async () =>
@@ -332,7 +372,7 @@ test(
   posix,
   async (t) => {
     const fixture = await descriptorLauncherFixture(t, "closing");
-    const result = await localProvider(fixture.root).run(
+    const result = await fixture.provider.run(
       descriptorSearch,
       new AbortController().signal,
     );
@@ -357,7 +397,7 @@ test(
   posix,
   async (t) => {
     const fixture = await descriptorLauncherFixture(t, "unrelated");
-    const result = await localProvider(fixture.root).run(
+    const result = await fixture.provider.run(
       descriptorSearch,
       new AbortController().signal,
     );
@@ -377,10 +417,7 @@ test(
     const fixture = await descriptorLauncherFixture(t, "abort");
     const controller = new AbortController();
     t.after(() => controller.abort());
-    const pending = localProvider(fixture.root).run(
-      descriptorSearch,
-      controller.signal,
-    );
+    const pending = fixture.provider.run(descriptorSearch, controller.signal);
     const deadline = Date.now() + 5000;
     while (!(await stat(fixture.started).catch(() => undefined))) {
       assert.ok(Date.now() < deadline, "stdin fallback did not start");
@@ -396,7 +433,7 @@ test("mixed exact scopes separate language batches and route manifests directly"
   const files = ["a.py", "a.js", "package.json", "b.py", "a.py", "README.md"];
   const groups = (scope: TraceScope) =>
     sourceFileScopes(scope, files)
-      .map((s) => (s.kind === "source_batch" ? s.files! : s.path))
+      .map((s) => (s.kind === "source_batch" ? s.files : s.path))
       .sort();
   assert.deepEqual(groups(imageSearch()), [
     ["README.md"],

@@ -4,13 +4,14 @@ import {
   setCollidingInode,
 } from "./support/colliding-inodes.js";
 import { jsonLines, readJsonLines, writeJson } from "./support/json.js";
+import { paginated } from "./support/linear-pagination.js";
 import { completedMessage } from "./support/usage-rollout.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
@@ -72,17 +73,6 @@ function fixedFindingJson(evidence: string) {
   });
 }
 
-function linearPage<T>(nodes: T[]) {
-  return {
-    nodes: nodes.slice(0, 1),
-    pageInfo: { hasNextPage: nodes.length > 1 },
-    async fetchNext() {
-      this.nodes = nodes;
-      this.pageInfo.hasNextPage = false;
-      return this;
-    },
-  };
-}
 function linearIssue(identifier: string, comments: string[] = []) {
   const url = `https://linear.app/example/issue/${identifier}`;
   return {
@@ -91,7 +81,7 @@ function linearIssue(identifier: string, comments: string[] = []) {
     title: `Fix ${identifier}`,
     description: `Synthetic evidence for ${identifier}`,
     comments: async () =>
-      linearPage(
+      paginated(
         comments.map((body, index) => ({
           body,
           url: `${url}#comment-${index}`,
@@ -361,7 +351,7 @@ describe("CLI skill commands", () => {
           .version,
         ...(command === "validate"
           ? { codex_security_provider: "openai" }
-          : {}),
+          : { codex_security_patch_mode: "standard" }),
       });
       if (command === "validate") {
         expect(prompt).toContain(
@@ -439,6 +429,7 @@ describe("CLI skill commands", () => {
                 return {
                   ...linearIssue(id, [
                     `Additional evidence for ${id}`,
+                    "Reproduced on the latest build.",
                     laterComment,
                   ]),
                   description,
@@ -465,7 +456,7 @@ describe("CLI skill commands", () => {
     expect(inputs[1]).toContain("Additional evidence for SEC-124");
     expect(inputs[1]).toContain(laterComment);
     expect(inputs[0]).toContain(
-      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-1\n\n${laterComment}\n</comment>`,
+      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-2\n\n${laterComment}\n</comment>`,
     );
     expect(environment).toEqual({
       OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
@@ -522,7 +513,7 @@ describe("CLI skill commands", () => {
 
   test("imports every matching open project issue across Linear pages", async () => {
     const issues = mock(async () =>
-      linearPage([
+      paginated([
         linearIssue("SEC-123", ["First issue comment"]),
         linearIssue("SEC-124", ["Second issue comment"]),
       ]),
@@ -849,6 +840,34 @@ describe("CLI skill commands", () => {
     const prompt = onCodex.mock.lastCall?.[3] ?? "";
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(findings);
   });
+
+  test.each(["validate", "patch", "verify-fix"])(
+    "%s rejects missing JSON files and accepts escaped filenames",
+    async (command) => {
+      const directory = await skillState.temporaryDirectory();
+      let prompt = "";
+      const onCodex = mock<OnCodex>((_args, output, _env, input) => {
+        prompt = output?.appServer?.prompt ?? input ?? "";
+        if (command === "verify-fix")
+          output!.stdout.write(fixedFindingJson("Verified."));
+        return 0;
+      });
+      const deps = dependencies({ currentDirectory: directory, onCodex });
+      for (const path of ["finding.json", "./finding.json", "finding.JSON"]) {
+        const { stderr } = await expectCliExit(2, [command, path], deps);
+        expect(stderr).toMatch(/finding\.json/i);
+      }
+      expect(onCodex).not.toHaveBeenCalled();
+      await expectCliExit(0, [command, "text:finding.json"], deps);
+      expect(prompt).toContain("finding.json");
+      expect(prompt).not.toContain("text:finding.json");
+      await writeJson(join(directory, "finding.json"), {
+        title: "Example issue",
+      });
+      await expectCliExit(0, [command, "finding.json"], deps);
+      expect(prompt).toContain("Example issue");
+    },
+  );
 
   const missingLocalInput =
     "explicit local finding file URLs resolve escapes and fail before model work when missing";
@@ -1203,6 +1222,7 @@ process.stdout.write(JSON.stringify({
       homeKeys: Object.keys(process.env).filter((name) => name.toUpperCase() === "CODEX_HOME"),
       hasEmbeddingKey: "CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env,
       hasTenzaiToken: "TENZAI_SERVICE_ACCOUNT_TOKEN" in process.env,
+      hasHackerOneToken: "HACKERONE_API_TOKEN" in process.env,
       other: process.env.SYNTHETIC_OTHER,
     }),
   },
@@ -1213,6 +1233,7 @@ process.stdout.write(JSON.stringify({
         [name]: configuredHome,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
+        HACKERONE_API_TOKEN: "synthetic-hackerone-token",
         SYNTHETIC_OTHER: "preserved",
       });
       const { status, stdout, stderr } = await runValidationChild(
@@ -1226,6 +1247,7 @@ process.stdout.write(JSON.stringify({
         homeKeys: selected ? ["CODEX_HOME"] : [],
         hasEmbeddingKey: false,
         hasTenzaiToken: false,
+        hasHackerOneToken: false,
         other: "preserved",
       });
       expect(stderr).toBe("");
@@ -1255,6 +1277,45 @@ process.stdout.write(JSON.stringify({
     expect(result.message?.length).toBe(message.length);
     expect(result.message).toEqual(message);
     expect(result.error).toBe(retry);
+  });
+
+  test("malformed RPC and sandbox replies fail without starting a turn", async () => {
+    async function reply(value: object) {
+      let sent = "";
+      const input = new Writable({
+        write(chunk, _encoding, callback) {
+          sent += String(chunk);
+          callback();
+        },
+      });
+      async function* events() {
+        yield JSON.stringify(value) + "\n";
+      }
+      const result = await readSkillCommandOutput(events(), {
+        prompt: "Fix the finding",
+        threadSource: "security_remediation",
+        input,
+      });
+      expect(sent).not.toContain("turn/start");
+      return result;
+    }
+    expect(await reply({ id: 1, error: { message: 42 } })).toMatchObject({
+      error: "Invalid Codex RPC error.",
+    });
+    for (const result of [
+      null,
+      {},
+      { exitCode: 1.5 },
+      { exitCode: 0, stdout: 42 },
+      { exitCode: 1, stderr: 42 },
+    ])
+      expect(await reply({ id: 5, result })).toMatchObject({
+        sandboxUnavailable: true,
+        error: "Invalid Codex sandbox preflight result.",
+      });
+    expect(
+      await reply({ id: 5, result: { exitCode: 1, stderr: "denied" } }),
+    ).toMatchObject({ error: "denied", sandboxUnavailable: true });
   });
 
   const unavailable =
@@ -1470,52 +1531,42 @@ process.stdout.write(JSON.stringify({
     expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
   });
 
-  test("preserves filtered validation text with terminal controls", async () => {
-    const cli = createCliTest(main);
-    const report = "one\u001btwo\u009fthree\n";
-    expect(
-      await cli.runCli(
-        ["validate", "issue", "--filter-output", "report"],
-        dependencies({
-          onCodex: (_args, output) => {
-            output!.stdout.write(report);
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(cli.stdout.text()).not.toMatch(/[\u001b\u009f]/u);
-    expect(JSON.parse(cli.stdout.text())).toBe(report);
+  async function filteredReport(
+    report: string,
+    flags: readonly string[],
+    status = 0,
+  ) {
+    const { runCli, stdout } = createCliTest(main);
+    const deps = dependencies({
+      onCodex: (_args, output) => {
+        output!.stdout.write(report);
+        return status;
+      },
+    });
+    const args = ["validate", "issue", "--filter-output", "report", ...flags];
+    expect(await runCli(args, deps)).toBe(status);
+    return stdout.text();
+  }
+
+  const toon = ["--format", "toon"];
+  test.each([
+    ["a\u001bb\u009f\n", []],
+    ['a\nb: "c\\d"\n', toon],
+    ["false", toon],
+    ["a: b", toon],
+  ] as const)("preserves filtered text %j with %j", async (report, flags) => {
+    const text = await filteredReport(report, flags);
+    expect(text).not.toMatch(/[\u001b\u009f]/u);
+    expect(JSON.parse(text)).toBe(report);
   });
 
   test("counts and pages the escaped TOON validation report", async () => {
-    const deps = dependencies({
-      onCodex: (_args, output) => {
-        output!.stdout.write("\u007f".repeat(6));
-        return 0;
-      },
-    });
-    const run = async (...flags: string[]) => {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [
-            "validate",
-            "issue",
-            "--format",
-            "toon",
-            "--filter-output",
-            "report",
-            ...flags,
-          ],
-          deps,
-        ),
-      ).toBe(0);
-      return cli.stdout.text().trimEnd();
-    };
+    const report = "\u007f".repeat(6);
+    const run = async (...flags: string[]) =>
+      (await filteredReport(report, [...toon, ...flags])).trimEnd();
     const text = await run();
     const total = estimateTokenCount(text);
-    expect(JSON.parse(text)).toBe("\u007f".repeat(6));
+    expect(JSON.parse(text)).toBe(report);
     expect(total).toBeGreaterThan(3);
     expect(await run("--token-count")).toBe(String(total));
     expect(await run("--token-limit", "3")).toBe(
@@ -1524,29 +1575,11 @@ process.stdout.write(JSON.stringify({
   });
 
   test("applies token limits to filtered, interrupted validation output", async () => {
-    const cli = createCliTest(main);
     const report = "Start\u009f words here followed by more text at the end.";
-    expect(
-      await cli.runCli(
-        [
-          "validate",
-          "issue",
-          "--filter-output",
-          "report",
-          "--token-limit",
-          "4",
-        ],
-        dependencies({
-          onCodex: (_args, output) => {
-            output!.stdout.write(report);
-            return 130;
-          },
-        }),
-      ),
-    ).toBe(130);
-    expect(cli.stdout.text()).toContain("Start\\u009f");
-    expect(cli.stdout.text()).toContain("[truncated:");
-    expect(cli.stdout.text()).not.toContain("at the end.");
+    const text = await filteredReport(report, ["--token-limit", "4"], 130);
+    expect(text).toContain("Start\\u009f");
+    expect(text).toContain("[truncated:");
+    expect(text).not.toContain("at the end.");
   });
 
   test("escapes native validation launch failures at the CLI boundary", async () => {
@@ -1669,6 +1702,116 @@ process.stdout.write(JSON.stringify({
       params: { threadId: thread, turn: { id: turn, status: "completed" } },
     };
   }
+
+  function readTurn(
+    events: unknown[],
+    onCoordinatorAnswer?: (answer: string) => Promise<string | undefined>,
+  ) {
+    return readSkillCommandOutput(Readable.from([jsonLines(events)]), {
+      threadSource: "security_validation",
+      cyberAccessProgram: "standard",
+      prompt: "Validate the finding",
+      input: new PassThrough(),
+      ...(onCoordinatorAnswer && { onCoordinatorAnswer }),
+    });
+  }
+
+  const threadReply = { id: 2, result: { thread: { id: threadId } } };
+  const turnReply = { id: 3, result: { turn: { id: turnId } } };
+
+  test("missing IDs cannot identify an active turn before its start replies", async () => {
+    const result = await readTurn([
+      {
+        method: "item/completed",
+        params: { item: item("Unrelated").params.item },
+      },
+      { method: "turn/completed", params: { turn: { status: "completed" } } },
+    ]);
+    expect(result).toEqual({ completed: false });
+  });
+
+  test("rejects invalid IDs in thread and turn replies", async () => {
+    expect(
+      await readTurn([{ id: 2, result: { thread: { id: 17 } } }]),
+    ).toMatchObject({
+      completed: false,
+      error: expect.stringContaining("thread"),
+    });
+    expect(
+      await readTurn([threadReply, { id: 3, result: { turn: { id: "" } } }]),
+    ).toMatchObject({
+      completed: false,
+      error: expect.stringContaining("turn"),
+    });
+  });
+
+  test.each([threadId, "replacement"])(
+    "a duplicate thread reply cannot reuse a pending answer (%s)",
+    async (nextThread) => {
+      const result = await readTurn([
+        threadReply,
+        turnReply,
+        item("Pending answer"),
+        { id: 2, result: { thread: { id: nextThread } } },
+        completed(nextThread),
+      ]);
+      expect(result).toEqual({
+        completed: false,
+        error: "Codex returned a duplicate thread reply.",
+      });
+    },
+  );
+
+  const early = [
+    threadReply,
+    { method: "turn/started", params: { threadId, turn: { id: turnId } } },
+    item("Early answer"),
+  ];
+
+  test.each(["completion", "reply"])(
+    "review requires matching turn IDs with %s first",
+    async (first) => {
+      const review = mock(async (_answer: string) => undefined);
+      function respond(reply: unknown) {
+        const last =
+          first === "completion" ? [completed(), reply] : [reply, completed()];
+        return readTurn([...early, ...last], review);
+      }
+      const other = { id: 3, result: { turn: { id: "other" } } };
+      const result = await respond(other);
+      expect(review).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        completed: false,
+        error: "Codex returned an invalid turn reply.",
+      });
+      expect(await respond(turnReply)).toEqual({
+        completed: true,
+        message: "Early answer",
+      });
+      expect(review).toHaveBeenCalledTimes(1);
+      expect(review).toHaveBeenCalledWith("Early answer");
+    },
+  );
+
+  test("an unconfirmed completion cannot submit an answer", async () => {
+    const review = mock(async () => undefined);
+    const result = await readTurn([...early, completed()], review);
+    expect(review).not.toHaveBeenCalled();
+    expect(result).toEqual({ completed: false });
+  });
+
+  test("only string agent messages can be final answers", async () => {
+    const result = await readTurn([
+      threadReply,
+      turnReply,
+      {
+        method: "item/completed",
+        params: { threadId, turnId, item: { type: "agentMessage", text: 17 } },
+      },
+      completed(),
+    ]);
+    expect(result).toEqual({ completed: true });
+  });
 
   async function patchTranscript(events: unknown[]) {
     const directory = await skillState.temporaryDirectory();

@@ -1,11 +1,26 @@
 import { normalizePosixPath } from "../helpers/posix-path";
 import type { DatabaseSync } from "node:sqlite";
-import { isRecord } from "../record";
-import { compareCodePoints, parseJson } from "../helpers/json";
+import type { CoverageDocument, ScanRecord } from "../models";
+import { completionScan, expectedCoverageMode } from "./completion-binding";
+import {
+  deferredFields,
+  finalizedReview,
+  manifestBound,
+  unlinkedFollowUp,
+} from "./scan-manifest";
+import { leadsOnly, parseRecipe } from "./scan-metadata";
+import { cleanWorktreeDigest, sourceForScan } from "./scan-source";
+import { findingPathMatcher } from "../finding-scope";
+import {
+  registeredDiffPaths,
+  registeredPathSelection,
+  registeredScope,
+} from "./scan-contract";
+import { compareCodePoints } from "../helpers/json";
 import { sharedReason } from "./finding-relations";
 import { severityOrder } from "./finding-index";
 import {
-  confirmedAliases,
+  confirmedOccurrences,
   type Occurrence,
   type Scan,
 } from "./comparison-history";
@@ -15,6 +30,7 @@ export type Scope = {
   includePaths: string[];
   excludePaths: string[];
   patterns: string[];
+  sealed?: { scan: ScanRecord; mode: string; coverage?: CoverageDocument };
 };
 
 // Wildcards span path separators. Parse bracket classes once so retries
@@ -76,22 +92,32 @@ export function glob(name: string, pattern: string) {
   return tokens.slice(j).every((token) => token === "*");
 }
 
-function registeredDiffPaths(database: DatabaseSync, scan: Scan) {
-  if (scan.mode !== "diff") return;
-  const saved = database
-    .prepare("SELECT source_scopes_json FROM scans WHERE id=?")
-    .get(scan.id)?.source_scopes_json;
-  if (!saved) return;
-  const scopes = parseJson(String(saved));
-  // Older scans without an inventory retain their original scope semantics.
-  if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
-  return new Set(Array.isArray(scopes.diffPaths) ? scopes.diffPaths : []);
+function registeredSelection(database: DatabaseSync, scan: Scan) {
+  const row = database
+    .prepare(
+      "SELECT mode,scope,source_scopes_json,recipe_json FROM scans WHERE id=?",
+    )
+    .get(scan.id)!;
+  const scope = registeredScope(row);
+  const excludePaths = scope.requiredExcludePaths;
+  if (scan.mode === "diff") {
+    const inventory = registeredDiffPaths(row.source_scopes_json);
+    if (inventory !== undefined)
+      return findingPathMatcher({
+        includePaths: inventory ?? new Set<string>(),
+        excludePaths,
+      });
+  }
+  return findingPathMatcher({
+    ...registeredPathSelection(scope),
+    excludePaths,
+  });
 }
 
 function covers(
   scope: Scope,
   path: string | null,
-  diffPaths?: ReadonlySet<string>,
+  selected?: (path: string) => boolean,
 ) {
   if (!path) return false;
   const name = normalizePosixPath(path);
@@ -100,13 +126,73 @@ function covers(
     return parent === "." || name === parent || name.startsWith(parent + "/");
   }
   return (
-    (!diffPaths || diffPaths.has(name)) &&
+    (!selected || selected(name)) &&
     scope.includePaths.some(within) &&
     !scope.excludePaths.some(within) &&
     !scope.patterns.some(
       (pattern) => within(pattern) || glob(name, normalizePosixPath(pattern)),
     )
   );
+}
+
+// A compact manifest summarizes deferred work but does not identify its
+// paths. Use only the final review tied to the seal, never a draft checkpoint.
+function verifiedPaths(database: DatabaseSync, after: Scan, scope: Scope) {
+  const seal = scope.sealed;
+  if (!seal || seal.scan.status !== "completed") return;
+  const row = completionScan(database, after.id);
+  if (
+    row.launch_kind !== "scan" ||
+    seal.scan.scope.validationMode === "custom_pending" ||
+    (row.recipe_json && leadsOnly(parseRecipe(String(row.recipe_json))))
+  )
+    return;
+  if (after.mode === "diff") {
+    if (
+      (row.diff_target_kind !== "commit" && row.diff_target_kind !== "range") ||
+      row.diff_head_revision !== after.revision ||
+      !registeredDiffPaths(row.source_scopes_json)
+    )
+      return;
+  } else if (after.snapshot !== cleanWorktreeDigest) return;
+  if (!manifestBound(row, seal.scan) || seal.mode !== expectedCoverageMode(row))
+    return;
+  const count = seal.scan.review?.deferredCount;
+  const saved = finalizedReview(row);
+  if (
+    seal.coverage
+      ? unlinkedFollowUp(seal.coverage)
+      : saved?.unlinkedFollowUp !== false
+  )
+    return;
+  const { deferredReview } = deferredFields(seal.coverage ?? saved, count);
+  if (
+    !deferredReview ||
+    (count !== undefined && count !== deferredReview.length)
+  )
+    return;
+  const source = sourceForScan(database, after.id)?.committedSelection();
+  if (!source) return;
+  const deferred = new Set<string>();
+  for (const task of deferredReview) {
+    if (!task.paths.length) return;
+    for (const path of task.paths)
+      deferred.add(
+        source.canonical(path)?.canonicalPath ?? normalizePosixPath(path),
+      );
+  }
+  return (path: string) => {
+    const canonical = source.file(normalizePosixPath(path));
+    if (!canonical || !covers(scope, canonical)) return false;
+    for (const prefix of deferred)
+      if (
+        prefix === "." ||
+        canonical === prefix ||
+        canonical.startsWith(prefix + "/")
+      )
+        return false;
+    return true;
+  };
 }
 
 type Group = {
@@ -126,13 +212,13 @@ export function comparisonResult(
   cached: Comparison | undefined,
   scope: Scope,
 ) {
-  const diffPaths = registeredDiffPaths(database, after);
-  const aliases = confirmedAliases(database, [
+  const registered = registeredSelection(database, after);
+  const aliases = confirmedOccurrences(database, [
     ...previous.keys(),
     ...current.keys(),
   ]);
   const groups = new Map<string, Group>();
-  const key = (row: Occurrence) => aliases.root(row.findingId);
+  const key = (row: Occurrence) => aliases.root(row.id);
   function group(row: Occurrence) {
     const id = key(row);
     if (!groups.has(id))
@@ -171,6 +257,22 @@ export function comparisonResult(
     reopened: 0,
     unknown: 0,
   };
+  let verification: ReturnType<typeof verifiedPaths> | null = null;
+  function resolved(rows: Occurrence[]) {
+    if (
+      !rows.every((row) => fixed(row) && row.fixedRevision === after.revision)
+    )
+      return false;
+    try {
+      if (verification === null)
+        verification = verifiedPaths(database, after, scope);
+      const verify = verification;
+      return !!verify && rows.every((row) => row.paths.every(verify));
+    } catch {
+      // An unavailable checkout or missing Git object cannot prove a fix.
+      return false;
+    }
+  }
   const findings = ordered.map(({ before, after, reasons }) => {
     const rows = after.length ? after : before;
     const selected = rows.reduce((a, b) =>
@@ -178,7 +280,8 @@ export function comparisonResult(
         ? a
         : b,
     );
-    const { findingId, path, severity, title } = selected;
+    const { findingId, severity, title } = selected;
+    const path = selected.paths[0] ?? null;
     const item: Record<string, unknown> = { findingId, path, severity, title };
     const ambiguous = rows.find((row) => uncertain.has(row.id));
     let status: keyof typeof summary;
@@ -192,15 +295,21 @@ export function comparisonResult(
       status = "unknown";
       item.reason = uncertain.get(ambiguous.id);
     } else if (after.length) status = "new";
-    else if (!before.every((row) => covers(scope, row.path, diffPaths))) {
+    else if (
+      !before.every(
+        (row) =>
+          row.paths.length &&
+          row.paths.every((p) => covers(scope, p, registered)),
+      )
+    ) {
       status = "unknown";
       item.reason =
         "The affected path was excluded or outside the later scope.";
-    } else if (before.every(fixed)) status = "resolved";
+    } else if (resolved(before)) status = "resolved";
     else {
       status = "not_observed";
       item.reason =
-        "Not observed in the later scan; remediation has not been verified.";
+        "The later scan did not report this finding. Resolution requires a verified fix and sealed coverage at the scanned commit.";
     }
     for (const [side, entries] of Object.entries({ before, after })) {
       if (entries.length === 1) item[side + "OccurrenceId"] = entries[0].id;

@@ -8,6 +8,7 @@ import {
 } from "./artifact-scan-draft";
 import {
   canonicalManifestBytes,
+  canonicalManifestDigest,
   normalizeFindingLines,
   parseContractJson,
 } from "./contract-json";
@@ -37,15 +38,16 @@ import {
 import { scanReport } from "./scan-report";
 import {
   digestSealedScanFiles,
-  loadSealedContract,
+  finalizationContract,
   isSealedExport,
   manifestIsSealed,
   readThreatModelExport,
   matchesSealedOutput,
   scanProvenance,
+  reviewSummary,
   trackingReviewState,
-  validatePreparedDocuments,
 } from "./sealed-contract";
+import { requireDependencyChainReview } from "./workbench/dependency-chain-review";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
 export { contractJson, canonicalManifestBytes } from "./contract-json";
@@ -59,8 +61,9 @@ export type FindingScope =
   | ReadonlySet<string>;
 export interface FinalizationOptions {
   expectedCoverageMode?: string;
-  completionBinding?: Record<string, unknown>;
+  completionBinding?: CompletionBinding;
   recoverUnsealed?: boolean;
+  requireDependencyChainReview?: boolean;
   allowMissingWriteups?: boolean;
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
@@ -71,15 +74,22 @@ export type PreparedScanFinalization = NonNullable<
   Awaited<ReturnType<typeof prepareScanFinalization>>
 >;
 
-type Binding = {
-  scanId: string;
+export type CompletionBinding = Pick<
+  Scan,
+  "startedAt" | "completedAt" | "producer" | "scope"
+> & {
+  scanId: Scan["id"];
   status?: Scan["status"];
-  producer: Scan["producer"];
-  startedAt: string;
-  completedAt: string;
   allowedTargetKinds: Scan["target"]["kind"][];
-  target: Partial<Scan["target"]>;
-  scope: Scan["scope"];
+  target: Pick<
+    Scan["target"],
+    | "targetId"
+    | "displayName"
+    | "revision"
+    | "baseRevision"
+    | "headRevision"
+    | "snapshotDigest"
+  >;
   coverageMode: CoverageDocument["mode"];
 };
 
@@ -88,7 +98,7 @@ const findingsFile = "findings.json";
 const coverageFile = "coverage.json";
 const portfolio = "hardening/hardening.md";
 
-function populateManifest(manifest: ScanManifest, binding?: Binding) {
+function populateManifest(manifest: ScanManifest, binding?: CompletionBinding) {
   manifest.documentType = "codex-security.scan-manifest";
   manifest.schemaVersion = "1.0";
   const scan = manifest.scan;
@@ -138,7 +148,7 @@ function populateManifest(manifest: ScanManifest, binding?: Binding) {
 function verifyBinding(
   scan: Scan,
   coverage: CoverageDocument,
-  binding: Binding,
+  binding: CompletionBinding,
 ) {
   const expected = {
     id: binding.scanId,
@@ -172,7 +182,7 @@ function populateArtifactEnvelope(
   scan: Scan,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  binding?: Binding,
+  binding?: CompletionBinding,
 ) {
   findings.documentType = "codex-security.findings";
   findings.schemaVersion = "1.0";
@@ -191,10 +201,9 @@ export function bindScanDraft(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  completionBinding: Record<string, unknown>,
+  binding: CompletionBinding,
 ) {
   const { scan } = manifest;
-  const binding = completionBinding as Binding;
   if (manifestIsSealed(scan) || !Array.isArray(findings.findings))
     throw new SealedContractError(
       "Expected an unsealed manifest and a findings array.",
@@ -205,11 +214,7 @@ export function bindScanDraft(
   populateArtifactEnvelope(scan, findings, coverage, binding);
   verifyBinding(scan, coverage, binding);
   scan.mode = coverage.mode;
-  scan.review = {
-    excludedPaths: (coverage.explicitExclusions ?? []).map(
-      (row) => row.pattern,
-    ),
-  };
+  scan.review = reviewSummary(coverage);
   return {
     scanId: scan.id,
     findings: findings.findings,
@@ -224,7 +229,7 @@ function populateDocuments(
   scan: Scan,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  binding?: Binding,
+  binding?: CompletionBinding,
 ) {
   delete coverage.completeness;
   populateArtifactEnvelope(scan, findings, coverage, binding);
@@ -243,9 +248,7 @@ function populateReview(scan: Scan, coverage: CoverageDocument) {
   if (!scan.coverageRef) {
     scan.mode = coverage.mode;
     scan.review = {
-      excludedPaths: (coverage.explicitExclusions ?? []).map(
-        (row) => row.pattern,
-      ),
+      ...reviewSummary(coverage),
       deferredCount: coverage.deferred?.length ?? 0,
     };
   }
@@ -254,9 +257,19 @@ function populateReview(scan: Scan, coverage: CoverageDocument) {
 function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
   try {
     const seen = new Set<string>();
-    for (const finding of findings.findings) {
-      const { findingId, occurrenceId, fingerprints, ...authored } = finding;
-      if (scan.status === "completed") parseCurrentFindings([authored]);
+    for (const [index, finding] of findings.findings.entries()) {
+      if (!isRecord(finding))
+        throw new SealedContractError(
+          `findings[${index}]: expected an object.`,
+        );
+      if (scan.status === "completed") {
+        const { findingId, occurrenceId, fingerprints, ...authored } = finding;
+        parseCurrentFindings([authored], index);
+      }
+      if (!isRecord(finding.identity))
+        throw new SealedContractError(
+          `findings[${index}].identity: expected an object with an anchor.`,
+        );
       Object.assign(
         finding,
         deriveFindingIdentity(
@@ -268,7 +281,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
       );
       if (seen.has(finding.occurrenceId))
         throw new SealedContractError(
-          "Duplicate occurrence identity; use identity.instance to split siblings.",
+          `findings[${index}]: Duplicate occurrence identity; use identity.instance to split siblings.`,
         );
       seen.add(finding.occurrenceId);
       normalizeFindingLines(finding);
@@ -284,6 +297,29 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
 
 function available(root: Reader, path: string) {
   return root.hasFile(portableRelativePath(path, "scan file"));
+}
+
+// The chain verdict covers the advisories the reviewer received. Lookup
+// failures need their own warning, even when no chain applies.
+async function dependencyWarning(reader: Reader) {
+  const name = "dependency-review/index.json";
+  const unavailable =
+    "Dependency advisory coverage is incomplete. The review index was unavailable.";
+  try {
+    const bytes = await reader.openFile(name)?.readAndClose();
+    const summary = bytes && asRecord(parseContractJson(bytes));
+    if (!summary) return unavailable;
+    if (
+      !Array.isArray(summary.index) ||
+      summary.error ||
+      (Array.isArray(summary.warnings) && summary.warnings.length) ||
+      (Array.isArray(summary.missing) && summary.missing.length) ||
+      summary.inconclusive
+    )
+      return `Dependency advisory coverage is incomplete. See ${name} for details.`;
+  } catch {
+    return unavailable;
+  }
 }
 
 function supplementary(scan: Scan, coverage: CoverageDocument) {
@@ -309,7 +345,7 @@ function record(path: string, value: unknown) {
   return {
     path,
     mediaType: "application/json",
-    sha256: hash("sha256", canonicalManifestBytes(value)),
+    sha256: canonicalManifestDigest(value),
   };
 }
 
@@ -360,7 +396,7 @@ export async function prepareScanFinalization(
       throw new SealedContractError("manifest.scan: expected an object.");
     const wasSealed = manifestIsSealed(scan);
     if (wasSealed && draft) return;
-    const binding = options.completionBinding as Binding | undefined;
+    const binding = options.completionBinding;
     if (!wasSealed) {
       if (
         !draft &&
@@ -441,10 +477,10 @@ export async function prepareScanFinalization(
         `coverage.mode: must match selected scan mode ${options.expectedCoverageMode}`,
       );
     if (binding) verifyBinding(scan, coverage, binding);
+    const contract = finalizationContract();
     if (wasSealed) {
-      const result = await loadSealedContract(scanDir, {
+      const result = await contract.read(scanDir, {
         schemaDirectory: options.schemaDirectory,
-        profile: "findings-export",
         expectedManifestDigest: "sha256:" + inputDigests.get(manifestFile),
       });
       for (const [raw, digest] of result.fileDigests) {
@@ -458,7 +494,7 @@ export async function prepareScanFinalization(
       // Render the normalized view while retaining the original sealed bytes.
       findings = result.contract.findings;
     }
-    const validate = await validatePreparedDocuments(
+    const validate = await contract.validate(
       manifest,
       findings,
       coverage,
@@ -471,12 +507,10 @@ export async function prepareScanFinalization(
     }
     const scope = options.findingScope ?? { includePaths: ["."] };
     const diff = "has" in scope;
-    const selected = findingsWithinScope(
-      findings.findings,
-      diff ? scope : scope.includePaths,
-      diff ? undefined : scope.filePaths,
-      binding?.scope.excludePaths,
-    );
+    const selected = findingsWithinScope(findings.findings, {
+      ...(diff ? { includePaths: scope } : scope),
+      excludePaths: binding?.scope.excludePaths,
+    });
     if (wasSealed && selected.length !== findings.findings.length)
       throw new SealedContractError(
         "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
@@ -506,6 +540,17 @@ export async function prepareScanFinalization(
     findings.findings = selected;
     if (!wasSealed) {
       const refs = supplementary(scan, coverage);
+      if (options.requireDependencyChainReview) {
+        scan.extensions = {
+          ...asRecord(scan.extensions),
+          dependencyChainReview: requireDependencyChainReview(coverage),
+        };
+        const gap = await dependencyWarning(reader);
+        if (gap) {
+          warnings.push(gap);
+          (scan.scope.limitations ??= []).push(gap);
+        }
+      }
       if (!scan.coverageRef) delete scan.reviewState;
       scan.artifacts = [
         record(findingsFile, findings),
@@ -539,6 +584,7 @@ export async function prepareScanFinalization(
       identity,
       inputDigests,
       validate,
+      readSealed: contract.read,
       schemaDirectory: options.schemaDirectory,
     };
   } finally {
@@ -546,9 +592,14 @@ export async function prepareScanFinalization(
   }
 }
 
-export function checkpointReviewState(state: CoverageDocument) {
+export function checkpointReviewState(state: Record<string, unknown>) {
+  const surfaces = state.surfaces ?? [];
+  if (!Array.isArray(surfaces) || !surfaces.every(isRecord))
+    throw new SealedContractError(
+      "coverage.surfaces: expected an array of objects",
+    );
   return {
-    surfaces: (state.surfaces ?? []).map(({ riskArea, ...item }) => item),
+    surfaces: surfaces.map(({ riskArea, ...item }) => item),
     explicitExclusions: state.explicitExclusions ?? [],
     deferred: state.deferred ?? [],
     ...Object.fromEntries(
@@ -598,14 +649,13 @@ async function publishProjections(
         if (!statSync(source).isDirectory())
           throw new Error("source root: expected an existing directory");
       }
-      const sealed = await loadSealedContract(scanDir, {
-        profile: "findings-export",
+      const sealed = await prepared.readSealed(scanDir, {
         findingsFormat: "sarif",
         expectedManifestDigest:
           "sha256:" +
           (prepared.wasSealed
             ? prepared.inputDigests.get(manifestFile)
-            : hash("sha256", canonicalManifestBytes(manifest))),
+            : canonicalManifestDigest(manifest)),
         schemaDirectory: prepared.schemaDirectory,
       });
       const contents = await findingsSarif(sealed, undefined, source);
@@ -668,7 +718,10 @@ export async function bindFinalizationInputs(
 }
 
 export async function writePreparedScanFinalization(
-  prepared: PreparedScanFinalization & { beforeSeal?: (bytes: Buffer) => void },
+  prepared: PreparedScanFinalization & {
+    beforeSeal?: (bytes: Buffer) => void;
+    beforeBudgetStop?: (seal: Buffer, checkpoint: string) => void;
+  },
   sourceRoot?: string,
   projectionWarnings?: string[],
   versions: FileVersions = new Map(),
@@ -712,31 +765,33 @@ export async function writePreparedScanFinalization(
           throw new SealedContractError(
             "Prepared scan contents changed before publication.",
           );
-      for (const [path, bytes] of authored) reader.publishFile(path, bytes);
-      if (!scan.coverageRef) {
-        if (
-          !("preservedSources" in scan) &&
-          !available(reader, "checkpoint-head.json")
-        ) {
-          const checkpoint = canonicalManifestBytes({
-            scanId: scan.id,
-            complete: scan.status === "completed",
-            scope: scan.scope,
-            findings: findings.findings,
-            reviewState: checkpointReviewState(coverage),
-            ...(scan.threatModel ? { threatModel: scan.threatModel } : {}),
-          });
-          const name = hash("sha256", checkpoint) + ".json";
-          if (!versions.has("checkpoint-head.json"))
-            versions.set("checkpoint-head.json", undefined);
-          reader.publishFile("checkpoints/" + name, checkpoint);
-          reader.publishFile(
-            "checkpoint-head.json",
-            canonicalManifestBytes({ checkpoint: name }),
-          );
-        }
-        reader.publishFile(coverageFile, null);
+      if (
+        !scan.coverageRef &&
+        (prepared.beforeBudgetStop ||
+          (!("preservedSources" in scan) &&
+            !available(reader, "checkpoint-head.json")))
+      ) {
+        const checkpoint = canonicalManifestBytes({
+          scanId: scan.id,
+          complete: scan.status === "completed",
+          scope: scan.scope,
+          findings: findings.findings,
+          reviewState: checkpointReviewState(coverage),
+          ...(scan.threatModel ? { threatModel: scan.threatModel } : {}),
+        });
+        const name = hash("sha256", checkpoint) + ".json";
+        if (!versions.has("checkpoint-head.json"))
+          versions.set("checkpoint-head.json", undefined);
+        reader.publishFile("checkpoints/" + name, checkpoint);
+        // Bind a cost stop before replacing any of the accepted parent draft.
+        prepared.beforeBudgetStop?.(canonicalManifestBytes(manifest), name);
+        reader.publishFile(
+          "checkpoint-head.json",
+          canonicalManifestBytes({ checkpoint: name }),
+        );
       }
+      for (const [path, bytes] of authored) reader.publishFile(path, bytes);
+      if (!scan.coverageRef) reader.publishFile(coverageFile, null);
     }
     if (!sealedOutput(reader, prepared, "report.md"))
       reader.publishFile("report.md", prepared.reportMarkdownBytes);
@@ -763,12 +818,13 @@ export async function writePreparedScanFinalization(
 }
 
 export async function projectSavedModel(
-  scanDir: string,
+  source: string | readonly [string, string, string],
   signal?: AbortSignal,
   schemaDirectory?: string,
 ): Promise<string> {
   try {
     signal?.throwIfAborted();
+    const scanDir = typeof source === "string" ? source : source[0];
     const model = await readThreatModelExport(
       scanDir,
       signal,
@@ -776,6 +832,19 @@ export async function projectSavedModel(
       undefined,
       schemaDirectory,
     );
+    // A policy draft is bound before the model turn. A valid manifest in a
+    // replacement directory must never authorize publication there.
+    const { dev, ino } = model.scanIdentity;
+    const identity = [
+      resolve(scanDir),
+      String(BigInt.asUintN(64, dev)),
+      String(BigInt.asUintN(64, ino)),
+    ] as const;
+    if (
+      typeof source !== "string" &&
+      (source[1] !== identity[1] || source[2] !== identity[2])
+    )
+      throw new Error("Policy output directory changed during generation.");
     const name = "threatmodel.md";
     const output = lstatSync(join(scanDir, name), {
       bigint: true,
@@ -784,17 +853,7 @@ export async function projectSavedModel(
     if (await isSealedExport(scanDir, name, output, signal, model.unsealed))
       return "";
     signal?.throwIfAborted();
-    const { dev, ino } = model.scanIdentity;
-    await restoreScanArtifact(
-      [
-        resolve(scanDir),
-        String(BigInt.asUintN(64, dev)),
-        String(BigInt.asUintN(64, ino)),
-      ],
-      name,
-      model.contents,
-      true,
-    );
+    await restoreScanArtifact(identity, name, model.contents, true);
     return "";
   } catch (error) {
     signal?.throwIfAborted();
@@ -832,7 +891,7 @@ export async function finalizeScanCommand(args: string[]) {
     console.log(
       "Usage: finalize-scan-contract --scan-dir <directory> [--schema-dir <directory>] [--source-root <directory>]\n" +
         "  [--describe-threat-model | --write-threat-model | --sarif-only [--sarif-output <file>]]\n" +
-        "  [--export-artifact findings|threat-model] [--export-format json|sarif|csv|servicenow-avit|md]\n" +
+        "  [--export-artifact findings|threat-model] [--export-format json|sarif|csv|html|servicenow-avit|md]\n" +
         "  [--avit-template <file>] [--export-output <file>] [--no-clobber] [--export-metadata]",
     );
     return;
@@ -904,8 +963,7 @@ export async function finalizeScanCommand(args: string[]) {
     });
     if (stderr) process.stderr.write(stderr);
     if (contents) process.stdout.write(contents);
-    if (metadata)
-      process.stdout.write(canonicalManifestBytes(JSON.parse(metadata)));
+    if (metadata) process.stdout.write(canonicalManifestBytes(metadata));
     return;
   }
   const prepared = await prepareScanFinalization(scanDir, { schemaDirectory });

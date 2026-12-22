@@ -5,9 +5,13 @@ import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
   readCompletionFile,
   type CompletionScan,
-  type workbenchCompletionBinding,
+  type CompletionBinding,
 } from "./completion-binding";
-import { captureParent, sourceOrder } from "./completion-parent";
+import {
+  captureParent,
+  sourceOrder,
+  type ScanDocuments,
+} from "./completion-parent";
 import { trustedRoot } from "./finding-artifacts";
 import {
   retainedEvidence,
@@ -24,10 +28,9 @@ import {
   savedWorkers,
   type SavedWorker,
 } from "./worker-observation";
-import { projectWorkers, type Draft } from "./worker-retention";
+import { projectWorkers } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
-type Binding = ReturnType<typeof workbenchCompletionBinding>;
 
 // A worker-only publication cannot displace an unselected parent head.
 function noParent(dir: string) {
@@ -66,13 +69,15 @@ export function unchangedSelection(
     const dir = String(scan.scan_dir),
       id = String(scan.id);
     const frozen = frozenSelection(dir, id, sources, heads);
-    if (preserve) return true;
+    // A verified external aggregate is already the coordinator's selection.
+    // Live workers cannot contribute further results to it.
+    if (preserve || retained.sealedAggregate) return true;
 
     // Sealing a Deep aggregate fixes the chosen projection and input.
     // Older batches on disk are not new work to recover.
     if (scan.mode === "deep" && heads["."] && scan.finalized_review_json) {
       const review = JSON.parse(String(scan.finalized_review_json));
-      const head = frozen("").head;
+      const head = frozen.draftFor("").head;
       if (
         head &&
         review.checkpoint === head.checkpoint &&
@@ -117,14 +122,23 @@ export function extendWorkerSelection(
   const dir = String(scan.scan_dir),
     id = String(scan.id);
   const published = publishedSelection(scan);
+  const { frozenSourceDigests, checkpointHeads } = retained;
+  const isParentCheckpoint = (path: string) => path.startsWith("checkpoints/");
   if (
     !published ||
     !isRecord(published.preservedSources) ||
-    !noParent(dir) ||
     workers.some((row) => row.kind !== "setup" && row.kind !== "discovery")
   )
     return;
-  const { frozenSourceDigests, checkpointHeads } = retained;
+  const hasParent = Object.keys(frozenSourceDigests).some(isParentCheckpoint);
+  if (hasParent) {
+    if (
+      !isRecord(published.preservedCheckpointHeads) ||
+      published.preservedCheckpointHeads["."] !== checkpointHeads["."] ||
+      scan.finalized_review_json !== null
+    )
+      return;
+  } else if (!noParent(dir)) return;
   if (retained.replayingRecovery) {
     if (
       Object.entries(published.preservedSources).some(
@@ -141,7 +155,11 @@ export function extendWorkerSelection(
     return;
   const sources = { ...frozenSourceDigests };
   const pendingSnapshots = new Map<string, Buffer>();
-  const inputs = savedInputs(dir, workers).filter(({ path }) => path);
+  // A stopped scan may already include a selected parent. Reobserve that
+  // same head and inventory without admitting additional parent evidence.
+  const inputs = savedInputs(dir, workers).filter(
+    ({ path }) => path || hasParent,
+  );
   const observe = () => observeDrafts(dir, id, inputs, retained);
   const current = observe();
   if (
@@ -151,6 +169,7 @@ export function extendWorkerSelection(
   )
     return;
   const { heads } = current;
+  if (heads["."] !== checkpointHeads["."]) return;
   // Missing or rewritten published inputs cannot be replaced by new files.
   for (const [path, digest] of Object.entries(sources))
     if (
@@ -164,7 +183,9 @@ export function extendWorkerSelection(
       ([path]) => !Object.hasOwn(sources, path),
     ),
   );
-  if (Object.keys(added).length) {
+  const addedPaths = Object.keys(added);
+  if (addedPaths.some(isParentCheckpoint)) return;
+  if (addedPaths.length) {
     const order = sourceOrder(scan.id, added);
     Object.assign(sources, order.preservedSources);
     pendingSnapshots.set(order.name, order.bytes);
@@ -178,7 +199,7 @@ export function extendWorkerSelection(
     verify() {
       const after = observe();
       if (
-        !noParent(dir) ||
+        (!hasParent && !noParent(dir)) ||
         !isDeepStrictEqual(current.sources, after.sources) ||
         !isDeepStrictEqual(current.heads, after.heads)
       )
@@ -187,7 +208,7 @@ export function extendWorkerSelection(
   };
 }
 
-function freshDraft(binding: Binding): Draft {
+function freshDraft(binding: CompletionBinding): ScanDocuments {
   const { scope, coverageMode: mode } = binding;
   return [
     { scan: { target: retainedTarget(binding), scope } },
@@ -207,7 +228,7 @@ function freshDraft(binding: Binding): Draft {
 export function captureWorkers(
   db: DatabaseSync,
   scan: CompletionScan,
-  binding: Binding,
+  binding: CompletionBinding,
   manifest?: Fields,
   { preserveReduction = false }: { preserveReduction?: boolean } = {},
 ) {
@@ -252,14 +273,15 @@ export function captureWorkers(
   if (!captured && !workerOnly()) return;
   // Keep the parent checkpoint and its embedded review state untouched
   // when adding worker evidence to the materialized documents.
-  const documents: Draft = captured
+  const documents: ScanDocuments = captured
     ? [
         captured.documents[0],
         structuredClone(captured.documents[1]),
         structuredClone(captured.documents[2]),
       ]
     : freshDraft(binding);
-  const body = documents[0].scan as Fields;
+  const [manifestDocument, findingsDocument] = documents;
+  const body = manifestDocument.scan;
   const model =
     body.threatModel === undefined
       ? observed.drafts.find((draft) => draft.model)?.model
@@ -283,15 +305,16 @@ export function captureWorkers(
     if (existing && !existing.equals(bytes)) return;
     if (!existing) files.set(name, bytes);
   }
-  const workerStart = Array.isArray(documents[1].findings)
-    ? documents[1].findings.length
+  const workerStart = Array.isArray(findingsDocument.findings)
+    ? findingsDocument.findings.length
     : 0;
   if (
     !projectWorkers(
       scan,
       documents,
       structuredClone(observed.drafts),
-      binding.scope.excludePaths as string[],
+      binding.scope.excludePaths,
+      deadline,
     )
   )
     return;

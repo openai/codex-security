@@ -83,9 +83,14 @@ repository/revision, identity, finding ID, prompt, model, reasoning effort,
 `acceptance_unknown`), `sessionId` (required for completed execution), and
 optional `finalResponse`, opaque `usage`, `message`, and `error`.
 
-The returned result retains that receipt, runtime provenance and request
-identity even when parsing fails. `status: "completed"` means execution and
-result validation finished; it does not imply that a patch fixed the finding:
+The returned result retains the execution receipt, runtime provenance and request
+identity even when the patch or verification report fails validation. If the host
+reply itself fails receipt validation, the result has `status: "failed"` and
+`error.code: "INVALID_RESULT"`. It preserves the reply in `rawExecution` and
+omits `execution`. Use the raw reply only for reconciliation.
+
+A `completed` result means execution and result validation finished. Check the
+operation-specific outcome before treating the finding as fixed.
 
 - `patch` contains `occurrenceId`, `status` (`verified`, `no_change`, `blocked`,
   or `failed`), `files`, and optional `verification`/`reason`. Verified and
@@ -114,6 +119,21 @@ The host saves attempts and artifacts, handles cancellation and reconciliation,
 tracks usage, and controls publication. Neither operation publishes a pull
 request or closes a finding. If saving a result fails, retry that write without
 resubmitting execution.
+
+## Resumable patches
+
+Run `cs patch run skill` for the
+[input and dispatch loop](hosted-multi-pass-patch/SKILL.md) when your host runs
+the [multi-pass roles](../../../docs/multi-pass.md) across separate CLI calls.
+The host provides the agents and enforces their sandboxes.
+Protect the state directory because it contains source, responses and reviews.
+
+`next` returns outstanding requests with stable IDs. Preserve pending workspaces
+until submission. The CLI can rebuild completed checkouts from captured diffs.
+`finalize` returns the same decision on each call and leaves the original
+checkout untouched. Inspect `executions`, `evidence` and `trees` before using a
+patch. File submissions lack the authenticated command history needed to
+confirm an existing fix.
 
 ## JSON-RPC launcher
 

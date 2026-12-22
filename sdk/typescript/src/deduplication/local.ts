@@ -1,10 +1,22 @@
+import { z } from "zod";
+import {
+  findingIdMap,
+  matchesStoredGroups,
+  requireNeighborhood,
+  serviceFinding,
+  localNeighborhood,
+  storedBody,
+  type StoredFinding,
+} from "./finding-schema.js";
 import { environmentEntry } from "../auth.js";
 import { abortable } from "../targets.js";
 import type { Finding } from "../models.js";
 import type {
+  FindingEmbedding,
   FindingNeighborhood,
   FindingSearchScope,
-} from "../finding-retrieval.js";
+  FindingStoreCommands,
+} from "../finding-store.js";
 import { CodexSecurityError } from "../errors.js";
 import { workflowDigest } from "../finding-workflow.js";
 import {
@@ -73,6 +85,38 @@ function embeddingApiKey(env: NodeJS.ProcessEnv, custom?: EmbeddingEndpoint) {
   ].find((value) => value?.trim());
 }
 
+const workbenchCommands = {
+  prepare: "local-dedupe",
+  embed: "local-dedupe",
+  neighbors: "find-potential-duplicates",
+  commit: "store-dedupe-groups",
+} as const;
+
+type LocalInputs = {
+  prepare: {
+    findings: readonly Finding[];
+    anchorRepositoryId: string;
+    repositoryPath: string;
+  };
+  embed: {
+    entries: readonly {
+      findingId: string;
+      cacheKey: string;
+      embedding: FindingEmbedding;
+    }[];
+  };
+  neighbors: FindingStoreCommands[typeof workbenchCommands.neighbors]["input"];
+  commit: FindingStoreCommands[typeof workbenchCommands.commit]["input"];
+};
+
+// The adapter supplies scope. Local queries and commits also require cache keys.
+type LocalPayload = {
+  [K in keyof LocalInputs]: { action: K } & Omit<
+    Required<LocalInputs[K]>,
+    "scope"
+  >;
+}[keyof LocalInputs];
+
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
 export class LocalDeduplication {
   private options?: Promise<WorkbenchCommandOptions>;
@@ -94,7 +138,7 @@ export class LocalDeduplication {
       ? undefined
       : customEmbeddingEndpoint(environment, url);
     const endpoint = url || EMBEDDINGS_URL;
-    this.embedding = embedding ?? {
+    const { model, dimensions, cacheNamespace, embedder } = embedding ?? {
       ...(custom ?? DEFAULT_EMBEDDING),
       cacheNamespace: endpoint,
       embedder: new OpenAiFindingEmbedder(
@@ -105,12 +149,14 @@ export class LocalDeduplication {
         onEmbeddingUsage,
       ),
     };
-    // The digest keeps endpoint/namespace details out of persisted cache keys.
+    // Keep later vector checks bound to the same settings as the cache digest,
+    // even if the caller updates its binding during an asynchronous batch.
+    this.embedding = { model, dimensions, cacheNamespace, embedder };
     this.space = workflowDigest({
       version: 1,
-      model: this.embedding.model,
-      dimensions: this.embedding.dimensions,
-      namespace: this.embedding.cacheNamespace,
+      model,
+      dimensions,
+      namespace: cacheNamespace,
       ...(custom && !usesOpenAiTokens(custom) && { input: "text" }),
     });
   }
@@ -123,27 +169,64 @@ export class LocalDeduplication {
     findings: readonly Finding[],
     repositoryId: string,
   ): Promise<void> {
-    const result = await this.command({
+    const response = await this.command({
       action: "prepare",
       findings,
       anchorRepositoryId: repositoryId,
       repositoryPath: this.repositoryPath,
     });
-    this.cacheKeys = result["cacheKeys"] as Record<string, string>;
-    const findingsToEmbed = result["findingsToEmbed"] as unknown as Finding[];
+    const { embedder } = this.embedding;
+    return embedder instanceof OpenAiFindingEmbedder
+      ? this.embedPrepared(findings, response, storedBody, embedder)
+      : this.embedPrepared(findings, response, serviceFinding, embedder);
+  }
+
+  private async embedPrepared<T extends Pick<Finding, "findingId">>(
+    findings: readonly Finding[],
+    response: unknown,
+    schema: z.ZodType<T>,
+    embedder: { embed: (items: readonly T[]) => Promise<FindingEmbedding[]> },
+  ) {
+    const preparation = z
+      .object({
+        cacheKeys: findingIdMap(z.string()),
+        findingsToEmbed: z.array(schema),
+      })
+      .safeParse(response);
+    if (!preparation.success)
+      throw new CodexSecurityError(
+        "Local deduplication returned an invalid preparation.",
+        {
+          cause: preparation.error,
+        },
+      );
+    const { cacheKeys, findingsToEmbed } = preparation.data;
+    // Cached anchors and uncached repository peers must all have keys before embedding.
+    const keyFor = (findingId: string) => {
+      const key = cacheKeys[findingId];
+      if (!Object.hasOwn(cacheKeys, findingId) || key === undefined)
+        throw new CodexSecurityError(
+          `Local deduplication returned no cache key for ${findingId}.`,
+        );
+      return key;
+    };
+    for (const { findingId } of findings) keyFor(findingId);
+    const pending = findingsToEmbed.map((finding) => ({
+      finding,
+      findingId: finding.findingId,
+      cacheKey: keyFor(finding.findingId),
+    }));
+    this.cacheKeys = cacheKeys;
     for (
       let offset = 0;
-      offset < findingsToEmbed.length;
+      offset < pending.length;
       offset += EMBEDDING_BATCH_SIZE
     ) {
       this.signal?.throwIfAborted();
-      const batch = findingsToEmbed.slice(
-        offset,
-        offset + EMBEDDING_BATCH_SIZE,
-      );
+      const batch = pending.slice(offset, offset + EMBEDDING_BATCH_SIZE);
       const embeddings = await abortable(() => {
         this.signal?.throwIfAborted();
-        return this.embedding.embedder.embed(batch);
+        return embedder.embed(batch.map((entry) => entry.finding));
       }, this.signal);
       this.signal?.throwIfAborted();
       if (embeddings.length !== batch.length)
@@ -152,28 +235,44 @@ export class LocalDeduplication {
         );
       await this.command({
         action: "embed",
-        entries: batch.map((finding, index) => ({
-          findingId: finding.findingId,
-          cacheKey: this.cacheKeys[finding.findingId],
-          embedding: embeddings[index],
-        })),
+        entries: batch.map(({ findingId, cacheKey }, index) => {
+          const embedding = embeddings[index];
+          if (embedding === undefined)
+            throw new CodexSecurityError(
+              `Embedding provider returned no vector for ${findingId}.`,
+            );
+          return { findingId, cacheKey, embedding };
+        }),
       });
     }
   }
 
-  async potentialDuplicates(findingId: string): Promise<FindingNeighborhood> {
-    return (await this.command({
+  async potentialDuplicates(
+    findingId: string,
+  ): Promise<FindingNeighborhood<StoredFinding>> {
+    const neighborhood = await this.command({
       action: "neighbors",
       findingId,
       cacheKeys: this.cacheKeys,
-    })) as unknown as FindingNeighborhood;
+    });
+    requireNeighborhood(neighborhood, findingId, localNeighborhood);
+    return neighborhood;
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {
-    await this.command({ action: "commit", groups, cacheKeys: this.cacheKeys });
+    const submitted = groups.map((ids) => [...ids]);
+    const reply = await this.command({
+      action: "commit",
+      groups: submitted,
+      cacheKeys: this.cacheKeys,
+    });
+    if (!matchesStoredGroups(reply, submitted))
+      throw new CodexSecurityError(
+        "Local deduplication returned an invalid group acknowledgment.",
+      );
   }
 
-  private async command(payload: { action: string; [key: string]: unknown }) {
+  private async command(payload: LocalPayload) {
     this.signal?.throwIfAborted();
     this.options ??= (async () => {
       const environment = workbenchEnvironment(this.environment);
@@ -188,13 +287,7 @@ export class LocalDeduplication {
     })();
     const result = await this.workbench(
       await this.options,
-      [
-        payload.action === "neighbors"
-          ? "find-potential-duplicates"
-          : payload.action === "commit"
-            ? "store-dedupe-groups"
-            : "local-dedupe",
-      ],
+      [workbenchCommands[payload.action]],
       JSON.stringify({
         ...payload,
         scope: this.scope,

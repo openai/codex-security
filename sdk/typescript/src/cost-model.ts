@@ -1,3 +1,4 @@
+import { contextPrices, type Prices } from "./token-prices.js";
 import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import { isRecord } from "./record.js";
@@ -38,86 +39,44 @@ export interface ScanCost {
 
 type TokenPrices = ReturnType<typeof usdPerMillionTokens>;
 
-type ModelPricing = readonly [
-  input: number,
-  cachedInput: number,
-  cacheWriteInput: number,
-  output: number,
-];
-
 // Direct Standard rates in nanodollars per token. Omit the long-context
 // rate when there is no verified upper estimate for a model.
 function directRate(
-  asOf: string,
-  short: ModelPricing,
-  long?: ModelPricing,
-  source = "https://developers.openai.com/api/docs/pricing",
+  short: Prices,
+  longOutput?: number,
+  model?: string,
+  asOf = "2026-12-04",
 ) {
-  return { short, long, unitsPerUsd: 1_000_000_000, source, asOf };
+  return {
+    ...contextPrices(short, longOutput),
+    unitsPerUsd: 1_000_000_000,
+    source: model
+      ? `https://developers.openai.com/api/docs/models/${model}`
+      : "https://developers.openai.com/api/docs/pricing",
+    asOf,
+  };
 }
 
-const gpt55 = directRate(
-  "2026-12-04",
-  [5_000, 500, 5_000, 30_000],
-  [10_000, 1_000, 10_000, 45_000],
-  "https://developers.openai.com/api/docs/models/gpt-5.5",
-);
-const gpt56Sol = directRate(
-  "2026-12-04",
-  [5_000, 500, 6_250, 30_000],
-  [10_000, 1_000, 12_500, 45_000],
-  "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
-);
-const solRates = [
-  [2_000, 100, 2_500, 10_000],
-  [4_000, 200, 5_000, 15_000],
-] as const;
+const gpt55 = directRate([5_000, 500, 5_000, 30_000], 45_000, "gpt-5.5");
+const gpt56Sol = directRate([5_000, 500, 6_250, 30_000], 45_000, "gpt-5.6-sol");
+const solRates = [[2_000, 100, 2_500, 10_000], 15_000] as const;
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,
   "gpt-5.5-2026-04-23": gpt55,
-  "gpt-6-sol": directRate(
-    "2026-12-04",
-    [2_000, 200, 2_500, 10_000],
-    [4_000, 400, 5_000, 15_000],
-    "https://developers.openai.com/api/docs/models/gpt-6-sol",
-  ),
-  "gpt-6.1-sol": directRate("2026-12-04", ...solRates),
-  "gpt-6.2-sol": directRate(
-    "2026-12-06",
-    ...solRates,
-    "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
-  ),
-  "gpt-6-astra": directRate(
-    "2026-12-04",
-    [10_000, 1_000, 12_500, 50_000],
-    [20_000, 2_000, 25_000, 75_000],
-  ),
-  "gpt-6-luna": directRate(
-    "2026-12-04",
-    [100, 10, 125, 500],
-    [200, 20, 250, 750],
-  ),
+  "gpt-6-sol": directRate([2_000, 200, 2_500, 10_000], 15_000, "gpt-6-sol"),
+  "gpt-6.1-sol": directRate(...solRates),
+  "gpt-6.2-sol": directRate(...solRates, "gpt-6.2-sol", "2026-12-06"),
+  "gpt-6-astra": directRate([10_000, 1_000, 12_500, 50_000], 75_000),
+  "gpt-6-luna": directRate([100, 10, 125, 500], 750),
   "gpt-5.6": gpt56Sol,
   "gpt-5.6-sol": gpt56Sol,
-  "gpt-5.6-terra": directRate(
-    "2026-12-04",
-    [2_000, 200, 2_500, 12_000],
-    [4_000, 400, 5_000, 18_000],
-  ),
-  "gpt-5.6-luna": directRate(
-    "2026-12-04",
-    [200, 20, 250, 1_200],
-    [400, 40, 500, 1_800],
-  ),
-  "gpt-5.6-cyber": directRate("2026-12-04", [12_500, 1_250, 15_625, 75_000]),
-  "gpt-6-cyber": directRate(
-    "2026-12-04",
-    [20_000, 2_000, 25_000, 100_000],
-    [40_000, 4_000, 50_000, 150_000],
-  ),
+  "gpt-5.6-terra": directRate([2_000, 200, 2_500, 12_000], 18_000),
+  "gpt-5.6-luna": directRate([200, 20, 250, 1_200], 1_800),
+  "gpt-5.6-cyber": directRate([12_500, 1_250, 15_625, 75_000]),
+  "gpt-6-cyber": directRate([20_000, 2_000, 25_000, 100_000], 150_000),
 };
 
-function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
+function usdPerMillionTokens(pricing: Prices, unitsPerUsd: number) {
   const [input, cacheRead, cacheWrite, output] = pricing;
   const unitsPerMillion = unitsPerUsd / 1_000_000;
   return {
@@ -200,7 +159,7 @@ export function estimateScanCost(
     inputTokens - cachedInputTokens - cacheWriteInputTokens;
 
   function priceInUsd(
-    [input, read, write, output]: ModelPricing,
+    [input, read, write, output]: Prices,
     unknownWrites: boolean,
   ) {
     // Unclassified input may include writes. Account for them only in the upper bound.
@@ -332,4 +291,26 @@ export function formatUsd(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 9,
   }).format(value);
+}
+
+export function addTokenUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+): ScanTokenUsage {
+  if (previous === null) return next;
+  return {
+    input_tokens: previous.input_tokens + next.input_tokens,
+    cached_input_tokens:
+      previous.cached_input_tokens + next.cached_input_tokens,
+    cache_write_input_tokens:
+      previous.cache_write_input_tokens + next.cache_write_input_tokens,
+    ...(previous.cache_write_input_tokens_reported === false ||
+    next.cache_write_input_tokens_reported === false
+      ? { cache_write_input_tokens_reported: false }
+      : {}),
+    output_tokens: previous.output_tokens + next.output_tokens,
+    reasoning_output_tokens:
+      previous.reasoning_output_tokens + next.reasoning_output_tokens,
+    total_tokens: previous.total_tokens + next.total_tokens,
+  };
 }

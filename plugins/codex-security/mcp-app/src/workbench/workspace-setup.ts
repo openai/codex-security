@@ -13,10 +13,13 @@ import {
   checkoutBoundaries,
   enclosingCheckouts,
   filesystemId,
-  gitGeneration,
 } from "./git-generation";
 import { stableTargetId } from "./repository-migrations";
-import { repositoryOwner, setupTools } from "./repository-scope";
+import {
+  liveGeneration,
+  repositoryOwner,
+  setupTools,
+} from "./repository-scope";
 import { requireUuid } from "./scan-owner";
 import {
   scanResult,
@@ -81,20 +84,30 @@ export function targetBinding(
   const id = inspected.target?.id ?? stableTargetId(path);
   const root = [...enclosingCheckouts(path)].at(-1) ?? path;
   const live = targetMetadata.isGit
-    ? gitGeneration(path, inspected.git, inspected.stat)
+    ? liveGeneration(database, path, inspected)
     : undefined;
   if (targetMetadata.isGit && !live)
     throw new Error("Cannot establish the selected Git checkout identity.");
   function checkedOwner(tools: Inspected["tools"]) {
+    const saved = tools.target;
+    const alias = saved && saved.path !== path;
     const owner = repositoryOwner(
       database,
       id,
       path,
-      tools.target?.identity ?? null,
+      saved?.identity ?? null,
       live,
       "register",
     );
-    if (!owner || (owner.historical && !tools.target)) {
+    if (
+      !owner ||
+      (owner.historical && (!saved || alias)) ||
+      // An unscanned Python draft can have a v2 fingerprint on macOS.
+      // Require a match on the current devices, never a historical alias.
+      (alias &&
+        owner.generation !== saved.identity &&
+        !live?.volumes?.prior().includes(saved.identity ?? ""))
+    ) {
       throw new Error(
         "The repository checkout at " +
           path +
@@ -109,7 +122,12 @@ export function targetBinding(
     "The repository target changed while it was being registered.";
   function verify() {
     if (!current()) throw new Error(changed);
-    if (dataVersion(database) === version)
+    // Recheck draft eligibility under the writer lock even for changes
+    // made by this connection, which do not increment its data_version.
+    if (
+      dataVersion(database) === version &&
+      (!inspected.target || inspected.target.path === path)
+    )
       return { tools: inspected, owner: prepared };
     const tools = setupTools(path, database);
     if (
@@ -140,6 +158,8 @@ export function targetBinding(
     id,
     generation,
     original,
+    aliases: "aliases" in prepared ? prepared.aliases : undefined,
+    volume: live?.volumes?.target.uuid ?? null,
     device: filesystemId(original.dev),
     inode: filesystemId(original.ino),
     current,
@@ -150,10 +170,10 @@ export function targetBinding(
         owner,
       } = verify();
       if (!saved) {
-        database
+        const inserted = database
           .prepare(
             `INSERT INTO security_targets(id,current_path,display_name,repository_identity,git_checkout_root,created_at,updated_at)
-           VALUES ($id,$path,$name,$generation,$root,$timestamp,$timestamp)`,
+           VALUES ($id,$path,$name,$generation,$root,$timestamp,$timestamp) ON CONFLICT(id) DO NOTHING`,
           )
           .run({
             id,
@@ -163,6 +183,10 @@ export function targetBinding(
             root,
             timestamp,
           });
+        if (!inserted.changes)
+          throw new Error(
+            "A saved checkout already owns this target. Verify the selected repository path.",
+          );
         return;
       }
       // Do not infer a missing historical boundary from today's checkout.
@@ -171,18 +195,26 @@ export function targetBinding(
           ? root
           : saved.root;
       // Only targets without history may be rebound to a generation.
-      const previous = saved.identity;
+      const { path: stored, identity: previous } = saved;
       const identity = owner.historical ? previous : generation;
-      if (wider === saved.root && identity === previous) return;
-      const result = database
-        .prepare(
-          `UPDATE security_targets SET git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
-         WHERE id=$id AND current_path=$path AND repository_identity IS $previous
-           AND (repository_identity IS $identity OR NOT EXISTS (
-             SELECT 1 FROM scans WHERE target_id=$id OR target_path=$path))`,
-        )
-        .run({ id, path, wider, previous, identity, timestamp });
-      if (!result.changes) throw new Error(changed);
+      if (stored !== path || wider !== saved.root || identity !== previous) {
+        const result = database
+          .prepare(
+            `UPDATE security_targets SET current_path=$path,git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
+           WHERE id=$id AND current_path=$stored AND repository_identity IS $previous
+             AND (repository_identity IS $identity OR NOT EXISTS (
+               SELECT 1 FROM scans WHERE target_id=$id OR target_path=$path))`,
+          )
+          .run({ id, path, stored, wider, previous, identity, timestamp });
+        if (!result.changes) throw new Error(changed);
+        if (stored !== path)
+          database
+            .prepare(
+              "UPDATE workspaces SET target_path=? WHERE target_id=? AND target_path=?",
+            )
+            .run(path, id, stored);
+      }
+      if ("upgrade" in owner) owner.upgrade?.();
     },
   };
 }

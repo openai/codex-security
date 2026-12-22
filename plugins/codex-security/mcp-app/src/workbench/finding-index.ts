@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
@@ -20,26 +21,12 @@ import {
 } from "./scan-summary";
 import { caseFold, folderName, stripScanText } from "./scan-text";
 
-type Filters = {
-  limit?: number;
-  offset?: number;
-  query?: string;
-  status?: string;
-  targetId?: string;
-};
-export type GlobalFindings = Filters & {
-  severity?: string;
+export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
   repository?: string;
 };
-export type RepositoryList = Filters & { sort?: string };
+export type RepositoryList = lists.Fields<typeof lists.repositories>;
 
-export const severityOrder = [
-  "critical",
-  "high",
-  "medium",
-  "low",
-  "informational",
-];
+export const severityOrder: readonly string[] = lists.findingChoices.severity;
 const rank = (level: string) =>
   severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
 
@@ -53,20 +40,26 @@ function readIndex<T>(
   });
 }
 
-export function validPage({ limit = 20, offset = 0 }: Filters) {
-  return (
-    Number.isSafeInteger(limit) &&
-    limit > 0 &&
-    Number.isSafeInteger(offset) &&
-    offset >= 0
-  );
-}
-
 function matches(query: string, ...fields: (string | null)[]) {
   return (
     !query ||
     fields.some((field) => field !== null && caseFold(field).includes(query))
   );
+}
+
+// Search every location, even when a different path is preferred for display.
+export function findingSearch(
+  database: DatabaseSync,
+  decoder: TextDecoder,
+  query: string,
+) {
+  database.function("finding_matches", { deterministic: true }, (value) => {
+    const folded = caseFold(decoder.decode(value as Uint8Array));
+    return Number(folded.includes(query));
+  });
+  return `(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
+        OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
+          AND finding_matches(CAST(l.relative_path AS BLOB))))`;
 }
 
 type Description = {
@@ -84,11 +77,9 @@ export async function listGlobalFindings(
   request: GlobalFindings,
 ) {
   if (
-    !validPage(request) ||
-    (request.severity !== undefined &&
-      !severityOrder.includes(request.severity)) ||
-    (request.status !== undefined &&
-      !["closed", "open"].includes(request.status)) ||
+    !lists.pagination.validate(request) ||
+    !lists.globalFindings.severity.validate(request.severity) ||
+    !lists.globalFindings.status.validate(request.status) ||
     (request.repository !== undefined &&
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
@@ -127,15 +118,16 @@ export async function listGlobalFindings(
     // Include empty scans. A scoped checkout has one latest scan across generations.
     const latestScan = new Map<string, string>();
     registerScanTime(database, decoder);
+    const scans = indexedScans(scope);
     for (const row of iterateRows(
       database.prepare(
-        `${indexedScans(scope)}
+        `${scans.sql}
         SELECT json_array(group_key,id) AS identity FROM selected WHERE status='complete'
         ORDER BY completion_sequence,
           CASE WHEN completion_sequence IS NULL THEN coalesce(scan_time(CAST(completed_at AS BLOB)),scan_time(CAST(started_at AS BLOB))) END,
           id`,
       ),
-      scope?.values ?? [],
+      scans.values,
     )) {
       const [generation, id] = JSON.parse(String(row.identity)) as [
         string,
@@ -146,15 +138,20 @@ export async function listGlobalFindings(
 
     // Load display fields only for the selected occurrence of each component.
     // Queries match the original text before applying preview byte limits.
+    const filter = query
+      ? ` AND (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`
+      : "";
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
         'scope',s.scope,'targetId',s.target_id,'targetPath',t.current_path,
         'locationPath',(SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
           ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END,sort_order LIMIT 1)
       ) AS details FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
-      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?`);
-    const details = (id: string): Description =>
-      JSON.parse(String(description.get(id)!.details));
+      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?${filter}`);
+    const details = (id: string): Description | undefined => {
+      const row = description.get(id);
+      return row && JSON.parse(String(row.details));
+    };
     const selected = [];
     for (const group of index.groups.values()) {
       const status = index.status(group);
@@ -162,16 +159,7 @@ export async function listGlobalFindings(
       if (request.severity && request.severity !== group.latest.severity)
         continue;
       const item = query ? details(group.latest.id) : undefined;
-      if (item) {
-        const found = matches(
-          query,
-          item.title,
-          item.summary,
-          item.targetPath,
-          item.locationPath,
-        );
-        if (!found) continue;
-      }
+      if (query && !item) continue;
       selected.push({ group, item, status });
     }
     selected.sort(
@@ -183,7 +171,7 @@ export async function listGlobalFindings(
     );
     const findings = selected
       .slice(offset, offset + limit)
-      .map(({ group, item = details(group.latest.id), status }) => {
+      .map(({ group, item = details(group.latest.id)!, status }) => {
         const { latest, decision } = group;
         const last = latestScan.get(scope ? "" : latest.generation);
         const scans = [...group.scans].sort(
@@ -294,13 +282,9 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
 export async function listRepositories(path: string, request: RepositoryList) {
   const { sort, offset = 0, limit = offset ? 20 : undefined, status } = request;
   if (
-    !validPage(request) ||
-    (sort !== undefined &&
-      !["updated_asc", "updated_desc", "name_asc", "name_desc"].includes(
-        sort,
-      )) ||
-    (status !== undefined &&
-      !["scanned", "not_scanned", "open_findings"].includes(status))
+    !lists.pagination.validate(request) ||
+    !lists.repositories.sort.validate(sort) ||
+    !lists.repositories.status.validate(status)
   )
     throw new Error("Invalid repository filters or pagination.");
   function page(all: Repository[]) {

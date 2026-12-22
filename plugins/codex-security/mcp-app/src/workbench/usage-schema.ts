@@ -1,4 +1,5 @@
 import * as z from "zod/v4";
+import { costCounts, scanCostEstimate, withinInput } from "../scan-cost-schema";
 import { isRecord } from "../record";
 import type { mergeScanUsageFields } from "./usage-merge";
 import {
@@ -39,7 +40,6 @@ const shared = {
     .optional(),
   warnings: z
     .array(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u))
-    .max(32)
     .refine(unique)
     .optional(),
   accountRateLimits: z.array(rateLimit).optional(),
@@ -49,20 +49,8 @@ const unavailable = z.strictObject({
   coverage: z.literal("unavailable"),
   threadCount: z.literal(0),
 });
-const counts = {
-  inputTokens: count,
-  cachedInputTokens: count,
-  cacheWriteInputTokens: count,
-  outputTokens: count,
-};
-const withinInput = (value: {
-  inputTokens: number;
-  cachedInputTokens: number;
-  cacheWriteInputTokens: number;
-}) =>
-  value.cachedInputTokens + value.cacheWriteInputTokens <= value.inputTokens;
 const role = z.strictObject({
-  ...counts,
+  ...costCounts,
   totalTokens: count,
   reasoningOutputTokens: count,
   threadCount: count,
@@ -110,24 +98,20 @@ const measured = z
           warnings.every((item) => item === costWarning)
       : Boolean(missingThreadCount || warnings.length);
   });
-// Cost estimates may carry additional pricing metadata.
-const estimate = z
-  .looseObject({
-    ...counts,
-    model: identity,
-    estimatedUsd: z.number().nonnegative(),
-  })
-  .refine(withinInput);
-export const recordedEstimate = estimate.strip();
 const stored = z
   .strictObject({
     usage: z.discriminatedUnion("coverage", [unavailable, measured]),
-    cost: estimate.optional(),
+    cost: scanCostEstimate.optional(),
     costObservedAt: instant.optional(),
   })
   .refine(
     (value) => value.costObservedAt === undefined || value.cost !== undefined,
   );
+
+// Limit each incoming receipt. Stored diagnostics can span multiple receipts.
+const incoming = stored.refine(
+  ({ usage }) => (usage.warnings?.length ?? 0) <= 32,
+);
 
 export function parseScanCost(value?: string): {
   cost?: Record<string, unknown>;
@@ -145,10 +129,10 @@ export function parseScanCost(value?: string): {
   if (isRecord(parsed) && "usage" in parsed) {
     if ("costObservedAt" in parsed)
       throw new Error("Scan cost includes invalid measured token usage.");
-    if (!stored.safeParse(parsed).success) throw new UsageError();
+    if (!incoming.safeParse(parsed).success) throw new UsageError();
     return parsed;
   }
-  if (!isRecord(parsed) || !estimate.safeParse(parsed).success)
+  if (!isRecord(parsed) || !scanCostEstimate.safeParse(parsed).success)
     throw new Error(
       "Scan cost must include a model, nonnegative token counts, and an estimated USD amount.",
     );

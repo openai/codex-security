@@ -1,0 +1,8 @@
+In the first round, check whether the reported defect still exists at
+base_commit before editing. If the code already enforces the relevant
+invariant on all affected paths, return outcome "already_fixed". Leave the
+checkout unchanged and set pr_desc_md to null. Explain the existing fix
+in summary. Run a focused read-only command and record the command and its
+observed result in checks. A failed reproduction, missing tools or uncertainty
+alone cannot establish a fix. Do not substitute adjacent hardening for a
+repair of a defect that is already fixed.

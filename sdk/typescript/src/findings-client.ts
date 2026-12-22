@@ -1,3 +1,7 @@
+import {
+  requireNeighborhood,
+  serviceNeighborhood,
+} from "./deduplication/finding-schema.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   parseFindingsErrorResponse,
@@ -13,6 +17,18 @@ import type {
   FindingNeighborhood,
   FindingSearchScope,
 } from "./finding-retrieval.js";
+
+// The service may reorder acknowledgements, but must return every occurrence.
+export function matchesPublishedFindings(
+  findings: readonly Pick<Finding, "findingId">[],
+  ids: unknown,
+): ids is string[] {
+  if (!Array.isArray(ids) || ids.length !== findings.length) return false;
+  const pending = Map.groupBy(findings, ({ findingId }) => findingId);
+  for (const id of ids)
+    if (typeof id !== "string" || !pending.get(id)?.pop()) return false;
+  return true;
+}
 
 export type FindingsRequest = (
   url: URL,
@@ -111,7 +127,10 @@ export class FindingsClient {
           this.signal,
         );
       }
-      return (await response.json()) as FindingNeighborhood;
+      const body: unknown = await response.json();
+      this.signal?.throwIfAborted();
+      requireNeighborhood(body, findingId, serviceNeighborhood);
+      return body;
     });
   }
 
@@ -120,22 +139,16 @@ export class FindingsClient {
     repositoryId: string,
   ): Promise<string[]> {
     this.signal?.throwIfAborted();
+    const submitted = findings.map(({ findingId }) => ({ findingId }));
     const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
     });
-    const expected = new Set(findings.map((finding) => finding.findingId));
-    if (
-      !Array.isArray(receipt) ||
-      receipt.length !== findings.length ||
-      new Set(receipt).size !== expected.size ||
-      receipt.some((id) => !expected.has(id))
-    ) {
+    if (!matchesPublishedFindings(submitted, receipt))
       throw new CodexSecurityError(
         "The findings API did not acknowledge all published finding IDs. Check the service before retrying.",
       );
-    }
-    return receipt as string[];
+    return receipt;
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
@@ -21,7 +21,10 @@ const linux = {
 const path = "subdir/example.ts";
 async function publication(t: TestContext, scope = ".", inline = false) {
   const workbench = await createWorkbenchFixture(t);
-  await writePrivateFile(join(workbench.targetPath, path), "// example\n");
+  await writePrivateFile(
+    join(workbench.targetPath, path),
+    "// example\nrun();\n",
+  );
   const scoped = scope !== ".";
   const register = async () => {
     const scanDir = join(workbench.scanRoot, "selected");
@@ -176,6 +179,38 @@ test(
   },
 );
 
+test(
+  "Deep publication preserves measured bundles in order when a worker measurement is missing",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    const parent = f.db
+      .prepare("SELECT instruction_digest FROM scans WHERE id=?")
+      .get(f.scanId)!.instruction_digest;
+    assert.match(String(parent), /^sha256:[a-f0-9]{64}$/);
+    const a = "sha256:" + "a".repeat(64);
+    const b = "sha256:" + "b".repeat(64);
+    for (const [i, digest] of [b, null, a, b].entries()) {
+      const worker = await createWorkerFixture(
+        f.deepScan,
+        "review-" + i,
+        "discovery",
+      );
+      insertWorker(f.db, worker, "succeeded");
+      f.db
+        .prepare(
+          "UPDATE deep_scan_workers SET started_at=?, instruction_digest=? WHERE id=?",
+        )
+        .run("2026-01-01T00:00:0" + i + "Z", digest, worker.id);
+    }
+    await f.complete(true);
+    const manifest = await f.json("scan-manifest.json");
+    assert.deepEqual(manifest.scan.producer.instructionDigests, [parent, b, a]);
+    await f.complete();
+    assert.deepEqual(await f.json("scan-manifest.json"), manifest);
+  },
+);
+
 for (const inline of [false, true]) {
   const layout = inline ? "inline review" : "coverage file";
   test(
@@ -203,14 +238,64 @@ for (const inline of [false, true]) {
       assert.equal(await f.read("findings.json"), findings);
     },
   );
+  test(
+    `a verified retry retires the pre-seal draft with ${layout}`,
+    linux,
+    async (t) => {
+      const f = await publication(t, ".", inline);
+      const draft = await f.read("scan-manifest.json");
+      // Interrupt the final database transaction after the seal reaches disk.
+      f.db
+        .exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
+        WHEN OLD.finalized_review_json IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
+      await assert.rejects(f.complete(true), /interrupted seal/);
+      f.db.exec("DROP TRIGGER interrupt_seal");
+      const seal = await f.read("scan-manifest.json");
+      await f.complete(true);
+      await writeFile(f.file("scan-manifest.json"), draft);
+      await assert.rejects(f.complete(), /draft changed/);
+      await writeFile(f.file("scan-manifest.json"), seal);
+      assert.equal((await f.complete()).findingCount, 1);
+    },
+  );
+  test(
+    `stopping a Deep scan keeps sealed decimal scores with ${layout}`,
+    linux,
+    async (t) => {
+      const f = await publication(t, ".", inline);
+      const row = finding("primary", path);
+      await writeFile(
+        f.file("findings.json"),
+        JSON.stringify({
+          findings: [
+            {
+              ...row,
+              severity: { level: "high", score: 8, scoringSystem: "CVSS:3.1" },
+            },
+          ],
+        }).replace('"score":8', '"score":8.0'),
+      );
+      await f.complete(true);
+      const original = await f.read("findings.json");
+      assert.match(original, /"score": 8\.0/);
+      const { scan } = await f.command("fail-scan", {
+        scanId: f.scanId,
+        message: "stopped",
+      });
+      assert.equal(scan.findings.length, 1, JSON.stringify(scan.warnings));
+      assert.equal(await f.read("findings.json"), original);
+    },
+  );
   for (const command of ["cancel-scan", "fail-scan"])
     test(
-      `${command} clears the prepared surface count with ${layout}`,
+      `${command} retains prepared findings and clears the surface count with ${layout}`,
       linux,
       async (t) => {
         const f = await publication(t, ".", inline);
         await f.complete(true);
         assert.equal(f.count(), 1);
+        const original = (await f.json("findings.json")).findings;
         await f.command(command, {
           scanId: f.scanId,
           ...(command === "cancel-scan"
@@ -218,9 +303,238 @@ for (const inline of [false, true]) {
             : { message: "interrupted" }),
         });
         assert.equal(f.count(), null);
+        const { scanId } = f;
+        const { scan } = await f.command("get-scan", { scanId });
+        assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
+        assert.equal(scan.findings.length, 1);
+        assert.equal(scan.findings[0].findingId, original[0].findingId);
+        assert.equal(scan.resultsRecoveryNeeded, false);
+        assert.deepEqual((await f.json("findings.json")).findings, original);
+        assert.deepEqual(
+          (await f.command("preserve-scan-results", { scanId })).scan.findings,
+          scan.findings,
+        );
       },
     );
 }
+
+for (const command of ["fail-scan", "cancel-scan"])
+  test(
+    `${command} captures a legacy Deep aggregate without a saved review digest`,
+    linux,
+    async (t) => {
+      const f = await publication(t);
+      const { scanId } = f;
+      await f.complete(true);
+      f.db
+        .prepare("UPDATE scans SET finalized_review_json=NULL WHERE id=?")
+        .run(scanId);
+      const original = await f.read("findings.json");
+      await f.command(command, {
+        scanId,
+        ...(command === "cancel-scan"
+          ? { threadId: "owner" }
+          : { message: "stopped" }),
+      });
+      const { scan } = await f.command("preserve-scan-results", { scanId });
+      assert.equal(scan.findings.length, 1);
+      assert.equal(await f.read("findings.json"), original);
+      assert.equal(f.count(), null);
+    },
+  );
+
+test(
+  "a legacy Deep seal needs the coordinator's original surface count",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    await f.complete(true);
+    f.db
+      .prepare("UPDATE scans SET finalized_review_json=NULL WHERE id=?")
+      .run(f.scanId);
+    f.db
+      .prepare(
+        "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=0 WHERE scan_id=?",
+      )
+      .run(f.scanId);
+    // Neither retry may overwrite the count used to check the old aggregate.
+    await assert.rejects(f.complete(true), /surface count changed/);
+    await assert.rejects(f.complete(), /surface count changed/);
+    assert.equal(f.count(), 0);
+    assert.equal(f.status(), "running");
+    const { scan } = await f.command("fail-scan", {
+      scanId: f.scanId,
+      message: "stopped",
+    });
+    assert.equal(scan.sealManifestDigest, null);
+    assert.deepEqual(scan.findings, []);
+  },
+);
+
+test(
+  "a prepared Deep coverage file and its manifest must match the selected bytes",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    const { scanId } = f;
+    await f.complete(true);
+    const manifest = f.file("scan-manifest.json");
+    const original = await f.read("scan-manifest.json");
+    const saved = JSON.parse(original);
+    const { canonicalManifestBytes } = await importPluginSource(
+      "src/contract-json.ts",
+    );
+    saved.scan.producer.version = "0.0.8";
+    await writeFile(manifest, canonicalManifestBytes(saved));
+    await assert.rejects(f.complete(true), /manifest changed/);
+    await assert.rejects(f.complete(), /manifest changed/);
+    const { scan } = await f.command("fail-scan", {
+      scanId,
+      message: "stopped",
+    });
+    assert.deepEqual(scan.findings, []);
+    assert.equal(scan.sealManifestDigest, null);
+    await writeFile(manifest, original);
+    const coverage = await f.read("coverage.json");
+    await writeFile(f.file("coverage.json"), coverage + " ");
+    await assert.rejects(f.command("recover-scan-results", { scanId }));
+    await writeFile(f.file("coverage.json"), coverage);
+    const recovered = await f.command("recover-scan-results", { scanId });
+    assert.equal(recovered.scan.findings.length, 1);
+    assert.deepEqual(
+      await f.command("preserve-scan-results", { scanId }),
+      recovered,
+    );
+  },
+);
+
+test(
+  "stopping a legacy Deep aggregate ignores later worker results",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    const { scanId } = f;
+    const worker = await createWorkerFixture(f.deepScan, "review", "discovery");
+    insertWorker(f.db, worker, "succeeded");
+    await f.complete(true);
+    const original = await f.read("findings.json");
+    await writeFile(
+      worker.resultPath,
+      JSON.stringify({
+        scanId,
+        complete: true,
+        findings: [finding("late", "fixture.py")],
+        reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+      }),
+    );
+    const stopped = await f.command("fail-scan", {
+      scanId,
+      message: "stopped",
+    });
+    assert.equal(stopped.scan.findings.length, 1);
+    assert.equal(await f.read("findings.json"), original);
+    assert.deepEqual(
+      await f.command("recover-scan-results", { scanId }),
+      stopped,
+    );
+  },
+);
+
+test(
+  "canceled Deep preservation retries only the pinned inline checkpoint pair",
+  linux,
+  async (t) => {
+    const f = await publication(t, ".", true);
+    const { scanId } = f;
+    await f.complete(true);
+    const findings = await f.read("findings.json");
+    const head = await f.read("checkpoint-head.json");
+    await unlink(f.file("findings.json"));
+    await f.command("cancel-scan", { scanId, threadId: "owner" });
+    const preserve = () => f.command("preserve-scan-results", { scanId });
+    await assert.rejects(preserve());
+    await writeFile(f.file("findings.json"), findings);
+
+    // A legacy review with no explicit selection must not admit a later head.
+    const saved = f.db
+      .prepare("SELECT finalized_review_json FROM scans WHERE id=?")
+      .get(scanId)!;
+    const review = JSON.parse(String(saved.finalized_review_json));
+    const setReview = f.db.prepare(
+      "UPDATE scans SET finalized_review_json=? WHERE id=?",
+    );
+    setReview.run(JSON.stringify({ ...review, checkpoint: undefined }), scanId);
+    await assert.rejects(preserve(), /could not be published/);
+    setReview.run(saved.finalized_review_json, scanId);
+
+    // A valid projection alone is insufficient if its submitted input changed.
+    const { checkpoint } = JSON.parse(head);
+    await writeFile(
+      f.file("checkpoint-head.json"),
+      JSON.stringify({ checkpoint, inputCheckpoint: checkpoint }),
+    );
+    await assert.rejects(preserve(), /could not be published/);
+    await writeFile(f.file("checkpoint-head.json"), head);
+
+    const restored = await preserve();
+    assert.equal(restored.scan.progress.status, "canceled");
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(
+      restored.scan.findings[0].findingId,
+      JSON.parse(findings).findings[0].findingId,
+    );
+    assert.deepEqual(await preserve(), restored);
+    assert.equal(await f.read("findings.json"), findings);
+  },
+);
+
+test(
+  "canceled Deep preservation requires the exact prepared external coverage",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    const { scanId } = f;
+    await f.complete(true);
+    const path = f.file("coverage.json");
+    const original = await f.read("coverage.json");
+    await writeFile(path, original + " ");
+    await f.command("cancel-scan", { scanId, threadId: "owner" });
+    const preserve = () => f.command("preserve-scan-results", { scanId });
+    await assert.rejects(preserve());
+    const manifest = await f.read("scan-manifest.json");
+    await writeFile(path, original);
+    await writeFile(f.file("scan-manifest.json"), '{"scan":{}}');
+    await assert.rejects(preserve(), /could not be published/);
+    await writeFile(f.file("scan-manifest.json"), manifest);
+    const restored = await preserve();
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(restored.scan.progress.status, "canceled");
+    assert.deepEqual(await preserve(), restored);
+    await assert.rejects(
+      f.command("recover-scan-results", { scanId }),
+      /Canceled scans/,
+    );
+  },
+);
+
+test(
+  "a prepared Deep scan cannot be replaced by a new unsealed draft",
+  linux,
+  async (t) => {
+    const f = await publication(t);
+    const draft = await f.read("scan-manifest.json");
+    await f.complete(true);
+    await writeFile(f.file("scan-manifest.json"), draft);
+    await f.save(finding("other", path));
+    await assert.rejects(f.complete(true), /draft changed/);
+    const { scan } = await f.command("fail-scan", {
+      scanId: f.scanId,
+      message: "stopped",
+    });
+    assert.deepEqual(scan.findings, []);
+    assert.equal(scan.sealManifestDigest, null);
+  },
+);
 
 for (const scope of [".", "subdir"]) {
   test(
@@ -360,3 +674,28 @@ for (const invalid of [
     },
   );
 }
+
+test(
+  "Deep completion checks the selected findings and preserves warnings across sealing",
+  linux,
+  async (t) => {
+    const f = await publication(t, "subdir");
+    await f.save(
+      finding("excluded", "other.ts"),
+      finding("retained", "subdir/missing.ts"),
+    );
+    const prepared = await f.complete(true);
+    assert.equal(prepared.warnings.length, 1);
+    assert.match(
+      prepared.warnings[0],
+      /findings\[0\].*subdir\/missing\.ts.*not found/,
+    );
+    const completed = await f.complete();
+    assert.equal(completed.findingCount, 1);
+    assert.deepEqual(completed.warnings, prepared.warnings);
+    assert.deepEqual(
+      (await f.json("scan-manifest.json")).scan.warnings,
+      prepared.warnings,
+    );
+  },
+);

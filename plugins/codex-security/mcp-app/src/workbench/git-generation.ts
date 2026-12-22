@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { macVolumes } from "./mac-volume.ts";
 import { hash } from "node:crypto";
 import {
   readFileSync,
@@ -36,9 +37,15 @@ function canonical(path: string): string {
 // A nested checkout is still inside every outer checkout. Include .git
 // files and symlinks as well as directories when excluding host tools.
 export function* enclosingCheckouts(path: string) {
-  for (const parent of ancestors(path))
-    if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
-      yield parent;
+  for (const parent of ancestors(path)) {
+    try {
+      if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
+        yield parent;
+    } catch (error) {
+      // A saved directory can become a file. Still check its ancestors.
+      if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+    }
+  }
 }
 
 export function* checkoutBoundaries(path: string, strict = true) {
@@ -139,6 +146,18 @@ function run(executable: string, args: string[], env: NodeJS.ProcessEnv) {
 export function filesystemId(value: bigint) {
   const id = BigInt.asUintN(64, value);
   return id < 1n << 63n ? id : "stat:" + id.toString(16);
+}
+
+/** Python 3.12 and later saved the 64-bit serial number of a Windows volume.
+ * libuv reports its low 32 bits. */
+export function sameDevice(saved: unknown, device: bigint | string) {
+  if (saved === device) return true;
+  if (process.platform !== "win32" || typeof device !== "bigint") return false;
+  const serial =
+    typeof saved === "string" && /^stat:[0-9a-f]+$/u.test(saved)
+      ? BigInt("0x" + saved.slice(5))
+      : saved;
+  return typeof serial === "bigint" && BigInt.asUintN(32, serial) === device;
 }
 
 type GitProbe = (...args: string[]) => Buffer;
@@ -274,6 +293,8 @@ export function gitGeneration(
   path: string,
   git: string,
   stat: string | undefined,
+  useVolumes = true,
+  serials: (bigint | string)[] = [],
 ) {
   if (
     (process.platform === "linux" &&
@@ -286,20 +307,24 @@ export function gitGeneration(
   const probe = (...args: string[]) =>
     run(git, [...checkoutGitFlags(path), ...args], env);
   try {
-    const fields = decodeUtf8(
-      probe(
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-        "--git-path",
-        "objects",
-        "--show-toplevel",
-        "--show-prefix",
-      ),
-    ).split(process.platform === "win32" ? /\r?\n/u : "\n");
-    // Extra line feeds make the fields ambiguous. Defer those paths.
-    if (fields.length !== 5 || fields[4] !== "") return;
-    const [common, objects, top, prefix] = fields;
+    const paths = [
+      ["--git-common-dir"],
+      ["--git-path", "objects"],
+      ["--show-toplevel"],
+      ["--show-prefix"],
+    ];
+    const read = (args: string[]) =>
+      decodeUtf8(probe("rev-parse", "--path-format=absolute", ...args));
+    const fields = read(paths.flat()).split(
+      process.platform === "win32" ? /\r?\n/u : "\n",
+    );
+    if (fields.pop() !== "" || fields.length < paths.length) return;
+    // POSIX checkout paths can contain line feeds. Read those fields
+    // individually and remove only Git's final line feed.
+    const [common, objects, top, prefix] =
+      fields.length === paths.length
+        ? fields
+        : paths.map((args) => read(args).replace(/\n$/u, ""));
     if (![common, objects, top].every(isAbsolute)) return;
     const root = canonical(top);
     const component = relative(root, canonical(path)).split(sep).join("/");
@@ -324,16 +349,28 @@ export function gitGeneration(
       return `repository_${version}sha256_` + hash("sha256", material);
     };
     // v3 substitutes a persistent filesystem ID for the native device number.
-    const v3 = directory.fsid !== undefined;
+    const volumes = useVolumes
+      ? macVolumes([...evidence.map((e) => e.path), path])
+      : undefined;
+    const v3 = directory.fsid !== undefined || !!volumes;
     const mac = process.platform === "darwin";
-    const generationDigest = (previous: boolean) =>
+    const serial = serials.find((saved) =>
+      evidence.every((e) => sameDevice(saved, e.dev)),
+    );
+    const generationDigest = (
+      previous: boolean,
+      rounded = previous && mac,
+      device = serial,
+    ) =>
       digest(
         v3 && !previous ? "git-generation-v3" : "git-generation-v2",
-        ...evidence.flatMap((e) => [
+        ...evidence.flatMap((e, index) => [
           e.path,
-          previous ? e.dev : (e.fsid ?? e.dev),
+          previous
+            ? (device ?? e.dev)
+            : (volumes?.[index].uuid ?? e.fsid ?? e.dev),
           e.ino,
-          previous && mac ? legacyMacBirth(e.birth) : e.birth,
+          rounded ? legacyMacBirth(e.birth) : e.birth,
         ]),
       );
     const generation = generationDigest(false);
@@ -347,7 +384,23 @@ export function gitGeneration(
       );
     return {
       generation,
-      previous: v3 || mac ? generationDigest(true) : generation,
+      previous:
+        v3 || mac || serial !== undefined ? generationDigest(true) : generation,
+      volumes: volumes && {
+        target: volumes[2],
+        created: Math.max(volumes[0].created, volumes[1].created),
+        shared: volumes.every((volume) => volume.uuid === volumes[0].uuid),
+        // Keep both v2 birth-time encodings. A saved checkout device can
+        // identify both Git directories only when they shared a volume.
+        prior(device?: bigint) {
+          if (device !== undefined && volumes[0].uuid !== volumes[1].uuid)
+            return [];
+          return [
+            generationDigest(true, false, device),
+            generationDigest(true, true, device),
+          ];
+        },
+      },
       legacy: legacy(directory.birth),
       // The Git store can be replaced while the checkout and HEAD stay put.
       // Check the pinned directories without running Git under a writer lock.

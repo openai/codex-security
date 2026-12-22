@@ -1,5 +1,5 @@
 import { isDeepStrictEqual as equal } from "node:util";
-import { codeCatalogs, nonblank, mergeCauses } from "../finding-evidence";
+import { mergeCauses, nonblank, snippets } from "../finding-evidence";
 import { jsonFloat, parseJsonNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 
@@ -106,44 +106,37 @@ function bound(value: unknown, budget: number, depth = 4, top = true): unknown {
   return Object.fromEntries(entries);
 }
 
-function* evidenceRows(catalogs: unknown[][]) {
+function* previewRows(fields: Fields) {
   const seen = new Set<string>();
-  for (const catalog of catalogs) {
-    for (const item of catalog) {
+  for (const item of snippets(fields)) {
+    if (!nonblank(item.id) || seen.has(item.id)) continue;
+    seen.add(item.id);
+    const code = text(item.code, 1500);
+    if (seen.size > reservedRows && code !== item.code) continue;
+    const row: Fields = { ...item, code };
+    for (const field of ["explanation", "label", "language", "path", "role"])
       if (
-        !isRecord(item) ||
-        !nonblank(item.id) ||
-        seen.has(item.id) ||
-        !nonblank(item.code)
+        typeof row[field] !== "string" &&
+        !(field === "role" && row[field] === null)
       )
-        continue;
-      seen.add(item.id);
-      const code = text(item.code, 1500);
-      if (seen.size > reservedRows && code !== item.code) continue;
-      const row: Fields = { ...item, code };
-      for (const field of ["explanation", "label", "language", "path", "role"])
-        if (
-          typeof row[field] !== "string" &&
-          !(field === "role" && row[field] === null)
-        )
-          delete row[field];
-      for (const field of ["startLine", "endLine"]) {
-        const line = row[field];
-        if (field === "endLine" && line === null) continue;
-        if (typeof line !== "bigint" || line < 1n) delete row[field];
-      }
-      yield row;
+        delete row[field];
+    for (const field of ["startLine", "endLine"]) {
+      const line = row[field];
+      if (field === "endLine" && line === null) continue;
+      if (typeof line !== "bigint" || line < 1n) delete row[field];
     }
+    yield row;
   }
 }
 
 function reserveEvidence(fields: Fields) {
   const key = "codeEvidence" in fields ? "codeEvidence" : "code_evidence";
-  const catalogs = codeCatalogs(fields);
+  // Keep both original catalogs available to the lazy preview iterator.
+  const { codeEvidence, code_evidence } = fields;
+  const more = previewRows({ codeEvidence, code_evidence });
   if (key === "codeEvidence") delete fields.code_evidence;
-  const more = evidenceRows(catalogs);
   const rows: Fields[] = [];
-  if (catalogs.length) {
+  if (Array.isArray(codeEvidence) || Array.isArray(code_evidence)) {
     while (rows.length < reservedRows) {
       const item = more.next();
       if (item.done) break;

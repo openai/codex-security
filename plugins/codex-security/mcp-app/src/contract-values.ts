@@ -1,7 +1,22 @@
 import { createHash, hash } from "node:crypto";
 import { isAbsolute } from "node:path";
-import type { Finding, FindingLocation } from "./models.js";
-import { isWindowsUnsafePathComponent } from "./windows-path.js";
+import type {
+  CoverageMode,
+  Finding,
+  FindingLocation,
+  FindingsDocument,
+  ScanManifest,
+} from "./models.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.ts";
+
+export type ScanReview = NonNullable<ScanManifest["scan"]["review"]>;
+
+export interface LoadedContract {
+  mode: CoverageMode;
+  manifest: ScanManifest;
+  findings: FindingsDocument;
+  review: ScanReview;
+}
 
 export class SealedContractError extends Error {
   readonly #rejection?: { reason: string; location?: string };

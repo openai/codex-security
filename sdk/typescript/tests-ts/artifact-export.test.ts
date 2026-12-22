@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { exportArtifact } from "../src/index.js";
+import { gitText } from "./support/shell.js";
 import {
   resolveArtifactExportOutput,
   readThreatModelPath,
@@ -93,7 +94,7 @@ describe("offline artifact export", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  const formats = ["csv", "servicenow-avit", "sarif"] as const;
+  const formats = ["csv", "html", "servicenow-avit", "sarif"] as const;
   const template = fileURLToPath(
     new URL("../../../examples/servicenow-avit-template.csv", import.meta.url),
   );
@@ -106,6 +107,35 @@ describe("offline artifact export", () => {
       avitTemplate: format === "servicenow-avit" ? template : undefined,
     };
   }
+
+  test.each(formats)("%s requires integer lead indices", async (format) => {
+    const dir = await fixtures.temporaryDirectory();
+    await copyCompletedScanFixture(dir, "completed-scan");
+    const path = join(dir, "findings.json");
+    const doc = JSON.parse(await readFile(path, "utf8"));
+    const lead = {
+      report: "alerts.sarif",
+      run: 0,
+      result: 1,
+      ruleId: "retained",
+    };
+    doc.findings[0].provenance.lead = {
+      ...lead,
+      chain: [
+        { ...lead, run: 2, ruleId: "decimal-run" },
+        { ...lead, result: 3, ruleId: "decimal-result" },
+      ],
+    };
+    const findings = JSON.stringify(doc)
+      .replace('"run":2,', '"run":2.0,')
+      .replace('"result":3,', '"result":3e0,');
+    await writeFile(path, findings);
+    await reseal(dir);
+
+    const output = await runArtifactExport(projection(dir, format));
+    expect(output).toContain("Lead alerts: retained");
+    expect(output).not.toContain("decimal-");
+  });
 
   test.each(formats)(
     "directory %s streamed output preserves bytes and diagnostics",
@@ -322,13 +352,33 @@ describe("offline artifact export", () => {
     }
     await writeFile(path, original);
     await filesystem.appendFile(join(dir, "findings.json"), "\n");
-    await expect(
-      runArtifactExport(projection(dir, "sarif"), output),
-    ).rejects.toThrow(/digest|SHA-256|seal/iu);
+    for (const format of ["html", "sarif"] as const)
+      await expect(
+        runArtifactExport(projection(dir, format), output),
+      ).rejects.toThrow(/digest|SHA-256|seal/iu);
     expect(output.read()).toBeNull();
   });
 
   const request = { source: { directory: scanDir }, ...json };
+
+  test("exports standalone HTML and rejects source roots and scan artifact replacement", async () => {
+    const directory = await copyCompletedScan(
+      await fixtures.temporaryDirectory(),
+    );
+    const output = join(directory, "exports", "findings.html");
+    const options = { source: { directory }, format: "html", output } as const;
+    await expect(
+      // @ts-expect-error Only SARIF exports accept a source root.
+      exportArtifact({ ...options, sourceRoot: directory }),
+    ).rejects.toThrow("source-root is only supported for SARIF exports");
+    await expect(
+      exportArtifact({ ...options, output: join(directory, "findings.json") }),
+    ).rejects.toThrow("cannot overwrite a scan artifact");
+    await exportArtifact(options);
+    const html = await readFile(output, "utf8");
+    expect(html).toStartWith("<!DOCTYPE html>");
+    expect(html).toContain("src/extract.py:41-44");
+  });
 
   test("ignores a deprecated interpreter path for directory exports", async () => {
     const pythonPath = join(PLUGIN_ROOT, "missing-python");
@@ -519,6 +569,34 @@ describe("offline artifact export", () => {
     },
   );
 
+  test("uses the same export paths throughout a Git checkout", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const repository = join(root, "repository");
+    gitText(["init", "-q", repository]);
+    const src = join(repository, "src");
+    const reports = join(repository, "reports");
+    const alias = join(repository, "alias");
+    await mkdir(src);
+    await mkdir(reports);
+    await symlink(reports, alias, "junction");
+    const options = {
+      scanDir: join(root, "scan"),
+      format: "sarif" as const,
+      output: join(reports, "result.sarif"),
+    };
+    for (const directory of [repository, src]) {
+      expect(
+        (await resolveArtifactExportOutput(options, directory)).output,
+      ).toBe(join(await realpath(reports), "result.sarif"));
+      await expect(
+        resolveArtifactExportOutput(
+          { ...options, output: join(alias, "result.sarif") },
+          directory,
+        ),
+      ).rejects.toThrow("cannot traverse a repository symlink");
+    }
+  });
+
   test("preserves trusted output aliases outside the repository", async () => {
     const root = await fixtures.temporaryDirectory();
     const repository = join(root, "repository");
@@ -572,15 +650,16 @@ describe("offline artifact export", () => {
       expect(printed).toBe(expected);
       const controller = new AbortController();
       let finishWrite!: (error?: Error) => void;
+      const reason = new Error("cancelled model export");
       const blocked = new Writable({
         write(_chunk, _encoding, callback) {
           finishWrite = callback;
-          controller.abort(new Error("cancelled model export"));
+          controller.abort(reason);
         },
       });
       await expect(
         runArtifactExport({ ...args, signal: controller.signal }, blocked),
-      ).rejects.toThrow("cancelled model export");
+      ).rejects.toBe(reason);
       // The caller's stream can still report a write error after cancellation.
       const closed = new Promise<void>((resolve) =>
         blocked.once("close", resolve),
@@ -692,6 +771,15 @@ describe("offline artifact export", () => {
         output: reference,
       });
       const bytes = await readFile(reference);
+      if (kind === "draft") {
+        const metadata = await runArtifactExport({
+          ...args,
+          output: reference,
+          includeMetadata: true,
+        });
+        expect(metadata).toBe(JSON.stringify({ ...expected, threatModel }));
+        expect(await readFile(reference)).toEqual(bytes);
+      }
       expect(await runArtifactExport(args)).toBe(bytes.toString("utf8"));
       if (process.platform === "linux") {
         const output = join(scanDir, "exports", "threatmodel.md");
