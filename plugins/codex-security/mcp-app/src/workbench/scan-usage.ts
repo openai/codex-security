@@ -2,7 +2,7 @@ import type { RateLimit } from "./usage-schema";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { rolloutLines, stateDatabase } from "./rollout-files";
-import { saveScanSessions, type SessionLinks } from "./scan-thread";
+import { saveScanSessions, threads, type SessionLinks } from "./scan-thread";
 import { usageReceipts } from "./usage-receipts";
 import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
@@ -41,7 +41,7 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: UsageRequest,
+  request: UsageRequest & { sessionLinks?: SessionLinks },
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
@@ -49,12 +49,17 @@ export async function collectScanUsage(
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, state, request));
   const { warnings } = scan;
+  // Only registered roots belong in history. Live requests can add other IDs.
+  const links = request.sessionLinks;
+  const spawnParents = links && new Map<string, string>();
+  if (links)
+    for (const id of threads([...scan.owners, ...scan.workers]))
+      links.set(id, null);
   const started = timestamp(scan.startedAt);
   if (started === undefined) return unavailable("scan_window_unavailable");
   // Live usage includes later validation. For a retry, bound rollout events
   // by the saved end time except for the identified completion turn.
   let ended = timestamp(completedAt) ?? observed;
-  const links = request.sessionLinks;
   const runtime = usageReceipts(state, scan, started, ended, false, links);
   // Each SDK session can own a separate tree of spawned threads.
   for (const id of runtime.sessionIds) {
@@ -76,6 +81,7 @@ export async function collectScanUsage(
         scan,
         started,
         ended,
+        spawnParents,
       ));
     } catch {
       warnings.add("codex_state_unavailable");
@@ -90,8 +96,7 @@ export async function collectScanUsage(
     );
 
   const excluded = new Set<string>();
-  const accepted = new Set<string>();
-  const children = new Map<string, string[]>();
+  const accepted = new Map<string, string | undefined>();
   const complete = new Set<string>();
   const measured = new Map<string, Tokens>();
   const rates = new Map<string, RateLimit>();
@@ -102,7 +107,7 @@ export async function collectScanUsage(
       updated = at;
   }
   for (const [id, session] of sessions) {
-    const parent = session.independent ? undefined : session.parentThreadId;
+    const parent = session.parentThreadId;
     if (parent !== undefined && excluded.has(parent)) {
       excluded.add(id);
       continue;
@@ -140,22 +145,7 @@ export async function collectScanUsage(
       missing.add(id);
       continue;
     }
-    accepted.add(id);
-    // Traverse only a scan's own sessions. A shared Desktop conversation
-    // can spawn unrelated tasks even within the scan window.
-    const recorded = usage.parentThreadId;
-    if (
-      recorded &&
-      recorded !== id &&
-      links &&
-      (links.has(id) ||
-        (session.parentThreadId === recorded &&
-          !scan.sharedOwners.includes(recorded)))
-    ) {
-      const siblings = children.get(recorded) ?? [];
-      siblings.push(id);
-      children.set(recorded, siblings);
-    }
+    accepted.set(id, usage.parentThreadId);
     for (const [key, rate] of usage.rateLimits)
       if (!rates.has(key) || rates.get(key)!.observedAt < rate.observedAt)
         rates.set(key, rate);
@@ -170,11 +160,23 @@ export async function collectScanUsage(
     measure(id, usage.tokens, usage.tokensUpdatedAt);
   }
 
-  // Directory matches may precede their parents. Visit only children
-  // reachable from a registered thread or receipt, including newly added IDs.
-  if (links)
-    for (const parent of links.keys())
-      for (const id of children.get(parent) ?? []) links.set(id, parent);
+  // Directory matches may precede their parents. Follow verified spawn edges
+  // from saved roots, including newly added descendants. Children of a shared
+  // conversation always need their own registration or receipt.
+  if (links) {
+    const children = Map.groupBy(accepted.keys(), (id) => accepted.get(id));
+    for (const parent of links.keys()) {
+      const shared =
+        scan.owners.includes(parent) &&
+        !(scan.dedicated && parent === scan.continuation);
+      for (const id of children.get(parent) ?? [])
+        if (
+          id !== parent &&
+          (links.has(id) || (!shared && spawnParents?.get(id) === parent))
+        )
+          links.set(id, parent);
+    }
+  }
 
   // A missing or rejected owner rollout never reaches the turn check in
   // readRolloutUsage. Worker receipts alone cannot establish completion.
@@ -188,7 +190,7 @@ export async function collectScanUsage(
     const native = measured.get(id);
     if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
     usedReceipt = true;
-    accepted.add(id);
+    accepted.set(id, undefined);
     measure(id, receipt.tokens, receipt.updated);
     if (runtime.sessionIds.has(id)) {
       // A completed SDK session can be ahead of its indexed rollout.

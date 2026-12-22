@@ -148,7 +148,8 @@ export function saveScanSessions(
       `INSERT INTO scan_session_links(scan_id, thread_id, parent_thread_id)
       SELECT ?, key, value FROM json_each(?) WHERE key != ''
       ON CONFLICT(scan_id, thread_id) DO UPDATE SET
-        parent_thread_id=coalesce(parent_thread_id, excluded.parent_thread_id)`,
+        parent_thread_id=excluded.parent_thread_id
+        WHERE parent_thread_id IS NULL AND excluded.parent_thread_id IS NOT NULL`,
     ).run(scanId, JSON.stringify(Object.fromEntries(links)));
   } catch (error) {
     console.error(
