@@ -298,6 +298,49 @@ test.each(["stdio", "remote"])(
   },
 );
 
+test.each([
+  { program: "daybreak_blue", override: undefined },
+  { program: "standard", override: undefined },
+  { program: "daybreak_blue", override: "standard" },
+] as const)(
+  "validate forwards the selected Cyber access program %p",
+  async ({ program, override }) => {
+    await using repo = await scopedTemporaryDirectory("validation-program-");
+    preparePackage(repo.path);
+    const config = join(repo.path, "project.json");
+    await writeJson(config, { scan: { cyber_access_program: program } });
+    const { runCli, stderr, stdout } = createCliTest(main);
+    const programs = new Set<string | undefined>();
+    const status = await runCli(
+      [
+        "validate",
+        "--package",
+        "npm:sample",
+        "Supplied condition",
+        "--config",
+        config,
+        ...(override ? ["--cyber-access-program", override] : []),
+      ],
+      dependencies({
+        currentDirectory: repo.path,
+        onCodex(args, output, env, prompt) {
+          const index = args.indexOf("--cyber-access-program");
+          programs.add(
+            output?.appServer
+              ? output.appServer.cyberAccessProgram
+              : index < 0
+                ? undefined
+                : args[index + 1],
+          );
+          return answer(args, output, env, prompt);
+        },
+      }),
+    );
+    expect(status, stderr.text() + stdout.text()).toBe(0);
+    expect([...programs]).toEqual([override ?? program]);
+  },
+);
+
 test.each(["inline", "native"] as const)(
   "loads the %s profile and selects settings for each role",
   checkReviewed,

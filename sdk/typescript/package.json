@@ -1,6 +1,6 @@
 {
   "name": "@openai/codex-security",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "TypeScript SDK and CLI for Codex Security",
   "license": "Apache-2.0",
   "author": "OpenAI",
@@ -101,10 +101,10 @@
     "types": "node scripts/sync-patchflow.mjs && node scripts/generate-plugin-defaults.mjs --check && pnpm run generate:models:check && pnpm run generate:external-import-models:check && pnpm --dir ../../plugins/codex-security/mcp-app run typecheck && tsc --noEmit"
   },
   "dependencies": {
-    "@inquirer/checkbox": "6.0.0",
-    "@inquirer/confirm": "7.0.0",
-    "@inquirer/input": "6.0.0",
-    "@inquirer/search": "5.0.0",
+    "@inquirer/checkbox": "7.0.0",
+    "@inquirer/confirm": "8.0.0",
+    "@inquirer/input": "7.0.0",
+    "@inquirer/search": "6.0.0",
     "@linear/sdk": "104.2.0",
     "@octokit/core": "7.0.8",
     "@openai/codex": "0.179.0",
@@ -114,7 +114,7 @@
     "fflate": "0.8.4",
     "incur": "0.12.1",
     "ink": "8.0.0",
-    "papaparse": "5.7.1",
+    "papaparse": "5.7.2",
     "pdfjs-dist": "6.5.438",
     "prismjs": "1.30.0",
     "react": "19.3.1",
