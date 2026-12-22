@@ -206,7 +206,7 @@ export async function appliedDigest(
     );
 
   const temporary = await mkdtemp(
-    join(tmpdir(), "codex-security-remediation-"),
+    join(resolvedPathText(tmpdir()), "codex-security-remediation-"),
   );
   try {
     const replay = async (lf: boolean) => {
