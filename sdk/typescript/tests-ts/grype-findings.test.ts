@@ -454,6 +454,17 @@ function wheel(version: string, root = "") {
   return python("flask-cors", version, dir);
 }
 
+function zippedWheel(version: string, root = "") {
+  const path = `${root}/dist/parser-${version}-py3-none-any.whl`;
+  const fullPath = `${path}!/parser-${version}.dist-info/METADATA`;
+  return {
+    name: "parser",
+    version,
+    type: "python",
+    locations: [{ ...file(path), fullPath }],
+  };
+}
+
 function gem(version: string, root = "") {
   const path = `${root}/specifications/nokogiri-${version}-aarch64-linux.gemspec`;
   return { name: "nokogiri", version, type: "gem", locations: [file(path)] };
@@ -469,6 +480,7 @@ const upgrades = [
   [installedJar, "2.9.7", "2.9.10"],
   [memberJar, "4.1.42.Final", "4.1.86.Final"],
   [wheel, "3.0.8", "3.0.9"],
+  [zippedWheel, "1.0.0", "1.0.1"],
   [gem, "1.13.6", "1.13.9"],
 ] as const;
 

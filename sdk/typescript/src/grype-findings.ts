@@ -208,7 +208,8 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
       else if (java && suffix.startsWith(entry + ":"))
         entry += modernMember(suffix.slice(entry.length));
     }
-    members.add(locationId(entry ? outer + "\0" + entry : outer));
+    const archive = locationId(outer);
+    members.add(entry ? archive + "\0" + locationId(entry) : archive);
   }
   const manifests = [...paths].filter(manifestPath);
   const purl = text(artifact["purl"]);
