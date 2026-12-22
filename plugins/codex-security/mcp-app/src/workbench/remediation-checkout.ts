@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, posix, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutFailure, savedVolume } from "./scan-target";
@@ -251,19 +251,12 @@ export async function requireMatchingPatchDigest(
     throw new Error(
       "Generated remediation states require a scan-local patch path and digest.",
     );
-  if (relative.startsWith("/") || relative.split("/").includes(".."))
-    throw new Error(patchError);
   const { directory } = readScan(database, scanId);
-  let reader;
-  try {
-    if (resolvedPathText(directory) !== resolve(directory)) throw new Error();
-    reader = openScanReadRoot(directory, true);
-  } catch (cause) {
-    if (retainBytes && cause instanceof Error && cause.message) throw cause;
+  if (resolvedPathText(directory) !== resolve(directory))
     throw new Error(
       "Scan directory must be an existing canonical non-symlink directory.",
     );
-  }
+  const reader = openScanReadRoot(directory, true);
   let actual;
   let bytes;
   try {
@@ -272,10 +265,7 @@ export async function requireMatchingPatchDigest(
       throw new Error("Scan directory must be owned by the current user.");
     if (uid !== undefined) requireScanParents(directory, uid);
     try {
-      const path = portableRelativePath(
-        posix.normalize(relative),
-        "Patch path",
-      );
+      const path = portableRelativePath(relative, "Patch path");
       if (retainBytes) {
         const file = reader.openFile(path);
         if (!file) throw new Error("The reviewed patch file was not found.");

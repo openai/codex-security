@@ -217,6 +217,24 @@ test.each([
   },
 );
 
+test("folder exclusions follow case aliases only when they select the same directory", () => {
+  const f = fixture();
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["alias/skip"]';
+  f.write("src/skip/file");
+  f.write("src/skip-other/file");
+  f.write(".gitignore", "tracked\n");
+  git(f.repo, "add", "-f", f.write("src/skip/tracked"));
+  const alternate = join(f.repo, "ALIAS");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  if (!existsSync(alternate)) {
+    f.write("Alias/skip/file");
+    symlinkSync(join(f.repo, "src"), alternate, "junction");
+    expect(f.files("Alias")).toEqual(["Alias/skip/file"]);
+  }
+  expect(f.files("ALIAS")).toEqual(["ALIAS/skip-other/file"]);
+  expect(f.files(alternate)).toEqual(["src/skip-other/file"]);
+});
+
 test("selected revisions provide the inventory and previews on Git without NUL batch input", () => {
   const f = fixture();
   git(f.repo, "config", "--local", "core.autocrlf", "false");

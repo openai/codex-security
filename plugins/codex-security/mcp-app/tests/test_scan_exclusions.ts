@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -57,23 +56,6 @@ test("inventory excludes directories through alternate scope spellings", async (
   for (const scope of ["src/./skip", "src//skip", "alias/skip"])
     assert.equal(await inventory(scope), "", scope);
   assert.equal(await inventory("alias"), "alias/skip-other/app.py\n");
-  const alternate = join(repo, "ALIAS");
-  // Exercise the same-directory case even on a case-sensitive volume.
-  const caseSensitive = !existsSync(alternate);
-  if (caseSensitive) await symlink(join(repo, "src"), alternate, "junction");
-  for (const scope of ["alias", "ALIAS"])
-    assert.equal(
-      await inventory(scope, "alias/skip"),
-      `${scope}/skip-other/app.py\n`,
-    );
-  assert.equal(await inventory("ALIAS/skip", "alias/skip"), "");
-  if (caseSensitive) {
-    await rm(alternate);
-    await mkdir(join(alternate, "skip"), { recursive: true });
-    await writeFile(join(alternate, "skip/app.py"), "");
-    assert.equal(await inventory("ALIAS", "alias/skip"), "ALIAS/skip/app.py\n");
-    await rm(alternate, { recursive: true });
-  }
   const linkedRepo = join(root, "linked-repo");
   await symlink(repo, linkedRepo, "junction");
   for (const base of [repo, linkedRepo])

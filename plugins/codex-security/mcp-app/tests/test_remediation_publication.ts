@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -140,11 +140,13 @@ test("failed remediation retries preserve ownership and verify only the exact re
   assert.deepEqual(await act(cancel), canceled);
   grant.actionToken = randomUUID();
   await act(retry);
+  const saved = join(scanDir, "saved.diff");
+  await writeFile(saved, patch);
   const generated = await update("generated", 2, {
-    patchStdin: true,
-    patchBase64: patch.toString("base64"),
+    patchPath: "./saved.diff",
+    patchDigest: "sha256:" + hash("sha256", patch),
   });
-  assert.deepEqual(await readFile(join(scanDir, generated.patchPath)), patch);
+  assert.equal(generated.patch, patch.toString());
   assert.equal(generated.summary, null);
   const appliedAction = await act(action, {
     action: "apply",
@@ -152,18 +154,20 @@ test("failed remediation retries preserve ownership and verify only the exact re
   });
   const file = join(targetPath, "fixture.py");
   await writeFile(file, "console.log('fixed');\n");
-  const saved = join(scanDir, generated.patchPath);
   await rename(saved, saved + ".moved");
-  await assert.rejects(
-    update("applied", appliedAction.version, {
-      baseRevision: "unversioned",
-      patchPath: generated.patchPath,
-    }),
+  const error = await update("applied", appliedAction.version, {
+    baseRevision: "unversioned",
+    patchPath: generated.patchPath,
+  }).catch((cause) => cause);
+  assert.ok(error instanceof Error);
+  assert.match(
+    error.message,
     /Apply was not recorded.*patch file was not found.*Do not reapply/s,
   );
   const applyFailed = await update("failed", appliedAction.version, {
+    assignedFinding: true,
     patchPath: generated.patchPath,
-    summary: "Edited fixture.py but could not record Apply.",
+    summary: error.message,
   });
   assert.equal(applyFailed.state, "failed");
   assert.equal(applyFailed.pendingAction, "apply");
@@ -171,7 +175,7 @@ test("failed remediation retries preserve ownership and verify only the exact re
   assert.equal(applyFailed.patch, null);
   assert.equal(await readFile(file, "utf8"), "console.log('fixed');\n");
   grant.actionToken = randomUUID();
-  await act(retry);
+  assert.equal((await act(retry)).summary, error.message);
   await writeFile(saved, "changed patch");
   await assert.rejects(
     update("applied", applyFailed.version, { baseRevision: "unversioned" }),

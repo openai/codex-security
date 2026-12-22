@@ -16,7 +16,7 @@ import {
   type Attempt,
 } from "./remediation-requests";
 import { remediationState } from "./remediation-options";
-import { appliedDigest, readPatch, validateNewPatch } from "./reviewed-patch";
+import { appliedDigest, validateNewPatch } from "./reviewed-patch";
 import { prepareReviewedPatch } from "./save-reviewed-patch";
 import { optionalText, stripScanText } from "./scan-text";
 
@@ -166,12 +166,14 @@ export async function prepareWorker(
     }
   }
   const base = optionalText(request.baseRevision, 512);
+  let reviewed = bytes;
   if (action && action !== "apply" && !bytes)
-    await requireMatchingPatchDigest(
+    reviewed = await requireMatchingPatchDigest(
       database,
       scanId,
       patch.path,
       patch.digest,
+      action === "generate",
     );
   if (
     (action === "apply" || action === "verify") &&
@@ -198,16 +200,7 @@ export async function prepareWorker(
   }
   const replay =
     action === "generate"
-      ? validateNewPatch(
-          database,
-          scanId,
-          bytes ??
-            (await readPatch(
-              readScan(database, scanId).directory,
-              patch.path!,
-              patch.digest!,
-            )),
-        )
+      ? validateNewPatch(database, scanId, reviewed!)
       : current.replay_paths_json;
   if (state === "verified" && !verification)
     throw new Error("Verified remediation requires a verification summary.");

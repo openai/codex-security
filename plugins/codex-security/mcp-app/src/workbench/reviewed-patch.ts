@@ -1,5 +1,4 @@
 import { isUtf8 } from "node:buffer";
-import { hash } from "node:crypto";
 import { constants, lstatSync, readlinkSync, symlinkSync } from "node:fs";
 import {
   copyFile,
@@ -13,10 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { openScanReadRoot } from "../scan-read-root";
 import { decodeGitPath, encodeGitPath } from "../helpers/inventory-git";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
-import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   type CheckoutReplay,
@@ -136,25 +133,6 @@ function gitDirectory(git: string, source: string, nested = false) {
   return resolvedPathText(path);
 }
 
-export async function readPatch(
-  directory: string,
-  path: string,
-  digest: string | null,
-) {
-  const reader = openScanReadRoot(directory, true);
-  try {
-    const file = reader.openFile(portableRelativePath(path, "Patch path"));
-    if (!file)
-      throw new Error("Patch path must identify a scan-local regular file.");
-    const bytes = await file.readAndClose();
-    if ("sha256:" + hash("sha256", bytes) !== digest)
-      throw new Error("Patch digest does not match the scan-local patch file.");
-    return bytes;
-  } finally {
-    reader.close();
-  }
-}
-
 /** Prove that reversing exactly the reviewed bytes restores the recorded base.
  * Git only modifies a private copy, including for untracked files or dirty bases. */
 export async function appliedDigest(
@@ -166,26 +144,23 @@ export async function appliedDigest(
     base_revision: revision,
     base_content_digest: base,
     patch_path: path,
+    patch_digest: digest,
   } = current;
   if (!base || !path) return;
   const scan = readScan(database, scanId);
-  // Replay the same bytes we authenticated, without reopening the artifact.
-  let bytes;
-  try {
-    bytes = await requireMatchingPatchDigest(
-      database,
-      scanId,
-      path,
-      current.patch_digest,
-      true,
-    );
-  } catch (cause) {
+  const bytes = await requireMatchingPatchDigest(
+    database,
+    scanId,
+    path,
+    digest,
+    true,
+  ).catch((cause) => {
     const reason = cause instanceof Error ? cause.message : String(cause);
     throw new Error(
       `Apply was not recorded. ${reason} The checkout may already contain the edit. Do not reapply it. Restore access to the original reviewed patch and retry recording the existing change.`,
       { cause },
     );
-  }
+  });
   if (!bytes) return;
   const snapshot = await prepareCheckoutSnapshot(
     database,

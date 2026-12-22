@@ -76,29 +76,23 @@ export interface InventoryOptions {
 }
 
 function exclusionMatcher(exclusions: readonly string[], repo?: string) {
-  if (!exclusions.length) return () => false;
-  if (exclusions.includes(".")) return () => true;
+  if (!exclusions.length) return;
   const matches = new Map(exclusions.map((scope) => [scope, true]));
-  const spellings = Map.groupBy(exclusions, (scope) => scope.toLowerCase());
-  return (path: string): boolean => {
-    let prefix = path.replace(/^\.\//u, "").replace(/\/$/u, "");
-    while (prefix) {
-      let match = matches.get(prefix);
-      // A case variant may be a distinct directory. Check identity once per
-      // spelling in a live checkout; Git revision paths must stay literal.
-      if (match === undefined && repo) {
-        const variants = spellings.get(prefix.toLowerCase());
-        if (variants) {
-          match = variants.some((scope) =>
-            sameFile(append(repo, scope), append(repo, prefix)),
-          );
-          matches.set(prefix, match);
-        }
+  const fold = (name: string) => name.normalize().toLowerCase().toUpperCase();
+  const variants = Map.groupBy(exclusions, fold);
+  return (path: string) => {
+    for (const name of ancestors(path.replace(/^\.\/|\/$/gu, ""))) {
+      // Only the live checkout can confirm whether two spellings are aliases.
+      if (repo && !matches.has(name)) {
+        const scopes = variants.get(fold(name));
+        if (!scopes) continue;
+        const target = append(repo, name);
+        matches.set(
+          name,
+          scopes.some((scope) => sameFile(target, append(repo, scope))),
+        );
       }
-      if (match) return true;
-      const slash = prefix.lastIndexOf("/");
-      if (slash < 0) break;
-      prefix = prefix.slice(0, slash);
+      if (matches.get(name)) return true;
     }
     return false;
   };
@@ -319,7 +313,7 @@ export async function generateInventory(
         : resolve(repo, expanded);
     const roots = [absolute];
     if (
-      exclusions.length &&
+      excluded &&
       alias !== absolute &&
       isWithin(repo, alias) &&
       sameFile(alias, absolute)
@@ -344,11 +338,11 @@ export async function generateInventory(
     const direct = roots.length === 1 && requested === resolvedScope;
     function record(path: string, root: string) {
       if (isSourceMetadata(path)) return;
-      if (exclusions.length && !direct) {
+      if (excluded && !direct) {
         const suffix = relative(root, resolve(repo, path));
         if (roots.some((dir) => excluded(inside(repo, resolve(dir, suffix)))))
           return;
-      } else if (excluded(path)) return;
+      } else if (excluded?.(path)) return;
       if (/[\r\n]/u.test(path))
         throw new Error(
           "Repository contains a path that cannot fit in the file inventory",
@@ -396,7 +390,7 @@ export async function generateInventory(
         throw error;
       },
     );
-    const selectedChanges = changes.filter(([path]) => !excluded(path));
+    const selectedChanges = changes.filter(([path]) => !excluded?.(path));
     const refs = selectedChanges.filter(
       ([, status]) => mode === "revisions" || status === "D",
     );
@@ -453,11 +447,7 @@ export async function generateInventory(
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));
     for (const selected of resolved) {
-      for (const path of await scopeCandidates(
-        repo,
-        selected,
-        exclusions.length ? excluded : undefined,
-      )) {
+      for (const path of await scopeCandidates(repo, selected, excluded)) {
         let name: string;
         try {
           if (!regular(path)) continue;
@@ -466,7 +456,7 @@ export async function generateInventory(
           continue;
         }
         if (isSourceMetadata(name)) continue;
-        if (excluded(name)) continue;
+        if (excluded?.(name)) continue;
         rankRows.set(name, { path: name });
       }
     }
