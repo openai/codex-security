@@ -22,11 +22,11 @@ import {
 } from "./package-public-content.mjs";
 import { assertExpectedGitHead } from "./package-provenance.mjs";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
-import { readTarArchive } from "./package-tar-entries.mjs";
 import {
-  assertTarListingSizes,
-  regularTarListingLines,
-} from "./package-tar-listing.mjs";
+  invalidTarEntry,
+  readTarArchive,
+  verifiedTarListing,
+} from "./package-tar-entries.mjs";
 import { pluginContractFiles } from "./plugin-contract.mjs";
 
 const PACKAGE_SMOKE_PROCESS_TIMEOUT_MS =
@@ -126,10 +126,6 @@ function tar(args, encoding = "buffer") {
   return result.stdout;
 }
 
-function invalidTarEntry() {
-  throw new Error("npm tarball contains an invalid tar entry.");
-}
-
 function validatePackagePaths(entries) {
   const files = new Set(entries);
   if (files.size !== entries.length)
@@ -217,21 +213,7 @@ if (
 }
 
 const listing = tar(["--numeric-owner", "-tvzf", "-"], "utf8");
-const listingLines = regularTarListingLines(listing);
-if (
-  listingLines.length !== entries.length ||
-  listingLines.some(
-    (line, index) => line.startsWith("d") !== entries[index].endsWith("/"),
-  )
-) {
-  invalidTarEntry();
-}
-const listingSizes = assertTarListingSizes(
-  listingLines,
-  MAX_EXPANDED_ASSET_BYTES,
-);
-if (rawEntries.some(({ size }, index) => size !== listingSizes[index]))
-  invalidTarEntry();
+const listingLines = verifiedTarListing(listing, rawEntries);
 const posixMcpLauncher =
   "package/_bundled_plugin/scripts/launch_codex_security_mcp";
 for (const [path, name] of [

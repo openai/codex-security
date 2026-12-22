@@ -1,8 +1,8 @@
 import * as lists from "./src/workbench/collection-filters.js";
 import type { WorkbenchFields } from "./src/workbench-arguments.js";
 import type {
-  PayloadCommand,
   HandoffCommand,
+  PayloadCommand,
   ScanStartName,
 } from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
@@ -31,9 +31,9 @@ import {
 } from "../scripts/skill_instructions.mjs";
 import { version as MCP_APP_VERSION } from "./package.json";
 import {
+  handoffClaimSchema,
   handoffClaimTokenSchema,
   recoveryHandoffClaimTokenSchema,
-  registerScanHandoffTools,
   workspaceReply,
   type WorkspaceState,
 } from "./src/server/handoff-tools.js";
@@ -1051,9 +1051,10 @@ export function createCodexSecurityServer(): McpServer {
         }
       };
       let registeredScanId: string | undefined;
+      let completion: DeepScanCompletion | undefined;
       const preparing = deepScanStartLock.run(async () => {
         // Keep cached lease generations local to one coordinator invocation.
-        const store = new WorkbenchDeepScanStore(runWorkbench, workbench);
+        const store = new WorkbenchDeepScanStore(workbench);
         const begun = await store.begin({
           scanId,
           targetPath,
@@ -1080,34 +1081,11 @@ export function createCodexSecurityServer(): McpServer {
         const immediate = deepScanTerminalResult(begun);
         if (immediate) {
           const coordinator = deepScanCoordinators.get(begun);
-          return {
-            begun,
-            immediate,
-            completion: {
-              result:
-                (coordinator && deepScanCompletions.get(coordinator)) ??
-                completeDeepScan(begun),
-            },
-          };
+          completion =
+            (coordinator && deepScanCompletions.get(coordinator)) ??
+            completeDeepScan(begun);
+          return { begun, immediate };
         }
-        const completion: { result?: DeepScanCompletion } = {};
-        const onStart = (coordinator: DeepScanCoordinator) => {
-          completion.result = deepScanCompletions.get(coordinator);
-          if (!completion.result) {
-            // The same hook runs when a remote observer adopts an expired lease.
-            // Completion belongs to the coordinator, not an abortable RPC waiter.
-            completion.result = coordinator
-              .settled()
-              .then(completeDeepScan)
-              .catch((error) =>
-                deepScanErrorResult(
-                  deepScanInvocationFailureMessage(error),
-                  begun.scanId,
-                ),
-              );
-            deepScanCompletions.set(coordinator, completion.result);
-          }
-        };
         const started = await startDeepScanEngine({
           run: begun,
           registry: deepScanCoordinators,
@@ -1120,15 +1098,24 @@ export function createCodexSecurityServer(): McpServer {
           log: logDeepScanEvent,
           handoffClaimToken,
           threadId,
-          onStart,
+          // Each new coordinator owns completion even if its RPC waiter detaches.
+          // A remote observer can adopt an expired lease during wait() below.
+          onStart(coordinator) {
+            completion = coordinator
+              .settled()
+              .then(completeDeepScan)
+              .catch((error) =>
+                deepScanErrorResult(
+                  deepScanInvocationFailureMessage(error),
+                  begun.scanId,
+                ),
+              );
+            deepScanCompletions.set(coordinator, completion);
+          },
         });
-        if (
-          !completion.result &&
-          started.coordinator instanceof DeepScanCoordinator
-        ) {
-          onStart(started.coordinator);
-        }
-        return { begun, ...started, completion };
+        if (started.coordinator instanceof DeepScanCoordinator)
+          completion ??= deepScanCompletions.get(started.coordinator);
+        return { begun, ...started };
       });
       let preparation: Awaited<typeof preparing> | undefined;
       let result;
@@ -1136,8 +1123,7 @@ export function createCodexSecurityServer(): McpServer {
         preparation = await preparing;
         const { begun } = preparation;
         if (preparation.immediate) {
-          result =
-            (await preparation.completion.result) ?? preparation.immediate;
+          result = (await completion) ?? preparation.immediate;
         } else {
           const { coordinator, joined } = preparation;
           if (joined) {
@@ -1163,9 +1149,7 @@ export function createCodexSecurityServer(): McpServer {
             );
           }
           const terminal = await coordinator.wait(extra.signal);
-          result = preparation.completion.result
-            ? await preparation.completion.result
-            : await completeDeepScan(terminal);
+          result = await (completion ?? completeDeepScan(terminal));
         }
         if (!result) {
           result = toolErrorResult(
@@ -1221,13 +1205,10 @@ export function createCodexSecurityServer(): McpServer {
     const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
     let workspace: JsonObject | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
-      await new WorkbenchDeepScanStore(runWorkbench, workbench).get(
-        scanId,
-        threadId,
-      );
+      await new WorkbenchDeepScanStore(workbench).get(scanId, threadId);
     }
-    const canceledLocally = await deepScanCoordinators.cancelAndWait(
-      scanId,
+    const coordinator = deepScanCoordinators.get(scanId);
+    await coordinator?.cancelAfterPersistence(
       "user_canceled_scan",
       async () => {
         workspace = await cancelParent();
@@ -1247,7 +1228,7 @@ export function createCodexSecurityServer(): McpServer {
         };
       },
     );
-    if (workspace === undefined && canceledLocally) {
+    if (workspace === undefined && coordinator) {
       // A joined caller did not perform the write. Read the requested parent.
       const saved = workspaceReply(
         (await workbench("get-scan", { scanId })).workspace,
@@ -1310,9 +1291,37 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  const handoff = (command: HandoffCommand) => async (input: WorkbenchFields) =>
-    workspaceResult(workspaceReply(await workbench(command, input)));
-  registerScanHandoffTools(appTools, handoff);
+  appTools.write(
+    "mark_codex_security_scan_handoff_delivered",
+    handoffClaimSchema,
+    "Record Codex Security Handoff Delivery",
+    "App-only. Record that the launched scan instructions were delivered to Codex.",
+    handoffAction("mark-handoff-delivered"),
+  );
+
+  appTools.write(
+    "claim_codex_security_scan_handoff_delivery",
+    { ...handoffClaimSchema, takeOverStale: z.boolean().optional() },
+    "Claim Codex Security Handoff Delivery",
+    "App-only. Save a scan handoff delivery claim before sending continuation instructions to Codex.",
+    handoffAction("claim-handoff-delivery"),
+  );
+
+  appTools.write(
+    "release_codex_security_scan_handoff_delivery",
+    handoffClaimSchema,
+    "Release Codex Security Handoff Delivery",
+    "App-only. Release a failed scan handoff delivery claim so the app can retry it.",
+    handoffAction("release-handoff-delivery"),
+  );
+
+  appTools.write(
+    "attach_codex_security_scan_continuation_thread",
+    { ...handoffClaimSchema, threadId: z.string().trim().min(1).max(512) },
+    "Attach Codex Security Scan Thread",
+    "App-only. Save the local Codex thread created for a claimed scan handoff.",
+    handoffAction("attach-scan-continuation-thread"),
+  );
 
   appTools.write(
     "get_codex_security_scan",
@@ -2273,6 +2282,11 @@ function logDeepScanEvent(event: DeepScanLogEvent): void {
   console.error(
     JSON.stringify({ component: "codex_security_deep_scan", ...event }),
   );
+}
+
+function handoffAction(command: HandoffCommand) {
+  return async (input: WorkbenchFields) =>
+    workspaceResult(workspaceReply(await workbench(command, input)));
 }
 
 function workbenchAction(command: PayloadCommand, summary: string) {

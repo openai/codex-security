@@ -7,10 +7,6 @@ inputs:
   cache-dependency-path:
     description: Lockfiles used for the pnpm store cache.
     default: "sdk/typescript/pnpm-lock.yaml"
-  architecture:
-    description: Node.js architecture; empty selects the runner architecture.
-  compile:
-    description: Install the plugin dependencies and compile the CI tools.
 runs:
   using: composite
   steps:
@@ -25,14 +21,5 @@ runs:
         # Fetch the public Node manifest without spending the repository's API quota.
         token: ""
         node-version: ${{ inputs.node-version }}
-        architecture: ${{ inputs.architecture }}
         cache: pnpm
         cache-dependency-path: ${{ inputs.cache-dependency-path }}
-    - name: Compile TypeScript tools
-      if: inputs.compile == 'true'
-      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
-      working-directory: .
-      run: |
-        pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
-        ${{ runner.os == 'Windows' && 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }' || '' }}
-        pnpm --dir plugins/codex-security/mcp-app exec tsc -p ../../../sdk/typescript/tsconfig.ci.json --typeRoots ./node_modules/@types

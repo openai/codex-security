@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { viaCli } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -135,10 +136,7 @@ test("manifest writes use the selected workbench", async () => {
     else assert.equal(command, "fail-deep-scan");
     return state();
   };
-  const store = new WorkbenchDeepScanStore(
-    () => assert.fail("Unexpected CLI fallback"),
-    saved,
-  );
+  const store = new WorkbenchDeepScanStore(saved);
   await store.finish({
     scanId,
     manifestPath,
@@ -152,14 +150,15 @@ test("manifest writes use the selected workbench", async () => {
 test("a failed write releases queued progress and begin calls with the original claim", async () => {
   const gate = Promise.withResolvers<void>();
   const calls: string[][] = [];
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const record = async (args: string[]) => {
     calls.push(args);
     if (calls.length === 1) {
       await gate.promise;
       throw new Error("write failed");
     }
     return { ...state(), startDisposition: "joined" };
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(record));
   const first = assert.rejects(store.startDiscovery(scanId), /write failed/);
   const second = store.startDiscovery(scanId, lease.handoffClaimToken);
   const confirmedConcurrentScanIds = ["original"];
@@ -175,15 +174,16 @@ test("a failed write releases queued progress and begin calls with the original 
   );
   for (const args of calls.slice(1))
     assert.equal(args[args.indexOf("--claim-token") + 1], "claim");
+  assert.ok(!calls[1]!.includes("--ack-only"));
   assert.ok(calls[2]!.includes("original"));
   assert.equal(calls[1]![calls[1]!.indexOf("--phase") + 1], "discovery");
 });
 
 test("an adopting continuation must reconfirm its generation before starting", async () => {
   const store = new WorkbenchDeepScanStore(
-    async ([command, ...args]: string[]) => {
+    async (command: string, fields: Record<string, unknown>) => {
       if (command === "claim-deep-scan-coordinator") {
-        assert.equal(args[args.indexOf("--coordinator-generation") + 1], "3");
+        assert.equal(fields.coordinatorGeneration, 3);
         throw new Error("lease belongs to a newer generation");
       }
       return {
@@ -212,9 +212,9 @@ test(
       gate.resolve();
       await rm(dir, { recursive: true, force: true });
     });
-    const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-      if (args[0] === "update-progress") await gate.promise;
-      else assert.equal(args[0], "claim-deep-scan-coordinator");
+    const store = new WorkbenchDeepScanStore(async (command: string) => {
+      if (command === "update-progress") await gate.promise;
+      else assert.equal(command, "claim-deep-scan-coordinator");
       return {
         ...state({ scanDir: dir, coordinatorGeneration: 2 }),
         coordinatorDisposition: "claimed",
@@ -222,7 +222,9 @@ test(
     });
     await store.claimCoordinator(lease);
     const write = store.startDiscovery(scanId);
-    const heartbeat = await store.heartbeatCoordinator(lease);
+    const now = new Date("2026-08-19T10:11:12.345Z");
+    t.mock.timers.enable({ apis: ["Date"], now });
+    await store.heartbeatCoordinator(lease);
     assert.deepEqual(
       await readJson(
         dir,
@@ -232,7 +234,7 @@ test(
       ),
       {
         coordinatorGeneration: 2,
-        updatedAt: heartbeat.updatedAt,
+        updatedAt: now.toISOString(),
       },
     );
     await assert.rejects(
@@ -247,7 +249,7 @@ test(
 const stale = "Deep Scan coordinator lease belongs to a newer generation.";
 test("confirmed replacement through a read or a fenced write clears the generation sent on the next claim", async () => {
   let generation = 2;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
+  const checkGeneration = async (args: string[]) => {
     if (args[0] === "claim-deep-scan-coordinator")
       assert.ok(!args.includes("--coordinator-generation"));
     if (args[0] === "update-progress") throw new Error(stale);
@@ -255,7 +257,8 @@ test("confirmed replacement through a read or a fenced write clears the generati
       ...state({ coordinatorGeneration: generation }),
       coordinatorDisposition: "claimed",
     };
-  });
+  };
+  const store = new WorkbenchDeepScanStore(viaCli(checkGeneration));
   await store.claimCoordinator(lease);
   generation = 3;
   await store.get(scanId, lease.threadId);
@@ -270,9 +273,9 @@ test("confirmed replacement through a read or a fenced write clears the generati
 test("a path resembling a stale-lease diagnostic cannot evict the current lease without confirmation", async () => {
   const denied = new Error("Permission denied: /fixture/" + stale + "/lock");
   let offline = false;
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    if (args[0] === "update-progress") throw denied;
-    if (args[0] === "get-deep-scan" && offline) throw new Error("read failed");
+  const store = new WorkbenchDeepScanStore(async (command: string) => {
+    if (command === "update-progress") throw denied;
+    if (command === "get-deep-scan" && offline) throw new Error("read failed");
     return {
       ...state({ coordinatorGeneration: 2 }),
       coordinatorDisposition: "claimed",
@@ -359,9 +362,9 @@ test("an exhausted retry reports the affected scan and reducer before accepting 
   });
   const calls: string[] = [];
   const operation = "record-deep-scan-iteration";
-  const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-    calls.push(args[0]!);
-    if (args[0] === operation) throw cause;
+  const store = new WorkbenchDeepScanStore(async (command: string) => {
+    calls.push(command);
+    if (command === operation) throw cause;
     return {};
   });
   const error = t.mock.method(console, "error", () => {});

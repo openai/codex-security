@@ -146,13 +146,22 @@ export class FakeStore {
     });
   }
 
+  async reopen() {
+    this.run = {
+      ...(await this.get()),
+      status: "running",
+      terminalReason: undefined,
+      manifestPath: undefined,
+      dedupInputs: this.iterations.flatMap(iterationInputs),
+    };
+  }
+
   async claimCoordinator(_input?: StoreInput<"claimCoordinator">) {
     return { run: structuredClone(this.run), acquired: true };
   }
 
   async heartbeatCoordinator(_input?: StoreInput<"heartbeatCoordinator">) {
     this.run.updatedAt = new Date().toISOString();
-    return structuredClone(this.run);
   }
 
   async updateWorker(update: DeepScanWorkerMutation) {

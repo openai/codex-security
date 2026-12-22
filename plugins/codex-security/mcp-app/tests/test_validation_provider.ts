@@ -12,9 +12,9 @@ import {
 import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource as bundle } from "./import-module.ts";
-import { installedPlugin } from "./support/commands.ts";
+import { installedPlugin, viaCli } from "./support/commands.ts";
 import { finding as draftFinding } from "./scan-draft-fixture.ts";
-import { readJson } from "./support/json.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type * as Host from "../src/validation-provider.js";
 
@@ -238,7 +238,7 @@ test("outdated findings and their unfinished siblings refresh only on explicit c
   assert.deepEqual(calls, ids);
   const current = await readJson(path + ".result");
   delete current.retry;
-  await writeFile(path + ".result", JSON.stringify(current));
+  await writeJson(path + ".result", current);
   assert.equal((await readCompletedValidation(scan))?.status, "outdated");
 });
 
@@ -328,14 +328,11 @@ test("explicit completion retries pending assessments and preserves terminal res
     false,
   );
   await writeFile(join(scanDir, "validation.md"), "Fabricated negative result");
-  await writeFile(
-    join(scanDir, "validation.json"),
-    JSON.stringify({
-      findings: 0,
-      items: [],
-      summary: "Fabricated negative result",
-    }),
-  );
+  await writeJson(join(scanDir, "validation.json"), {
+    findings: 0,
+    items: [],
+    summary: "Fabricated negative result",
+  });
   const read = await readCompletedValidation(scan);
   assert.equal(read?.retryable, true);
   assert.deepEqual(read?.items, saved.items);
@@ -390,10 +387,7 @@ test("a conflicting rejoin blocks automatic upload by the original caller", asyn
     const file = join(root, "project.json");
     const selection = { file, target: root, mode };
     await bindValidationProviderConfiguration(scan.scanId, enabled, true);
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: enabled } }),
-    );
+    await writeJson(file, { scan: { mode, validation: enabled } });
     assert.equal(
       await bindValidationProviderConfiguration(
         scan.scanId,
@@ -409,10 +403,7 @@ test("a conflicting rejoin blocks automatic upload by the original caller", asyn
       await bindValidationProviderConfiguration(scan.scanId, enabled, false),
       undefined,
     );
-    await writeFile(
-      file,
-      JSON.stringify({ scan: { mode, validation: configuration } }),
-    );
+    await writeJson(file, { scan: { mode, validation: configuration } });
     const notice = await bindValidationProviderConfiguration(
       scan.scanId,
       enabled,
@@ -541,7 +532,7 @@ test("model-authored supplemental files cannot impersonate provider results or d
   await mkdir(scanDir);
   const privatePath = join(root, "private.txt");
   const marker = "HOST_ONLY_SYNTHETIC_CONTENT";
-  await writeFile(privatePath, JSON.stringify({ items: [], summary: marker }));
+  await writeJson(privatePath, { items: [], summary: marker });
   const privateBefore = await readFile(privatePath, "utf8");
   const scanId = "untrusted-output";
   const { scan, findings } = await sealedScan(scanDir, root, scanId);
@@ -549,10 +540,7 @@ test("model-authored supplemental files cannot impersonate provider results or d
   const reportPath = join(scanDir, "validation.md");
   const recordsPath = join(scanDir, "validation.json");
   await writeFile(reportPath, marker);
-  await writeFile(
-    recordsPath,
-    JSON.stringify({ findings: 0, items: [], summary: marker }),
-  );
+  await writeJson(recordsPath, { findings: 0, items: [], summary: marker });
   let calls = 0;
   const provider = () => ({
     name: "fake",
@@ -587,7 +575,7 @@ test("model-authored supplemental files cannot impersonate provider results or d
       await readFile(reportPath, "utf8"),
       /Synthetic provider assessment/,
     );
-    assert.equal(JSON.parse(await readFile(recordsPath, "utf8")).findings, 1);
+    assert.equal((await readJson(recordsPath)).findings, 1);
     assert.equal(await readFile(privatePath, "utf8"), privateBefore);
     assert.equal(
       await readFile(join(scanDir, "findings.json"), "utf8"),
@@ -614,11 +602,10 @@ test("rejoining Deep Scan recovers an interrupted binding from saved setup", asy
     join(input.targetPath, "fixture.ts"),
     "console.log('fixture');\n",
   );
-  await writeFile(
-    input.projectConfigPath,
-    JSON.stringify({ scan: { validation: configuration } }),
-  );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  await writeJson(input.projectConfigPath, {
+    scan: { validation: configuration },
+  });
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const { scanId } = await store.begin(input);
   const binding = join(state, "validation-providers", scanId + ".json");
   // Simulate a host exit after registration but before writing the binding.
@@ -628,7 +615,7 @@ test("rejoining Deep Scan recovers an interrupted binding from saved setup", asy
     { scanId, threadId: input.threadId, scanRoot: input.scanRoot },
   ]) {
     await rm(binding);
-    const joined = await new WorkbenchDeepScanStore(runWorkbench).begin(
+    const joined = await new WorkbenchDeepScanStore(viaCli(runWorkbench)).begin(
       selection,
     );
     assert.equal(joined.scanId, scanId);
@@ -774,12 +761,12 @@ esac
         "validation-providers",
         scanId + ".json.result",
       );
-      const cache = JSON.parse(await readFile(cachePath, "utf8"));
+      const cache = await readJson(cachePath);
       delete cache.schemaVersion;
       delete cache.retry;
       delete cache.result.retryable;
       cache.result.status = "complete";
-      await writeFile(cachePath, JSON.stringify(cache));
+      await writeJson(cachePath, cache);
       await writeFile(aws + ".ready", "");
       await writeFile(source, "// edited source\n");
       assert.equal((await readCompletedValidation(scan))?.status, "outdated");

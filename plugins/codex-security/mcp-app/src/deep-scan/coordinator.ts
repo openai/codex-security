@@ -118,7 +118,6 @@ export class DeepScanCoordinator {
     this.abortController.signal,
     this.discoveryDeadline.signal,
   ]);
-  private readonly publicationAbortController = new AbortController();
   private readonly observationAbortController = new AbortController();
   private readonly clock: DeepScanClock;
   private readonly log: DeepScanLogger;
@@ -185,10 +184,6 @@ export class DeepScanCoordinator {
     return this.options.run.coordinatorGeneration;
   }
 
-  snapshot(): DeepScanRunState {
-    return cloneState(this.state);
-  }
-
   settled(): Promise<DeepScanRunState> {
     return this.terminalResult.promise.then(cloneState);
   }
@@ -233,7 +228,6 @@ export class DeepScanCoordinator {
       reason,
     });
     this.abortController.abort(reason);
-    this.publicationAbortController.abort(reason);
     this.observationAbortController.abort(reason);
     // The cancel operation returns promptly. Terminal waiters remain attached
     // until worker cleanup and stopped-result publication settle.
@@ -350,7 +344,6 @@ export class DeepScanCoordinator {
       reason,
     });
     this.abortController.abort(reason);
-    this.publicationAbortController.abort(reason);
     // The caller already persisted this failure. Keep that stable state while
     // run() waits for workers instead of rewriting it as cancellation.
   }
@@ -402,14 +395,10 @@ export class DeepScanCoordinator {
           "Deep Scan aggregate does not match its authoritative scan identity.",
         );
       }
-      await this.options.onComplete?.(
-        draft,
-        this.publicationAbortController.signal,
-        {
-          coordinatorGeneration: this.state.coordinatorGeneration,
-          resultPath: loopResult.resultPath ?? null,
-        },
-      );
+      await this.options.onComplete?.(draft, this.abortController.signal, {
+        coordinatorGeneration: this.state.coordinatorGeneration,
+        resultPath: loopResult.resultPath ?? null,
+      });
       if (this.canceled || this.externallyFailed) return;
       await this.checkParentRefusal();
       this.abortController.signal.throwIfAborted();
@@ -634,22 +623,17 @@ export class DeepScanCoordinator {
     if (!refusal || this.terminal || this.abortController.signal.aborted)
       return;
     this.abortController.abort(new DeepScanNonRetryableError(refusal));
-    this.publicationAbortController.abort(refusal);
   }
 
   private async renewHeartbeat(): Promise<void> {
     const threadId = this.options.threadId;
     if (this.terminal || !threadId) return;
     try {
-      const renewed = await this.options.store.heartbeatCoordinator({
+      await this.options.store.heartbeatCoordinator({
         scanId: this.state.scanId,
         threadId,
         handoffClaimToken: this.options.handoffClaimToken,
       });
-      this.state = {
-        ...this.state,
-        updatedAt: renewed.updatedAt,
-      };
     } catch (error) {
       this.logFailure("coordinator_heartbeat_failed", error);
     }
@@ -698,7 +682,6 @@ export class DeepScanCoordinator {
     clearTimeout(this.heartbeatTimeout);
     this.heartbeatTimeout = undefined;
     this.abortController.abort("deep_scan_coordinator_lease_lost");
-    this.publicationAbortController.abort("deep_scan_coordinator_lease_lost");
     if (replacementConfirmed && this.options.observeReplacement) {
       try {
         this.state = await this.options.observeReplacement(
@@ -889,7 +872,6 @@ export class DeepScanCoordinator {
         config.maxDiscoveryRuns - dispatched,
       );
       dispatched += count;
-      this.state = { ...this.state, dispatchedCount: dispatched };
       const previousFindings = result.findings.map(({ title, locations }) => {
         const site =
           locations.find(({ role }) => role === "root_control") ?? locations[0];

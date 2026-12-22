@@ -421,7 +421,7 @@ export function failDeepScan(
     !manifestPath &&
     !state.manifestPath &&
     !request.stagedManifestPath;
-  const status =
+  const status: "interrupted" | "failed" =
     pause || request.deepStatus === "interrupted" ? "interrupted" : "failed";
   if (
     state.status === "failed" ||
