@@ -456,6 +456,7 @@ export function sectionAudit({
     scope = facts([["Returned stacks", capture.observed]]);
   }
   for (const analysis of analyses) {
+    scope += facts(model.blockMetadata(analysis));
     if (!analysis.coverage) continue;
     limits += limitations(
       analysis,
