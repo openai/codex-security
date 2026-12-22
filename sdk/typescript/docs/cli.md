@@ -4021,6 +4021,11 @@ or publication. For local patches, every file listed in a verified result must
 have changed during that finding's patch turn. A mismatch also exits with code 2
 and leaves the finding unresolved. Inspect the local edits before retrying.
 
+When a later patch edits the same file, the CLI rechecks the earlier finding
+against the final checkout. Restoring the original content, failing to report
+an overlapping edit, or failing the final check leaves the earlier finding
+unresolved and prevents publication.
+
 Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
 Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits.
