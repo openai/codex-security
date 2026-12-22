@@ -3,12 +3,9 @@ import { existsSync } from "node:fs";
 import { gitText } from "./support/shell.js";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "multi pass snapshot ",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "multi pass snapshot ");
 
 test.each(["root", "directory", "file", "write"])(
   "candidate export rejects changes during a checked read (%s)",
