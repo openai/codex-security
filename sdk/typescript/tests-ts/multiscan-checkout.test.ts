@@ -88,16 +88,32 @@ describe("multiscan", () => {
   ) {
     expect(git(path, "ls-remote", source, "HEAD")).toBe(`${revision}\tHEAD`);
     const host = dirname(path);
-    await executable(join(path, "git"), "#!/bin/sh\nexit 1\n");
-    await executable(join(host, "git"), "#!/bin/sh\nexit 0\n");
+    const tool = process.platform === "win32" ? "git.exe" : "git";
+    await executable(join(path, tool), "#!/bin/sh\nexit 1\n");
+    await executable(join(host, tool), "#!/bin/sh\nexit 0\n");
     const roots = await localFetchProtectionRoots(source);
     await withProtectedExecutableRoots(roots, async () => {
       const env = { PATH: [path, host].join(delimiter) };
       expect(await resolveTrustedExecutable("git", env, [])).toMatchObject({
-        executable: join(host, "git"),
+        executable: join(host, tool),
       });
     });
   }
+
+  test.each(["objects", "refs"])(
+    "skips tools in a linked worktree's external %s directory",
+    async (name) => {
+      const root = await temporaryDirectory();
+      const source = await repository(root, "source");
+      const linked = join(root, "linked");
+      git(source.path, "worktree", "add", "--detach", linked, source.revision);
+      const entry = join(source.path, ".git", name);
+      const storage = join(root, name);
+      await rename(entry, storage);
+      await linkDirectory(storage, entry);
+      await expectProtectedSource(linked, { ...source, path: storage });
+    },
+  );
 
   testPosix.each(["FIFO", "stale commondir alias"])(
     "protects only the selected suffixed repository after a %s",

@@ -114,10 +114,14 @@ async function metadataStorage(
     : directory;
   if (storage === null) return null;
   for (const name of ["objects", "refs"]) {
-    const path = pathBytes(`${storage}${sep}${name}`);
+    const child = `${storage}${sep}${name}`;
+    const path = pathBytes(child);
     if (fetchSources) {
       // Git checks search access here, including repositories with packed refs.
       await abortable(() => access(path, constants.X_OK), signal);
+      // The shared Git directory may link to storage outside its own tree.
+      if ((await abortable(() => lstat(path), signal)).isSymbolicLink())
+        fetchSources.add(await abortable(() => realGitPath(child), signal));
     } else if (
       !(await readIfPresent(() => stat(path), signal))?.isDirectory()
     ) {
