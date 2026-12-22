@@ -5449,12 +5449,6 @@ export async function main(
               };
             }
             const message = diagnosticValue(noFindings?.summary ?? error);
-            if (fullOutput && machineFormat)
-              failedResultOutput = {
-                format,
-                code: "IMPORT_FAILED",
-                message,
-              };
             reportPublicationError(message, signal.reason);
             if (error instanceof ExternalPublicationError) {
               recordBatchFailure(
@@ -5479,12 +5473,13 @@ export async function main(
                   report: selection.report,
                 }),
             };
-            if (
-              machineFormat &&
-              (!fullOutput || selection !== undefined) &&
-              frameworkFlags.filters.length
-            )
-              failureData = failure;
+            if (fullOutput && machineFormat && !selection)
+              failedResultOutput = {
+                format,
+                code: "IMPORT_FAILED",
+                message,
+              };
+            else recordBatchFailure(format, "IMPORT_FAILED", message, failure);
             return structured ? failure : undefined;
           } finally {
             removeSignals();

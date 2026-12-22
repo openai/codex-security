@@ -874,11 +874,31 @@ test("an entirely excluded report fails with all positions intact and a short di
   expect(terminal.stderr.text()).toContain("Showing 5 of 500 exclusions");
   expect(terminal.stderr.text()).not.toContain("Excluded item 6:");
   expect(terminal.stderr.text()).not.toContain("\x1b");
+  for (const full of [false, true]) {
+    const filtered = await runJson(
+      [
+        ...f.command,
+        "--dry-run",
+        "--filter-output=read",
+        ...(full ? ["--full-output"] : []),
+      ],
+      f.cliDeps,
+      2,
+    );
+    if (full)
+      expect(filtered).toMatchObject({ ok: false, error: output.error });
+    expect(full ? filtered.data : filtered).toEqual({
+      status: "failed",
+      error: output.error.message,
+      read: 500,
+      ready: 0,
+    });
+  }
   const flags = [
     ...f.command.slice(0, -1),
     "jsonl",
     "--full-output",
-    "--filter-output=findings",
+    "--filter-output=excluded",
   ];
   const failure = await runJson(flags, f.cliDeps, 2);
   expect(failure.data.excluded).toEqual(output.data.excluded);
