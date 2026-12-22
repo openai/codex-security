@@ -46,13 +46,16 @@ test('an ambiguous diff base requires an explicit ref or commit', async t => {
   assert.equal((await resolve(f.base)).emptyDiff, false);
 });
 
-test('Git children retain the runner process-tracking marker', async t => {
+test('Git children retain the runner marker and surface failure diagnostics', async t => {
   preserveEnvironment(t);
-  const f = await fixture(t);
+  const path = await testDirectory(t);
+  const run = await initGitFixture(path);
   process.env.RUNNER_TRACKING_ID = 'synthetic-git-runner-tracking';
-  f.run('config', 'alias.capture-tracking', '!printf "%s" "$RUNNER_TRACKING_ID"');
-  assert.equal(await git(f.path, ['capture-tracking']), 'synthetic-git-runner-tracking');
+  run('config', 'alias.capture-tracking', '!printf "%s" "$RUNNER_TRACKING_ID"');
+  assert.equal(await git(path, ['capture-tracking']), 'synthetic-git-runner-tracking');
+  await assert.rejects(git(path, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
 });
+
 test('PR target resolves merge base and preserves exact upload head identity', async t => {
   const f=await fixture(t); const head=await f.change();
   f.run('checkout','-b','updated-base',f.base);
@@ -272,12 +275,6 @@ test('worktree configuration is optional and clean linked checkouts are accepted
     f.run('-C', checkout, 'config', '--worktree', '--unset', key);
   }
 });
-
-test('Git failures preserve diagnostic details', async t => {
-  const f = await fixture(t);
-  await assert.rejects(git(f.path, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
-});
-
 
 test('selected paths require literal filesystem entries without glob expansion', async t => {
   const f = await fixture(t);

@@ -22,6 +22,7 @@
 - preserve exact service paths and pending lookups on replay ([#4214](https://github.com/openai/codex-security/pull/4214))
 - preserve investigation options and resource provenance on recovery ([#4219](https://github.com/openai/codex-security/pull/4219))
 - distinguish blocked advisories from pending checks ([#4220](https://github.com/openai/codex-security/pull/4220))
+- render component costs from recorded measurements ([#4224](https://github.com/openai/codex-security/pull/4224))
 
 </details>
 
