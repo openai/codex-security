@@ -13,6 +13,7 @@ import {
   basicUsage,
   legacyUsageRecord,
   responseMessage,
+  progressMarker,
 } from "./support/usage-rollout.js";
 
 const temporaryDirectory = useTestDirectory(
@@ -137,36 +138,58 @@ for (const observeSessionEvents of [false, true]) {
   );
 }
 
-test("cost-only tracking does not retain unrelated marker-free message history", async () => {
-  const root = await temporaryDirectory();
-  await writeSession(root, "scan-thread", basicUsage(100, 10));
-  const history = await writeSession(root, "unrelated-history", {});
-  const file = await open(history, "a");
-  try {
-    for (let batch = 0; batch < 200; batch++) {
-      const lines = Array.from({ length: 1_000 }, (_, index) =>
-        JSON.stringify(
-          responseMessage(`Historical note ${batch * 1_000 + index}`),
-        ),
-      );
-      await file.write(lines.join("\n") + "\n");
+test.each(["unrelated", "progress"])(
+  "cost-only tracking does not retain %s message history",
+  async (kind) => {
+    const root = await temporaryDirectory();
+    const session = await writeSession(
+      root,
+      "scan-thread",
+      basicUsage(100, 10),
+    );
+    const history =
+      kind === "progress"
+        ? session
+        : await writeSession(root, "unrelated-history", {});
+    const file = await open(history, "a");
+    try {
+      for (let batch = 0; batch < 200; batch++) {
+        const lines = Array.from({ length: 1_000 }, (_, index) => {
+          const n = batch * 1_000 + index;
+          return JSON.stringify(
+            responseMessage(
+              kind === "progress"
+                ? progressMarker("validation", n, 200_000)
+                : `Historical note ${n}`,
+            ),
+          );
+        });
+        await file.write(lines.join("\n") + "\n");
+      }
+    } finally {
+      await file.close();
     }
-  } finally {
-    await file.close();
-  }
-  const stdout = await runCostModule(
-    root,
-    `
+    const stdout = await runCostModule(
+      root,
+      `
       const { ScanCostTracker } = await import(moduleUrl);
       const tracker = new ScanCostTracker({codexHome: ${JSON.stringify(root)}, model: "gpt-5.6-sol", onCost() {}});
       tracker.start("scan-thread");
+      if (${kind === "progress"}) {
+        for (let i = 0; i < 200_000; i++) {
+          const event = { type: "item.completed", item: { type: "agent_message", id: "item-" + i, text: "batch " + i } };
+          const progress = { phase: "validation", filesCompleted: i, filesTotal: 200_000 };
+          if (tracker.recordParentProgress(progress, event)) tracker.acceptParentProgress(progress, event);
+        }
+      }
       const result = await tracker.stop();
       console.log(result.usage.total_tokens);
     `,
-    ["--max-old-space-size=64"],
-  );
-  expect(stdout).toBe("110");
-});
+      ["--max-old-space-size=64"],
+    );
+    expect(stdout).toBe("110");
+  },
+);
 
 test("does not retain completed command payloads when native logs are absent", async () => {
   const root = await temporaryDirectory();
