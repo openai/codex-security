@@ -26,11 +26,14 @@ const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/iu;
 function parseSource(source: unknown) {
   const { type, target } = asRecord(source) ?? {};
   const directory = type === "directory";
-  let root = directory ? (text(target) ?? "") : "";
+  const local = directory || type === "file";
+  let root = local ? (text(target) ?? "") : "";
   const windows = windowsPath.test(root) || /^\/\/[^/]+\/[^/]/u.test(root);
   if (windows) root = root.replaceAll("\\", "/");
   const checkout =
-    windows || root.startsWith("/") ? root.replace(/\/?$/u, "/") : "";
+    directory && (windows || root.startsWith("/"))
+      ? root.replace(/\/?$/u, "/")
+      : "";
   const id = type === "image" && asRecord(target)?.["imageID"];
   const imageID =
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
@@ -42,7 +45,7 @@ function parseSource(source: unknown) {
       ? path.slice(checkout.length)
       : path;
   }
-  return { directory, windows, unroot, imageID };
+  return { directory, local, windows, unroot, imageID };
 }
 
 type Source = ReturnType<typeof parseSource>;
@@ -168,7 +171,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
     // Backslashes can be literal POSIX characters. Translate only Windows sources.
     const windows =
       source.windows ||
-      (directory &&
+      (source.local &&
         [path, fullPath].some((p) => windowsPath.test(text(p) ?? "")));
     function native(value: unknown, rooted = true) {
       let path = text(value) ?? "";

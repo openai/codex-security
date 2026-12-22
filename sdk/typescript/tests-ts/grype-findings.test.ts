@@ -411,6 +411,20 @@ function installedJar(version: string, root = "") {
   return { name, version, type: "java-archive", locations: [file(path)] };
 }
 
+test("Windows file scans track upgrades without inventing checkout paths", () => {
+  const scan = (target: string, root: string, version: string) => {
+    const artifact = installedJar(version);
+    const path = root + artifact.name + "-" + version + ".jar";
+    const matches = [match({ ...artifact, locations: [{ path }] })];
+    const source = { type: "file", target };
+    const [row] = normalizeGrypeFindings({ source, matches }).findings;
+    expect(row!.evidence.locations).toEqual([]);
+    return row!.source_finding_id;
+  };
+  expect(scan(".", "C:\\lib\\", "1")).toBe(scan(".", "C:/lib/", "2"));
+  expect(scan("C:\\x", "lib\\", "1")).toBe(scan("C:/x", "lib/", "2"));
+});
+
 function memberJar(version: string, root = "") {
   const name = "netty-codec-http";
   const path = root + "/app.war";
