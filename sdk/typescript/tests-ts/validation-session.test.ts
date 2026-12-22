@@ -28,7 +28,10 @@ import {
   repositorySkill,
 } from "../src/validation/instructions.js";
 import { main } from "../src/cli.js";
-import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
+import {
+  exploitabilityReportSchema,
+  hostedReportSchema,
+} from "../src/validation/report/schema.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -293,6 +296,7 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     observed_calls_found: 0,
   });
   const { report } = await run(["finalize", "--json"]);
+  expect(await run(["finalize", "--json"])).toEqual({ report });
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue).toMatchObject({
     id: cve,
@@ -905,6 +909,59 @@ test("a finalized investigation from another report version gives recovery instr
   }
 });
 
+test("saved reports must match the pinned investigation and their findings", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-final-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-assessments"], {
+    items: [{ id: "handler", use: handler }],
+  });
+  const report = hostedReportSchema.parse((await run(["finalize"])).report);
+  const [issue] = report.vulnerabilities;
+  const [analysis] = issue.analyses;
+  using db = openSqliteDatabase(state);
+  const replace = db.prepare(
+    "UPDATE records SET value=? WHERE kind='investigation' AND id='final'",
+  );
+  const current = db.prepare(
+    "SELECT value FROM records WHERE kind='investigation' AND id='final'",
+  );
+  async function reject(changes: object, error: RegExp) {
+    const value = JSON.stringify({ report: { ...report, ...changes } });
+    replace.run(value);
+    await expect(run(["finalize", "--json"])).rejects.toThrow(error);
+    expect(current.get()?.["value"]).toBe(value);
+  }
+  for (const change of [
+    { target: { ...report.target, sha: "a".repeat(40) } },
+    { target: { ...report.target, repository: "other" } },
+    { subject: { kind: "advisory", id: cve } },
+    { vulnerabilities: [{ ...issue, description: "Different hypothesis" }] },
+  ])
+    await reject(change, /does not match the pinned investigation/u);
+
+  const invalid = /Invalid investigation record investigation\/final/u;
+  await reject({ target: undefined }, invalid);
+  await reject({ vulnerabilities: [] }, invalid);
+  await reject({ vulnerabilities: [issue, issue] }, invalid);
+  for (const change of [
+    { analyses: [] },
+    { analyses: [analysis, analysis] },
+    { analyses: [{ ...analysis, coverage: undefined }] },
+    { analyses: [{ ...analysis, audit: undefined }] },
+    { findings: [{ ...issue.findings[0], conclusionClaim: undefined }] },
+    { result: { ...issue.result, verdict: "ruled_out" } },
+    { result: { ...issue.result, verdict: "exploitable" } },
+    { result: { ...issue.result, review: { status: "approved" } } },
+    ...[[], [0, 0], [9]].map((findingRefs) => ({
+      result: { ...issue.result, findingRefs },
+    })),
+  ])
+    await reject({ vulnerabilities: [{ ...issue, ...change }] }, invalid);
+  replace.run(JSON.stringify({ report }));
+  expect(await run(["finalize", "--json"])).toEqual({ report });
+});
+
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
@@ -1174,6 +1231,7 @@ test("empty searches stay in coverage and require current evidence at export", a
   const { report } = await run(["finalize"]);
   const [issue] = report.vulnerabilities;
   expect(issue.findings).toEqual([]);
+  expect(await run(["finalize"])).toEqual({ report });
   expect(issue.result.verdict).toBe("unknown");
   expect(issue.analyses[0].coverage).toMatchObject({
     observations: { ids: [id], observed: 0, noMatch: 0, noCoverage: 1 },

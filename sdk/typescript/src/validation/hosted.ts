@@ -75,8 +75,12 @@ import {
 import { selectedReceiptKey, selectedReceiptValue } from "./evidence.js";
 import { createInvestigationWorkspace } from "./investigation-workspace.js";
 import { planSchema } from "./record-schemas.js";
-import { matchesPackage, parseDependencyPackage } from "./package.js";
-import { exploitabilityReportSchema } from "./report/schema.js";
+import {
+  matchesPackage,
+  parseDependencyPackage,
+  parseSubject,
+} from "./package.js";
+import { hostedReportSchema, hostedVerdict } from "./report/schema.js";
 import { readDependencyTarget } from "./source-identity.js";
 import { versionTools } from "./version-tools.js";
 
@@ -96,7 +100,7 @@ type Options = EndpointScope & {
   input?: unknown;
   signal?: AbortSignal;
   packet?: StackPacket;
-  reviewedDraft?: z.infer<typeof exploitabilityReportSchema>;
+  reviewedDraft?: HostedReport["report"];
   stackInput?: string;
   subject?: StackSubject;
 };
@@ -462,19 +466,8 @@ function finalize(
     },
     uses,
   );
-  const draft = assembleExploitabilityReport(
-    metadata.cve ?? metadata.hypothesis.package,
-    [{ target, status: "complete", vulnerabilities: [vulnerability] }],
-  );
-  const verdict = uses.some((u) => u.verdict === "exploitable")
-    ? "exploitable"
-    : uses.some((u) => u.verdict === "potentially_exploitable")
-      ? "potentially_exploitable"
-      : uses.some((u) => u.verdict === "unknown") || limitations.length
-        ? "unknown"
-        : "ruled_out";
-  draft.vulnerabilities[0]!.result = {
-    verdict,
+  vulnerability.result = {
+    verdict: hostedVerdict(uses, limitations),
     reason: [...new Set([...uses.map((u) => u.reason), ...limitations])].join(
       "\n",
     ),
@@ -487,7 +480,11 @@ function finalize(
     findingRefs: uses.map((_, i) => i),
     review: { status: "not_reviewed" },
   };
-  return { report: exploitabilityReportSchema.parse(draft) };
+  const draft = assembleExploitabilityReport(
+    metadata.cve ?? metadata.hypothesis.package,
+    [{ target, status: "complete", vulnerabilities: [vulnerability] }],
+  );
+  return { report: hostedReportSchema.parse(draft) };
 }
 
 type ReportCommand = "draft" | "finalize";
@@ -505,6 +502,21 @@ async function executeHosted(
   const finalized = ["init", "next", "draft", "finalize"].includes(command)
     ? store.get("investigation", "final")
     : undefined;
+  if (finalized) {
+    const { report } = finalized;
+    const [issue] = report.vulnerabilities;
+    const subject = hostedReportSchema.shape.subject.parse(
+      parseSubject(metadata.cve ?? metadata.hypothesis.package),
+    );
+    if (
+      canonicalJson(report.target) !== canonicalJson(target) ||
+      canonicalJson(report.subject) !== canonicalJson(subject) ||
+      (issue.kind === "advisory"
+        ? issue.id !== metadata.cve
+        : issue.description !== metadata.hypothesis?.description.trim())
+    )
+      fail("Saved report does not match the pinned investigation.");
+  }
   if ((await readDependencyTarget(repo, signal))?.sha !== target.sha)
     fail("The pinned investigation checkout changed.");
   function readPacket() {
