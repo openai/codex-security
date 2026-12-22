@@ -98,7 +98,6 @@ async function fixture(
     holdReadback: null as (() => void) | null,
     loseResponse: false,
     brokenReadback: false,
-    throttle: false,
     mediaType: "application/json",
     catalogReads: 0,
     catalogHeaders: {} as Record<string, string>,
@@ -210,7 +209,7 @@ async function fixture(
         for await (const chunk of incoming) body += chunk;
         posts.push(body);
         const request = validateImportRequest(JSON.parse(body));
-        if (state.throttle || state.postBudget === 0) {
+        if (state.postBudget === 0) {
           response.setHeader("Retry-After", "1");
           return json(response, { error: { message: "Slow down" } }, 429);
         }

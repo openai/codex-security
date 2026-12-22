@@ -15,6 +15,7 @@ import {
   legacyUsageRecord,
   appendRecord,
 } from "./support/usage-rollout.js";
+import { icacls } from "./support/windows-acl.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
@@ -408,13 +409,7 @@ test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
   "CLI resumes the original Windows %s session before its first output checkpoint",
   async (mode) => {
     const f = await interruptedScan({ mode, beforeCheckpoint: true });
-    const grant = Bun.spawnSync([
-      join(process.env["SystemRoot"]!, "System32", "icacls.exe"),
-      f.scanDir,
-      "/grant",
-      "*S-1-5-11:(OI)(CI)M",
-    ]);
-    expect(grant.exitCode, grant.stderr.toString()).toBe(0);
+    await icacls(f.scanDir, "/grant", "*S-1-5-11:(OI)(CI)M");
 
     const { error } = await f.resume(
       resumeTurn(f, async () => ({ events: failedEvents(disconnected) })),

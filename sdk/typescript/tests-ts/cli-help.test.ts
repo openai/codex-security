@@ -634,17 +634,48 @@ describe("CLI help", () => {
     }
   });
 
-  test("completes scan import and its input format option from the command registry", async () => {
+  test("Bash completes commands and formats at the cursor without running them", async () => {
     const previousShell = process.env["COMPLETE"];
     const previousIndex = process.env["_COMPLETE_INDEX"];
     try {
       process.env["COMPLETE"] = "bash";
-      process.env["_COMPLETE_INDEX"] = "2";
-      expect((await help(["--", "cs", "scan", "im"])).trim()).toBe("import");
-      process.env["_COMPLETE_INDEX"] = "3";
-      expect(
-        (await help(["--", "cs", "scan", "import", "--input-f"])).trim(),
-      ).toBe("--input-format");
+      for (const [words, candidate, index] of [
+        ["cs expl", ""],
+        ["cs --unknown = sk", "", 3],
+        ["cs info --format=ya", "--format=yaml"],
+        ["cs info --format = ya", "yaml", 4],
+        ["cs logout --format j", ""],
+        ["cs login --format=js", ""],
+        ["cs scan --mode", "standard\vdeep", 3],
+        ["cs scan --mode =", "standard\vdeep", 3],
+        ["cs --filter-output = login scan --mode = d", "deep"],
+        ["cs scan im", "import"],
+        ["cs scan import --input-f", "--input-format"],
+        ["cs scan --format=m", ""],
+        ["cs scan --schema --format m", "md"],
+        ["cs scan --format m -- --schema", "", 3],
+        ["cs scans rerun --format m", ""],
+        ["cs scans --format m resume", "", 3],
+        ["cs scan -- --format=j", ""],
+        ["cs --format m scan .", "", 2],
+        ["cs --token-limit = 50 scan --format m", ""],
+        ["cs --token-limit = 50 validate --format h", "html"],
+        ["cs --format = h --token-limit = 50 validate", "html", 3],
+        ["cs --format h validate", "html", 2],
+        ["cs validate --format h --scan saved", "", 3],
+        ["cs validate --format h -- --scan", "html", 3],
+        ["cs validate --scan saved --format ht", ""],
+        ["cs validate --format js", "json\vjsonl"],
+        ["cs validate --scan saved --format js", "json\vjsonl"],
+        ["cs exploitability check --format ht", ""],
+        ["cs validate session init --format=h", ""],
+        ["cs validate --filter-output check session init --format h", ""],
+        ["cs validate session finalize --format=h", "--format=html"],
+      ] as const) {
+        if (index === undefined) delete process.env["_COMPLETE_INDEX"];
+        else process.env["_COMPLETE_INDEX"] = String(index);
+        expect(await help(["--", ...words.split(" ")]), words).toBe(candidate);
+      }
     } finally {
       if (previousShell === undefined) delete process.env["COMPLETE"];
       else process.env["COMPLETE"] = previousShell;

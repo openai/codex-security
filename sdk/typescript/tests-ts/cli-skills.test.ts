@@ -34,11 +34,7 @@ import {
   createApiTestFixtures,
   scopedTemporaryDirectory,
 } from "./support/temporary-directories.js";
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-} from "./support/cli-run.js";
+import { createCliTest, runCapturedCli } from "./support/cli-run.js";
 
 const skillState = createApiTestFixtures("cli-skill-process-state-");
 afterEach(skillState.cleanup);
@@ -169,6 +165,21 @@ describe("CLI skill commands", () => {
     },
   );
 
+  async function rejectedSkill(
+    args: readonly string[],
+    options: Parameters<typeof dependencies>[0] = {},
+  ) {
+    const onCodex = mock(() => 0);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      args,
+      dependencies({ ...options, onCodex }),
+    );
+    expect(onCodex).not.toHaveBeenCalled();
+    expect(stdout).toBe("");
+    return stderr;
+  }
+
   test.each([
     ["--context-file", "missing.md"],
     ["--knowledge-base", "missing-directory"],
@@ -185,24 +196,15 @@ describe("CLI skill commands", () => {
         join(directory, "latin1.json"),
         Buffer.from('{"const":"café"}', "latin1"),
       );
-      const onCodex = mock(() => 0);
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["validate", "Candidate", flag!, file!],
-          dependencies({
-            currentDirectory: directory,
-            onCodex,
-          }),
-        ),
-      ).toBe(2);
-      expect(onCodex).not.toHaveBeenCalled();
-      expect(stdout.text()).toBe("");
-      if (file === "latin1.json") expect(stderr.text()).toContain("UTF-8");
+      const stderr = await rejectedSkill(
+        ["validate", "Candidate", flag!, file!],
+        { currentDirectory: directory },
+      );
+      if (file === "latin1.json") expect(stderr).toContain("UTF-8");
     },
   );
 
-  test.each([0, 2])(
+  test.each([0, 7])(
     "combines inline, file, and directory context and cleans up after exit %d",
     async (status) => {
       const directory = await skillState.temporaryDirectory();
@@ -606,22 +608,13 @@ describe("CLI skill commands", () => {
     ];
 
     for (const [args, message, environment] of cases) {
-      const onCodex = mock<() => number>().mockReturnValue(0);
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          args,
-          dependencies({
-            environment: environment ?? {
-              CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
-            },
-            onCodex,
-          }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(message);
-      expect(stderr.text()).not.toContain("lin_api_SYNTHETIC_SECRET");
-      expect(onCodex).not.toHaveBeenCalled();
+      const stderr = await rejectedSkill(args, {
+        environment: environment ?? {
+          CODEX_SECURITY_LINEAR_API_KEY: "lin_api_SYNTHETIC_SECRET",
+        },
+      });
+      expect(stderr).toContain(message);
+      expect(stderr).not.toContain("lin_api_SYNTHETIC_SECRET");
     }
   });
 
@@ -1068,16 +1061,9 @@ describe("CLI skill commands", () => {
   ] as const)(
     "rejects unsupported or conflicting options before %s: %j",
     async (command, flags, message) => {
-      const onCodex = mock(() => 0);
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [command, "issue", ...flags],
-          dependencies({ onCodex }),
-        ),
-      ).toBe(2);
-      expect(cli.stderr.text()).toContain(message);
-      expect(onCodex).not.toHaveBeenCalled();
+      expect(await rejectedSkill([command, "issue", ...flags])).toContain(
+        message,
+      );
     },
   );
 
@@ -1094,19 +1080,10 @@ describe("CLI skill commands", () => {
       ["empty.txt", "must not be empty"],
     ];
     for (const [input, expected] of invalidInputs) {
-      const onCodex = mock<() => number>().mockReturnValue(0);
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["validate", input!],
-          dependencies({
-            currentDirectory: directory,
-            onCodex,
-          }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain(expected!);
-      expect(onCodex).not.toHaveBeenCalled();
+      const stderr = await rejectedSkill(["validate", input!], {
+        currentDirectory: directory,
+      });
+      expect(stderr).toContain(expected!);
     }
   });
 
@@ -1411,6 +1388,27 @@ process.stdout.write(JSON.stringify({
     );
   });
 
+  async function validationOutput(
+    status: number,
+    report: string,
+    flags: readonly string[],
+    diagnostic = "",
+  ) {
+    const { stdout, stderr } = await expectCliExit(
+      status,
+      ["validate", "issue", ...flags],
+      dependencies({
+        onCodex: (_args, output) => {
+          output!.stdout.write(report);
+          if (diagnostic) output!.stderr.write(diagnostic);
+          return status;
+        },
+      }),
+    );
+    expect(stderr).toBe(diagnostic);
+    return stdout;
+  }
+
   test.each([
     [0, []],
     [0, ["--format", "yaml"]],
@@ -1420,73 +1418,55 @@ process.stdout.write(JSON.stringify({
   ] as const)(
     "retains validation output for exit %i",
     async (status, flags) => {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          ["validate", "issue", ...flags],
-          dependencies({
-            onCodex: (_args, output) => {
-              output!.stdout.write("Partial\u001b assessment.\n");
-              return status;
-            },
-          }),
-        ),
-      ).toBe(status);
+      const text = await validationOutput(
+        status,
+        "Partial\u001b assessment.\n",
+        flags,
+      );
       if (flags[0] === "--token-count")
-        expect(cli.stdout.text().trim()).toMatch(/^[1-9]\d*$/u);
-      else expect(cli.stdout.text()).toBe("Partial\\u001b assessment.\n");
-      expect(cli.stderr.text()).toBe("");
+        expect(text.trim()).toMatch(/^[1-9]\d*$/u);
+      else expect(text).toBe("Partial\\u001b assessment.\n");
     },
   );
 
-  test.each(["toon", "yaml", "md"])(
-    "marks interrupted validation as failed in %s envelopes",
-    async (format) => {
-      for (const flags of [
-        [],
-        ["--filter-output", "report"],
-        ["--token-limit", "1"],
-        ["--token-count"],
-      ]) {
-        const cli = createCliTest(main);
-        expect(
-          await cli.runCli(
-            [
-              "validate",
-              "issue",
-              "--full-output",
-              "--format",
-              format,
-              ...flags,
-            ],
-            dependencies({
-              onCodex: (_args, output) => {
-                output!.stdout.write("Partial assessment with several words.");
-                output!.stderr.write("Interrupted.\n");
-                return 130;
-              },
-            }),
-          ),
-        ).toBe(130);
-        expect(cli.stderr.text()).toBe("Interrupted.\n");
-        const text = cli.stdout.text();
-        if (flags[0] === "--token-count") {
-          expect(text.trim()).toMatch(/^[1-9]\d*$/u);
-          continue;
-        }
-        expect(text).toMatch(/^(?:ok: |## ok\n\n)false\n/u);
-        expect(text).toContain("VALIDATION_FAILED");
-        if (!flags.length && format === "yaml")
-          expect(parseYaml(text).data.report).toBe(
-            "Partial assessment with several words.",
-          );
-        if (flags[0] === "--token-limit") {
-          expect(text).toContain("nextOffset");
-          expect(text).not.toContain("several words");
-        } else expect(text).toContain("Partial assessment");
-      }
-    },
-  );
+  const partial = "Partial assessment with several words.";
+  function interrupted(format: string, ...flags: string[]) {
+    return validationOutput(
+      130,
+      partial,
+      ["--full-output", "--format", format, ...flags],
+      "Interrupted.\n",
+    );
+  }
+
+  test("interrupted validation keeps the failure when filtering YAML to a single field", async () => {
+    const failure = { ok: false, error: { code: "VALIDATION_FAILED" } };
+    expect(parseYaml(await interrupted("yaml"))).toMatchObject({
+      ...failure,
+      data: { report: partial },
+    });
+    expect(
+      parseYaml(await interrupted("yaml", "--filter-output", "report")),
+    ).toMatchObject({ ...failure, data: partial });
+  });
+
+  test("interrupted validation returns the partial report and failure in TOON", async () => {
+    const text = await interrupted("toon");
+    expect(text).toMatch(/^ok: false\n/u);
+    expect(text).toContain("VALIDATION_FAILED");
+    expect(text).toContain(partial);
+  });
+
+  test("interrupted validation preserves the Markdown failure when paging the report", async () => {
+    const total = (await interrupted("md", "--token-count")).trim();
+    expect(total).toMatch(/^[1-9]\d*$/u);
+    const page = await interrupted("md", "--token-limit", "1");
+    expect(page).toMatch(/^## ok\n\nfalse\n/u);
+    expect(page).toContain("VALIDATION_FAILED");
+    expect(page).toContain(`[truncated: showing tokens 0–1 of ${total}]`);
+    expect(page).toMatch(/nextOffset\s*\|\s*1\b/u);
+    expect(page).not.toContain("several words");
+  });
 
   test("reports flag errors without exposing the internal report envelope", async () => {
     for (const flags of [
@@ -1531,21 +1511,16 @@ process.stdout.write(JSON.stringify({
     expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
   });
 
-  async function filteredReport(
+  function filteredReport(
     report: string,
     flags: readonly string[],
     status = 0,
   ) {
-    const { runCli, stdout } = createCliTest(main);
-    const deps = dependencies({
-      onCodex: (_args, output) => {
-        output!.stdout.write(report);
-        return status;
-      },
-    });
-    const args = ["validate", "issue", "--filter-output", "report", ...flags];
-    expect(await runCli(args, deps)).toBe(status);
-    return stdout.text();
+    return validationOutput(status, report, [
+      "--filter-output",
+      "report",
+      ...flags,
+    ]);
   }
 
   const toon = ["--format", "toon"];

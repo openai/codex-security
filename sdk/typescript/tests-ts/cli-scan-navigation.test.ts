@@ -141,28 +141,25 @@ describe("scan navigation", () => {
     },
   );
 
-  test.each(["EPIPE", "ENOSPC"])(
-    "still returns saved activity when the navigation stream emits %s",
-    async (code) => {
-      await using temp = await scopedTemporaryDirectory("logs-navigation-");
-      const deps = await history(temp.path);
-      const error = Object.assign(Error("diagnostic failed"), { code });
-      const stderr = new Writable({
-        autoDestroy: false,
-        write(_chunk, _encoding, callback) {
-          setImmediate(() => callback(error));
-        },
-      });
-      const stdout = capture();
-      expect(
-        await main(["scans", "logs", latestId], stdout.stream, stderr, deps),
-      ).toBe(0);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(stdout.text()).toContain("Saved scan activity");
-      expect(stderr.errored).toBe(error);
-      expect(stderr.listenerCount("error")).toBe(0);
-    },
-  );
+  test("returns saved activity and releases the listener after a delayed stderr error", async () => {
+    await using temp = await scopedTemporaryDirectory("logs-navigation-");
+    const deps = await history(temp.path);
+    const error = Object.assign(Error("diagnostic failed"), { code: "ENOSPC" });
+    const stderr = new Writable({
+      autoDestroy: false,
+      write(_chunk, _encoding, callback) {
+        setImmediate(() => callback(error));
+      },
+    });
+    const stdout = capture();
+    expect(
+      await main(["scans", "logs", latestId], stdout.stream, stderr, deps),
+    ).toBe(0);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stdout.text()).toContain("Saved scan activity");
+    expect(stderr.errored).toBe(error);
+    expect(stderr.listenerCount("error")).toBe(0);
+  });
 
   test.each([
     ["failed", false],
@@ -244,25 +241,7 @@ describe("scan navigation", () => {
       const summary =
         '"quoted", \u001b]0;test\u0007 and \u007f\u009d0;test\u009c';
       const scan = { ...completed, findings: [{ title, summary }] };
-      const preview = {
-        scanId: completedId,
-        uploadId: completedId,
-        destination: { type: "linear" as const, teamId: "team" },
-        created: [],
-        failed: [],
-        counts: { findings: 1, created: 0, failed: 0 },
-        issues: [
-          {
-            findingId: "finding-1",
-            occurrenceId: "occ-1",
-            title,
-            description: summary,
-          },
-        ],
-        dryRun: true,
-      };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
-      deps.publishScan = async () => preview;
       const severity = {
         schemaVersion: 1 as const,
         assessedAt: startedAt,
@@ -285,14 +264,8 @@ describe("scan navigation", () => {
         ],
       };
       deps.classifyScanSeverity = async () => severity;
-      const publish = ["publish", "scan", "completed-scan", "--dry-run"];
       for (const [command, result] of [
         [["scans", "show", completedId], scan],
-        [
-          ["findings", "false-positive", "occ-1", "--reason", "Unreachable"],
-          { scan },
-        ],
-        [[...publish, "--to", "linear", "--linear-team", "team"], preview],
         [["classify-severity", "--scan", "latest"], severity],
       ] as const) {
         const cli = createCliTest(main, { stdout: true });

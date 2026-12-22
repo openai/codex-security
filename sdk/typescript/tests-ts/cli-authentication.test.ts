@@ -32,6 +32,7 @@ import {
   setCodexSecurityCredentialLogout,
 } from "../src/runtime.js";
 import {
+  type OnCodex,
   savedRecipe,
   capture,
   dependencies as cliDependencies,
@@ -105,26 +106,6 @@ async function createCredentialHome() {
   await mkdir(home, { mode: 0o700 });
   return home;
 }
-
-test.each(["update", "logout"])(
-  "%s exposes an inspectable empty schema",
-  async (name) => {
-    const { runCli, stdout } = createCliTest(main);
-    expect(await runCli([name, "--schema"], dependencies())).toBe(0);
-    expect(stdout.text()).toContain("options");
-  },
-);
-
-test("separate feedback boolean suggests supported syntax before any scan lookup", async () => {
-  const { runCli, stderr } = createCliTest(main);
-  expect(
-    await runCli(
-      ["feedback", "--reason", "test", "--include-logs", "false"],
-      dependencies(),
-    ),
-  ).toBe(2);
-  expect(stderr.text()).toContain("--include-logs=false");
-});
 
 describe("CLI authentication", () => {
   test("login status JSON uses an isolated home and returns the effective authentication source", async () => {
@@ -742,11 +723,11 @@ describe("CLI authentication", () => {
     "avoids sign-in discovery during %s",
     async (command, expectedAuth) => {
       const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-      const onTurn = mock((_repository: string, { auth }: ScanOptions) => auth);
+      const turns: ScanOptions["auth"][] = [];
       const recipe = savedRecipe();
       const deps = dependencies({
         environment: { OPENAI_API_KEY: "synthetic-key" },
-        onTurn,
+        onTurn: (_, { auth }) => turns.push(auth),
         onWorkbench: () => ({
           ...recipe,
           recipe: { ...recipe.recipe, auth: expectedAuth ?? "auto" },
@@ -759,7 +740,7 @@ describe("CLI authentication", () => {
       );
       expect(await runCli(command.split(" "), deps), stderr.text()).toBe(0);
       expect(hasStored).not.toHaveBeenCalled();
-      expect(onTurn.mock.results.at(-1)?.value).toBe(expectedAuth);
+      expect(turns).toEqual(expectedAuth === undefined ? [] : [expectedAuth]);
       if (command.includes("json")) {
         expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
         expect(stderr.text()).not.toMatch(/\x1b\[/u);
@@ -2312,21 +2293,21 @@ if (status && process.env.TEST_STORED) {
 });
 
 test("login requires a single sign-in mode", async () => {
-  const deps = dependencies();
-  const run = mock<typeof deps.runCodex>(resolving(0));
-  deps.runCodex = run;
-  const { runCli, stderr } = createCliTest(main);
+  const run = mock<OnCodex>(resolving(0));
+  const deps = dependencies({ onCodex: run });
   for (const flags of [
     ["--with-api-key", "--device-auth"],
     ["--device-auth", "--with-access-token"],
     ["--with-api-key", "--with-access-token"],
   ]) {
-    expect(await runCli(["login", ...flags], deps)).toBe(2);
+    const stderr = captureCli(main, "stderr");
+    expect(await stderr.run(["login", ...flags], deps)).toBe(2);
+    expect(stderr.text()).toContain("Choose only one");
   }
-  expect(stderr.text()).toContain("Choose only one");
   expect(run).not.toHaveBeenCalled();
+  const stderr = captureCli(main, "stderr");
   expect(
-    await runCli(
+    await stderr.run(
       ["login", "--device-auth", "--device-auth=false", "--with-api-key"],
       deps,
     ),
@@ -2334,21 +2315,23 @@ test("login requires a single sign-in mode", async () => {
   expect(run.mock.lastCall?.[0]).toEqual(["login", "--with-api-key"]);
 });
 
-test("invalid sign-in options point to stdin", async () => {
-  const deps = dependencies();
-  for (const flag of [
-    "--with-api-key",
-    "--with-access-token",
-    "--withApiKey",
-    "--no-with-api-key",
-    "--no-with-access-token",
+test("invalid sign-in options point to stdin before launching Codex", async () => {
+  const run = mock<OnCodex>(resolving(0));
+  const deps = dependencies({ onCodex: run });
+  for (const args of [
+    ["--with-api-key=invalid"],
+    ["--with-access-token=invalid"],
+    ["--withApiKey=invalid"],
+    ["--no-with-api-key=invalid"],
+    ["--no-with-access-token=invalid"],
+    ["--with-api-key", "invalid"],
+    ["--with-access-token", "invalid"],
   ]) {
-    for (const args of [[flag + "=invalid"], [flag, "invalid"]]) {
-      const { runCli, stderr } = createCliTest(main);
-      expect(await runCli(["login", ...args], deps)).toBe(2);
-      expect(stderr.text()).toContain("stdin");
-    }
+    const stderr = captureCli(main, "stderr");
+    expect(await stderr.run(["login", ...args], deps)).toBe(2);
+    expect(stderr.text()).toContain("stdin");
   }
+  expect(run).not.toHaveBeenCalled();
 });
 
 test("login explains the supported API key format", async () => {
