@@ -34,36 +34,32 @@ export function startDeepScanEngine(options: {
 }) {
   const { run, runWorkbench, pluginRoot, threadId, handoffClaimToken } =
     options;
-  const workersWithSettings = ({
-    model,
-    reasoningEffort,
-  }: Pick<DeepScanRunState, "model" | "reasoningEffort">) => ({
-    modelSettings: { model, reasoningEffort },
-    executor: new CodexSdkWorkerExecutor({
-      model,
-      reasoningEffort,
-      serviceTier: run.serviceTier,
-      deepScanConfig: run.config,
-      parentSandbox: options.parentSandbox,
-      parentTurn: options.parentTurn,
-      artifactContext: {
-        pluginRoot,
-        repoRoot: run.targetPath,
-        scanId: run.scanId,
-        scope: run.scope,
-        includePaths: run.includePaths,
-        excludePaths: run.excludePaths,
-        filePaths: run.filePaths,
-      },
-    }),
-  });
   return startOrJoinDeepScanCoordinator({
     run,
     registry: options.registry,
     options: {
       store: options.store,
-      ...workersWithSettings(options),
-      workersWithSavedSettings: workersWithSettings,
+      modelSettings: {
+        model: options.model,
+        reasoningEffort: options.reasoningEffort,
+      },
+      executor: (settings) =>
+        new CodexSdkWorkerExecutor({
+          ...settings,
+          serviceTier: run.serviceTier,
+          deepScanConfig: run.config,
+          parentSandbox: options.parentSandbox,
+          parentTurn: options.parentTurn,
+          artifactContext: {
+            pluginRoot,
+            repoRoot: run.targetPath,
+            scanId: run.scanId,
+            scope: run.scope,
+            includePaths: run.includePaths,
+            excludePaths: run.excludePaths,
+            filePaths: run.filePaths,
+          },
+        }),
       pluginRoot,
       log: options.log,
       onStart: options.onStart,

@@ -1632,16 +1632,22 @@ for (const quotaFirst of [true, false]) {
 
 for (const mode of [
   "quota",
-  "sdk-quota",
   "deadline",
   "expired-quota",
-] as const) {
+  "sdk-quota",
+  "billing",
+] as const)
   test(`${mode} during comparison preserves accepted reviews`, async (t) => {
     const { fixture, store } = await coordinatorFixture(
       twoRunConfig({ workers: 2 }),
     );
     const { drafts, onComplete } = captureDrafts();
     const expired = mode === "expired-quota";
+    const fatal = mode === "sdk-quota" || mode === "billing";
+    const message =
+      mode === "billing"
+        ? "Quota exceeded. Check your plan and billing details."
+        : usageLimit;
     if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
     let comparisons = 0;
     store.run.sdkOwnsCompletion = mode === "sdk-quota";
@@ -1651,7 +1657,7 @@ for (const mode of [
       async compareFindings(_prompt, _cwd, signal) {
         comparisons++;
         if (expired || (mode !== "deadline" && comparisons === 1))
-          throw codexWorkerTurnError(usageLimit);
+          throw codexWorkerTurnError(message);
         if (mode === "deadline") t.mock.timers.tick(500);
         signal.throwIfAborted();
         return JSON.stringify({
@@ -1694,15 +1700,12 @@ for (const mode of [
     assert.equal(store.iterations[0].workerIds.length, 2);
     assert.equal(
       terminal?.status,
-      mode === "sdk-quota" ? "failed" : "succeeded",
+      fatal ? "failed" : "succeeded",
       terminal?.error,
     );
     const checkpoint = await readJson(store.iterations[0].resultPath);
-    assert.equal(
-      checkpoint.findings.length,
-      mode === "sdk-quota" || expired ? 2 : 1,
-    );
-    if (mode === "sdk-quota") assert.match(terminal.error ?? "", /usage limit/);
+    assert.equal(checkpoint.findings.length, fatal || expired ? 2 : 1);
+    if (fatal) assert.equal(terminal.error, message);
     if (expired) {
       assert.equal(terminal.terminalReason, "capped");
       assert.equal(drafts[0].findings.length, 2);
@@ -1712,7 +1715,6 @@ for (const mode of [
       );
     }
   });
-}
 
 for (const confirmation of ["none", "retry", "cleanup"]) {
   test(`a pause retry must confirm the durable state (${confirmation})`, async () => {

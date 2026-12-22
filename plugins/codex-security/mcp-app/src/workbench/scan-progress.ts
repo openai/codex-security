@@ -4,7 +4,7 @@ import {
   requireClaim,
   requireUuid,
 } from "./scan-owner";
-import { pausedProgress, canPause } from "./quota-state";
+import { pausedProgress, pausedGeneration } from "./quota-state";
 import { sqliteBusy } from "../sqlite";
 import { reviewedFileCount } from "./scan-summary";
 import { tableColumns } from "./sqlite-rows";
@@ -53,7 +53,7 @@ const progressSnapshot = (
   fileCount: string,
 ) => `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
        coalesce(run.updated_at, '') AS review_updated_at,
-       CASE WHEN ${canPause} AND run.status='interrupted' THEN run.coordinator_generation END AS pause,
+       ${pausedGeneration} AS pause,
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),

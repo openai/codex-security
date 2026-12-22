@@ -417,18 +417,12 @@ export function failDeepScan(
     scan.running &&
     scan.snapshot &&
     (state.status === "running" || state.status === "interrupted") &&
-    !(
-      permanent ||
-      manifestPath ||
-      state.manifestPath ||
-      request.stagedManifestPath
-    );
+    !permanent &&
+    !manifestPath &&
+    !state.manifestPath &&
+    !request.stagedManifestPath;
   const status =
-    request.deepStatus === "usage_limit"
-      ? pause
-        ? "interrupted"
-        : "failed"
-      : request.deepStatus;
+    pause || request.deepStatus === "interrupted" ? "interrupted" : "failed";
   if (
     state.status === "failed" ||
     state.status === "interrupted" ||

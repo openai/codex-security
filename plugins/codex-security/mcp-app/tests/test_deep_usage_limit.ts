@@ -18,7 +18,16 @@ import {
 const { deepScanCommand } = await importPluginSource(
   "src/workbench/deep-state.ts",
 );
-const gitTest = { skip: !existsSync(gitPath) };
+function gitTest(
+  name: string,
+  body: (
+    fixture: Awaited<ReturnType<typeof createRepositoryHistory>>,
+  ) => Promise<void>,
+) {
+  test(name, { skip: !existsSync(gitPath) }, async (t) =>
+    body(await createRepositoryHistory(t)),
+  );
+}
 const quota = "You’ve hit your usage limit. Try again later.";
 const policy = "The input was rejected by the content policy.";
 
@@ -232,11 +241,9 @@ test("SDK-owned scans remain terminal on quota exhaustion", async (t) => {
   assert.equal(final.resumeAvailable, undefined);
 });
 
-test(
+gitTest(
   "terminal recovery finds the matching inventory behind a newer result",
-  gitTest,
-  async (t) => {
-    const f = await createRepositoryHistory(t);
+  async (f) => {
     const path = join(f.targetPath, "fixture.py");
     f.git("update-index", "--assume-unchanged", "fixture.py");
     const start = () =>
@@ -273,11 +280,9 @@ test(
 );
 
 for (const flag of ["assume-unchanged", "skip-worktree"]) {
-  test(
+  gitTest(
     "quota resume verifies raw bytes hidden by git " + flag,
-    gitTest,
-    async (t) => {
-      const f = await createRepositoryHistory(t);
+    async (f) => {
       const path = join(f.targetPath, "fixture.py");
       const original = await readFile(path);
       f.git("update-index", "--" + flag, "fixture.py");
@@ -298,42 +303,34 @@ for (const flag of ["assume-unchanged", "skip-worktree"]) {
   );
 }
 
-test(
-  "resume and takeover verify the saved checkout volume",
-  gitTest,
-  async (t) => {
-    const { db, pause, start, claim, expire } = await launch(
-      await createRepositoryHistory(t),
-    );
-    const { target_volume_uuid: volume } = db
-      .prepare("SELECT target_volume_uuid FROM scans")
-      .get()!;
-    const setVolume = db.prepare("UPDATE scans SET target_volume_uuid=?");
-    const other = "0".repeat(32);
-    const replaced = /no longer matches|original checkout .* replaced/;
-    await pause();
-    setVolume.run(other);
-    await assert.rejects(start(2), replaced);
-    setVolume.run(volume);
-    // APFS remounts can change the device number without changing the volume.
-    if (volume) db.exec("UPDATE scans SET target_device=target_device+1");
-    const resumed = await start(2);
-    assert.equal(resumed.coordinatorDisposition, "adopted");
-    expire();
-    setVolume.run(other);
-    await assert.rejects(claim(), replaced);
-    setVolume.run(volume);
-    const adopted = await claim();
-    assert.equal(adopted.coordinatorDisposition, "adopted");
-    assert.equal(adopted.workbenchDatabasePath, db.location());
-  },
-);
+gitTest("resume and takeover verify the saved checkout volume", async (f) => {
+  const { db, pause, start, claim, expire } = await launch(f);
+  const { target_volume_uuid: volume } = db
+    .prepare("SELECT target_volume_uuid FROM scans")
+    .get()!;
+  const setVolume = db.prepare("UPDATE scans SET target_volume_uuid=?");
+  const other = "0".repeat(32);
+  const replaced = /no longer matches|original checkout .* replaced/;
+  await pause();
+  setVolume.run(other);
+  await assert.rejects(start(2), replaced);
+  setVolume.run(volume);
+  // APFS remounts can change the device number without changing the volume.
+  if (volume) db.exec("UPDATE scans SET target_device=target_device+1");
+  const resumed = await start(2);
+  assert.equal(resumed.coordinatorDisposition, "adopted");
+  expire();
+  setVolume.run(other);
+  await assert.rejects(claim(), replaced);
+  setVolume.run(volume);
+  const adopted = await claim();
+  assert.equal(adopted.coordinatorDisposition, "adopted");
+  assert.equal(adopted.workbenchDatabasePath, db.location());
+});
 
-test(
+gitTest(
   "an observer cannot take over a resumed scan after its Git directory is replaced",
-  gitTest,
-  async (t) => {
-    const f = await createRepositoryHistory(t);
+  async (f) => {
     const { pause, start, claim, expire } = await launch(f);
     await pause();
     await start(2);
@@ -348,11 +345,9 @@ test(
   },
 );
 
-test(
+gitTest(
   "a Git launch without a readable inventory cannot offer a quota resume",
-  gitTest,
-  async (t) => {
-    const f = await createRepositoryHistory(t);
+  async (f) => {
     const { db, pause, dispatch } = await launch(f);
     db.exec("UPDATE scans SET source_scopes_json='{}'");
     const worker = await dispatch("limited");
@@ -368,37 +363,30 @@ test(
   },
 );
 
-test(
-  "a clean filter cannot hide changes from quota resume",
-  gitTest,
-  async (t) => {
-    const f = await createRepositoryHistory(t);
-    const path = join(f.targetPath, "fixture.py");
-    const { pause, start, db } = await launch(f);
-    await pause();
-    const original = await readFile(path);
-    await writePrivateFile(
-      join(f.targetPath, ".git/info/attributes"),
-      "fixture.py filter=fixture\n",
-    );
-    f.git("config", "filter.fixture.clean", "git show HEAD:fixture.py");
-    await writeFile(path, "hidden");
-    f.git("diff", "--exit-code");
-    await assert.rejects(start(2), /contents changed/);
-    f.git("config", "--unset", "filter.fixture.clean");
-    await rm(join(f.targetPath, ".git/info/attributes"));
-    await writeFile(path, original);
-    db.exec("UPDATE scans SET source_scopes_json='{}'");
-    await assert.rejects(start(2), /Cancel the paused scan/);
-  },
-);
+gitTest("a clean filter cannot hide changes from quota resume", async (f) => {
+  const path = join(f.targetPath, "fixture.py");
+  const { pause, start, db } = await launch(f);
+  await pause();
+  const original = await readFile(path);
+  await writePrivateFile(
+    join(f.targetPath, ".git/info/attributes"),
+    "fixture.py filter=fixture\n",
+  );
+  f.git("config", "filter.fixture.clean", "git show HEAD:fixture.py");
+  await writeFile(path, "hidden");
+  f.git("diff", "--exit-code");
+  await assert.rejects(start(2), /contents changed/);
+  f.git("config", "--unset", "filter.fixture.clean");
+  await rm(join(f.targetPath, ".git/info/attributes"));
+  await writeFile(path, original);
+  db.exec("UPDATE scans SET source_scopes_json='{}'");
+  await assert.rejects(start(2), /Cancel the paused scan/);
+});
 
 for (const args of [["--cone"], ["--no-cone", "/fixture.py"]]) {
-  test(
+  gitTest(
     "quota resume preserves sparse checkout and index with " + args[0],
-    gitTest,
-    async (t) => {
-      const f = await createRepositoryHistory(t);
+    async (f) => {
       const path = join(f.targetPath, "nested", "omitted.txt");
       await writePrivateFile(path, "omitted");
       f.git("add", ".");
@@ -415,11 +403,9 @@ for (const args of [["--cone"], ["--no-cone", "/fixture.py"]]) {
   );
 }
 
-test(
+gitTest(
   "quota resume verifies raw bytes inside a tracked submodule",
-  gitTest,
-  async (t) => {
-    const f = await createRepositoryHistory(t);
+  async (f) => {
     const child = join(f.targetPath, "child");
     const file = join(child, "file.txt");
     await writePrivateFile(file, "original");

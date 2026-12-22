@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { checkoutSnapshot } from "./registration-target";
+import { checkoutFailure, savedVolume } from "./scan-target";
 import { optionalText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -41,7 +44,7 @@ export const deepSettings = z.strictObject({
   maxTimeHours: z.number().positive().max(96),
 });
 
-export function registeredCheckout(
+function registeredCheckout(
   db: DatabaseSync,
   decode: TextDecoder,
   scanId: string,
@@ -207,4 +210,52 @@ export function insertDeepRun(
     request.serviceTier ?? null,
     projectPath,
   );
+}
+
+// Hold the completion lock, but release the SQLite writer while hashing.
+// Both explicit resume and takeover must use the original checkout.
+export async function verifyRecoveryCheckout(
+  db: DatabaseSync,
+  scanId: string,
+  decode: TextDecoder,
+  takeover: boolean,
+) {
+  const query = db.prepare(`SELECT target_path, target_revision AS revision,
+      target_snapshot_digest AS snapshot,target_inode AS inode,target_device AS device,
+      target_volume_uuid AS uuid,scan_dir,repository_generation,
+      json_extract(source_scopes_json,'$.deepScanGitInventory') AS inventory
+    FROM scans WHERE id=?`);
+  query.setReadBigInts(true);
+  const scan = query.get(scanId)!;
+  const path = String(scan.target_path);
+  const { revision, snapshot, inode, device, uuid, inventory } = scan;
+  const volume = savedVolume(db, path, uuid, revision);
+  function verifyDirectory() {
+    // Explicit resumes already validate registration in beginRegistered.
+    if (takeover) registeredCheckout(db, decode, scanId);
+    if (checkoutFailure(path, inode, device, volume, true) !== null)
+      throw new Error(
+        "Cannot resume: the original checkout is missing or was replaced.",
+      );
+  }
+  verifyDirectory();
+  const checkout = checkoutSnapshot(inspectTarget(path, db));
+  // Clean filters can hide edits or modify other files. Check raw bytes last.
+  if (
+    !checkout ||
+    checkout.revision !== revision ||
+    !snapshot ||
+    (await checkout.digest(String(snapshot))) !== snapshot ||
+    (checkout.root &&
+      (!inventory || (await checkout.inventory()) !== inventory)) ||
+    !checkout.current()
+  )
+    throw new Error(
+      "Cannot resume: the original checkout revision or contents changed. Restore the checkout or cancel the scan.",
+    );
+  return () => {
+    verifyDirectory();
+    if (!isDeepStrictEqual(query.get(scanId), scan))
+      throw new Error("The saved scan changed. Rejoin before resuming.");
+  };
 }

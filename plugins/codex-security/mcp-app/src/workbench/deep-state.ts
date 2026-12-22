@@ -1,5 +1,4 @@
-import { verifyRecoveryCheckout } from "./deep-quota";
-import { canPause } from "./quota-state";
+import { pausedGeneration } from "./quota-state";
 import { concurrentConfirmation } from "./deep-admission";
 import { instructionDigest } from "./instruction-digest";
 import { requireClaim } from "./scan-owner";
@@ -34,7 +33,7 @@ import {
 } from "./deep-manifest";
 import { deadlineReached, finish, finishDeepScan } from "./deep-finish";
 import { launch, launchDeepScan } from "./deep-launch";
-import { begin, beginRegistered, registeredCheckout } from "./deep-begin";
+import { begin, beginRegistered, verifyRecoveryCheckout } from "./deep-begin";
 import {
   iteration,
   recordIteration,
@@ -109,9 +108,10 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
          'stopAfterConsecutiveErrors', stop_after_consecutive_errors, 'maxDiscoveryRuns', max_discovery_runs)
     ) AS BLOB) AS state,
     max_time_hours, cancel_requested, canonical_inventory_path,
+    CASE WHEN status='interrupted' THEN (SELECT ${pausedGeneration} FROM scans WHERE scans.id=run.scan_id) END AS pause,
     CAST(discovery_user_context_json AS BLOB) AS context,
     CAST(error_message AS BLOB) AS original, CAST(publication_error_message AS BLOB) AS publication
-    FROM deep_scan_runs WHERE scan_id = ?
+    FROM deep_scan_runs run WHERE scan_id = ?
   `,
     )
     .get(scanId);
@@ -139,10 +139,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
-      ...(state.status === "interrupted" &&
-      db.prepare(`SELECT 1 FROM scans WHERE id=? AND ${canPause}`).get(scanId)
-        ? { resumeAvailable: true }
-        : {}),
+      ...(row.pause ? { resumeAvailable: true } : {}),
       config: { ...state.config, maxTimeHours: row.max_time_hours as number },
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
@@ -463,9 +460,8 @@ export async function deepScanCommand(
           verifyCheckout = await verifyRecoveryCheckout(
             db,
             scanId,
-            command === "claim-deep-scan-coordinator"
-              ? () => registeredCheckout(db, decode, scanId)
-              : undefined,
+            decode,
+            command === "claim-deep-scan-coordinator",
           );
           result = execute();
         }
