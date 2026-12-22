@@ -41,6 +41,10 @@ export const failure = publicationFailure.extend({
     .default("failed"),
 });
 
+export function terminalFailureStatus({ deepStatus }: z.infer<typeof failure>) {
+  return deepStatus === "usage_limit" ? "failed" : deepStatus;
+}
+
 export function requireOrchestrator(caller: string, owner: string | null) {
   if (caller !== owner)
     throw new Error(
@@ -418,8 +422,7 @@ export function failDeepScan(
     !manifestPath &&
     !state.manifestPath &&
     !request.stagedManifestPath;
-  const status: "interrupted" | "failed" =
-    pause || request.deepStatus === "interrupted" ? "interrupted" : "failed";
+  const status = pause ? "interrupted" : terminalFailureStatus(request);
   if (
     state.status === "failed" ||
     state.status === "interrupted" ||

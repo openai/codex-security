@@ -21,6 +21,7 @@ import {
   failDeepScan,
   failure,
   publicationFailure,
+  terminalFailureStatus,
   deepClaimError,
   requireOrchestrator,
   requireGeneration,
@@ -476,15 +477,16 @@ export async function deepScanCommand(
         // keeps that row authoritative for both success and failure.
         if (promotion) {
           const status =
-            "deepStatus" in request ? request.deepStatus : "succeeded";
+            "deepStatus" in request
+              ? terminalFailureStatus(request)
+              : "succeeded";
           const committed = db
             .prepare(
               "SELECT 1 FROM deep_scan_runs WHERE scan_id=? AND status=? AND manifest_path=?",
             )
             .get(
               scanId,
-              // A usage limit with a staged manifest is terminal.
-              status === "usage_limit" ? "failed" : status,
+              status,
               "manifestPath" in request ? (request.manifestPath ?? null) : null,
             );
           promotion(Boolean(committed));
