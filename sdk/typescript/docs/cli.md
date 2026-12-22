@@ -1546,6 +1546,9 @@ ignores directory symlinks.
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
 | Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
 
+Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
+(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`.
+
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The
 reviewer checks how the application uses the affected code before reporting a finding.
