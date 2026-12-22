@@ -75,11 +75,33 @@ export interface InventoryOptions {
   excludePaths?: readonly string[];
 }
 
-function excluded(path: string, exclusions: readonly string[]): boolean {
-  const name = path.replace(/^\.\//u, "").replace(/\/$/u, "");
-  return exclusions.some(
-    (scope) => scope === "." || name === scope || name.startsWith(`${scope}/`),
-  );
+function exclusionMatcher(exclusions: readonly string[], repo?: string) {
+  if (!exclusions.length) return () => false;
+  if (exclusions.includes(".")) return () => true;
+  const matches = new Map(exclusions.map((scope) => [scope, true]));
+  const spellings = Map.groupBy(exclusions, (scope) => scope.toLowerCase());
+  return (path: string): boolean => {
+    let prefix = path.replace(/^\.\//u, "").replace(/\/$/u, "");
+    while (prefix) {
+      let match = matches.get(prefix);
+      // A case variant may be a distinct directory. Check identity once per
+      // spelling in a live checkout; Git revision paths must stay literal.
+      if (match === undefined && repo) {
+        const variants = spellings.get(prefix.toLowerCase());
+        if (variants) {
+          match = variants.some((scope) =>
+            sameFile(append(repo, scope), append(repo, prefix)),
+          );
+          matches.set(prefix, match);
+        }
+      }
+      if (match) return true;
+      const slash = prefix.lastIndexOf("/");
+      if (slash < 0) break;
+      prefix = prefix.slice(0, slash);
+    }
+    return false;
+  };
 }
 
 function scanExclusions(): string[] {
@@ -152,14 +174,12 @@ function listFiles(repo: string, scope: string, mode: "scoped" | "inventory") {
 async function scopeCandidates(
   repo: string,
   scope: string,
-  exclusions: readonly string[],
+  excluded?: (path: string) => boolean,
 ): Promise<string[]> {
   if (regular(scope)) return [scope];
   const indexed = await directoryPaths(
     scope,
-    exclusions.length
-      ? (path) => excluded(inside(repo, path), exclusions)
-      : undefined,
+    excluded && ((path) => excluded(inside(repo, path))),
   );
   if (indexed !== undefined) return indexed;
   let result;
@@ -271,6 +291,7 @@ export async function generateInventory(
   const diff =
     command === "make-diff-rank-input" ||
     (inventory && options.base !== undefined);
+  const excluded = exclusionMatcher(exclusions, diff ? undefined : repo);
   const scope = options.scope ?? ".";
   const resolveInventoryScope = () => {
     if (!scope || scope.includes("\0"))
@@ -325,13 +346,9 @@ export async function generateInventory(
       if (isSourceMetadata(path)) return;
       if (exclusions.length && !direct) {
         const suffix = relative(root, resolve(repo, path));
-        if (
-          roots.some((dir) =>
-            excluded(inside(repo, resolve(dir, suffix)), exclusions),
-          )
-        )
+        if (roots.some((dir) => excluded(inside(repo, resolve(dir, suffix)))))
           return;
-      } else if (excluded(path, exclusions)) return;
+      } else if (excluded(path)) return;
       if (/[\r\n]/u.test(path))
         throw new Error(
           "Repository contains a path that cannot fit in the file inventory",
@@ -379,9 +396,7 @@ export async function generateInventory(
         throw error;
       },
     );
-    const selectedChanges = changes.filter(
-      ([path]) => !excluded(path, exclusions),
-    );
+    const selectedChanges = changes.filter(([path]) => !excluded(path));
     const refs = selectedChanges.filter(
       ([, status]) => mode === "revisions" || status === "D",
     );
@@ -438,7 +453,11 @@ export async function generateInventory(
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));
     for (const selected of resolved) {
-      for (const path of await scopeCandidates(repo, selected, exclusions)) {
+      for (const path of await scopeCandidates(
+        repo,
+        selected,
+        exclusions.length ? excluded : undefined,
+      )) {
         let name: string;
         try {
           if (!regular(path)) continue;
@@ -447,7 +466,7 @@ export async function generateInventory(
           continue;
         }
         if (isSourceMetadata(name)) continue;
-        if (excluded(name, exclusions)) continue;
+        if (excluded(name)) continue;
         rankRows.set(name, { path: name });
       }
     }
