@@ -40,6 +40,21 @@ export async function evaluate(out, proofs) {
     const results = await read(join(proof, "summary.json"));
     for (const [fixture, summary] of Object.entries(results)) {
       assert.equal(summary.pass, true, "Failed fixture: " + fixture);
+      // Older summaries can report a pass without exercising either control.
+      if (fixture === "translation") {
+        assert.deepEqual(
+          summary.result?.update?.rejectedUpdates,
+          ["unchanged", "wrong-target"],
+          "Missing rebuild validation evidence",
+        );
+        assert.equal(summary.result.update.measured, "split");
+      }
+      if (fixture === "shared")
+        assert.equal(
+          summary.result?.nearTie,
+          "split",
+          "Missing near-tie evidence",
+        );
       verified.add(fixture);
     }
   }

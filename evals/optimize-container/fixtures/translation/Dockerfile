@@ -38,4 +38,5 @@ FROM base AS probe
 COPY --chmod=644 probe.sh /probe.sh
 ENTRYPOINT ["/bin/sh", "/probe.sh"]
 ARG EXPECTED
-ENV EXPECTED=$EXPECTED
+ARG CHECK=greeting
+ENV EXPECTED=$EXPECTED CHECK=$CHECK

@@ -26,6 +26,11 @@ const dependencyBytes = 4 * KiB;
 async function checkUpdates(ctx, context, originals, base) {
   const preview = "awk '{print $1}' /dependency\n";
   const updated = "awk '{print $1 \"-v2\"}' /dependency\n";
+  const updateValidation = {
+    probe: await ctx.build("probe", context, { args: { SUFFIX: "-v2" } }),
+    checks: ["preview"],
+    observations: ["service"],
+  };
   const services = [];
   for (const [i, name] of names.entries()) {
     const build = (target, PREFIX = "base") =>
@@ -42,7 +47,8 @@ async function checkUpdates(ctx, context, originals, base) {
       candidates.push({ app, dev });
     }
 
-    // The CLI only inspects rebuilt images. Check the changed output ourselves.
+    const equipped = i === 0 ? await build("equipped") : null;
+    // Check the changed output independently of the CLI's release probe.
     await writeFile(join(context, "preview"), updated);
     const updatedSource = await build("split", "cached");
     assert.equal(await ctx.command(updatedSource), name + "-v2");
@@ -51,12 +57,42 @@ async function checkUpdates(ctx, context, originals, base) {
       assert.equal(await ctx.command(updatedApp), name + "-v2");
       candidates[j].updatedApp = updatedApp;
     }
-    services.push({ ...originals[i], source, updatedSource, candidates });
+    const service = {
+      ...originals[i],
+      source,
+      updatedSource,
+      updateValidation,
+      candidates,
+    };
+    services.push(service);
+    if (equipped) {
+      // Reusing the same image for both roles saves only the preview script
+      // on a shared host but adds 64 KiB of tools on every production host.
+      const tie = await ctx.compare("near-tie", {
+        ...service,
+        candidates: [
+          { app: equipped, dev: equipped, updatedApp: await build("equipped") },
+          { ...candidates[1], dev: equipped },
+        ],
+      });
+      const [same, lean] = tie.candidates;
+      assert.equal(same.bytes - lean.bytes, 64 * KiB);
+      assert.equal(
+        same.savings.minimumSavedBytes - lean.savings.minimumSavedBytes,
+        Buffer.byteLength(preview),
+      );
+      assert.equal(tie.selected?.id, lean.id);
+    }
   }
 
   const report = await ctx.compare("measured", { services, configurations });
   assert.ifError(report.error);
   assert.equal(report.updateMode, "measured");
+  for (const service of report.services) {
+    assert.equal(service.source.updateValidation.verified, true);
+    for (const pair of service.candidates)
+      assert.equal(pair.updateValidation.verified, true);
+  }
   const payload = dependencyBytes + Buffer.byteLength(preview);
   const refresh = 2 * Buffer.byteLength(updated);
   const sourceBytes = base + 96 * KiB + 2 * payload;
@@ -159,6 +195,7 @@ export async function run(ctx) {
   const [local, common] = report.configurations;
   return {
     selected: "common",
+    nearTie: "split",
     localPairSavedBytes: local.savings.pairSavedBytes,
     jointPairSavedBytes: common.savings.pairSavedBytes,
     rollbackExtraBytes: common.rollbackBytes - report.sourceBytes,

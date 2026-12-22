@@ -1,33 +1,33 @@
-import { preferredPair, scoreSavings } from "./layers.mjs";
+import {
+  fleetCosts,
+  refreshBytes,
+  selectPair,
+  scoreSavings,
+} from "./layers.mjs";
 
 export function selectDeployment(
   services,
   configurations,
   coInstalled,
   byId,
-  { additional, last, warnings },
+  meter,
+  hosts,
 ) {
+  const { additional, warnings } = meter;
   const sources = services.map(({ source }) => byId.get(source.id));
   const sourceBytes = additional(sources);
   const sourceAdditionalBytes = additional(sources, coInstalled);
   const retained = [...coInstalled, ...sources];
   const measured = Boolean(services[0].source.update);
 
-  function refresh(images, pairs = []) {
-    if (measured) {
-      const updated = services.map(({ source }, i) =>
+  function rebuilds(pairs = []) {
+    if (measured)
+      return services.map(({ source }, i) =>
         byId.get(pairs[i] ? pairs[i].layerCosts.update.app : source.update),
       );
-      return additional(updated, images);
-    }
-    // Without rebuilt images, assume each service changes its last nonempty
-    // layer independently. We cannot infer which future layers will match.
-    const estimates = images.map(last);
-    return estimates.includes(null)
-      ? null
-      : estimates.reduce((sum, bytes) => sum + bytes, 0);
   }
-  const sourceUpdateBytes = refresh(sources);
+  const updatedSources = rebuilds();
+  const sourceUpdateBytes = refreshBytes(meter, sources, updatedSources);
 
   function evaluate(indexes) {
     const pairs = indexes.map((index, i) =>
@@ -53,7 +53,18 @@ export function selectDeployment(
     const savedBytes =
       sourceBytes === null || bytes === null ? null : sourceBytes - bytes;
     const pairBytes = additional([...apps, ...devs], coInstalled);
-    const updateBytes = refresh(apps, pairs);
+    const updatedApps = rebuilds(pairs);
+    const updateBytes = refreshBytes(meter, apps, updatedApps);
+    const layerCosts = { appIncrementalBytes: additional(apps, retained) };
+    if (hosts)
+      layerCosts.fleet = fleetCosts(hosts, meter, {
+        coInstalled,
+        sources,
+        apps,
+        devs,
+        updatedSources,
+        updatedApps,
+      });
     return {
       indexes,
       compatible: true,
@@ -63,7 +74,7 @@ export function selectDeployment(
       pairBytes,
       rollbackBytes: additional([...sources, ...apps, ...devs], coInstalled),
       updateBytes,
-      layerCosts: { appIncrementalBytes: additional(apps, retained) },
+      layerCosts,
       savings: scoreSavings(
         savedBytes,
         sourceAdditionalBytes,
@@ -71,21 +82,19 @@ export function selectDeployment(
         sourceUpdateBytes,
         updateBytes,
         measured,
+        layerCosts.fleet,
       ),
     };
   }
 
   const results = configurations.map(evaluate);
-  let selected = null;
-  for (const result of results)
-    if (preferredPair(result, selected)) selected = result;
   return {
     sourceBytes,
     sourceAdditionalBytes,
     sourceUpdateBytes,
     updateMode: measured ? "measured" : "estimated",
     configurations: results,
-    selected,
+    selected: selectPair(results),
     warnings,
   };
 }

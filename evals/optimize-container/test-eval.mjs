@@ -125,6 +125,17 @@ test("require Docker evidence, preserve missing trials and detect edited prompts
     ]),
   );
   await writeFile(join(out, "summary.json"), JSON.stringify(proof));
+  await assert.rejects(evaluate(out, [out]), /rebuild validation evidence/);
+  proof.translation.result = {
+    update: {
+      measured: "split",
+      rejectedUpdates: ["unchanged", "wrong-target"],
+    },
+  };
+  await writeFile(join(out, "summary.json"), JSON.stringify(proof));
+  await assert.rejects(evaluate(out, [out]), /near-tie evidence/);
+  proof.shared.result = { nearTie: "split" };
+  await writeFile(join(out, "summary.json"), JSON.stringify(proof));
   const result = await evaluate(out, [out]);
   for (const arm of Object.values(result.scores)) assert.equal(arm.invalid, 15);
   await writeFile(join(out, "01", "prompt.txt"), "edited");

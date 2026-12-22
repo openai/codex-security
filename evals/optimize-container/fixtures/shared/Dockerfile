@@ -32,10 +32,18 @@ CMD ["sh", "/preview"]
 FROM workload AS bundled
 COPY --chmod=644 dependency preview /
 
-FROM workload AS split
+FROM workload AS dependency
 COPY --chmod=644 dependency /dependency
+
+FROM dependency AS split
+COPY --chmod=644 preview /preview
+
+FROM dependency AS equipped
+COPY --chmod=644 tools /tools
 COPY --chmod=644 preview /preview
 
 FROM base AS probe
 COPY --chmod=644 probe.sh /probe.sh
+ARG SUFFIX=""
+ENV SUFFIX=$SUFFIX
 ENTRYPOINT ["sh", "/probe.sh"]

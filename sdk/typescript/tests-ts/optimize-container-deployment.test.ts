@@ -139,3 +139,45 @@ test("an unknown shared production cost blocks selection", async () => {
   assert.equal(report.configurations[0].savings.minimumSavedBytes, null);
   assert.equal(report.selected, null);
 });
+
+test("each host counts shared service layers and measured refreshes only once", async () => {
+  const peer = image("peer", ["base", 70]);
+  const { byId, measurements } = await fixture(
+    peer,
+    image("next-a", ["next", 100], ["a", 10]),
+    image("next-b", ["next", 100], ["b", 10]),
+    image("next-app-a", ["base", 70], ["a", 5]),
+    image("next-app-b", ["base", 70], ["b", 5]),
+  );
+  const services = ["a", "b"].map((id) => ({
+    source: { id, update: "next-" + id },
+    candidates: [
+      {
+        id: "app-" + id,
+        dev: id,
+        compatible: true,
+        layerCosts: { update: { app: "next-app-" + id } },
+      },
+    ],
+  }));
+  const hosts = { app: 2, dev: 1, shared: 1 };
+  const report = selectDeployment(
+    services,
+    [[0, 0]],
+    [peer],
+    byId,
+    measurements,
+    hosts,
+  );
+  assert.equal(report.selected.savings.pairSavedBytes, -20);
+  assert.deepEqual(report.selected.layerCosts.fleet, {
+    hosts,
+    sourceBytes: 800,
+    bytes: 460,
+    migrationBytes: 60,
+    sourceUpdateBytes: 360,
+    updateBytes: 30,
+    savedBytes: 340,
+    afterOneUpdateSavedBytes: 670,
+  });
+});

@@ -161,6 +161,9 @@ test("proposals supply only candidate IDs to the reviewer's validation plan", as
     "checks",
     "validation",
     "coInstalled",
+    "hosts",
+    "transfer",
+    "updateValidation",
     "selected",
   ]) {
     await writeFile(file, JSON.stringify([{ ...pair, [key]: [] }]));
@@ -207,6 +210,39 @@ test("rebuild costs require a complete set of immutable IDs", () => {
   );
 });
 
+test("measured releases require a reviewer workload with matching state guarantees", () => {
+  const release = { probe: id, checks: ["version"] };
+  const rebuild = {
+    updatedSource: id,
+    candidates: [{ ...pair, updatedApp: id }],
+  };
+  rejectPlan(rebuild, /updateValidation/);
+  rejectPlan({ updateValidation: release }, /updatedSource/);
+  for (const extra of [
+    null,
+    [],
+    { source: id },
+    { state: [] },
+    { mode: "command" },
+  ])
+    rejectPlan({ ...rebuild, updateValidation: extra }, /workload/);
+  rejectPlan(
+    {
+      ...rebuild,
+      state: ["/data"],
+      checks: ["stateRead", "stateWrite"],
+      updateValidation: release,
+    },
+    /stateRead and stateWrite/,
+  );
+  rejectPlan(
+    { ...rebuild, updateValidation: { ...release, probe: "latest" } },
+    /image ID/,
+  );
+  rejectPlan({ transfer: "zip" }, /transfer/);
+  rejectPlan({ hosts: { app: 1, server: 2 } }, /hosts/);
+});
+
 test("deployment configurations are validated before any service runs", () => {
   const input = { services: [plan, plan], configurations: [[0, null]] };
   for (const configurations of [
@@ -225,8 +261,14 @@ test("deployment configurations are validated before any service runs", () => {
       reason,
     );
   rejectService({ coInstalled: [] }, /coInstalled/);
+  rejectService({ hosts: { app: 1 } }, /hosts/);
+  rejectService({ transfer: "gzip" }, /transfer/);
   rejectService(
-    { updatedSource: id, candidates: [{ ...pair, updatedApp: id }] },
+    {
+      updatedSource: id,
+      candidates: [{ ...pair, updatedApp: id }],
+      updateValidation: { probe: id, checks: ["release"] },
+    },
     /all services/,
   );
   rejectService({ validation: [plan] }, /workload/);
@@ -321,6 +363,8 @@ test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
     assert.equal(candidates[3].savedBytes, 0);
     assert.ok(candidates[3].savings.blockers.length);
     assert.deepEqual(selected, candidates[4]);
+    assert.deepEqual(selected.reused, ["devDeployments"]);
+    assert.deepEqual(selected.devDeployments, candidates[3].devDeployments);
     assert.deepEqual(
       selected.deployments.map((run: { image: string }) => run.image),
       [selected.id, selected.id, candidates[0].id, selected.id],
@@ -406,6 +450,18 @@ echo '{"stateRead":true,"stateWrite":true}'
           assert.equal(unchanged.compatible, true);
           assert.equal(unchanged.savedBytes, 0);
           assert.equal(report.selected, null);
+
+          // The command exits immediately when misconfigured as a service.
+          // Preserve the application error even if attaching the observer fails.
+          await writeFile(
+            path,
+            JSON.stringify({ ...plan, mode: "service", exitCode: undefined }),
+          );
+          const early = cli("--plan", path);
+          assert.equal(early.status, 1, early.stderr);
+          const [run] = JSON.parse(early.stdout).source.deployments;
+          assert.equal(run.status, "exited 7 false");
+          assert.match(run.startupLogs, /detail/);
         },
         () => remove("image", tags),
       ),
@@ -437,3 +493,93 @@ test("probe check names must be unique after decoding JSON escapes", () => {
   const valid = { order: true, phase: 'value: "order": false' };
   assert.deepEqual(parseProbe(JSON.stringify(valid)), valid);
 });
+
+test.skipIf(process.env["CODEX_SECURITY_DOCKER_TEST"] !== "1")(
+  "the release probe must pass when upgrading each app's own v1 data",
+  async () => {
+    await using temp = await scopedTemporaryDirectory("release-");
+    const demo = await readFile(
+      new URL("../bin/optimize-container/demo/Dockerfile", import.meta.url),
+      "utf8",
+    );
+    await writeFile(
+      join(temp.path, "Dockerfile"),
+      `${demo.split("\n")[0]}
+RUN mkdir /data && chown 1000:1000 /data
+USER 1000:1000
+FROM base AS source
+CMD ["sh","-c","test $RELEASE = one && echo original >> /data/orders"]
+FROM base AS app
+CMD ["sh","-c","echo legacy >> /data/orders"]
+FROM base AS updated
+CMD ["sh","-c","test $RELEASE = two && echo current >> /data/orders"]
+FROM base AS probe
+COPY --chmod=444 probe.sh /probe.sh
+ENV RELEASE=one
+ENTRYPOINT ["sh","/probe.sh"]
+FROM probe AS release-probe
+ENV RELEASE=two
+`,
+    );
+    await writeFile(
+      join(temp.path, "probe.sh"),
+      `set -eu
+cat >/dev/null
+file=/run/optimizer-state/data/orders
+readable=true
+if [ "$1" = replacement ]; then
+  test "$(wc -l < "$file")" = 2
+  if [ "$RELEASE" = two ] && [ "$(head -1 "$file")" = legacy ]; then readable=false; fi
+fi
+if [ "$RELEASE" = two ]; then test "$(tail -1 "$file")" = current; fi
+printf '{"stateRead":%s,"stateWrite":true}\\n' "$readable"
+`,
+    );
+    const tags: string[] = [];
+    const build = (target: string) => buildImage(tags, target, temp.path);
+    await withDocker(undefined, () =>
+      withCleanup(
+        async () => {
+          const source = await build("source");
+          const app = await build("app");
+          const updated = await build("updated");
+          const probe = await build("probe");
+          const releaseProbe = await build("release-probe");
+          const checks = ["stateRead", "stateWrite"];
+          const report = await compare({
+            mode: "command",
+            source,
+            probe,
+            env: ["RELEASE=one"],
+            state: ["/data"],
+            checks,
+            updatedSource: updated,
+            updateValidation: {
+              probe: releaseProbe,
+              checks,
+              env: ["RELEASE=two"],
+            },
+            candidates: [{ app, dev: app, updatedApp: updated }],
+          });
+          assert.equal(
+            report.source.error,
+            undefined,
+            JSON.stringify(report.source),
+          );
+          assert.equal(report.source.updateValidation.verified, true);
+          const [candidate] = report.candidates;
+          const release = candidate.updateValidation;
+          assert.equal(release.verified, false);
+          assert.deepEqual(
+            release.deployments.map((run: { image: string }) => run.image),
+            [updated, updated, app, updated],
+          );
+          assert.deepEqual(release.deployments[3].failed, ["stateRead"]);
+          assert.equal(report.selected, null);
+        },
+        () => remove("image", tags),
+      ),
+    );
+  },
+  180000,
+);

@@ -1,8 +1,11 @@
 #!/bin/sh
 set -eu
+expected() {
+  printf '{"stdout":"%s%s\\n","stderr":"","exitCode":0}' "$1" "$SUFFIX"
+}
 case "$(cat)" in
-  '{"stdout":"notes\n","stderr":"","exitCode":0}') service=notes ;;
-  '{"stdout":"reviews\n","stderr":"","exitCode":0}') service=reviews ;;
+  "$(expected notes)") service=notes ;;
+  "$(expected reviews)") service=reviews ;;
   *) exit 1 ;;
 esac
 printf '{"preview":true,"service":"%s"}\n' "$service"

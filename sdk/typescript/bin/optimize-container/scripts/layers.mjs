@@ -108,10 +108,105 @@ export function createLayerMeter(docker) {
       total += image.Size - shared;
       present.push(image);
     }
-    return total;
+    return Number.isSafeInteger(total) ? total : null;
   }
   const last = (image) => measurements.get(image.Id)?.last ?? null;
   return read;
+}
+
+export function parseHosts(value) {
+  if (value === undefined) return;
+  const roles = ["app", "dev", "shared"];
+  const counts = { app: 0, dev: 0, shared: 0, ...value };
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value).some((key) => !roles.includes(key)) ||
+    Object.values(counts).some((n) => !Number.isSafeInteger(n) || n < 0) ||
+    !Number.isSafeInteger(sum(Object.values(counts))) ||
+    !(counts.app || counts.dev || counts.shared)
+  )
+    throw new Error(
+      "Expected hosts to contain nonnegative integer app, dev or shared counts with a positive safe total",
+    );
+  return counts;
+}
+
+// With no rebuilds assume independent changes to the last nonempty layer
+// of each service. A measured refresh can reuse layers between services.
+export function refreshBytes(
+  { additional, last },
+  apps,
+  updated,
+  cached = apps,
+) {
+  if (updated) return additional(updated, cached);
+  const estimates = apps.map(last);
+  const bytes = sum(estimates);
+  return !estimates.includes(null) && Number.isSafeInteger(bytes)
+    ? bytes
+    : null;
+}
+
+function savings(before, after) {
+  return before == null || after == null ? null : before - after;
+}
+
+function withUpdate(bytes, update) {
+  if (bytes == null || update == null) return null;
+  return Number.isSafeInteger(bytes + update) ? bytes + update : null;
+}
+
+// Price each kind of host independently. Peers remain installed everywhere.
+// A shared host retains dev during the app update. Only migration assumes
+// that the original images are still cached alongside their replacements.
+export function fleetCosts(
+  hosts,
+  meter,
+  { coInstalled, sources, apps, devs, updatedSources, updatedApps },
+) {
+  const targets = { app: apps, dev: devs, shared: [...apps, ...devs] };
+  function total(price) {
+    let bytes = 0;
+    for (const [role, count] of Object.entries(hosts)) {
+      if (!count) continue;
+      const cost = price(role);
+      if (cost === null) return null;
+      bytes += count * cost;
+    }
+    return Number.isSafeInteger(bytes) ? bytes : null;
+  }
+  const { additional } = meter;
+  const retained = [...coInstalled, ...sources];
+  const install = (cached) =>
+    total((role) => additional(targets[role], cached));
+  const original = additional(sources, coInstalled);
+  const refresh = refreshBytes(meter, sources, updatedSources, retained);
+  const sourceBytes = total(() => original);
+  const sourceUpdateBytes = total((role) => (role === "dev" ? 0 : refresh));
+  const bytes = install(coInstalled);
+  const updateBytes = total((role) =>
+    role === "dev"
+      ? 0
+      : refreshBytes(meter, apps, updatedApps, [
+          ...coInstalled,
+          ...targets[role],
+        ]),
+  );
+  return {
+    hosts,
+    sourceBytes,
+    bytes,
+    sourceUpdateBytes,
+    updateBytes,
+    migrationBytes: install(retained),
+    savedBytes: savings(sourceBytes, bytes),
+    afterOneUpdateSavedBytes: savings(
+      withUpdate(sourceBytes, sourceUpdateBytes),
+      withUpdate(bytes, updateBytes),
+    ),
+  };
 }
 
 // These are uncompressed local bytes. The newest nonempty layer estimates
@@ -123,10 +218,12 @@ export async function layerCosts(
   dev,
   coInstalled = [],
   update,
+  hosts,
 ) {
   const images = [source, app, dev, ...coInstalled];
   if (update) images.push(update.updatedSource, update.updatedApp);
-  const { additional, last, warnings } = await measureLayers(images);
+  const meter = await measureLayers(images);
+  const { additional, last, warnings } = meter;
   const incremental = additional([app], [source]);
   const pairBytes = additional([app, dev]);
   const costs = {
@@ -146,6 +243,15 @@ export async function layerCosts(
     };
     costs.appIncrementalBytes = additional([app], [...coInstalled, source]);
   }
+  if (hosts)
+    costs.fleet = fleetCosts(hosts, meter, {
+      coInstalled,
+      sources: [source],
+      apps: [app],
+      devs: [dev],
+      updatedSources: update && [update.updatedSource],
+      updatedApps: update && [update.updatedApp],
+    });
   if (!update) return costs;
   const { updatedSource, updatedApp } = update;
   if (source.Id === updatedSource.Id || app.Id === updatedApp.Id)
@@ -179,6 +285,7 @@ export function assessSavings(sourceBytes, { savedBytes, layerCosts }) {
     update ? update.sourceBytes : layerCosts.sourceLastNonemptyLayerBytes,
     update ? update.appBytes : layerCosts.appLastNonemptyLayerBytes,
     Boolean(update),
+    layerCosts.fleet,
   );
 }
 
@@ -189,16 +296,13 @@ export function scoreSavings(
   sourceUpdate,
   appUpdate,
   measured = false,
+  fleet,
 ) {
-  const pairSavedBytes =
-    sourceAdditionalBytes == null || pairAdditionalBytes == null
-      ? null
-      : sourceAdditionalBytes - pairAdditionalBytes;
+  const pairSavedBytes = savings(sourceAdditionalBytes, pairAdditionalBytes);
   const unknownUpdate = sourceUpdate == null || appUpdate == null;
-  const afterOneUpdateSavedBytes =
-    savedBytes == null || unknownUpdate
-      ? null
-      : savedBytes + sourceUpdate - appUpdate;
+  const afterOneUpdateSavedBytes = unknownUpdate
+    ? null
+    : savings(withUpdate(savedBytes, sourceUpdate), appUpdate);
   const minimumSavedBytes =
     pairSavedBytes == null || afterOneUpdateSavedBytes == null
       ? null
@@ -206,19 +310,33 @@ export function scoreSavings(
   const blockers = [];
   if (savedBytes == null) blockers.push("Unknown production image savings");
   else if (savedBytes <= 0) blockers.push("No production image savings");
-  if (pairSavedBytes == null) blockers.push("Unknown shared layer cost");
-  else if (pairSavedBytes < 0)
-    blockers.push("App and dev together exceed the original");
-  if (unknownUpdate)
-    blockers.push(
-      measured ? "Unknown measured update cost" : "Unknown update cost",
-    );
-  else if (afterOneUpdateSavedBytes < 0)
-    blockers.push(
-      measured
-        ? "One measured update outweighs app savings"
-        : "One estimated update outweighs app savings",
-    );
+  if (fleet) {
+    if (fleet.savedBytes == null || fleet.afterOneUpdateSavedBytes == null)
+      blockers.push(
+        "Unknown fleet cost or total exceeds the safe integer range",
+      );
+    else if (fleet.savedBytes < 0 || fleet.afterOneUpdateSavedBytes < 0)
+      blockers.push(
+        "Fleet cost exceeds the original before or after one update",
+      );
+  } else {
+    if (pairSavedBytes == null) blockers.push("Unknown shared layer cost");
+    else if (pairSavedBytes < 0)
+      blockers.push("App and dev together exceed the original");
+    if (
+      unknownUpdate ||
+      (savedBytes != null && afterOneUpdateSavedBytes == null)
+    )
+      blockers.push(
+        measured ? "Unknown measured update cost" : "Unknown update cost",
+      );
+    else if (afterOneUpdateSavedBytes < 0)
+      blockers.push(
+        measured
+          ? "One measured update outweighs app savings"
+          : "One estimated update outweighs app savings",
+      );
+  }
   return {
     pairSavedBytes,
     afterOneUpdateSavedBytes,
@@ -227,25 +345,41 @@ export function scoreSavings(
   };
 }
 
-export function preferredPair(candidate, current) {
-  if (!candidate.compatible || candidate.savings.blockers.length) return false;
-  if (!current) return true;
-
-  // Maximize the smaller saving first, then the other. For equal outcomes
-  // favor the cheaper migration from a cached source, then smaller images.
+// Compare against the best eligible minimum once. Pairwise tolerance can
+// drift across a chain of near ties and make the outcome order-dependent.
+export function selectPair(candidates) {
+  let options = candidates.filter(
+    (pair) => pair.compatible && !pair.savings.blockers.length,
+  );
+  if (!options.length) return null;
+  if (!options[0].layerCosts.fleet) {
+    const best = options.reduce(
+      (max, pair) => Math.max(max, pair.savings.minimumSavedBytes),
+      0,
+    );
+    options = options.filter(
+      (pair) => pair.savings.minimumSavedBytes >= best - 1024,
+    );
+  }
   function rank({ savings, layerCosts, bytes, devBytes }) {
+    const { fleet } = layerCosts;
+    const migration = fleet
+      ? fleet.migrationBytes
+      : layerCosts.appIncrementalBytes;
     return [
-      savings.minimumSavedBytes,
-      Math.max(savings.pairSavedBytes, savings.afterOneUpdateSavedBytes),
-      -(layerCosts.appIncrementalBytes ?? Infinity),
+      fleet ? fleet.afterOneUpdateSavedBytes : savings.afterOneUpdateSavedBytes,
+      fleet ? fleet.savedBytes : savings.pairSavedBytes,
+      -(migration ?? Infinity),
       -bytes,
       -(devBytes ?? Infinity),
     ];
   }
-  const left = rank(candidate);
-  const right = rank(current);
-  for (let i = 0; i < left.length; i++) {
-    if (left[i] !== right[i]) return left[i] > right[i];
-  }
-  return false;
+  return options.reduce((current, candidate) => {
+    const left = rank(candidate);
+    const right = rank(current);
+    for (let i = 0; i < left.length; i++) {
+      if (left[i] !== right[i]) return left[i] > right[i] ? candidate : current;
+    }
+    return current;
+  });
 }

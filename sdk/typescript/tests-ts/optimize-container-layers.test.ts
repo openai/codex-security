@@ -4,7 +4,8 @@ import {
   assessSavings,
   layerCosts,
   createLayerMeter,
-  preferredPair,
+  selectPair,
+  parseHosts,
   scoreSavings,
 } from "../bin/optimize-container/scripts/layers.mjs";
 
@@ -143,30 +144,57 @@ test("a compatible smaller app can still lose to keeping the original", () => {
     pair(100, 100, 5),
     { ...pair(80, 90, 5), compatible: false },
   ])
-    assert.equal(preferredPair(candidate, null), false);
+    assert.equal(selectPair([candidate]), null);
   // A smaller app that breaks even on both scenarios is still useful.
-  assert.ok(preferredPair(pair(80, 100, 30), null));
+  assert.ok(selectPair([pair(80, 100, 30)]));
+});
+
+function priced(bytes: number, joint: number, update: number) {
+  const savedBytes = 100_000 - bytes;
+  return {
+    compatible: true,
+    bytes,
+    savedBytes,
+    layerCosts: { appIncrementalBytes: bytes },
+    savings: scoreSavings(savedBytes, 100_000, joint, 10_000, update),
+  };
+}
+
+test("break near ties against the best eligible minimum, without drifting across candidates", () => {
+  const shared = priced(90_000, 90_000, 10_000);
+  const lean = priced(30_000, 91_024, 10_000);
+  const beyond = priced(20_000, 91_025, 10_000);
+  const broken = { ...priced(10_000, 10_000, 10_000), compatible: false };
+  for (const options of [
+    [broken, shared, lean, beyond],
+    [beyond, lean, shared, broken],
+    [lean, beyond, shared, broken],
+  ])
+    assert.equal(selectPair(options), lean);
 });
 
 test("both sharing and update size can independently reverse the app size ranking", () => {
-  const balanced = pair(80, 90, 20);
-  assert.equal(balanced.savings.minimumSavedBytes, 10);
-  for (const smaller of [pair(70, 95, 10), pair(70, 85, 35)]) {
-    assert.ok(preferredPair(smaller, null));
-    assert.ok(preferredPair(balanced, smaller));
-    assert.ok(!preferredPair(smaller, balanced));
+  const balanced = priced(80_000, 90_000, 20_000);
+  assert.equal(balanced.savings.minimumSavedBytes, 10_000);
+  for (const smaller of [
+    priced(70_000, 95_000, 10_000),
+    priced(70_000, 85_000, 35_000),
+  ]) {
+    assert.equal(selectPair([smaller]), smaller);
+    assert.equal(selectPair([smaller, balanced]), balanced);
+    assert.equal(selectPair([balanced, smaller]), balanced);
   }
 });
 
 test("break ties with the other saving, cached migration cost, then image sizes and plan order", () => {
   const first = pair(80, 90, 20, 5);
   const better = pair(80, 90, 15, 10);
-  assert.ok(preferredPair(better, first));
-  assert.ok(preferredPair(first, pair(80, 90, 20, 10)));
-  assert.ok(preferredPair(first, pair(80, 90, 20, null)));
-  assert.ok(preferredPair(pair(75, 90, 25, 5), first));
-  assert.ok(preferredPair({ ...first, devBytes: 75 }, first));
-  assert.ok(!preferredPair({ ...first }, first));
+  assert.equal(selectPair([first, better]), better);
+  assert.equal(selectPair([pair(80, 90, 20, 10), first]), first);
+  assert.equal(selectPair([pair(80, 90, 20, null), first]), first);
+  assert.equal(selectPair([first, pair(75, 90, 25, 5)]).bytes, 75);
+  assert.equal(selectPair([first, { ...first, devBytes: 75 }]).devBytes, 75);
+  assert.equal(selectPair([first, { ...first }]), first);
 });
 
 test("a cached toolchain changes the winner without double-counting nested prefixes", async () => {
@@ -195,19 +223,21 @@ test("a cached toolchain changes the winner without double-counting nested prefi
       savings: assessSavings(100, { savedBytes: 40, layerCosts: costs }),
     };
   }
-  assert.ok(
-    preferredPair(await assess(integrated, []), await assess(independent, [])),
+  const originalChoice = await assess(integrated, []);
+  assert.equal(
+    selectPair([await assess(independent, []), originalChoice]),
+    originalChoice,
   );
   const peers = [sibling, base, base];
   const shared = await assess(independent, peers);
   assert.equal(shared.savings.pairSavedBytes, 80);
   assert.equal(shared.savings.afterOneUpdateSavedBytes, 40);
   assert.equal(shared.layerCosts.appIncrementalBytes, 10);
-  assert.ok(preferredPair(shared, await assess(integrated, peers)));
+  assert.equal(selectPair([await assess(integrated, peers), shared]), shared);
   // The source may also share a large prefix with an installed image.
   const retained = await assess(integrated, [image("old", 90, "old")]);
   assert.equal(retained.savings.pairSavedBytes, -70);
-  assert.ok(!preferredPair(retained, null));
+  assert.equal(selectPair([retained]), null);
 });
 
 test("a tiny notice layer cannot hide the measured cost of replacing the app", async () => {
@@ -238,7 +268,7 @@ test("a tiny notice layer cannot hide the measured cost of replacing the app", a
   const savings = assessSavings(100, { savedBytes: 20, layerCosts: costs });
   assert.equal(savings.afterOneUpdateSavedBytes, -50);
   assert.match(savings.blockers.join(" "), /measured update/);
-  assert.ok(!preferredPair({ ...pair(80, 80, 1), savings }, null));
+  assert.equal(selectPair([{ ...pair(80, 80, 1), savings }]), null);
 });
 
 test("ambiguous measured refresh cannot fall back to a passing estimate", async () => {
@@ -306,6 +336,106 @@ test("unknown aggregate production savings block selection and unknown dev sizes
   assert.match(savings.blockers.join(" "), /Unknown production/);
   const known = pair(80, 90, 10);
   const unknown = { ...known, devBytes: null };
-  assert.ok(preferredPair(known, unknown));
-  assert.ok(!preferredPair(unknown, known));
+  assert.equal(selectPair([known, unknown]), known);
+  assert.equal(selectPair([unknown, known]), known);
+});
+
+test("host counts name disjoint groups with a positive safe integer total", () => {
+  assert.equal(parseHosts(undefined), undefined);
+  assert.deepEqual(parseHosts({ shared: 3 }), { app: 0, dev: 0, shared: 3 });
+  for (const hosts of [
+    null,
+    1,
+    [],
+    {},
+    { shared: 0 },
+    { app: -1, shared: 2 },
+    { app: 0.5 },
+    { dev: "1" },
+    { dev: null },
+    { app: 1, other: 2 },
+    { app: Number.MAX_SAFE_INTEGER, dev: 1 },
+  ])
+    assert.throws(() => parseHosts(hosts), /hosts/);
+});
+
+test("separate hosts can reuse a stock dev image that would cost too much on a shared host", async () => {
+  const source = image("source", 100, "base", "old");
+  const app = image("app", 30, "base", "app");
+  const shared = image("shared", 80, "base", "both");
+  const peer = image("peer", 10, "base");
+  const update = {
+    updatedSource: image("next", 95, "base", "next"),
+    updatedApp: image("addon", 104, "base", "old", "addon"),
+  };
+  const meter = histories({
+    source: "90\n10",
+    app: "20\n10",
+    shared: "70\n10",
+    peer: "10",
+    next: "85\n10",
+    addon: "4\n90\n10",
+  });
+  async function assess(target: typeof app, dev: typeof app, hosts: object) {
+    const costs = await layerCosts(
+      meter,
+      source,
+      target,
+      dev,
+      [peer],
+      update,
+      parseHosts(hosts),
+    );
+    const savedBytes = source.Size - target.Size;
+    return {
+      compatible: true,
+      bytes: target.Size,
+      layerCosts: costs,
+      savings: assessSavings(source.Size, { savedBytes, layerCosts: costs }),
+    };
+  }
+  const mixed = { app: 2, dev: 1, shared: 1 };
+  const lean = await assess(app, source, mixed);
+  assert.equal(lean.savings.pairSavedBytes, -20);
+  assert.ok("fleet" in lean.layerCosts);
+  assert.deepEqual(lean.layerCosts.fleet, {
+    hosts: mixed,
+    sourceBytes: 360,
+    bytes: 240,
+    migrationBytes: 60,
+    // A shared host already has the "old" layer through the dev image.
+    sourceUpdateBytes: 255,
+    updateBytes: 192,
+    savedBytes: 120,
+    afterOneUpdateSavedBytes: 183,
+  });
+  assert.equal(selectPair([await assess(shared, shared, mixed), lean]), lean);
+  const together = { shared: 1 };
+  const rejected = await assess(app, source, together);
+  assert.match(rejected.savings.blockers.join(" "), /Fleet cost/);
+  const winner = await assess(shared, shared, together);
+  assert.equal(selectPair([rejected, winner]), winner);
+});
+
+test("unknown and unsafe fleet totals block ranking only where the cost matters", async () => {
+  const source = image("source", 100, "original");
+  const app = image("app", 80, "app");
+  const meter = histories({});
+  async function assess(hosts: object) {
+    const costs = await layerCosts(
+      meter,
+      source,
+      app,
+      app,
+      [],
+      undefined,
+      parseHosts(hosts),
+    );
+    return assessSavings(100, { savedBytes: 20, layerCosts: costs });
+  }
+  // Dev-only hosts have no app refresh, even with unavailable history.
+  assert.deepEqual((await assess({ dev: 1 })).blockers, []);
+  for (const hosts of [{ app: 1 }, { dev: Number.MAX_SAFE_INTEGER }]) {
+    assert.match((await assess(hosts)).blockers.join(" "), /Unknown fleet/);
+  }
 });

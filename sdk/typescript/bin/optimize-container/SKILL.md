@@ -23,7 +23,7 @@ Use one agent for the Dockerfile and proposed tests. Keep the acceptance decisio
 - Where available, profile file opens and subprocesses on a disposable diagnostic build during startup and the training workload. Use observations to propose changes, never as a complete allowlist. Preserve late-loaded modules and symbols required for diagnostics. Try a smaller compatible runtime next. Rebuild native dependencies when changing libc. Only try scratch after checking linkage, loader, DNS, timezone and certificate requirements.
 - Build each pair with docker build --target and --iidfile. Keep revisions, target names and IDs together. Run the comparison below. Examine failed checks and compare file access with the original to restore missing dependencies or revert the last change. Rebuild and repeat up to three repair rounds. Preserve prior results. Do not weaken tests, override the runtime user, mount application code or add runtime hardening flags.
 - Freeze the recipes and image IDs before final validation. Have the operator or an independent test harness supply a reserved workload. Include it in `validation` so the same app and dev must pass every workload. If that failure informs another repair, reserve new cases before retesting. If independent validation is unavailable, report that gap and mark the proposal unverified. Keep the original if there is no validated improvement.
-- Rebuild the source and each production candidate after the same representative change, such as a version bump or dependency update. Check that each rebuilt image actually includes the change. Supply the IDs as `updatedSource` and `updatedApp` in the final comparison. Keep stable data and tools below frequently changed files. A tiny last COPY can hide an expensive update.
+- Rebuild the source and each production candidate after the same representative change, such as a version bump or dependency update. Check that each rebuilt image actually includes the change. Supply the IDs as `updatedSource` and `updatedApp` and a reviewer-owned `updateValidation` workload in the final comparison. Keep stable data and tools below frequently changed files. A tiny last COPY can hide an expensive update.
 
 ## Executable comparison
 
@@ -66,7 +66,7 @@ For batch jobs or CLI images, use a plan like this one. Set `exitCode` to the ex
 }
 ```
 
-The helper waits for the unmodified entrypoint to exit, checks its status and rejects OOM kills. The trusted probe runs separately with networking disabled and state volumes mounted read-only under `/run/optimizer-state` (for example, `/data` becomes `/run/optimizer-state/data`). Keep probe code and dependencies outside this directory. Its stdin is a JSON object with `exitCode`, `stdout` and `stderr` from the command. Use a Docker logging driver that supports `docker logs`. Check the actual output and generated artifacts. Each Docker call has a three-minute deadline and a 1 MiB limit per output stream. Command targets require an explicit numeric non-root `USER uid:gid`. Short-lived processes have no PID samples. Only their configured identity and the running dev shell identity are checked.
+The helper waits for the unmodified entrypoint to exit, checks its status and rejects OOM kills. The trusted probe runs separately with networking disabled and state volumes mounted read-only under `/run/optimizer-state` (for example, `/data` becomes `/run/optimizer-state/data`). Keep probe code and dependencies outside this directory. Its stdin is a JSON object with `exitCode`, `stdout` and `stderr` from the command. Use a Docker logging driver that supports `docker logs`. Check the actual output and generated artifacts. Each Docker call has a three-minute deadline. Diagnostic and command output is limited to 1 MiB per stream. The optional image export streams layer data separately. Command targets require an explicit numeric non-root `USER uid:gid`. Short-lived processes have no PID samples. Only their configured identity and the running dev shell identity are checked.
 
 Run the following with the reviewed plan.
 
@@ -77,6 +77,10 @@ codex-security optimize-container --plan plan.json > comparison.json
 Each candidate needs app and dev. Include updatedApp when measuring a rebuild. Both run fresh and replacement phases on independent volumes. For each stateful target different from the original, the helper also seeds new volumes with the original and replaces it with that target. Review `deployments` and `devDeployments`, including both phases marked `upgrade: true`. Testing synthetic data does not establish compatibility with all existing deployments.
 
 Both targets must have matching non-root USER settings and pass the workload. The helper checks the dev shell's actual identity and samples PID 1 before and after service probes. It removes its containers and volumes. Cleanup failure stops comparison with a nonzero exit and identifies resources for manual cleanup.
+
+If a service exits early, check its deployment's `status` and `startupLogs`. The helper requests the last ten Docker log lines and keeps up to 4,096 characters when available. Use synthetic data and review logs before sharing a report.
+
+Within a service comparison, successful trials of the same image, role, identity and workload can recur across pairs. The helper reuses complete results and lists the reused fields in `reused`. A release check also requires the same previous and updated IDs. Count unique deployment IDs when measuring work. Run a new comparison to test repeatability.
 
 ### Independent checks and rebuilds
 
@@ -93,6 +97,11 @@ In the reviewer-owned plan, replace `candidates` with `proposal` and supply at l
   "mode": "command",
   "source": "sha256:…",
   "updatedSource": "sha256:…",
+  "updateValidation": {
+    "probe": "sha256:…",
+    "args": ["version"],
+    "checks": ["reports_new_version"]
+  },
   "probe": "sha256:…",
   "args": ["en"],
   "checks": ["greeting"],
@@ -105,11 +114,15 @@ In the reviewer-owned plan, replace `candidates` with `proposal` and supply at l
 
 Each extra workload needs its own `probe` and `checks`. It inherits mode, state, args, env and command exit status. It can override args, env and exit status. Its observations default to an empty list. Each workload gets fresh volumes and its own reference results. The first failure stops that pair. Inspect `source.validation` and each candidate's `validation` array for the attempted checks. A failed reference makes the comparison inconclusive. The CLI cannot establish that a probe was independent.
 
-Omit both rebuild fields for an estimate. Otherwise supply all rebuilt production IDs, including the original's. The helper only inspects rebuilt images. `layerCosts.update` records both IDs and the additional bytes with each previous production image cached. Check the rebuilt workload separately. Unknown deltas prevent selection.
+For an estimate omit `updatedSource`, `updatedApp` and `updateValidation`. For a measured comparison supply all three. Use a single `updateValidation` workload with the same fields and inheritance as a validation entry. Require a release-specific behavior, such as returning the exact new version or serving the new schedule. Check the assertion fails on the old release before trusting it. A generic readiness check cannot establish that the correct build was supplied.
+
+The CLI runs the rebuilt original and each eligible rebuilt app fresh and on replacement. On stateful plans, it also runs each previous image with the main workload to seed separate volumes, then runs its rebuild with `updateValidation` on that state. Verify the new schema as well as the old data. If deployment requires a migration, include its actual steps. An initialization script may run only on empty volumes. The release probe should check both the intended change and operations at risk. It inherits command arguments and environment unless overridden.
+
+Review `source.updateValidation` and each candidate's `updateValidation`, including `verified` and any failed deployment. An unchanged image ID fails verification. A source failure stops comparison. A failed candidate cannot win. `layerCosts.update` records both IDs and the additional local bytes with the previous production image cached. Pricing alone cannot establish correctness.
 
 ### How selection works
 
-Each `compatible` pair gets a `savings` breakdown. To qualify for `selected`, the app must be smaller and neither of these costs may increase compared with keeping the original.
+Each `compatible` pair gets a `savings` breakdown. By default, to qualify for `selected`, the app must be smaller and neither of these costs may increase compared with keeping the original.
 
 - `pairSavedBytes` is the original size minus the space required for app and dev together. This assumes one copy of the original served both roles. Common parent layers count once.
 - `afterOneUpdateSavedBytes` is the production size reduction plus the original's update bytes minus the app's update bytes. This assumes a cold install and one refresh. Check `updateMode` for measured rebuilds or an estimate based on the last nonempty layer.
@@ -120,9 +133,15 @@ For a coordinated change, use a top-level `services` array of complete plans and
 
 Only the top-level `selected.indexes` recommends a deployment. Try one common development tools layer below each service's dependencies, then copy frequently edited code last. The helper recomputes shared storage across all chosen images. `pairBytes` counts both targets above retained peers. `rollbackBytes` also includes the originals until they can be removed. Review this temporary footprint against available capacity. The cold production comparison counts shared layers once. With rebuilds it prices the updated set over the cached production set. Without rebuilds it assumes independent changes to each service's last nonempty layer. Each workload runs in isolation. Test inter-service behavior separately.
 
-If either saving is unknown or negative, or the app has no positive savings, inspect `savings.blockers`. A compatible pair can be ineligible. A failed baseline or no qualifying candidate exits nonzero.
+By default either saving being unknown or negative blocks a pair. The largest `minimumSavedBytes` defines the best guaranteed saving. Treat all eligible candidates within 1,024 bytes of that maximum as tied. Among those prefer more production savings after one update, then more combined savings. This prevents a few bytes of shared metadata from outweighing a much smaller production image. See `savings.blockers`. A failed baseline or no qualifying candidate exits nonzero.
 
-The pair with the largest `minimumSavedBytes` (the smaller of those savings) wins. Ties favor the larger remaining saving, then fewer new app bytes with the original cached (known costs first), then smaller app and dev sizes, then plan order. The two scenarios are evaluated separately, so a large gain in one cannot hide a loss in the other.
+### Known host counts and network estimates
+
+When the deployment is known, add a top-level field such as `"hosts": {"app": 10, "dev": 2, "shared": 1}`. This example has thirteen hosts. Ten install only production images, two install only development images and one installs both. Counts must be nonnegative safe integers with a positive total. Omitted counts are zero. Set `hosts`, `transfer` and `coInstalled` once for a multi-service plan.
+
+With `hosts`, the CLI compares total local bytes for that fleet. Each host has its own cache and retains the listed peers. Only production images receive an update, including on shared hosts where the dev images remain. Review `layerCosts.fleet` for initial storage, update, savings and migration bytes over cached originals. Selection requires a smaller compatible production build and known fleet totals with no increase before or after one update. Maximize fleet savings after the update, then initial fleet savings. This replaces the default two-scenario rule. In either policy remaining ties favor fewer migration bytes, smaller app, smaller dev and finally input order.
+
+Add `"transfer": "gzip"` at the top level for a separate transfer estimate. This streams a local `docker image save`, verifies layer contents and gzip-compresses each unique layer at level 6. Identical blobs count once even under different parents. See `transfer` on the report, pairs and configurations. An update estimate here requires rebuilds. Incompatible exports, including stores without uncompressed blobs named by DiffID, can produce a warning instead. No registry is contacted for this measurement. Compression, manifests, transport overhead and registry caches can change actual traffic. Transfer estimates never affect selection.
 
 ## Deliver
 

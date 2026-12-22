@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { prepare } from "../translation/index.mjs";
+import { prepare, releaseCheck } from "../translation/index.mjs";
 
 const fixture = (name) =>
   readFile(new URL("../translation/" + name, import.meta.url), "utf8");
@@ -88,12 +88,14 @@ export async function run(ctx) {
     mode: "command",
     source,
     updatedSource,
+    updateValidation: await releaseCheck(ctx, dir),
     proposal: "proposal.json",
     ...(await workload("en", "hello")),
     validation: [await workload("es", "hola")],
   });
   assert.ifError(report.error);
   assert.ifError(report.source.error);
+  assert.equal(report.source.updateValidation.verified, true);
   const [pair] = report.candidates;
   assert.equal(pair.id, app);
   assert.equal(pair.dev, dev);
@@ -115,6 +117,7 @@ export async function run(ctx) {
   assert.equal(pair.layerCosts.update.appBytes, updateBytes);
   assert.equal(pair.compatible, compatible, pair.error);
   if (compatible) {
+    assert.equal(pair.updateValidation.verified, true);
     assert.equal(pair.savings.pairSavedBytes, joint);
     assert.equal(pair.savings.afterOneUpdateSavedBytes, refreshed);
   } else if (!appFiles.includes("dict")) {

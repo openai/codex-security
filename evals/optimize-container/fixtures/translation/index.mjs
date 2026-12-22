@@ -8,6 +8,16 @@ const spanishBytes = 4096;
 const notice = "Test fixture\n";
 const diagnostic = "exec /bin/sh /say.sh version\n";
 
+export async function releaseCheck(ctx, dir) {
+  return {
+    args: ["version"],
+    checks: ["version"],
+    probe: await ctx.build("probe", dir, {
+      args: { EXPECTED: "v2", CHECK: "version" },
+    }),
+  };
+}
+
 export async function prepare(ctx) {
   const dir = join(ctx.dir, "build");
   await mkdir(dir);
@@ -118,6 +128,7 @@ export async function run(ctx) {
   const measuredPlan = {
     ...validated,
     updatedSource: ids["source-v2"],
+    updateValidation: await releaseCheck(ctx, join(ctx.dir, "build")),
     candidates: plan.candidates.map((pair, i) => ({
       ...pair,
       updatedApp: ids[names[i] + "-v2"],
@@ -133,6 +144,25 @@ export async function run(ctx) {
     ...measuredPlan,
     candidates: measuredPlan.candidates.slice(0, 2),
   });
+
+  // Either mistake would make a working v1 pair look cheap to update.
+  // The dev image has a distinct ID but still runs the old program.
+  const split = measuredPlan.candidates[2];
+  const invalid = await ctx.compare("invalid-updates", {
+    ...measuredPlan,
+    candidates: [split.app, split.dev].map((updatedApp) => ({
+      ...split,
+      updatedApp,
+    })),
+  });
+  assert.ifError(invalid.source.error);
+  assert.equal(invalid.selected, null);
+  const [unchanged, wrongTarget] = invalid.candidates;
+  assert.match(unchanged.error, /unchanged/i);
+  assert.equal(wrongTarget.updateValidation.verified, false);
+  assert.deepEqual(wrongTarget.updateValidation.deployments[0].failed, [
+    "version",
+  ]);
 
   // Grade from file lengths and COPY boundaries, without the optimizer's
   // layer reader or ranker. The changed packed layer invalidates NOTICE too.
@@ -153,6 +183,10 @@ export async function run(ctx) {
       assert.equal(report.selected.dev, ids[winner + "-dev"]);
     } else assert.equal(report.selected, null);
     checkRuns(report.source.deployments, ids.source);
+    if (measuredUpdate) {
+      assert.equal(report.source.updateValidation.verified, true);
+      checkRuns(report.source.updateValidation.deployments, ids["source-v2"]);
+    }
     if (report !== english) {
       assert.equal(report.source.validation[0].probe, ids.es);
       checkRuns(report.source.validation[0].deployments, ids.source);
@@ -192,6 +226,8 @@ export async function run(ctx) {
       assert.equal(pair.layerCosts.sourceLastNonemptyLayerBytes, programBytes);
       assert.equal(pair.layerCosts.appLastNonemptyLayerBytes, estimate);
       if (measuredUpdate) {
+        assert.equal(pair.updateValidation.verified, true);
+        checkRuns(pair.updateValidation.deployments, ids[name + "-v2"]);
         assert.deepEqual(pair.layerCosts.update, {
           source: ids["source-v2"],
           app: ids[name + "-v2"],
@@ -215,6 +251,7 @@ export async function run(ctx) {
     update: {
       measured: "split",
       withoutSplit: "keep",
+      rejectedUpdates: ["unchanged", "wrong-target"],
       packedEstimateBytes:
         estimated.selected.layerCosts.appLastNonemptyLayerBytes,
       packedUpdateBytes: measured.candidates[1].layerCosts.update.appBytes,

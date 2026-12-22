@@ -1,7 +1,8 @@
 set -eu
 expected=$(printf '{"stdout":"%s","stderr":"","exitCode":0}' "$EXPECTED")
 if [ "$(cat)" = "$expected" ]; then
-  echo '{"greeting":true}'
+  passed=true
 else
-  echo '{"greeting":false}'
+  passed=false
 fi
+printf '{"%s":%s}\n' "$CHECK" "$passed"

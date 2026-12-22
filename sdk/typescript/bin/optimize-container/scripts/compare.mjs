@@ -9,8 +9,10 @@ import {
   assessSavings,
   layerCosts,
   createLayerMeter,
-  preferredPair,
+  parseHosts,
+  selectPair,
 } from "./layers.mjs";
+import { addTransferCosts } from "./transfer.mjs";
 import { selectDeployment } from "./deployment.mjs";
 
 function requireThat(condition, message) {
@@ -83,7 +85,7 @@ export async function docker(...args) {
   return (await invokeDocker(args)).stdout.trim();
 }
 
-async function invokeDocker(args, input) {
+async function invokeDocker(args, input, readStdout = readOutput) {
   const { executable, environment, signal } = dockerClient.getStore();
   const operation =
     args[0] === "volume" || args[0] === "image" ? args[1] : args[0];
@@ -103,7 +105,7 @@ async function invokeDocker(args, input) {
   try {
     const [[code, termination], stdout, stderr] = await Promise.all([
       once(child, "close"),
-      readOutput(child, child.stdout),
+      readStdout(child, child.stdout),
       readOutput(child, child.stderr),
       input === undefined ? undefined : pipeline([input], child.stdin),
     ]);
@@ -376,9 +378,25 @@ async function runDeployment(plan, run, expected, identity, mounts) {
   return actual;
 }
 
-async function exercise(plan, result, reference, identity, upgrade = false) {
+// If the service exits before the PID observer can attach, Docker reports a
+// namespace error. Preserve the service's own failure before cleanup.
+async function recordExit(run) {
+  const status = await inspectContainer(run.id);
+  if (!status.startsWith("exited ")) return;
+  run.status = status;
+  const { stdout, stderr } = await invokeDocker([
+    "logs",
+    "--tail",
+    "10",
+    run.id,
+  ]);
+  run.startupLogs = (stdout + stderr).trimEnd().slice(-4096);
+}
+
+async function exercise(plan, result, reference, identity, seedFrom) {
+  const upgrade = Boolean(seedFrom);
   const mounts = [];
-  const options = ["--network=none", ...plan.env.flatMap((e) => ["--env", e])];
+  const options = ["--network=none"];
   const observations = {};
   return withCleanup(
     async () => {
@@ -394,20 +412,28 @@ async function exercise(plan, result, reference, identity, upgrade = false) {
       for (const phase of ["fresh", "replacement"]) {
         // Seed new volumes per candidate so one upgrade cannot affect the next.
         const seed = upgrade && phase === "fresh";
-        const image = seed ? plan.source : result.id;
+        const workload = seed ? seedFrom.plan : plan;
+        const image = seed ? seedFrom.id : result.id;
+        const env = workload.env.flatMap((e) => ["--env", e]);
         observations[phase] = await container(
-          options,
-          [image, ...plan.args],
-          (id) => {
+          [...options, ...env],
+          [image, ...workload.args],
+          async (id) => {
             const run = { phase, id, image, upgrade };
             result.deployments.push(run);
-            return runDeployment(
-              plan,
-              run,
-              reference?.[phase],
-              seed ? undefined : identity,
-              mounts,
-            );
+            try {
+              return await runDeployment(
+                workload,
+                run,
+                seed ? seedFrom.reference.fresh : reference?.[phase],
+                seed ? seedFrom.identity : identity,
+                mounts,
+              );
+            } catch (error) {
+              if (plan.mode === "service" && !(error instanceof CleanupError))
+                await recordExit(run).catch(() => {});
+              throw error;
+            }
           },
         );
       }
@@ -509,6 +535,9 @@ function servicePlan(input) {
       "updatedSource",
       "candidates",
       "validation",
+      "updateValidation",
+      "hosts",
+      "transfer",
     ]),
     "Unrecognized comparison option",
   );
@@ -543,6 +572,11 @@ function servicePlan(input) {
     strings(coInstalled),
     "Expected coInstalled to be an array of local image IDs",
   );
+  plan.hosts = parseHosts(plan.hosts);
+  requireThat(
+    plan.transfer === undefined || plan.transfer === "gzip",
+    "Expected transfer to be gzip",
+  );
   validateWorkload(plan);
   checkImage(plan.source);
   coInstalled.forEach(checkImage);
@@ -570,7 +604,7 @@ function servicePlan(input) {
     Array.isArray(plan.validation),
     "Expected validation to be an array of workloads",
   );
-  plan.validation = plan.validation.map((extra) => {
+  function extraWorkload(extra) {
     requireThat(
       hasOnly(extra, workloadFields),
       "Invalid validation workload options",
@@ -587,16 +621,34 @@ function servicePlan(input) {
     };
     validateWorkload(workload);
     return workload;
-  });
+  }
+  plan.validation = plan.validation.map(extraWorkload);
+  requireThat(
+    !updatedSource || plan.updateValidation !== undefined,
+    "Measured rebuilds require updateValidation with a probe for the intended release",
+  );
+  if (plan.updateValidation !== undefined) {
+    requireThat(
+      updatedSource !== undefined,
+      "updateValidation requires updatedSource and updatedApp",
+    );
+    plan.updateValidation = extraWorkload(plan.updateValidation);
+  }
   return plan;
 }
 
 export function compare(input) {
   if (input?.services === undefined)
     return compareDeployment([servicePlan(input)]);
-  const { services, configurations, coInstalled = [] } = input;
+  const { services, configurations, coInstalled = [], hosts, transfer } = input;
   requireThat(
-    hasOnly(input, ["services", "configurations", "coInstalled"]),
+    hasOnly(input, [
+      "services",
+      "configurations",
+      "coInstalled",
+      "hosts",
+      "transfer",
+    ]),
     "Unrecognized deployment option",
   );
   requireThat(
@@ -608,7 +660,11 @@ export function compare(input) {
       service && service.coInstalled === undefined,
       "Set coInstalled once on the deployment",
     );
-    return servicePlan({ ...service, coInstalled });
+    requireThat(
+      service.hosts === undefined && service.transfer === undefined,
+      "Set hosts and transfer once on the deployment",
+    );
+    return servicePlan({ ...service, coInstalled, hosts, transfer });
   });
   requireThat(
     plans.every(
@@ -643,10 +699,15 @@ async function compareDeployment(plans, configurations) {
     if (!byId.has(id)) byId.set(id, await inspect(id));
     return byId.get(id);
   }
+  async function finish(report) {
+    if (plans[0].transfer && !report.error && !report.source?.error)
+      await addTransferCosts(report, byId, invokeDocker);
+    return report;
+  }
   const services = [];
   for (const plan of plans) {
     const service = await compareImages(plan, image, measureLayers);
-    if (!configurations) return service;
+    if (!configurations) return finish(service);
     services.push(service);
     if (service.source.error || service.error) {
       return {
@@ -665,13 +726,15 @@ async function compareDeployment(plans, configurations) {
     coInstalled.map((id) => byId.get(id)),
     byId,
     measurements,
+    plans[0].hosts,
   );
-  return {
+  return finish({
     services,
     coInstalled,
     selectionPolicy: services[0].selectionPolicy,
+    hosts: plans[0].hosts,
     ...selection,
-  };
+  });
 }
 
 function samePlatform(source, other) {
@@ -686,9 +749,9 @@ function describeWorkload({ probe, checks, observations, exitCode }) {
   return { probe, checks, observations, exitCode };
 }
 
-// Each workload has its own source observations and fresh volumes. Never
-// combine an app from one passing pair with a dev from a different pair.
-async function runWorkloads(plan, result, references, identity) {
+// Scope reuse to one service and one workload. Cache complete successful
+// trials only. A dev, app or upgrade never substitutes for a different role.
+async function runWorkloads(plan, result, references, identity, passed) {
   const observed = [];
   if (plan.validation.length) result.validation = [];
   for (const [index, workload] of [plan, ...plan.validation].entries()) {
@@ -706,18 +769,34 @@ async function runWorkloads(plan, result, references, identity) {
         });
     }
     try {
-      const targets = identity
-        ? [trial, { id: result.dev, deployments: trial.devDeployments }]
-        : [trial];
-      for (const target of targets) {
-        const reference = references?.[index];
-        const actual = await exercise(workload, target, reference, identity);
-        if (!identity) observed.push(actual);
-        if (identity && plan.state.length && target.id !== plan.source) {
-          await exercise(workload, target, reference, identity, true);
-        }
+      if (!identity) {
+        observed.push(await exercise(workload, trial));
+        continue;
       }
-      if (index && identity) trial.compatible = true;
+      const reference = references[index];
+      for (const [role, field] of [
+        ["id", "deployments"],
+        ["dev", "devDeployments"],
+      ]) {
+        const id = trial[role];
+        const key = [index, role, id, identity.uid, identity.gid].join("/");
+        if (passed.has(key)) {
+          trial[field] = passed.get(key);
+          (trial.reused ??= []).push(field);
+          continue;
+        }
+        const target = { id, deployments: trial[field] };
+        await exercise(workload, target, reference, identity);
+        if (plan.state.length && id !== plan.source) {
+          await exercise(workload, target, reference, identity, {
+            id: plan.source,
+            plan: workload,
+            reference,
+          });
+        }
+        passed.set(key, target.deployments);
+      }
+      if (index) trial.compatible = true;
     } catch (error) {
       if (index) trial.error = error.message;
       throw error;
@@ -726,13 +805,71 @@ async function runWorkloads(plan, result, references, identity) {
   return observed;
 }
 
+// Only select a release after checking the actual rebuilt artifacts. The
+// original and app each upgrade their own v1 volume. The seed runs the v1
+// probe, including its args, and only the replacement runs the new probe.
+async function verifyUpdate(
+  plan,
+  result,
+  updated,
+  reference,
+  expected,
+  identity,
+  passed,
+) {
+  const workload = plan.updateValidation;
+  const trial = {
+    ...describeWorkload(workload),
+    id: updated.Id,
+    deployments: [],
+    verified: false,
+  };
+  result.updateValidation = trial;
+  const key = [result.id, updated.Id, identity?.uid, identity?.gid].join("/");
+  try {
+    requireThat(
+      result.id !== updated.Id,
+      "Cannot verify an unchanged rebuild ID",
+    );
+    checkVolumes(updated, plan.state);
+    if (identity) {
+      requireThat(
+        updated.Config.User === result.user,
+        "Rebuilt app user differs",
+      );
+      if (passed.has(key)) {
+        trial.deployments = passed.get(key);
+        trial.reused = ["deployments"];
+        trial.verified = true;
+        return;
+      }
+    }
+    const clean = await exercise(workload, trial, expected?.clean, identity);
+    let upgrade;
+    if (plan.state.length) {
+      upgrade = await exercise(workload, trial, expected?.upgrade, identity, {
+        id: result.id,
+        plan,
+        reference,
+        identity,
+      });
+    }
+    trial.verified = true;
+    if (identity) passed.set(key, trial.deployments);
+    return { clean, upgrade };
+  } catch (error) {
+    trial.error = error.message;
+    throw error;
+  }
+}
+
 async function compareImages(plan, image, measureLayers) {
   const source = await image(plan.source);
   checkVolumes(source, plan.state);
   const updatedSource = plan.updatedSource && (await image(plan.updatedSource));
   if (updatedSource) samePlatform(source, updatedSource);
-  for (const workload of [plan, ...plan.validation])
-    await inspect(workload.probe);
+  for (const workload of [plan, ...plan.validation, plan.updateValidation])
+    if (workload) await inspect(workload.probe);
   const coInstalled = [];
   for (const id of new Set(plan.coInstalled)) coInstalled.push(await image(id));
   const report = {
@@ -743,14 +880,25 @@ async function compareImages(plan, image, measureLayers) {
     state: plan.state,
     coInstalled: coInstalled.map((image) => image.Id),
     candidates: [],
-    selectionPolicy:
-      "Require smaller compatible production images and no increase in either app + dev storage or production with one update. Maximize the lower of the two savings.",
+    hosts: plan.hosts,
+    selectionPolicy: plan.hosts
+      ? "Require a smaller compatible app and no fleet regression. Maximize fleet savings after one production update."
+      : "Require a smaller compatible app and no regression in either scenario. Within 1024 bytes of the best minimum saving, prefer production savings after one update.",
     selected: null,
     vulnerabilities: "not scanned",
   };
-  let reference;
+  let reference, updateReference;
+  const passed = new Map();
+  const verifiedUpdates = new Map();
   try {
     reference = await runWorkloads(plan, report.source);
+    if (updatedSource)
+      updateReference = await verifyUpdate(
+        plan,
+        report.source,
+        updatedSource,
+        reference[0],
+      );
   } catch (error) {
     if (dockerClient.getStore().signal.aborted) throw error;
     report.source.error = error.message;
@@ -786,6 +934,7 @@ async function compareImages(plan, image, measureLayers) {
         dev,
         coInstalled,
         updatedSource ? { updatedSource, updatedApp } : undefined,
+        plan.hosts,
       );
       const shell = await runOnce(
         ["--network=none", "--entrypoint=/bin/sh"],
@@ -798,10 +947,19 @@ async function compareImages(plan, image, measureLayers) {
       // A numeric USER without a group uses the image's account database.
       const identity = checkIdentity(fieldsOf(shell), user, "Dev shell");
       result.devShell = true;
-      await runWorkloads(plan, result, reference, identity);
+      await runWorkloads(plan, result, reference, identity, passed);
+      if (updatedApp)
+        await verifyUpdate(
+          plan,
+          result,
+          updatedApp,
+          reference[0],
+          updateReference,
+          identity,
+          verifiedUpdates,
+        );
       result.compatible = true;
       result.savings = assessSavings(source.Size, result);
-      if (preferredPair(result, report.selected)) report.selected = result;
     } catch (error) {
       if (dockerClient.getStore().signal.aborted) throw error;
       result.error = error.message;
@@ -812,5 +970,6 @@ async function compareImages(plan, image, measureLayers) {
       }
     }
   }
+  report.selected = selectPair(report.candidates);
   return report;
 }
