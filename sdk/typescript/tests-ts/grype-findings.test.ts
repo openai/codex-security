@@ -367,71 +367,51 @@ const installs = {
     };
   },
 };
-const upgrades = {
-  jar: ["2.9.7", "2.9.10"],
-  member: ["4.1.42.Final", "4.1.86.Final"],
-  wheel: ["3.0.8", "3.0.9"],
-  gem: ["1.13.6", "1.13.9"],
-} as const;
+const upgrades = [
+  [installs.jar, "2.9.7", "2.9.10"],
+  [installs.member, "4.1.42.Final", "4.1.86.Final"],
+  [installs.wheel, "3.0.8", "3.0.9"],
+  [installs.gem, "1.13.6", "1.13.9"],
+] as const;
 const match = (artifact: object) => ({ ...first, artifact });
 
-test.each(Object.keys(installs) as (keyof typeof installs)[])(
-  "a %s upgrade updates the finding that a replay leaves unchanged",
-  async (kind) => {
-    await using fixture = await localReportFixture("grype.json", source);
-    const [before, after] = upgrades[kind];
-    const counts = [];
-    for (const version of [before, before, after]) {
-      await fixture.writeJson(report(match(installs[kind](version))));
-      counts.push((await (await fixture.prepare()).import()).counts);
-    }
-    expect(
-      counts.map(({ created, updated, unchanged }) => [
-        created,
-        updated,
-        unchanged,
-      ]),
-    ).toEqual([
-      [1, 0, 0],
-      [0, 0, 1],
-      [0, 1, 0],
-    ]);
-    const [row] = await fixture.read();
-    expect(row!.evidence.packages![0]!.installed_version).toBe(after);
-    const { locations } = normalizeGrypeFindings(
-      report(match(installs[kind](after))),
-    ).findings[0]!.evidence;
-    expect(row!.evidence.locations).toEqual(locations);
-  },
-);
-
-test("side-by-side versions of one installation share a finding with every location", async () => {
+test("upgrades update the four versioned installations and replays leave them unchanged", async () => {
   await using fixture = await localReportFixture("grype.json", source);
-  for (const [kind, [before, after]] of Object.entries(upgrades)) {
-    const install = installs[kind as keyof typeof installs];
-    const pair = [match(install(before)), match(install(after))];
-    const [merged, ...rest] = normalizeGrypeFindings(report(...pair)).findings;
-    expect(rest).toEqual([]);
-    const swapped = normalizeGrypeFindings(report(...pair.reverse()));
-    expect(swapped.findings).toEqual([merged!]);
-    const { evidence } = merged!;
+  const previous = upgrades.map(([install, before]) => match(install(before)));
+  const latest = upgrades.map(([install, , after]) => match(install(after)));
+  await fixture.writeJson(report(...previous));
+  const save = async () => (await (await fixture.prepare()).import()).counts;
+  expect((await save()).created).toBe(upgrades.length);
+  expect((await save()).unchanged).toBe(upgrades.length);
+  await fixture.writeJson(report(...latest));
+  expect((await save()).updated).toBe(upgrades.length);
+  const saved = await fixture.read();
+  expect(saved).toHaveLength(upgrades.length);
+  for (const { evidence } of normalizeGrypeFindings(report(...latest)).findings)
+    expect(saved).toContainEqual(expect.objectContaining({ evidence }));
+});
+
+test("side-by-side versions share a finding only in the same installation", async () => {
+  await using fixture = await localReportFixture("grype.json", source);
+  for (const [install, before, after] of upgrades) {
+    const a = match(install(before));
+    const b = match(install(after));
+    const preview = normalizeGrypeFindings(report(a, b));
+    expect(preview.findings).toHaveLength(1);
+    expect(normalizeGrypeFindings(report(b, a))).toEqual(preview);
+    const { evidence } = preview.findings[0]!;
     const versions = evidence.packages!.map((pkg) => pkg.installed_version);
     expect(versions.sort()).toEqual([before, after].sort());
-    const singles = [before, after].flatMap((version) =>
-      normalizeGrypeFindings(
-        report(match(install(version))),
-      ).findings[0]!.evidence.locations!.map(({ path }) => path),
+    const paths = [a, b].flatMap((row) =>
+      project(row.artifact).evidence.locations!.map(({ path }) => path),
     );
     expect(evidence.locations!.map(({ path }) => path)).toEqual(
-      [...new Set(singles)].sort(),
+      [...new Set(paths)].sort(),
     );
-    const parents = [match(install(before, "/a")), match(install(after, "/b"))];
-    expect(normalizeGrypeFindings(report(...parents)).findings).toHaveLength(2);
-    const preview = normalizeGrypeFindings(report(...pair));
+    const other = match(install(after, "/other"));
+    expect(normalizeGrypeFindings(report(a, other)).findings).toHaveLength(2);
     await fixture.prepareNormalized(preview);
-    preview.findings[0]!.evidence.source_data!["additional_matches"] = [
-      parents[1],
-    ];
+    evidence.source_data!["additional_matches"] = [other];
     await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
       "same finding",
     );
@@ -440,46 +420,23 @@ test("side-by-side versions of one installation share a finding with every locat
 
 test("versions outside the package's own file or metadata directory keep the full path", () => {
   const id = (fields: object) => project(fields).source_finding_id;
-  const jar = (path: string, version: string, name = "jackson-databind") =>
-    id({ name, version, type: "java-archive", locations: [{ path }] });
+  const jar = (path: string, version: string) =>
+    id({ name: "x", version, type: "java-archive", locations: [{ path }] });
+  const go = (parent: string) =>
+    id({
+      name: "golang.org/x/sys",
+      version: "v0.0.1",
+      type: "go-module",
+      locations: [{ path: "pkg/mod/example.net/parent@" + parent + "/go.mod" }],
+    });
+  expect(go("v0.0.12")).not.toBe(go("v0.0.14"));
   for (const [a, b] of [
-    [
-      jar("lib/jackson-databind-2.9.7.jar", "2.9.10"),
-      jar("lib/jackson-databind-2.9.10.jar", "2.9.10"),
-    ],
-    [jar("lib/x-1.0.jar", "2.0", "x"), jar("lib/x-2.0.jar", "2.0", "x")],
-    [jar("lib/x-1.0.jar", "1.0", "x"), jar("lib/x.jar", "1.0", "x")],
-    [jar("lib/x-1.2.3.jar", "1.2", "x"), jar("lib/x-1.3.3.jar", "1.3", "x")],
-    [
-      jar("lib/jackson-databind-2.9.7.jar", "2.9.7", "jackson-core"),
-      jar("lib/jackson-databind-2.9.10.jar", "2.9.10", "jackson-core"),
-    ],
-    [
-      jar("opt/jython-2.7.2/jython.jar", "2.7.2", "jython"),
-      jar("opt/jython-2.7.3/jython.jar", "2.7.3", "jython"),
-    ],
-    [
-      jar("app-1.0/lib/x.jar", "1.0", "app"),
-      jar("app-2.0/lib/x.jar", "2.0", "app"),
-    ],
-    [
-      id({
-        name: "golang.org/x/sys",
-        version: "v0.0.1",
-        type: "go-module",
-        locations: [
-          { path: "pkg/mod/github.com/mattn/go-isatty@v0.0.12/go.mod" },
-        ],
-      }),
-      id({
-        name: "golang.org/x/sys",
-        version: "v0.0.1",
-        type: "go-module",
-        locations: [
-          { path: "pkg/mod/github.com/mattn/go-isatty@v0.0.14/go.mod" },
-        ],
-      }),
-    ],
+    [jar("lib/x-1.0.jar", "2.0"), jar("lib/x-2.0.jar", "2.0")],
+    [jar("lib/x-1.0.jar", "1.0"), jar("lib/x.jar", "1.0")],
+    [jar("lib/x-1.2.3.jar", "1.2"), jar("lib/x-1.3.3.jar", "1.3")],
+    [jar("lib/y-1.0.jar", "1.0"), jar("lib/y-2.0.jar", "2.0")],
+    [jar("x-1.0/x.jar", "1.0"), jar("x-2.0/x.jar", "2.0")],
+    [jar("x-1.0/lib/x.jar", "1.0"), jar("x-2.0/lib/x.jar", "2.0")],
   ])
     expect(a).not.toBe(b);
   const jars = normalizeGrypeFindings(

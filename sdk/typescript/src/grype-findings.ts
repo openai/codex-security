@@ -178,12 +178,11 @@ function artifactPaths(
   return { maven, paths: [...paths].sort(), members: [...members].sort() };
 }
 
-// Upgrades rename the package's own file or metadata directory. Drop the
-// version only when the name and installed version both match it.
 function packageKey(value: string) {
   return value.toLowerCase().replace(/[-_.]+/gu, "-");
 }
 
+// Ignore version changes in the package's own filename or Python metadata directory.
 function unversioned(
   path: string,
   name: string,
@@ -197,24 +196,20 @@ function unversioned(
   ] as const) {
     const part = parts[index] ?? "";
     if (part.includes("\0")) continue;
-    // Each separator run corresponds to one separator in the package key.
-    // Only the next run can start the version, even on dash-heavy paths.
-    let remaining = components;
-    for (const separator of part.matchAll(/[-_.]+/gu)) {
-      if (--remaining) continue;
-      const at = separator.index;
-      if (
-        part[at] !== "-" ||
-        !part.startsWith(version, at + 1) ||
-        packageKey(part.slice(0, at)) !== name
-      )
-        break;
-      const end = part.slice(at + 1 + version.length);
-      if (!tail.test(end)) break;
-      // A versioned installation remains distinct from a literal x.jar.
-      parts[index] = name + "\0" + end;
-      return parts.slice(0, index + 1).join("/");
-    }
+    // Skip separators inside the package name and check just one version boundary.
+    const [boundary] = part.matchAll(/[-_.]+/gu).drop(components - 1);
+    if (!boundary?.[0].startsWith("-")) continue;
+    const at = boundary.index;
+    if (
+      !part.startsWith(version, at + 1) ||
+      packageKey(part.slice(0, at)) !== name
+    )
+      continue;
+    const end = part.slice(at + 1 + version.length);
+    if (!tail.test(end)) continue;
+    // A versioned installation remains distinct from a literal x.jar.
+    parts[index] = name + "\0" + end;
+    return parts.slice(0, index + 1).join("/");
   }
   return path;
 }
@@ -255,10 +250,6 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   const document = record(input, "Grype report");
   const matches = array(document["matches"], "Grype matches");
   const version = text(asRecord(document["descriptor"])?.["version"]);
-  const report = {
-    format: grypeReportFormat,
-    ...(version && { grype_version: version }),
-  };
   const source = asRecord(document["source"]);
   const excluded: ExternalFindings["excluded"] = [];
   const groups = new Map<string, Evidence[]>();
@@ -287,7 +278,8 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
     })),
     excluded,
     report: {
-      ...report,
+      format: grypeReportFormat,
+      ...(version && { grype_version: version }),
       native_match_count: matches.length,
       ...(source && { source: structuredClone(source) }),
     },
