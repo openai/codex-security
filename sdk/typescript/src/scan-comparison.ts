@@ -920,6 +920,8 @@ export async function runReadOnlyCodex(
   );
 }
 
+const inheritedServers = z.array(z.object({ name: z.string().min(1) }));
+
 export async function disabledMcpServers(
   command: CodexCommand,
   config: JsonObject | undefined,
@@ -945,18 +947,27 @@ export async function disabledMcpServers(
     throw new CodexSecurityError(
       `Could not read MCP configuration for a read-only helper: ${stderr.trim()}`,
     );
-  const inherited = JSON.parse(stdout) as { name: string }[];
-  const configured = (config?.["mcp_servers"] ?? {}) as JsonObject;
-  const names = new Set([
-    ...Object.keys(configured),
-    ...inherited.map(({ name }) => name),
-  ]);
-  return Object.fromEntries(
-    [...names].map((name) => [
-      name,
-      { ...(configured[name] as JsonObject), enabled: false },
-    ]),
-  );
+  const inherited: unknown = JSON.parse(stdout);
+  if (!inheritedServers.validate(inherited))
+    throw new CodexSecurityError(
+      "Invalid MCP server list for a read-only helper.",
+    );
+  const configured = config?.["mcp_servers"] ?? {};
+  if (!isConfigTable(configured))
+    throw new ConfigurationError(
+      "Invalid MCP server table for a read-only helper.",
+    );
+  const disabled = new Map<string, JsonObject>();
+  for (const [name, server] of Object.entries(configured)) {
+    if (!name || !isConfigTable(server))
+      throw new ConfigurationError(
+        "Invalid MCP server settings for a read-only helper.",
+      );
+    disabled.set(name, { ...server, enabled: false });
+  }
+  for (const { name } of inherited)
+    if (!disabled.has(name)) disabled.set(name, { enabled: false });
+  return Object.fromEntries(disabled);
 }
 
 export async function matchCompletedScan(

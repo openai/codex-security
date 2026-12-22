@@ -1,3 +1,4 @@
+import { dependencyRecordHash } from "../../record-hash.js";
 import { text, digest } from "../../schemas.js";
 import {
   bindReceiptSelections,
@@ -277,8 +278,14 @@ export async function preparePremises(
         throw new CodexSecurityError(
           "A premise must cite its supporting evidence.",
         );
-      if (receiptIds.some((r) => !records.has(r)))
-        throw new CodexSecurityError("Unknown premise receipt.");
+      // An imported ID predates wrapping, so bind the actual record the premise saw.
+      const receiptHashes = Object.fromEntries(
+        receiptIds.map((id) => {
+          const record = records.get(id);
+          if (!record) throw new CodexSecurityError("Unknown premise receipt.");
+          return [id, dependencyRecordHash(record)];
+        }),
+      );
       const boundReceipts = bindReceiptSelections(
         receiptSelections ?? [],
         (id) => records.get(id),
@@ -297,6 +304,7 @@ export async function preparePremises(
           statement: c.statement,
           sources: verified,
           receiptIds,
+          ...(receiptIds.length && { receiptHashes }),
           ...(boundReceipts.length && { boundReceipts }),
           dependencies,
         } satisfies Premise,

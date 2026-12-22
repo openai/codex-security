@@ -1,8 +1,14 @@
 import { hash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { resolveCodexProfile, type JsonObject } from "./config.js";
-import { IncompleteScanError } from "./errors.js";
+import { z } from "zod";
+import {
+  isConfigTable,
+  resolveCodexProfile,
+  type JsonObject,
+} from "./config.js";
+import { asRecord } from "./record.js";
+import { ConfigurationError, IncompleteScanError } from "./errors.js";
 import { PLUGIN_NAME } from "./runtime.js";
 
 // Review this adapter when the bundled workflows change. Never silently run
@@ -145,17 +151,32 @@ export async function customDiscoveryPrompt(
   return { prompt, sourceDigests };
 }
 
+const validationServer = z.object({
+  cwd: z.string().optional(),
+  disabled_tools: z.array(z.string()).optional(),
+});
+
 export async function customValidationConfig(
   config: JsonObject,
   pluginRoot: string,
 ): Promise<JsonObject> {
   config = resolveCodexProfile(config);
-  const manifest = JSON.parse(
-    await readFile(join(pluginRoot, ".mcp.json"), "utf8"),
+  const manifest = asRecord(
+    JSON.parse(await readFile(join(pluginRoot, ".mcp.json"), "utf8")),
   );
-  const server = manifest.mcpServers[PLUGIN_NAME];
-  const servers = (config["mcp_servers"] ?? {}) as JsonObject;
-  const configured = (servers[PLUGIN_NAME] ?? {}) as JsonObject;
+  const server = asRecord(manifest?.["mcpServers"])?.[PLUGIN_NAME];
+  if (!isConfigTable(server) || !validationServer.validate(server))
+    throw new ConfigurationError(
+      "Invalid custom validation plugin MCP server.",
+    );
+  const servers = config["mcp_servers"] ?? {};
+  if (!isConfigTable(servers))
+    throw new ConfigurationError("Invalid custom validation MCP server table.");
+  const configured = servers[PLUGIN_NAME] ?? {};
+  if (!isConfigTable(configured) || !validationServer.validate(configured))
+    throw new ConfigurationError(
+      "Invalid custom validation MCP server settings.",
+    );
   // The pinned Codex applies this per-invocation server entry ahead of the
   // installed plugin. Plugin-specific command-line policy overrides do not.
   return {
@@ -165,14 +186,11 @@ export async function customValidationConfig(
       [PLUGIN_NAME]: {
         ...server,
         ...configured,
-        cwd: resolve(
-          pluginRoot,
-          (configured["cwd"] as string | undefined) ?? server.cwd ?? ".",
-        ),
+        cwd: resolve(pluginRoot, configured.cwd ?? server.cwd ?? "."),
         disabled_tools: [
           ...new Set([
             ...(server.disabled_tools ?? []),
-            ...((configured["disabled_tools"] ?? []) as string[]),
+            ...(configured.disabled_tools ?? []),
             ...DISABLED_TOOLS,
           ]),
         ],

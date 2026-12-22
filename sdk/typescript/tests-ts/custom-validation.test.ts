@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { resolveCodexProfile } from "../src/config.js";
+import { resolveCodexProfile, type JsonValue } from "../src/config.js";
 import { git } from "./git-fixture.js";
 import { sha256 } from "./support/finding-identity.js";
 import type { ScanOptions } from "../src/api.js";
@@ -1154,6 +1154,35 @@ describe("custom validation", () => {
     );
     expect(ordinary.disabled_tools).toBeNull();
   });
+});
+
+test("custom validation rejects invalid MCP settings instead of losing tool restrictions", async () => {
+  const plugin = await temporaryDirectory();
+  const manifest = (server: JsonValue) =>
+    writeFile(
+      join(plugin, ".mcp.json"),
+      JSON.stringify({ mcpServers: { "codex-security": server } }),
+    );
+  await manifest({});
+  await expect(
+    customValidationConfig({ mcp_servers: [] }, plugin),
+  ).rejects.toThrow("Invalid custom validation MCP server table");
+  const invalid: JsonValue[] = [
+    "server",
+    { disabled_tools: "user_disabled_tool" },
+    { disabled_tools: [42] },
+    { cwd: 42 },
+  ];
+  for (const server of invalid) {
+    const mcp_servers = { "codex-security": server };
+    await expect(
+      customValidationConfig({ mcp_servers }, plugin),
+    ).rejects.toThrow("Invalid custom validation MCP server settings");
+  }
+  await manifest({ disabled_tools: "disabled" });
+  await expect(customValidationConfig({}, plugin)).rejects.toThrow(
+    "Invalid custom validation plugin MCP server",
+  );
 });
 
 const unexpectedValidation = rejecting("unexpected validation");
