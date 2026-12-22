@@ -752,15 +752,13 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   );
   db.exec("DELETE FROM finding_occurrences");
   const [before, after, third] = ids;
-  for (const [id, scan] of [
-    ["a1", before],
-    ["a2", before],
-    ["b1", after],
-    ["b2", after],
-    ["c1", third],
-    ["c2", third],
-  ])
-    occurrence(scan, id, id, id.endsWith("1") ? "low" : "high");
+  occurrence(before, "a1", "a1", "low");
+  occurrence(before, "a2", "a2", "critical");
+  occurrence(after, "b1", "finding-b1", "low");
+  occurrence(after, "b2", "finding-b2", "high");
+  occurrence(after, "b3", "finding-b3", "medium");
+  occurrence(third, "c1");
+  occurrence(third, "c2");
   db.exec(
     "UPDATE finding_locations SET relative_path='src/excluded.ts' WHERE occurrence_id='a1'",
   );
@@ -770,6 +768,7 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   linkBefore("a2", "c1");
   linkAfter("b1", "c2");
   linkAfter("b2", "c2");
+  linkAfter("b3", "c2");
   const cached = {
     matches: [],
     uncertain: [
@@ -811,7 +810,7 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
     ]),
     [
       ["a2", "Uncertain."],
-      ["b2", "Uncertain."],
+      ["finding-b2", "Uncertain."],
     ],
   );
   cached.uncertain = [];
@@ -822,17 +821,28 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   scope.excludePaths = [];
   assert.equal(compare().summary.unknown, 1);
   scope.patterns = [];
+  db.prepare(
+    `INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+     VALUES('a1','closed','already_fixed',NULL,?),
+           ('b2','closed','false_positive','Input is validated before use.',?)`,
+  ).run(now, now);
   const unlinked = compare();
   assert.equal(unlinked.summary.new, 1);
   assert.equal(unlinked.summary.not_observed, 1);
-  db.prepare(
-    "INSERT INTO finding_triage(occurrence_id,status,close_reason,updated_at) VALUES('a1','closed','already_fixed',?)",
-  ).run(now);
   linkAfter("b1", "c1");
   const linked = compare();
+  // b1 and b3 reopen the group. Its most severe current finding, b2, stays closed.
+  const [row] = linked.findings;
   assert.equal(linked.summary.reopened, 1);
-  assert.deepEqual(linked.findings[0].beforeOccurrenceIds, ["a1", "a2"]);
-  assert.deepEqual(linked.findings[0].afterOccurrenceIds, ["b1", "b2"]);
+  assert.equal(row.status, "reopened");
+  assert.equal(row.findingId, "finding-b2");
+  assert.equal(row.severity, "high");
+  assert.deepEqual(row.triage, {
+    status: "closed",
+    closeReason: "false_positive",
+  });
+  assert.deepEqual(row.beforeOccurrenceIds, ["a1", "a2"]);
+  assert.deepEqual(row.afterOccurrenceIds, ["b1", "b2", "b3"]);
   assert.equal(linked.related, undefined);
   db.exec(
     "DELETE FROM scan_comparison_matches WHERE before_occurrence_id='b1' AND after_occurrence_id='c1'",
