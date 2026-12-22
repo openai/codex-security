@@ -17,7 +17,7 @@ function entityKey({ kind, name, scope }: TraceEntity) {
 type TraceResponse = ReturnType<typeof traceResponse>;
 
 // Keep the graph and the CLI candidate registry independent of the model view.
-export function traceSummary({
+export function boundTraceResponse({
   coverage,
   ruleExecutions,
   ...result
@@ -25,7 +25,7 @@ export function traceSummary({
   const { discovery_omissions, ...summary } = coverage;
   const trace_omitted = result.trace.length - MAX_ITEMS;
   const textMatches_omitted = result.textMatches.length - MAX_ITEMS;
-  return {
+  return boundGraphResponse({
     ...result,
     coverage: {
       ...summary,
@@ -46,11 +46,7 @@ export function traceSummary({
       textMatches_omitted,
       truncated: true,
     }),
-  };
-}
-
-export function boundTraceResponse(result: TraceResponse) {
-  return boundGraphResponse(traceSummary(result));
+  });
 }
 
 export function traceResponse(result: TraceResult) {

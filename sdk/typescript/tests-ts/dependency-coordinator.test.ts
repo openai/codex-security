@@ -5,7 +5,7 @@ import { dependencyTokenUsageSchema } from "../src/validation/reachability.js";
 import type { ScanTokenUsage } from "../src/cost-model.js";
 import {
   createDependencyCoordinatorSession,
-  type DependencyCoordinatorRecovery,
+  DependencyCoordinatorRecovery,
   dependencyCoordinatorPermissionsMatch,
 } from "../src/validation/analyzers/repository/coordinator.js";
 import { readSkillCommandOutput } from "../src/cli.js";
@@ -37,6 +37,7 @@ test("the coordinator collects commands and linked evidence only from its own th
   const commandOutputs: unknown[] = [];
   const errors: string[] = [];
   const usage: unknown[] = [];
+  let usageAtAnswer: number | undefined;
   const original = "frame\n".repeat(12_000) + "last witness";
   const link = {
     type: "resource_link",
@@ -117,15 +118,16 @@ test("the coordinator collects commands and linked evidence only from its own th
         event("other", "sampled");
         event("child", "unselected");
         event("child", "sampled");
-        notify("thread/tokenUsage/updated", {
-          threadId: "child",
-          tokenUsage: { total: { inputTokens: 7, outputTokens: 4 } },
-        });
-        // An older snapshot must not replace the final child total.
-        notify("thread/tokenUsage/updated", {
-          threadId: "child",
-          tokenUsage: { total: { inputTokens: 5, outputTokens: 3 } },
-        });
+        // The final snapshot is stale and must not affect the completed report.
+        for (const [inputTokens, outputTokens] of [
+          [2, 1],
+          [7, 4],
+          [5, 3],
+        ])
+          notify("thread/tokenUsage/updated", {
+            threadId: "child",
+            tokenUsage: { total: { inputTokens, outputTokens } },
+          });
         notify("item/completed", {
           threadId: "root",
           turnId: "turn",
@@ -156,14 +158,18 @@ test("the coordinator collects commands and linked evidence only from its own th
     prompt: "Investigate",
     threadSource: "security_validation",
     cyberAccessProgram: "standard",
+    async onCoordinatorAnswer() {
+      usageAtAnswer = usage.length;
+      return undefined;
+    },
     linkedEvidence: {
-      async item(event, read, invocation) {
+      async item(event, invocation) {
         const origin = capture(event);
         if (!origin) return;
         if (isCommandEvidence(origin))
           commandOutputs.push(origin.result.output);
         else records.push(origin);
-        await linked(origin, read, invocation);
+        await linked(origin, invocation);
       },
       usage(v) {
         usage.push(v);
@@ -201,7 +207,11 @@ test("the coordinator collects commands and linked evidence only from its own th
     }).text,
   ).toContain("last witness");
   expect(errors).toEqual([]);
-  expect(usage).toMatchObject([{ input_tokens: 7, output_tokens: 4 }]);
+  expect(usageAtAnswer).toBe(2);
+  expect(usage).toMatchObject([
+    { input_tokens: 2, output_tokens: 1 },
+    { input_tokens: 5, output_tokens: 3 },
+  ]);
 });
 
 test("evidence pages require exact, own JSON paths", () => {
@@ -246,13 +256,8 @@ test("native permission table merging cannot silently widen linked evidence sess
 
 function replayUsage() {
   const deltas: ScanTokenUsage[] = [];
-  const recovery: DependencyCoordinatorRecovery = {
-    sent: true,
-    terminalError: false,
-    parents: new Map(),
-    pendingWrites: new Set(),
-    usage: new Map(),
-  };
+  const recovery = new DependencyCoordinatorRecovery();
+  recovery.sent = true;
   function connect() {
     const session = createDependencyCoordinatorSession(
       { async item() {}, usage: (value) => deltas.push(value) },
