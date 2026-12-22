@@ -9276,7 +9276,7 @@ export async function main(
       htmlReportRequested: () => frameworkFlags.htmlReport,
       reportPrefix: legacy ? "exploitability" : "validation",
       currentDirectory: dependencies.currentDirectory,
-      environment: dependencies.environment,
+      projectConfig: (file) => selectedProjectConfig(file, dependencies),
       stderr: errorOutput,
       setExitCode(code, format) {
         exitCode = code;

@@ -12,7 +12,6 @@ import {
 } from "./options.js";
 import type { FindingInput } from "./analyzers/repository/findings.js";
 import { readUtf8InputFile } from "../prompt-files.js";
-import { configuredEnvironmentEntry } from "../auth.js";
 import { resolveConfigPath } from "../config-path.js";
 import {
   withDependencyCheckOutput,
@@ -31,7 +30,6 @@ import {
 } from "./report/text.js";
 import { CodexSecurityError } from "../errors.js";
 import {
-  readProjectConfig,
   projectValidation,
   type ProjectConfigSource,
 } from "../project-config.js";
@@ -93,7 +91,7 @@ export interface DependencyCliContext {
   outputFilters: readonly (string | undefined)[];
   htmlReportRequested?(): boolean;
   reportPrefix: ReportPrefix;
-  environment: NodeJS.ProcessEnv;
+  projectConfig(file?: string): Promise<ProjectConfigSource | undefined>;
   stderr: Pick<NodeJS.WritableStream, "write">;
   setExitCode(code: number, format: Formatter.Format): void;
   currentDirectory(): string;
@@ -230,17 +228,7 @@ export async function runInvestigation(
       throw new CodexSecurityError(
         "This investigation requires a Git checkout.",
       );
-    const selectedConfig =
-      options.config ??
-      configuredEnvironmentEntry(
-        context.environment ?? process.env,
-        "CODEX_SECURITY_PROJECT_CONFIG",
-      )?.value;
-    const config =
-      selectedConfig === undefined
-        ? undefined
-        : resolveConfigPath(cwd, selectedConfig);
-    const project = config ? await readProjectConfig(config, cwd) : undefined;
+    const project = await context.projectConfig(options.config);
     // Check both the location the caller selected and the file it resolves to.
     const checkoutOwned =
       project?.path !== undefined &&

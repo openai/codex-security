@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { readFile, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { dependencies, type OnCodex } from "./cli-fixtures.js";
@@ -504,6 +504,11 @@ test("validation keeps provider routing in operator configuration", async () => 
   await symlink(repo, alias, process.platform === "win32" ? "junction" : "dir");
   await reject("-c", join(alias, "project.json"));
   if (process.platform !== "win32") {
+    const child = join(repo, "child");
+    const nested = join(home, "nested");
+    await mkdir(child);
+    await symlink(child, nested);
+    await reject("-c", `${nested}/../project.json`);
     const linked = join(home, "linked.json");
     await symlink(config, linked);
     await reject("-c", linked);
@@ -533,7 +538,7 @@ test("validation treats a blank project configuration variable as unset", async 
     output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
     return 0;
   });
-  for (const value of ["", " "]) {
+  for (const value of ["", " \t "]) {
     const result = await run(["validate", "Check rendering"], investigate, {
       CODEX_SECURITY_PROJECT_CONFIG: value,
     });
