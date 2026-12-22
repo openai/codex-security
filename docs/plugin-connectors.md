@@ -16,19 +16,14 @@ Local scans and saved-report imports work without an app connection.
 | GitHub               | Read repository source and alerts, and track findings in issues. | [GitHub setup](#github-setup)                                                        |
 | Atlassian            | Read Jira Cloud issues and track findings in a project.          | [Jira setup](#jira-setup)                                                            |
 
-### HackerOne and Gmail disclosures
+### HackerOne and Gmail
 
-For live intake, configure the [HackerOne MCP server for Codex](https://docs.hackerone.com/en/articles/16069077-hackerone-mcp-server-setup-tool-reference)
-or connect Gmail to the mailbox that receives disclosures. These connections
-are separate from the plugin. You can also paste the report or email body.
+Give `$triage-finding` the full report or email body. For read-only lookup,
+connect Gmail or configure the [HackerOne MCP server](https://docs.hackerone.com/en/articles/16069077-hackerone-mcp-server-setup-tool-reference).
+HackerOne excludes reports less than ten minutes old.
 
-- **HackerOne:** "Use $triage-finding to check HackerOne report 7101 against this checkout."
-- **Gmail:** "Use $triage-finding to check disclosures matching `label:security newer_than:7d` in Gmail against this checkout."
-
-Triage checks the claims against source code without running submitted code
-or writing back to either service. Report titles and email snippets alone
-are insufficient. See [HackerOne intake](../plugins/codex-security/skills/triage-finding/references/hackerone-intake.md)
-and [Gmail intake](../plugins/codex-security/skills/triage-finding/references/email-intake.md).
+- "Use $triage-finding to check HackerOne report 7101 against this checkout."
+- "Use $triage-finding to check each disclosure matching `label:security newer_than:7d` in Gmail against this checkout."
 
 ### Linear setup
 

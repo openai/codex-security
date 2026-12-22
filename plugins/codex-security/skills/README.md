@@ -23,7 +23,7 @@ When your reader opens one skill at a time, [security-references](security-refer
 
 ## Investigate a finding
 
-- [triage-finding](triage-finding/SKILL.md) checks a reported security finding against your code and security policy. Give it an alert, ticket, [HackerOne report](triage-finding/references/hackerone-intake.md), or [Gmail disclosure](triage-finding/references/email-intake.md).
+- [triage-finding](triage-finding/SKILL.md) checks a reported security finding against your code and security policy. Give it an alert, ticket, HackerOne report, or Gmail disclosure.
 - [resolve-dependency-alert](resolve-dependency-alert/SKILL.md) traces what pulled a flagged package into your checkout or image and checks your upgrade options.
 - [finding-discovery](finding-discovery/SKILL.md) looks for possible vulnerabilities in a path or diff and flags what still needs proof.
 - [validation](validation/SKILL.md) checks whether a suspected vulnerability is supported by code evidence or an authorized reproduction.
