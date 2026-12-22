@@ -7,6 +7,7 @@ import { z } from "zod";
 import { asRecord } from "./record.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
 import { CLI_NAME } from "./version.js";
+import { historicalTime } from "./workbench/completion-time.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
 // include additional metadata, and JSON output retains the original reply.
@@ -138,6 +139,16 @@ function quantity(count: unknown, noun: string, suffix = "s") {
 
 const shortId = (value: unknown) => clean(value).slice(0, 8);
 
+function savedMilliseconds(value: string, rounding: "floor" | "ceil") {
+  const time = historicalTime(value);
+  if (!time) return Date.parse(value);
+  const millis = Number(time.fraction.slice(0, 3).padEnd(3, "0"));
+  // The workbench strips trailing zeros. Any remaining digits put activity
+  // strictly after that millisecond, even at the exact 24-hour cutoff.
+  const roundUp = rounding === "ceil" && time.fraction.length > 3;
+  return time.second * 1000 + millis + (roundUp ? 1 : 0);
+}
+
 export function savedScanTimestamps(scan: Record<string, unknown>) {
   const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
   const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
@@ -259,7 +270,7 @@ export function renderScanHistory(
       matches?.length &&
       typeof entry["knownSince"] === "string"
     ) {
-      const since = Date.parse(entry["knownSince"]);
+      const since = savedMilliseconds(entry["knownSince"], "floor");
       if (Number.isFinite(since)) {
         const ids = scans?.length
           ? ` in ${shortId(scans[0])}${scans.length > 1 ? ` … ${shortId(scans.at(-1))}` : ""}`
@@ -343,7 +354,8 @@ export function renderScanHistory(
     for (const scan of scans) {
       const status = clean(scan.progress.status);
       const statusLabel = scanStatusLabel(status);
-      const started = clean(scan["startedAt"]).slice(0, 10);
+      const start = clean(scan["startedAt"]);
+      const started = start.slice(0, /^\d{8}/u.test(start) ? 8 : 10);
       const findings = clean(scan["findingCount"]);
       const repositoryPath = scan.targetPath;
       const label = repositoryLabel(repositoryPath);
@@ -371,8 +383,8 @@ export function renderScanHistory(
       if (
         status === "running" &&
         typeof updatedAt === "string" &&
-        (options.now ?? Date.now()) - Date.parse(updatedAt) >=
-          STALE_SCAN_MILLISECONDS
+        savedMilliseconds(updatedAt, "ceil") <=
+          (options.now ?? Date.now()) - STALE_SCAN_MILLISECONDS
       ) {
         lines.push(display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`));
         if (
