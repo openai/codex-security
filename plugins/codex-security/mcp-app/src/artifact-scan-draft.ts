@@ -528,36 +528,36 @@ export async function recordCodexSecurityWorkerScanDraft(
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
   }
   const findingScope = workerFindingScope(context);
-  const {
-    input: scoped,
-    warnings = [],
-    documentWarning,
-  } = await writeWorkerDraft(context, async () => {
-    const preserved = await preserveScanDraft(context, {
-      ...parsed,
-      findings: findingsWithinScope(parsed.findings, findingScope),
-    });
-    const destination = await artifactDestination(
-      context,
-      ["result.json"],
-      "worker scan draft",
-    );
-    await replaceArtifactJson(destination, preserved.input);
-    // A late Markdown write must not overwrite the next attempt's model.
-    const documentWarning = await saveThreatModelDocument(
-      context,
-      preserved.input.threatModel,
-    );
-    return { ...preserved, documentWarning };
-  });
+  const { input: scoped, warnings: preservedWarnings } = await writeWorkerDraft(
+    context,
+    async () => {
+      const preserved = await preserveScanDraft(context, {
+        ...parsed,
+        findings: findingsWithinScope(parsed.findings, findingScope),
+      });
+      const destination = await artifactDestination(
+        context,
+        ["result.json"],
+        "worker scan draft",
+      );
+      await replaceArtifactJson(destination, preserved.input);
+      // A late Markdown write must not overwrite the next attempt's model.
+      const documentWarning = await saveThreatModelDocument(
+        context,
+        preserved.input.threatModel,
+      );
+      if (documentWarning !== undefined)
+        (preserved.warnings ??= []).push(documentWarning);
+      return preserved;
+    },
+  );
 
   return draftResult(
     parsed.scanId,
     scoped.findings.length,
     scoped.reviewState,
     [
-      ...warnings,
-      ...(documentWarning === undefined ? [] : [documentWarning]),
+      ...(preservedWarnings ?? []),
       ...(await sourceReferenceWarnings(
         context.repoRoot,
         parsed.findings,
