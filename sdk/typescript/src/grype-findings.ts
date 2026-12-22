@@ -95,7 +95,7 @@ function archivePaths(raw: string, access: string, java: boolean) {
   const nameOf = (path: string) =>
     "/" + path.replace(/^(?:\.?\/)?(?:[a-z]:\/?)?/iu, "");
   const resolved = nameOf(raw);
-  const literal = raw && nameOf(access).startsWith(resolved);
+  const literal = raw && (!access || nameOf(access).startsWith(resolved));
   const separator = java ? /!\/|:(?![\\/])/gu : /!\//gu;
   return (path: string, member = "") => {
     if (!path) return "";
@@ -118,10 +118,10 @@ function archivePaths(raw: string, access: string, java: boolean) {
     const first = name.search(separator);
     if (first < 0) return "";
     // A colon before !/ is a member boundary only after a known outer name.
+    const outer = name.slice(0, first);
+    const known = resolved.endsWith(outer) || outer.endsWith(resolved);
     const modern = name.indexOf("!/");
-    return modern > first && !resolved.endsWith(name.slice(0, first))
-      ? name.slice(modern)
-      : name.slice(first);
+    return name.slice(modern > first && !known ? modern : first);
   };
 }
 

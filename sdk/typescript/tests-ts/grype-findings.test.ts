@@ -333,6 +333,9 @@ test("nested Java members keep their identity across Syft path formats and point
   );
   for (const variant of [
     jar({ path, fullPath: mixed }),
+    jar({ path, fullPath: "/checkout/" + mixed }),
+    jar({ path, fullPath: "/build!/" + fullPath }),
+    jar({ path: "app.war", accessPath: "/" + path, fullPath: mixed }),
     jar({ path, fullPath: path + "!/lib/a.jar" }, path + "!/lib/a.jar:b.jar"),
     jar({ path, fullPath: path + "!/lib/a.jar", accessPath: "/" + fullPath }),
     jar({ path }, legacy + ":parser"),
