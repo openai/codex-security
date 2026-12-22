@@ -158,14 +158,10 @@ function existingReview(
   const reviews: unknown = JSON.parse(raw);
   if (!Array.isArray(reviews))
     throw new Error("Expected a list of reviews with commit metadata.");
-  let branchInUse = false;
-  let incomplete = false;
+  // Keep looking for an exact match: recovery does not require a push.
+  let pushBlockReason: string | undefined;
   for (const row of reviews) {
-    const review = asRecord(row);
-    if (!review) {
-      incomplete = true;
-      continue;
-    }
+    const review = asRecord(row) ?? {};
     const sameProject = gitlab
       ? sameGitLabProject(review)
       : sameGitHubProject(review, fork);
@@ -188,17 +184,13 @@ function existingReview(
       head &&
       head !== commit
     )
-      branchInUse = true;
-    else incomplete = true;
+      pushBlockReason =
+        "An open review uses this branch with a different commit. Review it before publishing.";
+    else
+      pushBlockReason ??=
+        "Incomplete review metadata. Cannot confirm that this branch is safe to push.";
   }
-  if (branchInUse)
-    throw new Error(
-      "An open review uses this branch with a different commit. Review it before publishing.",
-    );
-  if (incomplete)
-    throw new Error(
-      "Incomplete review metadata. Cannot confirm that this branch is safe to push.",
-    );
+  if (pushBlockReason) throw new Error(pushBlockReason);
   if (reviews.length >= reviewPageSize)
     throw new Error(
       "Review lookup reached the page limit. Check for open reviews on this branch before publishing manually.",
