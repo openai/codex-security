@@ -68,7 +68,7 @@ import {
   DependencyReviewRejection,
   investigationSchema,
   assessmentItems,
-  verifyAssessment,
+  prepareAssessments,
   type AssessmentContext,
   isPositiveUse,
   verifyProposedUse,
@@ -328,18 +328,12 @@ function assessmentTool({
     }),
     async run(args: unknown) {
       const { assessments } = assessmentInput.parse(args);
-      const prepared = await Promise.all(
-        assessments.map(async (a) => {
-          const proposed = "use" in a ? a.use : a.disposition;
-          const context = contextForScope(proposed.scope);
-          const value = await verifyAssessment(context, a);
-          const id = "assessment:" + a.id.replace(/^assessment:/u, "");
-          return { id, expectedRevision: a.expectedRevision, value };
-        }),
-      );
+      const prepared = await prepareAssessments(assessments, contextForScope);
       assertWritable();
       const claims = store.transaction(() =>
-        prepared.map(({ id, expectedRevision, value }) => {
+        prepared.map(({ item, value }) => {
+          const id = "assessment:" + item.id.replace(/^assessment:/u, "");
+          const { expectedRevision } = item;
           const finding = value.kind === "use" ? value.use : value.disposition;
           assertReviewedPremises(store, finding.premises ?? []);
           if (value.kind === "disposition" && expectedRevision > 0) {

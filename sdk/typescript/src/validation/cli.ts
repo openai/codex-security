@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { text, filePath } from "./schemas.js";
 import { endpointScope } from "./caller-scope.js";
 import { investigationSubject } from "./package.js";
@@ -11,6 +12,7 @@ import {
 } from "./options.js";
 import type { FindingInput } from "./analyzers/repository/findings.js";
 import { readUtf8InputFile } from "../prompt-files.js";
+import { resolveInputPath } from "../runtime.js";
 import { environmentEntry } from "../auth.js";
 import { resolveConfigPath } from "../config-path.js";
 import {
@@ -231,21 +233,20 @@ export async function runInvestigation(
       throw new CodexSecurityError(
         "This investigation requires a Git checkout.",
       );
-    const selectedConfig =
-      options.config ??
-      environmentEntry(
-        context.environment ?? process.env,
-        "CODEX_SECURITY_PROJECT_CONFIG",
-      );
-    const config =
-      selectedConfig === undefined
-        ? undefined
-        : resolveConfigPath(cwd, selectedConfig);
-    const project = config ? await readProjectConfig(config, cwd) : undefined;
-    // Check both the location the caller selected and the file it resolves to.
+    const envConfig = environmentEntry(
+      context.environment ?? process.env,
+      "CODEX_SECURITY_PROJECT_CONFIG",
+    );
+    const selected =
+      options.config ?? (envConfig?.trim() ? envConfig : undefined);
+    const path =
+      selected === undefined ? undefined : resolveInputPath(selected, cwd);
+    const project = path ? await readProjectConfig(path) : undefined;
+    // Resolving a symlink followed by .. can erase the checkout path the caller selected.
     const checkoutOwned =
+      path !== undefined &&
       project?.path !== undefined &&
-      ((await gitProtectionRoots(project.directory, signal, true)).length > 0 ||
+      ((await gitProtectionRoots(dirname(path), signal, true)).length > 0 ||
         (await gitMarkerRoot(project.path, signal, "nearest", true)) !== null);
     const runAgent = await context.createAgent(project, checkoutOwned, {
       model: options.model,

@@ -17,9 +17,13 @@ test("matches the daily FIRST archive locally without disclosing the CVE list", 
         `#model_version:v4,score_date:${date}T00:00:00+0000`,
         "cve,epss,percentile",
         "CVE-2099-1000,0,0",
-        "CVE-2099-1001,2.1e-3,0.4",
+        "CVE-2099-1001,0.2,0.1",
         "CVE-2099-1002,,0.7",
+        // A CRLF after an empty percentile must not turn it into a zero.
+        "CVE-2099-1000,0.8,",
         "CVE-2099-9999,0.9,0.99",
+        // The final row can update a requested CVE without a trailing newline.
+        "CVE-2099-1001,2.1e-3,0.4",
       ].join("\r\n");
       return new Response(gzipSync(csv));
     },

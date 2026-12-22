@@ -4,16 +4,15 @@ import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { pipedWorkbench } from "./support/commands.ts";
-import {
-  createWorkbenchFixture,
-  createDeepScan,
-} from "./workbench-command-fixture.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 test(
   "handoff leases, thread ownership and investigation policy match the CLI",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { scanId, scanDir, command, state, db } = await createDeepScan(t);
+    const { scanId, scanDir, command, state, openDatabase } =
+      await pendingLaunch(t, "standard");
+    const db = openDatabase();
     const claimToken = randomUUID(),
       replacement = "recovery_" + randomUUID();
     const native = (name: string, fields: Record<string, unknown> = {}) =>
@@ -27,9 +26,6 @@ test(
           CODEX_SECURITY_SCAN_ID: scanId,
         },
       );
-    db.prepare(
-      `UPDATE scans SET mode='standard',phase='preflight',handoff_status='pending',handoff_claim_token=NULL,continuation_thread_id=NULL,deep_scan_owner_thread_id=NULL WHERE id=?`,
-    ).run(scanId);
     const claim = native("claim-handoff-delivery", { claimToken });
     assert.equal(claim.results.handoffClaimToken, claimToken);
     assert.deepEqual(
@@ -139,9 +135,9 @@ async function pendingLaunch(t: TestContext, mode: "deep" | "standard") {
   await command("create-workspace", { ...setup, threadId: "owner" });
   await command("save-workspace", setup);
   const {
-    results: { scanId },
+    results: { scanId, scanDir },
   } = await command("start-scan", { workspaceId, scanRoot });
-  return { ...fixture, scanId };
+  return { ...fixture, scanId, scanDir };
 }
 
 test("racing claims begin one Standard review and preserve submillisecond allowances", async (t) => {
@@ -307,17 +303,17 @@ test("an identical launch committed during admission is joined without a confirm
   assert.equal(result.deepScan.scanId, winner);
 });
 
-test("fractional investigation time survives the second boundary until expiry", async () => {
+test("a fractional investigation allowance rolls over the second boundary", async () => {
   const { scanTimeBudget } = await importSource("src/scan-time-budget.ts");
   const { timestamp } = await importSource("src/workbench/usage-values.ts");
   const { startedAt, deadlineAt } = scanTimeBudget(
     0.000021,
     Date.UTC(2026, 0, 1, 0, 0, 0, 999),
   );
-  assert.equal(timestamp(deadlineAt) - timestamp(startedAt), 1260n);
+  assert.equal(startedAt, "2026-01-01T00:00:00.999Z");
+  assert.equal(deadlineAt, "2026-01-01T00:00:01.000260Z");
   assert.equal(
     timestamp(deadlineAt) - timestamp("2026-01-01T00:00:01.000259Z"),
     1n,
   );
-  assert.equal(timestamp(deadlineAt), timestamp("2026-01-01T00:00:01.000260Z"));
 });

@@ -110,6 +110,10 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
   const ghsa = "GHSA-aaaa-bbbb-cccc";
+  const pip = (name: string, range: string) => ({
+    package: { ecosystem: "pip", name },
+    vulnerable_version_range: range,
+  });
   const github = {
     ghsa_id: ghsa,
     cve_id: cve,
@@ -123,19 +127,13 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
     withdrawn_at: null,
     vulnerabilities: [
       {
-        package: { ecosystem: "pip", name: "Sample_Codec" },
-        vulnerable_version_range: "= 1.2.0",
+        ...pip("Sample_Codec", "= 1.2.0"),
         first_patched_version: "1.3.0",
         vulnerable_functions: [],
       },
-      {
-        package: { ecosystem: "pip", name: "build" },
-        vulnerable_version_range: ">= 1.0, = 1.2.0+cpu",
-      },
-      {
-        package: { ecosystem: "pip", name: "other" },
-        vulnerable_version_range: "before the patch",
-      },
+      pip("build", ">= 1.0, = 1.2.0+cpu"),
+      pip("other", "before the patch"),
+      pip("app", "< 4.1.3.post1"),
     ],
   };
   const { advisories } = await lookupDependencyAdvisory(
@@ -179,6 +177,8 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
   expect(check("1.2.1")).toMatchObject({ affected: false });
   expect(check("1.2+CPU", "PyPI:build")).toMatchObject({ affected: true });
   expect(check("1.2", "PyPI:build")).toMatchObject({ affected: false });
+  expect(check("4.1.3rc1", "PyPI:app")).toMatchObject({ affected: true });
+  expect(check("4.1.3.post1", "PyPI:app")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
@@ -529,10 +529,18 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("2.1+cpu", "==2.1")).toBe(true);
   expect(affected("2.1+cpu", ">=2.1+cpu")).toBeUndefined();
   expect(affected("1.0rc2", ">1.0rc1,<1.1")).toBe(true);
+  for (const suffix of ["+cpu", ".post1"]) {
+    expect(affected("1.0rc1" + suffix, ">1.0rc1")).toBe(false);
+    expect(affected("1.0" + suffix, ">1.0rc1")).toBe(true);
+  }
   expect(affected("1.0rc2", "<1.0")).toBe(false);
   expect(affected("1.0.post1", ">1.0")).toBe(false);
   expect(affected("1.0.poſt1", ">1.0")).toBeUndefined();
   expect(affected("1.0+K", "==1.0+k")).toBeUndefined();
   expect(affected("1.0.post1.dev1", "<1.0.post1")).toBe(false);
   expect(affected("1.0.dev1", ">=1.0.dev0,<=1.0")).toBe(true);
+  expect(affected("1.5", ">=1.0, <2, ")).toBe(true);
+  expect(affected("2.0", ">=1.0, <2,")).toBe(false);
+  for (const invalid of [",", ",>=1", ">=1,,", ">=1, ,<2,"])
+    expect(affected("1.5", invalid)).toBeUndefined();
 });

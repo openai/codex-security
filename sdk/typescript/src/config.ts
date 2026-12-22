@@ -136,22 +136,24 @@ export function parseCodexSettings(contents: string): TomlTable {
 }
 
 /**
- * @internal Read only the native sign-in preferences. Scans with independently
- * supplied credentials may not have access to the ambient home.
+ * @internal Login requires UTF-8. Scans may lack access to the ambient home,
+ * but a bad byte in a comment must not discard readable sign-in restrictions.
  */
 export async function readCodexAuthConfig(
   home: string,
-  required = false,
+  login = false,
 ): Promise<JsonObject> {
+  const path = join(home, "config.toml");
   let config: TomlTable;
   try {
-    config = parseCodexSettings(
-      await readFile(join(home, "config.toml"), "utf8"),
-    );
+    const source = login ? readUtf8File(path) : readFile(path, "utf8");
+    config = parseCodexSettings(await source);
   } catch (error) {
-    if (!required || nodeErrorCode(error) === "ENOENT") return {};
+    if (!login || nodeErrorCode(error) === "ENOENT") return {};
+    const detail = errorMessage(error);
+    const from = detail.includes(path) ? "" : ` from ${path}`;
     throw new ConfigurationError(
-      `Could not read Codex sign-in settings from ${join(home, "config.toml")}: ${error instanceof Error ? error.message : String(error)}`,
+      `Could not read Codex sign-in settings${from}: ${detail}`,
       { cause: error },
     );
   }
@@ -326,11 +328,6 @@ export function scanProviderAuth(
     providerManaged,
     commandAuth: provider?.["auth"] != null,
   };
-}
-
-/** @internal */
-export function hasCommandAuth(config: Readonly<JsonObject>): boolean {
-  return scanProviderAuth(config).commandAuth;
 }
 
 /** @internal Keep host-side helpers independent of the source checkout. */
