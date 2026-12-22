@@ -1916,7 +1916,11 @@ node() {
       expect(failed.outputs).toEqual({});
 
       const observer = "Start release progress observer";
-      const step = namedStep(workflow.jobs[job]!.steps!, observer);
+      const jobSteps = workflow.jobs[job]!.steps!;
+      const step = namedStep(jobSteps, observer);
+      expect(jobSteps.slice(0, jobSteps.indexOf(step))).toContainEqual(
+        expect.objectContaining({ id: "dispatch" }),
+      );
       expect(step["continue-on-error"]).toBe(true);
       expect(step.if).toBe("steps.dispatch.outputs.run-id != ''");
       steps.dispatch.outputs = result.outputs;
@@ -1925,12 +1929,25 @@ node() {
         job,
         observer,
         {},
-        'timeout() { echo "$@"; }',
+        "timeout() { printf '%s\\n' \"$@\"; }",
       );
-      expect(watch.stdout.trim()).toBe(
-        "--kill-after=5s 10s gh workflow run release-progress.yml " +
-          `--repo ${releaseRepository} --ref main -f run-id=12345 -f watch=true`,
-      );
+      expect(watch.status).toBe(0);
+      expect(watch.stdout.trim().split("\n")).toEqual([
+        "--kill-after=5s",
+        "10s",
+        "gh",
+        "workflow",
+        "run",
+        "release-progress.yml",
+        "--repo",
+        releaseRepository,
+        "--ref",
+        "main",
+        "-f",
+        "run-id=12345",
+        "-f",
+        "watch=true",
+      ]);
     },
   );
 

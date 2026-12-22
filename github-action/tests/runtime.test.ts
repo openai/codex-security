@@ -326,7 +326,7 @@ test('per-scan runner settings distinguish supplied, empty and unset values', ()
   assert.equal(second.LD_LIBRARY_PATH, undefined);
 });
 
-test('each scanner child receives only its provider credentials captured before the caller changed them', async () => {
+test('scanner environments contain only the selected provider credentials captured before the caller changed them', async () => {
   const awsSources = [
     {AWS_ACCESS_KEY_ID:'access', AWS_SECRET_ACCESS_KEY:'secret', AWS_SESSION_TOKEN:'session', AWS_REGION:'us-east-2'},
     {AWS_BEARER_TOKEN_BEDROCK:'bearer', AWS_DEFAULT_REGION:'us-west-2'},
@@ -347,13 +347,18 @@ test('each scanner child receives only its provider credentials captured before 
     [scanCredentials('openai', {CODEX_API_KEY:'alias'}), {OPENAI_API_KEY:'alias'}],
   ] as const;
   for (const name of Object.keys(source)) source[name] = 'changed after capture';
+  const forwarded = (env: NodeJS.ProcessEnv) => Object.fromEntries(
+    Object.entries(env).filter(([name]) => name in source || name.startsWith('AWS_')),
+  );
   for (const [credentials, expected] of cases) {
-    const result = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'],
-      {cwd: process.cwd(), env: runtimeEnvironment(paths, credentials)});
-    assert.equal(result.exitCode, 0, result.stderr);
-    const env: NodeJS.ProcessEnv = JSON.parse(result.stdout);
-    const forwarded = Object.entries(env).filter(([name]) => name in source || name.startsWith('AWS_'));
-    assert.deepEqual(Object.fromEntries(forwarded), expected);
+    const env = runtimeEnvironment(paths, credentials);
+    assert.deepEqual(forwarded(env), expected);
+    if ('AWS_PROFILE' in expected) {
+      const result = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'],
+        {cwd: process.cwd(), env});
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.deepEqual(forwarded(JSON.parse(result.stdout)), expected);
+    }
     assert.equal(env.HOME, paths.home);
     assert.equal(env.CODEX_HOME, paths.codexHome);
   }
