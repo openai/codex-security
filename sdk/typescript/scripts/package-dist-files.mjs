@@ -289,6 +289,7 @@ const distModules = [
   "finding-retrieval",
   "contract-values",
   "workbench-arguments",
+  "workbench/completion-time",
   "executable-path",
   "finding-workflow",
   "workflow-receipts",

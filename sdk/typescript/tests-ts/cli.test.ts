@@ -1304,7 +1304,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
 
   test("inactive runs show their last activity and offer resume only with a delivered thread and recipe", async () => {
     const cutoff = "2026-07-23T12:00:00.000Z";
-    const older = "2026-07-22T23:59:59.999999Z";
     const deepId = "58abce09-d500-4ec3-82b2-97b41a52ee20";
     const standardId = "cc434a20-6832-4df2-949f-0c28797448ea";
     const running = {
@@ -1323,7 +1322,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const inactive = [
       { ...running, scanId: deepId },
       { ...running, scanId: standardId, mode: "standard" },
-      { ...running, scanId: "diff", mode: "diff", updatedAt: older },
+      { ...running, scanId: "diff", mode: "diff" },
       { ...running, scanId: "no-recipe", recipeAvailable: false },
       { ...running, scanId: "pending", handoffStatus: "pending" },
       { ...running, scanId: "no-thread", continuationThreadId: "" },
@@ -1352,9 +1351,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(stdout).toMatch(/completed\n.*sibling.*COMPLETE/);
     expect(stdout).toContain("local  ·  9 scans  ·  latest: 8 findings");
     expect(stdout).toMatch(/failed\n.*local.*FAILED/);
-    for (const { scanId, updatedAt } of inactive)
+    for (const { scanId } of inactive)
       expect(stdout).toMatch(
-        new RegExp(scanId + "\n.*RUNNING\n +Last activity: " + updatedAt),
+        new RegExp(scanId + "\n.*RUNNING\n +Last activity: " + cutoff),
       );
     expect(stdout.match(/Last activity:/g)).toHaveLength(inactive.length);
     expect(stdout.match(/codex-security scans resume.*/g)).toEqual([
@@ -1408,7 +1407,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       findingId: "internal-id",
       occurrenceId: "internal-occ",
       locations: [{ path: "auth.ts", startLine: 34 }],
-      knownSince: "2026-06-16T01:59:59.999999+02:00",
+      knownSince: "2026-06-14T22:00:00-02:00",
       knownScanIds: [first, "abcdefgh-middle", last],
       matches: [
         {

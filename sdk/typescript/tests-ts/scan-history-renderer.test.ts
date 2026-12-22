@@ -22,6 +22,40 @@ describe("scan history renderer", () => {
     );
   });
 
+  test("uses the UTC day of a compact timestamp for linked findings", () => {
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches: [{ scanId: "earlier" }],
+      knownSince: "20260616T015959.999999+0200",
+    };
+    expect(show({ findings: [entry] })).toContain("Known since Jun 15, 2026");
+  });
+
+  test("keeps saved activity timestamps intact at the 24-hour cutoff", () => {
+    const running = {
+      ...scan,
+      progress: { status: "running" },
+      startedAt: "20260720T120000Z",
+      findingCount: 0,
+      recipeAvailable: true,
+      handoffStatus: "delivered",
+      continuationThreadId: "saved",
+    };
+    const list = (updatedAt: string) =>
+      renderScanHistory({ scans: [{ ...running, updatedAt }] }, "list", {
+        ...plain,
+        now: Date.parse("2026-07-24T12:00:00.000Z"),
+      });
+    const older = "20260723T105959.999999-0100";
+    const inactive = list(older);
+    expect(inactive).toContain(`Last activity: ${older}\n`);
+    expect(inactive).toContain(`scans resume ${scan.scanId}`);
+    expect(inactive).toMatch(/20260720\s/);
+    expect(list("20260723T140000.000001+0200")).not.toContain("Last activity:");
+    expect(list("2026-07-23T12:00:00.000001Z")).not.toContain("Last activity:");
+  });
+
   test("incomplete historical evidence still shows the finding", () => {
     const matches: JsonObject[] = [
       { title: "Earlier" },

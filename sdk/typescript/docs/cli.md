@@ -3375,9 +3375,11 @@ codex-security scans list --scan-root /path/to/security-scans
 codex-security scans resume SCAN_ID
 ```
 
-The terminal list shows the full scan ID and labels the last activity of a
-`running` scan after 24 hours without an update. For a Standard or Deep Scan with a saved
-launch recipe and its original session, it also shows the resume command to use after interruption.
+The terminal list shows the full scan ID. After 24 hours without an update,
+a `running` scan shows its last activity in the original timestamp format,
+including compact timestamps from older scans. For a Standard or Deep Scan
+with a saved launch recipe and its original session, the list also shows
+the resume command to use after interruption.
 
 The scan must still be `running`, with its original checkout, output directory,
 and Codex session in the same state directory. Checkout identity, revision, and
