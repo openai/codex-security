@@ -55,14 +55,8 @@ test(
       writeFileSync(path, manifest);
       return { scanId, scanDir, path, manifest };
     }
-    const { scanId, scanDir, path, manifest } = await draft("native");
-    const reference = await draft("cli");
-    const expected = await command("fail-scan", {
-      scanId: reference.scanId,
-      message,
-    });
+    const { scanId, scanDir, path, manifest } = await draft("interrupted");
     const db = openDatabase();
-    const fail = () => stopScan(db, state, "fail-scan", { scanId, message });
     for (const defect of ["checkpoint", "artifacts", "digest"]) {
       const damaged = await draft(defect);
       if (defect === "checkpoint")
@@ -97,13 +91,21 @@ test(
       db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)!.status,
       "running",
     );
-    const result = await fail();
-    assert.deepEqual(result.scan.warnings, expected.scan.warnings);
+    const result = await command("fail-scan", { scanId, message });
+    assert.equal(result.scan.progress.status, "failed");
+    assert.equal(result.scan.warnings.length, 1);
+    assert.match(
+      result.scan.warnings[0],
+      /Saved parent findings: expected a file inside the scan directory/,
+    );
     assert.equal(result.scan.resultsRecoveryNeeded, false);
     assert.deepEqual(result, await command("get-scan", { scanId }));
     assert.equal(readFileSync(path, "utf8"), manifest);
     assert.equal(existsSync(join(scanDir, "findings.json")), false);
-    assert.deepEqual(await fail(), result);
+    assert.deepEqual(
+      await stopScan(db, state, "fail-scan", { scanId, message }),
+      result,
+    );
   },
 );
 
@@ -155,10 +157,10 @@ test(
       result,
       await command("cancel-scan", { scanId, threadId: "owner" }),
     );
-    assert.deepEqual(
-      invoke("fail-scan", { claimToken, message: "late failure" }),
-      await command("get-scan", { scanId }),
-    );
+    const late = invoke("fail-scan", { claimToken, message: "late failure" });
+    assert.equal(late.scan.progress.status, "canceled");
+    assert.equal(late.scan.canceledAt, result.results.canceledAt);
+    assert.deepEqual(late, await command("get-scan", { scanId }));
   },
 );
 
