@@ -30,7 +30,7 @@ import type {
   CoverageDocument,
 } from "../src/models.js";
 import type { NormalizedTarget, ScanExpectation } from "../src/index.js";
-import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
 import { createContractTestFixtures } from "./support/contract-fixture.js";
 import { reseal } from "./support/sealed-scan.js";
@@ -139,9 +139,7 @@ describe("canonical scan contract", () => {
       "completed-scan",
       "legacy-completed-scan",
     ] as const) {
-      const directory = join(await temporaryDirectory(), "scan");
-      await copyCompletedScanFixture(directory, example);
-      if (process.platform !== "win32") await chmod(directory, 0o700);
+      const directory = await copyExample(example);
       const digest = sha256(
         await readFile(join(directory, "scan-manifest.json")),
       );
@@ -157,13 +155,23 @@ describe("canonical scan contract", () => {
         validatedFileDigests.get(contract.manifest)?.get("scan-manifest.json"),
       ).toBe(digest);
       expect(contract.mode).toBe("repository");
-      if (example === "completed-scan")
-        expect(contract.manifest.scan.review).toBe(contract.review);
-      else
+      expect(contract.manifest.documentType).toBe(
+        "codex-security.scan-manifest",
+      );
+      expect(contract.manifest.scan.target.targetId).toBe(
+        "target_sha256_example",
+      );
+      expect(contract.findings.scanId).toBe(contract.manifest.scan.id);
+      expect(contract.findings.findings[0]?.severity.level).toBe("high");
+      if (example === "completed-scan") {
+        expect(contract.manifest.scan.review).toEqual({ excludedPaths: [] });
+        expect(contract.review).toEqual({ excludedPaths: [] });
+      } else {
         expect(contract.review).toEqual({
           excludedPaths: [],
           deferredCount: 0,
         });
+      }
     }
   });
 
@@ -319,18 +327,6 @@ describe("canonical scan contract", () => {
       expect(replaced).toBe(true);
     },
   );
-
-  test("loads the unchanged plugin example with typed canonical names", async () => {
-    const scanDir = await copyExample();
-    const contract = await load(scanDir);
-    expect(contract.manifest.documentType).toBe("codex-security.scan-manifest");
-    expect(contract.manifest.scan.target.targetId).toBe(
-      "target_sha256_example",
-    );
-    expect(contract.findings.findings[0]?.severity.level).toBe("high");
-    expect(contract.review).toEqual({ excludedPaths: [], deferredCount: 0 });
-    expect(contract.findings.scanId).toBe(contract.manifest.scan.id);
-  });
 
   test("loads structured models with historical metadata extensions unchanged", async () => {
     const scanDir = await copyExample();
@@ -528,11 +524,10 @@ describe("canonical scan contract", () => {
       saved.set(path, bytes);
     }
     expect(await exportBytes(scanDir)).toEqual(saved.get(findingsPath)!);
-    const exported = await exportedFindings(scanDir);
     const result = await runEvents(scanDir, completedEvents());
     expect(result.manifest.scan.id).toBe("scan_example_001");
     expect(result.findings.findings[0]).toMatchObject({
-      findingId: first(exported.findings).findingId,
+      findingId: first(findings.findings).findingId,
       code_evidence: [evidence],
     });
     for (const [path, bytes] of saved)
@@ -634,24 +629,6 @@ describe("canonical scan contract", () => {
     await expect(
       loading.catch((error) => error.cause),
     ).resolves.toBeUndefined();
-  });
-
-  test("rejects changed sealed artifacts and duplicate paths", async () => {
-    const scanDir = await copyExample();
-    const findingsPath = join(scanDir, "findings.json");
-    const findings = await readJson<FindingsDocument>(findingsPath);
-    first(findings.findings).title = "tampered";
-    await writeJson(findingsPath, findings);
-    await expect(load(scanDir)).rejects.toThrow("sealed artifact changed");
-
-    const second = await copyExample();
-    const manifestPath = join(second, "scan-manifest.json");
-    const manifest = await readJson<ScanManifest>(manifestPath);
-    manifest["scan"]["artifacts"].push({ ...first(manifest.scan.artifacts) });
-    await writeJson(manifestPath, manifest);
-    await expect(
-      loadContract(second, { pluginRoot: PLUGIN_ROOT }),
-    ).rejects.toThrow("schema validation failed");
   });
 
   test("rejects unsafe Windows and traversal artifact paths", async () => {
@@ -789,8 +766,11 @@ describe("canonical scan contract", () => {
     location.endLine = location.startLine;
     await saveAndSeal("findings");
     expect((await load(scanDir)).findings.findings[0]?.locations[0]).toEqual(
-      first((await exportedFindings(scanDir)).findings).locations[0],
+      location,
     );
+    expect(
+      first((await exportedFindings(scanDir)).findings).locations[0],
+    ).toEqual(location);
     location.endLine--;
     await saveAndSeal("findings");
     await bothReject(

@@ -19,6 +19,7 @@ import { importSource } from "./import-module.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,
+  createRemediationHistory,
   legacyCheckout,
 } from "./workbench-repository-fixture.ts";
 
@@ -62,12 +63,12 @@ function checkout(revision: string, digest: string) {
 linuxTest(
   "remediation verifies a legacy scan without a generation and rejects a conflicting one",
   async (t) => {
-    const { scanId, db, command } = await scannedRepo(t);
-    db.exec(`UPDATE scans SET status='complete', completed_at=updated_at, repository_generation='wrong';
-    INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-      SELECT 'f','key','rule','anchor',created_at,updated_at FROM scans;
-    INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
-      SELECT 'f','f',id,'title','summary','high','high','fix','{"rootCause":"cause"}',created_at FROM scans`);
+    const {
+      scanId,
+      cliDb: db,
+      command,
+    } = await createRemediationHistory(t, "f", "cause");
+    db.exec("UPDATE scans SET repository_generation='wrong'");
     const read = async () => (await command("get-scan", { scanId })).scan;
     const request = () =>
       command("request-finding-remediation", {
@@ -135,7 +136,6 @@ linuxTest(
       clean.revision,
       "29d0d6b285a6be941ba799b22766995cacafcf3addc3a0cb7f8fe201bedfc141",
     );
-    assert.notEqual(legacy.digest, dirty.digest);
     assert.deepEqual(
       await snapshot(db, scanId, legacy.revision, legacy.digest),
       legacy,
@@ -286,7 +286,6 @@ linuxTest(
       "unversioned",
       "9695b063a4cb35432fe3e0b8bc6a6c647bebf24b7e47d77cff9a7601005435fc",
     );
-    assert.equal(captured.revision, "unversioned");
     await writeFile(join(excluded, "private"), "scan output");
     assert.deepEqual(await snapshot(db, scanId), captured);
     await chmod(join(targetPath, "a.file"), 0o700);

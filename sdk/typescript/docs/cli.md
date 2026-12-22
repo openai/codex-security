@@ -1171,6 +1171,12 @@ by `scans show`.
 | `findings.json`      | Reported findings, source locations and supporting evidence.                                                                                                                                             |
 | `report.md`          | A readable summary of the scope and findings.                                                                                                                                                            |
 
+For Standard scans, **Files reviewed** counts only the in-scope paths a reviewer
+explicitly recorded. Each path counts once. `scans show` displays this count after
+the first recorded review. In JSON, use `progress.coverage.filesReviewed`.
+The source file count (`filesTotal`) comes from a separate inventory and may be
+an estimate. Avoid using these two counts to calculate a completion percentage.
+
 When a checkpoint is retained, `checkpoint-head.json` identifies the file in
 `checkpoints/`. In a retained draft or checkpoint, `reviewState.deferred` lists
 unfinished work and `reviewState.openQuestions` lists follow-up questions.
@@ -1540,6 +1546,9 @@ ignores directory symlinks.
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
 | Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
 
+Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
+(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`.
+
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The
 reviewer checks how the application uses the affected code before reporting a finding.
@@ -1583,10 +1592,16 @@ Finding package metadata in an external directory does not prove that the
 implementation is available.
 
 By default, `--on-lead-resolution-failure=warn` skips malformed lockfiles
-and groups matches without readable source in one warning. Use
-`--on-lead-resolution-failure=fail` to stop before Standard starts in either
-case. Both policies allow a scan with no identified versions or inconclusive
-version comparisons.
+and groups matches without readable source in one warning. For duplicate IDs
+in a pnpm package map or shard, it warns once per map and keeps a release
+when all entries point to a registry and their supplied integrity, tarball
+and registry values agree. Equivalent URL origins count as the same source.
+Tarball paths must match exactly. Other IDs in the map remain eligible.
+Repeated top-level `packages` keys in a single document make the lockfile
+ambiguous, so the scanner skips it with a warning.
+With `--on-lead-resolution-failure=fail`, any duplicate ID or other resolution
+failure stops the scan before Standard starts. Both policies allow a scan
+with no identified versions or inconclusive version comparisons.
 
 #### How Codex prioritizes dependencies
 
@@ -2181,8 +2196,9 @@ cs dependency alerts ./project > alerts.sarif
 ```
 
 The command writes SARIF 2.1.0 to standard output and warnings to standard
-error. Each result points to the files that establish the affected version.
-Review the match to determine whether the vulnerable code is reachable.
+error. It counts repeated pnpm releases once and skips conflicting IDs.
+Each result points to the files that establish the affected version. Review
+the match to determine whether the vulnerable code is reachable.
 
 ## Review one system across repositories
 
@@ -3396,9 +3412,11 @@ codex-security scans list --scan-root /path/to/security-scans
 codex-security scans resume SCAN_ID
 ```
 
-The terminal list shows the full scan ID and labels the last activity of a
-`running` scan after 24 hours without an update. For a Standard or Deep Scan with a saved
-launch recipe and its original session, it also shows the resume command to use after interruption.
+The terminal list shows the full scan ID. After 24 hours without an update,
+a `running` scan shows its last activity in the original timestamp format,
+including compact timestamps from older scans. For a Standard or Deep Scan
+with a saved launch recipe and its original session, the list also shows
+the resume command to use after interruption.
 
 The scan must still be `running`, with its original checkout, output directory,
 and Codex session in the same state directory. Checkout identity, revision, and

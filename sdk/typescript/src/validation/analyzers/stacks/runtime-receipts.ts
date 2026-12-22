@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { JsonValue } from "../../../config.js";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { dependencyRecordHash } from "../../record-hash.js";
+import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
 import {
   dependencyGraphEvidenceFormat,
   sampledGraphMetadata,
@@ -51,7 +52,7 @@ export async function prepareRuntimeEvidence(
   raw: unknown,
   repository: string,
   signal?: AbortSignal,
-) {
+): Promise<DependencyEvidenceRecord> {
   const input = runtimeEvidenceInputSchema.parse(raw);
   signal?.throwIfAborted();
   let result: JsonValue;
@@ -81,19 +82,31 @@ export async function prepareRuntimeEvidence(
   } else {
     result = input.result;
   }
-  const record = {
-    server: input.server,
-    tool: input.tool,
+  const { server, tool, scope } = input;
+  // Hash the supplied result before adding the host's wrapper and provenance.
+  const sha256 = dependencyRecordHash({
+    server,
+    tool,
     ...(input.arguments !== undefined && { arguments: input.arguments }),
-    ...(input.scope !== undefined && { scope: input.scope }),
+    ...(scope !== undefined && { scope }),
     result,
     ...(input.resource && { resourceSha256: input.resource.sha256 }),
+  });
+  return {
+    sha256,
+    server,
+    tool,
+    arguments: {
+      scope,
+      arguments: input.arguments,
+      provenance: "caller_imported",
+      verification: "unverified",
+    },
+    result: structuredRuntimeResult(result),
   };
-  const sha256 = dependencyRecordHash(record);
-  return { sha256, record };
 }
 
-export function structuredRuntimeResult(raw: unknown) {
+function structuredRuntimeResult(raw: unknown) {
   return isRecord(raw) &&
     ("structuredContent" in raw ||
       "structured_content" in raw ||

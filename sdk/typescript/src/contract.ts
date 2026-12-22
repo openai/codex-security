@@ -162,34 +162,6 @@ export function safeScopePath(value: string): string {
   }
 }
 
-export async function readCompletedThreatModelPath(
-  directory: string,
-  manifest: ScanManifest,
-  signal?: AbortSignal,
-  pluginRoot?: string,
-): Promise<string | null> {
-  // Bind the optional document to the manifest the SDK already validated.
-  const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
-  if (!digest) return null;
-  const helper = await contractHelper();
-  if (!manifest.scan.threatModel) {
-    const historical = await helper.readThreatModelExport(
-      directory,
-      signal,
-      "sha256:" + digest,
-      pluginRoot,
-    );
-    return historical.path;
-  }
-  const { threatModelPath } = await helper.loadSealedContract(directory, {
-    pluginRoot,
-    profile: "threat-model",
-    expectedManifestDigest: `sha256:${digest}`,
-    signal,
-  });
-  return threatModelPath;
-}
-
 function validateExpectation(
   manifest: ScanManifest,
   mode: LoadedContract["mode"],

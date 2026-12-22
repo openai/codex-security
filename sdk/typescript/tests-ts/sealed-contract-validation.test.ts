@@ -41,11 +41,14 @@ async function profiles(
   } else await expect(tracked).rejects.toThrow(tracking);
 
   const loaded = loadContract(scan.scanDir, { pluginRoot });
-  if (sdk === "accept") {
-    const contract = await loaded;
-    expect(contract.manifest).toEqual(scan.manifest);
-    expect(contract.findings).toEqual(scan.findings);
-  } else await expect(loaded).rejects.toThrow(sdk);
+  if (sdk !== "accept") {
+    await expect(loaded).rejects.toThrow(sdk);
+    return;
+  }
+  const contract = await loaded;
+  expect(contract.manifest).toEqual(scan.manifest);
+  expect(contract.findings).toEqual(scan.findings);
+  return contract.review;
 }
 
 async function artifact(scan: Scan, path: string) {
@@ -103,18 +106,14 @@ test.each(["deferred", "receiptRefs"])(
     Reflect.deleteProperty(target, field);
     await scan.save();
     await profiles(scan, field);
-    await profiles(
+    const review = await profiles(
       scan,
       "accept",
       field === "deferred" ? "accept" : "",
       custom.pluginRoot,
     );
-    if (field === "deferred") {
-      const { review } = await loadContract(scan.scanDir, {
-        pluginRoot: custom.pluginRoot,
-      });
+    if (field === "deferred")
       expect(review).not.toHaveProperty("deferredCount");
-    }
   },
 );
 
@@ -420,14 +419,17 @@ test.each([
 });
 
 test.each(["findings.json", "coverage.json"])(
-  "requires a seal for %s",
+  "requires exactly one seal for %s",
   async (path) => {
     const scan = await fixture();
-    scan.manifest.scan.artifacts = scan.manifest.scan.artifacts.filter(
-      (a) => a.path !== path,
-    );
+    const { artifacts } = scan.manifest.scan;
+    const seal = artifacts.find((a) => a.path === path)!;
+    scan.manifest.scan.artifacts = artifacts.filter((a) => a.path !== path);
     await scan.save();
     await profiles(scan, "scan-manifest.json");
+    scan.manifest.scan.artifacts.push(seal, seal);
+    await scan.save();
+    await profiles(scan, "schema validation failed");
   },
 );
 

@@ -238,44 +238,27 @@ function buildFindingInput(record: SastBenchRecord, caseId: string) {
   return findingLines.join("\n");
 }
 
-export function buildPromptVars(
+function buildPromptfooTest<Metadata extends Record<string, unknown>>(
   record: SastBenchRecord,
   index: number,
-  targetRoot: string | undefined = DEFAULT_TARGET_ROOT,
+  targetRoot: string,
+  metadata: Metadata,
 ) {
   const caseId = `sastbench-${String(index).padStart(6, "0")}`;
-  return {
+  const vars = {
     case_id: caseId,
     target_repo: path.join(path.resolve(targetRoot), repositoryStateId(record)),
     finding_input: buildFindingInput(record, caseId),
   };
-}
-
-function buildPromptfooTest<Metadata extends Record<string, unknown>>(
-  record: SastBenchRecord,
-  index: number,
-  targetRoot: string | undefined,
-  metadata: Metadata,
-) {
-  const vars = buildPromptVars(record, index, targetRoot);
   return {
-    description: `SastBench case ${vars.case_id}`,
+    description: `SastBench case ${caseId}`,
     metadata: {
-      case_id: vars.case_id,
+      case_id: caseId,
       ground_truth: record.ground_truth,
       ...metadata,
     },
     vars,
   };
-}
-
-export function generatePromptfooTests(
-  records: SastBenchRecord[],
-  targetRoot: string | undefined = DEFAULT_TARGET_ROOT,
-) {
-  return records.map((record: SastBenchRecord, index: number) =>
-    buildPromptfooTest(record, index, targetRoot, {}),
-  );
 }
 
 function evidenceSizeBucket(record: SastBenchRecord) {
@@ -421,20 +404,6 @@ export function selectRepresentativeSample(
   return selectedEntries.sort((left, right) => left.index - right.index);
 }
 
-export function generateRepresentativeSampleTests(
-  records: SastBenchRecord[],
-  targetRoot: string | undefined = DEFAULT_TARGET_ROOT,
-  sampleSpec: SampleSpec = REPRESENTATIVE_SAMPLE_SPEC,
-) {
-  return selectRepresentativeSample(records, sampleSpec).map((entry) =>
-    buildPromptfooTest(entry.record, entry.index, targetRoot, {
-      sample_profile: sampleSpec.profile,
-      sample_stratum: entry.sampleStratum,
-      sample_weight: entry.sampleWeight,
-    }),
-  );
-}
-
 interface GenerateOptions {
   dataset?: SastBenchRecord[];
   datasetPath?: string;
@@ -442,17 +411,30 @@ interface GenerateOptions {
   sampleSpec?: SampleSpec;
 }
 
+function generationInputs(options: GenerateOptions) {
+  return {
+    records:
+      options.dataset ||
+      loadDataset(options.datasetPath || DEFAULT_DATASET_PATH),
+    targetRoot: options.targetRoot || DEFAULT_TARGET_ROOT,
+  };
+}
+
 export function generateTests(options: GenerateOptions = {}) {
-  return generatePromptfooTests(
-    options.dataset || loadDataset(options.datasetPath || DEFAULT_DATASET_PATH),
-    options.targetRoot || DEFAULT_TARGET_ROOT,
+  const { records, targetRoot } = generationInputs(options);
+  return records.map((record, index) =>
+    buildPromptfooTest(record, index, targetRoot, {}),
   );
 }
 
 export function generateSampleTests(options: GenerateOptions = {}) {
-  return generateRepresentativeSampleTests(
-    options.dataset || loadDataset(options.datasetPath || DEFAULT_DATASET_PATH),
-    options.targetRoot || DEFAULT_TARGET_ROOT,
-    options.sampleSpec,
+  const { records, targetRoot } = generationInputs(options);
+  const { sampleSpec = REPRESENTATIVE_SAMPLE_SPEC } = options;
+  return selectRepresentativeSample(records, sampleSpec).map((entry) =>
+    buildPromptfooTest(entry.record, entry.index, targetRoot, {
+      sample_profile: sampleSpec.profile,
+      sample_stratum: entry.sampleStratum,
+      sample_weight: entry.sampleWeight,
+    }),
   );
 }
