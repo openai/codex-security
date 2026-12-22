@@ -588,7 +588,11 @@ source = { registry = "https://pypi.org/simple" }
       });
       const call = toolServer(overrides)!;
       await writeJson(file, [{ ...rows[0], source: prefix + "decoder.py" }]);
-      await call("check_sources");
+      expect(await call("check_sources")).toMatchObject({
+        resolved: 1,
+        unresolved: 0,
+        invalidRows: [],
+      });
     },
   };
   const result = await resolveDependencies(options);
