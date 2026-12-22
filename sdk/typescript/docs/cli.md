@@ -3967,6 +3967,14 @@ These flags customize `--mode multi-pass` (serial by default).
 - `--allow-no-patch` enables judge-confirmed existing fixes. Requires
   `--candidates` and defaults off.
 - `--max-rounds N` limits rounds per finding (default `3`).
+- `--solver-model`, `--reviewer-model` and `--judge-model` override `--model`
+  for their respective roles. The reviewer model applies to all three reviews.
+
+For example, use Astra for solving and review and keep the default Sol judge.
+
+```bash
+cs patch finding.md --mode multi-pass --solver-model gpt-6.3-astra --reviewer-model gpt-6-astra
+```
 
 Counts must be positive integers. Larger values increase model usage.
 Validation and sandbox flags require standard mode.
@@ -4109,8 +4117,8 @@ counts as a failed patch (exit code 2).
 ### Choose a patch model
 
 Patching focuses on fixing a known vulnerability while preserving valid
-behavior. With the built-in OpenAI provider, the CLI normally prefers `gpt-6.2-astra`
-for `patch` and the patch step of `scan --patch` when you haven't chosen a
+behavior. With the built-in OpenAI provider, the CLI prefers `gpt-6.2-astra`
+for standard `patch` and the patch step of `scan --patch` when you haven't chosen a
 model. Discovery and validation keep their usual settings.
 
 Astra requires access for your login or API project, reasoning effort and
@@ -4119,12 +4127,9 @@ model (default `gpt-5.6-sol`).
 
 - Standard mode prints the model, effort and reason on stderr and uses that
   model for the batch and `--assess-patch-risk`.
-- In multi-pass mode, Blue alone prefers `gpt-6-sol` for solvers and reviewers.
-  If any visible model offers Red, solvers prefer `gpt-6.3-astra` and reviewers
-  prefer `gpt-6-astra`. Both models must support the requested access and effort.
-  With Standard, unknown access or an unavailable pair, solvers use the usual
-  patch selection and reviewers keep the configured default. The judge keeps
-  the configured default. An explicit model applies to all roles.
+- Multi-pass defaults to `gpt-6-sol` for all roles on OpenAI. Set `--model`
+  for the whole run or [override individual roles](#choose-a-patch-mode).
+  Changing a role model starts a new checkpoint.
 
 With the built-in OpenAI provider, local `patch` commands use their own
 credentials and Daybreak settings. When Daybreak is unset, they check the

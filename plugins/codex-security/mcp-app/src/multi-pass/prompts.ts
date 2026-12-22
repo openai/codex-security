@@ -42,10 +42,6 @@ const graph = z
   .parse(readFlow("graph"));
 
 const score = z.number().min(0).max(10);
-const modelPair = z.strictObject({
-  solver: z.string().min(1),
-  reviewer: z.string().min(1),
-});
 const agent = z.strictObject({
   history: z.literal(true),
   prompt_file: z.string(),
@@ -58,7 +54,6 @@ const config = z
     max_rounds: z.int().positive(),
     accept_thresh: score,
     iter_stop_thresh: score,
-    model_defaults: z.strictObject({ blue: modelPair, red: modelPair }),
     solver: agent,
     reviewers: z
       .array(
@@ -119,7 +114,6 @@ const reviews = z
 
 export const flow = {
   graph,
-  modelDefaults: config.model_defaults,
   reviewers: config.reviewers.map(({ id }) => id),
   maxRounds: config.max_rounds,
   acceptThreshold: config.accept_thresh,

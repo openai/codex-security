@@ -667,6 +667,13 @@ function repositoryArgs(label = "Repository to inspect") {
 }
 
 const MODEL_OPTIONS = modelOptions();
+const DEFAULT_MULTI_PASS_MODEL = "gpt-6-sol";
+const MULTI_PASS_MODEL_OPTIONS = commandOptions({
+  solverModel: "Override --model for every multi-pass solver.",
+  reviewerModel: "Override --model for all three multi-pass reviewers.",
+  judgeModel:
+    "Override --model for the multi-pass judge, including reassessment.",
+});
 type ModelCliOptions = z.infer<typeof MODEL_OPTIONS>;
 const MATCHING_OPTIONS = modelOptions(
   "Model for finding matching (default: Codex's configured model).",
@@ -8607,8 +8614,9 @@ export async function main(
           ),
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
+        ...MULTI_PASS_MODEL_OPTIONS.shape,
         ...modelOptions(
-          `Pin the model for all patch roles. Multi-pass prefers solver and reviewer models by available Daybreak tier. On OpenAI, prefer Daybreak Blue when available and ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
+          `Set the model for all patch roles. Multi-pass defaults to ${DEFAULT_MULTI_PASS_MODEL} on OpenAI. Standard patching prefers ${PREFERRED_PATCH_MODEL} when compatible, otherwise ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Prefer Daybreak Blue when available. Use --codex daybreak=false for Standard access.`,
         ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
@@ -8684,10 +8692,13 @@ export async function main(
           } else if (
             options.candidates !== undefined ||
             options.allowNoPatch ||
+            options.solverModel ||
+            options.reviewerModel ||
+            options.judgeModel ||
             options.maxRounds !== undefined
           ) {
             throw new CodexSecurityError(
-              "--candidates, --allow-no-patch and --max-rounds require --mode multi-pass.",
+              "--candidates, --allow-no-patch, --max-rounds, --solver-model, --reviewer-model and --judge-model require --mode multi-pass.",
             );
           }
           const { savedFindings, linear } = resolveRemediationInputs(
@@ -12839,6 +12850,7 @@ async function executeDependencyAgent(
 }
 
 type MultiPassOptions = SkillConfiguration &
+  z.infer<typeof MULTI_PASS_MODEL_OPTIONS> &
   Pick<
     MultiPassPatchInput,
     "repository" | "signal" | "candidates" | "allowNoPatch" | "maxRounds"
@@ -12899,12 +12911,23 @@ async function prepareMultiPassRuntime(
   );
   const effective = mergeCodexOverrides(ambient, overrides);
   const provider = String(effective["model_provider"] ?? "openai");
+  if (provider === "openai" && overrides["model"] === undefined) {
+    // Final verification and optional risk assessment use the shared model.
+    options.model = DEFAULT_MULTI_PASS_MODEL;
+    overrides["model"] = options.model;
+  }
+  const config = scanModelConfiguration(
+    await mergedCodexConfig({ codexOverrides: overrides }),
+  );
+  const models = {
+    solver: options.solverModel ?? config.model,
+    reviewer: options.reviewerModel ?? config.model,
+    judge: options.judgeModel ?? config.model,
+  };
   // Only a digest crosses into the controller or binds a checkpoint.
   const digest = workflowDigest({
-    ...scanModelConfiguration(
-      await mergedCodexConfig({ codexOverrides: overrides }),
-    ),
-    automaticPatchModel: overrides["model"] === undefined,
+    ...config,
+    models,
     provider,
     providerConfiguration: asRecord(effective["model_providers"])?.[provider],
     auth,
@@ -12921,13 +12944,15 @@ async function prepareMultiPassRuntime(
     onEvent,
     ...patchRole
   }) => {
+    const { role } = patchRole;
+    const model =
+      models[role === "solver" || role === "judge" ? role : "reviewer"];
     const response = captureOutput();
     const diagnostic = captureOutput();
     const status = await runSkill(
       "fix-finding",
       [],
-      // Automatic selection by a solver must not pin later or resumed roles.
-      { ...options },
+      options,
       response.stream,
       diagnostic.stream,
       dependencies,
@@ -12938,7 +12963,7 @@ async function prepareMultiPassRuntime(
         signal,
         onEvent,
         patchRole,
-        skillOverrides: overrides,
+        skillOverrides: { ...overrides, model },
       },
     );
     signal.throwIfAborted();
@@ -13622,9 +13647,7 @@ async function runSkill(
                 onAccessWarning: (message: string) =>
                   stderr.write(`${safePatchText(message)}\n`),
                 onAutomaticPatchModel:
-                  patch &&
-                  patchRole?.role !== "judge" &&
-                  overrides["model"] === undefined
+                  patch && !readOnlyReview && overrides["model"] === undefined
                     ? (selected, reason, program) => {
                         configuration.model = selected;
                         if (configuration.patchAccess && program)
@@ -13897,9 +13920,7 @@ export async function readSkillCommandOutput(
       ...(resumeId
         ? { threadId: resumeId, excludeTurns: false }
         : { threadSource: appServer.threadSource }),
-      ...(patchChoice?.entry
-        ? { model: String(patchChoice.entry["model"]) }
-        : {}),
+      ...(patchChoice?.entry ? { model: PREFERRED_PATCH_MODEL } : {}),
       ...(appServer.modelProvider === undefined
         ? {}
         : { modelProvider: appServer.modelProvider }),
@@ -13969,7 +13990,7 @@ export async function readSkillCommandOutput(
       );
       if (connectionClosed) return;
     }
-    if (!coordinator) {
+    if (!coordinator && appServer.sandbox !== "read-only") {
       if (
         appServer.onAutomaticPatchModel &&
         config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model &&
@@ -13980,14 +14001,11 @@ export async function readSkillCommandOutput(
           config,
           selectedProgram(),
           request,
-          appServer.patchRole,
         );
         if (connectionClosed) return;
       }
-      if (appServer.sandbox !== "read-only") {
-        startThread();
-        return;
-      }
+      startThread();
+      return;
     }
     if (!Array.isArray(layers))
       return fail(
@@ -14117,7 +14135,7 @@ export async function readSkillCommandOutput(
           provider = result.modelProvider;
           if (
             patchChoice?.entry &&
-            (model !== patchChoice.entry["model"] || provider !== "openai")
+            (model !== PREFERRED_PATCH_MODEL || provider !== "openai")
           ) {
             fail(
               "Codex did not start the patch with the requested model and provider.",

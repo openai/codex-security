@@ -47,36 +47,6 @@ function catalog(
   };
 }
 
-test.each([
-  [false, "gpt-6-sol", "gpt-6-sol"],
-  [true, "gpt-6.3-astra", "gpt-6-astra"],
-] as const)(
-  "multi-pass respects Blue while selecting by Red availability (%p)",
-  async (red, solver, reviewer) => {
-    const config = { model_reasoning_effort: "high" };
-    const request: Request = async (_, params): Promise<JsonObject> =>
-      params["cursor"]
-        ? catalog(red ? ["daybreakRed"] : ["standard"])
-        : {
-            data: ["gpt-6-sol", "gpt-6.3-astra", "gpt-6-astra"].map(
-              (model) => ({
-                model,
-                supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-                availableAccessPrograms: { cyber: ["daybreakBlue"] },
-              }),
-            ),
-            nextCursor: "next",
-          };
-    const choose = async (role: "solver" | "behavior") =>
-      (await preferredPatchModel(config, "daybreakBlue", request, role))
-        .entry?.["model"];
-    expect(await choose("solver")).toBe(solver);
-    expect(await choose("behavior")).toBe(reviewer);
-    config.model_reasoning_effort = "unsupported";
-    expect(await choose("behavior")).toBeUndefined();
-  },
-);
-
 test("prefers Blue for the selected hidden model on a later catalog page", async () => {
   const program = await select(
     withFeatures(async (method, params): Promise<JsonObject> => {

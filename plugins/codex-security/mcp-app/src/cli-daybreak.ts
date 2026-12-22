@@ -1,4 +1,3 @@
-import type { PatchRole } from "./multi-pass/turn.js";
 import type { JsonObject } from "./multi-pass/host.js";
 import { asRecord, isRecord } from "./record.js";
 
@@ -147,7 +146,6 @@ export async function preferredPatchModel(
   config: JsonObject,
   program: CyberAccessProgram | undefined,
   request: AppServerRequest,
-  role?: PatchRole["role"],
 ): Promise<{ entry?: Record<string, unknown>; reason: string }> {
   const daybreak = program
     ? program !== "standard"
@@ -157,56 +155,9 @@ export async function preferredPatchModel(
     if (features?.get("cli_daybreak") !== true)
       return { reason: "Codex did not confirm Daybreak is enabled" };
   }
-  const check = (entry?: Record<string, unknown>) =>
-    patchModelChoice(entry, config, program, daybreak);
-  if (role && daybreak) {
-    const { flow } = await import("./multi-pass/prompts.js");
-    const models = new Map<string, Record<string, unknown>>();
-    let red = false;
-    // Red can be available on a different model from the one used for this turn.
-    try {
-      for await (const entry of listEntries(request, "model/list", {
-        includeHidden: false,
-      })) {
-        const { model, hidden, availableAccessPrograms } = entry;
-        if (hidden || typeof model !== "string") continue;
-        const access = asRecord(availableAccessPrograms);
-        const programs = access?.["cyber"];
-        if (!Array.isArray(programs) || !daybreakAvailable(access)) continue;
-        red ||= programs.includes("daybreakRed");
-        models.set(model, entry);
-      }
-    } catch {
-      models.clear();
-    }
-    const pair = red ? flow.modelDefaults.red : flow.modelDefaults.blue;
-    const solver = check(models.get(pair.solver));
-    const reviewer = check(models.get(pair.reviewer));
-    if (solver.entry && reviewer.entry)
-      return role === "solver" ? solver : reviewer;
-    if (role === "solver") return check(models.get(PREFERRED_PATCH_MODEL));
-  }
-  if (role && role !== "solver") return { reason: "configured reviewer model" };
   const entry = await findModel(request, PREFERRED_PATCH_MODEL, false).catch(
     () => undefined,
   );
-  return check(entry);
-}
-
-function daybreakAvailable(access: Record<string, unknown> | undefined) {
-  const availability = access?.["daybreakAvailability"];
-  return (
-    availability !== "enrollmentRequired" &&
-    availability !== "unavailableForModel"
-  );
-}
-
-function patchModelChoice(
-  entry: Record<string, unknown> | undefined,
-  config: JsonObject,
-  program: CyberAccessProgram | undefined,
-  daybreak: boolean,
-) {
   if (!entry || entry["hidden"] === true)
     return {
       reason: `Codex did not list ${PREFERRED_PATCH_MODEL} as available`,
@@ -226,12 +177,15 @@ function patchModelChoice(
 
   const access = asRecord(entry["availableAccessPrograms"]);
   const programs = Array.isArray(access?.["cyber"]) ? access["cyber"] : [];
+  const availability = access?.["daybreakAvailability"];
   const requested =
     program ?? (daybreak ? daybreakProgram(programs) : "standard");
   if (
     !requested ||
     !programs.includes(requested) ||
-    (daybreak && !daybreakAvailable(access))
+    (daybreak &&
+      (availability === "enrollmentRequired" ||
+        availability === "unavailableForModel"))
   )
     return {
       reason: `Codex did not confirm the requested access for ${PREFERRED_PATCH_MODEL}`,

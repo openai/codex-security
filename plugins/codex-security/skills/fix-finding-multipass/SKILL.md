@@ -7,6 +7,10 @@ description: Propose and refine a fix with multiple iterative turns. Use only wh
 
 Coordinate native Codex subagents for one finding at the requested Git revision (default `HEAD`). Pin the commit and leave the user's checkout and index untouched.
 
+## Model setup
+
+Default every role to `gpt-6-sol`, including Daybreak Blue. For ChatGPT, call `get_codex_security_daybreak_access` once if available. Only a fresh Red grant changes the defaults to `gpt-6.3-astra` for solvers and `gpt-6-astra` for reviewers. Judges stay on Sol. Set each `spawn_agent` model from the user’s role-specific choice, shared choice or default, in that order.
+
 ## Keep assignments independent
 
 Treat every solver, reviewer and judge as an isolated assignment. Start each in a fresh conversation with `spawn_agent` and `fork_turns: "none"`. Give each a separate disposable copy outside the user's checkout and specify its working directory. Use host-enforced isolation when available.
@@ -18,12 +22,6 @@ Include this instruction in every assignment.
 Keep agent identities, progress and transcripts out of all handoffs.
 
 Read the [round settings](../../multi-pass/flows/latest.yaml) and [transitions](../../multi-pass/flows/graph.yaml). Resolve role prompts and the scoring rubric under `../../multi-pass/prompt/` relative to this skill. Skip `upstream_comparison`. Give each agent the pinned base, finding, execution constraints, [evidence rules](../../multi-pass/prompt/runtime/evidence.txt) and its role prompt. Where prompts mention a runtime, container or output path, use the assignment's disposable copy and exchange reports in messages.
-
-## Choose models once
-
-Honor explicit user model choices. For automatic OpenAI selection, use `get_codex_security_daybreak_access` once if available for the active ChatGPT account. Skip the account check for API keys, other providers or an explicit Standard selection. Use only a fresh, granted result. Choose `model_defaults.red` from the round settings if the programs include Daybreak Red, even alongside Blue. Otherwise choose `model_defaults.blue` for Daybreak Blue.
-
-Check that both models are available for the current settings with `list_agent_models`. When supported, pass the pair's `solver` as the model for every solver and `reviewer` for every completeness, behavior and maintainability reviewer, including later rounds. Keep the judge's model unchanged. If access is unknown or the pair cannot be selected, keep normal model inheritance. Never change the access program or retry a refusal with another model.
 
 ## Run a round
 

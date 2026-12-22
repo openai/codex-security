@@ -222,6 +222,9 @@ describe("scan and patch workflow", () => {
       "--candidates",
       "--allow-no-patch",
       "--max-rounds",
+      "--solver-model",
+      "--reviewer-model",
+      "--judge-model",
     ])
       expect(help.stdout).toContain(flag);
   });
@@ -270,6 +273,9 @@ describe("scan and patch workflow", () => {
     for (const [options, error] of [
       ["--mode deep", "--mode"],
       ["--candidates 1", "--mode multi-pass"],
+      ["--solver-model solve", "--mode multi-pass"],
+      ["--reviewer-model review", "--mode multi-pass"],
+      ["--judge-model score", "--mode multi-pass"],
       ["--allow-no-patch", "--mode multi-pass"],
       ["--mode multi-pass --allow-no-patch", "--candidates"],
       ["--allow-no-patch --resume-pr branch", "--resume-pr"],

@@ -3,14 +3,6 @@ max_rounds: 3
 accept_thresh: 7
 iter_stop_thresh: 9
 
-model_defaults:
-  blue:
-    solver: gpt-6-sol
-    reviewer: gpt-6-sol
-  red:
-    solver: gpt-6.3-astra
-    reviewer: gpt-6-astra
-
 solver:
   history: true
   juice: 256

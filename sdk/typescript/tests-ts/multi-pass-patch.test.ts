@@ -1272,19 +1272,40 @@ test.each([
   },
 );
 
-test("automatic solver model selection stays local to one turn", async () => {
-  const f = await fixture({ automaticModel: true });
-  const { exitCode, stderr } = await f.cli([finding], {
-    async runCodex(args, output) {
-      const session = output!.appServer!;
-      if (session.patchSchema!["title"] === "SolverReport")
-        session.onAutomaticPatchModel!("solver-model", "fixture");
-      else expect(args).not.toContain('model="solver-model"');
-      return f.codex(args, output);
-    },
-  });
-  expect(exitCode, stderr).toBe(0);
-});
+test.each([
+  ["", "gpt-6-sol", "gpt-6-sol", "gpt-6-sol"],
+  ["--model shared --reviewer-model review", "shared", "review", "shared"],
+  [
+    "--solver-model solve --reviewer-model review --judge-model score",
+    "solve",
+    "review",
+    "score",
+  ],
+] as const)(
+  "multi-pass role models %s",
+  async (flags, solver, reviewer, judge) => {
+    const f = await fixture({ automaticModel: true });
+    const { exitCode, stderr } = await f.cli(
+      [finding, ...flags.split(" ").filter(Boolean)],
+      {
+        async runCodex(args, output) {
+          const { patchRole, onAutomaticPatchModel } = output!.appServer!;
+          const model =
+            patchRole === "solver"
+              ? solver
+              : patchRole === "judge"
+                ? judge
+                : reviewer;
+          expect(args).toContain(`model="${model}"`);
+          expect(onAutomaticPatchModel).toBeUndefined();
+          return f.codex(args, output);
+        },
+      },
+    );
+    expect(exitCode, stderr).toBe(0);
+    expect(f.turns).toHaveLength(5);
+  },
+);
 
 test("one local finding reviews three HEAD candidates without scanning the working tree", async () => {
   const f = await fixture();
