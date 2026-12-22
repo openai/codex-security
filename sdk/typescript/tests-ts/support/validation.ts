@@ -26,22 +26,6 @@ export function createValidationFixtures() {
     return { root, repository };
   }
 
-  async function runtimeDirectories() {
-    const { root, repository } = await repositoryDirectories();
-    const codexHome = join(root, "codex-home");
-    await mkdir(codexHome);
-    return { root, repository, codexHome };
-  }
-
-  function runtimePreparer(
-    codexHome: string,
-    overrides: () => Partial<ReturnType<typeof preparedRuntime>>,
-  ) {
-    return async () => ({
-      ...preparedRuntime(codexHome),
-      ...overrides(),
-    });
-  }
   const actualLstat = fsPromises.lstat;
   let systemConfig: string | undefined;
   let guidanceLookup: ReturnType<typeof spyOn<typeof fsPromises, "lstat">>;
@@ -218,7 +202,5 @@ export function createValidationFixtures() {
     persistedValidationClient,
     temporaryDirectory,
     repositoryDirectories,
-    runtimeDirectories,
-    runtimePreparer,
   };
 }

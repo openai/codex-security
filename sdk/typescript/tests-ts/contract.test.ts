@@ -287,7 +287,7 @@ describe("canonical scan contract", () => {
       )("node:fs/promises");
       const original = { lstat: files.lstat, realpath: files.realpath };
       let replaced = false;
-      const inspecting = spyOn(files, "lstat").mockImplementation((async (
+      using _inspecting = spyOn(files, "lstat").mockImplementation((async (
         ...args: Parameters<typeof original.lstat>
       ) => {
         const metadata = await original.lstat(...args);
@@ -300,7 +300,7 @@ describe("canonical scan contract", () => {
         }
         return metadata;
       }) as typeof original.lstat);
-      const resolving = spyOn(files, "realpath").mockImplementation((async (
+      using _resolving = spyOn(files, "realpath").mockImplementation((async (
         ...args: Parameters<typeof original.realpath>
       ) => {
         const canonical = await original.realpath(...args);
@@ -311,17 +311,12 @@ describe("canonical scan contract", () => {
         }
         return canonical;
       }) as typeof original.realpath);
-      try {
-        await expect(
-          readScanFile(scanDir, "coverage.json", "coverage.json"),
-        ).rejects.toThrow(
-          "Scan directory must be an existing non-symlink directory",
-        );
-        expect(replaced).toBe(true);
-      } finally {
-        resolving.mockRestore();
-        inspecting.mockRestore();
-      }
+      await expect(
+        readScanFile(scanDir, "coverage.json", "coverage.json"),
+      ).rejects.toThrow(
+        "Scan directory must be an existing non-symlink directory",
+      );
+      expect(replaced).toBe(true);
     },
   );
 

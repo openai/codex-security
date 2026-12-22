@@ -19,11 +19,9 @@ import {
   withJudge,
 } from "../src/multi-pass/workspace.js";
 import { gitText } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("multi pass role ");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "multi pass role ");
 
 function git(cwd: string, ...args: string[]) {
   return gitText(
@@ -255,7 +253,7 @@ test("patch capture ignores Git metadata rewritten after its index is prepared",
       let rewrites = 0;
       // Deterministically model a surviving solver writing after capture has
       // initialized Git and restored its index, just before collecting edits.
-      const rewrite = spyOn(filesystem, "utimes").mockImplementation(
+      using _rewrite = spyOn(filesystem, "utimes").mockImplementation(
         async (...args) => {
           await original(...args);
           expect(String(args[0])).not.toStartWith(dirname(repo) + sep);
@@ -266,13 +264,9 @@ test("patch capture ignores Git metadata rewritten after its index is prepared",
           rewrites++;
         },
       );
-      try {
-        const result = await capturePatch();
-        expect(rewrites).toBe(1);
-        return result;
-      } finally {
-        rewrite.mockRestore();
-      }
+      const result = await capturePatch();
+      expect(rewrites).toBe(1);
+      return result;
     },
   );
   expect(patch).toContain("+changed\n");
@@ -321,7 +315,7 @@ test("patch capture does not follow a worktree replaced after its index is prepa
     await writeFile(join(repo, "target.txt"), "changed\n");
     const original = filesystem.utimes;
     let replacements = 0;
-    const replace = spyOn(filesystem, "utimes").mockImplementation(
+    using _replace = spyOn(filesystem, "utimes").mockImplementation(
       async (...args) => {
         await original(...args);
         await rename(repo, repo + "-previous");
@@ -333,13 +327,9 @@ test("patch capture does not follow a worktree replaced after its index is prepa
         replacements++;
       },
     );
-    try {
-      const result = await capturePatch();
-      expect(replacements).toBe(1);
-      return result;
-    } finally {
-      replace.mockRestore();
-    }
+    const result = await capturePatch();
+    expect(replacements).toBe(1);
+    return result;
   });
   await expect(patch).rejects.toThrow("Candidate checkout changed");
   await expect(patch).rejects.not.toThrow("synthetic host secret");

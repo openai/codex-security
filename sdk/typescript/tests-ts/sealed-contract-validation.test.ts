@@ -12,16 +12,18 @@ import {
 } from "../src/contract.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   trackingFixture,
   validateTrackingSource,
 } from "./support/tracking-fixture.js";
 
-const fixtures = createApiTestFixtures("sealed-contract-validation-");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(
+  afterEach,
+  "sealed-contract-validation-",
+);
 const fixture = async (count = 1) =>
-  trackingFixture(await fixtures.temporaryDirectory(), count);
+  trackingFixture(await temporaryDirectory(), count);
 type Scan = Awaited<ReturnType<typeof fixture>>;
 
 async function profiles(
@@ -59,7 +61,7 @@ async function artifact(scan: Scan, path: string) {
 }
 
 async function customSchema(name: string) {
-  const pluginRoot = await fixtures.temporaryDirectory();
+  const pluginRoot = await temporaryDirectory();
   await cp(join(PLUGIN_ROOT, "schemas"), join(pluginRoot, "schemas"), {
     recursive: true,
   });
