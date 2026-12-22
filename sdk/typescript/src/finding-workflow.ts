@@ -22,6 +22,8 @@ import { DEFAULT_SCAN_MODE } from "./scan-settings.js";
 import type { LoadedContract } from "./contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
+import { savedScanSource, scanLogSource } from "./scan-logs.js";
+import { requireSelectedScan } from "./saved-scan.js";
 import { canonicalJson, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
@@ -36,6 +38,10 @@ import {
 export type { DedupePendingWrite } from "./workflow-receipts.js";
 export type WorkflowStage = keyof WorkflowReceipts;
 export type { WorkflowState, WorkflowBinding } from "./workflow-receipts.js";
+
+const registeredScanSource = savedScanSource.extend({
+  continuationThreadId: scanLogSource.shape.continuationThreadId,
+});
 
 interface SourceSnapshotOptions {
   optional?: boolean;
@@ -251,8 +257,12 @@ export class FindingWorkflow {
 
   async registeredScan(scanId: string) {
     const { scan, recipe } = await this.call(["get-scan", "--scan-id", scanId]);
-    if (!isRecord(scan))
+    if (
+      !registeredScanSource.validate(scan) ||
+      (recipe != null && !isRecord(recipe))
+    )
       throw new CodexSecurityError("Invalid registered workflow scan.");
+    requireSelectedScan(scanId, scan.scanId, false);
     return { scan, recipe };
   }
 
