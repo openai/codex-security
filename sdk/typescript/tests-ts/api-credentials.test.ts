@@ -363,8 +363,15 @@ describe("CodexSecurity credentials", () => {
   });
 
   test("switches between API-key and stored scans and honors another client's logout", async () => {
-    const { root, repository, pluginPath, dependencies, credentials, managed } =
-      await scanFixture();
+    const {
+      root,
+      repository,
+      pluginPath,
+      dependencies,
+      credentials,
+      managed,
+      home,
+    } = await scanFixture();
     const key = "synthetic-transient-key";
     const environment = {
       ...dependencies.environment,
@@ -434,63 +441,46 @@ describe("CodexSecurity credentials", () => {
     await using other = new TestClient({}, { environment });
     await other.logout();
     expect(existsSync(credentials)).toBe(false);
+    if (process.platform !== "win32")
+      expect(
+        (await stat(join(managed, ".codex-security-logged-out"))).mode & 0o777,
+      ).toBe(0o600);
     await expect(
       client.run(repository, { auth: "chatgpt" }),
     ).rejects.toBeInstanceOf(AuthenticationRequiredError);
     expect(createCodex).toHaveBeenCalledTimes(3);
     expect(existsSync(credentials)).toBe(false);
+    expect(await initialCredentialsAvailable({}, home, managed)).toBe(false);
+    await setCodexSecurityCredentialLogout(managed, false);
+    expect(await initialCredentialsAvailable({}, home, managed)).toBe(true);
+    expect(await readFile(credentials, "utf8")).toBe(ambient);
   });
 
   test.each(["auto", "keyring"] as const)(
     "does not seed a stale ambient file when the %s store may hold a different login",
     async (store) => {
-      const root = await temporaryDirectory();
-      const ambient = join(root, "ambient");
-      const managed = join(root, "managed");
-      await mkdir(ambient, { mode: 0o700 });
-      await mkdir(managed, { mode: 0o700 });
-      await writeFile(
-        join(ambient, "auth.json"),
-        '{"token":"synthetic-ambient"}',
-        { mode: 0o600 },
-      );
+      const { home, managed, credentials } = await credentialFiles();
+      await mkdir(managed, { recursive: true, mode: 0o700 });
       const config = `cli_auth_credentials_store = "${store}"\n`;
       await writeFile(join(managed, "config.toml"), config);
       await setCodexSecurityCredentialLogout(managed, false);
-      expect(await initialCredentialsAvailable({}, ambient, managed)).toBe(
-        false,
-      );
-      expect(existsSync(join(managed, "auth.json"))).toBe(false);
+      expect(await initialCredentialsAvailable({}, home, managed)).toBe(false);
+      expect(existsSync(credentials)).toBe(false);
       // An explicitly file-backed destination must also check the source's active store.
       await writeFile(
         join(managed, "config.toml"),
         'cli_auth_credentials_store = "file"',
       );
-      await writeFile(join(ambient, "config.toml"), config);
-      expect(await initialCredentialsAvailable({}, ambient, managed)).toBe(
-        false,
-      );
-      expect(existsSync(join(managed, "auth.json"))).toBe(false);
+      await writeFile(join(home, "config.toml"), config);
+      expect(await initialCredentialsAvailable({}, home, managed)).toBe(false);
+      expect(existsSync(credentials)).toBe(false);
       // A managed file login takes priority even when the source now uses the keyring.
-      await writeFile(join(managed, "auth.json"), '{"token":"managed"}', {
+      await writeFile(credentials, '{"token":"managed"}', {
         mode: 0o600,
       });
-      expect(await initialCredentialsAvailable({}, ambient, managed)).toBe(
-        true,
-      );
+      expect(await initialCredentialsAvailable({}, home, managed)).toBe(true);
     },
   );
-
-  test("clearing the logout marker allows the ambient file to be imported again", async () => {
-    const { managed, home, credentials } = await credentialFiles();
-    await mkdir(managed, { recursive: true, mode: 0o700 });
-    await setCodexSecurityCredentialLogout(managed, true);
-    expect(await initialCredentialsAvailable({}, home, managed)).toBe(false);
-    expect(existsSync(credentials)).toBe(false);
-    await setCodexSecurityCredentialLogout(managed, false);
-    expect(await initialCredentialsAvailable({}, home, managed)).toBe(true);
-    expect(await readFile(credentials, "utf8")).toBe(ambient);
-  });
 
   test.each([
     ["inline", "account", ["login", "status"]],

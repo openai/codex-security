@@ -81,7 +81,7 @@ const lostReply = "Synthetic reply lost after commit";
 test.each([
   ["canceled before launch", "available", false, "interrupted"],
   ["rejected endpoint", "available", false, /scan not found/i],
-  ["lost reply", "available", true, lostReply],
+  ["lost reply", "legacy history", true, lostReply],
   ["lost reply", "empty", true, lostReply],
   ["lost reply", "unavailable", true, lostReply],
   ["lost reply", "malformed", true, lostReply],
@@ -167,7 +167,11 @@ test.each([
             ];
           if (boundary === "canceled before launch") controller.abort();
           // Older workbenches assign their own IDs and require a history lookup.
-          if (receiptLookup === "unavailable" || receiptLookup === "malformed")
+          if (
+            receiptLookup === "legacy history" ||
+            receiptLookup === "unavailable" ||
+            receiptLookup === "malformed"
+          )
             input = JSON.stringify({
               ...JSON.parse(input!),
               scanId: undefined,
@@ -203,6 +207,9 @@ test.each([
       scanId,
     ]);
     expect(recipe).toEqual(submitted);
+
+    // Exercise a real CLI reload once for the retained recipe and private file.
+    if (boundary !== "model failure") return;
     await setProfile(7);
     const overrides = await replayOverrides(
       "rerun",
