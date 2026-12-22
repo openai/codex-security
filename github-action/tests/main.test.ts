@@ -831,27 +831,27 @@ test('Bedrock CLI authentication failure leaves findings unavailable', async (t)
   assert.match(result.logs, /Findings: unavailable/);
 });
 
-for (const {review, manifest, deferredCount} of [
-  {review: 0, manifest: 2, deferredCount: 0},
-  {review: undefined, manifest: 2, deferredCount: 2},
-  {review: undefined, manifest: undefined, deferredCount: undefined},
+for (const {review, manifest, expected} of [
+  {review: 0, manifest: 2, expected: 0},
+  {review: undefined, manifest: 2, expected: 2},
+  {review: undefined, manifest: undefined, expected: undefined},
 ]) {
-  test(`the summary distinguishes ${deferredCount ?? 'unknown'} deferred items from zero findings`, async t => {
+  test(`the summary distinguishes ${expected ?? 'unknown'} deferred items from zero findings`, async t => {
     const app = await harness(t);
     app.configure({scanResult: value => {
       value.findings.findings = [];
       delete value.coverage;
       delete value.manifest.scan.coverageRef;
-      value.review = {excludedPaths: [], ...(review !== undefined && {deferredCount})};
-      value.manifest.scan.review = {excludedPaths: [], ...(manifest !== undefined && {deferredCount})};
+      value.review = {excludedPaths: [], ...(review !== undefined && {deferredCount: review})};
+      value.manifest.scan.review = {excludedPaths: [], ...(manifest !== undefined && {deferredCount: manifest})};
     }});
     const result = await app.run();
     assert.equal(result.exitCode, 0);
     assert.equal(result.outputs['policy-status'], 'passed');
     assert.equal(result.outputs['sarif-upload-ready'], 'true');
-    assert.equal(result.outputs['deferred-count'], String(deferredCount ?? ''));
+    assert.equal(result.outputs['deferred-count'], String(expected ?? ''));
     assert.doesNotMatch(result.summary, /Scope limitations/);
-    assert.ok(result.summary.includes(`**Deferred review items:** ${deferredCount ?? 'unavailable'}`));
+    assert.ok(result.summary.includes(`**Deferred review items:** ${expected ?? 'unavailable'}`));
   });
 }
 
