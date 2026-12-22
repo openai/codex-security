@@ -7209,7 +7209,6 @@ export async function main(
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
-        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
@@ -7334,14 +7333,6 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
-                    // Measurements precede legacy totals, which omit incomplete readings.
-                    if (event.type === "measurement")
-                      measuredComponents.add(event.componentId);
-                    else if (
-                      (event.type === "usage" || event.type === "cost") &&
-                      measuredComponents.has(event.componentId)
-                    )
-                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -14512,8 +14503,6 @@ async function executeScan(
   let deepProgress: DeepScanProgress | null = null;
   let deepConsolidating = false;
   let runningCost: Readonly<ScanCost> | null = null;
-  let costUpdateCount = 0;
-  let usageUpdateCount = 0;
   let runningUsage: Readonly<ScanTokenUsage> | null = null;
   let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
   let usageFreshness: string | null = null;
@@ -14802,7 +14791,15 @@ async function executeScan(
       dashboard.setStage(stage);
       dashboard.note(message);
     };
-    const totalsUpdateCount = () => usageUpdateCount + costUpdateCount;
+    let usageRevision = 0;
+    // The tracker queues observation, measurement, usage and cost in order.
+    // Let the last update that needs a redraw render the poll.
+    const refreshUsage = async (usage?: Readonly<ScanTokenUsage>) => {
+      const revision = ++usageRevision;
+      await Promise.resolve();
+      if (revision === usageRevision)
+        refreshProgress(usage && `Tokens: ${formatTokenUsage(usage)}.`);
+    };
     if (arguments_.mock) {
       errorOutput.write(
         `${CLI_NAME}: Mock scan. Synthetic findings only. No analysis or LLM calls.\n`,
@@ -14860,7 +14857,7 @@ async function executeScan(
           failure_category: event.failureCategory,
           usage_coverage: event.measurement?.coverage,
         }),
-      onMeasurement: async (measurement) => {
+      onMeasurement: (measurement) => {
         const previous = latestMeasurement?.coverage ?? null;
         latestMeasurement = measurement;
         runningUsage = measurement.usage;
@@ -14876,6 +14873,7 @@ async function executeScan(
         if (dashboard !== null) {
           dashboard.setMeasurement(measurement);
         } else if (measurement.coverage !== "complete") {
+          usageRevision += 1;
           refreshProgress(
             previous === measurement.coverage
               ? undefined
@@ -14884,39 +14882,23 @@ async function executeScan(
                 : "Usage is unavailable.",
           );
         } else if (previous !== null && previous !== "complete") {
-          // A recovered coverage label can change without a legacy totals update.
-          const count = totalsUpdateCount();
-          await Promise.resolve();
-          if (count === totalsUpdateCount()) refreshProgress();
+          return refreshUsage();
         }
       },
-      onUsageObservation: async (observation) => {
+      onUsageObservation: (observation) => {
         if (dashboard !== null)
           return dashboard.setUsageObservation(observation);
         usageFreshness = formatUsageFreshness(observation);
         accountLimits = formatAccountLimits(observation);
-        const priorUsage = runningUsage;
-        const priorCost = runningCost;
-        // Usage and cost callbacks render the same poll. Refresh here for a receipt alone.
-        await Promise.resolve();
-        if (runningUsage === priorUsage && runningCost === priorCost)
-          refreshProgress();
+        return refreshUsage();
       },
-      onUsage: async (usage) => {
-        usageUpdateCount += 1;
+      onUsage: (usage) => {
         runningUsage = usage;
-        if (dashboard !== null) {
-          dashboard.setUsage(usage);
-          return;
-        }
-        const priorCostUpdateCount = costUpdateCount;
-        // The tracker queues usage before cost; let the paired cost update render once.
-        await Promise.resolve();
-        if (costUpdateCount !== priorCostUpdateCount) return;
-        refreshProgress(`Tokens: ${formatTokenUsage(usage)}.`);
+        if (dashboard !== null) return dashboard.setUsage(usage);
+        return refreshUsage(usage);
       },
       onCost: (cost, limit = maxCostUsd) => {
-        costUpdateCount += 1;
+        usageRevision += 1;
         if (limit !== maxCostUsd && limit !== undefined) {
           dashboard?.note(`Total cost limit increased to ${formatUsd(limit)}.`);
         }
@@ -16364,12 +16346,6 @@ function componentScanEventLine(
         : "")
     );
   }
-  if (event.type === "usage") {
-    const tokens = formatTokenUsage(event.value);
-    return tokens === null
-      ? null
-      : `${CLI_NAME}: ${componentName} | Tokens: ${tokens}\n`;
-  }
   if (event.type === "usage-observation") {
     const details = [
       formatUsageFreshness(event.value) ?? USAGE_TIME_UNAVAILABLE,
@@ -16377,8 +16353,7 @@ function componentScanEventLine(
     ].filter((detail) => detail !== null);
     return `${CLI_NAME}: ${componentName} | ${diagnosticValue(details.join(" | "))}\n`;
   }
-  if (event.type !== "cost" || !showCost) return null;
-  return `${CLI_NAME}: ${componentName} | Cost: ${formatScanCost(event.value)}\n`;
+  return null;
 }
 
 function protectedRootErrorMessage(
