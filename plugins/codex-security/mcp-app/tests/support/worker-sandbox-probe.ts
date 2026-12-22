@@ -36,9 +36,14 @@ if (control) {
 
 // Try the proxy explicitly even if Codex filters proxy environment variables.
 const tunnel = request(proxy, {
+  agent: false,
   method: "CONNECT",
   path: "canary.invalid:443",
 });
+if (!control)
+  tunnel.once("socket", (socket) =>
+    socket.once("connect", () => assert.fail("worker connected to the proxy")),
+  );
 const connected = once(tunnel, "connect");
 tunnel.end();
 if (control) {

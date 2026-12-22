@@ -72,31 +72,10 @@ test(
       return t.skip(probe.stderr.trim());
     assert.equal(probe.status, 0, probe.stderr);
 
-    const control = {
-      filesystem: {
-        ":root": "read",
-        [cwd]: { ".": "write" },
-        [state]: { ".": "deny" },
-      },
-      network: { enabled: true },
-    };
-    const { permissionProfile } = await prepareCliDeepScanSession({
-      ...runtime,
-      configOverrides: selectProfile("control", control),
-      prompt: "Sandbox fixture",
-    });
-    const sandbox = executor.resolveDeepWorkerParentSandbox({
-      _meta: {
-        [executor.CODEX_SANDBOX_STATE_META_CAPABILITY]: { permissionProfile },
-      },
-    });
-    assert.ok(sandbox.literalFilesystemDenies.includes(state));
-    const profile = executor.workerPermissionProfile(sandbox, usage);
     const received = {
       tcp: 0,
       udp: [] as string[],
       proxy: 0,
-      targets: [] as string[],
     };
     async function listen(server: ReturnType<typeof createServer>) {
       t.after(() => server.close());
@@ -108,14 +87,41 @@ test(
     const tcp = createServer((_req, res) => res.end());
     tcp.on("connection", () => received.tcp++);
     const port = await listen(tcp);
-    const proxy = createServer();
-    proxy.on("connection", () => received.proxy++);
+    const proxy = createServer((_req, res) => res.writeHead(403).end());
     proxy.on("connect", (req, socket) => {
-      received.targets.push(req.url!);
+      // The app server can use the same proxy for its own background requests.
+      if (req.url !== "canary.invalid:443") {
+        socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+        return;
+      }
+      received.proxy++;
       // Acknowledge CONNECT without resolving or forwarding the target.
       socket.end("HTTP/1.1 200 Connection Established\r\n\r\n");
     });
     const HTTPS_PROXY = `http://127.0.0.1:${await listen(proxy)}`;
+    const env = { ...runtime.env, HTTP_PROXY: HTTPS_PROXY, HTTPS_PROXY };
+
+    const control = {
+      filesystem: {
+        ":root": "read",
+        [cwd]: { ".": "write" },
+        [state]: { ".": "deny" },
+      },
+      network: { enabled: true },
+    };
+    const { permissionProfile } = await prepareCliDeepScanSession({
+      ...runtime,
+      env,
+      configOverrides: selectProfile("control", control),
+      prompt: "Sandbox fixture",
+    });
+    const sandbox = executor.resolveDeepWorkerParentSandbox({
+      _meta: {
+        [executor.CODEX_SANDBOX_STATE_META_CAPABILITY]: { permissionProfile },
+      },
+    });
+    assert.ok(sandbox.literalFilesystemDenies.includes(state));
+    const profile = executor.workerPermissionProfile(sandbox, usage);
     const udp = createSocket("udp4");
     t.after(() => udp.close());
     udp.on("message", (data) => received.udp.push(data.toString()));
@@ -124,7 +130,6 @@ test(
     const prompt = join(root, "prompt");
     await writeFile(prompt, "Sandbox fixture");
     const worker = new CodexSdkWorkerExecutor({ parentSandbox: sandbox });
-    const env = { ...runtime.env, HTTPS_PROXY };
     // Use native preflight, but stop each SDK exec before it starts a model
     // turn. Replay the actual child config and environment in command/exec.
     async function workerLaunch(resumeThreadId?: string) {
@@ -211,14 +216,10 @@ test(
         assert.equal(result.exitCode, 0, `${phase}: ${result.stderr}`);
         assert.equal(result.stdout, "synthetic");
       });
-      // A TCP connection counts even if the HTTP exchange didn't finish.
+      // Only the control may reach the canaries.
       if (id === "control" && !received.udp.length)
         await once(udp, "message", { signal: runtime.signal });
-      assert.deepEqual(
-        received,
-        { tcp: 1, udp: ["control"], proxy: 1, targets: ["canary.invalid:443"] },
-        phase,
-      );
+      assert.deepEqual(received, { tcp: 1, udp: ["control"], proxy: 1 }, phase);
     }
     for (const dir of roots) {
       const expected = dir === cwd ? "control" : "synthetic";
