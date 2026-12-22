@@ -629,11 +629,10 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
+// These ecosystems use the same comparison for ranges and listed releases.
 const releaseOrder = new Map([
-  ["Maven", compareMavenVersions],
   ["NuGet", compareNugetVersions],
   ["Packagist", compareComposerVersions],
-  ["PyPI", comparePythonVersions],
   ["RubyGems", compareRubyVersions],
 ]);
 
@@ -647,6 +646,8 @@ function inRange(
   function compare(left: string, right: string) {
     if (range.type === "SEMVER") return compareVersions("semver", left, right);
     if (range.type !== "ECOSYSTEM") return;
+    if (ecosystem === "Maven") return compareMavenVersions(left, right);
+    if (ecosystem === "PyPI") return comparePythonVersions(left, right);
     if (["npm", "Go", "crates.io"].includes(ecosystem))
       return compareVersions("semver", left, right);
     return releaseOrder.get(ecosystem)?.(left, right);
@@ -741,8 +742,11 @@ export function affectedByOsvEntry(
   const matches = (entry.versions ?? []).map((listed) => {
     if (ecosystem === "Go" || ecosystem === "npm")
       return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
-    if (ecosystem !== "PyPI") return false;
-    return pythonVersionMatches(version, listed);
+    if (ecosystem === "PyPI") return pythonVersionMatches(version, listed);
+    const compare = releaseOrder.get(ecosystem);
+    if (!compare) return false;
+    const order = compare(version, listed);
+    return order === undefined ? undefined : order === 0;
   });
   const ranges = entry.ranges ?? [];
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI

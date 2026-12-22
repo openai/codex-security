@@ -4,7 +4,10 @@ const release =
 const platform = /-(?:\w+-)?(?:java|linux|darwin|mingw|mswin|freebsd)[\w.-]*$/u;
 
 function parse(version: string) {
-  const text = version.trim().replace(platform, "");
+  const raw = version.trim();
+  // Reject invalid characters before searching for a platform suffix.
+  if (/[^\w.-]/u.test(raw)) return;
+  const text = raw.replace(platform, "");
   if (!release.test(text)) return;
   const segments = Array.from(
     text.replaceAll("-", ".pre.").matchAll(/\d+|[A-Za-z]+/gu),

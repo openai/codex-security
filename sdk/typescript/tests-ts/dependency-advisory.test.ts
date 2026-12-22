@@ -499,6 +499,7 @@ test.each([
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2", false],
   ["RubyGems", "1.16.1-java", "1.16.2", true],
   ["RubyGems", "1.0_1", "2.0", undefined],
+  ["RubyGems", "1.0" + "-java".repeat(1000) + "!", "1.0", undefined],
   ["Packagist", "v7.4.4", "7.4.5", true],
   ["Packagist", "7.4.5", "v7.4.5.0", false],
   ["Packagist", "1.0.0-beta2", "1.0-BETA10", true],
@@ -513,6 +514,21 @@ test.each([
   (ecosystem, version, fixed, affected) => {
     const entry = ecosystemRange([{ introduced: "0" }, { fixed }]);
     expect(affectedByOsvEntry(ecosystem, version, entry)).toBe(affected);
+  },
+);
+
+test.each([
+  ["NuGet", "4.7.0.0", "4.7"],
+  ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
+  ["Packagist", "v7.4.4", "7.4.4"],
+] as const)(
+  "%s recognizes equivalent listed releases",
+  (ecosystem, v, alias) => {
+    const check = (...versions: string[]) =>
+      affectedByOsvEntry(ecosystem, v, { versions });
+    expect(check("unknown", alias)).toBe(true);
+    expect(check("0.1")).toBe(false);
+    expect(check("unknown")).toBeUndefined();
   },
 );
 
