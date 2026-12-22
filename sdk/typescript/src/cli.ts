@@ -12112,16 +12112,21 @@ async function runFindingPatches(
         stderr,
       );
   }
-  if (patches.some(({ status }) => status === "failed")) return 2;
-  if (patches.some(({ status }) => status === "blocked")) return 1;
-  if (publication && !publication.hasChanges) return 0;
-  // Publication must additionally check any omitted inputs and indirect changes.
-  const affected = reviewed.filter(({ tree, overlap }) =>
-    publication ? localInputs.present || tree !== publication.tree : overlap,
+  const patchExit = patches.some(({ status }) => status === "failed")
+    ? 2
+    : patches.some(({ status }) => status === "blocked")
+      ? 1
+      : 0;
+  if (publication && !publication.hasChanges) return patchExit;
+  // Even when publication is blocked, overlapping edits can invalidate earlier fixes.
+  const affected = reviewed.filter(({ patch, tree, overlap }) =>
+    publication && !patchExit
+      ? localInputs.present || tree !== publication.tree
+      : overlap && patch.status === "verified",
   );
-  if (!affected.length) return 0;
+  if (!affected.length) return patchExit;
 
-  return verifySavedPatchTree(
+  const verificationExit = await verifySavedPatchTree(
     affected,
     repository,
     publication?.tree,
@@ -12130,6 +12135,7 @@ async function runFindingPatches(
     stderr,
     dependencies,
   );
+  return verificationExit || patchExit;
 }
 
 function invalidatePatch(

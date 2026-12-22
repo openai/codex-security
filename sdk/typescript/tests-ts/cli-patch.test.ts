@@ -3177,6 +3177,56 @@ test.each([
   );
 });
 
+test.each(["failed", "blocked"] as const)(
+  "rechecks overlapping edits when a third patch is %s",
+  async (status) => {
+    const f = await publicationFixtures(initialPatchFiles, [
+      "high",
+      "high",
+      "high",
+    ]);
+    let turn = 0;
+    const outcome = await runWorkflow(
+      ["scan", "--patch", "--fail-on-severity", "high", "--json"],
+      {
+        ...f,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: (...args) => {
+          const output = args[1];
+          if (output?.command === "verify-fix")
+            return finalVerdict(output, ["still_vulnerable", "Fix replaced."]);
+          if (++turn === 1) return f.onCodex(...args);
+          if (turn === 2) {
+            writeSource(
+              f.currentDirectory,
+              "src/finding-1.ts",
+              "second edit\n",
+            );
+            completePatch(output);
+          } else {
+            completePatch(output, {
+              status,
+              reason: "Could not apply the third patch.",
+              files: [],
+              verification: undefined,
+            });
+          }
+          return 0;
+        },
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(2);
+    const data = JSON.parse(outcome.stdout);
+    const { patches } = data.data ?? data;
+    expect(patches).toMatchObject([
+      { status: "failed", reason: expect.stringContaining("Fix replaced.") },
+      { status: "verified" },
+      { status },
+    ]);
+    expect(patches[0]).not.toHaveProperty("verification");
+  },
+);
+
 test.each(["unsafe replacement\n", "unsafe\n"])(
   "checks the final contents of a verified directory before publication (%j)",
   async (replacement) => {
