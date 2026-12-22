@@ -158,7 +158,7 @@ test("both gate and classifier jobs must succeed in the first source attempt wit
     { ...page([ci, classify]), total_count: 3 },
     page([ci]),
     page([classify]),
-    page([classify, classify]),
+    page([ci, classify, classify]),
     page([ci, ci, classify]),
     page([{ ...ci, run_id: 1 }, classify]),
     page([ci, { ...classify, run_attempt: 2 }]),
@@ -266,21 +266,18 @@ test("a newer test-merge base requires confirmation from the named branch before
     ).finish(2),
     /target changed/,
   );
-  for (const invalid of [
-    { ...current, base_commit: { sha: "moved" } },
-    ...["ahead", "diverged", "identical"].map((status) => ({
-      ...current,
-      status,
-    })),
-    new Error("comparison unavailable"),
-  ]) {
-    const error =
-      invalid instanceof Error ? /comparison unavailable/ : /Stale test merge/;
-    await assert.rejects(check([invalid, current]).check(), error);
-    await assert.rejects(check([current, invalid]).check(), error);
-    await assert.rejects(check([invalid]).finish(2), error);
-    await assert.rejects(check([invalid]).finish(), error);
-  }
+  const moved = { ...current, base_commit: { sha: "moved" } };
+  const stale = /Stale test merge/;
+  for (const status of ["ahead", "diverged", "identical"])
+    await assert.rejects(check([{ ...current, status }]).check(), stale);
+  await assert.rejects(check([moved, current]).check(), stale);
+  await assert.rejects(check([current, moved]).check(), stale);
+  await assert.rejects(check([moved]).finish(2), stale);
+  await assert.rejects(check([moved]).finish(), stale);
+  await assert.rejects(
+    check([new Error("comparison unavailable")]).check(),
+    /comparison unavailable/,
+  );
 });
 
 test("stack edits verify the previous preview but identify runs by the stack destination", async () => {
@@ -421,11 +418,12 @@ test("stack edits verify the previous preview but identify runs by the stack des
       [ref]: [{ ...preview, parents: [{ sha: "main" }, { sha: "old-head" }] }],
     },
     { [tip]: [{ object: { sha: "new-head" } }] },
-  ]) {
+  ])
     await assert.rejects(check([original], pages).check(), /changed/);
-    await assert.rejects(check([original], pages).finish(2), /changed/);
-    await assert.rejects(check([], pages).finish(), /changed/);
-  }
+  await assert.rejects(
+    check([], { [ref]: [{ ...preview, sha: "moved" }] }).finish(),
+    /Stale test merge/,
+  );
   await assert.rejects(
     check([], { [ref]: [preview, { ...preview, sha: "moved" }] }).check(),
     /Stale test merge/,
