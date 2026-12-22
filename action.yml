@@ -1,0 +1,108 @@
+name: OpenAI Codex Security
+description: Scan repositories or pull requests, apply a severity threshold, and produce JSON and optional SARIF reports.
+branding:
+  icon: shield
+  color: black
+inputs:
+  repository:
+    description: Checkout root. Use paths to select folders within the checkout.
+    default: ${{ github.workspace }}
+  scope:
+    description: 'repository scans the checkout or selected paths; diff scans changes from a base revision.'
+    default: repository
+  paths:
+    description: 'Files or folders relative to the checkout, one literal path per line. Requires scope: repository; glob patterns are not expanded.'
+  diff-base:
+    description: Diff base revision. Defaults to the PR merge base; required outside PRs when scope is diff.
+  mode:
+    description: 'standard or deep. Deep supports repository scans, including selected paths; not diff scans.'
+    default: standard
+  provider:
+    description: 'Inference provider: openai, openrouter, fireworks, or amazon-bedrock. Pass its credentials to the scan step.'
+    default: openai
+  model:
+    description: Model used for the scan. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model.
+  cyber-access-program:
+    description: 'Cyber access program for the OpenAI provider: standard, daybreak_blue, or daybreak_red. Unset preserves CLI defaults. Daybreak requires organization approval and access enabled for the API project. Model access is checked separately.'
+  effort:
+    description: 'Reasoning effort passed to Codex; supported values depend on the model and provider.'
+    default: xhigh
+  max-cost:
+    description: Estimated cost limit in USD for the scan. Must be positive; in-flight requests can exceed it. Unset means no cost limit.
+  max-time-hours:
+    description: Deep discovery budget in hours, greater than 0 and at most 96. Unset uses the CLI default. Finalization can take longer; the job timeout still applies.
+  fail-on-severity:
+    description: 'none reports findings without failing the Action. Select low, medium, high, or critical to fail on findings at or above that severity. Scanner and required reporting errors also fail the Action.'
+    default: none
+  verbose:
+    description: Stream CLI diagnostics to the job log. Set false for lifecycle and elapsed-time messages only.
+    default: 'true'
+  dry-run:
+    description: 'Validate local configuration without a scan or API key. Does not verify authentication or model access. Requires fail-on-severity: none; use a separate non-required job.'
+    default: 'false'
+  use-runner-npm-config:
+    description: 'Use runner-provided NPM_CONFIG_USERCONFIG and NODE_EXTRA_CA_CERTS only to install the pinned CLI. Supply absolute paths to readable regular files outside the checkout.'
+    default: 'false'
+  summary:
+    description: Write a human-readable job summary.
+    default: 'true'
+  annotations:
+    description: Emit up to 50 finding annotations. Full findings remain in reports.
+    default: 'true'
+  upload-artifacts:
+    description: Upload only validated reports. If the summary input is enabled, the job summary links to the artifact. Reports may contain source code and vulnerability details.
+    default: 'false'
+  artifact-name:
+    description: Report artifact name; choose distinct names for matrix jobs and multiple invocations.
+    default: codex-security
+  retention-days:
+    description: Artifact retention, 1–90 days (subject to repository limits).
+    default: '7'
+outputs:
+  sarif-path:
+    description: Absolute validated SARIF file path, or empty when unavailable or withheld.
+  json-path:
+    description: Absolute canonical findings JSON path, or empty when unavailable or withheld.
+  manifest-path:
+    description: Absolute scan manifest path, including scan status and scope, or empty when unavailable or withheld.
+  coverage-path:
+    description: Legacy coverage JSON path. Empty for current CLI results.
+  results-directory:
+    description: Runner-local reports directory; do not upload it recursively.
+  scan-status:
+    description: 'completed, failed, or skipped. Completed means analysis produced a valid result. Skipped is reserved for empty diffs or dry-run.'
+  skip-reason:
+    description: empty-diff or dry-run when no scan ran; otherwise empty.
+  policy-status:
+    description: 'passed, failed, or not-evaluated. Failed or skipped scans are not-evaluated.'
+  report-status:
+    description: 'ready, partial, or failed. Missing optional SARIF yields partial without failing the scan; required reporting failures yield failed.'
+  exit-code:
+    description: CLI exit code, or empty if the CLI was not started. 0 means success, 1 means findings policy failed, and 2 means execution failed.
+  cli-version:
+    description: Installed Codex Security CLI version, or empty if runtime setup was skipped or failed.
+  scanned-sha:
+    description: Verified checkout commit SHA.
+  analysis-ref:
+    description: GitHub ref matching the scanned revision.
+  sarif-upload-ready:
+    description: 'true when a completed scan has validated SARIF tied to a publishable immutable revision. Remains true when the severity policy fails.'
+  critical-count:
+    description: Number of critical findings, or empty if unavailable.
+  high-count:
+    description: Number of high findings, or empty if unavailable.
+  medium-count:
+    description: Number of medium findings, or empty if unavailable.
+  low-count:
+    description: Number of low findings, or empty if unavailable.
+  informational-count:
+    description: Number of informational findings, or empty if unavailable.
+  deferred-count:
+    description: Number of review items deferred by the scan, or empty if unavailable.
+  estimated-cost:
+    description: Estimated USD cost reported by the CLI. Empty means unavailable, not zero.
+runs:
+  using: node24
+  main: github-action/dist/index.cjs
+  post: github-action/dist/post.cjs
+  post-if: always()

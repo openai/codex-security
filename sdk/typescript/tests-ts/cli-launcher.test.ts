@@ -1,190 +1,204 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   copyFile,
+  cp,
   mkdir,
-  mkdtemp,
   readFile,
-  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { VERSION } from "../src/index.js";
 import { SYNTHETIC_CREDENTIALS } from "./cli-fixtures.js";
 import { runCommand } from "./support/shell.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const packageRoot = join(import.meta.dir, "..");
 
 describe("CLI launcher", () => {
   test("runs through an installed npm-style bin symlink", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-cli-bin-"));
-    try {
-      const launcher = join(packageRoot, "src", "cli.ts");
-      const bin =
-        process.platform === "win32" ? launcher : join(root, "codex-security");
-      if (process.platform !== "win32") {
-        await symlink(launcher, bin);
-      }
-      const { status, stdout, stderr } = await runCommand(
-        process.execPath,
-        [bin, "--version"],
-        { timeout: 30_000 },
-      );
+    await using temp = await scopedTemporaryDirectory(
+      "codex-security-cli-bin-",
+    );
+    const root = temp.path;
+    const launcher = join(packageRoot, "src", "cli.ts");
+    const bin = process.platform === "win32" ? launcher : join(root, "cs");
+    if (process.platform !== "win32") await symlink(launcher, bin);
+    const { status, stdout, stderr } = await runCommand(
+      process.execPath,
+      [bin, "--version"],
+      { timeout: 30000 },
+    );
+    expect(status, stderr).toBe(0);
+    expect(stdout).toBe(`${VERSION}\n`);
+    expect(stderr).toBe("");
+  });
 
-      expect(status, stderr).toBe(0);
-      expect(stderr).toBe("");
-      expect(stdout).toBe(`${VERSION}\n`);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+  test("the Daybreak launcher uses its installed package for standalone guidance", async () => {
+    await using temp = await scopedTemporaryDirectory("daybreak-launcher-");
+    const bin = join(temp.path, "bin");
+    await cp(join(packageRoot, "bin"), bin, { recursive: true });
+    await writeFile(
+      join(temp.path, "package.json"),
+      JSON.stringify({ name: "@openai/daybreak" }),
+    );
+    const launcher = join(bin, "codex-security.mjs");
+    const help = await runCommand("node", [
+      launcher,
+      "optimize-container",
+      "--help",
+    ]);
+    expect(help.status, help.stderr).toBe(0);
+    expect(help.stdout).toStartWith("daybreak optimize-container ");
+    const skill = await runCommand("node", [
+      launcher,
+      "optimize-container",
+      "--skill",
+    ]);
+    expect(skill.status, skill.stderr).toBe(0);
+    expect(skill.stdout).toContain("daybreak optimize-container --plan");
+    expect(skill.stdout).not.toContain("codex-security optimize-container");
+    const missing = await runCommand("node", [launcher, "--version"]);
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain("daybreak: Failed to start Daybreak:");
   });
 
   test("maps unexpected source-entrypoint failures to exit 2", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-cli-failure-"));
-    try {
-      const preload = join(root, "unavailable-cwd.mjs");
-      await writeFile(
-        preload,
-        `Object.defineProperty(process, "cwd", { value() { throw new Error(${JSON.stringify(`working directory is unavailable: ${SYNTHETIC_CREDENTIALS}`)}); } });\n`,
-      );
-      const { status, stdout, stderr } = await runCommand(
-        process.execPath,
-        ["--preload", preload, join(packageRoot, "src", "cli.ts"), "scan"],
-        { timeout: 30_000 },
-      );
+    await using temp = await scopedTemporaryDirectory(
+      "codex-security-cli-failure-",
+    );
+    const root = temp.path;
+    const preload = join(root, "unavailable-argv.mjs");
+    await writeFile(
+      preload,
+      'Object.defineProperty(process.argv, "slice", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
+    );
+    const { status, stdout, stderr } = await runCommand(
+      process.execPath,
+      ["--preload", preload, join(packageRoot, "src", "cli.ts"), "scan"],
+      {
+        env: {
+          ...process.env,
+          TEST_DIAGNOSTIC: `command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}`,
+        },
+        timeout: 30_000,
+      },
+    );
 
-      expect(status, stderr).toBe(2);
-      expect(stdout).toBe("");
-      expect(stderr).toBe(
-        `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
-      );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    expect(status, stderr).toBe(2);
+    expect(stdout).toBe("");
+    expect(stderr).toBe(
+      `codex-security: command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
+    );
   });
 
-  test("maps installed-launcher failures to a fixed startup error", async () => {
-    const root = await mkdtemp(
-      join(tmpdir(), "codex-security-cli-bin-failure-"),
-    );
-    try {
+  test.each(["import", "runCli", "missing", "success"])(
+    "preserves installed-launcher %s results",
+    async (scenario) => {
+      await using temp = await scopedTemporaryDirectory(
+        "codex-security-cli-bin-failure-",
+      );
+      const root = temp.path;
       const launcher = join(root, "bin", "codex-security.mjs");
       await mkdir(join(root, "bin"), { recursive: true });
       await mkdir(join(root, "dist"), { recursive: true });
       await copyFile(join(packageRoot, "bin", "codex-security.mjs"), launcher);
-      await writeFile(
-        join(root, "dist", "cli.js"),
-        `throw new Error(${JSON.stringify(`failed ${SYNTHETIC_CREDENTIALS}`)});\n`,
-      );
+      const detail = `EACCES: failed ${SYNTHETIC_CREDENTIALS}\u001b[31m\rnext\nline café 🔒\u001b]52;c;U1lOVEhFVElD\u0007 C1 \u007f\u0080\u009b2J\u009bH\u009d52;c;U1lOVEhFVElD\u009c\u009f end`;
+      const display = `EACCES: failed ${SYNTHETIC_CREDENTIALS} [31m next\nline café 🔒 ]52;c;U1lOVEhFVElD  C1    2J H 52;c;U1lOVEhFVElD   end`;
+      if (scenario !== "missing")
+        await writeFile(
+          join(root, "dist", "cli.js"),
+          scenario === "success"
+            ? "export const runCli = () => 7;\n"
+            : scenario === "runCli"
+              ? "export const runCli = async () => { throw process.env.TEST_DIAGNOSTIC; };\n"
+              : "throw new Error(process.env.TEST_DIAGNOSTIC);\n",
+        );
       const child = await runCommand("node", [launcher], {
-        env: { ...process.env, NODE_NO_WARNINGS: "1" },
+        env: {
+          ...process.env,
+          NODE_NO_WARNINGS: "1",
+          TEST_DIAGNOSTIC: detail,
+        },
         timeout: 30_000,
       });
 
-      expect(child.status).toBe(2);
+      expect(child.status).toBe(scenario === "success" ? 7 : 2);
       expect(child.stdout).toBe("");
-      expect(child.stderr).toBe(
-        "codex-security: Failed to start Codex Security.\n",
+      if (scenario === "success") expect(child.stderr).toBe("");
+      else if (scenario === "missing") {
+        expect(child.stderr).toContain("Cannot find module");
+        expect(child.stderr).toContain(join(root, "dist", "cli.js"));
+      } else
+        expect(child.stderr).toBe(
+          `codex-security: Failed to start Codex Security: ${display}\n`,
+        );
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "exits after interrupting a native login with a full stderr pipe",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-login-signal-");
+      const root = temp.path;
+      const native = join(root, "native.cjs");
+      const pid = join(root, "native.pid");
+      await writeFile(
+        native,
+        `#!/usr/bin/env node
+        require("node:fs").writeFileSync(${JSON.stringify(pid)}, String(process.pid));
+        process.stderr.write("Open the sign-in URL.\\n");
+        setInterval(() => {}, 30000);`,
+        { mode: 0o700 },
       );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  test("builds and runs emitted split TypeScript output from a clean installed npm-style bin when Node preserves main symlinks", async () => {
-    const root = await mkdtemp(join(tmpdir(), "codex-security-cli-node-bin-"));
-    try {
-      const installed = join(root, "node_modules", "@openai", "codex-security");
-      const dist = join(installed, "dist");
-      const build = await runCommand(
-        "node",
-        [
-          join(packageRoot, "node_modules", "typescript", "bin", "tsc"),
-          "--project",
-          join(packageRoot, "tsconfig.build.json"),
-          "--outDir",
-          dist,
-        ],
-        { cwd: packageRoot, timeout: 30_000 },
-      );
-      expect(build.status).toBe(0);
-      expect(build.stderr).toBe("");
-
-      expect(await readFile(join(dist, "cli.js"), "utf8")).toContain(
-        'from "./api.js"',
-      );
-
-      const launcher = join(installed, "bin", "codex-security.mjs");
-      await mkdir(join(installed, "bin"), { recursive: true });
-      await copyFile(join(packageRoot, "bin", "codex-security.mjs"), launcher);
-      await copyFile(
-        join(packageRoot, "package.json"),
-        join(installed, "package.json"),
-      );
-      await symlink(
-        join(packageRoot, "node_modules"),
-        join(installed, "node_modules"),
-        process.platform === "win32" ? "junction" : "dir",
-      );
-
-      const binDirectory = join(root, "node_modules", ".bin");
-      await mkdir(binDirectory, { recursive: true });
-      const bin =
-        process.platform === "win32"
-          ? launcher
-          : join(binDirectory, "codex-security");
-      if (process.platform !== "win32") {
-        await symlink(launcher, bin);
-      }
-
-      const launchEnvironment = {
-        ...process.env,
-        NODE_OPTIONS:
-          "--preserve-symlinks-main --no-experimental-detect-module",
-        NODE_USE_ENV_PROXY: undefined,
-      };
-      const child = await runCommand("node", [bin, "--version"], {
-        env: launchEnvironment,
-        timeout: 30_000,
-      });
-
-      expect(child.status).toBe(0);
-      expect(child.stderr).toBe("");
-      expect(child.stdout).toBe(`${VERSION}\n`);
-
-      const preload = join(root, "unavailable-cwd.mjs");
+      const preload = join(root, "fill-stderr.mjs");
       await writeFile(
         preload,
-        [
-          "const originalCwd = process.cwd;",
-          'Object.defineProperty(process, "cwd", {',
-          "  value() {",
-          '    if (/[\\\\/]dist[\\\\/]cli\\.js:/u.test(new Error().stack ?? "")) {',
-          '      throw new Error("working directory is unavailable");',
-          "    }",
-          "    return originalCwd.call(process);",
-          "  },",
-          "});\n",
-        ].join("\n"),
-      );
-      const failed = await runCommand(
-        "node",
-        ["--import", pathToFileURL(preload).href, bin, "scan"],
-        {
-          env: launchEnvironment,
-          timeout: 30_000,
-        },
+        `import { writeSync } from "node:fs";
+        const write = process.stderr.write.bind(process.stderr);
+        const padding = Buffer.alloc(4096);
+        try { while (true) writeSync(2, padding); }
+        catch (error) { if (error.code !== "EAGAIN") throw error; }
+        process.stderr.write = (...args) => {
+          const result = write(...args);
+          process.kill(process.pid, process.env.TEST_SIGNAL);
+          return result;
+        };`,
       );
 
-      expect([failed.status, failed.stdout, failed.stderr]).toEqual([
-        2,
-        "",
-        "working directory is unavailable\n",
-      ]);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  }, 30_000);
+      for (const [signal, status] of [
+        ["SIGINT", 130],
+        ["SIGTERM", 143],
+      ] as const) {
+        const child = spawn(
+          process.execPath,
+          ["--preload", preload, join(packageRoot, "src", "cli.ts"), "login"],
+          {
+            env: {
+              PATH: process.env["PATH"],
+              HOME: root,
+              CODEX_SECURITY_STATE_DIR: join(root, "state"),
+              CODEX_CLI_PATH: native,
+              NO_UPDATE_NOTIFIER: "1",
+              TEST_SIGNAL: signal,
+            },
+            stdio: ["ignore", "ignore", "pipe"],
+            timeout: 8000,
+            killSignal: "SIGKILL",
+          },
+        );
+        const [code, exitSignal] = await once(child, "exit");
+        child.stderr.destroy();
+        const nativePid = Number(await readFile(pid, "utf8"));
+        expect(nativePid).toBeGreaterThan(1);
+        // Clean up a leaked native child if the launcher failed to reap it.
+        expect(() => process.kill(nativePid, "SIGKILL")).toThrow(
+          expect.objectContaining({ code: "ESRCH" }),
+        );
+        expect([code, exitSignal]).toEqual([status, null]);
+      }
+    },
+  );
 });

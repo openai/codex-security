@@ -1,0 +1,31 @@
+packages:
+  - .
+minimumReleaseAge: 10080
+minimumReleaseAgeExclude:
+  - openai
+  - "@openai/*"
+trustLockfile: true
+
+overrides:
+  # Keep Socket.IO and Promptfoo on one ws version.
+  "ws@8": 8.23.2
+
+allowBuilds:
+  "@playwright/browser-chromium": false
+  "@swc/core": false
+  esbuild: false
+  onnxruntime-node: false
+  protobufjs: false
+  sharp: false
+
+# Triage uses the Codex provider, JSON and YAML fixtures, and JavaScript assertions.
+ignoredOptionalDependencies:
+  - "@aws-sdk/*"
+  - "@aws/bedrock-token-generator"
+  - "@azure/*"
+  - "@azure-rest/core-client"
+  - natural
+  - node-sql-parser
+  - pdf-parse
+  - read-excel-file
+  - sharp

@@ -1,88 +1,153 @@
+import { contextPrices, type Prices } from "./token-prices.js";
+import { vertexModelPricing } from "./vertex-pricing.js";
+import { bedrockModelPricing } from "./bedrock-pricing.js";
+import { isRecord } from "./record.js";
+import { normalizeTokenUsage, type ScanTokenUsage } from "./token-usage.js";
+import { unitsToUsd, usdUnits } from "./usd.js";
+export type { ScanTokenUsage } from "./token-usage.js";
+
+export type ScanPricingContext =
+  | { provider: "amazon-bedrock"; region: string | null }
+  | { provider: "gcp"; managedEndpoint?: boolean };
+
 export interface ScanCost {
   model: string;
   inputTokens: number;
   cachedInputTokens: number;
   cacheWriteInputTokens: number;
+  cacheWriteInputTokensReported?: boolean;
   outputTokens: number;
+  /** Short-context baseline retained for compatibility and spending limits. */
   estimatedUsd: number;
-}
-
-type ModelPricing = readonly [
-  input: number,
-  cachedInput: number,
-  cacheWriteInput: number,
-  output: number,
-];
-
-export interface ScanTokenUsage {
-  input_tokens: number;
-  cached_input_tokens: number;
-  cache_write_input_tokens: number;
-  output_tokens: number;
-  reasoning_output_tokens: number;
-  total_tokens: number;
-}
-
-const MODEL_PRICING_NANODOLLARS: Readonly<Record<string, ModelPricing>> = {
-  "gpt-5.6": [5_000, 500, 6_250, 30_000],
-  "gpt-5.6-sol": [5_000, 500, 6_250, 30_000],
-  "gpt-5.6-terra": [2_000, 200, 2_500, 12_000],
-  "gpt-5.6-luna": [200, 20, 250, 1_200],
-  // https://developers.openai.com/api/docs/pricing#cyber-models
-  "gpt-daybreak-blue-latest": [5_000, 500, 6_250, 30_000],
-  "gpt-daybreak-red-latest": [12_500, 1_250, 15_625, 75_000],
-};
-
-export function tokenUsage(value: unknown): ScanTokenUsage | null {
-  if (!isRecord(value)) return null;
-  const input = value["input_tokens"];
-  const cached = value["cached_input_tokens"] ?? 0;
-  const canonicalCacheWrite = value["cache_write_input_tokens"];
-  const legacyCacheWrite = value["cache_write_tokens"];
-  const cacheWrite =
-    canonicalCacheWrite === 0 &&
-    isTokenCount(input) &&
-    isTokenCount(cached) &&
-    isTokenCount(legacyCacheWrite) &&
-    legacyCacheWrite > 0 &&
-    cached + legacyCacheWrite <= input
-      ? legacyCacheWrite
-      : canonicalCacheWrite ?? legacyCacheWrite ?? 0;
-  const output = value["output_tokens"];
-  const reasoning = value["reasoning_output_tokens"] ?? 0;
-  if (
-    !isTokenCount(input) ||
-    !isTokenCount(cached) ||
-    !isTokenCount(cacheWrite) ||
-    !isTokenCount(output) ||
-    !isTokenCount(reasoning) ||
-    cached + cacheWrite > input ||
-    reasoning > output
-  ) {
-    return null;
-  }
-  return {
-    input_tokens: input,
-    cached_input_tokens: cached,
-    cache_write_input_tokens: cacheWrite,
-    output_tokens: output,
-    reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
+  /** Standard token-cost bounds for the observed usage, not a billing total. */
+  estimatedUsdRange?: {
+    min: number;
+    /** null when a verified upper estimate is unavailable. */
+    max: number | null;
+    context: "unknown";
+  };
+  pricing?: {
+    source: string;
+    asOf: string;
+    serviceTier: "standard";
+    context: "short";
+    /** Short-context rates used by estimatedUsd and the range minimum. */
+    usdPerMillionTokens: TokenPrices;
+    longContextUsdPerMillionTokens?: TokenPrices;
   };
 }
 
+type TokenPrices = ReturnType<typeof usdPerMillionTokens>;
+
+// Direct Standard rates in nanodollars per token. Omit the long-context
+// rate when there is no verified upper estimate for a model.
+function directRate(
+  short: Prices,
+  longOutput?: number,
+  model?: string,
+  asOf = "2026-12-04",
+) {
+  return {
+    ...contextPrices(short, longOutput),
+    unitsPerUsd: 1_000_000_000,
+    source: model
+      ? `https://developers.openai.com/api/docs/models/${model}`
+      : "https://developers.openai.com/api/docs/pricing",
+    asOf,
+  };
+}
+
+const gpt55 = directRate([5_000, 500, 5_000, 30_000], 45_000, "gpt-5.5");
+const gpt56Sol = directRate([5_000, 500, 6_250, 30_000], 45_000, "gpt-5.6-sol");
+const solRates = [[2_000, 100, 2_500, 10_000], 15_000] as const;
+const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
+  "gpt-5.5": gpt55,
+  "gpt-5.5-2026-04-23": gpt55,
+  "gpt-6-sol": directRate([2_000, 200, 2_500, 10_000], 15_000, "gpt-6-sol"),
+  "gpt-6.1-sol": directRate(...solRates),
+  "gpt-6.2-sol": directRate(...solRates, "gpt-6.2-sol", "2026-12-06"),
+  "gpt-6-astra": directRate([10_000, 1_000, 12_500, 50_000], 75_000),
+  "gpt-6-luna": directRate([100, 10, 125, 500], 750),
+  "gpt-5.6": gpt56Sol,
+  "gpt-5.6-sol": gpt56Sol,
+  "gpt-5.6-terra": directRate([2_000, 200, 2_500, 12_000], 18_000),
+  "gpt-5.6-luna": directRate([200, 20, 250, 1_200], 1_800),
+  "gpt-5.6-cyber": directRate([12_500, 1_250, 15_625, 75_000]),
+  "gpt-6-cyber": directRate([20_000, 2_000, 25_000, 100_000], 150_000),
+};
+
+function usdPerMillionTokens(pricing: Prices, unitsPerUsd: number) {
+  const [input, cacheRead, cacheWrite, output] = pricing;
+  const unitsPerMillion = unitsPerUsd / 1_000_000;
+  return {
+    input: input / unitsPerMillion,
+    cacheRead: cacheRead / unitsPerMillion,
+    cacheWrite: cacheWrite / unitsPerMillion,
+    output: output / unitsPerMillion,
+  };
+}
+
+export function tokenUsage(value: unknown): ScanTokenUsage | null {
+  return isRecord(value) ? normalizeTokenUsage(value) : null;
+}
+
+export function subtractTokenUsage(
+  usage: ScanTokenUsage,
+  inherited: ScanTokenUsage,
+  // Only writes above the previous upper bound are known to be new.
+  parentWrites = inherited.cache_write_input_tokens_reported === false
+    ? inherited.input_tokens - inherited.cached_input_tokens
+    : inherited.cache_write_input_tokens,
+): ScanTokenUsage | null {
+  const unknownWrites =
+    usage.cache_write_input_tokens_reported === false ||
+    inherited.cache_write_input_tokens_reported === false;
+  const writes = usage.cache_write_input_tokens - parentWrites;
+  return tokenUsage({
+    input_tokens: usage.input_tokens - inherited.input_tokens,
+    cached_input_tokens:
+      usage.cached_input_tokens - inherited.cached_input_tokens,
+    cache_write_input_tokens: unknownWrites ? Math.max(0, writes) : writes,
+    ...(unknownWrites ? { cache_write_input_tokens_reported: false } : {}),
+    output_tokens: usage.output_tokens - inherited.output_tokens,
+    reasoning_output_tokens:
+      usage.reasoning_output_tokens - inherited.reasoning_output_tokens,
+  });
+}
+
+export function providerModelPricing(
+  model: string,
+  context?: ScanPricingContext | string | null,
+) {
+  if (context === undefined && Object.hasOwn(directPricing, model))
+    return directPricing[model];
+  if (context == null || typeof context === "string") {
+    return bedrockModelPricing(model, context);
+  }
+  if (context.provider === "amazon-bedrock") {
+    return bedrockModelPricing(model, context.region);
+  }
+  if (context.provider === "gcp" && context.managedEndpoint !== false) {
+    return vertexModelPricing(model);
+  }
+  return undefined;
+}
+
+/**
+ * Estimates Standard token costs using the selected provider's published rates.
+ * A string (or null for an unknown region) selects Bedrock for compatibility.
+ * Model-only Bedrock frontier estimates use the commercial in-region price.
+ */
 export function estimateScanCost(
   model: string | undefined,
   usage: unknown,
+  context?: ScanPricingContext | string | null,
 ): ScanCost | null {
   if (model === undefined) return null;
-  const pricingModel = model.startsWith("openai.")
-    ? model.slice("openai.".length)
-    : model;
-  const pricing = MODEL_PRICING_NANODOLLARS[pricingModel];
+  const rate = providerModelPricing(model, context);
   const normalized = tokenUsage(usage);
-  if (pricing === undefined || normalized === null) return null;
-  const [inputRate, cachedInputRate, cacheWriteInputRate, outputRate] = pricing;
+  if (rate === undefined || normalized === null) return null;
+  const { short, long, unitsPerUsd, source, asOf } = rate;
   const {
     input_tokens: inputTokens,
     cached_input_tokens: cachedInputTokens,
@@ -90,21 +155,133 @@ export function estimateScanCost(
     output_tokens: outputTokens,
   } = normalized;
 
-  const nanodollars =
-    (inputTokens - cachedInputTokens - cacheWriteInputTokens) * inputRate +
-    cachedInputTokens * cachedInputRate +
-    cacheWriteInputTokens * cacheWriteInputRate +
-    outputTokens * outputRate;
-  if (!Number.isSafeInteger(nanodollars)) return null;
+  const uncachedTokens =
+    inputTokens - cachedInputTokens - cacheWriteInputTokens;
+
+  function priceInUsd(
+    [input, read, write, output]: Prices,
+    unknownWrites: boolean,
+  ) {
+    // Unclassified input may include writes. Account for them only in the upper bound.
+    const units =
+      uncachedTokens * (unknownWrites ? Math.max(input, write) : input) +
+      cachedInputTokens * read +
+      cacheWriteInputTokens * write +
+      outputTokens * output;
+    return Number.isSafeInteger(units) ? units / unitsPerUsd : null;
+  }
+  const estimatedUsd = priceInUsd(short, false);
+  if (estimatedUsd === null) return null;
+  const unknownWrites = normalized.cache_write_input_tokens_reported === false;
 
   return {
     model,
     inputTokens,
     cachedInputTokens,
     cacheWriteInputTokens,
+    ...(unknownWrites ? { cacheWriteInputTokensReported: false } : {}),
     outputTokens,
-    estimatedUsd: nanodollars / 1_000_000_000,
+    estimatedUsd,
+    estimatedUsdRange: {
+      min: estimatedUsd,
+      max: long === undefined ? null : priceInUsd(long, unknownWrites),
+      context: "unknown",
+    },
+    pricing: {
+      source,
+      asOf,
+      serviceTier: "standard",
+      context: "short",
+      usdPerMillionTokens: usdPerMillionTokens(short, unitsPerUsd),
+      ...(long === undefined
+        ? {}
+        : {
+            longContextUsdPerMillionTokens: usdPerMillionTokens(
+              long,
+              unitsPerUsd,
+            ),
+          }),
+    },
   };
+}
+
+export function formatTokenUsage(
+  value: unknown,
+  totalLabel: "total" | "subtotal" = "total",
+): string | null {
+  const usage = tokenUsage(value);
+  if (usage === null) return null;
+  const writes = usage.cache_write_input_tokens;
+  const partialWrites = usage.cache_write_input_tokens_reported === false;
+  const format = (count: number) => count.toLocaleString("en-US");
+  const uncached = partialWrites
+    ? "unavailable"
+    : format(usage.input_tokens - usage.cached_input_tokens - writes);
+  const writeCount = partialWrites
+    ? writes > 0
+      ? `at least ${format(writes)}`
+      : "unavailable"
+    : format(writes);
+  return [
+    `${uncached} uncached input`,
+    `${format(usage.cached_input_tokens)} cache reads`,
+    `${writeCount} cache writes`,
+    `${format(usage.output_tokens)} output`,
+    `${format(usage.total_tokens)} ${totalLabel}`,
+  ].join(", ");
+}
+
+export function formatScanCostTokens(cost: Readonly<ScanCost>): string {
+  return formatTokenUsage({
+    input_tokens: cost.inputTokens,
+    cached_input_tokens: cost.cachedInputTokens,
+    cache_write_input_tokens: cost.cacheWriteInputTokens,
+    cache_write_input_tokens_reported: cost.cacheWriteInputTokensReported,
+    output_tokens: cost.outputTokens,
+  })!;
+}
+
+export function formatScanCost(cost: Readonly<ScanCost>): string {
+  return formatScanCosts([cost]);
+}
+
+export function sumScanCostRanges(costs: readonly Readonly<ScanCost>[]) {
+  let min = 0n;
+  let max: bigint | null = 0n;
+  for (const cost of costs) {
+    const range = cost.estimatedUsdRange;
+    min += usdUnits(range?.min ?? cost.estimatedUsd);
+    max = max === null || range?.max == null ? null : max + usdUnits(range.max);
+  }
+  return {
+    context: "unknown" as const,
+    min: unitsToUsd(min),
+    max: max === null ? null : unitsToUsd(max),
+  };
+}
+
+export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
+  const cacheWrites = costs.some(
+    (cost) => cost.cacheWriteInputTokensReported === false,
+  )
+    ? ", cache writes unknown"
+    : "";
+  if (costs.some((cost) => cost.estimatedUsdRange === undefined)) {
+    const baseline = costs.reduce((sum, cost) => sum + cost.estimatedUsd, 0);
+    const label = costs.some((cost) => cost.estimatedUsdRange !== undefined)
+      ? "includes legacy estimate, upper estimate unavailable"
+      : "legacy estimate, context unknown";
+    return `${formatUsd(baseline)} (${label}${cacheWrites})`;
+  }
+  const { min: minimum, max: maximum } = sumScanCostRanges(costs);
+  if (maximum === null) {
+    return `at least ${formatUsd(minimum)} (standard, upper estimate unavailable${cacheWrites})`;
+  }
+  const amount =
+    minimum === maximum
+      ? formatUsd(minimum)
+      : `${formatUsd(minimum)}–${formatUsd(maximum)}`;
+  return `${amount} (standard, context unknown${cacheWrites})`;
 }
 
 export function formatUsd(value: number): string {
@@ -116,10 +293,24 @@ export function formatUsd(value: number): string {
   }).format(value);
 }
 
-function isTokenCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+export function addTokenUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+): ScanTokenUsage {
+  if (previous === null) return next;
+  return {
+    input_tokens: previous.input_tokens + next.input_tokens,
+    cached_input_tokens:
+      previous.cached_input_tokens + next.cached_input_tokens,
+    cache_write_input_tokens:
+      previous.cache_write_input_tokens + next.cache_write_input_tokens,
+    ...(previous.cache_write_input_tokens_reported === false ||
+    next.cache_write_input_tokens_reported === false
+      ? { cache_write_input_tokens_reported: false }
+      : {}),
+    output_tokens: previous.output_tokens + next.output_tokens,
+    reasoning_output_tokens:
+      previous.reasoning_output_tokens + next.reasoning_output_tokens,
+    total_tokens: previous.total_tokens + next.total_tokens,
+  };
 }

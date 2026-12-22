@@ -1,0 +1,16 @@
+{
+  "wolfi_key_source": "https://packages.wolfi.dev/os/wolfi-signing.rsa.pub",
+  "wolfi_key_sha256": "f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc",
+  "repository": "https://packages.wolfi.dev/os",
+  "local_package": "codex-security=0.14.1-r1",
+  "payload_sha256": "69ca47722e98592a09238964a1caccbf7edbb63e7deca6ce78430ad0078e5362",
+  "image_revision": 3,
+  "snapshots": {
+    "builder": {
+      "lock_identity_sha256": "25436bbd8e1fe8a8ce4cf1d0a81de8ab14ed45c7b5ebbc9acafacf4546d78390"
+    },
+    "runtime": {
+      "lock_identity_sha256": "41bda3847d697d585b20d6a319a529f39e1a47e44c851e84e05ed666232a6f1e"
+    }
+  }
+}

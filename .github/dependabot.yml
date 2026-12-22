@@ -1,0 +1,92 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    labels: [dependencies]
+    directories:
+      - /github-action
+      - /sdk/typescript
+      - /sdk/mutation
+      - /plugins/codex-security/mcp-app
+      - /evals/triage-finding
+    schedule:
+      interval: cron
+      cronjob: "0 9 * * *"
+    cooldown:
+      default-days: 7
+      exclude:
+        - openai
+        - "@openai/*"
+    groups:
+      codex:
+        patterns:
+          - "@openai/codex"
+          - "@openai/codex-sdk"
+      codex-security:
+        applies-to: security-updates
+        patterns:
+          - "@openai/codex"
+          - "@openai/codex-sdk"
+      openai:
+        patterns:
+          - openai
+          - "@openai/*"
+      third-party:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - incur
+          - promptfoo
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: github-actions
+    labels: [dependencies]
+    directories:
+      - /
+      - "/.github/actions/*"
+      - /examples/github-actions
+      - /github-action/examples
+    schedule:
+      interval: cron
+      cronjob: "0 9 * * *"
+    cooldown:
+      default-days: 7
+      exclude:
+        - "openai/*"
+    groups:
+      setup-node:
+        patterns: [actions/setup-node]
+      action-setup:
+        patterns: [pnpm/action-setup]
+      install-action:
+        patterns: [taiki-e/install-action]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: docker
+    labels: [dependencies]
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 9 * * *"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: devcontainers
+    labels: [dependencies]
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 9 * * *"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope

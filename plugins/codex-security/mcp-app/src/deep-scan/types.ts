@@ -1,78 +1,21 @@
-import type { DeepReducerContext } from "../artifact-io.js";
-
-export type DeepScanTerminalReason = "saturated" | "capped";
-
-export type DeepScanRunStatus =
-  | "running"
-  | "succeeded"
-  | "canceled"
-  | "failed"
-  | "interrupted";
-
-export type DeepScanWorkerKind = "setup" | "discovery" | "dedup";
-
-export type DeepScanWorkerStatus =
-  | "queued"
-  | "running"
-  | "succeeded"
-  | "failed"
-  | "canceled";
-
-export type DeepScanMergeState = "none" | "buffered" | "merging" | "merged";
+import type { DiscoveryBoardContext } from "../artifact-io.js";
+import type { WorkbenchDeepScanStore } from "./store.js";
+import type { WorkerTokenUsage } from "./usage-receipt.js";
+import type { parseDeepScan } from "./response.js";
 
 /** Effective configuration and durable run state returned by the workbench. */
-export interface DeepScanConfig {
-  workers: number;
-  subagents: number;
-  stopAfterNoNew: number;
-  stopAfterConsecutiveErrors: number;
-  maxDiscoveryRuns: number;
-  maxTimeHours?: number;
-}
-
-export interface DeepScanCanonicalArtifacts {
-  inScopeFilesPath: string;
-  candidateLedgerPath: string;
-}
-
-export type DeepScanReducerArtifacts = DeepScanCanonicalArtifacts;
-
-export interface DeepScanRunState {
-  scanId: string;
-  status: DeepScanRunStatus;
-  phase?: "setup" | "discovery" | "reducing" | "terminal";
-  coordinatorGeneration?: number;
-  createdAt?: string;
-  updatedAt?: string;
-  targetPath: string;
-  scope: string;
-  userContext?: string;
-  scanDir: string;
-  config: DeepScanConfig;
-  dispatchedCount: number;
-  noNewStreak: number;
-  consecutiveErrors: number;
-  canonicalArtifacts?: DeepScanCanonicalArtifacts;
-  manifestPath?: string;
-  terminalReason?: DeepScanTerminalReason;
-  error?: string;
-  persistedWorkers?: PersistedDeepScanWorker[];
-  persistedDedupInputs?: PersistedDeepScanDedupInput[];
-}
-
-export interface PersistedDeepScanDedupInput {
-  dedupWorkerId: string;
-  discoveryWorkerId: string;
-  inputOrder: number;
-}
-
-export interface BeginDeepScanResult {
-  run: DeepScanRunState;
-  shouldStart: boolean;
-}
+export type DeepScanRunState = ReturnType<typeof parseDeepScan>;
+export type DeepScanConfig = DeepScanRunState["config"];
+export type DeepScanTerminalReason = NonNullable<
+  DeepScanRunState["terminalReason"]
+>;
+/** The authoritative worker record returned after SQLite commits the change. */
+export type PersistedDeepScanWorker = DeepScanRunState["workers"][number];
+export type DeepScanWorkerKind = PersistedDeepScanWorker["kind"];
 
 export interface DeepScanCoordinatorClaim {
   run: DeepScanRunState;
+  workbenchDatabasePath?: string;
   acquired: boolean;
 }
 
@@ -83,115 +26,39 @@ export interface DeepScanCoordinatorLeaseInput {
 }
 
 /** Fields supplied when the coordinator changes one worker. */
-export interface DeepScanWorkerMutation {
-  id: string;
+export type DeepScanWorkerMutation = Omit<
+  PersistedDeepScanWorker,
+  "completionSequence" | "mergeState"
+> & {
   scanId: string;
-  kind: DeepScanWorkerKind;
-  status: DeepScanWorkerStatus;
-  promptPath: string;
-  artifactDir: string;
-  attempt: number;
-  threadId?: string;
-  resultManifestPath?: string;
-  error?: string;
+  terminalFailure?: boolean;
   replaceableFailureKind?: DeepScanReplaceableFailureKind;
-}
+};
 
+export const replaceableFailureKinds = [
+  "policy_refusal",
+  "transient_error",
+  "invalid_discovery_artifacts",
+] as const;
 export type DeepScanReplaceableFailureKind =
-  | "policy_refusal"
-  | "transient_error"
-  | "invalid_discovery_artifacts";
+  (typeof replaceableFailureKinds)[number];
 
-/** The authoritative worker record returned after SQLite commits the change. */
-export interface PersistedDeepScanWorker {
-  id: string;
-  kind: DeepScanWorkerKind;
-  status: DeepScanWorkerStatus;
-  promptPath: string;
-  artifactDir: string;
-  attempt: number;
-  threadId?: string;
-  resultManifestPath?: string;
-  completionSequence?: number;
-  consecutiveErrors?: number;
-  mergeState: DeepScanMergeState;
-  error?: string;
-}
-
-/** Inputs committed atomically when a reducer finishes. */
-export interface DedupCommit {
-  id: string;
-  scanId: string;
-  newFindings: number;
-  resultManifestPath: string;
-  candidateLedgerPath?: string;
-}
-
-/** Durable operations implemented by the Python workbench. */
-export interface DeepScanStore {
-  begin(input: {
-    scanId?: string;
-    targetPath?: string;
-    scope?: string;
-    userContext?: string;
-    handoffClaimToken?: string;
-    model?: string;
-    reasoningEffort?: string;
-    threadId: string;
-    scanRoot: string;
-  }): Promise<BeginDeepScanResult>;
-  get(scanId: string, threadId: string): Promise<DeepScanRunState>;
-  claimCoordinator(input: DeepScanCoordinatorLeaseInput): Promise<DeepScanCoordinatorClaim>;
-  heartbeatCoordinator(input: DeepScanCoordinatorLeaseInput): Promise<DeepScanRunState>;
-  cancel(scanId: string, threadId: string): Promise<Record<string, unknown>>;
-  updateWorker(update: DeepScanWorkerMutation): Promise<PersistedDeepScanWorker>;
-  claimDedup(input: {
-    id: string;
-    scanId: string;
-    workerIds: string[];
-    promptPath: string;
-    artifactDir: string;
-  }): Promise<void>;
-  commitDedup(commit: DedupCommit): Promise<DeepScanRunState>;
-  finish(input: {
-    scanId: string;
-    reason: DeepScanTerminalReason;
-    manifestPath: string;
-    stagedManifestPath?: string;
-    omittedWorkerIds: string[];
-  }): Promise<DeepScanRunState>;
-  fail(
-    scanId: string,
-    message: string,
-    status?: "failed" | "interrupted",
-    manifestPath?: string,
-    stagedManifestPath?: string
-  ): Promise<DeepScanRunState>;
-  recordStoppedPublicationFailure(
-    scanId: string,
-    message: string,
-    coordinatorGeneration?: number
-  ): Promise<DeepScanRunState>;
-  updateProgress(input: {
-    scanId: string;
-    handoffClaimToken?: string;
-    phase?: "preflight" | "discovery";
-    deepReviewPass?: number;
-    reviewItemsTotal?: number;
-    reviewItemsCompleted?: number;
-  }): Promise<void>;
-}
+/** Durable coordinator operations implemented by the workbench. */
+export type DeepScanStore = Omit<
+  WorkbenchDeepScanStore,
+  "begin" | "coordinatorGeneration" | "preserveResults"
+>;
 
 /** Host-bound worker artifact state; never populate this from model input. */
 export interface CodexWorkerArtifactContext {
   root: string;
-  layout: "worker" | "reducer";
-  deepReducer?: DeepReducerContext;
+  layout: "worker";
+  discoveryBoard?: DiscoveryBoardContext;
 }
 
 /** Transport-neutral contract for one top-level Codex worker. */
-export interface CodexWorkerRequest {
-  kind: DeepScanWorkerKind;
+export interface CodexWorkerRequest extends WorkerTelemetryOptions {
+  kind: "discovery";
   promptPath: string;
   workingDirectory: string;
   subagents: number;
@@ -199,29 +66,58 @@ export interface CodexWorkerRequest {
   resumeThreadId?: string;
   continuationPrompt?: string;
   artifactContext?: CodexWorkerArtifactContext;
+  onNonRetryableError?: (error: Error) => void;
+}
+
+export interface WorkerTelemetryOptions {
+  attemptId?: string;
+  /** Host-bound receipt storage, excluded from model filesystem access. */
+  workerUsageDirectory?: string;
   onThreadStarted?: (threadId: string) => Promise<void> | void;
+  onAttribution?: (attribution: WorkerAttribution) => void;
+  onUsage?: (
+    usage: WorkerTokenUsage | null,
+    turnId?: string,
+  ) => Promise<void> | void;
+}
+
+export interface WorkerAttribution {
+  operationId?: string;
+  attemptId: string;
+  parentAttemptId?: string;
 }
 
 export interface CodexWorkerResult {
   threadId?: string;
-  finalResponse: string;
+  turnId?: string;
+  usage?: WorkerTokenUsage | null;
   diagnostics?: CodexWorkerDiagnostic[];
+  /** Last observed draft tool event for this attempt. The saved file remains authoritative. */
+  draftCall?: "unobserved" | "in_progress" | "failed" | "completed";
 }
 
-/**
- * Sanitized SDK evidence that is safe to persist in SQLite and manifests.
- *
- * Never add raw command text, command output, prompts, or repository paths
- * here. The coordinator only needs stable classifications that explain why a
- * worker could not satisfy its artifact contract.
- */
+/** SDK failure diagnostics retained alongside artifact-validation failures. */
 export interface CodexWorkerDiagnostic {
-  code: "sandbox_namespace_exhausted" | "file_change_failed" | "artifact_tool_failed";
+  code:
+    | "sandbox_namespace_exhausted"
+    | "file_change_failed"
+    | "artifact_tool_failed"
+    | "worker_error";
   message: string;
 }
 
 export interface CodexWorkerExecutor {
   run(request: CodexWorkerRequest): Promise<CodexWorkerResult>;
+  watchParentTurn?(threadId: string): void;
+  prepareParentTurn?(cwd: string, signal: AbortSignal): Promise<void>;
+  readParentRefusal?(): Promise<string | undefined>;
+  compareFindings?(
+    prompt: string,
+    workingDirectory: string,
+    signal: AbortSignal,
+    schema: Record<string, unknown>,
+    telemetry?: WorkerTelemetryOptions,
+  ): Promise<string>;
 }
 
 export interface DeepScanClock {
@@ -239,9 +135,18 @@ export interface DeepScanLogEvent {
   count?: number;
   completed?: number;
   newFindings?: number;
+  retainedFindings?: number;
   pass?: number;
   reason?: string;
   total?: number;
+  timestamp?: string;
+  durationMs?: number;
+  outcome?: "succeeded" | "failed" | "canceled";
+  retry?: boolean;
+  resumed?: boolean;
+  attemptId?: string;
+  operationId?: string;
+  parentAttemptId?: string;
 }
 
 export type DeepScanLogger = (event: DeepScanLogEvent) => void;

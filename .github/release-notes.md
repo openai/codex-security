@@ -1,33 +1,22 @@
-<!-- release-version: 0.1.26 -->
+<!-- release-version: 0.15.1 -->
+
+<!-- release-section: highlights:start -->
 
 ## Highlights
 
-- Classify finding severity with custom rubrics and supporting context through
-  the CLI and SDK. Saved assessments can be reused for Linear publication
-  without changing the original findings or sealed scan artifacts. See
-  [severity classification](https://github.com/openai/codex-security/blob/npm-v0.1.26/sdk/typescript/README.md#classify-finding-severity).
-- Match repeated findings across scan history, preserving confirmed identities
-  and related-finding relationships. Automatic matching restores batching, and
-  confirmed-finding lookups are faster.
-- Open draft GitLab merge requests for verified patches with the existing
-  `--create-pr` option, including self-hosted GitLab. See
-  [patch publication](https://github.com/openai/codex-security/blob/npm-v0.1.26/sdk/typescript/README.md#validate-and-patch-findings).
-- Report component scan progress in headless runs and exclude replayed usage
-  events with identical timestamps from scan budgets.
-- Preserve analytics settings in finding workflows and allow 120 seconds for
-  the bundled plugin's MCP server to start.
-- Require an explicit request before invoking the security fix verification
-  skill during other work.
+The [Fix Security Finding (Multipass) skill](https://github.com/openai/codex-security/blob/npm-v0.15.1/docs/multi-pass.md#propose-a-patch-in-the-plugin) can now propose a fix on hosts where it previously stopped because it couldn’t confirm isolation between Codex subagents. It returns a reviewed diff and leaves your checkout unchanged.
+
+- **Patch reviews.** When all subagent slots are busy, the skill queues work. It keeps the requested number of candidates and waits for three reviews of each patch before choosing a fix.
+- **Dependencies.** This release updates the libraries for interactive bulk scans, CSV imports and archive handling in the GitHub Action. It also updates system packages in the Wolfi image.
+
+<!-- release-section: highlights:end -->
+
+<!-- release-section: upgrades:start -->
 
 ## Upgrade notes
 
-- GitLab patch publication requires an installed and authenticated `glab` CLI.
-  For self-hosted GitLab, configure the host as described in the patch
-  publication documentation above.
-- Severity classification is opt-in. Without a rubric, it inherits the
-  finding's existing severity without a model call.
-- With `--max-cost`, automatic history matching makes at most one extra model
-  call. If matching needs more context, the completed scan is retained and a
-  warning directs you to run `scans match --all` explicitly.
+**Subagent isolation.** Each solver, reviewer and judge gets a fresh conversation and a separate working copy. On shared hosts, the skill relies on instructions to keep agents within their assignments. If you require enforced isolation, confirm that your host blocks access to other agents’ sessions and files before running the skill.
 
-The categorized list below contains the individual changes.
+This change applies only to the plugin skill. The CLI workflow for `cs patch --mode multi-pass` is unchanged.
+
+<!-- release-section: upgrades:end -->

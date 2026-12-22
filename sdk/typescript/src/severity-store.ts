@@ -1,31 +1,62 @@
-import { stat } from "node:fs/promises";
+import { nodeErrorCode } from "./record.js";
+import { randomUUID } from "node:crypto";
+import { rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   severityClassificationSchema,
-  type SeverityAssessment,
   type SeverityClassification,
+  type SeverityClassificationBinding,
   type SeverityClassificationCheckpoint,
 } from "./classify-severity.js";
-import type { JsonObject } from "./config.js";
+import type { ScanSeverityClassification } from "./classify-scan-severity.js";
+import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import {
-  bundledPluginRoot,
   canonicalizeModelSafePath,
+  bundledPluginRoot,
   codexSecurityStateDirectory,
+  workbenchEnvironment,
   requireOutputOutsideRepository,
-  resolvePluginPython,
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
+const fields = severityClassificationSchema.shape;
+const binding = {
+  assessedAt: fields.assessedAt,
+  classificationRuns: fields.classificationRuns.nullable(),
+  rubricSha256: fields.rubricSha256,
+  knowledgeBaseSha256: fields.knowledgeBaseSha256,
+};
+const { findingId, inputSha256 } = fields.assessments.element.shape;
+// Stale decisions are discarded, but their digests still guard concurrent writes.
+const storedRows = z.array(
+  z.looseObject({ ...binding, findingId, inputSha256 }),
+);
+const savedClassification = z.object({
+  ...binding,
+  scanId: z.string(),
+  findingIds: z.array(findingId),
+  rubric: z
+    .object({
+      sha256: fields.rubricSha256,
+      revision: fields.rubricRevision,
+      pending: z.boolean().optional(),
+    })
+    .nullish(),
+  assessments: storedRows,
+});
+
 /** @internal */
 export class SeverityStore {
+  private readonly reviewId = randomUUID();
   private options?: Promise<WorkbenchCommandOptions>;
 
   constructor(
     private readonly environment: NodeJS.ProcessEnv,
     private readonly scanDirectory: string,
     private readonly signal?: AbortSignal,
+    private readonly protectedRoots: readonly string[] = [],
   ) {}
 
   checkpoint(
@@ -33,35 +64,70 @@ export class SeverityStore {
     findingIds: string[],
     reprocess: boolean,
   ): SeverityClassificationCheckpoint {
+    const previousInputs = new Map<string, string>();
     return {
       load: async (result) => {
-        const response = await this.run(["severity-classification"], {
+        const response = await this.run("severity-classification", {
           action: "begin",
+          reprocess,
           scanId,
           findingIds,
           assessedAt: result.assessedAt,
-          rubricSha256: result.rubricSha256,
+          classificationRuns: result.classificationRuns,
+          rubricSha256: result.rubricCheckpointSha256,
+          rubric: {
+            reviewId: this.reviewId,
+            sha256: result.rubricSha256,
+            revision: result.rubricRevision,
+          },
           knowledgeBaseSha256: result.knowledgeBaseSha256,
         });
-        return reprocess
-          ? []
-          : matchingAssessments(
-              response["assessments"] as JsonObject[],
-              result,
-            );
+        const stored = storedRows.parse(response["assessments"]);
+        const matched = matchingClassification(stored, findingIds, result);
+        previousInputs.clear();
+        for (const row of stored)
+          previousInputs.set(row.findingId, row.inputSha256);
+        return matched.assessments;
       },
       save: async (finding, assessment, result) => {
-        await this.run(["severity-classification"], {
+        await this.run("severity-classification", {
           action: "save",
+          reviewId: this.reviewId,
+          scanId,
           finding,
+          previousInputSha256: previousInputs.get(finding.findingId) ?? null,
           assessment: {
             ...assessment,
-            rubricSha256: result.rubricSha256,
+            classificationRuns: result.classificationRuns,
+            rubricSha256: result.rubricCheckpointSha256,
             knowledgeBaseSha256: result.knowledgeBaseSha256,
           },
         });
       },
     };
+  }
+
+  async finish(result: ScanSeverityClassification): Promise<void> {
+    const temporary = join(
+      this.scanDirectory,
+      `.severity-classification-${randomUUID()}.json`,
+    );
+    try {
+      await writeFile(temporary, `${JSON.stringify(result, null, 2)}\n`, {
+        flag: "wx",
+        mode: 0o600,
+        signal: this.signal,
+      });
+      this.signal?.throwIfAborted();
+      await this.run("severity-classification", {
+        action: "finish",
+        scanId: result.scanId,
+        reviewId: this.reviewId,
+        temporary,
+      });
+    } finally {
+      await rm(temporary, { force: true });
+    }
   }
 
   async read(scanId: string): Promise<SeverityClassification | undefined> {
@@ -73,28 +139,29 @@ export class SeverityStore {
         ),
       );
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      if (nodeErrorCode(error) === "ENOENT") return undefined;
       throw error;
     }
-    const saved = await this.run([
-      "read-severity-classification",
-      "--scan-id",
-      scanId,
-    ]);
-    if (saved["scanId"] === undefined) return undefined;
-    const result: SeverityClassification = {
+    const response = await this.run("read-severity-classification", { scanId });
+    if (!Object.keys(response).length) return undefined;
+    const saved = savedClassification.parse(response);
+    if (saved.scanId !== scanId)
+      throw new CodexSecurityError(
+        "Severity classification belongs to another scan.",
+      );
+    const { rubric, findingIds } = saved;
+    const result = matchingClassification(saved.assessments, findingIds, {
       schemaVersion: 1,
-      assessedAt: saved["assessedAt"] as string,
-      rubricSha256: saved["rubricSha256"] as string | null,
-      knowledgeBaseSha256: saved["knowledgeBaseSha256"] as string | null,
-      assessments: [],
-    };
-    result.assessments = matchingAssessments(
-      saved["assessments"] as JsonObject[],
-      result,
-    );
-    const findingIds = saved["findingIds"] as string[];
-    if (result.assessments.length !== findingIds.length) {
+      assessedAt: saved.assessedAt,
+      classificationRuns: saved.classificationRuns ?? undefined,
+      rubricSha256: rubric?.sha256 ?? saved.rubricSha256,
+      ...(rubric?.revision === undefined
+        ? {}
+        : { rubricRevision: rubric.revision }),
+      rubricCheckpointSha256: saved.rubricSha256,
+      knowledgeBaseSha256: saved.knowledgeBaseSha256,
+    });
+    if (rubric?.pending || result.assessments.length !== findingIds.length) {
       throw new CodexSecurityError(
         "Severity classification is incomplete or its inputs changed. Rerun classify-severity before publishing.",
       );
@@ -102,62 +169,61 @@ export class SeverityStore {
     return result;
   }
 
-  private async run(args: string[], input?: object) {
-    const options = await (this.options ??= this.resolveOptions());
+  private async run(command: string, input: object) {
     return runWorkbench(
-      options,
-      args,
-      input === undefined ? undefined : JSON.stringify(input),
+      await (this.options ??= this.resolveOptions()),
+      [command],
+      JSON.stringify(input),
     );
   }
 
   private async resolveOptions(): Promise<WorkbenchCommandOptions> {
-    const environment = {
-      ...this.environment,
-      CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(this.environment),
-    };
+    const environment = workbenchEnvironment(this.environment);
     requireOutputOutsideRepository(
       this.scanDirectory,
       await canonicalizeModelSafePath(environment.CODEX_SECURITY_STATE_DIR),
       "runtime",
     );
-    const [python, pluginRoot] = await Promise.all([
-      resolvePluginPython({
-        environment,
-        protectedRoot: this.scanDirectory,
-        signal: this.signal,
-      }),
-      bundledPluginRoot(),
-    ]);
     return {
-      python,
-      pluginRoot,
+      pluginRoot: await bundledPluginRoot(),
       environment,
+      protectedRoot: [this.scanDirectory, ...this.protectedRoots],
       signal: this.signal,
       failureMessage: "Could not access severity assessments",
     };
   }
 }
 
-function matchingAssessments(
-  stored: JsonObject[],
-  result: SeverityClassification,
-): SeverityAssessment[] {
+function matchingClassification(
+  stored: z.infer<typeof storedRows>,
+  findingIds: string[],
+  { rubricCheckpointSha256, ...result }: SeverityClassificationBinding,
+): SeverityClassification {
+  const remaining = new Set(findingIds);
+  if (
+    remaining.size !== findingIds.length ||
+    stored.some((row) => !remaining.delete(row.findingId))
+  )
+    throw new CodexSecurityError(
+      "Unexpected or duplicate finding ID in severity classification.",
+    );
   return severityClassificationSchema.parse({
     ...result,
     assessments: stored
       .filter(
         (row) =>
-          row["rubricSha256"] === result.rubricSha256 &&
-          row["knowledgeBaseSha256"] === result.knowledgeBaseSha256,
+          (row.classificationRuns ?? undefined) === result.classificationRuns &&
+          row.rubricSha256 === rubricCheckpointSha256 &&
+          row.knowledgeBaseSha256 === result.knowledgeBaseSha256,
       )
       .map(
         ({
           assessedAt: _assessedAt,
+          classificationRuns: _runs,
           rubricSha256: _rubric,
           knowledgeBaseSha256: _knowledge,
           ...assessment
         }) => assessment,
       ),
-  }).assessments;
+  });
 }

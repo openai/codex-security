@@ -1,0 +1,436 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "Schema URI or path for your editor. The CLI does not fetch it or use it to choose a validator.",
+      "type": "string",
+      "minLength": 1
+    },
+    "auth": {
+      "default": "auto",
+      "description": "Choose where to read credentials. Do not put a credential value here.",
+      "type": "string",
+      "enum": ["auto", "chatgpt", "api-key"]
+    },
+    "scan": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "default": "standard",
+          "type": "string",
+          "enum": ["standard", "deep"]
+        },
+        "inputs": {
+          "description": "List SARIF 2.1.0 files. Include 'dependencies' to check local package versions against OSV.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "lead_workers": {
+          "default": 1,
+          "description": "Maximum concurrent lead reviewers, including the coordinator (default 1).",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "on_lead_resolution_failure": {
+          "default": "warn",
+          "description": "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --include-dependencies or dependencies in scan.inputs.",
+          "type": "string",
+          "enum": ["fail", "warn"]
+        },
+        "max_time_minutes": {
+          "description": "Investigation minutes: advisory in Standard (default: unset); enforced Deep discovery limit (default and maximum: 5760). Scans may finish early; reporting may run longer.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "cyber_access_program": {
+          "description": "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
+          "type": "string",
+          "enum": ["standard", "daybreak_blue", "daybreak_red"]
+        },
+        "owner_suggestions": {
+          "description": "Generate optional owner-suggestions.json after a committed scan (default: false).",
+          "type": "boolean"
+        },
+        "scope": {
+          "description": "Choose paths, a committed diff, or working-tree changes. Omit to scan the whole repository. The selected mode must support the scope after overrides.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "paths": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "description": "Literal paths relative to the selected repository."
+                }
+              },
+              "required": ["paths"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "diff": {
+                  "type": "object",
+                  "properties": {
+                    "base": { "type": "string", "minLength": 1 },
+                    "head": {
+                      "default": "HEAD",
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": ["base"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["diff"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "working_tree": {
+                  "type": "object",
+                  "properties": {
+                    "base": {
+                      "default": "HEAD",
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "required": ["working_tree"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "exclude_paths": {
+          "description": "Literal files or directories relative to the selected repository. Exclusions take precedence over inclusions.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "knowledge_base": {
+          "description": "Context files or directories relative to the project file. An empty list adds no context.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "instructions_file": {
+          "description": "File containing additional scan instructions, relative to the project file.",
+          "type": "string",
+          "minLength": 1
+        },
+        "validation_file": {
+          "description": "File containing custom validation instructions, relative to the project file. Not supported in Deep mode.",
+          "type": "string",
+          "minLength": 1
+        },
+        "validation": {
+          "description": "Host-side validation settings. Configure one or both providers. Omit provider to require an explicit choice for external validation.",
+          "type": "object",
+          "properties": {
+            "provider": { "type": "string", "minLength": 1 },
+            "continuum": {
+              "type": "object",
+              "properties": {
+                "environment_id": { "type": "string", "minLength": 1 },
+                "aws_profile": { "type": "string", "minLength": 1 },
+                "aws_region": { "type": "string", "minLength": 1 },
+                "include_local_validation": { "type": "boolean" },
+                "wait_minutes": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 240
+                },
+                "console_base_url": { "type": "string", "minLength": 1 }
+              },
+              "required": ["environment_id"],
+              "additionalProperties": false
+            },
+            "tenzai": {
+              "type": "object",
+              "properties": {
+                "target_url": { "type": "string", "minLength": 1 },
+                "application_id": { "type": "string", "minLength": 1 },
+                "wait_minutes": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 240
+                },
+                "console_base_url": { "type": "string", "minLength": 1 }
+              },
+              "required": ["target_url", "application_id"],
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "deep": {
+          "description": "Settings for Deep mode. You can keep this block in the file when using standard mode.",
+          "type": "object",
+          "properties": {
+            "workers": {
+              "default": 4,
+              "description": "Maximum concurrent deep-scan discovery workers.",
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "subagents_per_worker": {
+              "default": 3,
+              "description": "Subagents available to each deep-scan worker. Zero is valid.",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "stop_after_no_new": {
+              "default": 4,
+              "description": "Stop after this many consecutive discovery runs find no new issues.",
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "stop_after_consecutive_errors": {
+              "default": 3,
+              "description": "Stop after this many consecutive discovery errors.",
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "max_discovery_runs": {
+              "default": 40,
+              "description": "Maximum deep-scan discovery runs.",
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "max_time_hours": {
+              "default": 96,
+              "deprecated": true,
+              "description": "Deprecated Deep-only alias for maxTimeMinutes / --max-time, in hours (default: 96; maximum: 96).",
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 96
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "validation": {
+      "description": "Scope, analyzers and evidence sources for cs validate.",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "object",
+          "properties": {
+            "instructions": {
+              "description": "Caller-provided investigation boundaries and assumptions.",
+              "type": "string",
+              "minLength": 1
+            },
+            "exclude_paths": {
+              "description": "Literal checkout-relative paths to omit from broad discovery. Exact source or build evidence can reopen a path.",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "additionalProperties": false
+        },
+        "analyzers": {
+          "description": "Omit to enable all analyzers. An explicit map enables only the named analyzers. Stacks runs only when given input.",
+          "type": "object",
+          "properties": {
+            "repository": {
+              "description": "Investigate callers and dependency copies in the checkout.",
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            },
+            "stacks": {
+              "description": "Investigate a captured stack when input is supplied.",
+              "type": "object",
+              "properties": {
+                "input": {
+                  "description": "Stack capture file, directory, or glob relative to the project file.",
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        },
+        "evidence_sources": {
+          "description": "MCP servers the investigator can query during a reviewed dependency check.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "server": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Server name in codex.mcp_servers."
+              },
+              "instructions": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "When to use this server and what evidence its tools can provide."
+              }
+            },
+            "required": ["server", "instructions"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "exploitability": {
+      "deprecated": true,
+      "description": "Deprecated alias for validation. Specify only one of the two keys.",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "object",
+          "properties": {
+            "instructions": {
+              "description": "Caller-provided investigation boundaries and assumptions.",
+              "type": "string",
+              "minLength": 1
+            },
+            "exclude_paths": {
+              "description": "Literal checkout-relative paths to omit from broad discovery. Exact source or build evidence can reopen a path.",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "additionalProperties": false
+        },
+        "analyzers": {
+          "description": "Omit to enable all analyzers. An explicit map enables only the named analyzers. Stacks runs only when given input.",
+          "type": "object",
+          "properties": {
+            "repository": {
+              "description": "Investigate callers and dependency copies in the checkout.",
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            },
+            "stacks": {
+              "description": "Investigate a captured stack when input is supplied.",
+              "type": "object",
+              "properties": {
+                "input": {
+                  "description": "Stack capture file, directory, or glob relative to the project file.",
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        },
+        "evidence_sources": {
+          "description": "MCP servers the investigator can query during a reviewed dependency check.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "server": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Server name in codex.mcp_servers."
+              },
+              "instructions": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "When to use this server and what evidence its tools can provide."
+              }
+            },
+            "required": ["server", "instructions"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "codex": {
+      "description": "Codex configuration overrides. Common keys are type-checked here; Codex and scan restrictions also apply.",
+      "type": "object",
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "model_reasoning_effort": { "type": "string", "minLength": 1 },
+        "model_provider": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": { "$ref": "#/definitions/__schema0" }
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "max_cost_usd_per_scan": {
+          "description": "Estimated cost limit in USD for each scan attempt. This is not a total batch budget. Omit for no limit.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "policy": {
+      "type": "object",
+      "properties": {
+        "fail_on_severity": {
+          "description": "Fail when a reported finding reaches this severity. All findings are retained. Omit to report without failing on findings.",
+          "type": "string",
+          "enum": ["critical", "high", "medium", "low"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "output": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Artifact directory relative to the project file. It must be outside the scan target and enclosing Git worktrees.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "not": {
+    "properties": { "validation": true, "exploitability": true },
+    "required": ["validation", "exploitability"]
+  },
+  "definitions": {
+    "__schema0": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "number" },
+        { "type": "boolean" },
+        { "type": "null" },
+        { "type": "array", "items": { "$ref": "#/definitions/__schema0" } },
+        {
+          "type": "object",
+          "propertyNames": { "type": "string" },
+          "additionalProperties": { "$ref": "#/definitions/__schema0" }
+        }
+      ]
+    }
+  },
+  "title": "Codex Security project configuration",
+  "description": "Schema for YAML or JSON project files selected by the user. Paths, scan settings, Codex configuration, and runtime availability are checked separately.",
+  "$comment": "Generated from ProjectConfigInputSchema. Defaults are annotations; apply defaults only after merging input layers."
+}

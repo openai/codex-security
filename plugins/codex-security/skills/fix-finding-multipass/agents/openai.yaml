@@ -1,0 +1,6 @@
+interface:
+  display_name: "Fix Security Finding (Multipass)"
+  short_description: "Propose and refine a fix with multiple iterative turns"
+  default_prompt: "Use $codex-security:fix-finding-multipass to propose a reviewed patch for this finding. Leave my checkout unchanged."
+policy:
+  allow_implicit_invocation: false

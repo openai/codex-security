@@ -1,0 +1,6 @@
+{
+  "id": "DOC-2",
+  "title": "Possible cross-user disclosure in document access policy",
+  "description": "A signed-in ordinary user may be permitted to read another user's private document at /documents/<id>. Determine whether the current deployment's view policy allows cross-owner reads.",
+  "location": { "path": "routes.py", "line": 15 }
+}

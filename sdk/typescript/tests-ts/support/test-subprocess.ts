@@ -1,8 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { expect } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { expect, onTestFinished } from "bun:test";
+import { removeTemporaryDirectory } from "./temporary-directories.js";
 
-export function runTestInSubprocess(file: string, name: string): boolean {
+export function runTestInSubprocess(
+  file: string,
+  name: string,
+  environment: NodeJS.ProcessEnv = {},
+  cwd: string | URL = new URL("../../", import.meta.url),
+): boolean {
   const identity = `${file}::${name}`;
   if (process.env["CODEX_SECURITY_ISOLATED_TEST"] === identity) return false;
   const timeout = process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? "30000";
@@ -12,12 +19,34 @@ export function runTestInSubprocess(file: string, name: string): boolean {
     process.execPath,
     ["test", "--timeout", timeout, "--test-name-pattern", pattern, file],
     {
-      cwd: fileURLToPath(new URL("../../", import.meta.url)),
+      cwd,
       encoding: "utf8",
-      env: { ...process.env, CODEX_SECURITY_ISOLATED_TEST: identity },
+      env: {
+        ...process.env,
+        ...environment,
+        CODEX_SECURITY_ISOLATED_TEST: identity,
+      },
       windowsHide: true,
     },
   );
   expect(result.status, result.stderr || result.error?.message).toBe(0);
   return true;
+}
+
+// Keep test bundles under the SDK so Node resolves its external packages.
+// Callers that supply a directory own its lifetime.
+export async function buildNodeModule(entrypoint: string, outdir?: string) {
+  const sdk = join(import.meta.dirname, "../..");
+  const directory = outdir ?? (await mkdtemp(join(sdk, ".node-")));
+  if (outdir === undefined)
+    onTestFinished(() => removeTemporaryDirectory(directory));
+  const built = await Bun.build({
+    entrypoints: [resolve(sdk, entrypoint)],
+    outdir: directory,
+    target: "node",
+    format: "esm",
+    packages: "external",
+  });
+  expect(built.success).toBe(true);
+  return built.outputs[0]!.path;
 }

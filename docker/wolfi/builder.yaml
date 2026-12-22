@@ -1,0 +1,18 @@
+# Public packages used to populate the local melange repository.
+contents:
+  repositories:
+    - https://packages.wolfi.dev/os
+  keyring:
+    - ./wolfi-signing.rsa.pub
+  packages:
+    - busybox=1.38.0-r4
+    - ca-certificates-bundle=20261118-r0
+    - glibc-2.44=2.44-r35
+    - glibc-2.44-locale-posix=2.44-r35
+    - ld-linux-2.44=2.44-r35
+    - libcrypt1-2.44=2.44-r35
+    - libgcc=16.2.0-r5
+    - libxcrypt=4.5.2-r8
+    - wolfi-baselayout=20230201-r31
+archs:
+  - x86_64

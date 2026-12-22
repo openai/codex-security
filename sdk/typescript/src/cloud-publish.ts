@@ -1,41 +1,53 @@
-import { createHash } from "node:crypto";
+import type { PublicationDelivery } from "./publication.js";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, posix } from "node:path";
-import { z } from "incur";
-import Papa from "papaparse";
+import { join } from "node:path";
+import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
-import { loadContract } from "./contract.js";
-import { AuthenticationRequiredError, CodexSecurityError } from "./errors.js";
+import { loadContract, sha256Text as sha256 } from "./contract.js";
+import {
+  AuthenticationRequiredError,
+  CodexSecurityError,
+  errorMessage,
+} from "./errors.js";
 import type { Finding, ScanManifest } from "./models.js";
+import {
+  CSV_TARGET_ID,
+  bindImportedFindings,
+  csvRowFinding,
+  parseFindingsCsv,
+} from "./findings-import.js";
 import {
   bundledPluginRoot,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
+  credentialHomeUsesFileStorage,
+  withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-import { VERSION } from "./version.js";
+import { canonicalJson } from "./record.js";
+import { notify } from "./value.js";
+import { CLI_NAME, VERSION } from "./version.js";
+import { cloudPublishUrl } from "./cloud-endpoint.js";
+const CHATGPT_LOGIN_REQUIRED = `Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = "file" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run '${CLI_NAME} login', then retry.`;
 
-const CLOUD_PUBLISH_URL =
-  "https://chatgpt.com/backend-api/aardvark/cli/findings";
-const CSV_TARGET_ID = "codex-security-csv-import";
-const CHATGPT_LOGIN_REQUIRED =
-  "Cloud publication requires a ChatGPT login already available to Codex Security. Run a scan or sign in with ChatGPT using Codex file credential storage, then retry.";
+const cloudTokens = z.object({
+  access_token: z.string().trim().min(1),
+  account_id: z.string().trim().min(1),
+});
+export type CloudCredentials = z.infer<typeof cloudTokens>;
 
 const credentialsSchema = z.object({
   auth_mode: z.literal("chatgpt").optional(),
   OPENAI_API_KEY: z.null().optional(),
-  tokens: z.object({
-    access_token: z.string().trim().min(1),
-    account_id: z.string().trim().min(1),
-  }),
+  tokens: cloudTokens,
 });
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
-  finding_ids: z.array(z.string().min(1)),
-  finding_count: z.number().int().positive(),
+  finding_ids: z.array(z.string().regex(/\S/u)),
+  finding_count: z.int().positive(),
 });
 
 export interface CloudPublicationResult {
@@ -47,102 +59,12 @@ export interface CloudPublicationResult {
 }
 
 interface CloudPublicationDependencies {
+  attemptedPayloads?: Set<string>;
   environment?: NodeJS.ProcessEnv;
   fetch?: (url: string, options: RequestInit) => Promise<Response>;
   signal?: AbortSignal;
   dryRun?: boolean;
 }
-
-const EXPORTED_CSV_ESCAPE = /^'(?:[\t\r\n]|\s*[=+\-@＝＋－＠])/u;
-const csvFindingRowSchema = z
-  .object({
-    occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u, {
-      error: "has an invalid occurrence_id",
-    }),
-    finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u, {
-      error: "has an invalid finding_id",
-    }),
-    candidate_id: z
-      .string()
-      .optional()
-      .transform((value) =>
-        value === undefined || value.trim() === "" ? undefined : value,
-      ),
-    title: requiredCsvText("title"),
-    summary: requiredCsvText("summary"),
-    severity: z.enum(["critical", "high", "medium", "low", "informational"], {
-      error: "has an invalid severity",
-    }),
-    confidence: z.enum(["high", "medium", "low"], {
-      error: "has an invalid confidence",
-    }),
-    status: z.enum(["open", "closed"], {
-      error: "has an invalid status",
-    }),
-    close_reason: z
-      .union(
-        [
-          z.literal(""),
-          z.enum(["already_fixed", "wont_fix", "false_positive"]),
-        ],
-        { error: "has an invalid close_reason" },
-      )
-      .transform((value) => (value === "" ? undefined : value)),
-    note: z
-      .string()
-      .transform((value) => (value.trim() === "" ? undefined : value)),
-    remediation: requiredCsvText("remediation"),
-    path: z.string().refine(safeFindingPath, {
-      error: "has an invalid path",
-    }),
-    start_line: z
-      .string()
-      .refine(validCsvLine, { error: "has an invalid start_line" })
-      .transform(Number),
-    end_line: z
-      .string()
-      .refine((value) => value === "" || validCsvLine(value), {
-        error: "has an invalid end_line",
-      })
-      .transform((value) => (value === "" ? undefined : Number(value))),
-  })
-  .superRefine((row, context) => {
-    if (
-      (row.status === "open" && row.close_reason !== undefined) ||
-      (row.status === "closed" && row.close_reason === undefined)
-    ) {
-      context.addIssue({
-        code: "custom",
-        path: ["close_reason"],
-        message: "has an invalid close_reason",
-      });
-    }
-    if (
-      row.status === "closed" &&
-      (row.close_reason === "false_positive" ||
-        row.close_reason === "wont_fix") &&
-      row.note === undefined
-    ) {
-      context.addIssue({
-        code: "custom",
-        path: ["note"],
-        message: "requires a note for its close_reason",
-      });
-    }
-    if (row.end_line !== undefined && row.end_line < row.start_line) {
-      context.addIssue({
-        code: "custom",
-        path: ["end_line"],
-        message: "has end_line before start_line",
-      });
-    }
-  });
-type CsvFindingRow = z.infer<typeof csvFindingRowSchema>;
-type CsvColumn = keyof typeof csvFindingRowSchema.shape;
-const CSV_COLUMNS = Object.keys(csvFindingRowSchema.shape) as CsvColumn[];
-const REQUIRED_CSV_COLUMNS = CSV_COLUMNS.filter(
-  (column) => !csvFindingRowSchema.shape[column].isOptional(),
-);
 
 export async function publishScanToCloud(
   scanDirectory: string,
@@ -165,24 +87,39 @@ export async function publishScanToCloud(
 
 export async function publishFindingsCsvToCloud(
   csvPath: string,
-  dependencies: CloudPublicationDependencies = {},
+  dependencies: CloudPublicationDependencies & {
+    onRetryHint?: (hint: string) => void;
+  } = {},
 ): Promise<CloudPublicationResult> {
   dependencies.signal?.throwIfAborted();
   let source: string;
   try {
-    source = await readFile(csvPath, "utf8");
+    source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      await readFile(csvPath),
+    );
   } catch (error) {
-    throw new CodexSecurityError("Could not read findings CSV.", {
-      cause: error,
-    });
+    throw new CodexSecurityError(
+      `Could not read findings CSV. ${errorMessage(error)}`,
+      { cause: error },
+    );
   }
   dependencies.signal?.throwIfAborted();
   const rows = parseFindingsCsv(source);
+  if (rows.length === 0) {
+    throw new CodexSecurityError(
+      "Findings CSV must contain at least one finding.",
+    );
+  }
   const digest = sha256(source);
   const scanId = `scan_csv_${sha256(
     ["codex-security-csv-import/v1", VERSION, source].join("\0"),
   ).slice(0, 24)}`;
-  const findings = rows.map((row) => csvRowFinding(row, scanId));
+  const findings = bindImportedFindings(
+    rows.map(csvRowFinding),
+    "csv",
+    scanId,
+    CSV_TARGET_ID,
+  );
   const timestamp = "1970-01-01T00:00:00.000Z";
   const findingsDocument = JSON.stringify({
     documentType: "codex-security.findings",
@@ -190,31 +127,12 @@ export async function publishFindingsCsvToCloud(
     scanId,
     findings,
   });
-  const coverageDocument = JSON.stringify({
-    documentType: "codex-security.coverage",
-    schemaVersion: "1.0",
-    scanId,
-    mode: "repository",
-    completeness: "unknown",
-    inventoryStrategy: "custom",
-    includePaths: ["."],
-    excludePaths: [],
-    surfaces: findings.map((finding) => ({
-      id: finding.occurrenceId,
-      label: finding.title,
-      disposition: "reported",
-      receiptRefs: [],
-    })),
-    explicitExclusions: [],
-    deferred: [],
-  });
   const scan: ScanManifest["scan"] = {
     id: scanId,
     producer: { name: "codex-security-cli", version: VERSION },
     status: "completed",
     startedAt: timestamp,
     completedAt: timestamp,
-    sealedAt: timestamp,
     target: {
       kind: "directory_snapshot",
       targetId: CSV_TARGET_ID,
@@ -226,17 +144,13 @@ export async function publishFindingsCsvToCloud(
       excludePaths: [],
       summary: "Findings imported from a Codex Security CSV export.",
     },
-    coverageRef: "coverage.json",
+    mode: "repository",
+    review: { excludedPaths: [] },
     findingsRef: "findings.json",
     artifacts: [
       {
         path: "findings.json",
         sha256: sha256(findingsDocument),
-        mediaType: "application/json",
-      },
-      {
-        path: "coverage.json",
-        sha256: sha256(coverageDocument),
         mediaType: "application/json",
       },
       {
@@ -246,176 +160,17 @@ export async function publishFindingsCsvToCloud(
       },
     ],
   };
-  return publishCloudPayload(scan, findings, dependencies);
-}
-
-function parseFindingsCsv(source: string): CsvFindingRow[] {
-  const {
-    data: rows,
-    errors,
-    meta,
-  } = Papa.parse<Record<string, string>>(source, {
-    header: true,
-    delimiter: ",",
-    skipEmptyLines: "greedy",
-    transform: decodeExportedCsvCell,
-  });
-  const fieldMismatch = errors.find(
-    (error) => error.code === "TooFewFields" || error.code === "TooManyFields",
-  );
-  if (fieldMismatch?.row !== undefined) {
-    throw csvRowError(fieldMismatch.row + 2, "must match the header columns");
-  }
-  if (errors.length > 0) {
-    throw new CodexSecurityError(
-      `Findings CSV could not be parsed: ${errors[0]!.message}`,
-    );
-  }
-  const headers = meta.fields;
-  const allowed = new Set<string>(CSV_COLUMNS);
-  if (
-    headers === undefined ||
-    !REQUIRED_CSV_COLUMNS.every((name) => headers.includes(name)) ||
-    headers.some((name) => !allowed.has(name)) ||
-    new Set(headers).size !== headers.length
-  ) {
-    throw new CodexSecurityError(
-      `Findings CSV must use the Codex Security export columns: ${REQUIRED_CSV_COLUMNS.join(", ")} (candidate_id is optional).`,
-    );
-  }
-  if (rows.length === 0) {
-    throw new CodexSecurityError(
-      "Findings CSV must contain at least one finding.",
-    );
-  }
-
-  const findingIds = new Set<string>();
-  const occurrenceIds = new Set<string>();
-  return rows.map((record, index) => {
-    const rowNumber = index + 2;
-    const parsed = csvFindingRowSchema.safeParse(record);
-    if (!parsed.success) {
-      throw csvRowError(rowNumber, parsed.error.issues[0]!.message);
-    }
-    const row = parsed.data;
-    if (findingIds.has(row.finding_id)) {
-      throw csvRowError(rowNumber, "has a duplicate finding_id");
-    }
-    if (occurrenceIds.has(row.occurrence_id)) {
-      throw csvRowError(rowNumber, "has a duplicate occurrence_id");
-    }
-    findingIds.add(row.finding_id);
-    occurrenceIds.add(row.occurrence_id);
-    return row;
-  });
-}
-
-function decodeExportedCsvCell(value: string): string {
-  return EXPORTED_CSV_ESCAPE.test(value) ? value.slice(1) : value;
-}
-
-function csvRowFinding(row: CsvFindingRow, scanId: string): Finding {
-  const ruleId = "import.csv";
-  const anchor = row.finding_id;
-  const fingerprint = `codex-security/v1:sha256:${sha256(
-    ["codex-security/v1", CSV_TARGET_ID, ruleId, anchor, ""].join("\0"),
-  )}`;
-  const findingId = `csf_${sha256(fingerprint).slice(0, 24)}`;
-  const occurrenceId = `occ_${sha256([scanId, fingerprint].join("\0")).slice(
-    0,
-    24,
-  )}`;
-  return {
-    findingId,
-    occurrenceId,
-    ruleId,
-    identity: { anchor },
-    fingerprints: {
-      algorithm: "codex-security/v1",
-      primary: fingerprint,
-    },
-    title: row.title,
-    summary: row.summary,
-    severity: { level: row.severity },
-    confidence: {
-      level: row.confidence,
-      rationale: "Imported from a Codex Security findings CSV.",
-    },
-    taxonomy: { category: "imported", cwe: [] },
-    locations: [
-      {
-        path: row.path,
-        startLine: row.start_line,
-        ...(row.end_line === undefined ? {} : { endLine: row.end_line }),
-      },
-    ],
-    remediation: row.remediation,
-    validation: {
-      method: "Source-reported CSV import metadata",
-      status: row.status,
-      summary: [
-        `Source finding ID: ${row.finding_id}`,
-        `Source occurrence ID: ${row.occurrence_id}`,
-        `Source status: ${row.status}`,
-        ...(row.close_reason === undefined
-          ? []
-          : [`Source close reason: ${row.close_reason}`]),
-        ...(row.note === undefined ? [] : [`Source note: ${row.note}`]),
-      ].join("\n"),
-    },
-    provenance: { source: "csv_import" },
-    extensions: {
-      ...(row.candidate_id === undefined
-        ? {}
-        : { candidateId: row.candidate_id }),
-    },
-  };
-}
-
-function requiredCsvText(column: string) {
-  return z.string().refine((value) => value.trim().length > 0, {
-    error: `requires ${column}`,
-  });
-}
-
-function validCsvLine(value: string): boolean {
-  if (!/^[1-9]\d*$/u.test(value)) return false;
-  const line = Number(value);
-  return Number.isSafeInteger(line);
-}
-
-function safeFindingPath(value: string): boolean {
-  if (
-    value.trim().length === 0 ||
-    value === "." ||
-    isAbsolute(value) ||
-    /^[A-Za-z]:/u.test(value) ||
-    value.includes("\\") ||
-    /[\u0000-\u001F]/u.test(value) ||
-    value.split("/").includes("..")
-  ) {
-    return false;
-  }
-  const normalized = posix.normalize(value).replace(/\/+$/u, "");
-  return normalized !== "." && !normalized.startsWith("../");
-}
-
-function csvRowError(rowNumber: number, detail: string): CodexSecurityError {
-  return new CodexSecurityError(`Findings CSV row ${rowNumber} ${detail}.`);
-}
-
-function sha256(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
+  const retryHint = ` CSV scan ${scanId}. To keep the same scan ID on retry, use the unchanged CSV and Codex Security ${VERSION}.`;
+  notify(() => dependencies.onRetryHint?.(retryHint));
+  return publishCloudPayload(scan, findings, dependencies, retryHint);
 }
 
 async function publishCloudPayload(
   scan: ScanManifest["scan"],
   findings: Finding[],
   dependencies: CloudPublicationDependencies,
-): Promise<CloudPublicationResult> {
-  if (findings.length === 0) {
-    throw new CodexSecurityError("There are no findings to publish.");
-  }
+  retryHint = "",
+): Promise<CloudPublicationResult & PublicationDelivery> {
   dependencies.signal?.throwIfAborted();
   if (dependencies.dryRun) {
     return {
@@ -426,12 +181,29 @@ async function publishCloudPayload(
       findings,
     };
   }
+  const environment = dependencies.environment ?? process.env;
+  const publishUrl = cloudPublishUrl(environment);
   const credentials = await readCloudCredentials(
-    dependencies.environment ?? process.env,
+    environment,
+    dependencies.signal,
   );
-  const publishUrl =
-    dependencies.environment?.["CODEX_SECURITY_CLOUD_PUBLISH_URL"]?.trim() ||
-    CLOUD_PUBLISH_URL;
+  const payload = {
+    schemaVersion: "1.0",
+    // The v1 publication endpoint includes this legacy member in its payload identity.
+    scan: { ...scan, sealedAt: scan.completedAt },
+    findings,
+  };
+  // Different directories can contain copies of the same sealed report.
+  // A lost response is still an attempt, so record it before sending.
+  if (dependencies.attemptedPayloads) {
+    const digest = sha256(canonicalJson(payload));
+    if (dependencies.attemptedPayloads.has(digest)) {
+      throw new CodexSecurityError(
+        `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
+      );
+    }
+    dependencies.attemptedPayloads.add(digest);
+  }
   const timeout = AbortSignal.timeout(30_000);
   const signal = dependencies.signal
     ? AbortSignal.any([dependencies.signal, timeout])
@@ -446,19 +218,16 @@ async function publishCloudPayload(
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: JSON.stringify({
-        schemaVersion: "1.0",
-        scan,
-        findings,
-      }),
+      body: JSON.stringify(payload),
       redirect: "error",
       signal,
     });
-  } catch {
+  } catch (error) {
     dependencies.signal?.throwIfAborted();
     // A lost response does not establish whether the server accepted the POST.
     throw new CodexSecurityError(
-      "Cloud publication was not confirmed. The request was not retried; check whether it was accepted before submitting again.",
+      `Cloud publication was not confirmed: ${errorMessage(error)}. The request was not retried; check whether it was accepted before submitting again.${retryHint}`,
+      { cause: error },
     );
   }
   if (!response.ok) {
@@ -470,9 +239,11 @@ async function publishCloudPayload(
           ? "The signed-in account is not authorized to publish to Cloud."
           : response.status === 404
             ? "Cloud publication is not available for this account or deployment."
-            : "The request was not retried.";
+            : response.status >= 500
+              ? "The request was not retried. Check whether it was accepted before submitting again."
+              : "The request was not retried.";
     throw new CodexSecurityError(
-      `Cloud publication failed (HTTP ${response.status}). ${detail}`,
+      `Cloud publication failed (HTTP ${response.status}). ${detail}${retryHint}`,
     );
   }
   const receipt = receiptSchema.safeParse(
@@ -492,7 +263,7 @@ async function publishCloudPayload(
     new Set(receipt.data.finding_ids).size !== receipt.data.finding_ids.length
   ) {
     throw new CodexSecurityError(
-      "Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.",
+      `Cloud publication returned an invalid acceptance receipt. Check whether the request was accepted before submitting again.${retryHint}`,
     );
   }
   return {
@@ -502,40 +273,67 @@ async function publishCloudPayload(
   };
 }
 
-async function readCloudCredentials(environment: NodeJS.ProcessEnv) {
-  let home = expandHome(
-    environment["CODEX_HOME"]?.trim() || "~/.codex",
-    environment,
-  );
-  let requireFileStorage = true;
+/** @internal Retain the same account and token through approval and upload. */
+export function snapshotCloudCredentials(value: unknown): CloudCredentials {
+  try {
+    return cloudTokens.parse(value);
+  } catch {
+    // Neither parsing errors nor property getters should expose credentials.
+    throw new AuthenticationRequiredError(
+      "Cloud publication requires an access token and account ID.",
+    );
+  }
+}
+
+/** @internal Shared sign-in for local Cloud publishers. */
+export async function readCloudCredentials(
+  environment: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+) {
   const dedicatedHome = codexSecurityCredentialHome(environment);
   if (existsSync(dedicatedHome)) {
-    if (!(await codexSecurityCredentialAllowsAmbientImport(dedicatedHome))) {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-    if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
-      home = dedicatedHome;
-      requireFileStorage = false;
-    } else if (existsSync(join(dedicatedHome, "config.toml"))) {
-      // Do not silently switch accounts when the dedicated login may be in a keyring.
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
+    const dedicated = await withCredentialHomeLock(
+      dedicatedHome,
+      async () => {
+        if (
+          !(await codexSecurityCredentialAllowsAmbientImport(dedicatedHome))
+        ) {
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+        }
+        if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
+          if (await credentialHomeUsesFileStorage(dedicatedHome))
+            return readCloudLoginFile(dedicatedHome);
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+        }
+        // A dedicated configuration may point to a different account in the keyring.
+        if (existsSync(join(dedicatedHome, "config.toml")))
+          throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+      },
+      signal,
+    );
+    if (dedicated) return dedicated;
   }
-  if (requireFileStorage) {
-    let credentialStorage: unknown;
-    try {
-      credentialStorage = parseToml(
-        await readFile(join(home, "config.toml"), "utf8"),
-      )["cli_auth_credentials_store"];
-    } catch {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
-    // File presence is not proof that it is the active ambient login:
-    // automatic or keyring storage can leave auth.json for another account.
-    if (credentialStorage !== "file") {
-      throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
-    }
+  const configuredHome = environment["CODEX_HOME"];
+  const home = expandHome(
+    configuredHome?.trim() ? configuredHome : "~/.codex",
+    environment,
+  );
+  let credentialStorage: unknown;
+  try {
+    credentialStorage = parseToml(
+      await readFile(join(home, "config.toml"), "utf8"),
+      { integersAsBigInt: "asNeeded" },
+    )["cli_auth_credentials_store"];
+  } catch {
+    throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
   }
+  // Ambient auto storage can leave a file for another account.
+  if (credentialStorage !== "file")
+    throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
+  return readCloudLoginFile(home);
+}
+
+async function readCloudLoginFile(home: string) {
   try {
     const credentials = credentialsSchema.safeParse(
       JSON.parse(await readFile(join(home, "auth.json"), "utf8")),

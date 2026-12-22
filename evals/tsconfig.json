@@ -1,0 +1,23 @@
+{
+  "extends": "../plugins/codex-security/mcp-app/tsconfig.json",
+  "compilerOptions": {
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "typeRoots": ["../sdk/typescript/node_modules/@types"]
+  },
+  "include": [
+    "../plugins/codex-security/mcp-app/src/assets.d.ts",
+    "check-skills/fixtures/status-summary/scripts/*.mts",
+    "dependency-validation/*.mts",
+    "encryption-pqc-audit/**/*.mts",
+    "package-application-mapping/*.mts",
+    "records/*.mts",
+    "secret-discovery/*.mts",
+    "standard-time-budget/*.mts",
+    "dependency-validation/upstream/*.mts",
+    "workflow-routing/*.mts",
+    "triage-finding/assertions/*.mts",
+    "triage-finding/scripts/*.mts",
+    "triage-finding/sastbench/assertions/*.mts",
+    "triage-finding/sastbench/scripts/*.mts"
+  ]
+}
