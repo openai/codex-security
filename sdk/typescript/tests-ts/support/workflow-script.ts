@@ -16,9 +16,14 @@ export function runCliInstallation(
   const result = runWorkflowScript(
     directory,
     `PATH=''
-npm() { [[ "$*" == *"@openai/codex-security@$CODEX_SECURITY_VERSION" ]]; }
+installs=0
+npm() {
+  [[ $1 == install && "$*" == *"@openai/codex-security@$CODEX_SECURITY_VERSION" ]]
+  ((++installs))
+}
 : > "$GITHUB_OUTPUT"
-${script}`,
+${script}
+[[ $installs == 1 ]]`,
     {
       RUNNER_TEMP: root,
       CLI_DIRECTORY: cli,

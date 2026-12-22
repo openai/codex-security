@@ -1,5 +1,4 @@
 import { tenzaiConnection, tenzaiId, tenzaiTest } from "./tenzai-api.js";
-import { z } from "zod";
 import {
   parseHostedScannerJson,
   type HostedScannerHttpOptions,
@@ -14,6 +13,7 @@ import { asRecord } from "./record.js";
 import {
   normalizeScannerFindings,
   array,
+  isGuid,
   readScannerJson,
   record,
   requiredText,
@@ -29,7 +29,7 @@ import {
 export const tenzaiReportFormat = "tenzai-test-findings/v1";
 
 function uuid(value: unknown, kind: string) {
-  if (typeof value !== "string" || !z.regexes.guid.test(value))
+  if (!isGuid(value))
     throw new CodexSecurityError(`Tenzai ${kind} ID must be a UUID.`);
   return value.toLowerCase();
 }
@@ -52,7 +52,7 @@ function sameTenzaiId(a: unknown, b: unknown) {
     typeof a === "string" &&
     a.trim() !== "" &&
     typeof b === "string" &&
-    (a === b || (z.regexes.guid.test(a) && a.toLowerCase() === b.toLowerCase()))
+    (a === b || (isGuid(a) && a.toLowerCase() === b.toLowerCase()))
   );
 }
 

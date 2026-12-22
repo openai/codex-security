@@ -4,9 +4,12 @@ import { appendFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
-import { readJson } from "./support/json.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
-import { createLinkedHistory } from "./workbench-repository-fixture.ts";
+import {
+  createLinkedHistory,
+  createRemediationHistory,
+} from "./workbench-repository-fixture.ts";
 
 const { compareScans, saveScanComparison, listUnmatchedScanPairs } =
   await importPluginSource("src/workbench/scan-comparison.ts");
@@ -147,8 +150,8 @@ test(
       includeMatchingInputs: "if-missing",
     });
     assert.equal(initial.saveIfMissing, true);
-    assert.equal(initial.summary.resolved, 1);
-    assert.equal(initial.summary.not_observed, 1);
+    assert.equal(initial.summary.resolved, 0);
+    assert.equal(initial.summary.not_observed, 2);
     assert.equal(initial.summary.unknown, 1);
     assert.deepEqual(initial.matchingInputs.crossModeOccurrenceIds, ["a", "d"]);
     const original = db
@@ -164,8 +167,8 @@ test(
         const diffPaths = [covered ? "fixture.py" : "docs.md", "vendor/包.py"];
         setInventory.run("diff", kind, JSON.stringify({ diffPaths }), second);
         const { summary } = await compareScans(path, pair, pluginRoot);
-        assert.equal(summary.resolved, covered ? 1 : 0);
-        assert.equal(summary.not_observed, covered ? 1 : 0);
+        assert.equal(summary.resolved, 0);
+        assert.equal(summary.not_observed, covered ? 2 : 0);
         assert.equal(summary.unknown, covered ? 1 : 3);
       }
     }
@@ -490,6 +493,44 @@ test("review exclusions match character classes, path separators, and literal br
     assert.equal(glob(name, pattern), expected, String(pattern));
 });
 
+test("SSH URLs decode repository paths once and SCP paths stay literal", async () => {
+  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+  const project = repositoryOrigin("git@example.test:team/repo");
+  const literal = repositoryOrigin("git@example.test:team%2Frepo");
+  assert.ok(project && literal);
+  assert.notEqual(project, literal);
+  assert.equal(repositoryOrigin("ssh://example.test/team%2Frepo"), project);
+  assert.equal(repositoryOrigin("ssh://example.test/team%252Frepo"), literal);
+  assert.equal(repositoryOrigin("https://example.test/team/re%70o"), project);
+  assert.notEqual(
+    repositoryOrigin("https://example.test/team%2Frepo"),
+    project,
+  );
+  assert.notEqual(
+    repositoryOrigin("https://example.test/team%2Frepo"),
+    literal,
+  );
+  assert.equal(
+    repositoryOrigin("ssh://other.test%2F@example.test/team/repo"),
+    undefined,
+  );
+});
+
+test("HTTPS origin matching keeps escaped dot segments distinct", async () => {
+  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+  const origin = (path: string) =>
+    repositoryOrigin("https://example.test/" + path);
+  for (const segment of ["%2e%2e", "%2E.", ".%2e"]) {
+    assert.notEqual(origin(`team/${segment}/repo`), origin("team/../repo"));
+    assert.notEqual(origin(`team/${segment}/repo`), origin("repo"));
+  }
+  assert.notEqual(origin("team/%2e/repo"), origin("team/./repo"));
+  assert.notEqual(origin("team/%2e/repo"), origin("team/repo"));
+  assert.notEqual(origin("team/%2e.git"), origin("team/."));
+  assert.notEqual(origin("team/%2e%2E.git"), origin("team/.."));
+  assert.equal(origin("team/repo%2Ename"), origin("team/repo.name"));
+});
+
 test("remote matching folds only host names and ignores credentials and default ports", async () => {
   const { repositoryOrigin } = await importSource("src/repository-origin.ts");
   const project = repositoryOrigin("git@example.invalid:Org/project");
@@ -554,3 +595,171 @@ test("remote matching folds only host names and ignores credentials and default 
   ])
     assert.equal(repositoryOrigin(remote), undefined);
 });
+
+test(
+  "only a verified fix on the sealed revision with all locations reviewed resolves a finding",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const occurrenceId = "earlier";
+    const {
+      cliDb: db,
+      command,
+      scanId: beforeScanId,
+      state,
+      targetPath,
+      commit,
+      git,
+      registerDraft,
+    } = await createRemediationHistory(t, occurrenceId, "cause");
+    const site =
+      db.prepare(`INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,sort_order)
+      VALUES (?, ?, 1, 1, ?)`);
+    site.run(occurrenceId, "fixture.py", 0);
+    await writeFile(join(targetPath, "fixture.py"), "fixed\n");
+    commit("-qam", "fix");
+    const revision = git("rev-parse", "HEAD").trim();
+    const closure = {
+      occurrenceId,
+      status: "closed",
+      closeReason: "already_fixed",
+    };
+    const verify = (fixedRevision: string) =>
+      command("set-finding-triage", {
+        ...closure,
+        fixedRevision,
+        note: "Regression passed.",
+      });
+    async function finish(
+      name: string,
+      deferred?: string[],
+      diff?: "refs" | "working_tree",
+      followUp = false,
+    ) {
+      const { scanDir, scanId, manifest } = await registerDraft(name, diff);
+      await writeJson(join(scanDir, "findings.json"), { findings: [] });
+      const draft = await readJson(manifest);
+      draft.scan.reviewState.explicitExclusions = [];
+      if (followUp)
+        draft.scan.reviewState.surfaces = [
+          {
+            id: "boundary",
+            label: "Boundary",
+            disposition: "needs_follow_up",
+            receiptRefs: [],
+          },
+        ];
+      if (deferred)
+        draft.scan.reviewState.deferred = [
+          {
+            id: "pending",
+            reason: "Review pending",
+            paths: deferred,
+            ...(followUp && { surfaceIds: ["boundary"] }),
+          },
+        ];
+      await writeJson(manifest, draft);
+      await command("complete-scan", { scanId });
+      return scanId;
+    }
+    const afterScanId = await finish("after");
+    const path = join(state, "workbench.sqlite3");
+    const compare = async (after = afterScanId) =>
+      (await compareScans(path, { beforeScanId, afterScanId: after }))
+        .findings[0].status;
+    await command("set-finding-triage", closure);
+    assert.equal(await compare(), "not_observed");
+    await verify(git("rev-parse", "HEAD~1").trim());
+    assert.equal(await compare(), "not_observed");
+    const response = await verify(revision.toUpperCase());
+    assert.equal(response.scan.findings[0].triage.fixedRevision, revision);
+    assert.equal(await compare(), "resolved");
+    await command("set-finding-triage", closure);
+    assert.equal(await compare(), "resolved");
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS n FROM finding_decisions").get()!.n,
+      3,
+    );
+    assert.equal(
+      await compare(await finish("deferred", ["fixture.py"])),
+      "not_observed",
+    );
+    assert.equal(await compare(await finish("unscoped", [])), "not_observed");
+    assert.equal(
+      await compare(await finish("pending", undefined, undefined, true)),
+      "not_observed",
+    );
+    assert.equal(
+      await compare(await finish("unrelated", ["other.py"], undefined, true)),
+      "resolved",
+    );
+    const setKind = db.prepare("UPDATE scans SET launch_kind=? WHERE id=?");
+    for (const kind of ["mock", "import"]) {
+      setKind.run(kind, afterScanId);
+      assert.equal(await compare(), "not_observed", kind);
+    }
+    setKind.run("scan", afterScanId);
+    db.prepare(
+      "UPDATE scans SET recipe_json=json_set(recipe_json,'$.leadSources',json_array('sarif')) WHERE id=?",
+    ).run(afterScanId);
+    assert.equal(await compare(), "not_observed");
+    db.prepare(
+      "UPDATE scans SET recipe_json=json_remove(recipe_json,'$.leadSources') WHERE id=?",
+    ).run(afterScanId);
+    const range = await finish("range", undefined, "refs");
+    assert.equal(await compare(range), "resolved");
+    site.run(occurrenceId, "unreviewed.py", 1);
+    assert.equal(await compare(range), "unknown");
+    db.exec("DELETE FROM finding_locations WHERE sort_order=1");
+    const review = db
+      .prepare("SELECT finalized_review_json FROM scans WHERE id=?")
+      .get(afterScanId)!;
+    const setReview = db.prepare(
+      "UPDATE scans SET finalized_review_json=? WHERE id=?",
+    );
+    setReview.run(null, afterScanId);
+    assert.equal(await compare(), "not_observed");
+    setReview.run(
+      JSON.stringify({ manifestDigest: "other", deferred: [] }),
+      afterScanId,
+    );
+    assert.equal(await compare(), "not_observed");
+    setReview.run(review.finalized_review_json, afterScanId);
+    site.run(occurrenceId, "outside.py", 1);
+    assert.equal(await compare(), "unknown");
+    db.exec("DELETE FROM finding_locations WHERE sort_order=1");
+    await command("set-finding-triage", { occurrenceId, status: "open" });
+    assert.equal(await compare(), "not_observed");
+    assert.equal(
+      db.prepare("SELECT fixed_revision FROM finding_triage").get()!
+        .fixed_revision,
+      null,
+    );
+    assert.equal(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM finding_decisions WHERE fixed_revision=?",
+        )
+        .get(revision)!.n,
+      1,
+    );
+    await verify(revision);
+    commit("--allow-empty", "-qm", "descendant");
+    const descendant = await finish("descendant");
+    assert.equal(await compare(descendant), "not_observed");
+    await verify(git("rev-parse", "HEAD").trim());
+    assert.equal(await compare(descendant), "resolved");
+    await writeFile(join(targetPath, "fixture.py"), "local edits\n");
+    assert.equal(await compare(await finish("dirty")), "not_observed");
+    assert.equal(
+      await compare(await finish("working", undefined, "working_tree")),
+      "not_observed",
+    );
+    git("rm", "-f", "fixture.py");
+    commit("-qm", "remove affected file");
+    await verify(git("rev-parse", "HEAD").trim());
+    assert.equal(
+      await compare(await finish("deletion", undefined, "refs")),
+      "not_observed",
+    );
+  },
+);

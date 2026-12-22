@@ -71,6 +71,7 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
 
 test("the assertion and counters require the selected verdict to match the schema", () => {
   for (const output of [
+    answer(null),
     answer({ ...finding, verdict: undefined }),
     answer({
       ...finding,

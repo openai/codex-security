@@ -1,5 +1,5 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { ScanOptions } from "../src/index.js";
@@ -142,9 +142,10 @@ test.each(["model interruption", "lost receipt"] as const)(
       });
     }
 
+    const telemetryContext = { operationId: "customer-batch:42" };
     let original;
     if (lostReceipt) {
-      await expect(run("scan")).rejects.toBe(lostReply);
+      await expect(run("scan", { telemetryContext })).rejects.toBe(lostReply);
       const interrupted = await new FindingWorkflow(
         workflowId,
         environment,
@@ -193,7 +194,21 @@ test.each(["model interruption", "lost receipt"] as const)(
     const reused = finished.find((event) => event.reusedResult);
     expect(reused).toMatchObject({ outcome: "completed", findingCount: 1 });
     expect(reused?.measurement).toBeUndefined();
-    expect(summarizeOperationTelemetry(events).reusedAttempts).toBe(1);
+    if (lostReceipt)
+      expect(reused?.operationId).toBe(telemetryContext.operationId);
+    expect(new Set(started.map((event) => event.operationId)).size).toBe(1);
+    const attempts = lostReceipt ? 2 : 3;
+    expect(summarizeOperationTelemetry(events)).toMatchObject({
+      operations: 1,
+      // A cached reload cannot turn the failed receipt write into a fresh success.
+      successfulOperations: lostReceipt ? 0 : 1,
+      attempts,
+      reusedAttempts: 1,
+    });
+    // A workflow retry starts fresh work. Only native resume is cumulative.
+    expect(new Set(started.map((event) => event.usageScopeId)).size).toBe(
+      attempts,
+    );
 
     if (!lostReceipt) {
       await expect(run("reload", { mode: "deep" })).rejects.toThrow(
@@ -274,6 +289,7 @@ test("only uses an exact legacy workflow binding and protects inputs before tool
     await expect(
       client.run(repository, {
         workflowId: "legacy",
+        telemetryContext: { operationId: "new-retry" },
         outputDir,
         knowledgeBasePaths: [knowledge],
       }),
@@ -312,6 +328,34 @@ async function registeredWorkflow(differentDirectory = false) {
     workbench,
   };
 }
+
+test("reuses the stored workflow digest for prepared documents and relative output", async () => {
+  const { root, repository, scanDir, workflow } = await registeredWorkflow();
+  const source = join(root, "guidance.md");
+  await writeFile(source, "Review authentication.");
+  const snapshot = await readKnowledgeBaseSnapshot([source]);
+  const digest = workflowDigest({
+    config: {},
+    options: {
+      mode: "standard",
+      target: "repository",
+      outputDir: scanDir,
+      knowledgeBaseSnapshot: { documents: snapshot.documents },
+    },
+  });
+  await workflow.bind({ scanRequestDigest: digest });
+  const state = await workflow.bindScan(
+    repository,
+    {},
+    {
+      outputDir: relative(process.cwd(), scanDir),
+      telemetryContext: { operationId: "new-retry" },
+      knowledgeBasePaths: [source],
+      knowledgeBaseSnapshot: snapshot,
+    },
+  );
+  expect(state.scanRequestDigest).toBe(digest);
+});
 
 test("lost artifact binding cannot admit a re-sealed scan with fewer findings", async () => {
   const {

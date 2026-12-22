@@ -8,6 +8,8 @@ import path from "node:path";
 import { readJson } from "./support/json.ts";
 import { importPluginSource } from "./import-module.ts";
 import type { TestContext } from "node:test";
+import type { Finding } from "../src/models.ts";
+import type { ScanDocuments } from "../src/workbench/completion-parent.ts";
 import { fixture, type draftFixture } from "./scan-draft-recovery-fixture.ts";
 
 export type FixtureFinding = Record<string, unknown> & {
@@ -26,18 +28,30 @@ type EvidenceProvenance = {
   originalCandidates: Record<string, unknown>[];
 };
 
-export type RecoveredFinding = Pick<
-  FixtureFinding,
-  "title" | "summary" | "locations" | "severity" | "extensions"
-> & {
-  candidateId?: string;
+type IdentityFields = Pick<
+  Finding,
+  | "title"
+  | "summary"
+  | "locations"
+  | "severity"
+  | "extensions"
+  | "occurrenceId"
+  | "fingerprints"
+  | "identity"
+  | "findingId"
+>;
+
+type FinalizedFinding = IdentityFields & {
+  provenance?: Partial<Finding["provenance"] & EvidenceProvenance> & {
+    candidateId?: string;
+  };
+};
+
+export type RecoveredFinding = IdentityFields & {
+  candidateId: string | null;
   workerMetadata: unknown;
-  occurrenceId: string;
-  fingerprints: unknown;
   preservedIdentity?: unknown;
   evidenceProvenance?: EvidenceProvenance;
-  identity: { anchor: string; instance?: string; [key: string]: unknown };
-  findingId: string;
 };
 export type DraftFixture = ReturnType<typeof draftFixture>;
 export const finding = (
@@ -99,11 +113,11 @@ export async function recoverAndFinalize(
   warnings: unknown[];
   recoveredCoverage: Record<string, unknown>;
 }> {
-  const published = await Promise.all(
-    ["scan-manifest.json", "findings.json", "coverage.json"].map((name) =>
-      readJson(normal.root, name),
-    ),
-  );
+  const published = await Promise.all([
+    readJson(normal.root, "scan-manifest.json"),
+    readJson(normal.root, "findings.json"),
+    readJson(normal.root, "coverage.json"),
+  ]);
   const { target, scope } = published[0].scan;
   const scanId = normal.context.scanId!;
   const completed = {
@@ -136,7 +150,7 @@ export async function recoverAndFinalize(
     recovery,
     "Frozen recovery changed the retained documents",
   );
-  async function finalize(dir: string, documents: Record<string, any>[]) {
+  async function finalize(dir: string, documents: ScanDocuments) {
     Object.assign(documents[0].scan, completed, { id: scanId });
     for (const document of documents.slice(1)) document.scanId = scanId;
     const prepared = await prepareScanFinalization(dir, {
@@ -146,18 +160,10 @@ export async function recoverAndFinalize(
     });
     assert.ok(prepared);
     warnings.push(...prepared.warnings);
-    return prepared.findings.findings.map((row: Record<string, any>) => {
-      const {
-        title,
-        summary,
-        locations,
-        severity,
-        identity,
-        fingerprints,
-        findingId,
-        occurrenceId,
-        provenance = {},
-      } = row;
+    const rows: FinalizedFinding[] = prepared.findings.findings;
+    return rows.map((row): RecoveredFinding => {
+      // Interrupted and published writes can have different revision histories.
+      const { provenance = {}, ...finding } = row;
       const {
         sourceFindingIds = [],
         sourceFindings = [],
@@ -165,15 +171,7 @@ export async function recoverAndFinalize(
         originalCandidates = [],
       } = provenance;
       return {
-        title,
-        summary,
-        locations,
-        severity,
-        identity,
-        fingerprints,
-        findingId,
-        occurrenceId,
-        ...("extensions" in row && { extensions: row.extensions }),
+        ...finding,
         workerMetadata: provenance.workerId ?? null,
         candidateId: provenance.candidateId ?? null,
         preservedIdentity: provenance.preservedIdentity ?? null,

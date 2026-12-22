@@ -1,4 +1,4 @@
-import { listenForAbort } from "./cli-signals.js";
+import { commandSignal } from "./cli-signals.js";
 import type { CodexSecurity, ScanAuthMode } from "./api.js";
 import type { BulkScanPrompt } from "./bulk-scan-discovery.js";
 import type { CodexSecurityConfig } from "./config.js";
@@ -9,6 +9,7 @@ import {
   type SecurityPolicyOptions,
   type SecurityPolicyStage,
 } from "./security-policy.js";
+import { CLI_NAME } from "./version.js";
 
 type SignalName = "SIGINT" | "SIGTERM";
 type Output = { write(value: string): unknown };
@@ -60,7 +61,6 @@ export async function runPolicyCommand(
   error?: string;
 }> {
   const { errorOutput, prompt } = dependencies;
-  const controller = new AbortController();
   const interactive =
     !options.headless &&
     options.format === "toon" &&
@@ -74,10 +74,8 @@ export async function runPolicyCommand(
       errorOutput.write(`${message}\n`);
     } catch {}
   };
-  const removeSignalListeners = listenForAbort(
-    dependencies,
-    controller,
-    (signal) => dependencies.forceExit(signal),
+  const { signal, removeSignals } = commandSignal(dependencies, (name) =>
+    dependencies.forceExit(name),
   );
   try {
     const auth =
@@ -85,17 +83,17 @@ export async function runPolicyCommand(
         ? await dependencies.chooseAuthentication(
             options.config,
             options.generation.auth,
-            controller.signal,
+            signal,
           )
         : options.generation.auth;
-    controller.signal.throwIfAborted();
+    signal.throwIfAborted();
     security = dependencies.createSecurity(options.config);
     if (options.dryRun) {
       const preflight = await security.preflightPolicy(options.repository, {
         ...options.generation,
-        signal: controller.signal,
+        signal,
       });
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       return {
         exitCode: 0,
         data: {
@@ -107,14 +105,14 @@ export async function runPolicyCommand(
     const draft = await security.generatePolicy(options.repository, {
       ...options.generation,
       auth,
-      signal: controller.signal,
+      signal,
       onOutputDirReady: (directory) => {
         outputDir = directory;
         write(`Policy artifacts: ${display(directory)}`);
       },
       onStage: (stage) => write(STAGES[stage]),
       onWarning: (warning) =>
-        write(`codex-security: ${display(errorMessage(warning))}`),
+        write(`${CLI_NAME}: ${display(errorMessage(warning))}`),
       ...(interactive
         ? {
             answerQuestions: async (
@@ -139,7 +137,7 @@ export async function runPolicyCommand(
           }
         : {}),
     });
-    controller.signal.throwIfAborted();
+    signal.throwIfAborted();
     const cost = draft.cost;
     const changed = draft.previousContent !== draft.content;
     const humanOutput = options.format === "toon" && !options.explicitOutput;
@@ -147,13 +145,13 @@ export async function runPolicyCommand(
       let diff: string;
       try {
         diff = await security.previewPolicy(draft, {
-          signal: controller.signal,
+          signal,
         });
       } catch (error) {
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         diff = "Preview unavailable. Review the saved draft.";
         write(
-          `codex-security: Could not preview the policy: ${display(errorMessage(error))}`,
+          `${CLI_NAME}: Could not preview the policy: ${display(errorMessage(error))}`,
         );
       }
       const preview = [
@@ -168,7 +166,7 @@ export async function runPolicyCommand(
       ].join("\n");
       write(preview);
     }
-    controller.signal.throwIfAborted();
+    signal.throwIfAborted();
     const status = changed ? "draft" : "unchanged";
     if (humanOutput) {
       write(`\nDraft: ${display(draft.draftPath)}`);
@@ -203,19 +201,19 @@ export async function runPolicyCommand(
       },
     };
   } catch (error) {
-    const signal =
-      controller.signal.reason ??
+    const reason =
+      signal.reason ??
       (error instanceof Error && error.name === "ExitPromptError"
         ? "SIGINT"
         : undefined);
-    const exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 2;
+    const exitCode = reason === "SIGINT" ? 130 : reason === "SIGTERM" ? 143 : 2;
     const message =
-      signal === "SIGINT"
+      reason === "SIGINT"
         ? "Policy generation canceled by Ctrl-C."
-        : signal === "SIGTERM"
+        : reason === "SIGTERM"
           ? "Policy generation terminated by SIGTERM."
           : display(errorMessage(error));
-    write(`codex-security: ${message}`);
+    write(`${CLI_NAME}: ${message}`);
     if (outputDir !== undefined)
       write(`Saved artifacts: ${display(outputDir)}`);
     return {
@@ -223,12 +221,12 @@ export async function runPolicyCommand(
       error: message,
     };
   } finally {
-    removeSignalListeners();
+    removeSignals();
     try {
       await security?.close();
     } catch (error) {
       write(
-        `codex-security: Could not clean up the policy runtime: ${display(errorMessage(error))}`,
+        `${CLI_NAME}: Could not clean up the policy runtime: ${display(errorMessage(error))}`,
       );
     }
   }

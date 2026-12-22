@@ -1,4 +1,5 @@
 import { primaryLocation } from "./contract-values";
+import { leadReviewWarning } from "./report-leads";
 import { findingSummary } from "./lead-citations.js";
 import type { CoverageDocument, Finding, ScanManifest } from "./models";
 import { locationLabel } from "./report-findings";
@@ -93,6 +94,8 @@ export function renderFindingsHtml(
   const version = range ?? revision;
   const title = escape(target.displayName + (version ? " · " + version : ""));
   const warnings = new Set(scope.limitations);
+  const incomplete = leadReviewWarning(scan);
+  if (incomplete) warnings.add(incomplete);
   for (const { pattern, reason } of coverage.explicitExclusions ?? [])
     warnings.add(`Excluded ${pathLabel(pattern)}: ${reason}`);
   if (deferredCount) warnings.add(`Deferred review items: ${deferredCount}`);

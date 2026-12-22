@@ -1,10 +1,11 @@
+import { isRecord } from "../../../sdk/typescript/src/record.ts";
 import type { AssertionContext } from "../types.ts";
 import {
   fixHandoffError,
   gradeFailures,
   extractTriageResult,
   parseExpected,
-  rankError,
+  readRank,
 } from "./output.mts";
 
 export function binaryVerdict(label: unknown) {
@@ -41,10 +42,17 @@ export default (output: unknown, context: AssertionContext) => {
     );
   }
 
-  const findings = Array.isArray(result.findings) ? result.findings : [];
+  const findings: unknown[] = Array.isArray(result.findings)
+    ? result.findings
+    : [];
   const ranksByQueue = new Map<string, { label: string; rank: number }[]>();
   findings.forEach((finding, index) => {
     const label = expectedIds[index] || `index ${index}`;
+
+    if (!isRecord(finding)) {
+      failures.push(`${label}: finding must be an object`);
+      return;
+    }
 
     for (const [field, expected] of [
       ["input_id", expectedIds[index]],
@@ -58,12 +66,12 @@ export default (output: unknown, context: AssertionContext) => {
       }
     }
 
-    const error = rankError(finding);
-    if (error) {
-      failures.push(`${label}: ${error}`);
-    } else if (finding.verdict !== "not_actionable") {
+    const rank = readRank(finding);
+    if (typeof rank === "string") {
+      failures.push(`${label}: ${rank}`);
+    } else if (rank !== null && typeof finding.verdict === "string") {
       const ranks = ranksByQueue.get(finding.verdict) || [];
-      ranks.push({ label, rank: finding.exploitability_stack_rank!.rank! });
+      ranks.push({ label, rank });
       ranksByQueue.set(finding.verdict, ranks);
     }
 

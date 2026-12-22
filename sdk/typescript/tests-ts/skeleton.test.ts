@@ -132,7 +132,7 @@ describe("TypeScript package skeleton", () => {
       await readFile(new URL("../bunfig.toml", import.meta.url), "utf8"),
     );
     expect(packageJson.scripts.test).toBe(
-      "node --run build:plugin && bun test --timeout 30000 ./tests-ts",
+      "node scripts/sync-patchflow.mjs && node --run build:plugin && bun test --timeout 30000 ./tests-ts",
     );
     expect(bunConfig).toMatchObject({ test: { randomize: true } });
     expect(packageJson.scripts["test:ci"]).toContain("pnpm run test ");
@@ -151,16 +151,24 @@ describe("TypeScript package skeleton", () => {
     expect(job.strategy?.matrix).toEqual({
       os: ["ubuntu-latest", "macos-latest", "windows-latest"],
     });
-    const [setup, gate, contracts] = requiredSteps(job.steps!, [
-      "Install plugin dependencies and compile source checks",
-      "Test the native report gate",
-      "Test native platform contracts",
-    ]);
-    expect(setup).toMatchObject({
-      uses: "./.github/actions/setup-tools",
-      with: { compile: true },
-    });
-    for (const step of [setup, gate, contracts])
+    const [setup, install, compile, gate, contracts] = requiredSteps(
+      job.steps!,
+      [
+        "Set up TypeScript tools",
+        "Install plugin dependencies",
+        "Compile source checks",
+        "Test the native report gate",
+        "Test native platform contracts",
+      ],
+    );
+    expect(setup?.uses).toBe("./.github/actions/setup-tools");
+    expect(install?.run).toBe(
+      "pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile",
+    );
+    expect(compile?.run).toBe(
+      "pnpm --dir plugins/codex-security/mcp-app exec tsc -p ../../../sdk/typescript/tsconfig.ci.json --typeRoots ./node_modules/@types",
+    );
+    for (const step of [setup, install, compile, gate, contracts])
       expect(step?.if).toBeUndefined();
     expect(contracts?.run).toContain(
       "--test-reporter=./.github/scripts/require_native_report.mjs",

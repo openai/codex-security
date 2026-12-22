@@ -3,7 +3,7 @@ import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
-import { pythonVersionMatches } from "./exploitability/python-version.js";
+import { pythonVersionMatches } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
 
 const packageNames = {
@@ -31,12 +31,14 @@ export function packageRelease(
 }
 
 function distribution(text: string): PackagePin[] {
-  // Core metadata uses email headers. The description can contain examples.
+  // Stop at the first empty line before normalizing the headers. Email treats
+  // CRLF, LF and CR as line endings, but Unicode separators as field content.
   const headers = text
-    .split(/\r?\n\r?\n/u, 1)[0]!
-    .replace(/\r?\n[ \t]+/gu, " ");
-  const name = /^Name:(.*)$/imu.exec(headers)?.[1]?.trim();
-  const version = /^Version:(.*)$/imu.exec(headers)?.[1]?.trim();
+    .split(/(?:^|\r?\n)[\r\n]|\r\r/u, 1)[0]!
+    .replace(/\r\n?/gu, "\n")
+    .replace(/\n[ \t]+/gu, " ");
+  const name = /(?:^|\n)Name:([^\n]*)/iu.exec(headers)?.[1]?.trim();
+  const version = /(?:^|\n)Version:([^\n]*)/iu.exec(headers)?.[1]?.trim();
   return packageRelease("PyPI", { name, version });
 }
 

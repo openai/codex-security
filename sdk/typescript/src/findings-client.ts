@@ -1,5 +1,7 @@
-import { z } from "zod";
-import { isServiceFinding } from "./deduplication/finding-schema.js";
+import {
+  requireNeighborhood,
+  serviceNeighborhood,
+} from "./deduplication/finding-schema.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   parseFindingsErrorResponse,
@@ -14,11 +16,11 @@ import type { Finding } from "./models.js";
 import type {
   FindingNeighborhood,
   FindingSearchScope,
-} from "./finding-retrieval.js";
+} from "./finding-store.js";
 
 // The service may reorder acknowledgements, but must return every occurrence.
 export function matchesPublishedFindings(
-  findings: readonly Finding[],
+  findings: readonly Pick<Finding, "findingId">[],
   ids: unknown,
 ): ids is string[] {
   if (!Array.isArray(ids) || ids.length !== findings.length) return false;
@@ -26,40 +28,6 @@ export function matchesPublishedFindings(
   for (const id of ids)
     if (typeof id !== "string" || !pending.get(id)?.pop()) return false;
   return true;
-}
-
-const serviceFinding = z.custom<Finding>(isServiceFinding);
-const neighborhoodSchema = z.object({
-  finding: serviceFinding,
-  potentialDuplicates: z.array(serviceFinding),
-  repositoryIds: z.record(z.string(), z.array(z.string())).optional(),
-  sourceSnapshots: z
-    .record(
-      z.string(),
-      z.looseObject({
-        repositoryId: z.string().nullable(),
-        revision: z.string(),
-        snapshotDigest: z.string().nullable(),
-      }),
-    )
-    .optional(),
-});
-
-// Check the response in place to preserve the source evidence and its serialized order.
-function requireNeighborhood(
-  body: unknown,
-  findingId: string,
-): asserts body is FindingNeighborhood {
-  const neighborhood = neighborhoodSchema.safeParse(body);
-  if (!neighborhood.success)
-    throw new CodexSecurityError(
-      `Potential-duplicates lookup for ${findingId} returned an invalid neighborhood.`,
-      { cause: neighborhood.error },
-    );
-  if (neighborhood.data.finding.findingId !== findingId)
-    throw new CodexSecurityError(
-      `Potential-duplicates lookup for ${findingId} returned a different finding.`,
-    );
 }
 
 export type FindingsRequest = (
@@ -161,7 +129,7 @@ export class FindingsClient {
       }
       const body: unknown = await response.json();
       this.signal?.throwIfAborted();
-      requireNeighborhood(body, findingId);
+      requireNeighborhood(body, findingId, serviceNeighborhood);
       return body;
     });
   }
@@ -171,11 +139,12 @@ export class FindingsClient {
     repositoryId: string,
   ): Promise<string[]> {
     this.signal?.throwIfAborted();
+    const submitted = findings.map(({ findingId }) => ({ findingId }));
     const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
     });
-    if (!matchesPublishedFindings(findings, receipt))
+    if (!matchesPublishedFindings(submitted, receipt))
       throw new CodexSecurityError(
         "The findings API did not acknowledge all published finding IDs. Check the service before retrying.",
       );

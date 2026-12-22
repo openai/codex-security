@@ -77,6 +77,36 @@ test("lead citations resolve named SARIF extensions and reject conflicting refer
   );
 });
 
+test("OSV-Scanner exposes aliases on the resolved SARIF rule", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "input.sarif");
+  const id = "PYSEC-2099-1";
+  const cve = "CVE-2099-1234";
+  const message = { text: "Affected release" };
+  const rules = [{ id, deprecatedIds: [id, cve] }];
+  const other = {
+    tool: { driver: { name: "scanner" } },
+    results: [{ ruleId: cve, message }],
+  };
+  async function resolve(name: string) {
+    const run = {
+      tool: { driver: { name, rules } },
+      results: [{ ruleIndex: 0, message }],
+    };
+    await writeJson(file, { version: "2.1.0", runs: [run, other] });
+    const scan = (await prepareScanLeads({ leadSources: [file] }, tmp.path))!;
+    const [report] = scan.supplied.keys();
+    const ref = { report: report!, run: 0, result: 0, ruleId: id };
+    return indexLeadReports(scan.supplied).resolveChain([
+      ref,
+      { ...ref, run: 1, ruleId: cve },
+    ]);
+  }
+  await expect(resolve("osv-scanner")).rejects.toThrow("same advisory");
+  // Other tools can rename rules that flag many independent sites.
+  expect(await resolve("scanner")).toHaveLength(2);
+});
+
 test("a link from another run preserves result positions without exposing suppressed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const file = join(tmp.path, "linked.sarif");
@@ -111,6 +141,21 @@ test("a link from another run preserves result positions without exposing suppre
   expect(report!.runs[0]![0]).toBeUndefined();
   expect(report!.runs[0]![1]).toMatchObject({ ruleId: "active", result: 1 });
 });
+
+function standalone(repository: string, workers = 1) {
+  return {
+    kind: "standalone" as const,
+    workers,
+    repository,
+    includePaths: [],
+    excludePaths: [],
+    signal: new AbortController().signal,
+    context: "",
+    warn(message: string) {
+      throw new Error(message);
+    },
+  };
+}
 
 test("lead reviewer can correct invalid submissions and cite original filtered and unnamed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
@@ -150,16 +195,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   const next = { ...reference, result: 1, ruleId: null };
   const rows = await reviewLeads({
     inputs: indexLeadReports(new Map([[first.report, report!]])),
-    kind: "standalone",
-    workers: leads.recipe.leadWorkers,
-    repository,
-    includePaths: [],
-    excludePaths: [],
-    warn(message) {
-      throw new Error(message);
-    },
-    signal: new AbortController().signal,
-    context: "",
+    ...standalone(repository, leads.recipe.leadWorkers),
     async run(prompt, overrides) {
       // The coordinator counts toward the maximum.
       expect(prompt).toContain("Delegate 1 ");
@@ -225,7 +261,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
             finding: { ...finding, summary: "Caller: host:8080" },
           },
         ),
-      ).toBe(true);
+      ).toMatchObject({ accepted: 4 });
     },
   });
   expect(rows[0]).toMatchObject({
@@ -255,6 +291,64 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   expect(rows[3]).toMatchObject({
     summary: "Caller: host:8080",
     provenance: { lead: { ruleId: ":" } },
+  });
+});
+
+test("standalone chains need source evidence for every located SARIF step", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const finding = await exampleLeadFinding();
+  const write = finding.codeEvidence[0]!;
+  const read = {
+    ...write,
+    id: "read",
+    path: "src/load.py",
+    code: "config = load(destination)",
+    label: "Configuration read",
+    explanation: "The handler trusts the replaced file.",
+  };
+  const results = [write, read].map(({ id, path, startLine }, result) => ({
+    result,
+    ruleId: id,
+    context: { sites: [{ path, startLine }] },
+  }));
+  const report = "report.sarif";
+  const first = { report, run: 0, result: 0, ruleId: write.id };
+  const chain = {
+    ...first,
+    chain: [{ ...first, result: 1, ruleId: read.id }],
+    chainDescription: "Archive extraction replaces the file the handler loads.",
+  };
+  const inputs = indexLeadReports(
+    new Map([[report, { sha256: "a".repeat(64), runs: [results] }]]),
+  );
+  await reviewLeads({
+    inputs,
+    ...standalone(tmp.path),
+    async run(_prompt, overrides) {
+      const call = toolServer(overrides)!;
+      const submit = (...codeEvidence: (typeof write)[]) =>
+        call("submit_lead_findings", {
+          findings: [
+            { ...first, finding },
+            { ...chain, finding: { ...finding, codeEvidence } },
+          ],
+        });
+      await expect(submit(write)).rejects.toThrow(read.path);
+      await expect(submit(read)).rejects.toThrow(write.path);
+      await mkdir(join(tmp.path, "src"));
+      const save = ({ path, code, startLine }: typeof write) => {
+        const text = "\n".repeat(startLine - 1) + code + "\n";
+        return writeFile(join(tmp.path, path), text);
+      };
+      await save(write);
+      await expect(submit(write, read)).rejects.toThrow(
+        /findings\[1\].*load\.py/u,
+      );
+      await save({ ...read, startLine: read.startLine - 1 });
+      await expect(submit(write, read)).rejects.toThrow(read.path);
+      await save(read);
+      await submit(write, read);
+    },
   });
 });
 
@@ -409,13 +503,11 @@ test.each([false, true])(
           await expect(
             submit(caller.path, [onlyOne], explained),
           ).rejects.toThrow("implementation");
-        expect(
-          await submit(
-            external ? "./" + caller.path : caller.path,
-            [implementation, signer],
-            explained,
-          ),
-        ).toBe(true);
+        await submit(
+          external ? "./" + caller.path : caller.path,
+          [implementation, signer],
+          explained,
+        );
         throw new Error("lost connection");
       },
     });

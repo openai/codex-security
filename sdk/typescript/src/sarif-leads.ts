@@ -23,7 +23,31 @@ export type SarifLeadContext = {
   sites?: SourceSite[];
   aliasGroups?: string[][];
   citedRules?: string[];
+  /** A Codex finding's rule names a vulnerability family. Only its leads identify advisories. */
+  findingLeadId?: string | null;
 };
+
+// A reference to the whole finding doesn't select one of its attack paths.
+function sharedLeadId(rows: (Fields | undefined)[]) {
+  const ids = new Set(
+    rows.map((row) => {
+      const cves = row?.["cveIds"];
+      const labels = Array.isArray(cves) ? cves : [row?.["ruleId"]];
+      return labels.length === 1 ? text(labels[0])?.toUpperCase() : null;
+    }),
+  );
+  return ids.size === 1 ? ([...ids][0] ?? null) : null;
+}
+
+// Only group IDs explicitly cited together as aliases.
+function savedAliases(row?: Fields) {
+  const groups = row?.["advisoryAliasGroups"];
+  if (!Array.isArray(groups)) return [];
+  const cited = new Set(strings(row?.["advisoryIds"]));
+  return groups
+    .map(strings)
+    .filter((group) => group.every((id) => cited.has(id)));
+}
 
 function localPath({ uri, uriBaseId }: Fields, semgrepRun?: Fields) {
   if (uriBaseId === undefined && typeof uri === "string" && /[?#]/u.test(uri))
@@ -74,13 +98,17 @@ export function sarifLeadContext(
   result: Fields,
   run: Fields,
   tool: string,
+  descriptor?: Fields,
 ): SarifLeadContext {
   const { leads, advisories } = asRecord(result["properties"]) ?? {};
   if (/^osv(?:-scanner)?$/iu.test(tool)) {
     // OSV locations describe the package inventory.
-    if (!Array.isArray(advisories)) return {};
     const aliasGroups = [];
-    for (const advisory of advisories) {
+    // OSV-Scanner writes the advisory's aliases to the rule's deprecatedIds.
+    const id = text(descriptor?.["id"]);
+    const aliases = strings(descriptor?.["deprecatedIds"]);
+    if (id && aliases.length) aliasGroups.push([id, ...aliases]);
+    for (const advisory of Array.isArray(advisories) ? advisories : []) {
       const row = asRecord(advisory);
       const id = text(row?.["id"]);
       if (id) aliasGroups.push([id, ...strings(row?.["aliases"])]);
@@ -96,16 +124,30 @@ export function sarifLeadContext(
     ? locations.flatMap((location) => sourceSite(location, run, semgrepRun))
     : [];
   const context = sites.length ? { sites } : {};
-  if (tool !== "Codex Security" || !Array.isArray(leads)) return context;
-  const rows = leads.map(asRecord);
+  if (tool !== "Codex Security") return context;
+  // Older exports declared the schema version and put the ID in automationDetails.
+  const properties = asRecord(run["properties"]);
+  const isExport =
+    text(properties?.["codexSecurityScanId"]) !== null ||
+    text(properties?.["codexSecuritySchemaVersion"]) !== null;
+  if (!isExport && !Array.isArray(leads)) return context;
+  const rows = Array.isArray(leads) ? leads.map(asRecord) : [];
   const ids = rows.flatMap((row) =>
     strings(row?.["cveIds"]).concat(strings(row?.["advisoryIds"])),
   );
   return {
     ...context,
-    citedRules: strings(rows.map((row) => row?.["ruleId"])),
+    ...(isExport && { findingLeadId: sharedLeadId(rows) }),
+    // Older citations may identify an advisory only by its rule.
+    citedRules: strings(
+      rows
+        .filter((row) => !isExport || !Array.isArray(row?.["advisoryIds"]))
+        .map((row) => row?.["ruleId"]),
+    ),
     // A finding can cite multiple independent advisories.
-    aliasGroups: Array.from(new Set(ids), (id) => [id]),
+    aliasGroups: Array.from(new Set(ids), (id) => [id]).concat(
+      rows.flatMap(savedAliases),
+    ),
   };
 }
 

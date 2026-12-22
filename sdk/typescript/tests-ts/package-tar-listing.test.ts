@@ -25,10 +25,7 @@ import {
   tarRecord,
 } from "./package-tar-fixtures.js";
 
-import {
-  assertTarListingSizes,
-  regularTarListingLines,
-} from "../scripts/package-tar-listing.mjs";
+import { verifiedTarListing } from "../scripts/package-tar-entries.mjs";
 import { resolveNpm } from "../scripts/package-smoke-npm.mjs";
 import { packageDistFiles } from "../scripts/package-dist-files.mjs";
 import { MAX_EXPANDED_ASSET_BYTES } from "../scripts/package-public-content.mjs";
@@ -73,6 +70,7 @@ function packageTar({
     "package/schemas/project-config.schema.json",
     "package/schemas/external-findings.schema.json",
     "package/schemas/dependency-stack-inputs-v2.schema.json",
+    "package/schemas/validation-report.schema.json",
     "package/schemas/exploitability-report.schema.json",
     "package/LICENSE",
     ...executablePaths,
@@ -332,28 +330,35 @@ describe("npm package tar listings", () => {
     );
   }
 
-  test("accepts CRLF listings and rejects links", () => {
-    const file = "-rw-r--r-- package/package.json";
-    const directory = "drwxr-xr-x package/dist/";
-    expect(regularTarListingLines(`${file}\r\n${directory}\r\n`)).toEqual([
-      file,
-      directory,
-    ]);
+  test("rejects nonregular entries before comparing the listing", () => {
     expect(() =>
-      regularTarListingLines("lrwxrwxrwx package/link -> target"),
+      verifiedTarListing("lrwxrwxrwx package/link -> target", []),
     ).toThrow("non-regular entry");
   });
 
-  test("sums GNU and BSD listing sizes in member order before extraction", () => {
+  test("matches GNU and BSD members in order, including CRLF listings", () => {
     const lines = [
       "drwxr-xr-x 0/0 0 1970-01-01 00:00 package/",
       "-rw-r--r-- 0/0 1024 1970-01-01 00:00 package/README.md",
       "-rw-r--r--  0 0 0 512 Jan  1 1970 package/LICENSE",
     ];
-    expect(assertTarListingSizes(lines, 1536)).toEqual([0, 1024, 512]);
-    expect(() => assertTarListingSizes(lines, 1535)).toThrow(
-      "invalid tar entry",
+    const directory = { path: "package/", size: 0 };
+    const file = { path: "package/README.md", size: 1024 };
+    const license = { path: "package/LICENSE", size: 512 };
+    const listing = lines.join("\r\n") + "\r\n";
+    expect(verifiedTarListing(listing, [directory, file, license])).toEqual(
+      lines,
     );
+    expect(() =>
+      verifiedTarListing(listing, [directory, license, file]),
+    ).toThrow("invalid tar entry");
+    expect(() =>
+      verifiedTarListing(listing, [
+        { path: "package/empty", size: 0 },
+        file,
+        license,
+      ]),
+    ).toThrow("invalid tar entry");
   });
 
   test("rejects CRLF even after a valid POSIX MCP launcher shebang", async () => {
@@ -424,9 +429,10 @@ describe("npm package tar listings", () => {
   });
 
   test("accepts the exact expanded limit even with level-zero gzip overhead", async () => {
-    const bytes = Buffer.alloc(MAX_EXPANDED_ASSET_BYTES);
+    const bytes = Buffer.alloc(MAX_EXPANDED_ASSET_BYTES + 1);
     packageTar().copy(bytes);
-    expectCheck(await checkArchive(bytes));
+    expectCheck(await checkArchive(bytes.subarray(0, -1)));
+    expectCheck(await checkArchive(bytes), "ERR_BUFFER_TOO_LARGE");
   });
 
   test("rejects sparse metadata before invoking native tar", async () => {

@@ -1,5 +1,9 @@
+import {
+  crowdstrikeReportFormat,
+  crowdstrikeGitScan,
+} from "./crowdstrike-findings.js";
 import { isDeepStrictEqual } from "node:util";
-import cloudSchema from "../schemas/external-findings.schema.json" with { type: "json" };
+import { isCloudImportProvider } from "./external-import-contract.js";
 import { CodexSecurityError } from "./errors.js";
 import type { Provider } from "./external-import-models.js";
 import {
@@ -23,6 +27,7 @@ import {
 import {
   NoPublishableFindingsError,
   externalImportDisposition,
+  sourcePositionCounter,
   type ExternalFindings,
   type ExternalSourceRepository,
 } from "./external-findings.js";
@@ -59,12 +64,6 @@ function reference({
   return { id, version, provider, sourceKey, sourceFindingId };
 }
 
-function cloudProvider(provider: string): provider is Provider {
-  return cloudSchema.$defs.ImportSource.properties.provider.enum.includes(
-    provider,
-  );
-}
-
 function cloudSelection(
   rows: StoredExternalFinding[],
   sourceRepositories: readonly ExternalSourceRepository[],
@@ -75,10 +74,13 @@ function cloudSelection(
     read: metadata?.excluded.length ?? 0,
     findings: [],
     excluded: [...(metadata?.excluded ?? [])],
-    report: metadata?.report,
+    report:
+      metadata?.report ??
+      (rows[0]?.provider === "crowdstrike"
+        ? { format: crowdstrikeReportFormat }
+        : undefined),
   };
-  const skipped = new Set(selected.excluded.map((item) => item.position));
-  let position = 0;
+  const nextPosition = sourcePositionCounter(selected.excluded);
   for (const row of rows) {
     const projection = projectStoredFinding(
       row,
@@ -87,12 +89,7 @@ function cloudSelection(
     );
     selected.findings.push(...projection.findings);
     selected.read += projection.read;
-    const positions = Array.from({ length: projection.read }, () => {
-      do {
-        position++;
-      } while (skipped.has(position));
-      return position;
-    });
+    const positions = Array.from({ length: projection.read }, nextPosition);
     for (const item of projection.excluded)
       selected.excluded.push({
         ...item,
@@ -113,6 +110,7 @@ function cloudSelection(
 function receiptRecorder(
   rows: StoredExternalFinding[],
   dependencies: Dependencies,
+  localId: (cloudId: string) => string,
 ): WorkbenchPublication["record"] {
   const repository = rows[0]!.repository;
   const pins = new Map(
@@ -121,6 +119,18 @@ function receiptRecorder(
       { id, version },
     ]),
   );
+  if (pins.size !== rows.length)
+    throw new CodexSecurityError(
+      "Stored findings from the same source must have unique source finding IDs.",
+    );
+  function pin(cloudId: string) {
+    const version = pins.get(localId(cloudId));
+    if (!version)
+      throw new CodexSecurityError(
+        "The publication receipt refers to a finding outside the stored selection.",
+      );
+    return version;
+  }
   return async (
     { accountId, cloudApiUrl, destination, findings },
     receipts,
@@ -130,7 +140,7 @@ function receiptRecorder(
     if (privateJobId) {
       for (const finding of findings)
         entries.push({
-          ...pins.get(finding.source_finding_id)!,
+          ...pin(finding.source_finding_id),
           receiptId: privateJobId,
           outcome: "private_job",
         });
@@ -138,7 +148,7 @@ function receiptRecorder(
     for (const { receipt, saved } of receipts)
       for (const item of saved)
         entries.push({
-          ...pins.get(item.expected.source_finding_id)!,
+          ...pin(item.expected.source_finding_id),
           receiptId: receipt.id,
           outcome: item.outcome,
           cloudFindingId: item.canonical_finding_id,
@@ -167,7 +177,19 @@ function prepareSource(
   const references = [...(dependencies.sourceRepositories ?? [])];
   let inspectorProjectMap: Map<string, string> | undefined;
   for (const row of rows) {
-    references.push(...(row.provenance?.sourceRepositories ?? []));
+    const sources = row.provenance?.sourceRepositories;
+    // Separate imports can share a source key. Verify each before pooling their URLs.
+    if (
+      row.provider === "crowdstrike" &&
+      !dependencies.sourceRepositories?.length &&
+      !sources?.length &&
+      !crowdstrikeGitScan(row.evidence.source_data?.["git_scan"]) &&
+      !crowdstrikeGitScan(metadata?.report?.["git_scan"])
+    )
+      throw new CodexSecurityError(
+        "CrowdStrike Cloud imports require a verified source repository URL for each saved finding.",
+      );
+    references.push(...(sources ?? []));
     for (const [arn, url] of row.provenance?.inspectorProjectMap ?? []) {
       inspectorProjectMap ??= new Map();
       const existing = inspectorProjectMap.get(arn);
@@ -193,6 +215,30 @@ export async function prepareStoredFindingsPublication(
   options: { repository: string },
   dependencies: Dependencies = {},
 ): Promise<StoredFindingsPublication> {
+  return prepareGroups(selection, options, dependencies);
+}
+
+/** CLI previews one saved source and needs the original report if all rows are excluded. */
+export async function prepareStoredImportPublication(
+  selection: { repository: string; importId: string },
+  options: { repository: string },
+  dependencies: Dependencies,
+) {
+  const { groups } = await prepareGroups(
+    selection,
+    options,
+    dependencies,
+    true,
+  );
+  return groups[0]!;
+}
+
+async function prepareGroups(
+  selection: LocalExternalFindingSelection,
+  options: { repository: string },
+  dependencies: Dependencies,
+  requirePublishable = false,
+) {
   const { importId } = selection;
   const stored = await selectLocalExternalFindings(selection, dependencies);
   const groups: StoredFindingsPublicationGroup[] = [];
@@ -200,14 +246,21 @@ export async function prepareStoredFindingsPublication(
   const bySource = Map.groupBy(stored.findings, ({ provider, sourceKey }) =>
     JSON.stringify([provider, sourceKey]),
   );
+  if (requirePublishable && bySource.size !== 1)
+    throw new CodexSecurityError(
+      "A saved import must contain exactly one source.",
+    );
   for (const rows of bySource.values()) {
     const { provider, sourceKey, repository } = rows[0]!;
-    if (!cloudProvider(provider)) {
+    if (!isCloudImportProvider(provider)) {
       const reason = `The Cloud import contract does not support provider ${JSON.stringify(provider)}.`;
+      if (requirePublishable) throw new CodexSecurityError(reason);
       for (const row of rows) excluded.push({ ...reference(row), reason });
       continue;
     }
     const findings = rows.map(({ id, version }) => ({ id, version }));
+    const localSourceIds = new Map<string, string>();
+    const localId = (id: string) => localSourceIds.get(id) ?? id;
     let prepared: PreparedExternalPublication;
     try {
       prepared = await prepareSource(
@@ -217,21 +270,23 @@ export async function prepareStoredFindingsPublication(
         {
           checkout: repository,
           findings,
-          record: receiptRecorder(rows, dependencies),
+          localSourceIds,
+          record: receiptRecorder(rows, dependencies, localId),
         },
         importId === undefined ? undefined : stored,
       );
     } catch (error) {
       if (
+        requirePublishable ||
         !(error instanceof NoPublishableFindingsError) ||
         externalImportDisposition(error.selection) === "failed"
       )
         throw error;
-      appendExclusions(rows, error.selection);
+      appendExclusions(rows, error.selection, localId);
       continue;
     }
     const { preview } = prepared;
-    appendExclusions(rows, preview);
+    appendExclusions(rows, preview, localId);
     const first = groups[0]?.preview;
     if (
       first &&
@@ -263,9 +318,10 @@ export async function prepareStoredFindingsPublication(
   function appendExclusions(
     rows: StoredExternalFinding[],
     projected: ExternalFindings,
+    localId: (cloudId: string) => string,
   ) {
     const accepted = new Set(
-      projected.findings.map((f) => f.source_finding_id),
+      projected.findings.map((f) => localId(f.source_finding_id)),
     );
     const reasons = new Map(
       projected.excluded.map((f) => [f.source_finding_id, f.reason]),

@@ -27,6 +27,7 @@ test("an uncited release can connect aliases, regardless of report order", () =>
       run: 0,
       ...row,
     }));
+    expect(inputs.canChain).toBe(false);
     expect(() => inputs.resolveChain(ends)).toThrow("same advisory");
   }
 });
@@ -55,6 +56,7 @@ test("an imported finding cites two advisories without making them aliases", () 
   const inputs = indexLeadReports(
     new Map([["scanner", { sha256: "a".repeat(64), runs: [results] }]]),
   );
+  expect(inputs.canChain).toBe(false);
   const [chain, left, right, independent] = results.map(
     ({ result, ruleId }) => ({
       report: "scanner",
@@ -94,4 +96,61 @@ test("an indexed OpenGrep result requires evidence at its literal source path an
   expect(
     sarifLeadContext({ locations }, remote, "OpenGrep").sites,
   ).toBeUndefined();
+});
+
+const savedRun = { properties: { codexSecurityScanId: "saved" } };
+
+function citeSaved(
+  run: Record<string, unknown>,
+  leads?: object[],
+  other?: string,
+) {
+  const ruleId = "cve-2099-99999";
+  const ref = { report: "saved.sarif", run: 0, result: 0, ruleId };
+  const context = sarifLeadContext(
+    leads ? { ruleId, properties: { leads } } : { ruleId },
+    run,
+    "Codex Security",
+  );
+  const rest = other ? [{ ...ref, result: 1, ruleId: other }] : [];
+  const input = {
+    sha256: "a".repeat(64),
+    runs: [[{ ...ref, context }, ...rest]],
+  };
+  const { resolveChain } = indexLeadReports(new Map([[ref.report, input]]));
+  return resolveChain([ref, ...rest])[0]!.citation;
+}
+
+test("alternative attacks in one finding do not establish a longer chain", () => {
+  const a = "CVE-2099-1234";
+  const b = "CVE-2099-5678";
+  const cite = (...paths: string[][]) =>
+    citeSaved(
+      savedRun,
+      paths.map((cveIds) => ({ cveIds })),
+    );
+  const c = "CVE-2099-9000";
+  expect(cite([a, c], [c], [a, b, c], [b], [c])).toMatchObject({
+    cveIds: [],
+    advisoryIds: [a, b, c],
+  });
+  expect(cite([b.toLowerCase()], [b]).cveIds).toEqual([b]);
+  expect(cite([], [b])).toMatchObject({ cveIds: [], advisoryIds: [b] });
+  for (const ambiguous of [cite([b], [a]), cite([b, a], [a, b])])
+    expect(ambiguous).toMatchObject({ cveIds: [], advisoryIds: [a, b] });
+});
+
+test("a legacy Codex export does not turn the finding's rule into a cited CVE", () => {
+  const legacy = {
+    automationDetails: { id: "scan_example_001" },
+    properties: { codexSecuritySchemaVersion: "1.0" },
+  };
+  expect(citeSaved(legacy)).toMatchObject({ cveIds: [], advisoryIds: [] });
+});
+
+test("a saved alias group cannot invent an uncited advisory", () => {
+  const a = "CVE-2099-1234";
+  const b = "CVE-2099-5678";
+  const leads = [{ advisoryIds: [a], advisoryAliasGroups: [[a, b]] }];
+  expect(citeSaved(savedRun, leads, b).advisoryIds).toEqual([a]);
 });

@@ -1,3 +1,4 @@
+import { viaCli } from "./support/commands.ts";
 import {
   createWorkbenchRunner,
   createWorkerFixture,
@@ -176,7 +177,7 @@ export async function publishCoverageFixture(
     outcome === "frozen recovery",
     workbenchAbort.signal,
   );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   let run = await store.begin({
     targetPath,
     scope: ".",
@@ -193,9 +194,8 @@ export async function publishCoverageFixture(
   }
   async function writeAttempt(index: number, output: string, resumed = false) {
     const attempt = ++attempts[index];
-    // A fresh thread starts with an empty output directory. A resumed thread
-    // continues writing the current result and its existing checkpoints.
-    if (attempt > 1 && !resumed) {
+    // Both fresh and resumed threads archive the previous result and checkpoints.
+    if (attempt > 1) {
       const archive = archivePath(output, attempt - 1);
       for (const [file, bytes] of rawSources) {
         if (!file.startsWith(output + path.sep)) continue;

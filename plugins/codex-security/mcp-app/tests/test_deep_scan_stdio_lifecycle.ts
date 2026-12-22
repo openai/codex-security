@@ -60,6 +60,7 @@ const threadId = "stdio-owner";
 // One lifecycle step can include several helper subprocesses.
 const lifecycleTimeoutMs = 60_000;
 const startTool = "start_codex_security_deep_scan";
+const contextTool = "get_codex_security_scan_context";
 const cancelTool = "cancel_codex_security_scan";
 const turnMetadata = "x-codex-turn-metadata";
 const sandboxMetadata = "codex/sandbox-state-meta";
@@ -172,6 +173,7 @@ for (const restart of [false, true])
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
+      await server.checkDiscoveryContext({ scanId }, "failed");
       assert.ok(
         state.workers.every(
           (w: PersistedDeepScanWorker) =>
@@ -453,6 +455,7 @@ lifecycle(
     );
     const stopped = await fixture.deep(scanId);
     assert.equal(stopped.status, "canceled");
+    await server.checkDiscoveryContext({ scanId }, "canceled");
     assert.equal(stopped.cancelRequested, true);
     assert.deepEqual(
       stopped.workers.map((w: PersistedDeepScanWorker) => [w.kind, w.status]),
@@ -517,10 +520,7 @@ lifecycle(
       toolError(response),
       /no successful discovery manifest was returned/,
     );
-    const { scan } = await server.success("get_codex_security_scan_context", {
-      scanId,
-    });
-    assert.equal(scan.progress.status, "failed");
+    await server.checkDiscoveryContext({ scanId }, "failed");
     await fixture.exited(worker.pid);
     await waitFor("failure cleanup", () =>
       server
@@ -577,7 +577,7 @@ lifecycle(
       reasoning_effort: "future_reasoning_effort_exampleAB-resumed",
     };
     await fixture.workerMode("complete-first");
-    await first.start(resume, {
+    const pending = await first.start(resume, {
       [turnMetadata]: before,
       "codex/turn-service-tier": "default",
     });
@@ -595,6 +595,18 @@ lifecycle(
     const draft = await readJson(completed.resultManifestPath);
     assert.equal(draft.scanId, scanId);
     assert.deepEqual(draft.findings, []);
+
+    first.detach(pending.id);
+    const snapshot = await first.checkDiscoveryContext(resume, "running");
+    assert.match(snapshot.content[0].text, /handoffClaimToken/);
+    assert.ok(!JSON.stringify(snapshot).includes(handoffClaimToken));
+    const rejoined = first.send(startTool, resume, { [turnMetadata]: before });
+    await waitFor("rejoin with the original handoff", () =>
+      first.events("coordinator_joined").some((e) => e.scanId === scanId),
+    );
+    assert.equal(first.rpc.response(rejoined), undefined);
+    assert.equal((await fixture.starts()).length, launches.length);
+
     // Another client replaces the shared install during discovery.
     await writeFile(
       path.join(fixture.installed, "scripts/workbench_db.mjs"),
@@ -1168,6 +1180,17 @@ async function initializeServer(
     assertNoError(answer);
     return answer.result.structuredContent;
   }
+  async function checkDiscoveryContext(
+    identity: { scanId: string; handoffClaimToken?: string },
+    status: string,
+  ) {
+    const reply = await call(contextTool, identity);
+    assertNoError(reply);
+    const { content, structuredContent } = reply.result;
+    assert.equal(structuredContent.scan.progress.status, status);
+    assert.equal(content[0].text.includes(startTool), status === "running");
+    return reply.result;
+  }
   const detach = (requestId: number) =>
     rpc.notify("notifications/cancelled", { requestId });
   const events = (name: string) =>
@@ -1192,6 +1215,7 @@ async function initializeServer(
     send,
     call,
     success,
+    checkDiscoveryContext,
     detach,
     events,
     start,
@@ -1392,6 +1416,8 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { thread: { id: message.params.threadId, path: path.join(process.env.CODEX_HOME, message.params.threadId + '.jsonl') } };
       } else if (message.method === 'config/read') {
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: workerProfile } }, origins: {}, layers: null };
+      } else if (message.method === 'configRequirements/read') {
+        result = { requirements: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: true }], nextCursor: null };
       } else if (message.method === 'mcpServerStatus/list') {

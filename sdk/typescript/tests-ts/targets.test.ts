@@ -14,6 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { delimiter, join, relative } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
@@ -34,6 +35,8 @@ import {
   validateCommittedDiffCheckout,
   normalizeExcludedPaths,
 } from "../src/targets.js";
+import { git, trackLfsPointers } from "./git-fixture.js";
+import { readJsonLines } from "./support/json.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
@@ -107,24 +110,8 @@ describe("abortable", () => {
     await pending;
   });
 
-  test("cancels started work without awaiting its late failure", async () => {
-    const controller = new AbortController();
-    const started = Promise.withResolvers<void>();
-    const operation = Promise.withResolvers<void>();
-    const pending = abortable(() => {
-      started.resolve();
-      return operation.promise;
-    }, controller.signal);
-    await started.promise;
-    const reason = new Error("Canceled while running");
-    controller.abort(reason);
-    await expect(pending).rejects.toBe(reason);
-    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
-    operation.reject(new Error("Late operation failure"));
-  });
-
-  test.each(["resolve", "reject"])(
-    "preserves cancellation before a queued %s is observed",
+  test.each(["queued success", "queued failure", "late failure"])(
+    "preserves cancellation before a %s is observed",
     async (settlement) => {
       const controller = new AbortController();
       const started = Promise.withResolvers<void>();
@@ -134,32 +121,43 @@ describe("abortable", () => {
         return operation.promise;
       }, controller.signal);
       await started.promise;
-      if (settlement === "resolve") operation.resolve(7);
-      else operation.reject(new Error("Queued operation failure"));
+      if (settlement === "queued success") operation.resolve(7);
+      if (settlement === "queued failure")
+        operation.reject(new Error("Queued operation failure"));
       const reason = new Error("Canceled before settlement");
       controller.abort(reason);
-      await expect(pending).rejects.toBe(reason);
+      // The late failure is still blocked. Cancellation must not wait for it.
+      await expect(
+        Promise.race([pending, setImmediate("still waiting")]),
+      ).rejects.toBe(reason);
       expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+      if (settlement === "late failure")
+        operation.reject(new Error("Late operation failure"));
     },
   );
 });
 
-async function repository(name = "repo"): Promise<string> {
+async function sourceTree(name = "repo") {
   const root = await temporaryDirectory();
   const repo = join(root, name);
   await mkdir(join(repo, "src"), { recursive: true });
   await writeFile(join(repo, "src", "app.ts"), "export const ok = true;\n");
-  git(repo, "init", "-b", "main");
-  git(repo, "config", "--local", "core.autocrlf", "false");
-  git(repo, "config", "user.email", "test@example.com");
-  git(repo, "config", "user.name", "Test");
-  git(repo, "add", ".");
-  git(repo, "commit", "-m", "initial");
   return repo;
 }
 
-function git(repo: string, ...args: string[]): string {
-  return execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+async function markedTree(name?: string) {
+  const repo = await sourceTree(name);
+  await mkdir(join(repo, ".git"));
+  return repo;
+}
+
+async function repository(name?: string) {
+  const repo = await sourceTree(name);
+  git(repo, "init", "-b", "main");
+  git(repo, "config", "--local", "core.autocrlf", "false");
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "initial");
+  return repo;
 }
 
 const credentials = {
@@ -245,7 +243,7 @@ function environmentWithPath(entries: readonly string[]): NodeJS.ProcessEnv {
 
 describe("scan target normalization", () => {
   test("normalizes repository and path targets", async () => {
-    const repo = await repository();
+    const repo = await sourceTree();
     const alias = join(repo, "source-link");
     await symlink(
       join(repo, "src"),
@@ -306,7 +304,7 @@ describe("scan target normalization", () => {
   );
 
   test("rejects empty, missing, and escaping paths", async () => {
-    const repo = await repository();
+    const repo = await sourceTree();
     await expect(normalizeTarget(repo, [""])).rejects.toThrow("empty path");
     await expect(normalizeTarget(repo, ["missing.ts"])).rejects.toThrow(
       "Path target does not exist: missing.ts",
@@ -365,7 +363,7 @@ describe("scan target normalization", () => {
   test.skipIf(process.platform !== "win32")(
     "rejects NTFS alternate streams before runtime initialization",
     async () => {
-      const repo = await repository();
+      const repo = await sourceTree();
       const stream = join(repo, "src", "app.ts:synthetic-stream");
       await writeFile(stream, "export const hidden = true;\n");
 
@@ -378,7 +376,7 @@ describe("scan target normalization", () => {
   test.skipIf(process.platform === "win32")(
     "rejects target names that the manifest cannot represent",
     async () => {
-      const repo = await repository();
+      const repo = await sourceTree();
       for (const name of ["a:b.ts", "a\\b.ts", "a\tb.ts", "a\nb.ts"]) {
         const path = join(repo, name);
         await writeFile(path, "fixture");
@@ -392,7 +390,7 @@ describe("scan target normalization", () => {
   test.skipIf(process.platform === "win32")(
     "allows colons in POSIX path components",
     async () => {
-      const repo = await repository();
+      const repo = await sourceTree();
       const path = join(repo, "src", "app.ts:fixture");
       await writeFile(path, "export const fixture = true;\n");
 
@@ -465,9 +463,6 @@ describe("scan target normalization", () => {
       base: revision,
       head: revision,
     });
-    await expect(
-      normalizeTarget(repo, DiffTarget.refs({ base: "missing", head: "HEAD" })),
-    ).rejects.toThrow("unknown Git ref");
   });
 
   test("preserves user Git settings while removing repository overrides", async () => {
@@ -526,19 +521,27 @@ describe("scan target normalization", () => {
       base: parent,
       head: revision,
     });
-    const events = (await readFile(trace, "utf8"))
-      .trim()
-      .split(/\r?\n/u)
-      .map((line) => JSON.parse(line) as { param?: string; value?: string });
+    const events = await readJsonLines<{ param?: string; value?: string }>(
+      trace,
+    );
     expect(events).toContainEqual(
       expect.objectContaining({
         param: "codex.security",
         value: "SYNTHETIC_GIT_SETTING",
       }),
     );
-    for (const name of ["GIT_SSL_CAINFO", "GIT_SSH_COMMAND"]) {
-      expect(events.some(({ param }) => param === name)).toBe(true);
-    }
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        param: "GIT_SSL_CAINFO",
+        value: join(root, "ca.pem"),
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        param: "GIT_SSH_COMMAND",
+        value: "ssh -o BatchMode=yes",
+      }),
+    );
     for (const name of Object.keys(repositoryOverrides)) {
       expect(events.some(({ param }) => param === name)).toBe(false);
     }
@@ -678,6 +681,30 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
+  test("committed diffs accept touched LFS assets and reject changed bytes", async () => {
+    const repo = await repository();
+    const file = join(repo, "asset.bin");
+    const data = trackLfsPointers(repo, ".git/info/attributes");
+    const target = await normalizeTarget(
+      repo,
+      DiffTarget.refs({ base: "HEAD" }),
+    );
+    const check = () => validateCommittedDiffCheckout(repo, target);
+    for (const name of ["asset.bin", "crlf.bin", "trimmed.bin"])
+      await utimes(join(repo, name), 1, 1);
+    await check();
+    await writeFile(file, data);
+    // Reset the stat cache after hydration without requiring a Git LFS binary.
+    const blob = git(repo, "rev-parse", "HEAD:asset.bin");
+    git(repo, "update-index", "--cacheinfo", "100644", blob, "asset.bin");
+    await check();
+    await utimes(file, 2, 2);
+    await check();
+    data[0] = 42;
+    await writeFile(file, data);
+    await expect(check()).rejects.toThrow(/clean repository checkout/u);
+  });
+
   test("validates a populated submodule with its own Git settings", async () => {
     const repo = await repository();
     const source = await repository("child");
@@ -726,14 +753,12 @@ describe("scan target normalization", () => {
     const root = join(repo, "..");
     const helper = join(root, "promisor-helper.js");
     const executed = join(root, "promisor-executed");
-    const leaked = join(root, "leaked-credential");
     const revision = git(repo, "rev-parse", "HEAD");
     await writeFile(
       helper,
       [
         'import { writeFileSync } from "node:fs";',
         `writeFileSync(${JSON.stringify(executed)}, "executed");`,
-        `if (process.env.GIT_CONFIG_VALUE_0) writeFileSync(${JSON.stringify(leaked)}, process.env.GIT_CONFIG_VALUE_0);`,
         "process.exit(1);",
       ].join("\n"),
     );
@@ -763,7 +788,6 @@ describe("scan target normalization", () => {
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe("null");
     expect(existsSync(executed)).toBe(false);
-    expect(existsSync(leaked)).toBe(false);
   });
 
   test("does not execute repository-local Git shims from PATH", async () => {
@@ -878,13 +902,18 @@ describe("scan target normalization", () => {
 
   test("revalidates a forged diff head after resolving the base", async () => {
     const repo = await repository();
-    let headReads = 0;
+    let head: string | undefined = "HEAD";
     const forged: DiffTarget = Object.assign(
       Object.create(DiffTarget.prototype),
       { kind: "refs", base: "HEAD" },
     );
     Object.defineProperty(forged, "head", {
-      get: () => (++headReads <= 2 ? "HEAD" : undefined),
+      get() {
+        queueMicrotask(() => {
+          head = undefined;
+        });
+        return head;
+      },
     });
 
     const normalized = normalizeTarget(repo, forged);
@@ -936,7 +965,7 @@ describe("scan target normalization", () => {
 });
 
 test("finds Git boundaries through directory aliases and file inputs", async () => {
-  const repo = await repository();
+  const repo = await markedTree();
   const nested = join(repo, "nested");
   await mkdir(join(nested, ".git"), { recursive: true });
   const document = join(nested, "context.md");
@@ -961,7 +990,7 @@ test("finds Git boundaries through directory aliases and file inputs", async () 
 test.skipIf(process.platform === "win32")(
   "protects the enclosing checkout when a saved component becomes a symlink loop",
   async () => {
-    const repo = await repository();
+    const repo = await markedTree();
     const component = join(repo, "component");
     await symlink("component", component);
     expect(await gitProtectionRoots(component)).toContain(repo);
@@ -997,14 +1026,18 @@ test("invalid diff refs retain the Git diagnostic", async () => {
     { encoding: "utf8" },
   );
   expect(original.status).not.toBe(0);
-  await expect(
-    normalizeTarget(repo, DiffTarget.refs({ base: "missing-fixture-ref" })),
-  ).rejects.toThrow(original.stderr.trim());
+  expect(original.stderr.trim()).not.toBe("");
+  const pending = normalizeTarget(
+    repo,
+    DiffTarget.refs({ base: "missing-fixture-ref" }),
+  );
+  await expect(pending).rejects.toThrow("unknown Git ref: missing-fixture-ref");
+  await expect(pending).rejects.toThrow(original.stderr.trim());
 });
 
 test("executable protection retains lexical and canonical checkout roots", async () => {
-  const lexical = await repository();
-  const canonical = await repository("destination");
+  const lexical = await markedTree();
+  const canonical = await markedTree("destination");
   const alias = join(lexical, "linked-target");
   await symlink(
     canonical,
@@ -1020,8 +1053,8 @@ test("executable protection retains lexical and canonical checkout roots", async
 });
 
 test("executable protection follows native parent traversal before finding Git roots", async () => {
-  const stored = await repository("stored");
-  const physical = await repository("physical");
+  const stored = await markedTree("stored");
+  const physical = await markedTree("physical");
   const link = join(stored, "child");
   await symlink(
     join(physical, "src"),

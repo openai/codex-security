@@ -41,7 +41,8 @@ async function fixture(t: TestContext, files: Record<string, string> = {}) {
   return { checkout, session };
 }
 async function run(session: Session, request: object) {
-  return (await session.call(traceTool, request)) as unknown as Trace;
+  const result = await session.call(traceTool, request);
+  return result as typeof result & Trace;
 }
 const native = {
   skip:
@@ -58,6 +59,7 @@ const saveRequest = {
   max_hops: 0,
   time_budget_ms: 60000,
 };
+const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
 const hits = (r: Trace) =>
   r.trace.flatMap(({ evidence }) => evidence.map((item) => item.source)).sort();
 
@@ -253,19 +255,34 @@ test(
   },
 );
 
+test("dependency tools preserve whitespace in exact checkout names", async (t) => {
+  const project = " app";
+  const path = project + "/package.json";
+  const { session: create } = await fixture(t, {
+    [path]: '{"dependencies":{"example":"1"}}',
+    "app/package.json": "{}",
+  });
+  const session = await create(true);
+  const request = { ...search, source_only: true };
+  for (const scope of [{ files: [path] }, { paths: [project] }]) {
+    const result = await run(session, { ...request, ...scope });
+    assert.deepEqual(hits(result), [path]);
+  }
+  const queued = await session.call(resolve, { paths: [path], project });
+  assert.deepEqual(queued.service_resolution.paths, [path]);
+  const lookup = await session.call(query, { node: path });
+  assert.equal(lookup.service_lookup, "pending");
+});
+
 test("dependency graph sessions preserve source evidence with no service catalog", async (t) => {
-  const { checkout, session: create } = await fixture(t);
+  const { checkout, session: create } = await fixture(t, {
+    "src/uses.js": "example\nother\nexample\n",
+  });
   const session = await create(false);
-  await mkdir(join(checkout, "src"));
-  await writeFile(join(checkout, "src/uses.js"), "example\nother\nexample\n");
-  const { tools } = session;
-  const name = "trace-code";
-  const resolve = "resolve-services";
-  const inspect = "query-graph";
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), [
-    inspect,
+  assert.deepEqual(session.tools.map((tool) => tool.name).sort(), [
+    query,
     resolve,
-    name,
+    traceTool,
   ]);
   const emptyQueue = {
     catalog_configured: false,
@@ -282,9 +299,9 @@ test("dependency graph sessions preserve source evidence with no service catalog
     services: [],
     service_resolution: emptyQueue,
   };
-  assert.deepEqual(await session.call(inspect, {}), emptyGraph);
-  const query = { package: "example", time_budget_ms: 5000, max_hops: 0 };
-  const result = await session.call(name, { ...query, paths: ["src"] });
+  assert.deepEqual(await session.call(query, {}), emptyGraph);
+  const search = { package: "example", time_budget_ms: 5000, max_hops: 0 };
+  const result = await run(session, { ...search, paths: ["src"] });
   assert.deepEqual(result, {
     trace: [],
     textMatches: [{ source: "src/uses.js", text: "example", lines: [] }],
@@ -297,26 +314,24 @@ test("dependency graph sessions preserve source evidence with no service catalog
       frontier: [],
     },
   });
-  assert.deepEqual(await session.call(inspect, { node: "src/uses.js" }), {
+  assert.deepEqual(await session.call(query, { node: "src/uses.js" }), {
     matches: [],
     service_resolution: emptyQueue,
   });
-  await writeFile(join(checkout, "src/main.js"), "import 'reader-package';\n");
-  await writeFile(
-    join(checkout, "src/package.json"),
-    '{"name":"example-reader","dependencies":{"reader-package":"1.0.0"}}\n',
-  );
-  await writeFile(
-    join(checkout, "src/catalog-info.yaml"),
-    "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: example-reader\nspec:\n  type: service\n",
-  );
-  const traced = await session.call(name, {
-    ...query,
+  await writeSources(checkout, {
+    "src/main.js": "import 'reader-package';\n",
+    "src/package.json":
+      '{"name":"example-reader","dependencies":{"reader-package":"1.0.0"}}\n',
+    "src/catalog-info.yaml":
+      "apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: example-reader\nspec:\n  type: service\n",
+  });
+  const traced = await run(session, {
+    ...search,
     package: "reader-package",
     paths: ["src"],
     max_hops: 2,
   });
-  const trace = traced.trace as ReturnType<typeof traceResponse>["trace"];
+  const { trace } = traced;
   assert.deepEqual(traced.service_resolution, emptyQueue);
   assert.ok(
     trace.some(
@@ -333,11 +348,9 @@ test("dependency graph sessions preserve source evidence with no service catalog
     await session.call(resolve, { paths: ["src/main.js"], project: "src" }),
     emptyGraph,
   );
-  await mkdir(join(checkout, "config"));
-  await writeFile(
-    join(checkout, "config/run.yaml"),
-    "application: portal\nproject: src\n",
-  );
+  await writeSources(checkout, {
+    "config/run.yaml": "application: portal\nproject: src\n",
+  });
   assert.deepEqual(await session.call(resolve, { project: "src" }), {
     project: "src",
     references: [{ path: "config/run.yaml", line: 2 }],
@@ -363,26 +376,33 @@ test("dependency graph sessions preserve source evidence with no service catalog
   ]) {
     await assert.rejects(session.call(resolve, arguments_));
   }
-  assert.deepEqual(await session.call(inspect, {}), emptyGraph);
+  assert.deepEqual(await session.call(query, {}), emptyGraph);
 
+  const component = { node: "default/example-reader" };
+  assert.partialDeepStrictEqual(await session.call(query, component), {
+    node: { kind: "component", name: component.node },
+  });
   const second = await create(false);
-  assert.deepEqual(await second.call(inspect, {}), emptyGraph);
+  assert.deepEqual(await second.call(query, component), {
+    matches: [],
+    service_resolution: emptyQueue,
+  });
   for (const args of [
-    { ...query, paths: ["../outside"] },
-    { ...query, paths: [checkout] },
-    { ...query, max_hops: -1 },
+    { ...search, paths: ["../outside"] },
+    { ...search, paths: [checkout] },
+    { ...search, max_hops: -1 },
     { package: "example", max_hops: 1 },
   ]) {
-    await assert.rejects(session.call(name, args));
+    await assert.rejects(run(session, args));
   }
   const outside = await traceDirectories(t).create("dependency-trace-outside-");
   await writeFile(join(outside, "manifest.txt"), "example\n");
   await symlink(outside, join(checkout, "linked"), "junction");
-  const denied = (await session.call(name, {
-    ...query,
+  const denied = await run(session, {
+    ...search,
     paths: ["linked"],
     max_hops: 1,
-  })) as unknown as ReturnType<typeof traceResponse>;
+  });
   assert.equal(denied.coverage.complete, false);
   assert.deepEqual(denied.trace, []);
   assert.deepEqual(denied.coverage.searched_paths, []);
@@ -420,7 +440,6 @@ test("only host catalog results settle requested service lookups", async (t) => 
     "README.md": "example",
   });
   const session = await create(true);
-  const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
   const raw = await session.call("trace-code", search);
   assert.deepEqual(raw.trace, []);
   assert.deepEqual(raw.textMatches, [

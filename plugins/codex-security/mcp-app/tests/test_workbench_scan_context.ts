@@ -2,8 +2,23 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { parseJson } from "../src/helpers/json.ts";
-import { bundledWorkbench } from "./support/commands.ts";
+import { bundledWorkbench, pipedWorkbench } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+
+test("scan and finding lookups leave empty history uninitialized", async (t) => {
+  const { state } = await createWorkbenchFixture(t);
+  for (const action of ["get-scan", "list-findings"]) {
+    const read = (scanId: string) => pipedWorkbench(state, action, { scanId });
+    assert.throws(() => read("deadbeef"), /scan not found/);
+    assert.throws(() => read("short"), /at least eight characters/);
+    assert.equal(existsSync(state), false);
+  }
+  assert.throws(
+    () => pipedWorkbench(state, "list-findings", { scanId: "short", limit: 0 }),
+    /Invalid finding page filters or pagination/,
+  );
+  assert.equal(existsSync(state), false);
+});
 
 test(
   "local scan context agrees with the CLI for running and saved scans",
@@ -11,17 +26,6 @@ test(
   async (t) => {
     const { command, openDatabase, request, state, compareRead } =
       await createWorkbenchFixture(t);
-    assert.throws(
-      () =>
-        bundledWorkbench(
-          state,
-          "get-scan",
-          { scanId: "deadbeef" },
-          { stdio: "pipe" },
-        ),
-      /scan not found/,
-    );
-    assert.equal(existsSync(state), false);
     const { deepScan } = await command("begin-deep-scan", request);
     const id: string = deepScan.scanId;
     const { deepScan: other } = await command("begin-deep-scan", {
@@ -70,6 +74,15 @@ test(
     db.exec(`INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at)
       VALUES ('20','closed','false_positive','reviewed','2099-01-01T00:00:00.000000001Z')`);
     await compareRead("get-scan", { scanId });
+    const { finding } = await command("get-finding", { occurrenceId: "20" });
+    assert.equal(finding.occurrenceId, "20");
+    assert.equal(finding.scanId, id);
+    assert.equal(finding.triage.note, "reviewed");
+    assert.equal(finding.rootCause.summary, "why");
+    await assert.rejects(
+      () => command("get-finding", { occurrenceId: "missing" }),
+      /occurrence not found/,
+    );
     // The requested extra finding and the coverage estimate belong only to
     // the top-level result. The workspace still shows a truncated first page.
     await compareRead("get-scan", {

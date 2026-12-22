@@ -157,12 +157,13 @@ describe("CLI scan prompts", () => {
       const cli = createCliTest(main);
       expect(
         await cli.runCli(
-          [...args, ...prompts, "--json"],
+          [...args, ...prompts, "--no-chaining", "--json"],
           dependencies({ currentDirectory: root, onTurn }),
         ),
         cli.stderr.text(),
       ).toBe(0);
       expect(onTurn.mock.lastCall?.[1]).toMatchObject({
+        chaining: false,
         scanPrompt,
         validationPrompt: "Run the integration fixture.\n",
         postScanPrompt: "Draft confirmed fixes.\n",

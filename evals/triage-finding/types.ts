@@ -31,23 +31,17 @@ export interface PromptfooRow {
   metadata?: Record<string, unknown>;
 }
 
-export interface TriageFinding {
+interface TriageFinding {
   input_id: string;
   source_type: string;
-  verdict: string;
-  boundary_assessment?: { boundary_crossed: boolean | null };
-  exploitability_stack_rank?: {
-    rank: number | null;
-    rank_queue: string | null;
-    drivers?: string[];
-  };
-  fix_finding_handoff?: string | null;
+  verdict: "confirmed" | "needs_review" | "not_actionable";
+  boundary_assessment: { boundary_crossed: boolean | null };
   [key: string]: unknown;
 }
 
 export interface TriageResult {
-  schema_version: string;
-  findings: TriageFinding[];
+  schema_version: "triage-finding/v0";
+  findings: [TriageFinding, ...TriageFinding[]];
 }
 
 export interface CalibrationVariant {
