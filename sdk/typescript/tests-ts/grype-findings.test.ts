@@ -11,6 +11,8 @@ import { localOnlyPreview } from "./support/local-only-import.js";
 const first = example.matches[0]!;
 const source = { provider: "grype", sourceKey: "example/main" } as const;
 const remote = "https://github.com/example/project.git";
+const local = (url?: string) =>
+  localReportFixture("grype.json", source, { remote: url });
 
 const report = (...matches: unknown[]) => ({ ...example, matches });
 const match = <T>(artifact: T) => ({ ...first, artifact });
@@ -22,9 +24,7 @@ function project(fields: object, target = ".") {
 }
 
 test("imports every installation of one vulnerable package, updates it in place and keeps it local", async () => {
-  await using fixture = await localReportFixture("grype.json", source, {
-    remote,
-  });
+  await using fixture = await local(remote);
   const bundled = match({ ...first.artifact, id: "bundled" });
   const upgraded = structuredClone(first);
   upgraded.artifact.version = "2.0.0";
@@ -74,7 +74,7 @@ test("imports every installation of one vulnerable package, updates it in place 
 });
 
 test("separate image keys keep upgrades and replays local to each image", async () => {
-  await using fixture = await localReportFixture("grype.json", source);
+  await using fixture = await local();
   const url = "https://example.org/vuln";
   const vulnerability = {
     id: "CVE-1",
@@ -135,7 +135,7 @@ test("large report metadata stays outside individual matches", () => {
 });
 
 test("separate manifests in a versioned source directory survive grouped and separate imports", async () => {
-  await using fixture = await localReportFixture("grype.json", source);
+  await using fixture = await local();
   const paths = ["x-1.0.0.src/package-lock.json", "x-1.0.0.src/yarn.lock"];
   const matches = paths.map((path) =>
     match({
@@ -157,7 +157,7 @@ test("separate manifests in a versioned source directory survive grouped and sep
 });
 
 test("grouped matches keep their original row positions and exclude suppressed results from the input count", async () => {
-  await using fixture = await localReportFixture("grype.json", source);
+  await using fixture = await local();
   await fixture.writeJson({
     ...report(first, first, first, null),
     ignoredMatches: [example.matches[1]],
@@ -219,19 +219,23 @@ test.each([
     const literal = jar({ path, accessPath, fullPath: path });
     expect(literal.source_finding_id).toBe(plain.source_finding_id);
     expect(literal.evidence.locations).toEqual([{ path, line: null }]);
-    const suffix = "!/lib/a.jar";
-    const fullPath = path + suffix;
-    const member = jar({ path, fullPath });
-    expect(member.source_finding_id).not.toBe(plain.source_finding_id);
-    const nested = accessPath + suffix;
-    for (const other of [
-      jar({ path, accessPath: nested, fullPath }),
-      jar({ path: resolved, accessPath: nested, fullPath }),
-      jar({ path, accessPath, fullPath: resolved + suffix }),
-      jar({ path: "/a.jar", accessPath: nested, fullPath: "/a.jar" + suffix }),
-    ]) {
-      expect(other.source_finding_id).toBe(member.source_finding_id);
-      expect(other.evidence.locations).toEqual(plain.evidence.locations);
+    for (const suffix of ["!/lib/a.jar", "!/app.jar"]) {
+      const fullPath = path + suffix;
+      const member = jar({ path, fullPath });
+      expect(member.source_finding_id).not.toBe(plain.source_finding_id);
+      const nested = accessPath + suffix;
+      const alias = "/a.jar";
+      for (const other of [
+        jar({ path, accessPath, fullPath }),
+        jar({ path: resolved, accessPath, fullPath }),
+        jar({ path, accessPath: nested, fullPath }),
+        jar({ path: resolved, accessPath: nested, fullPath }),
+        jar({ path, accessPath, fullPath: resolved + suffix }),
+        jar({ path: alias, accessPath: nested, fullPath: alias + suffix }),
+      ]) {
+        expect(other.source_finding_id).toBe(member.source_finding_id);
+        expect(other.evidence.locations).toEqual(plain.evidence.locations);
+      }
     }
   },
 );
@@ -251,12 +255,18 @@ test("the declared checkout disambiguates an archive named like its member", () 
 test("Java archive paths keep drive prefixes and members out of checkout locations", () => {
   const path = "C:\\checkout\\app.jar";
   const drives = ["D:app.jar", "/D:app.jar", "D:\\app.jar", "D:/app.jar"];
-  for (const accessPath of drives) {
+  for (const accessPath of [...drives, "file:relative", "git@host:path"]) {
     expect(jar({ path, accessPath }).evidence.locations).toEqual([]);
     expect(jar({ accessPath }).evidence.locations).toEqual([]);
     const fullPath = path + ":app.jar";
     expect(jar({ path, accessPath, fullPath }).evidence.locations).toEqual([]);
   }
+  const outer = "xx:y:z/outer.war";
+  const nested = jar({ path: outer, fullPath: outer + "!/a.jar" });
+  expect(nested.evidence.locations).toEqual([]);
+  expect(nested.source_finding_id).not.toBe(
+    jar({ path: outer }).source_finding_id,
+  );
   const a = jar({ fullPath: "a.jar!/lib/a.jar" });
   const b = jar({ fullPath: "b.jar!/lib/a.jar" });
   expect(a.evidence.locations).toEqual([]);
@@ -272,6 +282,17 @@ test("directory locations resolve relative to the scan root and identify the loc
   const rooted = files({ path: "/checkout" + accessPath, accessPath }, bin);
   expect(rooted.source_finding_id).toBe(initial.source_finding_id);
   expect(rooted.evidence.packages![0]!.manifest_path).toBe(path);
+  for (const target of ["/checkout", "C:\\checkout"]) {
+    const at = (path: string) =>
+      project({ locations: [bin, { path }] }, target);
+    const row = at(target + accessPath);
+    expect(row.source_finding_id).toBe(initial.source_finding_id);
+    expect(row.evidence.packages![0]!.manifest_path).toBe(path);
+    for (const outside of ["-old", "/.."])
+      expect(at(target + outside + accessPath).evidence.locations).toHaveLength(
+        1,
+      );
+  }
   const literal = files({ path: "nested\\package-lock.json" });
   expect(literal.source_finding_id).not.toBe(files({ path }).source_finding_id);
   expect(literal.evidence.locations).toEqual([]);
@@ -349,16 +370,20 @@ function memberJar(version: string, root = "") {
   };
 }
 
+const pythonFiles = ["METADATA", "RECORD", "top_level.txt"];
+function python(
+  name: string,
+  version: string,
+  dir: string,
+  files = pythonFiles,
+) {
+  const locations = files.map((f) => file(dir + "/" + f));
+  return { name, version, type: "python", locations };
+}
+
 function wheel(version: string, root = "") {
-  const dir = `${root}/site-packages/Flask_Cors-${version}.dist-info/`;
-  return {
-    name: "flask-cors",
-    version,
-    type: "python",
-    locations: ["METADATA", "RECORD", "top_level.txt"].map((f) =>
-      file(dir + f),
-    ),
-  };
+  const dir = `${root}/site-packages/Flask_Cors-${version}.dist-info`;
+  return python("flask-cors", version, dir);
 }
 
 function gem(version: string, root = "") {
@@ -374,7 +399,7 @@ const upgrades = [
 ] as const;
 
 test("upgrades update the four versioned installations and replays leave them unchanged", async () => {
-  await using fixture = await localReportFixture("grype.json", source);
+  await using fixture = await local();
   const previous = upgrades.map(([install, before]) => match(install(before)));
   const latest = upgrades.map(([install, , after]) => match(install(after)));
   await fixture.writeJson(report(...previous));
@@ -390,7 +415,7 @@ test("upgrades update the four versioned installations and replays leave them un
 });
 
 test("side-by-side versions share a finding only in the same installation", async () => {
-  await using fixture = await localReportFixture("grype.json", source);
+  await using fixture = await local();
   for (const [install, before, after] of upgrades) {
     const a = match(install(before));
     const b = match(install(after));
@@ -437,30 +462,18 @@ test("versions outside the package's own file or metadata directory keep the ful
     [jar("x-1.0/lib/x.jar", "1.0"), jar("x-2.0/lib/x.jar", "2.0")],
   ])
     expect(a).not.toBe(b);
-  const python = (
-    name: string,
-    version: string,
-    dir: string,
-    files = ["METADATA"],
-  ) => {
-    const locations = files.map((file) => ({
-      path: `site-packages/${dir}/${file}`,
-    }));
-    return { name, version, type: "python", locations };
-  };
-  const files = ["METADATA", "RECORD"];
-  const older = python("jinja2", "2.11.3", "Jinja2-2.11.3.dist-info", [
-    ...files,
-    "top_level.txt",
-  ]);
-  const newer = python("jinja2", "3.1.4", "jinja2-3.1.4.dist-info", files);
+  const older = python("jinja2", "2.11.3", "Jinja2-2.11.3.dist-info");
+  const fewer = pythonFiles.slice(0, 2);
+  const newer = python("jinja2", "3.1.4", "jinja2-3.1.4.dist-info", fewer);
   const both = normalizeGrypeFindings(report(match(older), match(newer)));
   expect(both.findings).toHaveLength(1);
   expect(both.findings[0]!.evidence.locations).toHaveLength(5);
+  const single = ["METADATA"];
   const egg = (v: string) =>
-    id(python("flask-cors", v, `Flask_Cors-${v}-py3.8.egg-info`));
+    id(python("flask-cors", v, `Flask_Cors-${v}-py3.8.egg-info`, single));
   expect(egg("3.0.8")).toBe(egg("3.0.9"));
-  const partial = (v: string) => id(python("x", v, `x-${v}.3.dist-info`));
+  const partial = (v: string) =>
+    id(python("x", v, `x-${v}.3.dist-info`, single));
   expect(partial("1.2")).not.toBe(partial("1.3"));
   const root = (entry: string) => {
     const path = "/lib/x-1.0.jar";

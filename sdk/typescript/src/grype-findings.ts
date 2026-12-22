@@ -1,4 +1,4 @@
-import { CodexSecurityError, errorMessage } from "./errors.js";
+import { CodexSecurityError } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
@@ -6,6 +6,7 @@ import { asRecord, canonicalJson } from "./record.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
 import {
   array,
+  exclusionReason,
   manifestPath,
   parsePackageUrl,
   record,
@@ -20,123 +21,99 @@ import {
 
 export const grypeReportFormat = "grype-scan/v1";
 
-function parseMatch(value: unknown, source?: Record<string, unknown>) {
+const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/iu;
+
+function parseSource(source: unknown) {
+  const { type, target } = asRecord(source) ?? {};
+  const directory = type === "directory";
+  let root = directory ? (text(target) ?? "") : "";
+  const windows = windowsPath.test(root);
+  if (windows) root = root.replaceAll("\\", "/");
+  const checkout =
+    windows || root.startsWith("/") ? root.replace(/\/?$/u, "/") : "";
+  const id = type === "image" && asRecord(target)?.["imageID"];
+  const imageID =
+    typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
+  return { directory, windows, checkout, imageID };
+}
+
+type Source = ReturnType<typeof parseSource>;
+
+function parseMatch(value: unknown, source: Source) {
   const match = record(value, "Grype match");
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
-  const artifact = record(match["artifact"], "Grype artifact");
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
-  const artifactName = requiredText(artifact["name"], "Grype artifact name");
-  const purl = text(artifact["purl"]);
-  const { paths, members, maven } = artifactPaths(artifact, source);
-  const pkg = parsePackageUrl(purl);
-  const name = pkg?.name ?? maven ?? artifactName;
-  const ecosystem =
-    pkg?.ecosystem ??
-    (maven ? "maven" : null) ??
-    text(artifact["language"]) ??
-    text(artifact["type"]);
-  const architecture =
-    text(artifact["architecture"]) ??
-    URL.parse(purl ?? "")?.searchParams.get("arch") ??
-    text(asRecord(artifact["metadata"])?.["architecture"]);
-  const identity = [ecosystem, advisory, name, members];
-  if (architecture) identity.push(architecture);
-  const manifests = paths.filter(manifestPath);
-  const related = array(
-    match["relatedVulnerabilities"] ?? [],
-    "Grype advisories",
-  ).map((row) => record(row, "Grype advisory")["id"]);
-  const severity = text(vulnerability["severity"])?.toLowerCase();
+
+  const artifact = record(match["artifact"], "Grype artifact");
+  const { pkg, members, locations, arch } = parseArtifact(artifact, source);
+  const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
+  const identity = [pkg.ecosystem, advisory, pkg.name, members];
+  if (arch) identity.push(arch);
+  const aliases = new Set([advisory]);
+  const related = match["relatedVulnerabilities"] ?? [];
+  for (const row of array(related, "Grype advisories")) {
+    const id = text(record(row, "Grype advisory")["id"]);
+    if (id) aliases.add(id);
+  }
+  let severity = text(vulnerability["severity"])?.toLowerCase();
+  if (severity === "negligible") severity = "informational";
   const links = strings(vulnerability["urls"]);
-  const primary = text(vulnerability["dataSource"]);
-  if (primary) links.unshift(primary);
+  links.unshift(text(vulnerability["dataSource"]) ?? "");
   const authority = /^https?:\/\/[^/\\@?#]+(?:[/?#]|$)/iu;
   const url = links.find((url) => authority.test(url) && URL.canParse(url));
+  const { imageID } = source;
+  const image = imageID !== null && { type: "image", target: { imageID } };
   return {
     id: stableId("grype", identity),
     evidence: {
-      title: `${advisory} in ${name}`,
-      severity: scannerSeverity(
-        severity === "negligible" ? "informational" : severity,
-      ),
+      title: `${advisory} in ${pkg.name}`,
+      severity: scannerSeverity(severity),
       description: text(vulnerability["description"]),
       url: url ?? null,
-      locations: paths.map((path) => ({ path, line: null })),
-      advisory_ids: [...new Set([advisory, ...strings(related)])],
-      packages: [
-        {
-          name,
-          ecosystem,
-          installed_version: text(artifact["version"]),
-          fixed_versions: strings(asRecord(vulnerability["fix"])?.["versions"]),
-          manifest_path: manifests.length === 1 ? manifests[0]! : null,
-        },
-      ],
+      locations,
+      advisory_ids: [...aliases],
+      packages: [{ ...pkg, fixed_versions }],
       source_data: {
         format: grypeReportFormat,
-        ...imageIdentifier(source),
-        match: structuredClone(match),
+        match,
+        ...(image && { source: image }),
       },
     } satisfies ExternalFindingEvidence,
   };
 }
 
-// Share source metadata at report level. Only the image ID (at most a
-// sha256: digest) is needed to identify an image in a stored finding.
-function imageIdentifier(source?: Record<string, unknown>) {
-  if (source?.["type"] !== "image") return {};
-  const imageID = asRecord(source["target"])?.["imageID"];
-  return typeof imageID === "string" && imageID.length <= "sha256:".length + 64
-    ? { source: { type: "image", target: { imageID } } }
-    : {};
-}
-
-// A Syft path can be checkout-relative or resolved. Skip literal delimiters
-// in the outer filename, and the drive prefix in Windows paths such as C:lib.
-function archiveSuffix(
-  path: string,
-  raw: string,
-  java: boolean,
-  { access, member }: { access?: string; member?: string } = {},
-) {
-  if (!path || path === raw) return "";
-  const prefix = /^(?:\.?\/)?(?:[a-z]:\/?)?/iu;
-  const name = "/" + path.replace(prefix, "");
-  // Syft may access the same member through a symlink with a different name.
-  if (member && name.endsWith(member)) return member;
-  const resolved = "/" + raw.replace(prefix, "");
-  let nested = name;
+// A Syft name can include the checkout, a drive, or a symlink alias.
+function archivePaths(raw: string, access: string, java: boolean) {
+  const nameOf = (path: string) =>
+    "/" + path.replace(/^(?:\.?\/)?(?:[a-z]:\/?)?/iu, "");
+  const resolved = nameOf(raw);
+  const literal = raw && nameOf(access).startsWith(resolved);
   const separator = java ? /!\/|:/gu : /!\//gu;
-  if (
-    resolved.search(separator) >= 0 ||
-    (raw && access?.startsWith(resolved))
-  ) {
-    // Either path can include the checkout root. Match the whole outer
-    // pathname, since its basename can also be a directory or a member.
-    const index = name.indexOf(resolved);
-    if (index >= 0) nested = name.slice(index + resolved.length);
-    else if (resolved.endsWith(name)) return "";
-    else {
-      // If the first separator is literal, the outer pathname contains
-      // at least the first two segments. Verify its entire resolved suffix.
-      const [, next] = name.matchAll(separator);
-      const head = name.slice(0, next?.index);
-      const start = resolved.indexOf(head);
-      if (start >= 0 && name.startsWith(resolved.slice(start)))
-        nested = name.slice(resolved.length - start);
+  return (path: string, member = "") => {
+    if (!path) return "";
+    let name = nameOf(path);
+    // The literal outer filename may end in the same bytes as the member.
+    if (resolved.endsWith(name)) return "";
+    if (member && name.endsWith(member)) return member;
+    if (literal || resolved.search(separator) >= 0) {
+      const start = name.indexOf(resolved);
+      if (start >= 0) name = name.slice(start + resolved.length);
+      else {
+        // With a checkout-relative name, match the full resolved suffix after
+        // the root. The first separator can itself belong to the filename.
+        const [, next] = name.matchAll(separator);
+        const offset = resolved.indexOf(name.slice(0, next?.index));
+        if (offset >= 0 && name.startsWith(resolved.slice(offset)))
+          name = name.slice(resolved.length - offset);
+      }
     }
-  }
-  const start =
-    java && !nested.includes("!/")
-      ? nested.search(/:(?![\\/])/u)
-      : nested.indexOf("!/");
-  return start < 0 ? "" : nested.slice(start);
+    const index = name.indexOf("!/");
+    if (index >= 0) return name.slice(index);
+    return java ? (name.match(/:(?![\\/]).*/su)?.[0] ?? "") : "";
+  };
 }
 
-function artifactPaths(
-  artifact: Record<string, unknown>,
-  source?: Record<string, unknown>,
-) {
+function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const paths = new Set<string>();
   const members = new Set<string>();
   const metadata = asRecord(artifact["metadata"]);
@@ -151,60 +128,69 @@ function artifactPaths(
     break;
   }
   const java = artifact["type"] === "java-archive" || !!virtual;
-  const name = packageKey(text(artifact["name"]) ?? "");
-  const components = name.split("-").length;
+  const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const version = text(artifact["version"]);
-  const directory = source?.["type"] === "directory";
-  const windowsPath = (path: unknown) =>
-    typeof path === "string" && /^(?:[a-z]:[\\/]|\\\\)/iu.test(path);
-  const target = directory ? text(source["target"]) : null;
-  const root =
-    target && windowsPath(target)
-      ? target.replaceAll("\\", "/")
-      : target?.startsWith("/")
-        ? target
-        : "";
-  const checkout = root && !root.endsWith("/") ? root + "/" : root;
-  const unroot = (path: string) =>
-    checkout && path.startsWith(checkout) ? path.slice(checkout.length) : path;
-  const relative = (path: string) =>
-    path.includes("\\") ? null : repositoryFilePath(path);
+  const locationId = installationKey(artifactName, version);
+  const { directory, checkout } = source;
   for (const value of array(artifact["locations"] ?? [], "Grype locations")) {
-    const location = record(value, "Grype location");
-    // Backslashes can be literal POSIX filename characters. Only translate
-    // them when the scan or resolved path identifies a Windows source.
+    const { path, accessPath, fullPath } = record(value, "Grype location");
+    // Backslashes can be literal POSIX characters. Translate only Windows sources.
     const windows =
-      directory &&
-      [target, location["path"], location["fullPath"]].some(windowsPath);
-    const native = (value: unknown) => {
-      const path = text(value) ?? "";
-      return windows ? path.replaceAll("\\", "/") : path;
-    };
-    const raw = native(location["path"]);
-    const full = native(location["fullPath"]);
-    const access = native(location["accessPath"]);
-    const outerPath = unroot(raw);
-    const member = archiveSuffix(unroot(full), outerPath, java, { access });
-    const tail = archiveSuffix(access, outerPath, java, { member });
+      source.windows ||
+      (directory &&
+        [path, fullPath].some((p) => windowsPath.test(text(p) ?? "")));
+    function native(value: unknown, rooted = true) {
+      let path = text(value) ?? "";
+      if (windows) path = path.replaceAll("\\", "/");
+      return rooted && path.startsWith(checkout)
+        ? path.slice(checkout.length)
+        : path;
+    }
+    const raw = native(path);
+    const full = native(fullPath);
+    const access = native(accessPath, false);
+    const suffixOf = archivePaths(raw, access, java);
+    const member = suffixOf(full);
+    const tail = suffixOf(access, member);
     const file = access.slice(0, access.length - tail.length);
-    const path = directory
-      ? (relative(file.replace(/^\//u, "")) ?? relative(raw))
-      : null;
-    if (path) paths.add(path);
+    const relative = (p: string) =>
+      p.includes("\\") ? null : repositoryFilePath(p);
+    // A colon at the root can introduce a URI or SCP address instead of a Java member.
+    const candidate = file.replace(/^\//u, "");
+    const ambiguous =
+      tail.startsWith(":") &&
+      !candidate.includes("/") &&
+      !/^[^@]+\.(?:jar|war|ear|zip)$/iu.test(candidate);
+    const location =
+      directory && ((!ambiguous && relative(candidate)) || relative(raw));
+    if (location) paths.add(location);
     const outer =
-      path || raw || file || full.slice(0, full.length - member.length);
-    const suffix =
-      member || tail || archiveSuffix(unroot(native(virtual)), outerPath, java);
+      location || raw || file || full.slice(0, full.length - member.length);
+    const suffix = member || tail || suffixOf(native(virtual));
     const entry = suffix.startsWith(":")
       ? suffix.replaceAll(":", "!/")
       : suffix;
     if (!outer) continue;
-    const id = entry ? outer + "\0" + entry : outer;
-    members.add(
-      name && version ? unversioned(id, name, components, version) : id,
-    );
+    members.add(locationId(entry ? outer + "\0" + entry : outer));
   }
-  return { maven, paths: [...paths].sort(), members: [...members].sort() };
+  const manifests = [...paths].filter(manifestPath);
+  const purl = text(artifact["purl"]);
+  const coordinate = parsePackageUrl(purl);
+  const type = text(artifact["language"]) ?? text(artifact["type"]);
+  return {
+    pkg: {
+      name: coordinate?.name ?? maven ?? artifactName,
+      ecosystem: coordinate?.ecosystem ?? (maven ? "maven" : type),
+      installed_version: version,
+      manifest_path: manifests.length === 1 ? manifests[0]! : null,
+    },
+    arch:
+      text(artifact["architecture"]) ??
+      URL.parse(purl ?? "")?.searchParams.get("arch") ??
+      text(metadata?.["architecture"]),
+    locations: [...paths].sort().map((path) => ({ path, line: null })),
+    members: [...members].sort(),
+  };
 }
 
 function packageKey(value: string) {
@@ -212,35 +198,31 @@ function packageKey(value: string) {
 }
 
 // Ignore version changes in the package's own filename or Python metadata directory.
-function unversioned(
-  path: string,
-  name: string,
-  components: number,
-  version: string,
-) {
-  const parts = path.split("/");
-  for (const [index, tail] of [
-    [parts.length - 1, /^(?:-|\.\D)/u],
-    [parts.length - 2, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
-  ] as const) {
-    const part = parts[index] ?? "";
-    if (part.includes("\0")) continue;
-    // Skip separators inside the package name and check just one version boundary.
-    const [boundary] = part.matchAll(/[-_.]+/gu).drop(components - 1);
-    if (!boundary?.[0].startsWith("-")) continue;
-    const at = boundary.index;
-    if (
-      !part.startsWith(version, at + 1) ||
-      packageKey(part.slice(0, at)) !== name
-    )
-      continue;
-    const end = part.slice(at + 1 + version.length);
-    if (!tail.test(end)) continue;
-    // A versioned installation remains distinct from a literal x.jar.
-    parts[index] = name + "\0" + end;
-    return parts.slice(0, index + 1).join("/");
-  }
-  return path;
+function installationKey(artifactName: string, version: string | null) {
+  const name = packageKey(artifactName);
+  const separators = name.split("-").length - 1;
+  const marker = "-" + version;
+  return (path: string) => {
+    if (!version) return path;
+    const parts = path.split("/");
+    for (const [index, tail] of [
+      [parts.length - 1, /^(?:-|\.\D)/u],
+      [parts.length - 2, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
+    ] as const) {
+      const part = parts[index] ?? "";
+      if (part.includes("\0")) continue;
+      // Skip separators inside the package name and check just one version boundary.
+      const [boundary] = part.matchAll(/[-_.]+/gu).drop(separators);
+      if (!boundary || !part.startsWith(marker, boundary.index)) continue;
+      if (packageKey(part.slice(0, boundary.index)) !== name) continue;
+      const end = part.slice(boundary.index + marker.length);
+      if (!tail.test(end)) continue;
+      // A versioned installation remains distinct from a literal x.jar.
+      parts[index] = name + "\0" + end;
+      return parts.slice(0, index + 1).join("/");
+    }
+    return path;
+  };
 }
 
 type Evidence = ReturnType<typeof parseMatch>["evidence"];
@@ -249,13 +231,11 @@ const severityOrder = [...SCAN_SEVERITIES, "unknown"];
 function combine(matches: Evidence[]) {
   if (matches.length === 1) return matches[0]!;
   // Rank by severity then break ties deterministically across reordered exports.
-  const byRank = Map.groupBy(matches, ({ severity, packages, source_data }) =>
-    canonicalJson([
-      severityOrder.indexOf(severity),
-      packages[0]!.installed_version,
-      source_data.match,
-    ]),
-  );
+  const byRank = Map.groupBy(matches, (row) => {
+    const rank = severityOrder.indexOf(row.severity);
+    const version = row.packages[0]!.installed_version;
+    return canonicalJson([rank, version, row.source_data.match]);
+  });
   const rows = [...byRank.keys()].sort().flatMap((key) => byRank.get(key)!);
   const packages = rows.flatMap((row) => row.packages);
   const unique = new Map(packages.map((pkg) => [JSON.stringify(pkg), pkg]));
@@ -279,13 +259,14 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   const document = record(input, "Grype report");
   const matches = array(document["matches"], "Grype matches");
   const version = text(asRecord(document["descriptor"])?.["version"]);
-  const source = asRecord(document["source"]);
+  const source = structuredClone(asRecord(document["source"]));
+  const context = parseSource(source);
   const excluded: ExternalFindings["excluded"] = [];
   const groups = new Map<string, Evidence[]>();
   for (const [index, match] of matches.entries()) {
     let id: string | null = null;
     try {
-      const row = parseMatch(match, source);
+      const row = parseMatch(structuredClone(match), context);
       id = row.id;
       validateExternalEvidence(row.evidence, "local");
       const group = groups.get(id);
@@ -295,7 +276,7 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
       excluded.push({
         position: index + 1,
         source_finding_id: id,
-        reason: errorMessage(error),
+        reason: exclusionReason(error),
       });
     }
   }
@@ -310,38 +291,34 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
       format: grypeReportFormat,
       ...(version && { grype_version: version }),
       native_match_count: matches.length,
-      ...(source && { source: structuredClone(source) }),
+      ...(source && { source }),
     },
   };
 }
 
 // A custom parser may use the Grype provider name. Only credit grouped
 // records on replay if the native matches reproduce the claimed identity.
-export function groupedGrypeMatches({
-  read,
-  report,
-  findings,
-}: ExternalFindings) {
+export function groupedGrypeMatches(input: ExternalFindings) {
+  const { read, report, findings } = input;
   if (report?.["format"] !== grypeReportFormat) return 0;
   if (report["native_match_count"] !== read)
-    throw new CodexSecurityError(
-      "Grype's native match count must agree with the reported record count.",
-    );
+    throw new CodexSecurityError("Inconsistent Grype native match count.");
+  const source = parseSource(report["source"]);
   let count = 0;
   for (const { source_finding_id, evidence } of findings) {
     const data = evidence.source_data;
-    const additional = data?.["additional_matches"];
-    if (data?.["format"] !== grypeReportFormat || !Array.isArray(additional))
+    const extra = data?.["additional_matches"];
+    if (data?.["format"] !== grypeReportFormat || !Array.isArray(extra))
       continue;
-    for (const match of [data["match"], ...additional]) {
-      const row = parseMatch(match, asRecord(report["source"]));
+    for (const native of [data["match"], ...extra]) {
+      const row = parseMatch(native, source);
       if (row.id !== source_finding_id)
         throw new CodexSecurityError(
           "Grouped Grype matches must identify the same finding.",
         );
       validateExternalEvidence(row.evidence, "local");
     }
-    count += additional.length;
+    count += extra.length;
   }
   return count;
 }

@@ -13,6 +13,7 @@ import {
 } from "../src/scanner-import.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { normalizeGitHubCodeScanningAlerts } from "../src/github-findings.js";
+import { normalizeGrypeFindings } from "../src/grype-findings.js";
 import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
 import { normalizeWizJson } from "../src/wiz-findings.js";
 import { importedAlert } from "./support/github-import-fixtures.js";
@@ -29,6 +30,10 @@ test("readers with custom row exclusions stop when retaining evidence exhausts t
   expect(() =>
     normalizeGitHubCodeScanningAlerts([importedAlert(), alert], "local"),
   ).toThrow(overflow);
+
+  const match = { artifact: { name: "pkg" }, vulnerability: { id: "CVE-1" } };
+  const matches = [match, { ...match, nested }];
+  expect(() => normalizeGrypeFindings({ matches })).toThrow(overflow);
 
   const evidence = { title: "Synthetic", severity: "high" };
   const rows = [
