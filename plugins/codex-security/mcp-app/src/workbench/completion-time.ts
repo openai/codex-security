@@ -57,15 +57,24 @@ export function historicalTime(value: unknown): CompletionTime | null {
   if (!local) return null;
   const offset = Number(h) * 3600 + Number(m) * 60 + Number(s);
   if (offset >= 86400) return null;
-  const micros = (digits: string) => Number(digits.slice(0, 6).padEnd(6, "0"));
+  const direction = zone[0] === "-" ? 1 : -1;
+  const secondAtOffset = local.second + direction * offset;
+  if (!sub)
+    return {
+      second: secondAtOffset,
+      fraction: fraction.replace(/(?<!0)0+$/u, ""),
+    };
+
+  const width = Math.max(fraction.length, sub.length);
+  const unit = 10n ** BigInt(width);
   const delta =
-    micros(fraction) -
-    (zone[0] === "-" ? -1 : 1) * (offset * 1e6 + (offset ? micros(sub) : 0));
-  const seconds = Math.floor(delta / 1e6);
+    BigInt(fraction.padEnd(width, "0")) +
+    BigInt(direction) * BigInt(sub.padEnd(width, "0"));
+  const seconds = delta < 0n ? -1 : delta >= unit ? 1 : 0;
   return {
-    second: local.second + seconds,
-    fraction: String(delta - seconds * 1e6)
-      .padStart(6, "0")
-      .replace(/0+$/u, ""),
+    second: secondAtOffset + seconds,
+    fraction: String(delta - BigInt(seconds) * unit)
+      .padStart(width, "0")
+      .replace(/(?<!0)0+$/u, ""),
   };
 }

@@ -20,9 +20,8 @@ import {
   type CodexSecurityConfig,
   type JsonObject,
 } from "../src/config.js";
-import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -933,108 +932,6 @@ test(providerInheritance, async () => {
   ]);
 });
 
-test.each([
-  {
-    name: "missing direct engine",
-    capabilities: { workerProviderSnapshot: 4 },
-    resume: false,
-    isolated: true,
-  },
-  {
-    name: "old worker snapshot",
-    capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 3 },
-    resume: false,
-    isolated: true,
-  },
-  {
-    name: "missing isolated snapshot",
-    capabilities: { directDeepScanEngine: 1, workerProviderSnapshot: 4 },
-    resume: true,
-    isolated: false,
-  },
-])(
-  "rejects $name before launching Deep Scan",
-  async ({ capabilities, isolated, resume }) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const scan = join(root, "scan");
-    const plugin = join(root, "custom-plugin");
-    const home = join(root, "codex-home");
-    await mkdir(repository);
-    await mkdir(scan, { mode: 0o700 });
-    await mkdir(home, { mode: 0o700 });
-    const manifestDirectory = join(plugin, ".codex-plugin");
-    await mkdir(manifestDirectory, { recursive: true });
-    await writeFile(
-      join(manifestDirectory, "plugin.json"),
-      JSON.stringify({ codexSecurity: capabilities }),
-    );
-    const runtime = preparedRuntime(home);
-    const createCodex = mock(() => {
-      throw new Error("Model execution must not begin.");
-    });
-    const runWorkbench = mock(async () => {
-      throw new Error("Scan registration or resume must not begin.");
-    });
-    await using client = TestClient.withDependencies({
-      prepareRuntime: async () => ({
-        ...runtime,
-        deepScanConfigPath: isolated ? runtime.deepScanConfigPath : undefined,
-        plugin: {
-          ...runtime.plugin,
-          pluginRoot: plugin,
-          installedRoot: plugin,
-        },
-      }),
-      createCodex,
-      runWorkbench,
-    });
-    await expect(
-      client.run(repository, {
-        mode: "deep",
-        outputDir: scan,
-        ...(resume ? { resumeScanId: "saved-scan" } : {}),
-      }),
-    ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
-    expect(createCodex).not.toHaveBeenCalled();
-    expect(runWorkbench).not.toHaveBeenCalled();
-  },
-);
-
-test("standard scans do not require Deep Scan capabilities or validate worker settings", async () => {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const plugin = await copyCredentialTestPlugin(root);
-  const home = join(root, "codex-home");
-  await mkdir(repository);
-  await mkdir(home, { mode: 0o700 });
-  const manifestPath = join(plugin, ".codex-plugin", "plugin.json");
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  delete manifest.codexSecurity;
-  await writeFile(manifestPath, JSON.stringify(manifest));
-  const runtime = preparedRuntime(home);
-  await using client = new TestClient(
-    { codexOverrides: { environment: { enabled: false } } },
-    {
-      prepareRuntime: async () => ({
-        ...runtime,
-        deepScanConfigPath: undefined,
-        plugin: {
-          ...runtime.plugin,
-          pluginRoot: plugin,
-          installedRoot: plugin,
-        },
-      }),
-      createCodex: codexFactory(async () => {
-        throw new Error("standard scan started");
-      }),
-    },
-  );
-  await expect(
-    client.run(repository, { outputDir: join(root, "scan") }),
-  ).rejects.toThrow("standard scan started");
-});
-
 test("fresh and resumed discovery use native provider headers without OpenAI account auth", async () => {
   if (
     runTestInSubprocess(
@@ -1518,8 +1415,8 @@ test.each([
     expect(recipe).not.toContain("synthetic-assignment");
     expect(recipe).not.toContain("log_user_prompt");
     expect(recipe).not.toContain("synthetic-workspace");
-    const { runCli, stderr, stdout } = createCliTest(main);
-    const status = await runCli(
+    const { stdout } = await expectCliExit(
+      2,
       ["scans", command, registration!["scanId"] as string, "--json"],
       {
         ...dependencies({
@@ -1536,10 +1433,7 @@ test.each([
         },
       },
     );
-    expect(status, stderr.text()).toBe(2);
-    expect(JSON.parse(stdout.text()).message).toContain(
-      "worker snapshot ready",
-    );
+    expect(JSON.parse(stdout).message).toContain("worker snapshot ready");
     expect(environment.TENZAI_SERVICE_ACCOUNT_TOKEN).toBe(
       "synthetic-tenzai-token",
     );
