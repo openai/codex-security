@@ -8,6 +8,8 @@ Pass project, file and graph node names exactly as they appear in the checkout. 
 
 File and directory lists have no count cutoff. Collection does not cap the total number of files, calls, scopes, evidence items, or expansions. Native scan output, cancellation, requested time or hop budgets, and graph retention limits can leave coverage incomplete; a large file count alone cannot.
 
+A session binds its reads to the original checkout. If the checkout or search directory is replaced during discovery, start a new session. An incomplete filename list leaves coverage incomplete even when some files matched.
+
 The host graph and candidate registry receive the full collected results before the model's view is limited to pages of 128 items and 32 KiB.
 Paging does not discard candidates or mark completed collection incomplete.
 
