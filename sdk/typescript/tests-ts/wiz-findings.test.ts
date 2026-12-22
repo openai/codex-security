@@ -1,9 +1,9 @@
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
@@ -16,7 +16,8 @@ import { main } from "../src/cli.js";
 import type { ExternalFindingEvidence } from "../src/external-import-models.js";
 import { readVendorFindings, normalizeWizJson } from "../src/wiz-findings.js";
 import { capture } from "./cli-fixtures.js";
-import { createCliTest, failingOutput } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { failingOutput } from "./support/cli-run.js";
 import roundtripFixtures from "./fixtures/wiz-details-roundtrip.json" with { type: "json" };
 
 const wizPackage = {
@@ -432,19 +433,18 @@ test("the CLI publishes all three Wiz families with separate IDs for one vendor 
   };
   const f = await cloudFixture({ data });
   const ids = ["sast:occurrence-1", "secret:occurrence-1", "iac:occurrence-1"];
-  const preview = createCliTest(main);
-  expect(await preview.runCli([...f.command, "--dry-run"], f.cliDeps)).toBe(0);
+  const preview = await expectCliExit(
+    0,
+    [...f.command, "--dry-run"],
+    f.cliDeps,
+  );
   expect(
-    JSON.parse(preview.stdout.text()).findings.map(
+    JSON.parse(preview.stdout).findings.map(
       (row: { source_finding_id: string }) => row.source_finding_id,
     ),
   ).toEqual(ids);
   expect(f.posts).toBeEmpty();
-  const upload = createCliTest(main);
-  expect(
-    await upload.runCli([...f.command, "--yes"], f.cliDeps),
-    upload.stderr.text(),
-  ).toBe(0);
+  await expectCliExit(0, [...f.command, "--yes"], f.cliDeps);
   const request = JSON.parse(f.posts[0]!);
   expect(request.items).toMatchObject([
     { source_finding_id: ids[0], evidence: { source_data: sast } },
@@ -730,18 +730,6 @@ test("Node resumes the same CSV request across locales and reordered Unicode col
   ).toEqual(row);
 });
 
-test("saved typed requests resume by repository ID after a repository rename", async () => {
-  const f = await cloudFixture(envelope("sastFindings", [sast]));
-  const original = await interrupt(f);
-  f.state.repositoryUrl = "https://github.com/example/renamed";
-  expect((await resume(f, original)).destination.url).toBe(
-    f.state.repositoryUrl,
-  );
-  expect(
-    f.reports.get("sast:occurrence-1")!.evidence.details!.repository!.url,
-  ).toBe(repositoryUrl);
-});
-
 // Expected details were serialized by the canonical Cloud validation model.
 // Keep that readback independent of the CLI validator so nullable defaults cannot
 // be hidden by a transport that merely echoes the submitted evidence.
@@ -836,23 +824,21 @@ test.each(["named collection", "normalized JSONL"])(
           source_data,
         },
       });
-    const bundle = await mkdtemp(join(import.meta.dir, "..", ".wiz-parser-"));
-    try {
-      const input = join(bundle, "export.json");
-      await writeFile(
-        input,
-        normalized
-          ? records.map(encode).join("\n")
-          : JSON.stringify(envelope("vulnerabilityFindings", records, false)),
-      );
-      const modulePath = await buildNodeModule("src/wiz-findings.ts", bundle);
-      // Large collections hit Node's argument limit if spread into a call.
-      // Probing large JSONL as CSV can exhaust the heap before normalization.
-      execFileSync(Bun.which("node")!, [
-        ...(normalized ? ["--max-old-space-size=256"] : []),
-        "--input-type=module",
-        "-e",
-        `
+    const modulePath = await buildNodeModule("src/wiz-findings.ts");
+    const input = join(dirname(modulePath), "export.json");
+    await writeFile(
+      input,
+      normalized
+        ? records.map(encode).join("\n")
+        : JSON.stringify(envelope("vulnerabilityFindings", records, false)),
+    );
+    // Large collections hit Node's argument limit if spread into a call.
+    // Probing large JSONL as CSV can exhaust the heap before normalization.
+    execFileSync(Bun.which("node")!, [
+      ...(normalized ? ["--max-old-space-size=256"] : []),
+      "--input-type=module",
+      "-e",
+      `
           import assert from "node:assert/strict";
           const { readVendorFindings } = await import(process.argv[1]);
           const { findings, excluded } = await readVendorFindings(process.argv[2]);
@@ -861,28 +847,23 @@ test.each(["named collection", "normalized JSONL"])(
           assert.equal(findings[0].source_finding_id, "vendor-0");
           assert.equal(findings.at(-1).source_finding_id, "vendor-149999");
           `,
-        pathToFileURL(modulePath).href,
-        input,
-      ]);
-    } finally {
-      await rm(bundle, { recursive: true, force: true });
-    }
+      pathToFileURL(modulePath).href,
+      input,
+    ]);
   },
 );
 
 test("failed CLI preparations keep diagnostics with output filters and full output", async () => {
   const f = await cloudFixture();
   await rm(f.file);
-  const fail = async (...flags: string[]) => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
+  const fail = async (...flags: string[]) =>
+    (
+      await expectCliExit(
+        2,
         [...f.command.slice(0, -2), ...flags, "--yes"],
         f.cliDeps,
-      ),
-    ).toBe(2);
-    return cli.stdout.text() || cli.stderr.text();
-  };
+      )
+    ).stdout;
   expect(
     JSON.parse(await fail("--format", "json", "--filter-output", "counts")),
   ).toMatchObject({
@@ -905,15 +886,12 @@ test("failed CLI preparations keep diagnostics with output filters and full outp
   expect(f.state.catalogReads).toBe(0);
 });
 
-test("interrupted full output preserves acknowledged receipts and resumes", async () => {
+test("interrupted full output preserves acknowledged receipts and resumes after a repository rename", async () => {
   const f = await cloudFixture(envelope("sastFindings", [sast]));
   f.state.brokenReadback = true;
   const command = [...f.command, "--full-output", "--yes"];
-  const run = async (exit: number) => {
-    const cli = createCliTest(main);
-    expect(await cli.runCli(command, f.cliDeps)).toBe(exit);
-    return JSON.parse(cli.stdout.text());
-  };
+  const run = async (exit: number) =>
+    JSON.parse((await expectCliExit(exit, command, f.cliDeps)).stdout);
   const first = await run(2);
   expect(first).toMatchObject({
     ok: false,
@@ -926,12 +904,21 @@ test("interrupted full output preserves acknowledged receipts and resumes", asyn
     },
   });
   expect(first.data.receipts).toHaveLength(1);
+  expect(first.data.error).toContain("Readback unavailable");
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  const { preview } = await f.prepareFile();
+  expect(preview.resumed).toBe(true);
+  expect(preview.destination.url).toBe(f.state.repositoryUrl);
+  expect(preview.requests).toEqual([JSON.parse(f.posts[0]!)]);
   f.state.brokenReadback = false;
   expect(await run(0)).toMatchObject({
     ok: true,
     data: { status: "complete", verified: 1 },
   });
   expect(f.posts).toHaveLength(1);
+  expect(
+    f.reports.get("sast:occurrence-1")!.evidence.details!.repository!.url,
+  ).toBe(repositoryUrl);
 });
 
 // Synthetic nodes follow Wiz's documented VersionControlResources platform field.

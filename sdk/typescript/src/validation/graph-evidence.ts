@@ -196,12 +196,10 @@ export function createDependencyGraphEvidenceTools(
   getRecord?: (id: string) => DependencyEvidenceRecord | undefined,
   signal?: AbortSignal,
 ) {
-  const tools = graph.tools
-    .filter((tool) => tool.name !== resolveServices)
-    .map((tool) => ({
-      ...tool,
-      run: (input: unknown) => graph.call(tool.name, input, signal),
-    }));
+  const tools = graph.tools.map((tool) => ({
+    ...tool,
+    run: (input: unknown) => graph.call(tool.name, input, signal),
+  }));
   function serviceSearch(response: Record<string, unknown>): SearchSummary {
     const result = asRecord(response["service_resolution"]);
     return {

@@ -66,7 +66,7 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import {
   buildNodeModule,
@@ -76,8 +76,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("component-scan-");
+const temporaryDirectory = useTestDirectory(afterEach, "component-scan-");
 const components: ComponentPlan["components"] = [
   { name: "API", paths: ["apps/api"] },
   { name: "Web", paths: ["apps/web"] },
@@ -85,8 +84,6 @@ const components: ComponentPlan["components"] = [
 ];
 const noMatches: ScanComparisonResult = { matches: [], uncertain: [] };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
-
-afterEach(cleanup);
 
 const repositoryFiles = [
   "package.json",

@@ -479,19 +479,31 @@ test("reviews carry each occurrence's historical revision", async () => {
 
 test("dedupe can resume by uppercase prefix without another review or group write", async () => {
   const f = await pair();
-  const options = { embedding: f.embedding, workflowId: "saved-scan" };
-  const dependencies = {
-    environment: f.environment,
-    reviewer: f.reviewer,
-    fetch: rejecting("Unexpected HTTP request"),
-  };
-  const first = await deduplicateScanInternal(f.first, options, dependencies);
+  const alias = join(f.root, "alias");
+  const marker =
+    process.platform === "win32"
+      ? undefined
+      : await probe(join(f.repository, "node"), nodeCommand().command);
+  if (marker) await symlink(f.repository, alias, "dir");
+  const dedupe = (id: string, directory: string) =>
+    deduplicateScanInternal(
+      id,
+      { embedding: f.embedding, workflowId: "saved-scan" },
+      {
+        environment: marker
+          ? {
+              ...f.environment,
+              PATH: directory + delimiter + f.environment.PATH,
+            }
+          : f.environment,
+        reviewer: f.reviewer,
+        fetch: rejecting("Unexpected HTTP request"),
+      },
+    );
+  const first = await dedupe(f.first, f.repository);
   expect(first.duplicateGroups).toHaveLength(1);
-  const again = await deduplicateScanInternal(
-    f.first.slice(0, 8).toUpperCase(),
-    options,
-    dependencies,
-  );
+  const again = await dedupe(f.first.slice(0, 8).toUpperCase(), alias);
+  if (marker) expect(existsSync(marker)).toBe(false);
   expect(again.duplicateGroups).toEqual(first.duplicateGroups);
   expect(f.embed).toHaveBeenCalledTimes(1);
   expect(f.reviewer.reviewPair).toHaveBeenCalledTimes(1);
@@ -509,35 +521,6 @@ test("dedupe can resume by uppercase prefix without another review or group writ
     "scan not found",
   );
 });
-
-posix(
-  "fresh and resumed dedupe exclude the saved repository and its aliases from tool discovery",
-  async () => {
-    const f = await pair();
-    const marker = await probe(join(f.repository, "node"));
-    const alias = join(f.root, "alias");
-    await symlink(f.repository, alias, "dir");
-    const workflowId = "bootstrap-workflow";
-    const dedupe = (overrides: NodeJS.ProcessEnv) =>
-      deduplicateScanInternal(
-        f.first,
-        { workflowId, embedding: f.embedding },
-        {
-          environment: { ...f.environment, ...overrides },
-          reviewer: f.reviewer,
-        },
-      );
-    const completed = await dedupe({
-      PATH: f.repository + delimiter + f.environment.PATH,
-    });
-    expect(completed.duplicateGroups).toHaveLength(1);
-    const resumed = await dedupe({
-      PATH: alias + delimiter + f.environment.PATH,
-    });
-    expect(resumed.duplicateGroups).toEqual(completed.duplicateGroups);
-    expect(existsSync(marker)).toBe(false);
-  },
-);
 
 posix(
   "native helpers protect the saved checkout across replacement, and refuse discovery after losing its boundary",
@@ -565,46 +548,6 @@ posix(
     expect(existsSync(marker)).toBe(false);
   },
 );
-
-const nativeCaller =
-  "native helpers protect a different caller and its enclosing checkout";
-posix(nativeCaller, async () => {
-  const input = process.env["CODEX_SECURITY_NATIVE_CALLER_FIXTURE"];
-  if (input !== undefined) {
-    const { environment, repository, finding } = JSON.parse(input);
-    const local = new LocalDeduplication(
-      environment,
-      { allRepositories: true },
-      repository,
-    );
-    await local.potentialDuplicates(finding);
-    return;
-  }
-  const f = await pair();
-  const seeded = await deduplicateScanInternal(
-    f.first,
-    { embedding: f.embedding },
-    { environment: f.environment, reviewer: f.reviewer },
-  );
-  const caller = join(f.root, "caller");
-  const nested = join(caller, "nested");
-  await mkdir(nested, { recursive: true });
-  const marker = await probe(join(caller, "node"));
-  const fixture = {
-    CODEX_SECURITY_NATIVE_CALLER_FIXTURE: JSON.stringify({
-      environment: {
-        ...f.environment,
-        PATH: caller + delimiter + f.environment.PATH,
-      },
-      repository: f.repository,
-      finding: seeded.duplicateGroups[0]![0]!,
-    }),
-  };
-  runTestInSubprocess(import.meta.path, nativeCaller, fixture, caller);
-  await mkdir(join(caller, ".git"));
-  runTestInSubprocess(import.meta.path, nativeCaller, fixture, nested);
-  expect(existsSync(marker)).toBe(false);
-});
 
 test("history that excludes the host Git requires an explicit scan, including a lost group acknowledgement", async () => {
   const f = await pair(true);
@@ -855,20 +798,23 @@ const nodeCaller =
 posix(nodeCaller, async () => {
   const input = process.env["CODEX_SECURITY_NODE_CALLER_FIXTURE"];
   if (input !== undefined) {
-    const { environment, repository, scanId } = JSON.parse(input);
-    const options = {
+    const { environment, repository, finding } = JSON.parse(input);
+    const local = new LocalDeduplication(
       environment,
-      protectedRoot: repository,
-      pluginRoot: PLUGIN_ROOT,
-    };
-    const command = ["get-scan", "--scan-id", scanId];
-    expect((await runWorkbench(options, command))["scan"]).toMatchObject({
-      scanId,
-    });
+      { allRepositories: true },
+      repository,
+    );
+    const neighbors = await local.potentialDuplicates(finding);
+    expect(neighbors.finding.findingId).toBe(finding);
     return;
   }
-  const f = await workspace();
-  const scanId = (await f.register(f.repository))[0]!.scanId;
+  const f = await pair();
+  const seeded = await deduplicateScanInternal(
+    f.first,
+    { embedding: f.embedding },
+    { environment: f.environment, reviewer: f.reviewer },
+  );
+  const scanId = f.first;
   const caller = join(f.root, "caller");
   const nested = join(caller, "bin");
   const linked = join(f.root, "linked");
@@ -876,10 +822,11 @@ posix(nodeCaller, async () => {
   await mkdir(nested, { recursive: true });
   await mkdir(linked);
   await mkdir(trusted);
-  await symlink(nodeCommand().command, join(trusted, "node"));
+  const node = nodeCommand().command;
+  await symlink(node, join(trusted, "node"));
   const markers = [
-    await probe(join(caller, "node")),
-    await probe(join(nested, "node")),
+    await probe(join(caller, "node"), node),
+    await probe(join(nested, "node"), node),
   ];
   await symlink(join(nested, "node"), join(linked, "node"));
   const environment = {
@@ -891,22 +838,16 @@ posix(nodeCaller, async () => {
   // The bootstrap receives a caller independently of the process cwd.
   const workbench = await f.workbench(scanId, caller, environment);
   expect((await workbench(command))["scan"]).toMatchObject({ scanId });
-  const check = (cwd: string, environment: NodeJS.ProcessEnv) =>
-    runTestInSubprocess(
-      import.meta.path,
-      nodeCaller,
-      {
-        CODEX_SECURITY_NODE_CALLER_FIXTURE: JSON.stringify({
-          environment,
-          repository: f.repository,
-          scanId,
-        }),
-      },
-      cwd,
-    );
-  check(caller, environment);
+  const fixture = {
+    CODEX_SECURITY_NODE_CALLER_FIXTURE: JSON.stringify({
+      environment,
+      repository: f.repository,
+      finding: seeded.duplicateGroups[0]![0]!,
+    }),
+  };
+  runTestInSubprocess(import.meta.path, nodeCaller, fixture, caller);
   await mkdir(join(caller, ".git"));
-  check(nested, environment);
+  runTestInSubprocess(import.meta.path, nodeCaller, fixture, nested);
   for (const marker of markers) expect(existsSync(marker)).toBe(false);
 });
 

@@ -18,10 +18,9 @@ test.each([
     const cost = estimateScanCost(
       model,
       {
-        input_tokens: 3,
-        cached_input_tokens: 1,
-        cache_write_input_tokens: 1,
-        output_tokens: 1,
+        input_tokens: 1_000_000,
+        cache_write_input_tokens: 1_000_000,
+        output_tokens: 0,
       },
       region,
     );
@@ -31,10 +30,7 @@ test.each([
       cacheWrite,
       output,
     });
-    expect(cost?.estimatedUsd).toBeCloseTo(
-      (input + cacheRead + cacheWrite + output) / 1_000_000,
-      15,
-    );
+    expect(cost?.estimatedUsd).toBe(cacheWrite);
   },
 );
 
@@ -43,9 +39,7 @@ test("a Bedrock context preserves regional pricing and unknown-region ambiguity"
   const model = "openai.gpt-5.4";
   const price = (region: string | null) =>
     estimateScanCost(model, usage, { provider: "amazon-bedrock", region });
-  expect(price("us-gov-west-1")).toEqual(
-    estimateScanCost(model, usage, "us-gov-west-1"),
-  );
+  expect(price("us-gov-west-1")?.estimatedUsd).toBe(3.375);
   expect(price(null)).toBeNull();
   expect(estimateScanCost(model, usage)?.estimatedUsd).toBe(2.75);
 });

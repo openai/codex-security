@@ -7,6 +7,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -213,7 +214,7 @@ export async function appliedDigest(
     );
 
   const temporary = await mkdtemp(
-    join(tmpdir(), "codex-security-remediation-"),
+    join(await realpath(tmpdir()), "codex-security-remediation-"),
   );
   try {
     const replay = async (lf: boolean) => {

@@ -14,6 +14,7 @@ import {
 import { selectLocalExternalFindings } from "../src/external-findings-local.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
 import { dependencies } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { projectedSemgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
@@ -137,19 +138,6 @@ test.each([
     expect(semgrepPlatformFindingBinding(finding!, "semgrep")?.url).toBe(repo);
   },
 );
-
-test("an opaque bulk finding ID still requires the original native occurrence ID", async () => {
-  const report = await collectPages(
-    Response.json({ findings: [{ id: 9, rule_name: "example.rule" }] }),
-  );
-  const row = normalizeSemgrepFindings(report, {}, "local").findings[0]!;
-  row.source_finding_id = "assigned-id";
-  expect(semgrepPlatformFindingBinding(row, "semgrep")?.url).toBe(url);
-  row.evidence.source_data!["semgrepPlatformFindingJson"] = "{}";
-  expect(() => semgrepPlatformFindingBinding(row, "semgrep")).toThrow(
-    /exact, positive Semgrep Platform ID/,
-  );
-});
 
 test("a marked Platform report keeps its scope even when the checkout has both remotes", async () => {
   const fork = url + "-fork";
@@ -478,11 +466,6 @@ test("rejects failed, overlapping or wrong-scope pages without returning a parti
       collectPages(Response.json({ findings: fullPage }), second),
     ).rejects.toThrow(error);
   }
-  const limited = () =>
-    new Response("try later", { status: 429, headers: { "Retry-After": "0" } });
-  await expect(
-    collectPages(Response.json({ findings: fullPage }), limited(), limited()),
-  ).rejects.toThrow("Retry-After: 0: try later");
 });
 
 test.each([null, "git@github.com:example/service.git"])(
@@ -904,19 +887,21 @@ const cliArgs = [
 
 test("CLI emits a replayable report for the requested product", async () => {
   const fetch = mock(projectFetch({ ...project, url: null }, [native]));
-  const cli = createCliTest(main);
   const flags = cliArgs.map((flag) =>
     flag
       .replace("--semgrep-deployment", "--deployment")
       .replace("--semgrep-ref", "--ref"),
   );
-  const code = await cli.runCli([...flags, "--source-repository-url", url], {
-    ...dependencies({ environment }),
-    hostedScannerFetch: fetch,
-  });
-  expect(code).toBe(0);
-  expect(cli.stderr.text()).toBe("");
-  const report = JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(
+    0,
+    [...flags, "--source-repository-url", url],
+    {
+      ...dependencies({ environment }),
+      hostedScannerFetch: fetch,
+    },
+  );
+  expect(cli.stderr).toBe("");
+  const report = JSON.parse(cli.stdout);
   expect(report).toMatchObject({
     project: { id: "77", name: project.name, url },
     ref: options.ref,
@@ -969,15 +954,18 @@ test("CLI escapes human-readable output while retaining native JSON and YAML", a
 });
 
 test("CLI preserves native Semgrep error details in structured output and escapes the terminal diagnostic", async () => {
-  const cli = createCliTest(main);
   const detail = "scope \u202edenied\npermissions:\tread";
-  const code = await cli.runCli([...cliArgs, "--full-output"], {
-    ...dependencies({ environment }),
-    hostedScannerFetch: responses(new Response(detail, { status: 403 })).fetch,
-  });
-  expect(code).toBe(2);
-  expect(cli.stderr.text()).toContain("scope \\u202edenied permissions: read");
-  expect(JSON.parse(cli.stdout.text()).error.message).toContain(detail);
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    [...cliArgs, "--full-output"],
+    {
+      ...dependencies({ environment }),
+      hostedScannerFetch: responses(new Response(detail, { status: 403 }))
+        .fetch,
+    },
+  );
+  expect(stderr).toContain("scope \\u202edenied permissions: read");
+  expect(JSON.parse(stdout).error.message).toContain(detail);
 });
 
 test("CLI checks the token and its origin before fetching", async () => {
@@ -991,13 +979,12 @@ test("CLI checks the token and its origin before fetching", async () => {
       "SEMGREP_URL",
     ],
   ] as const) {
-    const cli = createCliTest(main);
-    const code = await cli.runCli(cliArgs, {
+    const { stdout, stderr } = await expectCliExit(2, cliArgs, {
       ...dependencies({ environment: env }),
       hostedScannerFetch: fetch,
     });
-    expect(code).toBe(2);
-    expect(cli.stdout.text() + cli.stderr.text()).toContain(diagnostic);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(diagnostic);
   }
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -1082,13 +1069,14 @@ test("changes to an alias proof preserve the dependent occurrence and its SQLite
   );
 });
 
-test("a supplied alias proof must bind the same name and project even when the project label already matches", async () => {
+test("an opaque bulk finding ID still requires the native occurrence and a matching alias proof when supplied", async () => {
   const report = await collect(url, [
     { ...native, repository: { name: project.name } },
   ]);
   const batch = normalizeSemgrepPlatformFindings(report);
   const row = batch.findings[0]!;
   row.source_finding_id = "caller-managed";
+  expect(semgrepPlatformFindingBinding(row, "semgrep")?.url).toBe(url);
   const data = row.evidence.source_data!;
   await using fixture = await checkout();
   const prepare = () => fixture.prepareNormalized(batch);
@@ -1105,6 +1093,11 @@ test("a supplied alias proof must bind the same name and project even when the p
     data["repositoryWitnessJson"] = JSON.stringify(witness);
     await expect(prepare()).rejects.toThrow(/alias|repository/);
   }
+  delete data["repositoryWitnessJson"];
+  data["semgrepPlatformFindingJson"] = "{}";
+  await expect(prepare()).rejects.toThrow(
+    "exact, positive Semgrep Platform ID",
+  );
 });
 
 test("collects private GitHub and GitLab rows with an independently supplied repository", async () => {

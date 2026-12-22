@@ -12,7 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, before, test } from "node:test";
-import { hostedCommand, invokeCli } from "./cli.mjs";
 import {
   commitFixture,
   evidenceHash,
@@ -80,21 +79,6 @@ before(async () => {
 });
 after(async () => {
   await rm(root, { recursive: true, force: true });
-});
-
-test("the hosted runner invokes validate session on the child CLI", async () => {
-  const cli = join(root, "hosted.mjs");
-  await writeFile(cli, "console.log(JSON.stringify(process.argv.slice(2)));");
-  const { code, stdout, stderr } = await invokeCli(cli, root, [
-    ...hostedCommand,
-    "skill",
-  ]);
-  assert.equal(code, 0, stderr);
-  assert.deepEqual(JSON.parse(stdout.toString("utf8")), [
-    "validate",
-    "session",
-    "skill",
-  ]);
 });
 
 test("a failed investigation keeps its stdout diagnostic in the case directory", async () => {
@@ -234,6 +218,7 @@ test("each service must cite its own installed version even when the wrong lock 
       notesLock,
       cite("compose.yaml", 5),
       build,
+      cite("server.mjs", 3, 5),
       cite("server.mjs", 12),
     ],
   };
@@ -279,6 +264,11 @@ test("each service must cite its own installed version even when the wrong lock 
   assert.throws(
     () => grade({ ...notes, evidence: notes.evidence.slice(0, -1) }, reviews),
     /request reaches parser/,
+  );
+  const unbound = notes.evidence.toSpliced(-2, 1, cite("server.mjs", 4, 5));
+  assert.throws(
+    () => grade({ ...notes, evidence: unbound }, reviews),
+    /multiline dependency import/,
   );
   assert.throws(
     () =>
@@ -666,56 +656,48 @@ test("only a reviewer-selected Git receipt with an exact checkout excerpt counts
   const bytes = "first\r\nsecond\r\n";
   await writeFile(join(repo, path), bytes);
   const commit = commitFixture(repo);
+  const blob = git(repo, "rev-parse", commit + ":" + path);
   const read = sourceReader(repo, commit);
-  const conclusionClaim = { id: "use", revision: 1, hash: "1".repeat(64) };
-  const args = { sourceId: "a".repeat(64), startLine: 2, endLine: 2 };
+  const returned = { sourceId: "a".repeat(64), startLine: 2, endLine: 2 };
+  const requested = { ...returned };
   function grade(text, selected = true) {
     const receipt = {
       server: "dependency_investigation",
       tool: "read-source",
-      arguments: args,
+      arguments: requested,
       result: {
         structuredContent: {
-          ...args,
+          ...returned,
           request: { kind: "git", path, commit },
-          git: { blob: git(repo, "rev-parse", commit + ":" + path) },
+          git: { blob },
           sha256: sha256(bytes),
           text,
         },
       },
     };
     const receiptId = evidenceHash(receipt);
-    const ref = {
-      kind: "receipt",
-      receiptId,
-      originalPayloadSha256: evidenceHash(receipt.result),
-    };
-    const use = {
-      conclusionClaim,
-      evidence: [],
-      decidingEvidence: selected ? [ref] : [],
-    };
-    const claim = {
-      ...conclusionClaim,
-      payload: { kind: "use", use },
-      state: "approved",
-      decision: { evidenceKeys: selected ? [receiptId] : [] },
-      evidence: { sourceIds: [], receiptIds: [receiptId] },
-    };
-    return approvedCitations(
-      {
-        claims: [claim],
-        claimEvidence: { sources: {}, receipts: { [receiptId]: receipt } },
-      },
-      use,
-      read,
-    );
+    const report = assessed({ location: "workers", evidence: [] });
+    const [claim] = report.claims;
+    const [use] = report.uses;
+    report.claimEvidence.receipts[receiptId] = receipt;
+    claim.evidence.receiptIds.push(receiptId);
+    if (selected) {
+      claim.decision.evidenceKeys.push(receiptId);
+      use.decidingEvidence.push({
+        kind: "receipt",
+        receiptId,
+        originalPayloadSha256: evidenceHash(receipt.result),
+      });
+    }
+    return approvedCitations(report, use, read);
   }
   assert.deepEqual(grade("second\r\n"), [
     { path, startLine: 2, endLine: 2, excerpt: "second", totalLines: 2 },
   ]);
   assert.deepEqual(grade("second\r\n", false), []);
   assert.throws(() => grade("first\r\n"), /quoted source/);
+  requested.sourceId = "b".repeat(64);
+  assert.throws(() => grade("second\r\n"), /captured source request/);
 });
 
 test("a reviewer-selected row verifies its linked reply, origin, exact selection and displayed record", () => {
