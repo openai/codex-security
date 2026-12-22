@@ -700,6 +700,7 @@ export class DeepScanCoordinator {
         );
         this.failurePersisted ||= this.state.status === "failed";
       } catch (observeError) {
+        if (this.observationAbortController.signal.aborted) return true;
         this.logFailure(
           "coordinator_replacement_observation_failed",
           observeError,
