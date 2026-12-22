@@ -2717,7 +2717,6 @@ async function testMalformedCommandEventsRemainRetryable() {
 
 async function testMissingParentSandboxFailsBeforeWorkerLaunch() {
   await withWorkerFixture(async (fixture, prompt, output) => {
-    await writeFile(prompt, "synthetic worker");
     await assert.rejects(
       new CodexSdkWorkerExecutor().run(workerRequest(prompt, output)),
       {

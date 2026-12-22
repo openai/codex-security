@@ -179,9 +179,15 @@ test(
     await rm(join(reducer.artifactDir, "canonical"), { recursive: true });
     assert.equal(adopted.run.coordinatorGeneration, 3);
     assert.equal(adopted.run.dispatchedCount, 0);
-    assert.partialDeepStrictEqual(adopted.run.workers, [
-      { id: worker.id, status: "canceled" },
-    ]);
+    function assertCanceled(
+      workers: typeof adopted.run.workers,
+      ...ids: string[]
+    ) {
+      assert.equal(workers.length, ids.length);
+      for (const id of ids)
+        assert.partialDeepStrictEqual(workers, [{ id, status: "canceled" }]);
+    }
+    assertCanceled(adopted.run.workers, worker.id, reducer.id);
     const current = await createWorkerFixture(run, "new", "discovery");
     await store.updateWorker({ ...current, status: "running" });
     const request = {
@@ -208,11 +214,7 @@ test(
     assert.equal(stopped.status, "interrupted");
     const repeat = await fixture.command("fail-deep-scan", request);
     assert.deepEqual(repeat, failed);
-    assert.equal(stopped.workers.length, 3);
-    for (const { id } of [worker, reducer, current])
-      assert.partialDeepStrictEqual(stopped.workers, [
-        { id, status: "canceled" },
-      ]);
+    assertCanceled(stopped.workers, worker.id, reducer.id, current.id);
     await assert.rejects(
       store.fail(scanId, "another cause", "interrupted"),
       /immutable/,
