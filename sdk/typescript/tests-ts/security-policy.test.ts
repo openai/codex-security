@@ -1004,18 +1004,14 @@ test("preview rechecks target and inherited policies after computing the diff", 
   await mkdir(component);
   const draft = await f.generate({ path: "component" });
   const compute = policyDiff.securityPolicyUnifiedDiff;
-  const preview = spyOn(policyDiff, "securityPolicyUnifiedDiff");
-  try {
-    for (const directory of [component, f.repository]) {
-      preview.mockImplementationOnce(async (...args) => {
-        await policy(directory, "concurrent");
-        return compute(...args);
-      });
-      await expect(securityPolicyDiff(draft)).rejects.toThrow(changed);
-      await rm(guidance(directory));
-    }
-  } finally {
-    preview.mockRestore();
+  using preview = spyOn(policyDiff, "securityPolicyUnifiedDiff");
+  for (const directory of [component, f.repository]) {
+    preview.mockImplementationOnce(async (...args) => {
+      await policy(directory, "concurrent");
+      return compute(...args);
+    });
+    await expect(securityPolicyDiff(draft)).rejects.toThrow(changed);
+    await rm(guidance(directory));
   }
 });
 
