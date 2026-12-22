@@ -54,7 +54,7 @@ await Promise.all([
           });
         } else {
           const result = request.params.cursor
-            ? { data: [candidate], nextCursor: null }
+            ? { data: [candidate].flat(), nextCursor: null }
             : { data: [], nextCursor: "next" };
           send({ id: request.id, result });
         }

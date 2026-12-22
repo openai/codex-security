@@ -2,8 +2,12 @@ import { Database } from "bun:sqlite";
 import { DatabaseSync } from "node:sqlite";
 import { createLegacyWorkbench } from "./support/workbench-fixtures.js";
 import { dirname, join } from "node:path";
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { Finding } from "../src/models.js";
+import { z } from "zod";
+import * as runtime from "../src/runtime.js";
+import { wireJson } from "../src/record.js";
+import { LocalDeduplication } from "../src/deduplication/local.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
 import { legacyFindings } from "./plugin-root.js";
@@ -50,6 +54,113 @@ async function fixture() {
   };
   return { environment, store: new SqliteFindingsStore(environment) };
 }
+
+test("command replies must match the request and contain complete findings", async () => {
+  const { store } = await fixture();
+  const id = finding().findingId;
+  using reply = spyOn(runtime, "runWorkbench");
+  const invalid = /Invalid findings database reply/;
+  reply.mockResolvedValueOnce({});
+  await expect(store.initialize()).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ findingIds: ["wrong"] });
+  await expect(store.insert([embedded(1)])).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ groups: [{ groupId: "group" }] });
+  await expect(store.storeDedupeGroups([[id]])).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({
+    groups: [{ groupId: "group", findingIds: ["wrong"], createdAt: "now" }],
+  });
+  await expect(store.listDedupeGroups(id)).rejects.toThrow(invalid);
+  const row = { ...page, total: 1, nextOffset: null };
+  const other = z.json().parse(finding(2));
+  reply.mockResolvedValueOnce({ ...row, findings: [{ findingId: id }] });
+  await expect(store.list(page)).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ ...row, findings: [other], nextOffset: 0 });
+  await expect(store.list(page)).rejects.toThrow(invalid);
+  reply.mockResolvedValueOnce({ finding: other, potentialDuplicates: [] });
+  await expect(store.findPotentialDuplicates(id, all)).rejects.toThrow(
+    /different finding/,
+  );
+});
+
+test("SQLite validates replies against the dispatched IDs and pagination", async () => {
+  const { store } = await fixture();
+  const entry = embedded(1);
+  const id = entry.finding.findingId;
+  const submitted = [entry];
+  const inserted = store.insert(submitted);
+  entry.finding.findingId = "different";
+  submitted.length = 0;
+  expect(await inserted).toEqual([id]);
+
+  const request = { ...page };
+  const listed = store.list(request);
+  request.offset++;
+  request.limit--;
+  expect(await listed).toMatchObject({
+    ...page,
+    findings: [{ findingId: id }],
+  });
+});
+
+function group(groupId: string, ...findingIds: string[]) {
+  return { groupId, findingIds, createdAt: "now" };
+}
+
+test.each([
+  { name: "missing", groups: [] },
+  { name: "unrelated", groups: [group("1", "c", "d")] },
+  { name: "repeated member", groups: [group("1", "a", "b", "a")] },
+  { name: "extra", groups: [group("1", "a", "b"), group("2", "c", "d")] },
+])("rejects $name dedupe group acknowledgments", async ({ groups }) => {
+  const { store } = await fixture();
+  using reply = spyOn(runtime, "runWorkbench");
+  reply.mockResolvedValueOnce({ groups: [...groups] });
+  await expect(store.storeDedupeGroups([["a", "b"]])).rejects.toThrow(
+    /Invalid findings database reply/,
+  );
+});
+
+test("dedupe group acknowledgments preserve group boundaries and the submitted members", async () => {
+  const { store } = await fixture();
+  using reply = spyOn(runtime, "runWorkbench");
+  const first = group("1", "a", "b");
+  const second = group("2", "c", "d");
+  const requested = [
+    ["b", "a", "a"],
+    ["c", "d"],
+    ["a", "b"],
+  ];
+  reply.mockResolvedValueOnce({ groups: [second, first] });
+  const pending = store.storeDedupeGroups(requested);
+  requested[0]!.push("changed");
+  expect(await pending).toEqual([second, first]);
+  for (const groups of [
+    [first, first],
+    [group("1", "a", "c"), group("2", "b", "d")],
+  ]) {
+    reply.mockResolvedValueOnce({ groups });
+    await expect(
+      store.storeDedupeGroups([
+        ["a", "b"],
+        ["c", "d"],
+      ]),
+    ).rejects.toThrow(/Invalid findings database reply/);
+  }
+});
+
+test("direct local dedupe group acknowledgments reject different members", async () => {
+  const { environment } = await fixture();
+  const local = new LocalDeduplication(
+    { ...environment, OPENAI_API_KEY: "synthetic-key" },
+    all,
+    process.cwd(),
+    undefined,
+    async () => ({ groups: [group("1", "c", "d")] }),
+  );
+  await expect(local.storeDedupeGroups([["a", "b"]])).rejects.toThrow(
+    /invalid.*group/i,
+  );
+});
 
 async function seedLegacyFinding(
   environment: NodeJS.ProcessEnv,
@@ -272,7 +383,7 @@ test("migrates existing complete scan findings and invalidates stale embeddings 
 const nonfinite = new TypeError(
   "Stored finding JSON cannot contain non-finite numbers.",
 );
-test("nonfinite vectors and nested numbers invalidate the entire batch before storage", async () => {
+test("nonfinite or lossy numbers invalidate the entire batch before storage", async () => {
   const { store, environment } = await fixture();
   const original = embedded(1);
   await store.insert([original], "repository-a");
@@ -285,11 +396,15 @@ test("nonfinite vectors and nested numbers invalidate the entire batch before st
     embedded(3, [1, NaN]),
     nested(-Infinity),
     nested(new Number(Infinity)),
+    nested(wireJson.rawJSON("1e400")),
   ]) {
     await expect(
       store.insert([embedded(2), invalid], "repository-a"),
     ).rejects.toThrow(nonfinite);
   }
+  await expect(
+    store.insert([embedded(2), nested(wireJson.rawJSON("1.0000000000000001"))]),
+  ).rejects.toThrow(/loses precision/);
   const reopened = new SqliteFindingsStore(environment);
   expect((await reopened.list(page)).findings).toEqual([original.finding]);
   using db = new Database(databaseFile(environment));
@@ -303,6 +418,9 @@ test("serializes getters and toJSON once and preserves their emitted values in S
   const { store, environment } = await fixture();
   const entry = embedded(1);
   const events: string[] = [];
+  const id = entry.finding.findingId;
+  const readId = mock(() => id);
+  Object.defineProperty(entry.finding, "findingId", { get: readId });
   const convertedNumber = new Number(Infinity);
   convertedNumber.valueOf = () => {
     events.push("number valueOf");
@@ -347,7 +465,8 @@ test("serializes getters and toJSON once and preserves their emitted values in S
       },
     },
   };
-  await store.insert([entry], "repository-a");
+  expect(await store.insert([entry], "repository-a")).toEqual([id]);
+  expect(readId).toHaveBeenCalledTimes(1);
   expect(events).toEqual([
     "getter",
     "toJSON",

@@ -1,5 +1,5 @@
 import { isSafeNonNegativeInteger } from "./value.js";
-import { type JsonObject } from "./config.js";
+import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -26,9 +26,9 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { type ScanActivity } from "./scan-activity.js";
+import type { ScanActivity } from "./scan-activity.js";
 import { isScanArtifactDirectory } from "./scan-sessions.js";
-import { type ScanProgress } from "./worker-progress.js";
+import type { ScanProgress } from "./worker-progress.js";
 import {
   type MarkerPosition,
   type ProgressItem,
@@ -62,9 +62,9 @@ import {
   progressItemKey,
   progressItemKeys,
 } from "./session-usage.js";
-export {
-  type ScanAccountRateLimitWindow,
-  type ScanAccountRateLimit,
+export type {
+  ScanAccountRateLimitWindow,
+  ScanAccountRateLimit,
 } from "./session-usage.js";
 
 export {
@@ -459,6 +459,22 @@ export class ScanCostTracker {
           (current !== undefined &&
             compareMarkers(current, this.#parentFrontier) === 0 &&
             progressKey(current.progress) === progressKey(progress))))
+    );
+  }
+
+  /** The session poll may have accepted this report before its live copy. */
+  public matchesCurrentParentProgress(
+    event: Readonly<Record<string, unknown>>,
+  ): boolean {
+    const live = this.#liveParentEvents.get(event);
+    const marker = live?.markers.at(-1);
+    const current = this.#parentProgress;
+    if (!live || !marker || !this.#parentIsEligible(current)) return false;
+    const order = compareSourceOrder(liveProgress(live, marker), current);
+    return (
+      order !== undefined &&
+      order >= 0 &&
+      progressKey(marker.progress) === progressKey(current.progress)
     );
   }
 
