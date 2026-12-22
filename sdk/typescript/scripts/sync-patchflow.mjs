@@ -11,6 +11,7 @@ for (const module of [
   "codex-prompt",
   "deduplication/refusal",
   "finding-prompt",
+  "json-keys",
   "multi-pass/contracts",
   "multi-pass/controller",
   "multi-pass/environment",
