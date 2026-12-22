@@ -44,6 +44,10 @@ test("a saved plan keeps each workload paired in its drawn order and repository 
     pilot: [baseline(b1), candidate(b1)],
     final: [candidate(a1), baseline(a1), baseline(a2), candidate(a2)],
   });
+  assert.deepEqual(planEffortTrial(trial, () => true).pilot, [
+    candidate(b1),
+    baseline(b1),
+  ]);
 });
 
 test("rejects ambiguous pairs, missing conditions and invalid repository splits", () => {
