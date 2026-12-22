@@ -64,6 +64,11 @@ const assessment = {
   evidence: [evidence],
 };
 
+const respondWithAssessment: OnCodex = (_, output) => {
+  output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
+  return 0;
+};
+
 test("checks a scan export in one read-only run and attaches answers to the original occurrences", async () => {
   const { repo, input, report, validate } = await fixture();
   const other = {
@@ -167,10 +172,7 @@ test("validate saves an HTML validation report for first-party findings", async 
   await writeJson(input, [finding]);
   const result = await run(
     ["validate", input, "--format", "html"],
-    (_, output) => {
-      output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-      return 0;
-    },
+    respondWithAssessment,
   );
   expect(result.status, result.stderr).toBe(0);
   const path = result.stdout.trim().split("\n").at(-1)!;
@@ -182,20 +184,16 @@ test("validate saves an HTML validation report for first-party findings", async 
 
 test("the report filter returns assessment text in a committed checkout", async () => {
   const { run } = await fixture();
-  const investigate: OnCodex = (_, output) => {
-    output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-    return 0;
-  };
   const args = ["validate", "Check rendering"];
   const filtered = await run(
     [...args, "--filter-output", "report"],
-    investigate,
+    respondWithAssessment,
   );
   expect(filtered.status, filtered.stderr).toBe(0);
   expect(filtered.stdout).toContain(`\n${assessment.reason}\n`);
   const structured = await run(
     [...args, "--json", "--filter-output", "status"],
-    investigate,
+    respondWithAssessment,
   );
   expect(structured.status, structured.stderr).toBe(0);
   expect(JSON.parse(structured.stdout)).toBe("complete");
@@ -509,6 +507,12 @@ test("validation keeps provider routing in operator configuration", async () => 
     await mkdir(child);
     await symlink(child, nested);
     await reject("-c", `${nested}/../project.json`);
+    const operator = join(repo, "operator");
+    await symlink(home, operator);
+    await reject("-c", "child/../operator/operator.json");
+    await mkdir(join(home, "settings"));
+    await reject("-c", "operator/settings/../operator.json");
+    await unlink(operator);
     const linked = join(home, "linked.json");
     await symlink(config, linked);
     await reject("-c", linked);
@@ -530,21 +534,6 @@ test("validation keeps provider routing in operator configuration", async () => 
   const result = await run([...args, "-c", external], launch, environment);
   expect(result.status, result.stderr).toBe(0);
   expect(launch).toHaveBeenCalledTimes(1);
-});
-
-test("validation treats a blank project configuration variable as unset", async () => {
-  const { run } = await fixture();
-  const investigate = mock<OnCodex>((_, output) => {
-    output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-    return 0;
-  });
-  for (const value of ["", " \t "]) {
-    const result = await run(["validate", "Check rendering"], investigate, {
-      CODEX_SECURITY_PROJECT_CONFIG: value,
-    });
-    expect(result.status, result.stderr).toBe(0);
-  }
-  expect(investigate).toHaveBeenCalledTimes(2);
 });
 
 test("validation leaves ambient provider definitions out of process arguments", async () => {
@@ -585,34 +574,32 @@ test("plain validation uses the standalone assessment before the first commit", 
   expect(launch).toHaveBeenCalledTimes(1);
 });
 
-test("handles one object or a list and skips the model for empty exports", async () => {
-  const { repo, validate } = await fixture();
-  let calls = 0;
-  for (const [data, expected] of [
+test("validates a finding or list and skips empty exports with blank config variables", async () => {
+  const { repo, run } = await fixture();
+  const args = ["validate", "findings.json", "--json"];
+  const investigate = mock(respondWithAssessment);
+  const blankConfig = {
+    CODEX_SECURITY_PROJECT_CONFIG: " \t",
+    codex_security_project_config: "missing.json",
+  };
+  for (const [data, expected, environment] of [
     [finding, 1],
     [[{ description: "Unescaped input" }], 1],
-    [[], 0],
-    [{ findings: [] }, 0],
+    [[], 0, { CODEX_SECURITY_PROJECT_CONFIG: "" }],
+    [{ findings: [] }, 0, blankConfig],
   ] as const) {
     await writeJson(join(repo, "findings.json"), data);
-    const result = await validate("findings.json", (_, output) => {
-      calls++;
-      output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-      return 0;
-    });
+    const result = await run(args, investigate, environment);
     expect(result.status, result.stderr + result.stdout).toBe(0);
     expect(JSON.parse(result.stdout).vulnerabilities).toHaveLength(expected);
     if (!expected) expect(result.stderr).toContain("0 findings");
   }
-  expect(calls).toBe(2);
+  expect(investigate).toHaveBeenCalledTimes(2);
 });
 
 test("hosted commands leave similar and explicitly literal findings alone", async () => {
   const { run } = await fixture();
-  const onCodex = mock<OnCodex>((_, output) => {
-    output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-    return 0;
-  });
+  const onCodex = mock(respondWithAssessment);
   for (const args of [
     ["run"],
     ["sessions"],
