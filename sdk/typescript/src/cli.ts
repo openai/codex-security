@@ -3197,10 +3197,12 @@ function handleDisconnectedResize(error: NodeJS.ErrnoException): void {
 }
 
 /** Run the standalone CLI, which owns the process and its stdio. */
-export async function runCli(): Promise<number> {
+export async function runCli(
+  argv: readonly string[] = process.argv.slice(2),
+): Promise<number> {
   let signInInterrupted = false;
   const exitCode = await main(
-    process.argv.slice(2),
+    argv,
     process.stdout,
     process.stderr,
     DEFAULT_DEPENDENCIES,
@@ -11840,7 +11842,7 @@ async function hasValidationCommit(directory: string): Promise<boolean> {
   return checkout !== null && hasGitHead((args) => gitOutput(checkout, args));
 }
 
-async function hasGitHead(
+export async function hasGitHead(
   run: (args: string[]) => Promise<string>,
 ): Promise<boolean> {
   try {

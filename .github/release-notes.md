@@ -116,6 +116,12 @@
 - verify saved results before reusing them on resume ([#466](https://github.com/openai/codex-security/pull/466))
 - validate scan decisions, saved evidence and reporting inputs ([#4188](https://github.com/openai/codex-security/pull/4188))
 - validate JSON keys in project settings and patch assessments ([#3695](https://github.com/openai/codex-security/pull/3695))
+- preserve keyboard focus and emit valid SVG ([#3701](https://github.com/openai/codex-security/pull/3701))
+- bind dependency tracing to the checkout for the session ([#3795](https://github.com/openai/codex-security/pull/3795))
+- validate input records and stop waiting on disconnected scans ([#3699](https://github.com/openai/codex-security/pull/3699))
+- check hidden paths in the active Git index ([#3704](https://github.com/openai/codex-security/pull/3704))
+- reject working-tree attribution and normalize owner paths ([#3708](https://github.com/openai/codex-security/pull/3708))
+- count resumed and retried work once per attempt ([#3192](https://github.com/openai/codex-security/pull/3192))
 
 </details>
 
