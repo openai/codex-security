@@ -299,13 +299,22 @@ describe("one-shot scan events", () => {
     expect(statuses).toEqual(["granted"]);
   });
 
-  test("isolates failures from both trusted access observers", async () => {
+  test("calls observers without a receiver and isolates their failures", async () => {
     const observerErrors: Array<[ScanObserverName, string]> = [];
+    const collect = collectObserverErrors(observerErrors);
+    const receivers: unknown[] = [];
     await runTacEvents([tacToolCall("not_granted")], {
-      onObserverError: collectObserverErrors(observerErrors),
+      onObserverError(this: unknown, name, error) {
+        receivers.push(this);
+        collect(name, error);
+      },
       onTrustedAccessStatus: throwing("TAC status observer failed"),
-      onWarning: throwing("TAC warning observer failed"),
+      onWarning(this: unknown) {
+        receivers.push(this);
+        throw new Error("TAC warning observer failed");
+      },
     });
+    expect(receivers).toEqual([undefined, undefined, undefined]);
     expect(observerErrors).toHaveLength(2);
     expect(observerErrors).toContainEqual([
       "onTrustedAccessStatus",

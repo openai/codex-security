@@ -449,8 +449,8 @@ describe("CodexSecurity credentials", () => {
       client.run(repository, { auth: "chatgpt" }),
     ).rejects.toBeInstanceOf(AuthenticationRequiredError);
     expect(createCodex).toHaveBeenCalledTimes(3);
-    expect(existsSync(credentials)).toBe(false);
     expect(await initialCredentialsAvailable({}, home, managed)).toBe(false);
+    expect(existsSync(credentials)).toBe(false);
     await setCodexSecurityCredentialLogout(managed, false);
     expect(await initialCredentialsAvailable({}, home, managed)).toBe(true);
     expect(await readFile(credentials, "utf8")).toBe(ambient);

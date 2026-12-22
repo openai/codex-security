@@ -742,8 +742,51 @@ async function checkAttemptSummary(deferred: boolean) {
   const reused = cachedEvents[1]!;
   expect(reused).toMatchObject({ reusedResult: true, findingCount: 2 });
   expect(reused.measurement).toBeUndefined();
-  const priced = events.filter((event) => event.attemptId === retry.attemptId);
-  const cachedPrice = { ...reused, measurement: measurement(20, 8) };
+  for (const receipts of [events, [...events].reverse()]) {
+    expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
+      attempts: 5,
+      operations: 2,
+      successfulOperations: 1,
+      reusedAttempts: 1,
+      duplicates: 9,
+      outcomes: { failed: 1, completed: 3, canceled: 0, unresolved: 1 },
+      usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
+      pricedAttempts: 3,
+      observedCostUsd: 8,
+      observedTokens: 18,
+      totalTokens: null,
+      totalEstimatedCostUsd: null,
+    });
+  }
+}
+
+test("summarizes cached, partial and unlinked usage without double counting", () => {
+  const timestamp = "2026-01-01T00:00:00Z";
+  const terminal: OperationTelemetryEvent = {
+    schemaVersion: 1,
+    eventId: "retry",
+    operationId: "scan",
+    attemptId: "retry",
+    usageScopeId: "retry",
+    occurredAt: timestamp,
+    observedAt: timestamp,
+    command: "scan",
+    surface: "sdk",
+    packageVersion: "0.1.0",
+    resumed: false,
+    collection: { persisted: 1, writeFailures: 0 },
+    type: "attempt_finished",
+    outcome: "completed",
+    measurement: measurement(3, 2),
+  };
+  const cachedPrice = {
+    ...terminal,
+    eventId: "cached",
+    attemptId: "cached",
+    usageScopeId: "cached",
+    reusedResult: true,
+    measurement: measurement(20, 8),
+  };
   expect(summarizeOperationTelemetry([]).totalEstimatedCostUsd).toBeNull();
   expect(summarizeOperationTelemetry([cachedPrice])).toMatchObject({
     pricedAttempts: 0,
@@ -752,13 +795,12 @@ async function checkAttemptSummary(deferred: boolean) {
     observedTokens: 0,
     totalTokens: null,
   });
-  expect(summarizeOperationTelemetry([...priced, cachedPrice])).toMatchObject({
+  expect(summarizeOperationTelemetry([terminal, cachedPrice])).toMatchObject({
     pricedAttempts: 1,
     totalEstimatedCostUsd: 2,
     observedTokens: 3,
     totalTokens: 3,
   });
-  const terminal = priced.find((event) => event.type === "attempt_finished")!;
   expect(
     summarizeOperationTelemetry([
       { ...terminal, measurement: measurement(0, 0) },
@@ -846,20 +888,4 @@ async function checkAttemptSummary(deferred: boolean) {
       totalEstimatedCostUsd: null,
     });
   }
-  for (const receipts of [events, [...events].reverse()]) {
-    expect(summarizeOperationTelemetry(receipts.concat(events))).toMatchObject({
-      attempts: 5,
-      operations: 2,
-      successfulOperations: 1,
-      reusedAttempts: 1,
-      duplicates: 9,
-      outcomes: { failed: 1, completed: 3, canceled: 0, unresolved: 1 },
-      usageCoverage: { complete: 2, partial: 1, unavailable: 1 },
-      pricedAttempts: 3,
-      observedCostUsd: 8,
-      observedTokens: 18,
-      totalTokens: null,
-      totalEstimatedCostUsd: null,
-    });
-  }
-}
+});

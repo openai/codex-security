@@ -545,11 +545,6 @@ describe("CodexSecurity headless patching", () => {
 
     for (const [response, complete, message] of [
       [
-        { ...verifiedResponse, verificationReport: " " },
-        true,
-        "invalid result",
-      ],
-      [
         {
           status: "no_change",
           changedFiles: ["src/query.ts"],

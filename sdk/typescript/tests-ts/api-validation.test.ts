@@ -653,12 +653,6 @@ describe("CodexSecurity finding validation", () => {
       true,
       "invalid result",
     ],
-    [
-      "unknown disposition",
-      '{"disposition":"valid","report":"Evidence"}',
-      true,
-      "invalid result",
-    ],
   ] as const)(
     "rejects %s responses",
     async (_label, response, complete, error) => {

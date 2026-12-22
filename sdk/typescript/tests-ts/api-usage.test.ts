@@ -407,7 +407,7 @@ for (const operation of ["patch", "validation"] as const) {
         response = JSON.stringify(
           operation === "patch"
             ? { ...patchResult, verificationReport: " " }
-            : { ...validationResult, disposition: "invalid" },
+            : { ...validationResult, disposition: "valid" },
         );
       const fixture = await completedUsageFixture(
         await temporaryDirectory(),
