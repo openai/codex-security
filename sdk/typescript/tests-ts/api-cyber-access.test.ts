@@ -17,10 +17,9 @@ import {
   prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures();
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const denied = "403: API key is not entitled to the requested Cyber program";
 test.each([
@@ -94,7 +93,7 @@ const cases: [ScanOptions["cyberAccessProgram"], JsonObject, JsonObject][] = [
 test.each(cases)(
   "forwards %p and preserves API-key gates %j",
   async (program, overrides, expected) => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await temporaryDirectory();
     const { repository, codexHome, scanDir } =
       await prepareScanDirectories(root);
     const configPath = join(root, "runtime.toml");

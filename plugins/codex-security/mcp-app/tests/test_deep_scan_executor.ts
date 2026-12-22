@@ -33,7 +33,7 @@ import {
 import { importSource } from "./import-module.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { promises as fs, type PathLike, statSync } from "node:fs";
 import {
   assertConfigOverrides,
   assertFlagPair,
@@ -51,6 +51,7 @@ import {
   copyFile,
   mkdtemp,
   mkdir,
+  open,
   readFile,
   readdir,
   realpath,
@@ -98,6 +99,26 @@ try {
     "Deep worker runtime settings at the child-process boundary",
     testWorkerRuntimeSettings,
   );
+
+  await test("a resumed worker removes only the inputs it created", async (t) => {
+    const root = await temporaryDirectories.create("worker-inputs-");
+    const scan = await configureScan(root, "snapshot");
+    t.after(replaceEnvironment(scan.ambient));
+    const inputs: PathLike[] = [];
+    t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      if (args[1] === "wx") {
+        inputs.push(args[0]);
+        if (inputs.length === 2)
+          await writeFile(args[0], "another worker", { flag: "wx" });
+      }
+      return open(...args);
+    });
+
+    await assert.rejects(scan.run(true), { code: "EEXIST" });
+    assert.equal(inputs.length, 2);
+    await assert.rejects(readFile(inputs[0]), { code: "ENOENT" });
+    assert.equal(await readFile(inputs[1], "utf8"), "another worker");
+  });
 
   await test("Deep worker runtime settings", async (t) => {
     await check(t, testManagedWorkerApprovals);
@@ -1215,60 +1236,47 @@ env_key = "CODEX_API_KEY"
 }
 
 async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
-  const fixture = await fakeCodexFixture();
-  const configPath = path.join(fixture.root, "config.toml");
-  const deepPath = path.join(fixture.root, "deep.toml");
-  const promptPath = path.join(fixture.root, "prompt.md");
-  await writeFile(configPath, "");
-  await writeFile(promptPath, "synthetic provider upgrade fixture");
-  await writeFile(
-    deepPath,
-    stringifyToml({
-      worker_runtime: {
-        model_provider: "synthetic.gateway",
-        model_providers: {
-          "synthetic.gateway": {
-            name: "Synthetic gateway",
-            env_key: "SYNTHETIC_GATEWAY_KEY",
+  await withWorkerFixture(async (fixture, prompt, output) => {
+    const deepPath = path.join(fixture.root, "deep.toml");
+    await writeFile(prompt, "synthetic worker");
+    const restore = replaceEnvironment({
+      CODEX_HOME: fixture.root,
+      CODEX_SECURITY_CONFIG_PATH: path.join(fixture.root, "config.toml"),
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
+    });
+    async function reject(
+      worker_runtime: Record<string, unknown>,
+      message: RegExp,
+    ) {
+      await writeFile(deepPath, stringifyToml({ worker_runtime }));
+      await assert.rejects(runWorker(prompt, output), {
+        name: "DeepScanNonRetryableError",
+        message,
+      });
+    }
+    try {
+      await reject(
+        {
+          model_provider: "synthetic.gateway",
+          model_providers: {
+            "synthetic.gateway": {
+              name: "Synthetic gateway",
+              env_key: "SYNTHETIC_GATEWAY_KEY",
+            },
           },
         },
-      },
-    }),
-  );
-  const restore = replaceEnvironment({
-    CODEX_SECURITY_CONFIG_PATH: configPath,
-    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
-  });
-  try {
-    await assert.rejects(
-      runWorker(promptPath, fixture.root),
-      (error: Error) =>
-        error.name === "DeepScanNonRetryableError" &&
-        error.message.includes("Update the SDK and bundled plugin together"),
-    );
-    await assert.rejects(
-      readFile(fixture.preflightMarkerPath),
-      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-    );
-    for (const nativeProfile of ["../outside", "C:\\outside", "", "scan\n"]) {
-      await writeFile(
-        deepPath,
-        stringifyToml({ worker_runtime: { native_profile: nativeProfile } }),
+        /Update the SDK and bundled plugin together/,
       );
-      await assert.rejects(
-        runWorker(promptPath, fixture.root),
-        (error: Error) =>
-          error.name === "DeepScanNonRetryableError" &&
-          error.message.includes("invalid --profile value"),
-      );
+      for (const native_profile of ["../outside", "C:\\outside", "", "scan\n"])
+        await reject({ native_profile }, /invalid --profile value/);
+      await assert.rejects(readFile(fixture.preflightMarkerPath), {
+        code: "ENOENT",
+      });
+      await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+    } finally {
+      restore();
     }
-    await assert.rejects(
-      readFile(fixture.preflightMarkerPath),
-      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-    );
-  } finally {
-    restore();
-  }
+  });
 }
 
 function plainToml(text: string) {
@@ -2351,47 +2359,55 @@ async function testManagedWorkerApprovals() {
       autoReview: { requiredOnModels: [model] },
     });
     try {
-      for (const [launch, requirements] of [
-        [run, { ...managed, allowedApprovalsReviewers: ["auto_review"] }],
-        [run, autoReview("inherited")],
-        [explicit, autoReview("override")],
-        [run, { allowedApprovalPolicies: ["untrusted"] }],
+      for (const [launch, id, requirements] of [
+        [
+          run,
+          "saved",
+          { ...managed, allowedApprovalsReviewers: ["auto_review"] },
+        ],
+        [run, undefined, autoReview("inherited")],
+        [explicit, "saved", autoReview("override")],
+        [run, undefined, { allowedApprovalPolicies: ["untrusted"] }],
       ] as const) {
         process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
-        for (const id of [undefined, "saved"]) {
-          await assert.rejects(launch(id), {
-            name: "DeepScanNonRetryableError",
-            message: /approval_policy.*approvals_reviewer.*Standard scan/,
-          });
-          await assert.rejects(readFile(fixture.markerPath), {
-            code: "ENOENT",
-          });
-        }
+        await assert.rejects(launch(id), {
+          name: "DeepScanNonRetryableError",
+          message: /approval_policy.*approvals_reviewer.*Standard scan/,
+        });
       }
-      for (const [requirements, policy, reviewer] of [
-        [null, "never", "auto_review"],
-        [managed, "on-request", "user"],
-        [{ ...autoReview("override"), ...user }, "on-request", "user"],
+      await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+
+      const bothPolicies = {
+        ...user,
+        allowedApprovalPolicies: ["on-request", "never"],
+      };
+      for (const [launch, id, requirements, policy, reviewer] of [
+        [run, undefined, null, "never", "auto_review"],
+        [run, "saved", bothPolicies, "never", "user"],
+        [run, "saved", managed, "on-request", "user"],
         [
-          { ...user, allowedApprovalPolicies: ["on-request", "never"] },
-          "never",
+          run,
+          undefined,
+          { ...autoReview("override"), ...user },
+          "on-request",
           "user",
         ],
+        [explicit, "saved", autoReview("inherited"), "on-request", "user"],
       ] as const) {
         process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
-        for (const id of [undefined, "saved"]) {
-          await run(id);
-          const { argv } = await readJson(fixture.markerPath);
-          if (id) assert.deepEqual(argv.slice(-3), ["resume", "--", id]);
-          assert.ok(!argv.includes("--model"));
-          assert.deepEqual(
-            nativeConfigOverrides(argv)
-              .filter((flag) => flag.startsWith("approval"))
-              .sort(),
-            [`approval_policy="${policy}"`, `approvals_reviewer="${reviewer}"`],
-          );
-          assertWorkerPermissionProfile(argv, emptyWorkerPermissionProfile);
-        }
+        await launch(id);
+        const { argv } = await readJson(fixture.markerPath);
+        if (id) assert.deepEqual(argv.slice(-3), ["resume", "--", id]);
+        if (launch === explicit)
+          assertFlagPair(argv, "--model", "provider/override");
+        else assert.ok(!argv.includes("--model"));
+        assert.deepEqual(
+          nativeConfigOverrides(argv)
+            .filter((flag) => flag.startsWith("approval"))
+            .sort(),
+          [`approval_policy="${policy}"`, `approvals_reviewer="${reviewer}"`],
+        );
+        assertWorkerPermissionProfile(argv, emptyWorkerPermissionProfile);
       }
       const warn = (field: string, value: string) => {
         const message = `Configured value for \`${field}\` is disallowed by requirements; falling back to required value ${value}. Details: synthetic policy`;
@@ -2723,29 +2739,19 @@ async function testMalformedCommandEventsRemainRetryable() {
 }
 
 async function testMissingParentSandboxFailsBeforeWorkerLaunch() {
-  const fixture = await fakeCodexFixture();
-  const previousPath = process.env.CODEX_CLI_PATH;
-  process.env.CODEX_CLI_PATH = fixture.executablePath;
-  try {
+  await withWorkerFixture(async (fixture, prompt, output) => {
     await assert.rejects(
-      new CodexSdkWorkerExecutor().run(
-        workerRequest(
-          path.join(fixture.root, "missing-prompt.md"),
-          path.join(fixture.root, "artifacts"),
-        ),
-      ),
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.name === "DeepScanNonRetryableError" &&
-        /verified parent sandbox metadata/i.test(error.message),
+      new CodexSdkWorkerExecutor().run(workerRequest(prompt, output)),
+      {
+        name: "DeepScanNonRetryableError",
+        message: /verified parent sandbox metadata/i,
+      },
     );
-    await assert.rejects(
-      readFile(fixture.markerPath, "utf8"),
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.code === "ENOENT",
-    );
-  } finally {
-    restoreEnv("CODEX_CLI_PATH", previousPath);
-  }
+    await assert.rejects(readFile(fixture.preflightMarkerPath), {
+      code: "ENOENT",
+    });
+    await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+  });
 }
 
 async function testDisallowedWorkerProfileFailsBeforeWorkerLaunch() {

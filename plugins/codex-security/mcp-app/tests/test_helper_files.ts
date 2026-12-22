@@ -100,9 +100,17 @@ test("a failed Deep Scan JSON rename preserves the diagnostic and cleans its sta
   const failure = Object.assign(new Error("synthetic rename failure"), {
     code: "EIO",
   });
-  t.mock.method(fs, "rename", async () => {
-    throw failure;
-  });
+  t.mock.method(
+    fs,
+    "rename",
+    async (...[from, to]: Parameters<typeof fs.rename>) => {
+      assert.equal(to, destination);
+      assert.deepEqual(JSON.parse(await fs.readFile(from, "utf8")), {
+        beat: 2,
+      });
+      throw failure;
+    },
+  );
   await assert.rejects(
     writeJsonAtomic(destination, { beat: 2 }),
     (error) => error === failure,

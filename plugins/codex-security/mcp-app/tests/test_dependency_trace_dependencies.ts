@@ -5,6 +5,10 @@ import {
   isDependencyManifest,
 } from "../src/dependency-trace/dependencies.ts";
 
+function npmFacts(contents: string, name = "codec") {
+  return dependencyEvidence(contents, "package.json", name);
+}
+
 test("direct npm dependency maps yield a citation in the consuming manifest", () => {
   const source = "apps/viewer/package.json";
   const name = "@example/codec";
@@ -36,13 +40,15 @@ test("compact manifests identify packages by key and deduplicate across dependen
   const json =
     '{"devDependencies":{"codec":"^1"},"dependencies":{"codec":"2","other":"1"}}';
   for (const name of ["codec", "other"]) {
-    const facts = dependencyEvidence(json, "package.json", name);
+    const facts = npmFacts(json, name);
+    assert.deepEqual(npmFacts("\uFEFF" + json, name), facts);
     assert.deepEqual(
       facts.map((fact) => [fact.line, fact.step.to?.name, fact.step.to?.scope]),
       [[1, name, "package.json"]],
     );
   }
 });
+
 test("line citations follow effective JSON keys, including escaped and duplicate names", () => {
   const contents = [
     '{"dependencies":{"codec":"1"},',
@@ -52,8 +58,9 @@ test("line citations follow effective JSON keys, including escaped and duplicate
     '"^3"},',
     '"nested":[{"codec":"example"}]}',
   ].join("\n");
-  const [fact] = dependencyEvidence(contents, "package.json", "codec");
-  assert.equal(fact?.line, 4);
+  const facts = npmFacts(contents);
+  assert.equal(facts[0]?.line, 4);
+  assert.deepEqual(npmFacts("\uFEFF" + contents), facts);
 });
 
 test("npm evidence requires a direct dependency key and a strict manifest", () => {
@@ -66,19 +73,15 @@ test("npm evidence requires a direct dependency key and a strict manifest", () =
     '{"dependencies":{"codec":"other.tgz"}}',
     '{"dependencies":{"codec":{"version":"1"}}}',
     '{"dependencies":{"codec":"1"},}',
+    '\uFEFF{"dependencies":{"codec":"1"},}',
+    ' \uFEFF{"dependencies":{"codec":"1"}}',
+    '\uFEFF\uFEFF{"dependencies":{"codec":"1"}}',
     '{"dependencies":{"codec":"1"},"dependencies":{}}',
     "null",
   ]) {
-    assert.deepEqual(
-      dependencyEvidence(contents, "package.json", "codec"),
-      [],
-      contents,
-    );
+    assert.deepEqual(npmFacts(contents), [], contents);
   }
-  assert.deepEqual(
-    dependencyEvidence('{"dependencies":{}}', "package.json", "constructor"),
-    [],
-  );
+  assert.deepEqual(npmFacts('{"dependencies":{}}', "constructor"), []);
   for (const file of ["package-lock.json", "README.md", "Dockerfile.txt"]) {
     assert.equal(isDependencyManifest(file), false);
     assert.deepEqual(
@@ -92,27 +95,23 @@ function installLines(recipe: string, name = "ffmpeg") {
   return dependencyEvidence(recipe, "Dockerfile", name).map(({ line }) => line);
 }
 
-test("a build declares one package per explicit installing stage and consuming file", () => {
+test("a build cites the first install of a package in each stage and consuming file", () => {
   const recipe = [
     "# syntax = docker/dockerfile:1.7",
     "FROM debian:stable AS build",
-    "RUN apt-get install -y xz-utils g++ libstdc++6 ffmpeg",
-    "RUN apt-get install ffmpeg",
+    "RUN apt-get -y install xz-utils g++ libstdc++6 ffmpeg",
+    "RUN apt-get install -y ffmpeg",
     "FROM alpine",
-    "RUN apk add --no-cache R libstdc++ ffmpeg",
+    "RUN apk --no-cache add R libstdc++ ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
     "COPY <<EOF /example",
     "RUN apt-get install ffmpeg",
     "EOF",
   ].join("\n");
-  const files = ["apps/video/Dockerfile", "tools/Containerfile"];
-  const copies = files.flatMap((file) =>
-    dependencyEvidence(recipe, file, "ffmpeg"),
-  );
-  assert.deepEqual(
-    copies,
-    files.flatMap((file) =>
+  for (const file of ["apps/video/Dockerfile", "tools/Containerfile"]) {
+    assert.deepEqual(
+      dependencyEvidence(recipe, file, "ffmpeg"),
       [
         [3, "stage build", `${file}#FROM line 2`],
         [6, "stage at line 5", `${file}#FROM line 5`],
@@ -125,8 +124,8 @@ test("a build declares one package per explicit installing stage and consuming f
           to: { kind: "package", name: "ffmpeg", scope },
         },
       })),
-    ),
-  );
+    );
+  }
   assert.deepEqual(installLines(recipe, "g++"), [3]);
   assert.deepEqual(installLines(recipe, "libstdc++6"), [3]);
   assert.deepEqual(installLines(recipe, "libstdc++"), [6]);
@@ -142,6 +141,8 @@ test("leading install options and version pins keep the package name and RUN cit
     "apt-get install -y curl=7.88.1-10 ffmpeg",
     "apt-get install ffmpeg=7:5.1.*",
     "apk add --no-cache ffmpeg=6.1.1-r0",
+    "apt-get --yes --no-install-recommends install ffmpeg",
+    "apt-get --assume-yes install --no-install-recommends curl ffmpeg=7:5.1.*",
   ]) {
     assert.deepEqual(installLines(`FROM base\nRUN ${command}`), [2], command);
   }
@@ -179,6 +180,16 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN apt-get install ffmpeg --no-install-recommends",
     "RUN apt-get install --no-cache ffmpeg",
     "RUN apk add --yes ffmpeg",
+    "RUN apt-get -y -s install ffmpeg",
+    "RUN apt-get -t bookworm install ffmpeg",
+    "RUN apt-get --no-cache install ffmpeg",
+    "RUN apt-get -y remove ffmpeg",
+    "RUN apt-get -y ffmpeg",
+    "RUN apt-get -y",
+    "RUN apt-get -y install ffmpeg --yes",
+    "RUN apk --yes add ffmpeg",
+    "RUN apk --no-cache --simulate add ffmpeg",
+    "RUN apk --no-cache del ffmpeg",
     "RUN apt-get install ffmpeg=",
     "RUN apt-get install ffmpeg=$V",
     "RUN apt-get install ffmpeg=1=2",
@@ -197,11 +208,7 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "FROM ${BASE}\nRUN apt-get install ffmpeg",
     "An example:\n```dockerfile\nFROM debian\nRUN apt-get install ffmpeg\n```",
   ]) {
-    assert.deepEqual(
-      dependencyEvidence("FROM debian\n" + directive, "Dockerfile", "ffmpeg"),
-      [],
-      directive,
-    );
+    assert.deepEqual(installLines("FROM debian\n" + directive), [], directive);
   }
   assert.deepEqual(
     dependencyEvidence("RUN apt-get install ffmpeg", "Containerfile", "ffmpeg"),
@@ -216,10 +223,8 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     [],
   );
   assert.deepEqual(
-    dependencyEvidence(
+    installLines(
       "# escape=`\nFROM windows\nLABEL x=`\nRUN apt-get install ffmpeg",
-      "Dockerfile",
-      "ffmpeg",
     ),
     [],
   );

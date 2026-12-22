@@ -1,17 +1,10 @@
 import assert from "node:assert/strict";
 import { materialize } from "./upstream/assets.mts";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { invokeCli, writeCliLogs } from "./cli.mjs";
+import { invokeCli, runPaths, startRun, writeCliLogs } from "./cli.mjs";
 import { commitFixture, jsonFile } from "./fixtures.mjs";
 import { cases } from "./upstream/cases.mjs";
 import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
@@ -65,21 +58,10 @@ const selected = cases.filter(
     (!values.case || c.id === values.case),
 );
 if (!selected.length) throw Error(usage);
-const cli = values.cli && (await realpath(resolve(values.cli)));
-const cache = resolve(values.cache);
-const out = values.out
-  ? resolve(values.out)
-  : await mkdtemp(join(tmpdir(), "upstream-results-"));
-if (values.out) await mkdir(out, { mode: 0o700 });
-const abort = new AbortController();
-for (const signal of ["SIGINT", "SIGTERM"])
-  process.once(signal, () => {
-    process.exitCode = signal === "SIGINT" ? 130 : 143;
-    abort.abort();
-  });
+const { cli, cache, out } = await runPaths(values, "upstream-results-");
+const signal = startRun(out);
 const results = [];
 let saved = Promise.resolve();
-console.log("Results: " + out);
 async function runCase(scenario, runSkill) {
   const scratch = await mkdtemp(join(tmpdir(), "upstream-eval-"));
   const dest = join(out, scenario.id);
@@ -139,7 +121,7 @@ async function runCase(scenario, runSkill) {
         scratch,
         cve: scenario.cve,
         callerScope: scenario.callerScope,
-        signal: abort.signal,
+        signal,
         model: values.model,
       });
       result.elapsedMs = Math.round(performance.now() - start);
@@ -170,7 +152,7 @@ async function runCase(scenario, runSkill) {
       ];
       if (values.model) args.push("--model", values.model);
       const start = performance.now();
-      const proc = await invokeCli(cli, repo, args, { signal: abort.signal });
+      const proc = await invokeCli(cli, repo, args, { signal });
       result.elapsedMs = Math.round(performance.now() - start);
       await writeCliLogs(dest, proc);
       if (proc.code !== 0) {
@@ -230,7 +212,7 @@ async function runSelected(runSkill) {
   const queue = selected.values();
   async function worker() {
     for (const scenario of queue) {
-      if (abort.signal.aborted) return;
+      if (signal.aborted) return;
       await runCase(scenario, runSkill);
     }
   }
@@ -241,7 +223,7 @@ async function runSelected(runSkill) {
 if (adapter.length) {
   const { runAdapter } = await import("./upstream/adapter.mjs");
   await runSelected((repo, prompt) =>
-    runAdapter(adapter, repo, prompt, abort.signal),
+    runAdapter(adapter, repo, prompt, signal),
   );
 } else if (values["skill-baseline"]) {
   const { withModel } = await import("./model.mts");

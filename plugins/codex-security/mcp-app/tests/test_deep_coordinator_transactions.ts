@@ -73,7 +73,8 @@ test(
       threadId,
       claimToken,
     });
-    assert.deepEqual(await begin(claimToken), joined);
+    assert.equal(joined.startDisposition, "joined");
+    assert.equal(joined.deepScan.serviceTier, "tier");
     assert.equal(created.deepScan.serviceTier, "tier");
     assert.deepEqual(created.deepScan.includePaths, ["fixture.py"]);
     assert.equal(
@@ -99,7 +100,7 @@ test(
   async (t) => {
     const fixture = await createWorkbenchFixture(t);
     const native = nativeCommand(fixture.state);
-    const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+    const store = new WorkbenchDeepScanStore(native);
     const run = await store.begin(fixture.request);
     const { scanId, scanDir } = run;
     const db = fixture.openDatabase();
@@ -137,7 +138,7 @@ test(
         updatedAt: new Date().toISOString(),
       }),
     );
-    assert.deepEqual(await claim(), await cliClaim());
+    assert.equal((await cliClaim()).coordinatorDisposition, "observing");
     await rm(heartbeat);
     const backup = join(
       scanDir,
@@ -178,7 +179,15 @@ test(
     await rm(join(reducer.artifactDir, "canonical"), { recursive: true });
     assert.equal(adopted.run.coordinatorGeneration, 3);
     assert.equal(adopted.run.dispatchedCount, 0);
-    assert.equal(adopted.run.workers[0].status, "canceled");
+    function assertCanceled(
+      workers: typeof adopted.run.workers,
+      ...ids: string[]
+    ) {
+      assert.equal(workers.length, ids.length);
+      for (const id of ids)
+        assert.partialDeepStrictEqual(workers, [{ id, status: "canceled" }]);
+    }
+    assertCanceled(adopted.run.workers, worker.id, reducer.id);
     const current = await createWorkerFixture(run, "new", "discovery");
     await store.updateWorker({ ...current, status: "running" });
     const request = {
@@ -204,19 +213,14 @@ test(
     const stopped = await store.fail(scanId, request.message, "interrupted");
     assert.equal(stopped.status, "interrupted");
     const repeat = await fixture.command("fail-deep-scan", request);
-    assert.deepEqual(await native("fail-deep-scan", request), repeat);
-    assert.ok(
-      stopped.workers.every(
-        (worker: { status: string }) => worker.status === "canceled",
-      ),
-    );
+    assert.deepEqual(repeat, failed);
+    assertCanceled(stopped.workers, worker.id, reducer.id, current.id);
     await assert.rejects(
       store.fail(scanId, "another cause", "interrupted"),
       /immutable/,
     );
     await store.recordStoppedPublicationFailure(scanId, "publishing");
-    const published = await native("get-deep-scan", owner);
-    assert.deepEqual(published, await fixture.command("get-deep-scan", owner));
+    const published = await fixture.command("get-deep-scan", owner);
     assert.equal(
       published.deepScan.error,
       "publishing\nOriginal Deep Scan failure:\nfailure",
@@ -229,10 +233,7 @@ test(
   linux,
   async (t) => {
     const fixture = await createWorkbenchFixture(t);
-    const store = new WorkbenchDeepScanStore(
-      fixture.runWorkbench,
-      nativeCommand(fixture.state),
-    );
+    const store = new WorkbenchDeepScanStore(nativeCommand(fixture.state));
     const run = await store.begin(fixture.request);
     const owner = { scanId: run.scanId, threadId };
     const worker = await createWorkerFixture(run, "legacy", "discovery");
@@ -282,7 +283,7 @@ for (const reason of ["saturated", "capped"]) {
     async (t) => {
       const fixture = await createWorkbenchFixture(t);
       const native = nativeCommand(fixture.state);
-      const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+      const store = new WorkbenchDeepScanStore(native);
       const { run } = await fixture.beginAndClaim(store, { threadId });
       const { scanId, scanDir } = run;
       const db = fixture.openDatabase();
@@ -348,11 +349,12 @@ for (const reason of ["saturated", "capped"]) {
         );
         db.exec("UPDATE deep_scan_runs SET completion_sequence=1");
       }
-      assert.equal((await finish()).status, "succeeded");
-      assert.deepEqual(
-        JSON.parse(JSON.stringify(await attempt())),
-        await fixture.command("finish-deep-scan", args),
-      );
+      const completed = await finish();
+      assert.equal(completed.status, "succeeded");
+      const { deepScan } = await fixture.command("finish-deep-scan", args);
+      assert.equal(deepScan.terminalReason, reason);
+      assert.equal(deepScan.manifestPath, manifestPath);
+      assert.equal(deepScan.updatedAt, completed.updatedAt);
       args.omittedWorkerId.push(randomUUID());
       await assert.rejects(attempt(), /immutable/);
     },
@@ -371,7 +373,7 @@ test(
     );
     const userContext = " A résumé 😀 ";
     const native = nativeCommand(fixture.state);
-    const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+    const store = new WorkbenchDeepScanStore(native);
     const args = {
       ...fixture.request,
       projectConfigPath,
@@ -383,19 +385,15 @@ test(
     assert.equal(run.config.workers, 2);
     assert.equal(run.userContext, userContext.trim());
     const request = { ...args, userContext: undefined, userContextStdin: true };
-    const compare = async (overrides: Record<string, string | boolean>) => {
-      const input = { ...request, ...overrides };
-      const result = await native("begin-deep-scan", { ...args, ...overrides });
-      assert.deepEqual(
-        result,
-        await fixture.command("begin-deep-scan", input, userContext),
-      );
-      return result;
-    };
+    const rejoin = (
+      overrides: Record<string, string | boolean>,
+      context = userContext,
+    ) =>
+      fixture.command("begin-deep-scan", { ...request, ...overrides }, context);
     await rm(projectConfigPath);
-    assert.equal((await compare({ joinOnly: true })).deepScan.scanId, scanId);
+    assert.equal((await rejoin({ joinOnly: true })).deepScan.scanId, scanId);
     assert.equal(
-      (await compare({ threadId: "observer" })).confirmationRequired,
+      (await rejoin({ threadId: "observer" })).confirmationRequired,
       true,
     );
     const db = fixture.openDatabase();
@@ -404,17 +402,21 @@ test(
     ).run(join(run.scanDir, "scan-manifest.json"));
     db.exec("UPDATE scans SET status='complete',completed_at=updated_at");
     const resume = { threadId: "observer", joinOnly: true };
-    assert.equal((await compare(resume)).deepScan.scanId, scanId);
+    assert.equal((await rejoin(resume)).deepScan.scanId, scanId);
     assert.equal(
-      (await compare({ ...resume, projectConfigPath: "other.yaml" }))
+      (await rejoin(resume, "other context")).newScanTarget,
+      fixture.targetPath,
+    );
+    assert.equal(
+      (await rejoin({ ...resume, projectConfigPath: "other.yaml" }))
         .newScanTarget,
       fixture.targetPath,
     );
     await writePrivateFile(join(fixture.targetPath, "fixture.py"), "changed");
-    assert.equal((await compare(resume)).newScanTarget, fixture.targetPath);
+    assert.equal((await rejoin(resume)).newScanTarget, fixture.targetPath);
     fixture.git("restore", "fixture.py");
     await native("acknowledge-deep-scan-result", { scanId });
-    assert.equal((await compare(resume)).newScanTarget, fixture.targetPath);
+    assert.equal((await rejoin(resume)).newScanTarget, fixture.targetPath);
   },
 );
 

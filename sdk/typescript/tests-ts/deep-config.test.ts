@@ -10,6 +10,7 @@ import {
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
+const workerRuntime = { config: { model: "synthetic" } };
 const temporaryDirectory = useTestDirectory(afterEach, "deep-config-");
 async function fixture(contents?: string) {
   const root = await temporaryDirectory();
@@ -58,29 +59,41 @@ test("Standard minutes accept fractions and large representable deadlines", () =
   }
 });
 
-test.each(["missing file", "missing directory"])(
-  "preserves absent ambient configuration through a directory link with a %s",
-  async (state) => {
-    const input = await fixture();
+test.each([
+  ["missing file", {}],
+  ["missing directory", {}],
+  ["partial overrides", { workers: 8 }],
+  ["complete settings", DEFAULT_DEEP_SCAN_SETTINGS],
+] as const)(
+  "rejects a worker snapshot linked to ambient config (%s)",
+  async (state, options) => {
+    const { root, source } = await fixture();
     if (state === "missing directory")
-      await rm(dirname(input.source), { recursive: true });
-    const home = dirname(dirname(input.source));
-    const linkedHome = join(input.root, "linked-home");
-    await symlink(home, linkedHome, "junction");
-    const source = join(linkedHome, "codex-security", "config.toml");
-    await writeDeepScanConfig(
-      input.source,
-      await resolveDeepScanConfig({}, source),
+      await rm(dirname(source), { recursive: true });
+    const existing = !state.startsWith("missing");
+    if (existing) await writeFile(source, "[deep_scan]\nworkers = 7\n");
+    const resolved = await resolveDeepScanConfig(options, source);
+    const changed = "[other]\nkeep = true\n";
+    if (existing) await writeFile(source, changed);
+    const link = join(root, "linked-home");
+    await symlink(dirname(dirname(source)), link, "junction");
+    const destination = join(
+      link,
+      "codex-security",
+      process.platform === "win32" && !existing ? "CONFIG.toml" : "config.toml",
     );
-    await expect(readFile(input.source)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    await expect(
+      writeDeepScanConfig(destination, resolved, workerRuntime),
+    ).rejects.toThrow("separate");
+    if (existing) expect(await readFile(source, "utf8")).toBe(changed);
+    else
+      await expect(readFile(source)).rejects.toMatchObject({ code: "ENOENT" });
   },
 );
 
 test("writes merged settings to the runtime snapshot even after the legacy file changes", async () => {
   const input = await fixture(
-    '[deep_scan]\nworkers = "auto"\nsubagents = 2\nstop_after_no_new = 6\nmax_time_hours = "invalid"\n[other]\nkeep = true\n',
+    '[deep_scan]\nworkers = "auto"\nsubagents = 2\nstop_after_no_new = 6\nmax_time_hours = "invalid"\n[other]\nkeep = true\n[worker_runtime]\nmodel = "stale"\n',
   );
   const result = await resolveDeepScanConfig(
     { subagents: 0, maxTimeMinutes: 90 },
@@ -96,7 +109,7 @@ test("writes merged settings to the runtime snapshot even after the legacy file 
   });
   const destination = join(input.root, "runtime", "config.toml");
   await writeFile(input.source, "not valid TOML [");
-  await writeDeepScanConfig(destination, result);
+  await writeDeepScanConfig(destination, result, workerRuntime);
   expect(parseToml(await readFile(destination, "utf8"))).toEqual({
     deep_scan: {
       workers: 4,
@@ -107,17 +120,18 @@ test("writes merged settings to the runtime snapshot even after the legacy file 
       max_time_hours: 1.5,
     },
     other: { keep: true },
+    worker_runtime: workerRuntime.config,
   });
   expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
 });
 
-test("does not rewrite malformed UTF-8 in unrelated ambient settings", async () => {
+test("rejects malformed UTF-8 in unrelated ambient settings", async () => {
   const { source } = await fixture();
   const original = Buffer.from('[other]\nlabel = "café"\n', "latin1");
-  const resolved = await resolveDeepScanConfig({ workers: 2 }, source);
   await writeFile(source, original);
-  const write = writeDeepScanConfig(source, resolved);
-  await expect(write).rejects.toThrow(`UTF-8: ${source}`);
+  await expect(resolveDeepScanConfig({ workers: 2 }, source)).rejects.toThrow(
+    `UTF-8: ${source}`,
+  );
   expect(await readFile(source)).toEqual(original);
 });
 
@@ -128,22 +142,6 @@ test("reports the TOML key and source file for an invalid ambient value", async 
   );
 });
 
-test("updating through a directory link preserves ambient sections and unpinned defaults", async () => {
-  const { root, source } = await fixture(
-    "[deep_scan]\nworkers = 7\nmax_time_hours = 12\n[other]\nkeep = true\n",
-  );
-  const link = join(root, "linked");
-  await symlink(dirname(source), link, "junction");
-  await writeDeepScanConfig(
-    join(link, "config.toml"),
-    await resolveDeepScanConfig({ workers: 8 }, source),
-  );
-  expect(parseToml(await readFile(source, "utf8"))).toEqual({
-    deep_scan: { workers: 8, max_time_hours: 12 },
-    other: { keep: true },
-  });
-});
-
 test("does not write a snapshot when source path resolution fails", async () => {
   const input = await fixture();
   const resolved = await resolveDeepScanConfig({}, input.source);
@@ -151,10 +149,14 @@ test("does not write a snapshot when source path resolution fails", async () => 
   await symlink(loop, loop, "junction");
   const destination = join(input.root, "runtime", "config.toml");
   await expect(
-    writeDeepScanConfig(destination, {
-      ...resolved,
-      source: join(loop, "config.toml"),
-    }),
+    writeDeepScanConfig(
+      destination,
+      {
+        ...resolved,
+        source: join(loop, "config.toml"),
+      },
+      workerRuntime,
+    ),
   ).rejects.toThrow();
   await expect(readFile(destination)).rejects.toMatchObject({ code: "ENOENT" });
 });
@@ -207,39 +209,12 @@ test("complete saved settings do not read a changed or invalid legacy file", asy
   const result = await resolveDeepScanConfig(saved, input.source);
   expect(result.settings).toEqual(saved);
   const destination = join(input.root, "runtime", "deep-scan.toml");
-  await writeDeepScanConfig(destination, result);
+  await writeDeepScanConfig(destination, result, workerRuntime);
   expect(parseToml(await readFile(destination, "utf8"))).toMatchObject({
     deep_scan: { workers: 2, subagents: 0, stop_after_no_new: 7 },
   });
-  await expect(writeDeepScanConfig(input.source, result)).rejects.toThrow(
-    "Cannot read Codex Security configuration",
-  );
+  await expect(
+    writeDeepScanConfig(input.source, result, workerRuntime),
+  ).rejects.toThrow("separate");
   expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
-});
-
-test("a complete snapshot replaces stale Deep keys and preserves changed ambient sections through a directory link", async () => {
-  const input = await fixture("[other]\nenabled = true\n");
-  const result = await resolveDeepScanConfig(
-    { ...DEFAULT_DEEP_SCAN_SETTINGS, workers: 2 },
-    input.source,
-  );
-  await writeFile(
-    input.source,
-    "[deep_scan]\nobsolete_setting = true\n[other]\nenabled = false\n",
-  );
-
-  const link = join(input.root, "runtime");
-  await symlink(dirname(input.source), link, "junction");
-  await writeDeepScanConfig(join(link, "config.toml"), result);
-  expect(parseToml(await readFile(input.source, "utf8"))).toEqual({
-    deep_scan: {
-      workers: 2,
-      subagents: 3,
-      stop_after_no_new: 4,
-      stop_after_consecutive_errors: 3,
-      max_discovery_runs: 40,
-      max_time_hours: 96,
-    },
-    other: { enabled: false },
-  });
 });

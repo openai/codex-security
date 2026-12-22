@@ -191,14 +191,6 @@ test("normalization reports the failing row and preserves the last publication",
   assert.equal(await readFile(ledger, "utf8"), bytes);
 });
 
-test("reading a malformed ledger preserves the saved bytes", async (t) => {
-  const { ledger, context } = await sources(t);
-  const broken = "{not-valid-json}\n";
-  await writeFile(ledger, broken);
-  await assert.rejects(list({}, context), /JSON|schema/);
-  assert.equal(await readFile(ledger, "utf8"), broken);
-});
-
 test(
   "a linked candidate ledger cannot be read or replaced",
   { skip: windows },

@@ -67,7 +67,7 @@ import {
 } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { parseJsonLines, readJson, writeJson } from "./support/json.js";
+import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import {
   buildNodeModule,
   runTestInSubprocess,
@@ -88,15 +88,17 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 afterEach(cleanup);
 
+const repositoryFiles = [
+  "package.json",
+  "apps/api/app.ts",
+  "apps/web/app.ts",
+  "shared/util.ts",
+];
+
 async function fixture() {
   const root = await temporaryDirectory();
   const repository = join(root, "repo");
-  for (const file of [
-    "package.json",
-    "apps/api/app.ts",
-    "apps/web/app.ts",
-    "shared/util.ts",
-  ]) {
+  for (const file of repositoryFiles) {
     await mkdir(dirname(join(repository, file)), { recursive: true });
     await writeFile(join(repository, file), "{}\n");
   }
@@ -259,8 +261,8 @@ async function scopedInventory(paths: Fixture, scope: string) {
     "--out",
     output,
   ]);
-  const rows = parseJsonLines<{ path: string }>(await readFile(output, "utf8"));
-  return { paths: rows.map(({ path }) => path), count: rows.length };
+  const rows = await readJsonLines<{ path: string }>(output);
+  return rows.map(({ path }) => path);
 }
 
 function matcher(
@@ -1968,6 +1970,13 @@ test("plans and fills gaps within each batch, enforcing its scope and cancellati
   expect(run).toHaveBeenCalledTimes(1);
 });
 
+async function writeIgnoredBuildTree(repository: string, source: string) {
+  await mkdir(join(repository, source, "build"), { recursive: true });
+  for (const file of ["app.ts", "build/tracked.ts"])
+    await writeFile(join(repository, source, file), "export {};\n");
+  await writeFile(join(repository, ".gitignore"), "build/\n");
+}
+
 test("keeps scoped inventories and plans aligned after a case-only Git rename", async () => {
   const paths = await fixture();
   const source = "src";
@@ -1995,10 +2004,7 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
         },
       },
     ).trim();
-  await mkdir(join(paths.repository, source, "build"), { recursive: true });
-  for (const file of ["app.ts", "build/tracked.ts"])
-    await writeFile(join(paths.repository, source, file), "export {};\n");
-  await writeFile(join(paths.repository, ".gitignore"), "build/\n");
+  await writeIgnoredBuildTree(paths.repository, source);
   runGit("init", "-q", "-b", "main");
   runGit("add", "--force", ".");
   runGit("commit", "-qm", "Original");
@@ -2021,26 +2027,21 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
     join(paths.repository, scope, "untracked.ts"),
     "export {};\n",
   );
-  const mixedInventory = {
-    paths: [
-      scope + "/app.ts",
-      scope + "/build/tracked.ts",
-      scope + "/untracked.ts",
-    ],
-    count: 3,
-  };
+  const mixedInventory = [
+    scope + "/app.ts",
+    scope + "/build/tracked.ts",
+    scope + "/untracked.ts",
+  ];
   expect(await scopedInventory(paths, scope)).toEqual(mixedInventory);
   const inventory = await scopedInventory(paths, ".");
-  const scoped = inventory.paths.filter((p) =>
-    p.toLowerCase().startsWith("src/"),
-  );
   const physical = await Promise.all(
-    scoped.map((p) => realpath(join(paths.repository, p))),
+    inventory.map((p) => realpath(join(paths.repository, p))),
   );
   expect(physical.sort()).toEqual(
-    mixedInventory.paths.map((p) => join(paths.repository, p)).sort(),
+    [".gitignore", ...repositoryFiles, ...mixedInventory]
+      .map((p) => join(paths.repository, p))
+      .sort(),
   );
-  expect(inventory.count).toBe(8);
   const proposed = { components: [{ name: "Source", paths: [source] }] };
   const other = {
     name: "Other files",
@@ -2060,10 +2061,9 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
       "export {};\n",
     );
     expect(await scopedInventory(paths, source)).toEqual(mixedInventory);
-    expect(await scopedInventory(paths, uppercase)).toEqual({
-      paths: [uppercase + "/app.ts"],
-      count: 1,
-    });
+    expect(await scopedInventory(paths, uppercase)).toEqual([
+      uppercase + "/app.ts",
+    ]);
     const separate = { name: "Separate source", paths: [uppercase] };
     expect(
       await planComponents(paths.repository, {
@@ -2079,20 +2079,16 @@ test("retains tracked Unicode aliases when scoped Git matching is incomplete", a
   const paths = await fixture();
   const source = "sourcé";
   const uppercase = source.toUpperCase();
-  await mkdir(join(paths.repository, source, "build"), { recursive: true });
-  for (const file of ["app.ts", "build/tracked.ts"])
-    await writeFile(join(paths.repository, source, file), "export {};\n");
-  await writeFile(join(paths.repository, ".gitignore"), "build/\n");
+  await writeIgnoredBuildTree(paths.repository, source);
   const nonCased = "项目api";
   await mkdir(join(paths.repository, nonCased));
   await writeFile(join(paths.repository, nonCased, "app.ts"), "export {};\n");
   git(paths.repository, "init", "-q");
   git(paths.repository, "config", "core.autocrlf", "false");
   git(paths.repository, "add", "--force", ".");
-  expect(await scopedInventory(paths, nonCased)).toEqual({
-    paths: [nonCased + "/app.ts"],
-    count: 1,
-  });
+  expect(await scopedInventory(paths, nonCased)).toEqual([
+    nonCased + "/app.ts",
+  ]);
   await rename(
     join(paths.repository, source),
     join(paths.repository, "renaming"),
@@ -2124,10 +2120,7 @@ test("retains tracked Unicode aliases when scoped Git matching is incomplete", a
         return `${dev}:${ino}`;
       }),
     );
-  expect((await ids(inventory.paths)).sort()).toEqual(
-    (await ids(selected)).sort(),
-  );
-  expect(inventory.count).toBe(selected.length);
+  expect((await ids(inventory)).sort()).toEqual((await ids(selected)).sort());
 });
 
 test("rejects unsafe or overlapping proposed model scopes", async () => {
