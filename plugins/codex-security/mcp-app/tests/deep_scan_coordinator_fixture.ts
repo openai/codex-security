@@ -151,7 +151,6 @@ export class FakeStore {
 
   async heartbeatCoordinator(_input?: StoreInput<"heartbeatCoordinator">) {
     this.run.updatedAt = new Date().toISOString();
-    return structuredClone(this.run);
   }
 
   async updateWorker(update: DeepScanWorkerMutation) {

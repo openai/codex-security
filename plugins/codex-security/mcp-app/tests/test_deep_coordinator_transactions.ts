@@ -99,7 +99,7 @@ test(
   async (t) => {
     const fixture = await createWorkbenchFixture(t);
     const native = nativeCommand(fixture.state);
-    const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+    const store = new WorkbenchDeepScanStore(native);
     const run = await store.begin(fixture.request);
     const { scanId, scanDir } = run;
     const db = fixture.openDatabase();
@@ -229,10 +229,7 @@ test(
   linux,
   async (t) => {
     const fixture = await createWorkbenchFixture(t);
-    const store = new WorkbenchDeepScanStore(
-      fixture.runWorkbench,
-      nativeCommand(fixture.state),
-    );
+    const store = new WorkbenchDeepScanStore(nativeCommand(fixture.state));
     const run = await store.begin(fixture.request);
     const owner = { scanId: run.scanId, threadId };
     const worker = await createWorkerFixture(run, "legacy", "discovery");
@@ -282,7 +279,7 @@ for (const reason of ["saturated", "capped"]) {
     async (t) => {
       const fixture = await createWorkbenchFixture(t);
       const native = nativeCommand(fixture.state);
-      const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+      const store = new WorkbenchDeepScanStore(native);
       const { run } = await fixture.beginAndClaim(store, { threadId });
       const { scanId, scanDir } = run;
       const db = fixture.openDatabase();
@@ -371,7 +368,7 @@ test(
     );
     const userContext = " A résumé 😀 ";
     const native = nativeCommand(fixture.state);
-    const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
+    const store = new WorkbenchDeepScanStore(native);
     const args = {
       ...fixture.request,
       projectConfigPath,
