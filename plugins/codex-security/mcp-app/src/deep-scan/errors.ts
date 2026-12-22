@@ -16,7 +16,7 @@ export class DeepScanNonRetryableError extends Error {
 /** Writer absence confirmed while discovery was active, before optional diagnostics. */
 export class ConfirmedWriterUnavailableError extends DeepScanNonRetryableError {}
 
-class DeepScanUsageLimitError extends DeepScanNonRetryableError {}
+export class DeepScanUsageLimitError extends DeepScanNonRetryableError {}
 
 export function shouldPauseForUsageLimit(
   run: DeepScanRunState,

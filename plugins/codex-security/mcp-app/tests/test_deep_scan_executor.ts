@@ -2903,6 +2903,8 @@ async function testWorkerTerminalEvents() {
       error: { message, codexErrorInfo },
     });
     const cyber = outcome("cyberPolicy");
+    const allowance = "You’ve hit your usage limit. Try again later.";
+    let sibling: Error | undefined;
     for (const [message, permanent, resumeThreadId, turn] of [
       [policy, true, undefined],
       [policy + " ", true, undefined],
@@ -2911,6 +2913,7 @@ async function testWorkerTerminalEvents() {
       ["Error running remote compact task: " + refusal, true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
+      [allowance, true, undefined],
       [response, true, undefined, cyber],
       [response, true, "prior", { ...outcome("bioPolicy"), id: "current" }],
       [response, true, "prior", outcome("misalignmentPolicyViolation")],
@@ -2941,10 +2944,30 @@ async function testWorkerTerminalEvents() {
       stream.push({ type: "turn.failed", error: { message } });
       await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(stream));
       onNonRetryableError.mock.resetCalls();
-      await assert.rejects(
-        runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),
-        { name: permanent ? "DeepScanNonRetryableError" : "Error", message },
-      );
+      const abort = new AbortController();
+      const proto = childProcess.ChildProcess.prototype;
+      const kill = proto.kill;
+      function onThreadStarted() {
+        if (turn !== cyber) return;
+        // Stop for quota during app-server cleanup, after thread/turns/list
+        // confirmed the worker's otherwise unrecognizable policy refusal.
+        proto.kill = function (signal) {
+          if (this.spawnargs.includes("app-server")) abort.abort(sibling);
+          return kill.call(this, signal);
+        };
+      }
+      const signal = abort.signal;
+      const hooks = { signal, onThreadStarted, onNonRetryableError };
+      try {
+        const attempt = runWorker(prompt, output, { ...hooks, resumeThreadId });
+        const name = permanent ? "DeepScanNonRetryableError" : "Error";
+        await assert.rejects(attempt, { name, message });
+        if (turn === cyber) assert.equal(signal.reason, sibling);
+      } finally {
+        proto.kill = kill;
+      }
+      if (message === allowance)
+        sibling = onNonRetryableError.mock.calls[0]!.arguments[0];
       assert.deepEqual(
         onNonRetryableError.mock.calls.map(
           ({ arguments: [error] }) => error.message,

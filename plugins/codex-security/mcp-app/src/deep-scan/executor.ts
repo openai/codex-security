@@ -52,6 +52,7 @@ import {
   codexWorkerStartupError,
   codexWorkerTurnError,
   DeepScanNonRetryableError,
+  DeepScanUsageLimitError,
 } from "./errors.js";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
@@ -639,7 +640,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
                   startedAt,
                   message,
                 }).catch(() => false);
-                controller.signal.throwIfAborted();
+                // A confirmed refusal can arrive during a sibling's quota stop.
+                if (
+                  !refused ||
+                  !(controller.signal.reason instanceof DeepScanUsageLimitError)
+                )
+                  controller.signal.throwIfAborted();
                 if (refused) error = new DeepScanNonRetryableError(message);
               }
               if (error instanceof DeepScanNonRetryableError)
