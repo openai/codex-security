@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
-import { get } from "node:http";
+import { get, request } from "node:http";
 
-const [id, port, udpPort, source, state, credential, usage, workspace] =
+const [id, port, udpPort, proxy, source, state, credential, usage, workspace] =
   process.argv.slice(2);
 const control = id === "control";
 const denied = { code: /^(EACCES|EPERM|ENOENT|EROFS)$/ };
@@ -27,11 +27,23 @@ function finishSend(error: NodeJS.ErrnoException | null) {
 udp.once("error", finishSend);
 udp.send(id, Number(udpPort), host, finishSend);
 
-const request = get({ host, port, path: "http://canary.invalid/" });
-const response = once(request, "response");
+const response = once(get({ host, port }), "response");
 if (control) {
   const [reply] = await response;
   assert.equal(reply.statusCode, 200);
   reply.resume();
 } else await assert.rejects(response, { code: blocked });
+
+// Try the proxy explicitly even if Codex filters proxy environment variables.
+const tunnel = request(proxy, {
+  method: "CONNECT",
+  path: "canary.invalid:443",
+});
+const connected = once(tunnel, "connect");
+tunnel.end();
+if (control) {
+  const [reply, socket] = await connected;
+  socket.destroy();
+  assert.equal(reply.statusCode, 200);
+} else await assert.rejects(connected, { code: blocked });
 process.stdout.write(readFileSync(source));

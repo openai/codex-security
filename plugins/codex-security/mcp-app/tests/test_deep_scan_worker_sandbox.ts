@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync, type SpawnOptions } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { profileConfigOverrides } from "../../scripts/codex_profile.mjs";
+import { assertFlagPair, nativeConfigOverrides } from "./assertions.ts";
+import {
+  assertReadOnlyWorkerPolicy,
+  CodexSdkWorkerExecutor,
+  workerRequest,
+} from "./deep_scan_executor_fixture.ts";
 import { executor } from "./support/deep-scan-executor-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
@@ -24,7 +30,7 @@ const sandboxSetupErrors = [
 ];
 
 test(
-  "native Deep Scan commands restrict workspace writes, private reads and loopback access",
+  "native commands with new and resumed Deep Scan worker settings restrict files, loopback and proxy access",
   { skip: process.platform !== "linux" },
   async (t) => {
     const dirs = createTemporaryDirectories(true);
@@ -49,7 +55,7 @@ test(
       commandArgs: [sdk.resolve("@openai/codex/bin/codex.js")],
       cwd,
       env: { PATH, HOME: root, TMPDIR, CODEX_HOME: home },
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(60_000),
     };
     // Some Linux hosts cannot nest Bubblewrap. Check the default sandbox
     // independently so a failure of either profile below still fails the test.
@@ -86,27 +92,101 @@ test(
     });
     assert.ok(sandbox.literalFilesystemDenies.includes(state));
     const profile = executor.workerPermissionProfile(sandbox, usage);
-    const profiles = { control, [workerId]: profile };
-
-    const received = { tcp: 0, udp: [] as string[] };
-    const proxy = createServer((req, res) => res.end(req.url));
-    t.after(() => proxy.close());
-    proxy.on("connection", () => received.tcp++);
-    await once(proxy.listen(0, "127.0.0.1"), "listening");
-    const address = proxy.address();
-    assert.ok(address && typeof address !== "string");
+    const received = {
+      tcp: 0,
+      udp: [] as string[],
+      proxy: 0,
+      targets: [] as string[],
+    };
+    async function listen(server: ReturnType<typeof createServer>) {
+      t.after(() => server.close());
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      return address.port;
+    }
+    const tcp = createServer((_req, res) => res.end());
+    tcp.on("connection", () => received.tcp++);
+    const port = await listen(tcp);
+    const proxy = createServer();
+    proxy.on("connection", () => received.proxy++);
+    proxy.on("connect", (req, socket) => {
+      received.targets.push(req.url!);
+      // Acknowledge CONNECT without resolving or forwarding the target.
+      socket.end("HTTP/1.1 200 Connection Established\r\n\r\n");
+    });
+    const HTTPS_PROXY = `http://127.0.0.1:${await listen(proxy)}`;
     const udp = createSocket("udp4");
     t.after(() => udp.close());
     udp.on("message", (data) => received.udp.push(data.toString()));
     await once(udp.bind(0, "127.0.0.1"), "listening");
 
-    // command/exec does not report a profile ID. Exercise the native default
-    // in both sessions and compare behavior against the same live canaries.
-    for (const [id, expected] of Object.entries(profiles)) {
-      const options = {
-        ...runtime,
-        configOverrides: selectProfile(id, expected),
-      };
+    const prompt = join(root, "prompt");
+    await writeFile(prompt, "Sandbox fixture");
+    const worker = new CodexSdkWorkerExecutor({ parentSandbox: sandbox });
+    const env = { ...runtime.env, HTTPS_PROXY };
+    // Use native preflight, but stop each SDK exec before it starts a model
+    // turn. Replay the actual child config and environment in command/exec.
+    async function workerLaunch(resumeThreadId?: string) {
+      const original = process.env;
+      const spawn = childProcess.spawn;
+      const captured = new Error("Captured worker launch");
+      let launch:
+        { configOverrides: string[]; env: Record<string, string> } | undefined;
+      process.env = { ...env, CODEX_CLI_PATH: process.execPath };
+      childProcess.spawn = ((
+        command: string,
+        args: readonly string[],
+        options: SpawnOptions,
+      ) => {
+        assert.equal(command, process.execPath);
+        if (args[0] !== "exec") {
+          assert.deepEqual(args.slice(-2), ["app-server", "--stdio"]);
+          return spawn(command, [...runtime.commandArgs, ...args], options);
+        }
+        assertFlagPair(args, "--cd", cwd);
+        assertReadOnlyWorkerPolicy(args);
+        assert.equal(args.includes("resume"), Boolean(resumeThreadId));
+        if (resumeThreadId)
+          assert.deepEqual(args.slice(-3), ["resume", "--", resumeThreadId]);
+        assert.equal(options.env?.HTTPS_PROXY, HTTPS_PROXY);
+        launch = {
+          configOverrides: nativeConfigOverrides(args),
+          env: options.env as Record<string, string>,
+        };
+        throw captured;
+      }) as typeof spawn;
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          worker.run(
+            workerRequest(prompt, cwd, {
+              resumeThreadId,
+              workerUsageDirectory: usage,
+              signal: runtime.signal,
+            }),
+          ),
+          (error) => error === captured,
+        );
+        assert.ok(launch);
+        return launch;
+      } finally {
+        process.env = original;
+        childProcess.spawn = spawn;
+        syncBuiltinESMExports();
+      }
+    }
+
+    for (const phase of ["control", "new", "resumed"]) {
+      const id = phase === "control" ? "control" : workerId;
+      const expected = id === "control" ? control : profile;
+      const launch =
+        id === "control"
+          ? { env, configOverrides: selectProfile(id, expected) }
+          : await workerLaunch(
+              phase === "resumed" ? "synthetic-thread" : undefined,
+            );
+      const options = { ...runtime, ...launch };
       await withPreflightClient(options, async (client) => {
         const { config } = await client.request("config/read", { cwd });
         assert.partialDeepStrictEqual(config, {
@@ -119,21 +199,26 @@ test(
             process.execPath,
             "--experimental-strip-types",
             join(import.meta.dirname, "support/worker-sandbox-probe.ts"),
-            id,
-            String(address.port),
+            phase,
+            String(port),
             String(udp.address().port),
+            launch.env.HTTPS_PROXY,
             ...roots.map(canary),
           ],
           cwd,
           timeoutMs: 10_000,
         });
-        assert.equal(result.exitCode, 0, String(result.stderr));
+        assert.equal(result.exitCode, 0, `${phase}: ${result.stderr}`);
         assert.equal(result.stdout, "synthetic");
       });
-      // The control must reach both listeners, and the worker must add nothing.
+      // A TCP connection counts even if the HTTP exchange didn't finish.
       if (id === "control" && !received.udp.length)
         await once(udp, "message", { signal: runtime.signal });
-      assert.deepEqual(received, { tcp: 1, udp: ["control"] }, id);
+      assert.deepEqual(
+        received,
+        { tcp: 1, udp: ["control"], proxy: 1, targets: ["canary.invalid:443"] },
+        phase,
+      );
     }
     for (const dir of roots) {
       const expected = dir === cwd ? "control" : "synthetic";

@@ -25,6 +25,25 @@ node --experimental-strip-types --test --test-concurrency=1 "tests/test_*.ts"
 
 Use the existing injected clocks for retry policy tests. Keep real timers, subprocesses, SQLite files, and isolated temporary directories in the lifecycle, locking, permissions, and stdio tests. Do not share writable fixtures between test files or rebuild the bundled plugin while another test is reading it.
 
+## Check Deep Scan worker permissions on Linux
+
+This [source test](tests/test_deep_scan_worker_sandbox.ts) runs before login, without a scan or a model request. It uses disposable files, a fresh Codex home, and the Codex version pinned in the [MCP lockfile](pnpm-lock.yaml). It cannot check a separately installed release. CLI `scan --dry-run` and SDK `preflight()` do not run this test.
+
+Use a disposable Linux environment with no real credentials. Run as the intended scan user with [Node.js](../../../sdk/typescript/README.md#install) and the [pinned pnpm version](../../../package.json). Bubblewrap must be able to create user and network namespaces under the existing host policy. On Ubuntu 24.04, run the [namespace check](../../../docs/bedrock.md#check-the-sandbox-on-an-ubuntu-ci-runner). If AppArmor or another host restriction blocks it, stop. Leave host policy unchanged.
+
+From the repository root, install dependencies, then run the test offline.
+
+```sh
+pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
+node --experimental-strip-types --test plugins/codex-security/mcp-app/tests/test_deep_scan_worker_sandbox.ts
+```
+
+The test captures the configuration and environment of a new worker and a worker resuming a synthetic thread ID. It stops both launches before the model turn and runs a bounded native `command/exec` under each set of settings. It does not resume a saved scan.
+
+The control must write to the workspace and reach the TCP and UDP listeners and the HTTP proxy. All three listen on loopback. The command explicitly sends HTTP `CONNECT` to the inherited `HTTPS_PROXY` address. The proxy acknowledges the request without resolving or contacting its target. With the launch settings for new and resumed workers, the command must read synthetic source, fail to write to the source or workspace, fail to read private state, and reach none of those listeners. Require an explicit pass. A skip, sandbox startup error, or failed control leaves enforcement unverified even if the test runner exits successfully.
+
+The test checks the configured profile and observes what the command can do. Codex's `command/exec` response does not yet [identify the profile it applied](https://github.com/openai/codex/issues/69619). A pass cannot establish isolation from an external gateway or certify a later scan. During a scan, workers can make their own model requests, so allowing only the parent process through a gateway can block inference. [Issue #2575](https://github.com/openai/codex-security/issues/2575) tracks the request for a supported check before login.
+
 ## SQLite runtime selection
 
 The plugin launcher prefers a Node.js runtime with built-in SQLite. For `snapshot-sqlite` it also checks for native backup support. On Linux it tries the remaining managed runtimes before the allowed system paths when a managed runtime lacks SQLite. Set `CODEX_MCP_NODE_PATH` to an absolute Node.js executable path to select a runtime explicitly. Commands such as `resolve-security-md` and workbench help work without SQLite.
