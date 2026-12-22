@@ -22,7 +22,7 @@ import {
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
-import { preparedRuntime, runtimePreparer } from "./support/api-events.js";
+import { preparedRuntime } from "./support/api-events.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import { VERSION } from "../src/version.js";
@@ -37,7 +37,6 @@ describe("CodexSecurity finding validation", () => {
     validationClient,
     temporaryDirectory,
     repositoryDirectories,
-    runtimeDirectories,
   } = createValidationFixtures();
 
   test.each(["before dispatch", "during validation"])(
@@ -492,7 +491,9 @@ describe("CodexSecurity finding validation", () => {
   );
 
   test("applies validation settings after resolving a named profile at the SDK process boundary", async () => {
-    const { root, repository, codexHome } = await runtimeDirectories();
+    const { root, repository } = await repositoryDirectories();
+    const codexHome = join(root, "codex-home");
+    await mkdir(codexHome);
     const preload = join(root, "validation-process.mjs");
     await writeFile(
       preload,
@@ -529,7 +530,10 @@ describe("CodexSecurity finding validation", () => {
       },
       {
         environment,
-        prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
+        prepareRuntime: async () => ({
+          ...preparedRuntime(codexHome),
+          environment,
+        }),
         createCodex: (options) =>
           new Codex({
             ...options,

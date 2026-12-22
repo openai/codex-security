@@ -54,6 +54,7 @@ import {
   type ScanAuthentication,
   ScanCostLimitExceededError,
   type DeepScanProgress,
+  type PatchOptions,
   type ScanOptions,
   type ScanProgress,
   type ScanSessionEvent,
@@ -373,6 +374,26 @@ describe("CodexSecurity orchestration", () => {
       expect(codex.config).not.toHaveProperty("safety_identifier");
     }
     expect(environment).toEqual({ codex_safety_identifier: "ambient-user" });
+  });
+
+  test("a late auth change cannot attribute a stored session to an excluded API key", async () => {
+    const { repository, codexHome } = await runtimeDirectories();
+    const options: PatchOptions = {
+      repositoryPath: repository,
+      finding: "Candidate",
+      auth: "chatgpt",
+      safetyIdentifier: "caller",
+    };
+    await using client = TestClient.withDependencies({
+      environment: { OPENAI_API_KEY: "excluded" },
+      prepareRuntime: async () => {
+        options.auth = "auto";
+        return preparedRuntime(codexHome);
+      },
+    });
+    await expect(client.patch(options)).rejects.toThrow(
+      "safetyIdentifier requires API-key authentication",
+    );
   });
 
   test("rejects blank, oversized and NUL-containing safety identifiers before preparing the runtime", async () => {
@@ -9330,14 +9351,12 @@ await import(pathToFileURL(process.argv[1]));
       });
       await withProtectedExecutableRoots([repository], async () => {
         const refused = `trusted PATH: ${executable}`;
-        const timeout = spyOn(AbortSignal, "timeout");
-        try {
+        {
+          using timeout = spyOn(AbortSignal, "timeout");
           await expect(
             runtime.probeCodexSandbox({ command: executable }, environment),
           ).rejects.toThrow(refused);
           expect(timeout).not.toHaveBeenCalled();
-        } finally {
-          timeout.mockRestore();
         }
         await expect(client.run(repository)).rejects.toThrow(refused);
       });

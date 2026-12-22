@@ -28,7 +28,10 @@ import {
   repositorySkill,
 } from "../src/validation/instructions.js";
 import { main } from "../src/cli.js";
-import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
+import {
+  exploitabilityReportSchema,
+  hostedReportSchema,
+} from "../src/validation/report/schema.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
@@ -93,19 +96,22 @@ function selectFrames(receiptId: string, indices = [0]) {
   }));
 }
 
-async function fixture(root: string) {
-  const repo = join(root, "repo");
-  await mkdir(repo);
-  await writeFile(
-    join(repo, path),
-    [
+async function fixture(
+  root: string,
+  files: Record<string, string> = {
+    [path]: [
       'import { decode } from "npm:sample-codec@1.0.0";',
       "export const handler = req => decode(req.body);",
       "export const job = plugin => plugin.decode(plugin.read());",
     ].join("\n"),
-  );
+  },
+) {
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  for (const [file, contents] of Object.entries(files))
+    await writeFile(join(repo, file), contents);
   git(repo, "init", "--quiet");
-  git(repo, "add", path);
+  git(repo, "add", ".");
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Example callers");
 
   async function invoke(
@@ -293,6 +299,7 @@ test("a hosted CVE investigation can assess a caller without a stack or a second
     observed_calls_found: 0,
   });
   const { report } = await run(["finalize", "--json"]);
+  expect(await run(["finalize", "--json"])).toEqual({ report });
   const [issue] = exploitabilityReportSchema.parse(report).vulnerabilities;
   expect(issue).toMatchObject({
     id: cve,
@@ -416,7 +423,10 @@ test("hosted assessments cite their own observations even when submitted in reve
   const stacks = ["handler", "job"].map((name, i) => ({
     labels: { caller: name },
     frames: [
-      { name: "decode" },
+      {
+        name: "decode",
+        package: { name: "sample-codec", version: handler.version },
+      },
       i === 0
         ? { name, location: "./" + path, line: 2, sourceRevision }
         : { name, location: path + ":3", sourceRevision },
@@ -501,6 +511,9 @@ test("hosted assessments cite their own observations even when submitted in reve
   const worker = assess(job);
   const submit = (items: unknown[]) => run(["record-assessments"], { items });
   await expect(
+    submit([assess({ ...handler, version: "1.0" })]),
+  ).rejects.toThrow("version must match");
+  await expect(
     submit([{ ...request, observationId: worker.observationId }]),
   ).rejects.toThrow(/observation|receipt/i);
   // Even with the job's own receipt, the handler's call site cannot establish the job's verdict.
@@ -566,32 +579,51 @@ test("hosted assessments cite their own observations even when submitted in reve
 });
 
 test.each([
-  { ecosystem: undefined, catalog: "Sample_Codec", frame: "Sample.Codec" },
-  { ecosystem: "npm", catalog: "sample-codec", frame: "sample-codec" },
+  { catalog: "Sample_Codec", frame: "Sample.Codec" },
+  { ecosystem: "npm" },
+  { semver: "sink" },
+  { semver: "advisory" },
 ])(
-  "checks the PyPI advisory against catalog package $catalog",
-  async ({ ecosystem, catalog, frame }) => {
+  "checks the PyPI package and version against %j",
+  async ({
+    ecosystem,
+    catalog = "sample-codec",
+    frame = "sample-codec",
+    semver,
+  }) => {
     await using dir = await scopedTemporaryDirectory("hosted-pypi-");
-    const { repo, run } = await fixture(dir.path);
-    const pypi = structuredClone(advisory);
-    pypi.affected[0]!.package.ecosystem = "PyPI";
+    const path = "app.py";
+    const pin = semver ? "4.1.3-rc.1" : "4.1.3rc1";
+    const { repo, run } = await fixture(dir.path, {
+      [path]:
+        "from sample_codec import decode\ndef handler(req): return decode(req.body)\n",
+      "requirements.txt": `sample-codec==${pin}\n`,
+    });
+    // SemVer orders uppercase RC before lowercase rc. PEP 440 treats them as equal.
+    const range = { type: "SEMVER", events: [{ introduced: "4.1.3-rc.1" }] };
+    const affected = {
+      package: { name: "sample-codec", ecosystem: "PyPI" },
+      ...(semver === "advisory" ? { ranges: [range] } : { versions: [pin] }),
+    };
     using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json(pypi),
+      Response.json({ ...advisory, affected: [affected] }),
     );
     const sink = {
-      id: "decoder",
-      function: "decode",
+      ...decodeSink,
       ecosystem,
       package: catalog,
-      versionScheme: "pep440",
-      affectedVersions: ["==1.0.0"],
-      preconditions: [],
+      versionScheme: semver === "sink" ? "semver" : "pep440",
+      affectedVersions: [semver === "sink" ? "<4.1.3-rc.1" : "<4.1.3.post1"],
     };
     await run(["init", cve, "--repo", repo], { sinks: [sink] });
     await run(["record-trigger-analysis"], {
       triggerAnalysis: [{ sinkId: sink.id, conditions: [] }],
     });
-    const pkg = { name: frame, version: handler.version, provenance: "stack" };
+    const pkg = {
+      name: frame,
+      version: semver ? "4.1.3-RC.1" : "4.1.3-rc.1",
+      provenance: "stack",
+    };
     const frames = [
       { name: sink.function, package: pkg },
       {
@@ -610,18 +642,45 @@ test.each([
     expect(sinkMatches).toEqual([{ ...match, caller: { path, line: 2 } }]);
     const receipt = await run(["read-evidence"], { id: receiptId });
     expect(receipt.result.structuredContent.sinkMatches).toEqual([match]);
-    const use = { ...handler, receiptSelections: selectFrames(receiptId) };
-    const record = run(["record-assessments"], {
-      items: [{ id: "handler", observationId: id, use }],
-    });
+    expect(receipt.result.structuredContent.stack.frames[0].package).toEqual(
+      pkg,
+    );
+    const use = {
+      ...handler,
+      evidence: [
+        { path, startLine: 1, endLine: 2, supports: ["affected_use"] },
+        {
+          path: "requirements.txt",
+          startLine: 1,
+          endLine: 1,
+          supports: ["affected_copy"],
+        },
+      ],
+      proof: {
+        sink: { function: sink.function, callSite: { path, line: 2 } },
+        conditions: [],
+      },
+      receiptSelections: selectFrames(receiptId),
+    };
+    const record = (version = pin) =>
+      run(["record-assessments"], {
+        items: [{ id: "handler", observationId: id, use: { ...use, version } }],
+      });
     if (ecosystem === "npm") {
-      await expect(record).rejects.toThrow(/expected ecosystem npm, got PyPI/i);
+      await expect(record()).rejects.toThrow(
+        /expected ecosystem npm, got PyPI/i,
+      );
       return;
     }
-    await record;
+    if (semver) {
+      await expect(record()).rejects.toThrow("version must match");
+      return;
+    }
+    await expect(record("4.1.3rc1+cpu")).rejects.toThrow("version must match");
+    await record();
     const { report } = await run(["finalize"]);
     expect(report.vulnerabilities[0].findings).toMatchObject([
-      { observationId: id, verdict: handler.verdict },
+      { observationId: id, verdict: handler.verdict, version: pin },
     ]);
     expect(lookup).toHaveBeenCalledTimes(1);
   },
@@ -909,6 +968,60 @@ test("a finalized investigation from another report version gives recovery instr
   }
 });
 
+test("saved reports must match the pinned investigation and their findings", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-final-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-assessments"], {
+    items: [{ id: "handler", use: handler }],
+  });
+  const report = hostedReportSchema.parse((await run(["finalize"])).report);
+  const [issue] = report.vulnerabilities;
+  const [analysis] = issue.analyses;
+  using db = openSqliteDatabase(state);
+  const replace = db.prepare(
+    "UPDATE records SET value=? WHERE kind='investigation' AND id='final'",
+  );
+  const current = db.prepare(
+    "SELECT value FROM records WHERE kind='investigation' AND id='final'",
+  );
+  async function reject(changes: object, error: RegExp) {
+    const value = JSON.stringify({ report: { ...report, ...changes } });
+    replace.run(value);
+    await expect(run(["finalize", "--json"])).rejects.toThrow(error);
+    expect(current.get()?.["value"]).toBe(value);
+  }
+  for (const change of [
+    { target: { ...report.target, sha: "a".repeat(40) } },
+    { target: { ...report.target, repository: "other" } },
+    { subject: { kind: "advisory", id: cve } },
+    { vulnerabilities: [{ ...issue, description: "Different hypothesis" }] },
+  ])
+    await reject(change, /does not match the pinned investigation/u);
+
+  const invalid = /Invalid investigation record investigation\/final/u;
+  await reject({ target: undefined }, invalid);
+  await reject({ vulnerabilities: [] }, invalid);
+  await reject({ vulnerabilities: [issue, issue] }, invalid);
+  for (const change of [
+    { analyses: [] },
+    { analyses: [analysis, analysis] },
+    { analyses: [{ ...analysis, coverage: undefined }] },
+    { analyses: [{ ...analysis, audit: undefined }] },
+    { findings: [{ ...issue.findings[0], analyzer: "stacks" }] },
+    { findings: [{ ...issue.findings[0], conclusionClaim: undefined }] },
+    { result: { ...issue.result, verdict: "ruled_out" } },
+    { result: { ...issue.result, verdict: "exploitable" } },
+    { result: { ...issue.result, review: { status: "approved" } } },
+    ...[[], [0, 0], [9]].map((findingRefs) => ({
+      result: { ...issue.result, findingRefs },
+    })),
+  ])
+    await reject({ vulnerabilities: [{ ...issue, ...change }] }, invalid);
+  replace.run(JSON.stringify({ report }));
+  expect(await run(["finalize", "--json"])).toEqual({ report });
+});
+
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
@@ -1178,6 +1291,7 @@ test("empty searches stay in coverage and require current evidence at export", a
   const { report } = await run(["finalize"]);
   const [issue] = report.vulnerabilities;
   expect(issue.findings).toEqual([]);
+  expect(await run(["finalize"])).toEqual({ report });
   expect(issue.result.verdict).toBe("unknown");
   expect(issue.analyses[0].coverage).toMatchObject({
     observations: { ids: [id], observed: 0, noMatch: 0, noCoverage: 1 },

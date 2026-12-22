@@ -173,6 +173,23 @@ test("progress-only never returns scan context when combined with other get-scan
   );
 });
 
+test("read-only progress polls can still observe a pre-receipt scan", async (t) => {
+  const { state, registerStandard, openDatabase } =
+    await createWorkbenchFixture(t);
+  const { scanId } = await registerStandard("legacy");
+  const read = () => native(state, "get-scan-progress", { scanId });
+  const before = read();
+  const db = openDatabase();
+  db.exec(
+    "DROP TABLE standard_reviewed_files; DELETE FROM schema_migrations WHERE version = 78",
+  );
+  assert.deepEqual(read(), before);
+  assert.equal(
+    db.prepare("SELECT 1 FROM schema_migrations WHERE version = 78").get(),
+    undefined,
+  );
+});
+
 test("progress-only upgrades a legacy progress record without loading the workspace", async (t) => {
   const { state, command, openDatabase, targetPath, scanRoot } =
     await createWorkbenchFixture(t);

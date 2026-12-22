@@ -125,10 +125,7 @@ export function privateReplayOverrides(
     if (value === null || saved === undefined) {
       result[key] = structuredClone(value);
     } else if (isRecord(value) && isRecord(saved)) {
-      const nested = privateReplayOverrides(
-        value as JsonObject,
-        saved as JsonObject,
-      );
+      const nested = privateReplayOverrides(value, saved);
       if (Object.keys(nested).length > 0) result[key] = nested;
     }
   }

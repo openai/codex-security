@@ -55,6 +55,12 @@ const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
 
+function isolatedTest(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    if (!runTestInSubprocess(import.meta.path, name)) await run();
+  });
+}
+
 function failRemoval(path: string | RegExp, before?: () => Promise<void>) {
   const remove = filesystem.rm;
   return spyOn(filesystem, "rm").mockImplementation(async (...args) => {
@@ -88,16 +94,32 @@ describe("multiscan", () => {
   ) {
     expect(git(path, "ls-remote", source, "HEAD")).toBe(`${revision}\tHEAD`);
     const host = dirname(path);
-    await executable(join(path, "git"), "#!/bin/sh\nexit 1\n");
-    await executable(join(host, "git"), "#!/bin/sh\nexit 0\n");
+    const tool = process.platform === "win32" ? "git.exe" : "git";
+    await executable(join(path, tool), "#!/bin/sh\nexit 1\n");
+    await executable(join(host, tool), "#!/bin/sh\nexit 0\n");
     const roots = await localFetchProtectionRoots(source);
     await withProtectedExecutableRoots(roots, async () => {
       const env = { PATH: [path, host].join(delimiter) };
       expect(await resolveTrustedExecutable("git", env, [])).toMatchObject({
-        executable: join(host, "git"),
+        executable: join(host, tool),
       });
     });
   }
+
+  test.each(["objects", "refs"])(
+    "skips tools in a linked worktree's external %s directory",
+    async (name) => {
+      const root = await temporaryDirectory();
+      const source = await repository(root, "source");
+      const linked = join(root, "linked");
+      git(source.path, "worktree", "add", "--detach", linked, source.revision);
+      const entry = join(source.path, ".git", name);
+      const storage = join(root, name);
+      await rename(entry, storage);
+      await linkDirectory(storage, entry);
+      await expectProtectedSource(linked, { ...source, path: storage });
+    },
+  );
 
   testPosix.each(["FIFO", "stale commondir alias"])(
     "protects only the selected suffixed repository after a %s",
@@ -845,14 +867,7 @@ describe("multiscan", () => {
     },
   );
 
-  test("ignores repository-local Git shims while preserving credential configuration", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "ignores repository-local Git shims while preserving credential configuration",
-      )
-    )
-      return;
+  isolatedTest("skips repository shims and keeps Git credentials", async () => {
     const paths = await fixture();
     const first = await repository(paths.root, "first");
     const second = await repository(paths.root, "second");
@@ -974,14 +989,7 @@ describe("multiscan", () => {
     }
   });
 
-  test("fetch excludes mixed-case repository variables and scopes credentials to the selected host", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "fetch excludes mixed-case repository variables and scopes credentials to the selected host",
-      )
-    )
-      return;
+  isolatedTest("fetch isolates Git variables and credentials", async () => {
     const { paths } = await repositoryFixture("isolated");
     const trace = join(paths.root, "git-events.jsonl");
 
@@ -1201,14 +1209,7 @@ describe("multiscan", () => {
   });
 });
 
-test("uses the pinned object format over conflicting Git defaults, including older SHA-1 clients", async () => {
-  if (
-    runTestInSubprocess(
-      import.meta.path,
-      "uses the pinned object format over conflicting Git defaults, including older SHA-1 clients",
-    )
-  )
-    return;
+isolatedTest("pins the Git object format over client defaults", async () => {
   for (const [format, fallback] of [
     ["sha256", "sha1"],
     ["sha1", "sha256"],

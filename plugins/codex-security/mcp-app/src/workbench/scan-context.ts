@@ -4,7 +4,6 @@ import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareTargetCheck } from "./checked-target";
 import { otherRunningDeepScans } from "./deep-admission";
 import { authorizeContext } from "./scan-owner";
-import { lstatSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
@@ -14,7 +13,11 @@ import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
 import { latestActivity, storedCost } from "./scan-summary";
-import { resolveScanId, scanThreadFields } from "./scan-thread";
+import {
+  requireScanHistory,
+  resolveScanId,
+  scanThreadFields,
+} from "./scan-thread";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -183,12 +186,7 @@ export async function getScan(
   path: string,
   request: z.infer<typeof scanContextRequest>,
 ) {
-  // A missing history profile is an empty database. Never create it for a read.
-  if (!lstatSync(path, { throwIfNoEntry: false })) {
-    if ([...request.scanId].length < 8)
-      throw new Error("Scan ID prefixes must be at least eight characters.");
-    throw new Error("Codex Security scan not found.");
-  }
+  requireScanHistory(path, request.scanId);
   const render = await readHistory(
     path,
     (database) => {
