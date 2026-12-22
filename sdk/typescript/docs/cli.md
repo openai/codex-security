@@ -2327,11 +2327,15 @@ fetching. Use `--recover` to scan in a fresh checkout, or inspect and move the
 existing checkout before an ordinary retry.
 If checkout cleanup previously failed, the next invocation removes it only when
 its marker still identifies the same directory and scan attempt. Older or
-replacement checkouts without a matching marker are preserved.
+replacement checkouts without a matching marker are preserved. Fresh attempts
+keep the checkout name but use a separate directory for each retry. Scoped
+checkouts remain until the campaign records their resolved paths in the ledger.
 
-Completed results are skipped only when their saved contract and seal are valid
-and the manifest records a completed scan. Damaged or unsuccessful results get a
-new attempt, including with `--recover`, while the old artifacts remain available.
+To reuse a completed result, the CLI verifies the saved contract, original
+request and manifest seal against the private scan registration. If the original
+request cannot be verified, restore the registration and receipt or use
+`--recover` to authorize a new attempt that may incur charges. New attempts use
+the original revision and scope and leave earlier artifacts available.
 When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
@@ -2386,14 +2390,15 @@ Recovery uses the campaign’s `--plugin-path` selection when
 looking up saved scans and retrieving Deep Scan sessions. The selected plugin
 also validates sealed scans whose receipts have yet to be recorded.
 
-Recovery requires a matching campaign manifest. It skips completed results
-(including saved results with legacy coverage notes) and repositories never started. For each latest
-failed or interrupted attempt:
+Recovery requires a matching campaign manifest. It skips verified completed results
+(including saved results with legacy coverage notes) and repositories never started.
+For each latest failed or interrupted attempt:
 
 - A sealed scan is recorded in `results.jsonl` without scanning again. If
   the workbench reports completion but the scan lacks a regular `report.md`
   file, recovery reports a failure for that attempt. Restore the report and
-  retry recovery, or run without `--recover` to start a new attempt.
+  retry recovery. If the original request is verified, running without
+  `--recover` starts a new attempt and may incur charges.
 - An eligible running Deep Scan resumes its original session, keeping its ID,
   workers, artifacts, settings, and accumulated cost. The start message shows
   the effective limit after applying both the saved limit and the new budget share.
@@ -2427,7 +2432,7 @@ ledger backup that includes every committed attempt, or start a separate campaig
 in a new `--output-dir`. If a repository exhausts its attempt numbers, starting
 a fresh attempt requires a new campaign.
 
-New attempts use `recovery-checkouts/<id>/attempt-<n>`. Recovery defaults to four
+New attempts use `recovery-checkouts/<id>/attempt-<n>/<id>`. Recovery defaults to four
 workers and one recovery/new attempt per repository. A resume connection failure
 stops only that repository for this invocation. Failed recovery checkouts remain;
 fresh completed checkouts are removed after recording their result.
@@ -2519,9 +2524,9 @@ stops the command before publication. You can still repeat selectors such as
 a `--no-` prefix.
 
 `publish findings` requires `--to`. With `--to local`, `--repository`
-takes a checkout path. Supply a stable `--source-key` on every run. Choose a
-different key when you use the same export path for another asset. The CLI
-does not remember keys by filename.
+takes a checkout path. Supply a stable `--source-key` for every file import.
+Choose a different key when you use the same export path for another asset.
+The CLI does not remember keys by filename.
 
 Omit `--provider` to detect the reader from the report contents. Detection and
 validation use the same bytes, including for gzip reports. Use `--provider` for
@@ -2539,6 +2544,18 @@ codex-security publish findings /private/path/endor-findings.json --provider end
 
 After reviewing the findings and exclusions, rerun the command without
 `--dry-run` and confirm. [Save or publish and verify](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md#save-or-publish-and-verify).
+
+A nonempty local import prints its import ID. From that checkout, preview the
+saved batch for upload without the original file or reader options.
+
+```sh
+codex-security publish findings --import-id ID --to cloud --repository CLOUD_REPO --dry-run
+```
+
+Review the account, destination, evidence and exclusions before removing
+`--dry-run` and confirming. This requires a Cloud-supported source and the
+original finding versions. The workbench records Cloud receipts for acknowledged
+versions. If any version has changed, review a current import instead.
 
 When you pass `--source-repository-url` to `publish findings`, the command warns
 on stderr to verify that every finding belongs to the repository you specify.
