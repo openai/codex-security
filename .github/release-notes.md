@@ -125,6 +125,15 @@
 - show how to preview scanner findings in Codex and the CLI ([#3832](https://github.com/openai/codex-security/pull/3832))
 - keep actions and scan status visible in narrow terminals ([#3710](https://github.com/openai/codex-security/pull/3710))
 - reuse the scan artifact writer for custom validation ([#3794](https://github.com/openai/codex-security/pull/3794))
+- preserve imported rule metadata in SARIF results ([#4014](https://github.com/openai/codex-security/pull/4014))
+- preserve neighboring TOML and JSONC settings ([#3707](https://github.com/openai/codex-security/pull/3707))
+- recheck overlapping edits before publication ([#3698](https://github.com/openai/codex-security/pull/3698))
+- save acknowledged issue IDs before fetching details ([#3700](https://github.com/openai/codex-security/pull/3700))
+- preserve batch failures and reject unsupported filters early ([#3706](https://github.com/openai/codex-security/pull/3706))
+- exclude linked Git object and ref directories from tool lookup ([#3151](https://github.com/openai/codex-security/pull/3151))
+- share inventory selection and size previews before rendering ([#3940](https://github.com/openai/codex-security/pull/3940))
+- simplify catalogue requests and group matches in selection order ([#3939](https://github.com/openai/codex-security/pull/3939))
+- account for shared layers and updates in container optimization ([#4187](https://github.com/openai/codex-security/pull/4187))
 
 </details>
 
