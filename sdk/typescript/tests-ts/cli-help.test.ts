@@ -640,6 +640,15 @@ describe("CLI help", () => {
     try {
       process.env["COMPLETE"] = "bash";
       for (const [words, candidate, index] of [
+        ["cs expl", ""],
+        ["cs --unknown = sk", "", 3],
+        ["cs info --format=ya", "--format=yaml"],
+        ["cs info --format = ya", "yaml", 4],
+        ["cs logout --format j", ""],
+        ["cs login --format=js", ""],
+        ["cs scan --mode", "standard\vdeep", 3],
+        ["cs scan --mode =", "standard\vdeep", 3],
+        ["cs --filter-output = login scan --mode = d", "deep"],
         ["cs scan im", "import"],
         ["cs scan import --input-f", "--input-format"],
         ["cs scan --format=m", ""],

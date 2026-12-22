@@ -624,6 +624,7 @@ describe("database-backed Linear publication integration", () => {
     });
     completed.environment["CODEX_SECURITY_LINEAR_PROJECT"] = "wrong-project";
     expect(await run("--project", OPTIONS.projectId)).toBe(0);
+    expect(calls).toBe(1);
     const result = JSON.parse(stdout.text()) as PublishScanResult;
     expect(result.counts).toEqual({ findings: 1, created: 1, failed: 0 });
     expect(result.warnings?.[0]).toContain(message);
@@ -640,6 +641,7 @@ describe("database-backed Linear publication integration", () => {
     const retry = connectedCli(completed, {
       preparePublicationStore: unexpected,
       resolveCodex: unexpected,
+      runCodex: unexpected,
       linearClient: unexpected,
       recordPublishedIssues: unexpected,
       writeReceipt: unexpected,
@@ -668,7 +670,6 @@ describe("database-backed Linear publication integration", () => {
         failed: 0,
       },
     });
-    expect(calls).toBe(1);
   });
 
   test("a skipped issue stays recorded when the connector reports conflicting IDs for a new issue", async () => {
