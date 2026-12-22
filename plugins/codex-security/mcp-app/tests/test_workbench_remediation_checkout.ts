@@ -17,6 +17,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,
@@ -692,12 +693,8 @@ test("reverse verification accepts a linked temporary directory", async (t) => {
   // macOS reports TMPDIR below /var, a link to /private/var.
   const alias = join(targetPath, "..", "linked-tmp");
   await symlink(tmpdir(), alias, "junction");
-  const saved = process.env.TMPDIR;
-  process.env.TMPDIR = alias;
-  t.after(() => {
-    if (saved === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = saved;
-  });
+  t.after(replaceEnvironment({ TMPDIR: alias, TEMP: alias }));
+  assert.equal(tmpdir(), alias);
   const attempt = await review(db, scanId, addedFile("added"));
   await writeFile(join(targetPath, "added"), "new\n");
   await attempt.check();
