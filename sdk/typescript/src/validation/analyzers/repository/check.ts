@@ -94,7 +94,7 @@ type Dependencies = {
 
 export type ReviewedCheckOptions = Pick<
   DependencyAgentRequest,
-  "directory" | "signal" | "model" | "effort" | "codex" | "cyberAccessProgram"
+  "directory" | "signal"
 > & {
   subject: string;
   vulnDescription?: string;
@@ -540,10 +540,6 @@ async function investigateIssue(
               if (!submitting) evidenceLimitations.add(message);
             },
           }),
-        model: options.model,
-        effort: options.effort,
-        codex: options.codex,
-        cyberAccessProgram: options.cyberAccessProgram,
       });
 
     const review = createReviewer({
