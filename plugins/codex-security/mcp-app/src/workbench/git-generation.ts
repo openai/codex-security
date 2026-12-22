@@ -26,7 +26,7 @@ import {
   toolHeader,
 } from "../helpers/inventory-git.ts";
 import { resolvedPathText } from "../helpers/helper-files.ts";
-import { ancestors, sameFile } from "../helpers/inventory-paths.ts";
+import { ancestors, exists, sameFile } from "../helpers/inventory-paths.ts";
 import { decodePosixBytes } from "../helpers/posix-path.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
 
@@ -54,6 +54,16 @@ export function* checkoutBoundaries(path: string, strict = true) {
     yield parent;
     yield resolvedPathText(parent, strict);
   }
+}
+
+// Host tools must not come from the launch directory. A filesystem root also
+// contains the installed tools, so exclude it only when it is a checkout.
+export function launchBoundary() {
+  const cwd = process.cwd();
+  // A Windows drive mapped to a directory is a root in name only.
+  const root =
+    dirname(cwd) === cwd && relative(cwd, resolvedPathText(cwd, false)) === "";
+  return root && !exists(join(cwd, ".git")) ? [] : [cwd];
 }
 
 // Treat every recorded and live checkout as untrusted, including the path
