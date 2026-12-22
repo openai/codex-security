@@ -53,6 +53,8 @@ import { sourceReferenceWarnings } from "./finding-source.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
+import { errorMessage } from "./errors.js";
+import { InvalidWorkerDraft } from "./deep-scan/worker-writer.js";
 import { hasReceipt, writeWorkerDraft } from "./deep-scan/artifacts.js";
 import coverageDocument from "../../schemas/coverage.schema.json" with { type: "json" };
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
@@ -494,22 +496,12 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
   }
 }
 
-export class InvalidWorkerDraft extends Error {}
-
-function parseWorkerDraft(input: unknown, scanId: string | undefined) {
+// Only synchronous input validation can ask for immediate correction.
+function validateWorkerInput<T>(check: () => T): T {
   try {
-    const parsed = parseScanDraft(input);
-    if (scanId !== parsed.scanId)
-      throw new Error(
-        "scan draft: scanId does not match the coordinator-bound worker scan.",
-      );
-    validateRetainedCoverage(parsed.reviewState);
-    return parsed;
+    return check();
   } catch (cause) {
-    throw new InvalidWorkerDraft(
-      cause instanceof Error ? cause.message : String(cause),
-      { cause },
-    );
+    throw new InvalidWorkerDraft(errorMessage(cause), { cause });
   }
 }
 
@@ -523,7 +515,14 @@ export async function recordCodexSecurityWorkerScanDraft(
       "scan draft: this operation requires a bound worker context.",
     );
   }
-  const parsed = parseWorkerDraft(input, context.scanId);
+  const parsed = validateWorkerInput(() => parseScanDraft(input));
+  if (context.scanId !== parsed.scanId) {
+    throw new InvalidWorkerDraft(
+      "scan draft: scanId does not match the coordinator-bound worker scan.",
+    );
+  }
+
+  validateWorkerInput(() => validateRetainedCoverage(parsed.reviewState));
   for (const surface of parsed.reviewState.surfaces) {
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
   }
@@ -1359,8 +1358,12 @@ async function preserveScanDraft(
   recovering?: SavedScanDraft[],
   savedArchives?: ArchivedDraft[],
 ): Promise<PreservedDraft> {
-  requireFiniteNumbers(input);
-  if (context.layout === "worker") validateWorkerReport(input);
+  if (context.layout === "worker") {
+    validateWorkerInput(() => {
+      requireFiniteNumbers(input);
+      validateWorkerReport(input);
+    });
+  } else requireFiniteNumbers(input);
   const warnings: string[] = [];
   const requiresClosureValidation =
     resolvedDeferred(input.reviewState).length > 0;
@@ -1620,6 +1623,7 @@ async function preserveScanDraft(
     savedSources,
     resolvedCandidateIds,
     ambiguousDeferredIds,
+    saveCheckpoint ? InvalidWorkerDraft : Error,
     retainedFinal?.input,
   );
   for (const surface of reopenedSurfaces) resolvedSurfaces.add(surface);
@@ -2085,6 +2089,7 @@ function reconcileResolvedDeferred(
   savedSources: SavedScanDraft[],
   resolvedCandidateIds: Set<string>,
   ambiguousIds: Set<string>,
+  InvalidClosure: new (message: string) => Error,
   retainedFinal?: CanonicalDraft,
 ): { closedDeferredIds: Set<string>; resolvedSurfaces: Set<DraftSurface> } {
   const activeDeferred = result.reviewState.deferred;
@@ -2147,7 +2152,7 @@ function reconcileResolvedDeferred(
   for (const closure of requestedClosures) {
     const id = closure.id;
     if (requested.has(id))
-      throw new Error(
+      throw new InvalidClosure(
         `scan draft: reviewState.resolvedDeferred repeats ${id}.`,
       );
     requested.add(id);
@@ -2155,11 +2160,11 @@ function reconcileResolvedDeferred(
   }
   for (const id of closures.keys()) {
     if (ambiguousIds.has(id))
-      throw new Error(
+      throw new InvalidClosure(
         `scan draft: reviewState.resolvedDeferred cannot close ambiguous saved deferred work: ${id}.`,
       );
     if (candidates.get(id) === "pending")
-      throw new Error(
+      throw new InvalidClosure(
         `scan draft: reviewState.resolvedDeferred cannot close candidate ${id}; record its finding or disposition.`,
       );
     if (candidates.has(id)) {
@@ -2168,11 +2173,11 @@ function reconcileResolvedDeferred(
       continue;
     }
     if (!closureSources.has(id) && !savedIds.has(id))
-      throw new Error(
+      throw new InvalidClosure(
         `scan draft: reviewState.resolvedDeferred names no saved generic deferral: ${id}.`,
       );
     if (activeIds.has(id))
-      throw new Error(
+      throw new InvalidClosure(
         `scan draft: resolved deferred work is still active: ${id}.`,
       );
   }

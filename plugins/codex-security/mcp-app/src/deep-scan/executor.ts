@@ -1,4 +1,5 @@
 import {
+  InvalidWorkerDraft,
   WORKER_DRAFT_TOOL,
   writerSettings,
   unavailableWriterError,
@@ -600,23 +601,11 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               if (event.type === "item.completed") {
                 if (draftCall === "completed") failures = 0;
                 if (draftCall === "failed" && ++failures === limit) {
-                  const result = event.item.result;
-                  const detail = result?.structured_content;
-                  // The MCP SDK rejects schema errors before invoking the writer.
-                  const invalidArguments = result?.content.some(
-                    (block) =>
-                      block.type === "text" &&
-                      typeof block.text === "string" &&
-                      block.text.startsWith(
-                        `MCP error -32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`,
-                      ),
-                  );
-                  draftSubmissionFailure =
-                    (isRecord(detail) &&
-                      detail.code === "invalid_worker_draft") ||
-                    invalidArguments
-                      ? "rejected"
-                      : "transport";
+                  draftSubmissionFailure = InvalidWorkerDraft.matches(
+                    event.item,
+                  )
+                    ? "rejected"
+                    : "transport";
                   await events.return(undefined);
                 }
               }

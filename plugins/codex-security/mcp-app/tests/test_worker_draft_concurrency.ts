@@ -44,12 +44,12 @@ async function worker(
   });
   return {
     output,
-    client,
-    draft: (id: string) =>
+    draft: (id: string, extra = {}) =>
       client.callTool({
         name: "record_codex_security_scan_draft",
         arguments: workerDraft([finding(id, `src/${id}.ts`)], {
           threatModel: { format: "markdown", content: `# ${id}\n` },
+          ...extra,
         }),
       }),
     async findings() {
@@ -78,7 +78,7 @@ function pauseRename(t: TestContext, destination: string) {
     }
     return rename(...args);
   });
-  return { blocked: blocked.promise, release: release.resolve };
+  return { blocked, release };
 }
 
 test("a blocked draft serializes the same worker’s writes while another worker publishes", async (t) => {
@@ -91,17 +91,17 @@ test("a blocked draft serializes the same worker’s writes while another worker
   );
   const pending = first.draft("first");
   try {
-    await blocked;
+    await blocked.promise;
     const next = first.draft("second");
     const reply = await other.draft("other");
     assert.equal(reply.isError, undefined);
     assert.deepEqual(await other.findings(), ["other"]);
-    release();
+    release.resolve();
     assert.equal((await pending).isError, undefined);
     assert.equal((await next).isError, undefined);
     assert.deepEqual(await first.findings(), ["first", "second"]);
   } finally {
-    release();
+    release.resolve();
     await pending;
   }
 });
@@ -125,17 +125,18 @@ test("a failed worker write releases the next registered draft", async (t) => {
   const failures = replies.filter((reply) => reply.isError);
   assert.equal(failures.length, 1);
   assert.equal(failures[0].structuredContent, undefined);
-  const wrongScan = await w.client.callTool({
-    name: "record_codex_security_scan_draft",
-    arguments: {
-      ...workerDraft([]),
-      scanId: "11111111-1111-4111-8111-111111111111",
+  const resolvedDeferred = [{ id: "unknown", reason: "Resolved" }];
+  for (const fields of [
+    { scanId: "11111111-1111-4111-8111-111111111111" },
+    {
+      complete: true,
+      reviewState: { ...workerDraft([]).reviewState, resolvedDeferred },
     },
-  });
-  assert.equal(wrongScan.isError, true);
-  assert.deepEqual(wrongScan.structuredContent, {
-    code: "invalid_worker_draft",
-  });
+  ]) {
+    const reply = await w.draft("invalid", fields);
+    assert.equal(reply.isError, true);
+    assert.deepEqual(reply.structuredContent, { code: "invalid_worker_draft" });
+  }
   const accepted = replies.findIndex((reply) => !reply.isError);
   assert.deepEqual(await w.findings(), [ids[accepted]]);
 });
@@ -153,14 +154,14 @@ for (const file of ["result.json", "threatmodel.md"]) {
     const { blocked, release } = pauseRename(t, destination);
     const draft = first.draft("first");
     try {
-      await blocked;
+      await blocked.promise;
       const queued = first.draft("queued");
       const published = finishWorkerDrafts(token).then(() =>
         existsSync(destination),
       );
       // The attempt marker is revoked even while the active write is blocked.
       await t.waitFor(() => !existsSync(token));
-      release();
+      release.resolve();
       assert.equal(await published, true);
       assert.equal((await queued).isError, true);
       const retry = path.join(root, "retry.toml");
@@ -174,7 +175,7 @@ for (const file of ["result.json", "threatmodel.md"]) {
         assert.equal(existsSync(marker + ".sqlite"), false);
       }
     } finally {
-      release();
+      release.resolve();
       await draft;
     }
   });

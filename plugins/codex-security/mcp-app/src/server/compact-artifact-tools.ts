@@ -44,10 +44,10 @@ import {
   getCodexSecurityCompletedScan,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
-  InvalidWorkerDraft,
   scanDraftInputSchema,
   scanDraftToolResponse,
 } from "../artifact-scan-draft.js";
+import { InvalidWorkerDraft } from "../deep-scan/worker-writer.js";
 
 import {
   readArtifactInputSchema,
@@ -319,7 +319,7 @@ function compact<Input>(
       if (!(error instanceof InvalidWorkerDraft)) throw error;
       return {
         isError: true,
-        structuredContent: { code: "invalid_worker_draft" },
+        structuredContent: { code: InvalidWorkerDraft.code },
         content: [{ type: "text" as const, text: error.message }],
       };
     }

@@ -1,3 +1,4 @@
+import type { McpToolCallItem } from "@openai/codex-sdk";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { executablePathForSpawn } from "../executable-path.js";
@@ -7,6 +8,23 @@ import { ConfirmedWriterUnavailableError } from "./errors.js";
 import type { DeepScanPermissionProfilePreflightOptions } from "./permission-profile-preflight.js";
 
 export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
+export class InvalidWorkerDraft extends Error {
+  static readonly code = "invalid_worker_draft";
+
+  static matches({ result }: McpToolCallItem) {
+    if (!result) return false;
+    if (record(result.structured_content)?.code === this.code) return true;
+    // MCP rejects schema errors before our handler can attach its error code.
+    const prefix = `MCP error -32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`;
+    return result.content.some(
+      (block) =>
+        block.type === "text" &&
+        typeof block.text === "string" &&
+        block.text.startsWith(prefix),
+    );
+  }
+}
+
 export type WriterUnavailable = "missing" | { detail: string };
 
 // Extract only visibility settings. In particular, transport and provider

@@ -101,20 +101,12 @@ try {
   await test("Deep worker lifecycle", async (t) => {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
-    await check(
-      t,
-      testDraftSubmissionLimit,
-      "only accepted drafts reset an attempt's failure streak",
-    );
-    for (const mode of [
-      "completed",
-      "capped",
-      "capped with profile",
-    ] as const) {
+    await check(t, testDraftSubmissionLimit);
+    for (const mode of ["completed", "capped", "profiled cap"] as const) {
       await check(
         t,
         () => testWorkerShutdown(mode),
-        `reap a stubborn worker (${mode})`,
+        `worker shutdown (${mode})`,
       );
     }
     if (process.platform !== "win32") {
@@ -2656,7 +2648,7 @@ async function testStreamTerminationWithoutTerminalEventFails() {
 }
 
 async function testWorkerShutdown(
-  mode: "completed" | "capped" | "capped with profile",
+  mode: "completed" | "capped" | "profiled cap",
 ) {
   const profiled = mode !== "capped";
   const capped = mode !== "completed";
@@ -2672,15 +2664,12 @@ async function testWorkerShutdown(
   );
   const prompt = path.join(fixture.root, "prompt.md");
   const hang = "COMPLETE_THEN_HANG_IGNORE_TERMINATION";
+  const schemaError = resultWithText(
+    `MCP error -32602: Input validation error: Invalid arguments for tool ${failedArtifactTool.tool}: invalid draft`,
+  );
   const failure = {
     type: "item.completed",
-    item: {
-      ...failedArtifactTool,
-      result: {
-        ...resultWithText("Invalid draft"),
-        structured_content: { code: "invalid_worker_draft" },
-      },
-    },
+    item: { ...failedArtifactTool, result: schemaError },
   };
   await writeFile(
     prompt,
@@ -2713,10 +2702,7 @@ async function testWorkerShutdown(
     const result = await Promise.race([execution, deadline.promise]);
     controller.abort("canceled siblings");
     assert.ok(worker);
-    assert.ok(
-      worker.exitCode !== null || worker.signalCode !== null,
-      "worker still running",
-    );
+    assert.notEqual(worker.exitCode ?? worker.signalCode, null);
     if (process.platform !== "win32")
       assert.equal(worker.signalCode, "SIGKILL");
     const { argv } = await readJson(fixture.markerPath);
