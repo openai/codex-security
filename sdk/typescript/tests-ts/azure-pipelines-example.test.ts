@@ -138,22 +138,49 @@ test("passes a diff revision literally, without evaluating shell syntax", () => 
   expect(result.args.slice(-2)).toEqual(["--diff", base]);
 });
 
-for (const status of [1, 130]) {
-  test(`preserves scan exit ${status} and records it for subsequent tasks`, () => {
+const filename = "src/example.py";
+const cliOutput = {
+  MOCK_STDOUT: JSON.stringify({ file: filename }),
+  MOCK_STDERR: `Finding finalized · [high] Example · ${filename}:1\n`,
+};
+
+for (const status of [0, 1, 2, 130]) {
+  test(`keeps scan output out of the agent log and preserves exit ${status}`, () => {
     const result = runStep(scan, {
-      MOCK_EXIT_CODE: String(status),
       FAIL_ON_SEVERITY: "high",
+      ...cliOutput,
+      MOCK_EXIT_CODE: String(status),
     });
-    expect(result.status).toBe(status);
     expect(result.args.slice(-2)).toEqual(["--fail-on-severity", "high"]);
+    expect(result.status).toBe(status);
     expect(result.stdout).toBe(
       `##vso[task.setvariable variable=scanExitCode]${status}\n`,
     );
+    expect(result.stderr).toBe("");
+    const reports = join(result.directory, "reports");
+    expect(readFileSync(join(reports, "result.json"), "utf8")).toBe(
+      cliOutput.MOCK_STDOUT + "\n",
+    );
+    expect(readFileSync(join(reports, "scan.log"), "utf8")).toBe(
+      cliOutput.MOCK_STDERR,
+    );
+  });
+}
+
+for (const status of [0, 2]) {
+  test(`keeps both export streams out of the agent log on exit ${status}`, () => {
+    const result = runStep(sarif, {
+      ...cliOutput,
+      MOCK_EXIT_CODE: String(status),
+    });
+    expect(result.status).toBe(status);
+    expect(result.stdout).toBe(
+      status === 0 ? "##vso[task.setvariable variable=sarifReady]true\n" : "",
+    );
+    expect(result.stderr).toBe("");
     expect(
-      JSON.parse(
-        readFileSync(join(result.directory, "reports/result.json"), "utf8"),
-      ),
-    ).toEqual({ mock: true });
+      readFileSync(join(result.directory, "reports/export.log"), "utf8"),
+    ).toBe(cliOutput.MOCK_STDOUT + "\n" + cliOutput.MOCK_STDERR);
   });
 }
 
