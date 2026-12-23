@@ -1,17 +1,26 @@
 export const ARTIFACT_EXPORT_FILENAMES = {
   csv: "findings.csv",
-  "servicenow-avit": "servicenow-avit.csv",
+  html: "findings.html",
   json: "findings.json",
   sarif: "results.sarif",
   md: "threatmodel.md",
+  "servicenow-avit": "servicenow-avit.csv",
 } as const;
 export type ExportFormat = keyof typeof ARTIFACT_EXPORT_FILENAMES;
 export type ExportArtifactKind = "findings" | "threat-model";
 
+// The plugin typechecks the SDK copy with only plugin dependencies installed.
+type JsonValue =
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
 export interface ArtifactProjection {
   contents?: Buffer;
   stderr: string;
-  metadata?: string;
+  metadata?: {
+    path: string;
+    provenance: Record<string, JsonValue>;
+    threatModel: Record<string, unknown>;
+  };
 }
 
 export interface ArtifactExportArguments {
@@ -46,7 +55,7 @@ export function resolveArtifactFormat(
     throw new Failure(
       artifact === "threat-model"
         ? "Threat-model exports only support --export-format md."
-        : "Findings exports support --export-format csv, json, sarif, or servicenow-avit.",
+        : "Findings exports support --export-format csv, html, json, sarif, or servicenow-avit.",
     );
   }
   if (selected === "servicenow-avit" && !avitTemplate) {

@@ -11,7 +11,11 @@ import {
   validateExternalEvidence,
   validateExternalEvidenceJson,
 } from "./external-import-contract.js";
-import type { ImportedPackage, Provider } from "./external-import-models.js";
+import type {
+  ImportedLocation,
+  ImportedPackage,
+  Provider,
+} from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
   linkedIssueIds,
@@ -20,6 +24,7 @@ import {
   singleFindingValidationIssue,
 } from "./continuum-validation-evidence.js";
 import {
+  locationLine,
   array,
   awsTimestampSeconds,
   concreteVersion,
@@ -172,12 +177,6 @@ function* findingCodeLocations(
   }
 }
 
-function locationLine(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : null;
-}
-
 function codeLocations(
   ranges: Iterable<{
     filePath: unknown;
@@ -186,27 +185,27 @@ function codeLocations(
     code?: unknown;
   }>,
 ) {
-  const locations: { path: string; line: number | null }[] = [];
-  const seen = new Set<string>();
+  const locations = new Map<string, Required<ImportedLocation>>();
+  let primary: string | undefined;
   let endLine: number | null = null;
   let snippet: string | null = null;
   for (const range of ranges) {
     const path = repositoryFilePath(range.filePath);
     if (!path) continue;
     const line = locationLine(range.startLine);
-    const end = locationLine(range.endLine);
     const key = JSON.stringify([path, line]);
-    if (!seen.has(key)) {
-      seen.add(key);
-      locations.push({ path, line });
-    }
+    locations.set(key, { path, line });
     // The flat location and first nested location can describe the same range.
-    if (locations[0]!.path === path && locations[0]!.line === line) {
-      if (line !== null && end !== null && end >= line) endLine ??= end;
+    primary ??= key;
+    if (key === primary) {
+      endLine ??= locationLine(range.endLine, line);
       snippet ??= text(range.code);
     }
   }
-  return { locations, code: { end_line: endLine, snippet } };
+  return {
+    locations: [...locations.values()],
+    code: { end_line: endLine, snippet },
+  };
 }
 
 function reportRows(input: unknown) {
@@ -295,7 +294,7 @@ function findingPatchDestination(
     const arn = record(patch, "Continuum patch artifact")["issueArn"];
     if (arn !== expected && (arn !== undefined || links.length > 1))
       throw new Error(
-        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with codex-security import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
+        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
       );
   }
   return destination;

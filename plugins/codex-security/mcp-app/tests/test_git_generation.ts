@@ -1,29 +1,52 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import {
+import fs, {
   mkdirSync,
   readFileSync,
   renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
-import { after, test } from "node:test";
+import { join, parse, resolve } from "node:path";
+import { test } from "node:test";
 import {
   enclosingCheckouts,
   filesystemId,
   gitGeneration,
+  launchBoundary,
 } from "../src/workbench/git-generation.ts";
 import { importModule, syncBuiltinMocks } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { migrationsThrough, open } from "./workbench-database-fixture.ts";
 
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const posix = { skip: process.platform === "win32" };
 const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
+
+test("a Windows share root stays protected even without a visible .git", (t) => {
+  const share = "\\\\server\\share\\";
+  t.mock.method(fs.realpathSync, "native", () => share);
+  t.mock.method(fs, "lstatSync", () => undefined);
+  syncBuiltinMocks(t);
+  assert.deepEqual(launchBoundary(share), [share]);
+});
+
+for (const marker of ["file", "directory", "EACCES", "EIO"]) {
+  test(`a launch root stays protected when .git lookup returns ${marker}`, (t) => {
+    const root = parse(fs.realpathSync.native(process.cwd())).root;
+    const lstat = fs.lstatSync;
+    t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+      if (String(args[0]) !== join(root, ".git")) return lstat(...args);
+      if (marker === "file") return lstat(import.meta.filename);
+      if (marker === "directory") return lstat(import.meta.dirname);
+      throw Object.assign(new Error(marker), { code: marker });
+    });
+    syncBuiltinMocks(t);
+    assert.deepEqual(launchBoundary(root), [root]);
+  });
+}
 
 test("a file in a saved path does not hide an enclosing checkout", async () => {
   const root = await temporary.create("checkout-");
@@ -262,6 +285,7 @@ test(
         nativeImageMagic.add(0x7f454c46);
         export { applyMigrations } from "./migrations";
         export { repositoryScope, setupTools } from "./repository-scope";
+        export { stableTargetId } from "./repository-migrations";
         export { targetBinding } from "./workspace-setup";
         export { findingGroups } from "./finding-groups";
         export { checkoutFailure } from "./scan-target";
@@ -283,7 +307,7 @@ test(
             Number(ns / 1_000_000_000n) + Number(ns % 1_000_000_000n) * 1e-9;
           return [
             path,
-            device,
+            filesystemId(device),
             filesystemId(info.ino),
             rounded ? BigInt(Math.trunc(seconds * 1e9)) : ns,
           ];
@@ -294,6 +318,45 @@ test(
         hash("sha256", ["git-generation-v2", ...fields, "."].join("\0"))
       );
     };
+    // Python kept a trailing slash in drafts while hashing the normalized
+    // target. An unscanned draft has no saved device to infer after remount.
+    const draft = open(t, ":memory:", migrationsThrough(85));
+    const targetId = app.stableTargetId(repo);
+    const device = statSync(join(repo, ".git"), { bigint: true }).dev;
+    draft
+      .prepare(
+        `INSERT INTO security_targets(id,current_path,display_name,repository_identity,created_at,updated_at)
+       VALUES (?,?,'repo',?,?,?)`,
+      )
+      .run(targetId, repo + "/", old(device + 1n), timestamp, timestamp);
+    draft
+      .prepare(
+        `INSERT INTO workspaces(id,target_id,target_path,created_at,updated_at)
+       VALUES ('draft',?,?,?,?)`,
+      )
+      .run(targetId, repo + "/", timestamp, timestamp);
+    app.applyMigrations(draft);
+    const bindDraft = () =>
+      app.targetBinding(
+        draft,
+        { targetPath: repo, targetMetadata: { isGit: true } },
+        app.setupTools(repo, draft),
+      );
+    assert.throws(bindDraft, /refusing to reuse/);
+    draft
+      .prepare("UPDATE security_targets SET repository_identity=?")
+      .run(old(device, true));
+    bindDraft().register(timestamp);
+    assert.equal(
+      draft.prepare("SELECT target_path FROM workspaces").get()!.target_path,
+      repo,
+    );
+    assert.equal(
+      draft.prepare("SELECT repository_identity FROM security_targets").get()!
+        .repository_identity,
+      identity.generation,
+    );
+
     for (const [id, path] of [
       ["repo", repo],
       ["linked", linked],

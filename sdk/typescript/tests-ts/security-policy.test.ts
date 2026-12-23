@@ -15,6 +15,7 @@ import {
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as artifactExport from "../src/artifact-export.js";
 import * as policyDiff from "../src/security-policy-diff.js";
 import {
   inspectSecurityPolicySources,
@@ -66,6 +67,24 @@ function nodeModule(name: string, root: string) {
   ]);
   return pathToFileURL(output).href;
 }
+
+test("a directory swap inside threat-model export cannot redirect publication", async () => {
+  const f = await fixture();
+  const archived = join(f.root, "archived");
+  const project = artifactExport.writeThreatModel;
+  using _export = spyOn(
+    artifactExport,
+    "writeThreatModel",
+  ).mockImplementationOnce(async (...args) => {
+    await rename(f.outputDir, archived);
+    // An identical manifest is valid, but it belongs to a different directory.
+    await cp(archived, f.outputDir, { recursive: true });
+    return project(...args);
+  });
+  await expect(f.generate()).rejects.toThrow("Policy output directory changed");
+  expect(await readdir(f.outputDir)).not.toContain("threatmodel.md");
+  expect(await readdir(archived)).not.toContain("threatmodel.md");
+});
 
 test("stores policy drafts separately from scans and rejects linked state children", async () => {
   const f = await fixture();
@@ -985,18 +1004,14 @@ test("preview rechecks target and inherited policies after computing the diff", 
   await mkdir(component);
   const draft = await f.generate({ path: "component" });
   const compute = policyDiff.securityPolicyUnifiedDiff;
-  const preview = spyOn(policyDiff, "securityPolicyUnifiedDiff");
-  try {
-    for (const directory of [component, f.repository]) {
-      preview.mockImplementationOnce(async (...args) => {
-        await policy(directory, "concurrent");
-        return compute(...args);
-      });
-      await expect(securityPolicyDiff(draft)).rejects.toThrow(changed);
-      await rm(guidance(directory));
-    }
-  } finally {
-    preview.mockRestore();
+  using preview = spyOn(policyDiff, "securityPolicyUnifiedDiff");
+  for (const directory of [component, f.repository]) {
+    preview.mockImplementationOnce(async (...args) => {
+      await policy(directory, "concurrent");
+      return compute(...args);
+    });
+    await expect(securityPolicyDiff(draft)).rejects.toThrow(changed);
+    await rm(guidance(directory));
   }
 });
 

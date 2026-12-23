@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import {
   stepEnabled,
-  workflow as loadWorkflow,
   parseWorkflow,
   expression,
   type WorkflowStep,
 } from "./support/workflow.js";
 import {
+  argumentsFor,
   runCliInstallation,
   runWorkflowScript,
 } from "./support/workflow-script.js";
@@ -31,55 +31,38 @@ const temporaryDirectories = createTemporaryDirectoriesSync();
 
 afterEach(temporaryDirectories.cleanup);
 
-for (const [name, flow] of [
-  ["example", workflow],
-  ["Invoice Desk", loadWorkflow("invoice-desk-scan")],
-] as const) {
-  test(`${name} sets up Python only for a legacy CLI`, () => {
-    const steps = flow.jobs["scan"]!.steps!;
-    const install = steps.find((step) => step.id === "install")!;
-    const setup = steps.find((step) =>
-      step.uses?.startsWith("actions/setup-python@"),
-    )!;
-    expect(steps.indexOf(setup)).toBeGreaterThan(steps.indexOf(install));
-    for (const legacy of [false, true]) {
-      const result = runCliInstallation(
-        temporaryDirectories.create("workflow install "),
-        install.run!,
-        legacy,
-      );
-      expect(result.status, result.stderr).toBe(0);
-      const outputs = Object.fromEntries(
-        new URLSearchParams(result.output.trim()),
-      );
-      expect(stepEnabled(setup, { install: { outputs } })).toBe(legacy);
-    }
-  });
-}
+test("example sets up Python only for a legacy CLI", () => {
+  const install = steps.find((step) => step.id === "install")!;
+  const setup = steps.find((step) =>
+    step.uses?.startsWith("actions/setup-python@"),
+  )!;
+  expect(steps.indexOf(setup)).toBeGreaterThan(steps.indexOf(install));
+  for (const legacy of [false, true]) {
+    const result = runCliInstallation(
+      temporaryDirectories.create("workflow install "),
+      install.run!,
+      legacy,
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(stepEnabled(setup, { install: result })).toBe(legacy);
+  }
+});
 
 function runStep(step: WorkflowStep, overrides: Record<string, string> = {}) {
   const directory = temporaryDirectories.create("codex actions example ");
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
-  const result = runWorkflowScript(
-    directory,
-    step.run,
-    {
-      RUNNER_TEMP: root,
-      GITHUB_WORKSPACE: `${root}/repository with spaces`,
-      GITHUB_OUTPUT: `${root}/outputs`,
-      EVENT_NAME: "workflow_dispatch",
-      BASE_SHA: "",
-      FAIL_ON_SEVERITY: "",
-      ...overrides,
-    },
-    ["-e", "-o", "pipefail"],
-    "$RUNNER_TEMP/arguments",
-  );
-  const args = readFileSync(join(directory, "arguments"), "utf8")
-    .split("\0")
-    .slice(0, -1);
-  return { ...result, directory, root, args };
+  const result = runWorkflowScript(directory, step.run, {
+    RUNNER_TEMP: root,
+    ARGUMENTS_PATH: `${root}/arguments`,
+    GITHUB_WORKSPACE: `${root}/repository with spaces`,
+    GITHUB_OUTPUT: `${root}/outputs`,
+    EVENT_NAME: "workflow_dispatch",
+    BASE_SHA: "",
+    FAIL_ON_SEVERITY: "",
+    ...overrides,
+  });
+  return { ...result, directory, root, args: argumentsFor(directory) };
 }
 
 test("scans PR changes at the default merge checkout with literal arguments", () => {
@@ -105,6 +88,7 @@ test("scans PR changes at the default merge checkout with literal arguments", ()
 test("manual scans have no default severity or diff gate", () => {
   const result = runStep(scan);
   expect(result.status).toBe(0);
+  expect(result.args[0]).toBe("scan");
   expect(result.args).not.toContain("--diff");
   expect(result.args).not.toContain("--fail-on-severity");
   expect(job.env!["FAIL_ON_SEVERITY"]).toBe("");

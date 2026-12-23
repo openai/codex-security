@@ -1,7 +1,19 @@
-import { writeJsonLines } from "./support/json.js";
-import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import {
+  observedEventKey,
+  saveLiveActivityPaths,
+  saveObservedActivity,
+} from "../src/observed-activities.js";
+import {
+  appendFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
@@ -11,7 +23,10 @@ import {
   readScanLogs,
 } from "../src/scan-logs.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { legacyMessage, parentMetadata } from "./support/usage-rollout.js";
+import {
+  legacyMessage,
+  writeSessionEvents as writeSession,
+} from "./support/usage-rollout.js";
 
 const temporaryHome = useTestDirectory(afterEach, "codex-security-scan-logs-");
 
@@ -25,34 +40,6 @@ function parentScan() {
 
 function readParentLogs(codexHome: string | readonly string[]) {
   return readScanLogs({ scanId: "scan-1", threadId: "parent", codexHome });
-}
-
-async function writeSession(
-  home: string,
-  threadId: string,
-  events: Record<string, unknown>[] = [],
-  {
-    parent,
-    timestamp,
-    cwd,
-  }: { parent?: string; timestamp?: string; cwd?: string } = {},
-) {
-  const directory = join(home, "sessions", "2026", "08", "11");
-  await mkdir(directory, { recursive: true });
-  const path = join(directory, `rollout-${threadId}.jsonl`);
-  await writeJsonLines(path, [
-    {
-      type: "session_meta",
-      payload: {
-        id: threadId,
-        ...(timestamp === undefined ? {} : { timestamp }),
-        ...(cwd === undefined ? {} : { cwd }),
-        ...(parent === undefined ? {} : parentMetadata(parent, "source")),
-      },
-    },
-    ...events,
-  ]);
-  return path;
 }
 
 function commandEvent(command: string, id: string, timestamp?: string) {
@@ -95,18 +82,164 @@ const desktop = {
 const allowMissingRoot = { allowMissingRoot: true };
 
 describe("saved scan logs", () => {
+  const call = commandEvent('type "c:/WORK/repo/Src/A.ts"', "call-1", during);
+  const observation = (threadId: string, event = call) => ({
+    eventKey: observedEventKey(threadId, event)!,
+    paths: ["Src/A.ts"],
+  });
+
+  test("replays repeated SDK item IDs in capture order within each scan and thread", async () => {
+    const home = await temporaryHome();
+    await writeSession(home, "parent", [call]);
+    await writeSession(home, "worker", [], { parent: "parent" });
+    const activity = (path: string) => ({
+      id: "item_0",
+      kind: "tool" as const,
+      status: "running" as const,
+      paths: [path],
+    });
+    const save = (
+      occurrence: string,
+      path: string,
+      scan = "scan-1",
+      thread = "parent",
+    ) => saveLiveActivityPaths(home, scan, thread, activity(path), occurrence);
+    await Promise.all([
+      save("run:4", "A.ts"),
+      save("run:4", "A.ts"),
+      save("run:4", "other.ts", "scan-2"),
+      save("run:4", "worker.ts", "scan-1", "worker"),
+    ]);
+    await save("run:4", "retry.ts");
+    await save("run:15", "B.ts");
+    await save("resume:1", "C.ts");
+    const logs = await readParentLogs(home);
+    expect(
+      logs.sessions.map((s) => [s.threadId, s.observedActivities]),
+    ).toEqual([
+      ["parent", [activity("A.ts"), activity("B.ts"), activity("C.ts")]],
+      ["worker", [activity("worker.ts")]],
+    ]);
+    expect(logs.events).toContainEqual({ threadId: "parent", event: call });
+    const second = await readScanLogs({
+      codexHome: home,
+      scanId: "scan-2",
+      threadId: "parent",
+    });
+    expect(second.sessions[0]?.observedActivities).toEqual([
+      activity("other.ts"),
+    ]);
+  });
+
+  test("keeps a deeply nested native event readable when a path receipt exists", async () => {
+    const home = await temporaryHome();
+    const path = await writeSession(home, "parent", [call]);
+    await saveObservedActivity(home, "scan-1", {
+      // SQLite key saved by #2684 for the parent thread's call.
+      eventKey:
+        "be3bc56611e1a7dee9533d424d0fab88f6fb56eeb652f89fcbf1de639fb66e98",
+      paths: ["Src/A.ts"],
+    });
+    const nested =
+      '{"type":"response_item","payload":{"type":"function_call","arguments":' +
+      "[".repeat(20_000) +
+      "0" +
+      "]".repeat(20_000) +
+      "}}\n";
+    await appendFile(path, nested);
+    const result = await readParentLogs(home);
+    expect(result.events).toHaveLength(3);
+    expect(result.events[1]?.["paths"]).toEqual(["Src/A.ts"]);
+    expect(result.events[2]?.["paths"]).toBeUndefined();
+  });
+
+  test.each(["directory", "journal"])(
+    "ignores a linked activity-path %s and preserves the raw log",
+    async (kind) => {
+      const home = await temporaryHome();
+      const redirected = await temporaryHome();
+      const directory = join(home, "activity-paths");
+      if (kind === "journal") await mkdir(directory);
+      await symlink(
+        redirected,
+        kind === "directory"
+          ? directory
+          : join(directory, "observations.sqlite3-journal"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      await writeSession(home, "parent", [call]);
+      await saveObservedActivity(home, "scan-1", observation("parent"));
+      expect(await readdir(redirected)).toEqual([]);
+      if (kind === "journal")
+        expect(await readdir(directory)).toEqual([
+          "observations.sqlite3-journal",
+        ]);
+      const logs = await readParentLogs(home);
+      expect(logs.events.at(-1)).toEqual({ threadId: "parent", event: call });
+    },
+  );
+
+  test("attaches worker paths only to the original scan, thread and in-scope call", async () => {
+    const home = await temporaryHome();
+    const other = await temporaryHome();
+    const previous = { ...call, timestamp: before };
+    const repeated = { ...call, timestamp: start };
+    const changed = commandEvent(
+      'type "c:/WORK/repo/Src/B.ts"',
+      "call-1",
+      during,
+    );
+    await writeSession(home, "parent", [call]);
+    await writeSession(home, "worker", [previous, repeated, call, changed], {
+      parent: "parent",
+    });
+    const record = observation("worker");
+    await Promise.all([
+      saveObservedActivity(other, "scan-1", record),
+      saveObservedActivity(other, "scan-1", record),
+      saveObservedActivity(home, "scan-1", observation("worker", previous)),
+    ]);
+    await saveObservedActivity(other, "scan-1", {
+      ...record,
+      paths: ["retry.ts"],
+    });
+    const read = (scanId: string) =>
+      readSavedScanLogs(
+        {
+          ...parentScan(),
+          scanId,
+          lifecycle: { startedAt: start },
+          progress: completion,
+          logCompletedAt: finish,
+        },
+        [home, other],
+      );
+    const logs = await read("scan-1");
+    expect(logs.events).toEqual([
+      expect.objectContaining({ threadId: "parent" }),
+      { threadId: "parent", event: call },
+      expect.objectContaining({ threadId: "worker" }),
+      { threadId: "worker", event: repeated },
+      { threadId: "worker", event: call, paths: ["Src/A.ts"] },
+      { threadId: "worker", event: changed },
+    ]);
+    expect((await read("scan-2")).events).toEqual(
+      logs.events.map(({ paths: _, ...row }) => row),
+    );
+  });
+
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
     const first = await temporaryHome();
     const second = await temporaryHome();
     const compressed = await temporaryHome();
-    const archive = await temporaryHome();
     const a = commandEvent("first", "call-a", later);
     const b = commandEvent("duplicate", "call-b", start);
     const c = commandEvent("last", "call-c", during);
     await writeSession(first, "parent", [a]);
     const active = await writeSession(second, "parent", [a, b, b]);
     const path = await writeSession(compressed, "parent", [a, b, b, c]);
-    const contents = await readFile(path);
+    // The final event has no trailing newline.
+    const contents = (await readFile(path)).subarray(0, -1);
     await writeFile(
       path + ".zst",
       Buffer.concat([
@@ -115,24 +248,17 @@ describe("saved scan logs", () => {
       ]),
     );
     unlinkSync(path);
-    await cp(join(compressed, "sessions"), join(archive, "archived_sessions"), {
-      recursive: true,
-    });
     expect(await findScanSession(compressed, "parent")).toMatchObject({
       path: path + ".zst",
     });
     const live = await readParentLogs([first, second]);
     expect(live.sessions.map((s) => s.path)).toEqual([active]);
-    const result = await readParentLogs([archive, first, second]);
+    const sessions = join(compressed, "sessions");
+    const archive = join(compressed, "archived_sessions");
+    await rename(sessions, archive);
+    const result = await readParentLogs([compressed, first, second]);
     expect(result.sessions.map((s) => s.path)).toEqual([
-      join(
-        archive,
-        "archived_sessions",
-        "2026",
-        "08",
-        "11",
-        "rollout-parent.jsonl.zst",
-      ),
+      join(archive, relative(sessions, path + ".zst")),
     ]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
   });
@@ -567,24 +693,16 @@ describe("saved scan logs", () => {
       parent: "parent",
     });
     const parse = JSON.parse;
-    const spy = spyOn(JSON, "parse").mockImplementation((line, reviver) => {
+    using _spy = spyOn(JSON, "parse").mockImplementation((line, reviver) => {
       const event = parse(line, reviver);
       if (event?.payload?.id === "parent") unlinkSync(parent);
       return event;
     });
-    try {
-      const logs = await readSavedScanLogs(
-        parentScan(),
-        home,
-        allowMissingRoot,
-      );
-      expect(logs.events).toEqual([
-        expect.objectContaining({ threadId: "worker" }),
-        { threadId: "worker", event: legacyMessage("available") },
-      ]);
-    } finally {
-      spy.mockRestore();
-    }
+    const logs = await readSavedScanLogs(parentScan(), home, allowMissingRoot);
+    expect(logs.events).toEqual([
+      expect.objectContaining({ threadId: "worker" }),
+      { threadId: "worker", event: legacyMessage("available") },
+    ]);
   });
 
   test("treats a lone carriage return as a compressed metadata line boundary", async () => {
@@ -640,18 +758,14 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent");
     await writeSession(home, "other", [privateEvent]);
     await writeSession(copy, "other", [privateEvent, privateEvent]);
-    const parse = spyOn(JSON, "parse");
-    try {
-      const result = await readParentLogs([home, copy]);
-      expect(ids(result)).toEqual(["parent"]);
-      expect(
-        parse.mock.calls.some(([line]) =>
-          line.includes("UNRELATED_PRIVATE_EVENT_BODY"),
-        ),
-      ).toBe(false);
-    } finally {
-      parse.mockRestore();
-    }
+    using parse = spyOn(JSON, "parse");
+    const result = await readParentLogs([home, copy]);
+    expect(ids(result)).toEqual(["parent"]);
+    expect(
+      parse.mock.calls.some(([line]) =>
+        line.includes("UNRELATED_PRIVATE_EVENT_BODY"),
+      ),
+    ).toBe(false);
   });
 
   test("preserves large selected events past malformed metadata prefixes", async () => {

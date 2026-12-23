@@ -3,9 +3,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
-import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
+import { configuredCodexHome, readNativeCodexHomeConfig } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { isConfigTable } from "./config.js";
+import { isTomlTable } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
@@ -38,9 +38,9 @@ export async function sendFeedback(
   const { scan, environment, includeLogs } = options;
   options.signal?.throwIfAborted();
   const codexHome = codexSecurityCredentialHome(environment);
-  const config = await readCodexHomeConfig(environment);
+  const config = await readNativeCodexHomeConfig(environment);
   const feedback = config["feedback"];
-  if (feedback !== undefined && !isConfigTable(feedback))
+  if (feedback !== undefined && !isTomlTable(feedback))
     throw new CodexSecurityError(
       "Codex feedback must be a table. Use feedback.enabled = false to disable feedback.",
     );
@@ -98,17 +98,15 @@ export async function sendFeedback(
         signal: options.signal,
       },
     );
-    const { lines, send, close, errors } = openCodexStdio(
+    const { lines, send, sendRequest, close, errors } = openCodexStdio(
       child,
       options.signal,
     );
     let pendingId = 1;
     let uploaded = false;
     try {
-      send({
-        id: 1,
-        method: "initialize",
-        params: { clientInfo: { name: "codex-security", version: VERSION } },
+      sendRequest(1, "initialize", {
+        clientInfo: { name: "codex-security", version: VERSION },
       });
       for await (const line of lines) {
         options.signal?.throwIfAborted();
@@ -123,24 +121,20 @@ export async function sendFeedback(
         if (message.id === 1) {
           pendingId = 2;
           send({ method: "initialized" });
-          send({
-            id: 2,
-            method: "feedback/upload",
-            params: {
-              classification: "bug",
-              reason: options.reason,
-              threadId,
-              includeLogs,
-              extraLogFiles,
-              tags: {
-                codex_security_version: VERSION,
-                codex_security_plugin_version: BUNDLED_PLUGIN_VERSION,
-                codex_security_codex_version: CODEX_EXECUTABLE_VERSION,
-                codex_security_sdk_version: CODEX_SDK_VERSION,
-                ...(scan === undefined
-                  ? {}
-                  : { codex_security_scan_id: scan.scanId }),
-              },
+          sendRequest(2, "feedback/upload", {
+            classification: "bug",
+            reason: options.reason,
+            threadId,
+            includeLogs,
+            extraLogFiles,
+            tags: {
+              codex_security_version: VERSION,
+              codex_security_plugin_version: BUNDLED_PLUGIN_VERSION,
+              codex_security_codex_version: CODEX_EXECUTABLE_VERSION,
+              codex_security_sdk_version: CODEX_SDK_VERSION,
+              ...(scan === undefined
+                ? {}
+                : { codex_security_scan_id: scan.scanId }),
             },
           });
         } else {

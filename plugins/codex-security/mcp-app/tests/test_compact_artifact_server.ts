@@ -1,10 +1,12 @@
 import Ajv2020 from "ajv/dist/2020.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Finding } from "../src/models.ts";
 import { gitText } from "../scripts/git.mjs";
@@ -15,8 +17,20 @@ import {
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
 import { installedPlugin as pluginRoot } from "./support/commands.ts";
-import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
-import { readJson, snapshotScanDraft } from "./support/json.ts";
+import { importSource } from "./import-module.ts";
+import {
+  apiSurface,
+  finding,
+  workerDraft,
+  candidateValidation as validation,
+  candidateAttackPath as attackPath,
+} from "./scan-draft-fixture.ts";
+import {
+  jsonLines,
+  readJson,
+  readJsonLines,
+  snapshotScanDraft,
+} from "./support/json.ts";
 
 type WorkspaceResult = {
   workspace: { id: string; results: { scanId: string; scanDir: string } };
@@ -719,12 +733,259 @@ const standardDenied: PhaseCall[] = [
   [validate, { validations: [] }],
   [assess, { attackPaths: [] }],
 ];
+test("standard corrections without anchors preserve triage through Stop, completion and restart", async (t) => {
+  for (const action of ["cancel_codex_security_scan", complete]) {
+    const { repo, state, connect } = await artifactFixture(t);
+    const tools = await connect();
+    const start = async (thread = owner) => {
+      const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+        "start_codex_security_standard_scan",
+        { targetPath: repo },
+        thread,
+      );
+      return { scanId, handoffClaimToken };
+    };
+    const rows = (swap: boolean, anchored: boolean) =>
+      [0, 1].map((i) => ({
+        ...finding("output", fixtureFile),
+        identity: anchored ? { anchor: "site-" + i } : undefined,
+        locations: [{ path: fixtureFile, startLine: i + 1 }],
+        provenance: {
+          source: "local_plugin",
+          candidateId: "c" + (swap ? 1 - i : i),
+        },
+      }));
+    const reviewState = {
+      surfaces: [{ label: "Output", disposition: "reported" }],
+      deferred: [],
+      explicitExclusions: [],
+    };
+    const first = await start(randomUUID());
+    await tools.call(recordDraft, {
+      ...first,
+      reviewState,
+      findings: rows(false, true),
+      complete: true,
+    });
+    await tools.call(complete, first);
+    const original = await tools.call<CompletedResult>(getCompleted, first);
+    const [a, b] = original.findings.findings;
+    await tools.call("set_codex_security_finding_triage", {
+      occurrenceId: a!.occurrenceId,
+      status: "closed",
+      closeReason: "false_positive",
+      note: "First site only.",
+    });
+    const second = await start();
+    await tools.call(recordDraft, {
+      ...second,
+      reviewState,
+      findings: rows(true, true),
+      complete: false,
+    });
+    await tools.call(recordDraft, {
+      ...second,
+      reviewState,
+      findings: rows(false, false),
+      complete: action === complete,
+    });
+    await tools.call(
+      action,
+      action === complete ? second : { scanId: second.scanId },
+    );
+    await tools.close();
+    const reopened = await connect();
+    const page = await reopened.call<{ findings: { findingId: string }[] }>(
+      "list_codex_security_global_findings",
+      { status: "open" },
+    );
+    assert.deepEqual(
+      page.findings.map((row) => row.findingId),
+      [b!.findingId],
+    );
+    const ids = withDatabase(state, (db) =>
+      db
+        .prepare(
+          "SELECT o.finding_id FROM finding_occurrences o JOIN finding_locations l ON l.occurrence_id = o.id WHERE o.scan_id = ? ORDER BY l.start_line",
+        )
+        .all(second.scanId),
+    );
+    assert.deepEqual(
+      ids.map((row) => row.finding_id),
+      [a!.findingId, b!.findingId],
+    );
+  }
+});
+
+test("dismissing a finding titled in another script does not hide the next one", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  async function scan(titles: string[]) {
+    const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+      "start_codex_security_standard_scan",
+      { targetPath: repo },
+      randomUUID(),
+    );
+    const claim = { scanId, handoffClaimToken };
+    await tools.call(recordDraft, {
+      ...claim,
+      reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+      findings: titles.map((title) => ({
+        ...finding("output", fixtureFile),
+        identity: undefined,
+        title,
+      })),
+    });
+    await tools.call(complete, claim);
+    const result = await tools.call<CompletedResult>(getCompleted, claim);
+    return result.findings.findings;
+  }
+  const dismissed = "缺少鉴权：/用户/订单";
+  const added = "缺少鉴权：/用户订单";
+  const [first] = await scan([dismissed]);
+  await tools.call("set_codex_security_finding_triage", {
+    occurrenceId: first!.occurrenceId,
+    status: "closed",
+    closeReason: "false_positive",
+    note: "Only administrators can access this route.",
+  });
+  await scan([added, dismissed]);
+  const page = await tools.call<{ findings: { title: string }[] }>(
+    "list_codex_security_global_findings",
+    { status: "open" },
+  );
+  assert.deepEqual(
+    page.findings.map((row) => row.title),
+    [added],
+  );
+});
+
+test("a final draft can resolve a task from an overlapping progress save", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const draft = { scanId, handoffClaimToken, findings: [] };
+  const review = { surfaces: [], explicitExclusions: [] };
+  const id = "check-caller";
+  const [progress, final] = await Promise.all([
+    tools.call(recordDraft, {
+      ...draft,
+      complete: false,
+      reviewState: { ...review, deferred: [{ id, reason: "Review caller." }] },
+    }),
+    tools.call(recordDraft, {
+      ...draft,
+      complete: true,
+      reviewState: {
+        ...review,
+        deferred: [],
+        resolvedDeferred: [{ id, reason: "Verified caller checks access." }],
+      },
+    }),
+  ]);
+  assert.equal(progress.complete, false);
+  assert.equal(typeof progress.nextStep, "string");
+  assert.equal(final.complete, true);
+  assert.equal(final.nextStep, undefined);
+  const { scan } = await readJson(scanDir, "scan-manifest.json");
+  assert.notEqual(scan.complete, false);
+  assert.deepEqual(scan.reviewState.deferred, []);
+});
+
+test("a second server waits for an earlier Standard draft before resolving its task", async (t) => {
+  const { root, state, repo, connect } = await artifactFixture(t);
+  const { withScanCompletionLock } = (await importSource(
+    "src/workbench/completion-lock.ts",
+  )) as typeof import("../src/workbench/completion-lock.ts");
+  // Observe actual contention without changing the SQLite result.
+  const observer = path.join(root, "observe-lock.cjs");
+  await writeFile(
+    observer,
+    `
+    const db = require("node:sqlite").DatabaseSync.prototype;
+    const exec = db.exec;
+    db.exec = function(sql) {
+      try { return exec.apply(this, arguments); }
+      catch (error) {
+        if (sql === "BEGIN EXCLUSIVE" && error.errcode === 5)
+          require("node:fs").writeFileSync(process.env.WAIT_MARKER, "");
+        throw error;
+      }
+    };
+    `,
+  );
+  const marker = (complete: boolean) =>
+    path.join(root, complete ? "waiting-final" : "waiting-progress");
+  const writer = (complete: boolean) =>
+    connect({
+      NODE_OPTIONS: `--require ${JSON.stringify(observer.replaceAll("\\", "/"))}`,
+      WAIT_MARKER: marker(complete),
+    });
+  const [first, second] = await Promise.all([writer(false), writer(true)]);
+  const { scanDir, scanId, handoffClaimToken } = await first.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  await second.reject(
+    recordDraft,
+    {
+      scanId,
+      findings: [],
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    },
+    missingClaim,
+    "other",
+  );
+  assert.equal(
+    existsSync(
+      path.join(state, "completion-locks", scanId + ".draft.lock.sqlite"),
+    ),
+    false,
+  );
+  const id = "review-caller";
+  async function save(complete: boolean) {
+    const tools = complete ? second : first;
+    const call = tools.call(recordDraft, {
+      scanId,
+      handoffClaimToken,
+      findings: [],
+      complete,
+      reviewState: {
+        surfaces: [],
+        explicitExclusions: [],
+        deferred: complete ? [] : [{ id, reason: "Review caller." }],
+        ...(complete && {
+          resolvedDeferred: [{ id, reason: "Reviewed caller." }],
+        }),
+      },
+    });
+    while (!existsSync(marker(complete)))
+      assert.equal(await Promise.race([call, delay(20)]), undefined);
+    return { call };
+  }
+  // Hold publication until the first writer is staged and the second writer
+  // has attempted to acquire the first writer's draft lock.
+  const calls = await withScanCompletionLock(state, scanId, async () => [
+    (await save(false)).call,
+    (await save(true)).call,
+  ]);
+  const [progress, final] = await Promise.all(calls);
+  assert.equal(progress.complete, false);
+  assert.equal(final.complete, true);
+  const { scan } = await readJson(scanDir, "scan-manifest.json");
+  assert.notEqual(scan.complete, false);
+  assert.deepEqual(scan.reviewState.deferred, []);
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
   await writeFile(
     path.join(repo, fixtureFile),
-    "export const execute = (query: string) => connection.execute(query);\n",
+    "export const execute = (query: string) =>\n  connection.execute(query);\n",
   );
   const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
     "start_codex_security_standard_scan",
@@ -853,6 +1114,7 @@ test("standard checkpoints assign and retain task identities through phase chang
   ]);
   assert.deepEqual(drafted, {
     scanId,
+    complete: true,
     findingCount: 1,
     surfaceCount: 1,
     deferredCount: 3,
@@ -941,34 +1203,11 @@ test("only the live continuation can read and update a deep scan's saved invento
 
   const candidateId = seededCandidate.candidate_id;
   const second = { ...seededCandidate, candidate_id: "candidate-valid" };
-  const originalLedger = [seededCandidate, second]
-    .map((row) => JSON.stringify(row) + "\n")
-    .join("");
+  const originalLedger = jsonLines([seededCandidate, second]);
   const originalInventory = "./src/fixture.ts\n";
   await mkdir(discovery, { recursive: true });
   await writeFile(inventory, originalInventory);
   await writeFile(ledger, originalLedger);
-  const validation = {
-    disposition: "reportable",
-    method: "Static source-to-sink trace.",
-    confidence: "high",
-    confidence_rationale: "The vulnerable code path is directly visible.",
-    rubric: ["The source is attacker-controlled."],
-    evidence: ["The source line directly reaches the sink."],
-    counterevidence_or_proof_gap: "No effective control was found.",
-    remaining_uncertainty: "",
-  };
-  const attackPath = {
-    decision: "reportable",
-    dataflow: "Request input reaches the SQL sink.",
-    reachability: "The handler is reachable.",
-    counterevidence: "No effective control was found.",
-    impact: "high",
-    likelihood: "medium",
-    severity: "high",
-    severity_rationale: "The sink accepts attacker-controlled input.",
-    change_conditions: "Parameterized queries remove the issue.",
-  };
   const suppressed = { ...validation, disposition: "suppressed" };
   const approved = {
     scanId,
@@ -1014,21 +1253,26 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(next.nextCursor, undefined);
   await tools.reject(listCandidates, { scanId }, missingClaim, null);
   await tools.reject(validate, approved, missingClaim, "other");
-  await tools.reject(
-    validate,
-    {
-      scanId,
-      validations: [
-        { candidateId, validation },
-        {
-          candidateId: second.candidate_id,
-          validation: { ...validation, confidence: "certain" },
-        },
-      ],
-    },
-    /confidence/,
-  );
-  assert.equal(await readFile(ledger, "utf8"), originalLedger);
+  for (const [fields, reason] of [
+    [{ confidence: "certain" }, /confidence/],
+    [{ disposition: "partially_validated" }, /disposition/],
+  ] as const) {
+    await tools.reject(
+      validate,
+      {
+        scanId,
+        validations: [
+          { candidateId, validation },
+          {
+            candidateId: second.candidate_id,
+            validation: { ...validation, ...fields },
+          },
+        ],
+      },
+      reason,
+    );
+    assert.equal(await readFile(ledger, "utf8"), originalLedger);
+  }
   assert.deepEqual(await tools.call(validate, approved), {
     kind: "candidate_validations",
     operation: "replace",
@@ -1059,17 +1303,10 @@ test("only the live continuation can read and update a deep scan's saved invento
     rowsWritten: 1,
   });
   const saved = await readFile(ledger, "utf8");
-  const rows = saved
-    .trimEnd()
-    .split("\n")
-    .map((s) => JSON.parse(s));
-  assert.equal(rows.length, 2);
-  assert.partialDeepStrictEqual(rows[0], {
-    candidate_id: candidateId,
-    validation,
-    attack_path: attackPath,
-  });
-  assert.deepEqual(rows[1], { ...second, validation: suppressed });
+  assert.deepEqual(await readJsonLines(ledger), [
+    { ...seededCandidate, validation, attack_path: attackPath },
+    { ...second, validation: suppressed },
+  ]);
 
   withDatabase(state, (db) => {
     db.prepare("UPDATE scans SET handoff_claim_token = ? WHERE id = ?").run(
@@ -1100,6 +1337,105 @@ test("only the live continuation can read and update a deep scan's saved invento
     await tools.reject(name, args, /owned by a different continuation/);
   assert.equal(await readFile(ledger, "utf8"), saved);
   assert.equal(await readFile(inventory, "utf8"), originalInventory);
+});
+
+test("an independent client can resume a reviewed finding feed after revisions and sealing", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { workspace } = await tools.call<WorkspaceResult>(
+    "start_codex_security_prompt_only_scan",
+    {
+      targetPath: repo,
+      scope: ".",
+      mode: "standard",
+    },
+  );
+  const { scanId } = workspace.results;
+  type Update = {
+    title: string;
+    findingId: string;
+    kind: string;
+    changedFields?: string[];
+  };
+  type Page = {
+    status: string;
+    nextCursor: number;
+    hasMore: boolean;
+    updates: Update[];
+  };
+  let cursor = 0;
+  async function replay(status: string) {
+    const reader = await connect();
+    const updates: Update[] = [];
+    let more: boolean;
+    do {
+      const { text, value } = await reader.reply<Page>(
+        "list_codex_security_finding_updates",
+        { scanId, afterCursor: cursor, limit: 1 },
+        null,
+      );
+      assert.deepEqual(JSON.parse(text!), value);
+      assert.equal(value.status, status);
+      assert.equal(value.updates.length, 1);
+      assert.equal(value.nextCursor, ++cursor);
+      more = value.hasMore;
+      updates.push(...value.updates);
+    } while (more);
+    return updates;
+  }
+  const validation = {
+    method: "Static review",
+    summary: "Reviewed the source and caller.",
+  };
+  const kept = { ...finding("kept", fixtureFile), validation };
+  const removed = {
+    ...finding("removed", fixtureFile),
+    validation,
+    provenance: { source: "local_plugin", candidateId: "removed" },
+  };
+  const draft = { ...workerDraft([kept, removed]), scanId, complete: false };
+  await tools.call(recordDraft, draft);
+  const initial = await replay("running");
+  assert.deepEqual(
+    initial.map((u) => u.kind),
+    ["reviewed", "reviewed"],
+  );
+  const keptId = initial.find((u) => u.title === kept.title)!.findingId;
+  const removedId = initial.find((u) => u.title === removed.title)!.findingId;
+  const revision = {
+    ...draft,
+    findings: [{ ...kept, severity: { level: "medium" } }],
+    reviewState: {
+      ...draft.reviewState,
+      surfaces: [
+        {
+          label: "Reviewed second observation",
+          disposition: "rejected",
+          candidateId: "removed",
+          notes: "The second observation was rejected after review.",
+        },
+      ],
+    },
+  };
+  await tools.call(recordDraft, revision);
+  await tools.call(recordDraft, revision);
+  await tools.call(recordDraft, { ...revision, complete: true });
+  await tools.call(complete, { scanId });
+  const changes = await replay("complete");
+  assert.deepEqual(
+    changes.map((u) => [u.kind, u.findingId]),
+    [
+      ["updated", keptId],
+      ["withdrawn", removedId],
+      ["finalized", keptId],
+    ],
+  );
+  assert.deepEqual(changes[0].changedFields, ["severity"]);
+  const saved = await tools.call<CompletedResult>(getCompleted, { scanId });
+  assert.deepEqual(
+    saved.findings.findings.map((f) => f.findingId),
+    [keptId],
+  );
 });
 
 for (const present of [true, false]) {

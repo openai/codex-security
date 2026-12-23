@@ -177,8 +177,10 @@ requests without exclusions retain the previous scope shape.
 
 Repository and path scans can start with local changes at the requested commit.
 The manifest records a `git_worktree` target with the revision and snapshot
-digest when those changes affect the snapshot. A detected change during the
-scan still fails the receipt, even when HEAD stays the same.
+digest when those changes affect the snapshot. If files change during the scan,
+the workbench saves a warning. The host can still receive a completed report
+when HEAD matches the requested commit. Findings may reflect local edits.
+Committed diff scans still require a clean checkout.
 
 Every included path must exist at the frozen revision and resolve inside the
 repository before execution. A missing path, including one that exists only in
@@ -245,6 +247,21 @@ claims an unassigned scan. The session ID can differ from the thread ID.
 Preserve `_meta["x-codex-turn-metadata"].parent_thread_id` on subagent calls.
 A subagent can write only to a scan already assigned to it. Have the parent
 save the final draft for its own scan.
+
+For Standard repository and path scans, the draft tool returns `complete`
+for the draft saved by that call after merging prior work. A `draft_written`
+receipt can describe a progress save. The MCP server processes draft writes
+for the same scan in arrival order. Use one writer per scan. Servers
+sharing a workbench serialize Standard parent saves after authorization.
+Across servers a final save can still reach validation first. Wait for a
+checkpoint's receipt before resolving a task it introduces.
+
+Before ending the turn, wait for all calls to finish and check both
+`scan-manifest.json` and `findings.json`. A later save can reopen the
+draft. If `scan.complete` is explicitly false, finish the
+outstanding review and save an updated final draft in the same turn. A final
+manifest can omit the flag. Leave blocked reviews incomplete. The CLI cannot
+request another turn after the executor returns.
 
 Before using the bundled diff review tools, the host must bind `scanId` to
 the executor's thread. On Linux, run

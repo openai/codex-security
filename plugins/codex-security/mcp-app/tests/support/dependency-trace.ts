@@ -1,17 +1,9 @@
-import type { TestContext } from "node:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
   TraceEvidence,
   TraceResult,
 } from "../../src/dependency-trace/types.ts";
-import { createTemporaryDirectories } from "./temporary-directories.ts";
-
-export function traceDirectories(t: TestContext) {
-  const directories = createTemporaryDirectories(true);
-  t.after(directories.cleanup);
-  return directories;
-}
 
 export async function writeSources(
   root: string,

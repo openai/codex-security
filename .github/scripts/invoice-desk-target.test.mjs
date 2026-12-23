@@ -16,45 +16,21 @@ const context = {
   sha: mainSha,
   event: { inputs: { pr_number: "7", source_sha: sourceSha } },
 };
-function pullRequest(overrides = {}) {
-  return {
-    number: 7,
-    state: "open",
-    draft: false,
-    base: { ref: "main", repo: { full_name: repository } },
-    head: { sha: sourceSha, repo: { full_name: repository } },
-    ...overrides,
-  };
-}
 
+const pr = {
+  number: 7,
+  state: "open",
+  draft: false,
+  base: { ref: "main", repo: { full_name: repository } },
+  head: { sha: sourceSha, repo: { full_name: repository } },
+};
 const unexpectedLookup = () => assert.fail("unexpected PR lookup");
 
-test("approval rechecks the originally selected PR and revision", async () => {
-  const pr = pullRequest({
-    draft: true,
-    head: { sha: sourceSha, repo: { full_name: "contributor/invoices" } },
-  });
-  const lookup = (number) => {
-    assert.equal(number, "7");
-    return pr;
-  };
-  const target = await resolveScanTarget(context, lookup);
-  assert.deepEqual(target, { pr: 7, sha: sourceSha });
-  const approved = {
-    ...context,
-    target,
-    event: { inputs: { pr_number: "9", source_sha: mainSha } },
-  };
-  assert.deepEqual(await resolveScanTarget(approved, lookup), target);
-  pr.head.sha = mainSha;
-  assert.equal(await resolveScanTarget(approved, lookup), null);
-  assert.equal(await resolveScanTarget(context, lookup), null);
-});
-
-test("a PR must still be open against this repository's main branch", async () => {
-  const pr = pullRequest();
+test("selection and approval require the same open PR revision against this repository's main branch", async () => {
   const target = await resolveScanTarget(context, () => pr);
+  assert.deepEqual(target, { pr: 7, sha: sourceSha });
   for (const change of [
+    { head: { ...pr.head, sha: mainSha } },
     { state: "closed" },
     { base: { ...pr.base, ref: "release" } },
     { base: { ...pr.base, repo: { full_name: "other/invoices" } } },
@@ -65,18 +41,10 @@ test("a PR must still be open against this repository's main branch", async () =
   }
 });
 
-test("manual and approved baselines use the trusted workflow commit", async () => {
-  const target = { pr: 0, sha: mainSha };
+test("a manual baseline uses the trusted workflow commit", async () => {
   assert.deepEqual(
     await resolveScanTarget({ ...context, event: {} }, unexpectedLookup),
-    target,
-  );
-  assert.deepEqual(
-    await resolveScanTarget(
-      { ...context, target: { pr: 0, sha: sourceSha } },
-      unexpectedLookup,
-    ),
-    target,
+    { pr: 0, sha: mainSha },
   );
 });
 
@@ -96,7 +64,7 @@ test("incomplete or invalid PR inputs fail instead of falling back to a baseline
 
 test("PR events and completed PR workflows do not queue inference or query GitHub", async () => {
   for (const trigger of [
-    { eventName: "pull_request", event: { pull_request: pullRequest() } },
+    { eventName: "pull_request", event: { pull_request: pr } },
     {
       eventName: "workflow_run",
       event: {
@@ -117,11 +85,16 @@ test("PR events and completed PR workflows do not queue inference or query GitHu
   }
 });
 
-test("resolver CLI emits the requested target without dispatching another workflow", (t) => {
+test("resolver CLI rechecks the approved draft fork or baseline even when event inputs change", (t) => {
   const root = mkdtempSync(join(tmpdir(), "invoice-desk-target-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const eventPath = join(root, "event.json");
   const outputPath = join(root, "output.txt");
+  const fork = {
+    ...pr,
+    draft: true,
+    head: { sha: sourceSha, repo: { full_name: "contributor/invoices" } },
+  };
   const mockGh = join(root, "mock-gh.mjs");
   writeFileSync(
     mockGh,
@@ -130,23 +103,32 @@ test("resolver CLI emits the requested target without dispatching another workfl
     import childProcess from "node:child_process";
     import { syncBuiltinESMExports } from "node:module";
     childProcess.execFileSync = (command, args) => {
+      assert.notEqual(process.env.PR_NUMBER, "0", "unexpected baseline lookup");
       assert.equal(command, "gh");
       assert.deepEqual(args, ["api", ${JSON.stringify(`repos/${repository}/pulls/7`)}]);
-      return JSON.stringify(${JSON.stringify(pullRequest())});
+      return JSON.stringify(${JSON.stringify(fork)});
     };
     syncBuiltinESMExports();
   `,
   );
-  writeFileSync(eventPath, JSON.stringify(context.event));
+  const selected = `sha=${sourceSha}\npr=7\n`;
+  const baseline = `sha=${mainSha}\npr=\n`;
+  const changed = { inputs: { pr_number: "9", source_sha: mainSha } };
   for (const [eventName, approval, output] of [
-    ["workflow_dispatch", {}, `sha=${sourceSha}\npr=7\n`],
+    ["workflow_dispatch", {}, selected],
+    ["workflow_dispatch", { PR_NUMBER: "7", SOURCE_SHA: sourceSha }, selected],
     [
       "workflow_dispatch",
       { PR_NUMBER: "7", SOURCE_SHA: mainSha },
       "sha=\npr=\n",
     ],
-    ["schedule", {}, `sha=${mainSha}\npr=\n`],
+    ["workflow_dispatch", { PR_NUMBER: "0", SOURCE_SHA: sourceSha }, baseline],
+    ["schedule", {}, baseline],
   ]) {
+    writeFileSync(
+      eventPath,
+      JSON.stringify(approval.PR_NUMBER === "7" ? changed : context.event),
+    );
     writeFileSync(outputPath, "");
     execFileSync(
       process.execPath,

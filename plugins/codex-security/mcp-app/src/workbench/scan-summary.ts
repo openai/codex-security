@@ -8,40 +8,38 @@ import { isRecord } from "../record.ts";
 import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
-const textColumns = [
-  "id",
-  "name",
-  "parent_scan_id",
-  "continuation_thread_id",
-  "target_id",
-  "target_path",
-  "target_revision",
-  "target_summary",
-  "mode",
-  "scope",
-  "scan_dir",
-  "model",
-  "reasoning_effort",
-  "status",
-  "phase",
-  "handoff_status",
-  "canceled_at",
-  "started_at",
-  "updated_at",
-  "completed_at",
-  "log_completed_at",
-  "cost_json",
-  "completion_warnings_json",
-]
+const textColumns = `
+  id name parent_scan_id continuation_thread_id target_id target_path target_revision
+  target_summary mode scope scan_dir model reasoning_effort status phase handoff_status
+  canceled_at started_at updated_at completed_at log_completed_at cost_json
+  completion_warnings_json
+`
+  .trim()
+  .split(/\s+/u);
+const scanText = textColumns
   .map((column) => `CAST(scans.${column} AS BLOB) AS ${column}`)
   .join(", ");
-export const scanSummaryColumns = `${textColumns},
+export const reviewedFileCount =
+  "(SELECT COUNT(*) FROM standard_reviewed_files WHERE scan_id = scans.id)";
+const scanValues = `
+  ${reviewedFileCount} AS files_reviewed,
   scans.recipe_json IS NOT NULL AS recipe_available,
   lifecycle.snapshot AS lifecycle_json,
   progress.reportable_findings_count, progress.scope_file_count,
-  progress.review_items_completed, progress.review_items_total,
+  progress.review_items_completed, progress.review_items_total, progress.last_observed_phase_json,
   CAST(progress.updated_at AS BLOB) AS progress_updated_at,
   (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS finding_count`;
+
+export const scanSummaryColumns = `${scanText}, ${scanValues}`;
+
+// Repository lists validate every scan. Transfer the text fields as one blob
+// per row so SQLite preserves embedded NULs and the decoder still rejects
+// malformed text, without allocating a separate buffer for every field.
+const fields = textColumns.map(
+  (name) => `'${name}',CAST(scans.${name} AS TEXT)`,
+);
+export const repositoryScanColumns = `
+  CAST(json_object(${fields.join(",")}) AS BLOB) AS scan_text, ${scanValues}`;
 
 // Shift UTC seconds into a nonnegative range for every supported year and
 // offset. The fractional digits are already normalized without rounding.
@@ -132,8 +130,12 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
       coverage: {
         closedRows: row.review_items_completed,
         filesTotal: row.scope_file_count,
+        ...(row.files_reviewed ? { filesReviewed: row.files_reviewed } : {}),
         worklistRows: row.review_items_total,
       },
+      ...(row.last_observed_phase_json != null && {
+        lastObservedPhase: parseJson(String(row.last_observed_phase_json)),
+      }),
       phase: row.phase,
       status: row.canceled_at ? "canceled" : row.status,
       updatedAt: row.progress_updated_at,

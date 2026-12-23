@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
-import { prepareFindingStacks } from "../src/exploitability/analyzers/repository/finding-stacks.js";
+import { prepareFindingStacks } from "../src/validation/analyzers/repository/finding-stacks.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";

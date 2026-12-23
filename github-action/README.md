@@ -82,9 +82,12 @@ or change AppArmor there. See the [sandbox documentation](https://learn.chatgpt.
 ## Supported GitHub hosts and checkout URLs
 
 The Action supports GitHub.com and GitHub Enterprise Cloud on `*.ghe.com`.
-Checkout origins can use HTTPS, SCP-style SSH (`USER@HOST:OWNER/REPO.git`),
-or an `ssh://` URL, including an explicit port 22. Repository names and hostnames
-are compared without regard to case; a `.git` suffix and trailing slash are optional.
+Checkout origins can use `https://` (port 443), SCP-style SSH
+(`USER@HOST:OWNER/REPO.git`), or `ssh://` (port 22). Use a lowercase scheme
+and a literal `OWNER/REPO` path without a query or fragment. Host and repository
+names are case-insensitive. A `.git` suffix and trailing slash are optional.
+When `origin` has several active fetch URLs, each must identify the triggering repository.
+The Action reads the `repository` input as a literal checkout path, including spaces.
 
 On GitHub.com, `ssh://git@ssh.github.com:443/OWNER/REPO.git` is also supported.
 GitHub does not offer this SSH-over-443 endpoint for enterprises on `ghe.com`;
@@ -154,55 +157,14 @@ and check the options in your pinned CLI's `scan --help`.
 Set `provider: amazon-bedrock` and supply the exact Bedrock model ID your AWS
 identity can invoke. No OpenAI API key or Codex login is needed.
 
-This workflow uses GitHub OIDC to assume an AWS role and passes the temporary
-credentials only to the scan step. Configure repository variables `AWS_REGION`,
+Copy the [Bedrock workflow](examples/bedrock.yml) into `.github/workflows`.
+It uses GitHub OIDC to assume an AWS role and passes the temporary credentials
+only to the scan step. Configure repository variables `AWS_REGION`,
 `AWS_ROLE_ARN`, and `BEDROCK_MODEL_ID`. The role needs permission to invoke that
 model, and its OIDC trust policy must restrict access to your repository and
 approved branches or environments. See
 [AWS credentials configuration](https://github.com/aws-actions/configure-aws-credentials#oidc-configuration-details)
 for the role and identity-provider setup.
-
-```yaml
-name: Codex Security Bedrock
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  security:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Assume the Bedrock role
-        id: aws
-        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c # v6.2.4
-        with:
-          aws-region: ${{ vars.AWS_REGION }}
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          role-duration-seconds: 3600
-          output-env-credentials: false
-          output-credentials: true
-      - name: Scan with Bedrock
-        id: security
-        uses: openai/codex-security@REPLACE_WITH_REVIEWED_COMMIT
-        with:
-          provider: amazon-bedrock
-          model: ${{ vars.BEDROCK_MODEL_ID }}
-          effort: high
-        env:
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
-```
 
 Follow the [quick start](#quick-start) to pin the Action. By default, the job
 reports Bedrock findings in its summary. You can also configure a severity
@@ -534,7 +496,7 @@ Set `id: security` on the scan step, then add this step after it:
 ```yaml
 - name: Upload security findings
   if: ${{ always() && steps.security.outputs.sarif-upload-ready == 'true' }}
-  uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
+  uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
   with:
     sarif_file: ${{ steps.security.outputs.sarif-path }}
     sha: ${{ steps.security.outputs.scanned-sha }}
@@ -589,9 +551,9 @@ Install npm and Node.js outside the checkout. The Action searches the runner’s
 `PATH` and skips checkout directories and links back into them. Use
 `actions/setup-node` to select an installation.
 
-The development lock pins CLI 0.6.0. Releases with the legacy database helper
-also need Python 3.11 or later outside the checkout. GitHub-hosted Ubuntu 24.04
-includes Python. Use `actions/setup-python` to select another installation.
+Releases with the legacy database helper also need Python 3.11 or later
+outside the checkout. GitHub-hosted Ubuntu 24.04 includes Python. Use
+`actions/setup-python` to select another installation.
 Python helpers preserve the selected virtual environment and library settings.
 The release workflow updates the lock after verifying the published CLI.
 Node-only releases skip interpreter discovery.
@@ -697,10 +659,9 @@ bundles. CI tests the result adapter against the pinned CLI and SARIF exporter
 with synthetic scans; a local inference fixture checks request attribution and
 the analytics opt-out with synthetic credentials. Neither calls an external model.
 
-The `@openai/codex-security` dependency in `runtime/package.json` determines the
-installed CLI version. Main uses an already published CLI baseline so checks can
-run while a release PR prepares the next version; that baseline may lag the
-latest release. To upgrade it, update the dependency, regenerate
+The [runtime manifest](runtime/package.json) pins `@openai/codex-security` to
+a published CLI release so checks can run while a release PR prepares the next
+version. To upgrade the development baseline, update the pin, regenerate
 `runtime/package-lock.json`, rebuild the bundles, and run validation.
 
 See [the release process](../RELEASING.md) for publication, verification, and

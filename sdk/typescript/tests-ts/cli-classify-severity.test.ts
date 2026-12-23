@@ -1,10 +1,9 @@
 import { rejecting } from "./support/errors.js";
 import { resolve } from "node:path";
 import { expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import { dependencies, FakeSignals } from "./cli-fixtures.js";
 
-import { captureCli, runCapturedCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
 const result = {
   schemaVersion: 1 as const,
@@ -17,7 +16,6 @@ const result = {
 
 test("forwards review settings and selected finding IDs for a saved scan prefix", async () => {
   const deps = dependencies();
-  const stdout = captureCli(main, "stdout");
   deps.classifyScanSeverity = async (scanId, options, history, surface) => {
     expect(scanId).toBe("scan_prefix");
     expect(options!.classificationRuns).toBe(10);
@@ -35,33 +33,32 @@ test("forwards review settings and selected finding IDs for a saved scan prefix"
     expect(surface).toBe("cli");
     return result;
   };
-  expect(
-    await stdout.run(
-      [
-        "classify-severity",
-        "--scan",
-        "scan_prefix",
-        "--runs",
-        "10",
-        "--rubric",
-        "policy.md",
-        "--knowledge-base",
-        "context.md",
-        "--findingId",
-        "finding-one",
-        "--findingId",
-        "finding-two",
-        "--model",
-        "synthetic-model",
-        "--effort",
-        "high",
-        "--reprocess",
-        "--json",
-      ],
-      deps,
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text())).toEqual(result);
+  const { stdout } = await expectCliExit(
+    0,
+    [
+      "classify-severity",
+      "--scan",
+      "scan_prefix",
+      "--runs",
+      "10",
+      "--rubric",
+      "policy.md",
+      "--knowledge-base",
+      "context.md",
+      "--findingId",
+      "finding-one",
+      "--findingId",
+      "finding-two",
+      "--model",
+      "synthetic-model",
+      "--effort",
+      "high",
+      "--reprocess",
+      "--json",
+    ],
+    deps,
+  );
+  expect(JSON.parse(stdout)).toEqual(result);
 });
 
 test("classify-severity accepts external scan directories and uses the default rubric when none is supplied", async () => {
@@ -77,13 +74,11 @@ test("classify-severity accepts external scan directories and uses the default r
     expect(surface).toBe("cli");
     return result;
   };
-  expect(
-    await runCapturedCli(
-      main,
-      ["classify-severity", "--scan-dir", "saved scan", "--json"],
-      deps,
-    ),
-  ).toBe(0);
+  await expectCliExit(
+    0,
+    ["classify-severity", "--scan-dir", "saved scan", "--json"],
+    deps,
+  );
   expect(called).toBe(true);
 });
 
@@ -92,16 +87,15 @@ test("classify-severity rejects missing or conflicting selectors and surfaces SD
   const classifyScanSeverity = mock(rejecting("The scan is incomplete"));
   deps.classifyScanSeverity = classifyScanSeverity;
   for (const args of [[], ["--scan", "latest", "--scan-dir", "saved"]]) {
-    expect(
-      await runCapturedCli(main, ["classify-severity", ...args], deps),
-    ).toBe(2);
+    await expectCliExit(2, ["classify-severity", ...args], deps);
   }
   expect(classifyScanSeverity).toHaveBeenCalledTimes(0);
-  const stderr = captureCli(main, "stderr");
-  expect(
-    await stderr.run(["classify-severity", "--scan", "latest"], deps),
-  ).toBe(2);
-  expect(stderr.text()).toBe("codex-security: The scan is incomplete\n");
+  const { stderr } = await expectCliExit(
+    2,
+    ["classify-severity", "--scan", "latest"],
+    deps,
+  );
+  expect(stderr).toBe("codex-security: The scan is incomplete\n");
 });
 
 test.each([
@@ -119,13 +113,11 @@ test.each([
       receivedSignal?.throwIfAborted();
       throw new Error("History lookup did not observe cancellation");
     };
-    expect(
-      await runCapturedCli(
-        main,
-        ["classify-severity", "--scan", "latest"],
-        deps,
-      ),
-    ).toBe(expectedCode);
+    await expectCliExit(
+      expectedCode,
+      ["classify-severity", "--scan", "latest"],
+      deps,
+    );
     expect(historySignal!.reason).toBe(signal);
     expect(signals.listeners.get("SIGINT")?.size).toBe(0);
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
@@ -147,49 +139,43 @@ test("publication forwards selected finding IDs only to Linear", async () => {
       issues: [],
     };
   };
-  expect(
-    await runCapturedCli(
-      main,
-      [
-        "publish",
-        "scan",
-        "--scan-dir",
-        "saved",
-        "--to",
-        "linear",
-        "--linear-team",
-        "team-example",
-        "--finding-id",
-        "finding-one",
-        "--finding-id",
-        "finding-two",
-        "--dry-run",
-        "--json",
-      ],
-      deps,
-    ),
-  ).toBe(0);
-  const err = captureCli(main, "stderr");
-  expect(
-    await err.run(
-      [
-        "publish",
-        "scan",
-        "--scan-dir",
-        "saved",
-        "--to",
-        "custom",
-        "--findings-url",
-        "http://localhost:3000",
-        "--finding-id",
-        "finding-one",
-      ],
-      deps,
-    ),
-  ).toBe(2);
-  expect(err.text()).toContain(
-    "--finding-id is only supported with --to linear",
+  await expectCliExit(
+    0,
+    [
+      "publish",
+      "scan",
+      "--scan-dir",
+      "saved",
+      "--to",
+      "linear",
+      "--linear-team",
+      "team-example",
+      "--finding-id",
+      "finding-one",
+      "--finding-id",
+      "finding-two",
+      "--dry-run",
+      "--json",
+    ],
+    deps,
   );
+  const { stderr: err } = await expectCliExit(
+    2,
+    [
+      "publish",
+      "scan",
+      "--scan-dir",
+      "saved",
+      "--to",
+      "custom",
+      "--findings-url",
+      "http://localhost:3000",
+      "--finding-id",
+      "finding-one",
+    ],
+    deps,
+  );
+  expect(err).toContain("--finding-id is only supported with --to linear");
 });
 
 test("rejects invalid review counts before lookup or protocol startup", async () => {
@@ -197,18 +183,17 @@ test("rejects invalid review counts before lookup or protocol startup", async ()
   const classify = mock(async () => result);
   deps.classifyScanSeverity = classify;
   for (const value of ["0", "11", "1.5", "invalid"]) {
-    expect(
-      await runCapturedCli(
-        main,
-        ["classify-severity", "--scan", "latest", "--runs", value],
-        deps,
-      ),
-    ).toBe(2);
-    const err = captureCli(main, "stderr");
-    expect(
-      await err.run(["classify-severity", "--records", "--runs", value], deps),
-    ).toBe(2);
-    expect(err.text()).toContain("an integer from 1 to 10");
+    await expectCliExit(
+      2,
+      ["classify-severity", "--scan", "latest", "--runs", value],
+      deps,
+    );
+    const { stderr: err } = await expectCliExit(
+      2,
+      ["classify-severity", "--records", "--runs", value],
+      deps,
+    );
+    expect(err).toContain("an integer from 1 to 10");
   }
   expect(classify).not.toHaveBeenCalled();
 });

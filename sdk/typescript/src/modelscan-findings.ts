@@ -2,12 +2,11 @@ import { isUtf8 } from "node:buffer";
 import { lstat, realpath } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 import { CodexSecurityError } from "./errors.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
 import type { LocalReaderContext } from "./external-findings-read.js";
 import { canonicalJson } from "./record.js";
 import {
   array,
-  normalizeRecords,
+  normalizeScannerFindings,
   optionalArray,
   readScannerJson,
   record,
@@ -178,6 +177,11 @@ export async function readModelScanFindings(
   if (scanned === 0) {
     if (issues.length) invalid("reported issues without scanned files.");
     errors.push({ description: "ModelScan scanned no files." });
+  } else if (scanned === undefined && !issues.length && !errors.length) {
+    errors.push({
+      description:
+        "An empty ModelScan report requires total_scanned or scanned_files to confirm coverage.",
+    });
   }
   const report = {
     ...scope,
@@ -196,19 +200,15 @@ export async function readModelScanFindings(
     const file = await locate(issue["source"]);
     rows.push({ issue, ...file, group });
   }
-  const result = normalizeRecords(
+  const result = normalizeScannerFindings(
     rows,
-    ({ issue, path, member, group }) =>
-      validateExternalEvidence(
-        {
-          title: requiredText(issue["description"], "ModelScan description"),
-          severity: scannerSeverity(text(issue["severity"])?.toLowerCase()),
-          description: member && "Found in archive member " + member + ".",
-          locations: [{ path }],
-          source_data: { ...scope, issue, occurrences: group.length },
-        },
-        "local",
-      ),
+    ({ issue, path, member, group }) => ({
+      title: requiredText(issue["description"], "ModelScan description"),
+      severity: scannerSeverity(text(issue["severity"])?.toLowerCase()),
+      description: member && "Found in archive member " + member + ".",
+      locations: [{ path }],
+      source_data: { ...scope, issue, occurrences: group.length },
+    }),
     ({ issue, path, member }) =>
       stableId("modelscan", [
         path,

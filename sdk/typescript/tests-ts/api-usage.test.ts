@@ -1,5 +1,5 @@
-import { afterEach, expect, mock, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
+import { afterEach, expect, mock, test } from "bun:test";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
@@ -21,17 +21,17 @@ import {
   TestClient,
 } from "./support/api-client.js";
 import { completedUsageFixture } from "./support/completed-usage.js";
-import { useTestDirectory } from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   basicUsage,
-  legacyUsageRecord,
-  appendRecord,
   ownedPluginUsage,
   ownedSdkUsage,
   writeSession,
 } from "./support/usage-rollout.js";
 
-const temporaryDirectory = useTestDirectory(afterEach);
+const { temporaryDirectory, cleanup, scanDirectories } =
+  createApiTestFixtures();
+afterEach(cleanup);
 
 test("a completed scan receipt enforces the cap when the index lags", async () => {
   const root = await temporaryDirectory();
@@ -73,13 +73,7 @@ test.each([
 ])(
   "keeps scan usage when the stream fails after completion %p",
   async ({ saved, preassigned, nullUsage }) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "home");
-    const scanDir = join(root, "scan");
-    await mkdir(codexHome);
-    await mkdir(repository);
-    await mkdir(scanDir, { mode: 0o700 });
+    const { repository, codexHome, scanDir } = await scanDirectories();
     const usage = basicUsage(100, 5);
     if (saved) await writeSession(codexHome, "scan-thread", usage);
     const observed: Readonly<ScanUsageMeasurement>[] = [];
@@ -114,26 +108,8 @@ test.each([
 test.each([false, true])(
   "enforces measured spending with a missing worker after raising the limit: %p",
   async (raiseLimit) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(scanDir, { mode: 0o700 });
-    await writeSession(
-      codexHome,
-      "pending-worker",
-      {},
-      {
-        parent: "scan-thread",
-      },
-    );
+    const { repository, codexHome, scanDir } = await scanDirectories();
     let measured = raiseLimit ? 900 : 3_000;
-    const parent = await writeSession(
-      codexHome,
-      "scan-thread",
-      basicUsage(measured, 0),
-    );
     const limitSaved = Promise.withResolvers<void>();
     const costs = mock();
     const usages = mock();
@@ -142,7 +118,11 @@ test.each([false, true])(
       ...scanRuntimeDependencies(codexHome, scanDir),
       runWorkbench: async (_options, args, input) => {
         if (args[0] === "read-scan-usage") {
-          return { ...measuredScanUsage(measured, 0, 0), coverage: "partial" };
+          return {
+            ...measuredScanUsage(measured, 0, 0),
+            coverage: "partial",
+            missingThreadCount: 1,
+          };
         }
         if (args[0] === "set-scan-cost-limit") limitSaved.resolve();
         return mockWorkbench(args, input);
@@ -162,10 +142,6 @@ test.each([false, true])(
               // Resume after the caller adopts the saved limit.
               await setImmediate();
               measured = 3_000;
-              await appendRecord(
-                parent,
-                legacyUsageRecord(basicUsage(3_000, 0)),
-              );
             }
             await budgetAbort;
           })(),
@@ -194,12 +170,7 @@ test.each([false, true])(
 test.each([false, true])(
   "persists unpriced usage and reports complete-to-partial coverage on terminal cancellation=%p",
   async (cancel) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(scanDir, { mode: 0o700 });
+    const { repository, codexHome, scanDir } = await scanDirectories();
     await writeSession(codexHome, "scan-thread", basicUsage(100, 5));
     const observed: Readonly<ScanUsageMeasurement>[] = [];
     const observerErrors = mock();
@@ -278,11 +249,7 @@ test.each([false, true])(
 test.each([false, true])(
   "completes with an unmeasured worker only when no budget was requested (budgeted=%p)",
   async (budgeted) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
     await writeSession(codexHome, "worker", {}, { parent: "thread-1" });
     const commands: string[] = [];
     await using client = TestClient.withDependencies({
@@ -298,7 +265,11 @@ test.each([false, true])(
             "--thread-id",
             "thread-1",
           ]);
-          return { coverage: "partial", missingThreadCount: 1 };
+          return {
+            ...measuredScanUsage(10, 2, 3),
+            coverage: "partial",
+            missingThreadCount: 1,
+          };
         }
         return mockWorkbench(args, input);
       },
@@ -306,7 +277,7 @@ test.each([false, true])(
     // The completed parent supplies a receipt; its worker supplies none.
     const run = client.run(repository, budgeted ? { maxCostUsd: 1 } : {});
     if (budgeted) {
-      await expect(run).rejects.toThrow(/cost limit|usage/i);
+      await expect(run).rejects.toThrow(/could not verify.*cost limit/i);
       expect(commands).not.toContain("prepare-scan-completion");
       expect(commands).toContain("fail-scan");
     } else {
@@ -339,11 +310,7 @@ test("a direct scan needs measured workers in addition to its control thread", a
 });
 
 test("a worker-shaped directory alone cannot exhaust a scan budget", async () => {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const scanDir = join(root, "scan");
-  const codexHome = join(root, "codex-home");
-  await mkdir(repository);
+  const { root, repository, codexHome, scanDir } = await scanDirectories();
   await writeSession(codexHome, "thread-1", basicUsage(10, 3), {
     cwd: scanDir,
     timestamp: "2026-07-26T10:00:00Z",
@@ -440,7 +407,7 @@ for (const operation of ["patch", "validation"] as const) {
         response = JSON.stringify(
           operation === "patch"
             ? { ...patchResult, verificationReport: " " }
-            : { ...validationResult, disposition: "invalid" },
+            : { ...validationResult, disposition: "valid" },
         );
       const fixture = await completedUsageFixture(
         await temporaryDirectory(),

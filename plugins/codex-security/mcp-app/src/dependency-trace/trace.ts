@@ -258,6 +258,7 @@ export function createDependencyTracer(
       lifetime.abort();
       await Promise.allSettled(running);
       cache.clear();
+      provider.close?.();
     },
   };
 }

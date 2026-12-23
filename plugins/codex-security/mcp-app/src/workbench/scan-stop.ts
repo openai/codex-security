@@ -1,9 +1,12 @@
+import { hash } from "node:crypto";
+import { join } from "node:path";
 import { budgetStop, committedBudgetStop } from "./completion-stop";
-import { completionScan } from "./completion-binding";
 import { completeLocked } from "./scan-completion";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
+import { completionDocument } from "./completion-parent";
+import { completionScan, readCompletionFile } from "./completion-binding";
 import { withScanCompletionLock } from "./completion-lock";
 import { cancelActiveWorkers, markRunningScanFailed } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
@@ -22,13 +25,19 @@ import {
   parseScanCost,
 } from "./usage-merge";
 import { parseUsageJson } from "./usage-values";
+import { phaseSchema } from "./progress-phases";
 import { scopeCount } from "./scope-count";
 import { missingParentFindings } from "./scan-availability";
 import { prepareStoppedResults } from "./scan-recovery";
 import { workspaceState } from "./scan-context";
 import { publishAfterStop, stoppedContext } from "./scan-retention";
 
-const common = { scanId: z.string(), costJson: z.string().optional() };
+const common = {
+  scanId: z.string(),
+  costJson: z.string().optional(),
+  observedPhase: z.string().optional(),
+  phaseObservedAt: z.string().optional(),
+};
 const fail = z.strictObject({
   ...common,
   claimToken: z.string().optional(),
@@ -54,10 +63,27 @@ function authorize(db: DatabaseSync, request: Stop) {
       throw new Error(
         "A scan can only be canceled from its owning Codex thread.",
       );
-    if (!scan.row.canceled && scan.row.status !== "running")
+    if (!scan.row.canceled && scan.row.status !== "running") {
+      // The coordinator can record failure before SDK cancellation arrives.
+      if (scan.row.status === "failed")
+        recordStoppedPhase(db, request, scan.row.mode);
       throw new Error("Only a running scan can be canceled.");
+    }
   }
   return scan;
+}
+
+// A late SDK cleanup may fill in a missing observation. Never change the
+// checkpoint, the first stop outcome, or a previously recorded observation.
+function recordStoppedPhase(db: DatabaseSync, request: Stop, mode: unknown) {
+  if (mode !== "standard" || !request.observedPhase) return;
+  const phase = phaseSchema.safeParse(request.observedPhase);
+  const observedAt = request.phaseObservedAt;
+  if (!phase.success || !observedAt || !Number.isFinite(Date.parse(observedAt)))
+    return;
+  db.prepare(
+    "UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=? AND last_observed_phase_json IS NULL",
+  ).run(JSON.stringify({ phase: phase.data, observedAt }), request.scanId);
 }
 
 function transition(
@@ -126,6 +152,40 @@ async function stoppedCost(
   return encodeScanCost(mergeScanUsageFields(previous, { usage }, receipt));
 }
 
+// Stop clears the coordinator's count. Save it with the original manifest
+// digest first, then let retention verify the seal before indexing findings.
+function legacyDeepReview(db: DatabaseSync, id: string, dir: string) {
+  const name = "scan-manifest.json";
+  const row = db
+    .prepare(
+      `SELECT r.terminal_reviewed_surface_count AS count
+       FROM deep_scan_runs r JOIN scans s ON r.scan_id=s.id
+       WHERE s.id=? AND s.finalized_review_json IS NULL AND r.status='succeeded'
+       AND r.manifest_path=? AND r.terminal_reviewed_surface_count IS NOT NULL`,
+    )
+    .get(id, join(dir, name));
+  if (!row) return;
+  try {
+    const bytes = readCompletionFile(dir, name);
+    const body = bytes && completionDocument(bytes)?.scan;
+    if (
+      !bytes ||
+      !isRecord(body) ||
+      body.status !== "completed" ||
+      body.coverageRef !== "coverage.json" ||
+      body.id !== id
+    )
+      return;
+    return JSON.stringify({
+      manifestDigest: "sha256:" + hash("sha256", bytes),
+      legacySurfaceCount: row.count,
+    });
+  } catch {
+    // An unreadable aggregate must not prevent cancellation.
+    return;
+  }
+}
+
 async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   const { scanId } = request;
   const failure = "message" in request;
@@ -148,11 +208,16 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   const directory = JSON.parse(String(dir)) as string;
   const count =
     owner.row.status === "running" ? scopeCount(db, scanId, directory) : null;
+  const legacy =
+    owner.row.status === "running" && owner.row.mode === "deep"
+      ? legacyDeepReview(db, scanId, directory)
+      : undefined;
 
   // Stop first so neither a damaged draft nor unavailable accounting can
   // leave a canceled scan running. Replaying a stop keeps the first outcome.
   const { completedAt, canceled } = transaction(db, "BEGIN IMMEDIATE", () => {
     const current = authorize(db, request);
+    recordStoppedPhase(db, request, current.row.mode);
     const row = db
       .prepare(
         "SELECT completed_at, json_quote(scan_dir) AS dir FROM scans WHERE id=?",
@@ -160,6 +225,10 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
       .get(scanId)!;
     if (current.row.status === "running") {
       const now = timestamp();
+      if (legacy && row.dir === dir)
+        db.prepare(
+          "UPDATE scans SET finalized_review_json=? WHERE id=? AND finalized_review_json IS NULL",
+        ).run(legacy, scanId);
       transition(db, request, now, row.dir === dir ? count : null);
       return { completedAt: now, canceled: !failure };
     }

@@ -1,5 +1,7 @@
+import { asRecord } from "./record.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanManifest } from "./models.js";
+import type { RestorationIdentity } from "./contract-helpers.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { isUtf8 } from "node:buffer";
 import { realpath as callbackRealpath } from "node:fs";
@@ -10,7 +12,7 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
-import { readCompletedThreatModelPath, contractError } from "./contract.js";
+import { contractError, validatedFileDigests } from "./contract.js";
 import { contractHelper } from "./bundled-plugin.js";
 import {
   ARTIFACT_EXPORT_FILENAMES,
@@ -27,7 +29,12 @@ export {
   type ExportArtifactKind,
 };
 import { CodexSecurityError } from "./errors.js";
-import { abortable, nullIfMissingFile, pathAncestors } from "./targets.js";
+import {
+  abortable,
+  gitMarkerRoot,
+  nullIfMissingFile,
+  pathAncestors,
+} from "./targets.js";
 import { isWithin, relativeWithin } from "./trusted-executable.js";
 import {
   bundledPluginRoot,
@@ -37,6 +44,7 @@ import {
   resolveParentTraversal,
   runWorkbench,
   scanArtifactWriter,
+  validateDirectoryLinks,
 } from "./runtime.js";
 
 // Bun's promise-based realpath can return drive-relative Windows roots.
@@ -61,6 +69,13 @@ export type ExportArtifactOptions = {
     }
   | {
       artifact?: "findings";
+      format?: Exclude<ExportFormat, "md" | "servicenow-avit">;
+      sourceRoot?: never;
+      avitTemplate?: never;
+    }
+  | {
+      artifact?: "findings";
+      // Preserve the original SDK option shape for existing callers.
       format?: "csv" | "json" | "sarif";
       sourceRoot?: string;
       avitTemplate?: never;
@@ -96,11 +111,13 @@ export function resolveArtifactFormat(
 }
 
 export async function writeThreatModel(
-  directory: string,
+  directory: string | RestorationIdentity,
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const helper = await scanArtifactWriter(directory);
+  const helper = await scanArtifactWriter(
+    typeof directory === "string" ? directory : directory[0],
+  );
   return helper.projectSavedModel(directory, signal);
 }
 
@@ -116,25 +133,42 @@ export async function readThreatModelPath(
   try {
     options.signal?.throwIfAborted();
     const { manifest, signal, pluginRoot } = options;
-    if (manifest?.scan.status === "completed") {
-      if (!manifest.scan.threatModel) {
-        // Only indexed Markdown can provide a historical model in a sealed scan.
-        const historical = manifest.scan.artifacts.some(({ path }) =>
-          /(?:^|\/)threat_?model\.md$/iu.test(
-            normalizedScanRelativePath(path) ?? "",
-          ),
-        );
-        if (!historical) return null;
-      }
-      return await readCompletedThreatModelPath(
+    if (manifest?.scan.status !== "completed") {
+      const helper = await contractHelper();
+      return (await helper.readThreatModelExport(directory, signal)).path;
+    }
+    if (!manifest.scan.threatModel) {
+      // Only indexed Markdown can provide a historical model in a sealed scan.
+      const historical = manifest.scan.artifacts.some(({ path }) =>
+        /(?:^|\/)threat_?model\.md$/iu.test(
+          normalizedScanRelativePath(path) ?? "",
+        ),
+      );
+      if (!historical) return null;
+    }
+    // Bind both sealed lookups to the manifest the SDK already validated.
+    const digest = validatedFileDigests
+      .get(manifest)
+      ?.get("scan-manifest.json");
+    if (!digest) return null;
+    const expectedManifestDigest = `sha256:${digest}`;
+    const helper = await contractHelper();
+    if (!manifest.scan.threatModel) {
+      const historical = await helper.readThreatModelExport(
         directory,
-        manifest,
         signal,
+        expectedManifestDigest,
         pluginRoot,
       );
+      return historical.path;
     }
-    const helper = await contractHelper();
-    return (await helper.readThreatModelExport(directory, signal)).path;
+    const { threatModelPath } = await helper.loadSealedContract(directory, {
+      pluginRoot,
+      profile: "threat-model",
+      expectedManifestDigest,
+      signal,
+    });
+    return threatModelPath;
   } catch {
     options.signal?.throwIfAborted();
     return null;
@@ -145,10 +179,10 @@ export async function readThreatModelPath(
 // user-supplied paths. Preserve that boundary for in-process exports.
 function exportFailure(cause: unknown, scanDir: string): never {
   if (!(cause instanceof Error)) throw cause;
-  const io = cause.cause as NodeJS.ErrnoException | undefined;
+  const io = asRecord(cause.cause);
   const path = resolve(scanDir);
   const diagnostic =
-    io?.code === "ENOENT" && io.path?.toString() === path
+    io?.["code"] === "ENOENT" && io["path"]?.toString() === path
       ? `scan directory ${path}: expected an existing non-symlink directory: No such file or directory`
       : cause.message;
   const message = diagnostic.replace(/[\p{C}\p{Z}]/gu, (char) => {
@@ -173,11 +207,11 @@ function exportFailure(cause: unknown, scanDir: string): never {
   throw new CodexSecurityError(message, { cause });
 }
 
-export async function runArtifactExport(
+async function projectArtifact(
   arguments_: ArtifactExportArguments,
   output?: ArtifactOutput,
   diagnostics: ArtifactOutput = process.stderr,
-): Promise<string | undefined> {
+): Promise<ArtifactProjection> {
   const { signal, sourceRoot } = arguments_;
   signal?.throwIfAborted();
   let result: ArtifactProjection;
@@ -198,12 +232,26 @@ export async function runArtifactExport(
   if (result.contents) signal?.throwIfAborted();
   if (result.stderr) writeOptionalDiagnostic(diagnostics, result.stderr);
   const bytes = result.contents;
-  if (!bytes) return result.metadata;
-  if (output === undefined) return bytes.toString("utf8");
-  await abortable(
-    () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
-    signal,
+  if (bytes && output)
+    await abortable(
+      () => writeArtifactOutput(output, artifactChunks(bytes, signal)),
+      signal,
+    );
+  return result;
+}
+
+export async function runArtifactExport(
+  arguments_: ArtifactExportArguments,
+  output?: ArtifactOutput,
+  diagnostics?: ArtifactOutput,
+): Promise<string | undefined> {
+  const { metadata, contents } = await projectArtifact(
+    arguments_,
+    output,
+    diagnostics,
   );
+  if (metadata) return JSON.stringify(metadata);
+  if (!output) return contents?.toString("utf8");
 }
 
 // Reject lossy replacement-character spellings of undecodable POSIX paths.
@@ -237,24 +285,35 @@ export async function resolveArtifactExportOutput(
   return {
     ...arguments_,
     scanDir: canonicalScan,
-    output: await resolveExportFile(
-      arguments_.output,
-      currentDirectory,
-      scanLocal ? join(canonicalScan, scanRelativeOutput) : undefined,
-    ),
+    output:
+      arguments_.output === "-"
+        ? "-"
+        : await resolveExportFile(
+            arguments_.output,
+            await exportCheckoutRoot(currentDirectory, arguments_.signal),
+            scanLocal ? join(canonicalScan, scanRelativeOutput) : undefined,
+          ),
     avitTemplate:
       arguments_.avitTemplate &&
       resolveConfigPath(currentDirectory, arguments_.avitTemplate),
   };
 }
 
+/** Use the same checkout for all file exports. */
+export async function exportCheckoutRoot(
+  directory: string,
+  signal?: AbortSignal,
+) {
+  const current = await exportRealpath(directory, true);
+  return (await gitMarkerRoot(current, signal, "outermost", true)) ?? current;
+}
+
 /** Resolve the selected parent without following a checkout-controlled directory link. */
 export async function resolveExportFile(
   output: string,
-  currentDirectory: string,
+  checkout: string,
   scanLocalPath?: string,
 ): Promise<string> {
-  if (output === "-") return output;
   if (!output.isWellFormed())
     throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
   let outputPath = scanLocalPath;
@@ -268,23 +327,22 @@ export async function resolveExportFile(
       );
     outputPath = join(parent, basename(output));
   }
-  const canonicalCurrent = await exportRealpath(currentDirectory, true);
   let traversedSymlink = false;
   let expectedOutput: string | undefined;
   for (const directory of pathAncestors(dirname(output))) {
     const metadata = await lstat(directory).catch(nullIfMissingFile);
-    const current = relative(currentDirectory, directory) === "";
+    const current = relative(checkout, directory) === "";
     if (!metadata && !current) continue;
     const canonicalDirectory = current
-      ? canonicalCurrent
+      ? checkout
       : process.platform === "win32"
         ? await nativeRealpath(directory)
         : await exportRealpath(directory);
     expectedOutput ??= resolve(canonicalDirectory, relative(directory, output));
     if (
-      isWithin(canonicalCurrent, canonicalDirectory) &&
+      isWithin(checkout, canonicalDirectory) &&
       (traversedSymlink ||
-        !isWithin(canonicalCurrent, outputPath) ||
+        !isWithin(checkout, outputPath) ||
         relative(expectedOutput, outputPath) !== "")
     ) {
       throw new CodexSecurityError(
@@ -296,6 +354,13 @@ export async function resolveExportFile(
     traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
     if (current) break;
   }
+  if (traversedSymlink)
+    await validateDirectoryLinks(output, (link) => {
+      if (isWithin(checkout, link))
+        throw new CodexSecurityError(
+          "The export output path cannot traverse a repository symlink.",
+        );
+    });
   return outputPath;
 }
 
@@ -383,17 +448,13 @@ export async function exportArtifact(
     },
     process.cwd(),
   );
-  const metadata = await runArtifactExport(
+  const { metadata } = await projectArtifact(
     arguments_,
     options.output === "-" ? process.stdout : undefined,
   );
-  const description =
-    metadata === undefined
-      ? null
-      : (JSON.parse(metadata) as ArtifactExportResult);
   return {
     path: arguments_.output === "-" ? null : arguments_.output,
-    provenance: description?.provenance ?? null,
+    provenance: metadata?.provenance ?? null,
   };
 }
 

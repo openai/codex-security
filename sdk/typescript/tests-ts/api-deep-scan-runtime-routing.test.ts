@@ -1,4 +1,4 @@
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import type { CodexOptions } from "@openai/codex-sdk";
@@ -8,15 +8,12 @@ import {
   deepScanParentToolOverrides,
   readDeepScanParentConfig,
 } from "../src/deep-scan.js";
+import { localFetchProtectionRoots } from "../src/local-git-metadata.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
-import { TestClient } from "./support/api-client.js";
-import {
-  codexWithStream,
-  preparedRuntime,
-  prepareScanDirectories,
-  scanRuntimeDependencies,
-} from "./support/api-events.js";
+import { git } from "./git-fixture.js";
+import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
+import { preparedRuntime } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
@@ -127,11 +124,15 @@ test("a configured owner stays direct across native tool filtering without chang
   const expected = {
     mcp_servers: { [owner]: { omit_tools_from: ["code_mode", "deferred"] } },
   };
+  expect(overrides({ command: "coordinator" }, ["peer_ping"])).toEqual(
+    expected,
+  );
   expect(
-    overrides({ command: "coordinator", omit_tools_from: ["code_mode"] }, [
-      "peer_ping",
-    ]),
-  ).toEqual(expected);
+    overrides({ omit_tools_from: ["code_mode", "deferred"] }, ["peer_ping"]),
+  ).toEqual({});
+  expect(overrides({ omit_tools_from: ["code_mode"] }, ["peer_ping"])).toEqual(
+    expected,
+  );
   expect(
     overrides({ url: "https://coordinator.example/mcp" }, ["absent"]),
   ).toEqual(expected);
@@ -236,8 +237,8 @@ test.each([
   },
   { name: "invalid code mode", defaults: allowed, invalid: true, expected: {} },
 ])("Deep Scan routes coordinator tools with $name", async (scenario) => {
-  const root = await temporaryDirectory();
-  const { repository, codexHome, scanDir } = await prepareScanDirectories(root);
+  const caller = await prepareScanCaller(await temporaryDirectory());
+  const { root, home: codexHome, scanDir } = caller;
   const installed = join(root, "installed-plugin");
   await mkdir(join(installed, ".codex-plugin"), { recursive: true });
   await writeFile(
@@ -269,8 +270,8 @@ test.each([
       : { direct_only_tool_namespaces: ["existing_tools"] },
   };
   const model = { model: "gpt-6.1-sol", model_reasoning_effort: "high" };
-  let selected!: CodexOptions;
-  await using client = new TestClient(
+  const { route, codex: selected } = await observeDeepRoute(
+    caller,
     {
       codexOverrides: {
         ...model,
@@ -279,27 +280,16 @@ test.each([
       },
     },
     {
-      ...scanRuntimeDependencies(codexHome, scanDir),
+      canRunDirectDeepScan: () => true,
       environment: {
         CODEX_API_KEY: "synthetic-routing-key",
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
         CODEX_MCP_NODE_PATH: join(root, "ambient runtime", "node"),
       },
       prepareRuntime: async () => ({ ...runtime, environment }),
-      canRunDirectDeepScan: () => true,
-      runDeepScan: async function* () {
-        throw new Error("unexpected direct route");
-      },
-      createCodex: (options) =>
-        codexWithStream(async () => {
-          selected = options;
-          throw new Error("parent route reached");
-        }),
     },
   );
-  await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-    "parent route reached",
-  );
+  expect(route).toBe("parent");
   expect(selected.apiKey).toBe("synthetic-routing-key");
   expect(selected.env).toMatchObject({
     CODEX_MCP_NODE_PATH: node,
@@ -325,20 +315,26 @@ test.skipIf(process.platform === "win32")(
     await Promise.all(
       [source, bin, tools].map((path) => mkdir(path, { recursive: true })),
     );
+    git(source, "init", "-q");
+    const objects = join(home, "objects");
+    const entry = join(source, ".git", "objects");
+    await rename(entry, objects);
+    await symlink(objects, entry);
     const marker = join(home, "source-shell-ran");
     await writeFile(
-      join(source, "sh"),
+      join(objects, "sh"),
       '#!/bin/sh\n: > "$SHELL_MARKER"\nexec /bin/sh "$@"\n',
       { mode: 0o700 },
     );
-    await symlink(join(source, "sh"), join(tools, "sh"));
+    await symlink(join(objects, "sh"), join(tools, "sh"));
     const command = join(bin, "codex");
     await writeFile(
       command,
       '#!/usr/bin/env sh\ncase "$*" in *--help*) printf "  --cd <PATH>\\n" ;; *) exit 43 ;; esac\n',
       { mode: 0o700 },
     );
-    await withProtectedExecutableRoots([source], async () => {
+    const roots = await localFetchProtectionRoots(source);
+    await withProtectedExecutableRoots(roots, async () => {
       await expect(
         readDeepScanParentConfig({
           codexOptions: {
@@ -574,6 +570,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const read = (
     detail: JsonObject,
     settings: JsonObject = { result: { config } },
+    pluginServers?: JsonObject,
   ) =>
     readDeepScanParentConfig({
       codexOptions: { env: { CODEX_HOME: home } },
@@ -587,7 +584,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       },
       scanDir,
       signal: new AbortController().signal,
-      plugin,
+      ...(pluginServers ? { pluginServers } : { plugin }),
     });
   const requests = async () => JSON.parse(await readFile(log, "utf8"));
   const configRead = {
@@ -617,6 +614,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     read(detail, { error: { code: -32602, message: "invalid configuration" } }),
   ).rejects.toThrow(
     /Could not read the Deep Scan parent configuration[\s\S]*invalid configuration/u,
+  );
+  expect((await requests()).calls).toEqual([configRead]);
+
+  // An installed coordinator can opt out in its own manifest. No other
+  // server's tool catalog is needed to honor that choice.
+  const filteredPeer = {
+    mcp_servers: { [alias]: { enabled_tools: ["peer_ping"] } },
+  };
+  await read(
+    detail,
+    { result: { config: filteredPeer } },
+    { [owner]: noDirect },
   );
   expect((await requests()).calls).toEqual([configRead]);
 });

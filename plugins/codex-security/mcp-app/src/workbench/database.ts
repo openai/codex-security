@@ -3,16 +3,17 @@ import {
   lstatSync,
   mkdirSync,
   readlinkSync,
-  realpathSync,
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { openSqliteDatabase, sqliteBusy } from "../sqlite";
 import { setTimeout } from "node:timers/promises";
+import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import { decodePosixBytes } from "../helpers/posix-path";
+import { openSqliteDatabase, requireSqlite, sqliteBusy } from "../sqlite";
+import { sqliteFilename } from "../windows-path";
 import { applyMigrations } from "./migrations";
 import { transaction } from "./transaction";
-import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
 
 export function databaseEncoding(database: DatabaseSync): string {
   // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
@@ -55,8 +56,7 @@ export function requireSqliteText(
 
 function createStateDirectory(path: string): void {
   if (process.platform !== "win32") path = path.replace(/\/+$/u, "") || "/";
-  const nativePath =
-    process.platform === "win32" ? path : encodePosixPath(path);
+  const nativePath = fsPath(path);
   if (statSync(nativePath, { throwIfNoEntry: false })?.isDirectory()) return;
   const entry = lstatSync(nativePath, { throwIfNoEntry: false });
   if (entry?.isSymbolicLink()) {
@@ -86,17 +86,26 @@ export function waitForBusyDatabase(error: unknown, attempt: number) {
   return setTimeout(50 * 2 ** attempt);
 }
 
+export type DatabaseOptions = { deferred?: boolean; emptyIfMissing?: boolean };
+// Lookups can repair existing history but must not create a new profile.
+export const historyLookup = { deferred: true, emptyIfMissing: true } as const;
+
 export async function openWorkbenchDatabase(
   databasePath: string,
-  { deferred = false }: { deferred?: boolean } = {},
+  { deferred = false, emptyIfMissing }: DatabaseOptions = {},
 ): Promise<DatabaseSync> {
   try {
-    createStateDirectory(dirname(databasePath));
+    const { DatabaseSync } = requireSqlite();
+    const empty =
+      emptyIfMissing && !lstatSync(databasePath, { throwIfNoEntry: false });
+    const filename = empty ? ":memory:" : sqliteFilename(databasePath);
+    if (!empty) createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
-      const database = openSqliteDatabase(databasePath);
+      const database = new DatabaseSync(filename);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
+        if (empty) return database;
         database.exec("PRAGMA journal_mode = WAL");
         chmodSync(databasePath, 0o600);
         return database;
@@ -115,7 +124,7 @@ export async function openWorkbenchDatabase(
 // Await the entire action, including deferred file work, before closing.
 export async function withWorkbenchDatabase<T>(
   path: string,
-  options: { deferred?: boolean },
+  options: DatabaseOptions,
   action: (db: DatabaseSync) => T,
 ) {
   const db = await openWorkbenchDatabase(path, options);
@@ -162,14 +171,7 @@ export async function databaseInfo(
     deferred: true,
   });
   database.close();
-  const canonicalState =
-    process.platform === "win32"
-      ? realpathSync.native(state)
-      : decodePosixBytes(
-          realpathSync.native(encodePosixPath(state), { encoding: "buffer" }),
-        );
-  const databasePath = join(canonicalState, "workbench.sqlite3");
-  return { databasePath };
+  return { databasePath: join(resolvedPathText(state), "workbench.sqlite3") };
 }
 
 export async function readHistory<T>(

@@ -274,32 +274,46 @@ test("keeps the published container result on a historical failed release", () =
   }
 });
 
+test("reports an independent Action rebuild failure or running state before a skipped publisher", () => {
+  for (const [conclusion, expected] of [
+    ["failure", "Failed"],
+    [null, "Running"],
+  ]) {
+    const body = renderProgress(
+      { "node-github-release": run(3, "node-github-release") },
+      {
+        "node-github-release": [
+          job("verify matching Action"),
+          job("independently rebuild matching Action", conclusion),
+          job("publish matching Action", "skipped"),
+        ],
+      },
+      false,
+    );
+    assert.match(body, new RegExp(`GitHub Action \\| ${expected}`, "u"));
+  }
+});
+
 test("observer follows protected approval through completion without workflow events", async () => {
   const f = fixture();
   f.setRun(2, "node-release").path += "@npm-v99.1.2";
-  let waits = 0;
+  const polls = [];
   await f.watch(2, async (milliseconds) => {
     assert.equal(milliseconds, 30_000);
-    waits += 1;
-    if (waits === 2) f.approval(2, "npm");
-    if (waits === 4) f.complete(2, "success");
+    polls.push(f.writes.length);
+    if (polls.length === 2) f.approval(2, "npm");
+    if (polls.length === 4) f.complete(2, "success");
   });
-  assert.equal(waits, 4);
-  assert.equal(f.writes.length, 3);
-  // An observer starting after completion must dispatch once without polling.
-  await f.watch(2);
-  assert.equal(f.writes.length, 4);
-  for (const request of f.writes) {
-    assert.equal(
-      request.path,
-      "actions/workflows/release-progress.yml/dispatches",
-    );
-    assert.deepEqual(request.body, {
-      ref: "main",
-      inputs: { "run-id": "2" },
-    });
-  }
-  assert.equal(f.comments.length, 0);
+  assert.deepEqual(polls, [1, 1, 2, 2]);
+  const dispatch = {
+    method: "POST",
+    path: "actions/workflows/release-progress.yml/dispatches",
+    body: { ref: "main", inputs: { "run-id": "2" } },
+  };
+  assert.deepEqual(f.writes, [dispatch, dispatch, dispatch]);
+  f.writes.length = 0;
+  await f.watch(2); // A new observer dispatches even if already complete.
+  assert.deepEqual(f.writes, [dispatch]);
 });
 
 test("tracks protected container approval and failed reusable workflow jobs", async () => {
@@ -349,7 +363,11 @@ test("keeps one bot comment across CI, verification and approval, preserving hum
   assert.match(f.body(), /Release verification \| Passed/u);
   assert.match(f.body(), /npm deployment \| Waiting for npm approval/u);
   assert.match(f.body(), /see what the waiting job will do/u);
-  f.jobs(2, [job("verify"), job("Publish npm and container images", null)]);
+  f.jobs(2, [
+    job("verify"),
+    job("Verify existing npm release", "skipped"),
+    job("Publish npm and container images", null),
+  ]);
   assert.equal((await f.update(2)).action, "updated");
   assert.match(
     f.body(),
@@ -372,7 +390,11 @@ test("keeps one bot comment across CI, verification and approval, preserving hum
 test("tracks approval and completion of existing npm release verification", async () => {
   const f = fixture();
   f.setRun(2, "node-release", { status: "waiting" });
-  f.jobs(2, [job("verify"), job("Verify existing npm release", null)]);
+  f.jobs(2, [
+    job("verify"),
+    job("Publish npm and container images", "skipped"),
+    job("Verify existing npm release", null),
+  ]);
   f.approval(2, "npm");
   await f.update(2);
   assert.match(
@@ -512,10 +534,12 @@ test("reports cancelled verification shards even when the overall run fails", as
   f.jobs(2, [
     job("verify"),
     job("release tests / 2", "cancelled"),
-    job("publish", "skipped"),
+    job("Publish npm and container images", "skipped"),
+    job("Verify existing npm release", "skipped"),
   ]);
   await f.update(2);
   assert.match(f.body(), /Release verification \| Cancelled/u);
+  assert.match(f.body(), /npm deployment \| Skipped/u);
   assert.match(f.body(), /npm release status \| Failed/u);
 });
 

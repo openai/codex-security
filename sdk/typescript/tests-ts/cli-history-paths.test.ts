@@ -11,10 +11,9 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { initGitFixture } from "./git-fixture.js";
-import { captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { nodeCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -329,18 +328,16 @@ test.skipIf(process.platform !== "win32")(
     const onWorkbench = mock(() => {
       return { scans: [] };
     });
-    const stderr = captureCli(main, "stderr");
 
-    expect(
-      await stderr.run(
-        ["scans", "list", "--scan-root", ambiguous],
-        dependencies({
-          currentDirectory: root,
-          onWorkbench,
-        }),
-      ),
-    ).toBe(2);
+    const { stderr } = await expectCliExit(
+      2,
+      ["scans", "list", "--scan-root", ambiguous],
+      dependencies({
+        currentDirectory: root,
+        onWorkbench,
+      }),
+    );
     expect(onWorkbench).toHaveBeenCalledTimes(0);
-    expect(stderr.text()).toContain("Windows-ambiguous components");
+    expect(stderr).toContain("Windows-ambiguous components");
   },
 );

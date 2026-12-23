@@ -1,8 +1,8 @@
-import { execFile } from "node:child_process";
 import {
   cp,
   lstat,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   realpath,
@@ -10,30 +10,26 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
 import { afterEach, expect, test } from "bun:test";
 import { loadContract } from "../src/contract.js";
 import { exportHackerOneReports } from "../src/hackerone-reports.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
-  client,
-  completeRun,
-  createMultiscanFixtures,
-  options,
-} from "./support/multiscan.js";
+  accessRules,
+  aclDescriptor,
+  icacls,
+  runPowerShell,
+} from "./support/windows-acl.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { client, createMultiscanFixtures } from "./support/multiscan.js";
 
-const { temporaryDirectory, repositoryFixture, cleanup } =
+const { temporaryDirectory, repositoryFixture, cleanup, completeRun, options } =
   createMultiscanFixtures();
 afterEach(cleanup);
-const exec = promisify(execFile);
 const windowsTest = test.skipIf(process.platform !== "win32");
 const example = join(PLUGIN_ROOT, "examples", "completed-scan");
-
-const system = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
-const powershell = join(system, "WindowsPowerShell", "v1.0");
 
 windowsTest(
   "a selected registration script keeps its ordinary entrypoint and stdin",
@@ -61,38 +57,12 @@ windowsTest(
   },
 );
 
-async function icacls(path: string, ...args: string[]): Promise<void> {
-  await exec(join(system, "icacls.exe"), [path, ...args]);
-}
-
-async function sharedRoot(): Promise<string> {
-  const root = await temporaryDirectory();
+async function sharedRoot(parent?: string): Promise<string> {
+  const root = parent
+    ? await mkdtemp(join(parent, "shared-"))
+    : await temporaryDirectory();
   await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
   return root;
-}
-
-async function runPowerShell(script: string, environment: NodeJS.ProcessEnv) {
-  const { stdout } = await exec(
-    join(powershell, "powershell.exe"),
-    [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-EncodedCommand",
-      Buffer.from(script, "utf16le").toString("base64"),
-    ],
-    {
-      env: {
-        ...Object.fromEntries(
-          Object.entries({ ...process.env, ...environment }).filter(
-            ([name]) => name.toUpperCase() !== "PSMODULEPATH",
-          ),
-        ),
-        PSModulePath: join(powershell, "Modules"),
-      },
-    },
-  );
-  return stdout.trim();
 }
 
 windowsTest(
@@ -111,26 +81,10 @@ windowsTest(
   },
 );
 
-function inspectAcl(path: string, expression: string): Promise<string> {
-  return runPowerShell(
-    `$ErrorActionPreference = 'Stop'; $acl = Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $env:CODEX_SECURITY_TEST_ACL_PATH; ${expression}`,
-    { CODEX_SECURITY_TEST_ACL_PATH: path },
-  );
-}
-
-async function descriptor(path: string): Promise<string> {
-  return inspectAcl(path, "$acl.Sddl");
-}
-
-async function accessRules(path: string): Promise<string> {
-  return inspectAcl(
-    path,
-    "[pscustomobject]@{ protected = $acl.AreAccessRulesProtected; entries = @($acl.Access | Select-Object FileSystemRights, AccessControlType, IdentityReference, IsInherited, InheritanceFlags, PropagationFlags) } | ConvertTo-Json -Depth 4 -Compress",
-  );
-}
-
-async function createMultiscanCampaign(output: string): Promise<void> {
-  const { paths } = await repositoryFixture("campaign-source");
+async function createMultiscanCampaign(
+  paths: Parameters<typeof options>[0],
+  output: string,
+): Promise<void> {
   const result = await runMultiscan(
     options({ ...paths, output }, client(completeRun), { maxAttempts: 1 }),
   );
@@ -147,7 +101,7 @@ async function createDirectPluginOutput(scanRoot: string): Promise<{
   const stateDir = join(await temporaryDirectory(), "state");
   const targetRoot = join(scanRoot, basename(source.path));
   await mkdir(targetRoot);
-  const targetRootAcl = await descriptor(targetRoot);
+  const targetRootAcl = await aclDescriptor(targetRoot);
   const result = await runtime.runWorkbench(
     {
       pluginRoot: PLUGIN_ROOT,
@@ -224,10 +178,10 @@ windowsTest(
     await writeFile(auth, '{"token":"synthetic"}\n');
     const workspace = await runtime.createIsolatedHome(state);
     for (const path of [home, auth, workspace]) {
-      expect(await descriptor(path)).toContain(";;;WD)");
+      expect(await aclDescriptor(path)).toContain(";;;WD)");
     }
 
-    const initial = await descriptor(auth);
+    const initial = await aclDescriptor(auth);
     const cache = join(home, "plugins", "cache");
     await mkdir(cache, { recursive: true });
     await writeFile(join(cache, "entry"), "cached\n");
@@ -240,7 +194,7 @@ windowsTest(
       expect(await runtime.codexSecurityHasStoredFileCredentials(home)).toBe(
         true,
       );
-      expect(await descriptor(auth)).toBe(initial);
+      expect(await aclDescriptor(auth)).toBe(initial);
     } finally {
       await icacls(cache, "/remove:d", "*S-1-1-0");
     }
@@ -250,8 +204,9 @@ windowsTest(
 windowsTest(
   "new Windows SDK outputs inherit permissions from their parent",
   async () => {
-    const root = await sharedRoot();
-    const before = await descriptor(root);
+    const { paths } = await repositoryFixture("campaign-source");
+    const root = await sharedRoot(paths.root);
+    const before = await aclDescriptor(root);
     expect(before).toContain(";;;WD)");
     const explicit = join(root, "new parent", "scan");
     expect(await runtime.prepareOutputDir(explicit, "fixture")).toBe(
@@ -263,14 +218,14 @@ windowsTest(
       root,
     );
     const campaign = join(root, "campaign");
-    await createMultiscanCampaign(campaign);
+    await createMultiscanCampaign(paths, campaign);
     const direct = await createDirectPluginOutput(root);
     const home = await runtime.prepareCodexSecurityCredentialHome({
       CODEX_SECURITY_STATE_DIR: direct.stateDir,
     });
     expect(home).toBe(await realpath(join(direct.stateDir, "codex-home")));
     expect(direct.targetRootAcl).toContain(";;;WD)");
-    expect(await descriptor(direct.targetRoot)).toBe(direct.targetRootAcl);
+    expect(await aclDescriptor(direct.targetRoot)).toBe(direct.targetRootAcl);
     for (const output of [
       join(root, "new parent"),
       explicit,
@@ -279,10 +234,10 @@ windowsTest(
       join(campaign, "artifacts"),
       join(campaign, "checkouts"),
     ]) {
-      const acl = await descriptor(output);
+      const acl = await aclDescriptor(output);
       expect(acl).toContain(";;;WD)");
     }
-    expect(await descriptor(root)).toBe(before);
+    expect(await aclDescriptor(root)).toBe(before);
   },
 );
 
@@ -316,7 +271,7 @@ windowsTest(
       root,
     );
     const before = await lstat(output, { bigint: true });
-    const originalAcl = await descriptor(output);
+    const originalAcl = await aclDescriptor(output);
     const registered = await runtime.runWorkbench(
       {
         pluginRoot: PLUGIN_ROOT,
@@ -347,7 +302,7 @@ windowsTest(
     const after = await lstat(output, { bigint: true });
     expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
     expect(originalAcl).toContain(";;;WD)");
-    expect(await descriptor(output)).toBe(originalAcl);
+    expect(await aclDescriptor(output)).toBe(originalAcl);
   },
 );
 
@@ -368,7 +323,7 @@ windowsTest.each(
       join(output, "retained.txt"),
       "Synthetic retained scan data",
     );
-    const original = await descriptor(output);
+    const original = await aclDescriptor(output);
     const archive =
       archiver === "SDK"
         ? await archiveSdkOutput(output, root)
@@ -377,7 +332,7 @@ windowsTest.each(
     expect(await readFile(join(archive, "retained.txt"), "utf8")).toBe(
       "Synthetic retained scan data",
     );
-    expect(await descriptor(archive)).toBe(original);
+    expect(await aclDescriptor(archive)).toBe(original);
   },
 );
 
@@ -392,13 +347,13 @@ windowsTest("existing Windows scan ACLs are preserved", async () => {
     "*S-1-5-32-545:(AD)",
     "*S-1-5-32-545:(OI)(CI)(IO)M",
   );
-  const before = await descriptor(output);
+  const before = await aclDescriptor(output);
   const permissions = await accessRules(output);
   expect(before).toContain(";;;BU)");
   expect(await runtime.prepareOutputDir(output, "fixture")).toBe(
     await realpath(output),
   );
-  expect(await descriptor(output)).toBe(before);
+  expect(await aclDescriptor(output)).toBe(before);
   await cp(example, output, { recursive: true });
   expect(
     await runtime.prepareScanRegistrationOutput(
@@ -410,16 +365,16 @@ windowsTest("existing Windows scan ACLs are preserved", async () => {
     ),
   ).toBe(await realpath(output));
   await loadContract(output, { pluginRoot: PLUGIN_ROOT });
-  expect(await descriptor(output)).toBe(before);
+  expect(await aclDescriptor(output)).toBe(before);
   const archive = await archiveWorkbenchOutput(output, root);
-  expect(await descriptor(archive)).toBe(before);
+  expect(await aclDescriptor(archive)).toBe(before);
   const sibling = join(root, "fresh");
   await mkdir(sibling);
   const inheritedPermissions = await accessRules(sibling);
   expect(await accessRules(output)).toBe(inheritedPermissions);
   await icacls(root, "/grant", "*S-1-1-0:(OI)(CI)R");
   for (const path of [archive, output]) {
-    expect(await descriptor(path)).toContain(";;;WD)");
+    expect(await aclDescriptor(path)).toContain(";;;WD)");
   }
   await icacls(root, "/remove:g", "*S-1-1-0");
   expect(await accessRules(archive)).toBe(permissions);
@@ -429,7 +384,8 @@ windowsTest("existing Windows scan ACLs are preserved", async () => {
 windowsTest(
   "existing Windows multiscan campaign ACLs are preserved",
   async () => {
-    const root = await temporaryDirectory();
+    const { paths } = await repositoryFixture("campaign-source");
+    const root = paths.root;
     const output = join(root, "campaign");
     await mkdir(output);
     await icacls(
@@ -439,7 +395,7 @@ windowsTest(
       "*S-1-5-32-545:(OI)(CI)(IO)M",
     );
     const permissions = await accessRules(output);
-    await createMultiscanCampaign(output);
+    await createMultiscanCampaign(paths, output);
     expect(await accessRules(output)).toBe(permissions);
   },
 );
@@ -453,12 +409,12 @@ windowsTest(
       completed: 1,
     });
     await icacls(paths.output, "/grant", "*S-1-1-0:(WA)");
-    const before = await descriptor(paths.output);
+    const before = await aclDescriptor(paths.output);
     await expect(runMultiscan(configured)).resolves.toMatchObject({
       skipped: 1,
       failed: 0,
     });
-    expect(await descriptor(paths.output)).toBe(before);
+    expect(await aclDescriptor(paths.output)).toBe(before);
   },
 );
 
@@ -469,13 +425,13 @@ windowsTest(
     const output = join(root, "scan");
     await mkdir(output);
     await writeFile(join(output, "retained.txt"), "Synthetic retained data");
-    const original = await descriptor(output);
+    const original = await aclDescriptor(output);
     const archive = await archiveSdkOutput(output, root);
-    expect(await descriptor(archive)).toBe(original);
+    expect(await aclDescriptor(archive)).toBe(original);
     expect(await readFile(join(archive, "retained.txt"), "utf8")).toBe(
       "Synthetic retained data",
     );
-    expect(await descriptor(output)).toContain(";;;WD)");
+    expect(await aclDescriptor(output)).toContain(";;;WD)");
   },
 );
 
@@ -507,7 +463,7 @@ windowsTest(
   "HackerOne export keeps its private ACL in a shared-readable parent",
   async () => {
     const root = await sharedRoot();
-    const before = await descriptor(root);
+    const before = await aclDescriptor(root);
     const output = join(root, "reports.json");
     await exportHackerOneReports({
       programId: "11",
@@ -527,7 +483,7 @@ windowsTest(
           },
         }),
     });
-    expect(await descriptor(output)).not.toContain(";;;WD)");
-    expect(await descriptor(root)).toBe(before);
+    expect(await aclDescriptor(output)).not.toContain(";;;WD)");
+    expect(await aclDescriptor(root)).toBe(before);
   },
 );

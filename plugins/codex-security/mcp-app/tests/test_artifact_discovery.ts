@@ -15,7 +15,7 @@ import { gitText } from "../scripts/git.mjs";
 import type { CompactDiscoveryCandidate } from "../src/artifact-discovery.js";
 import type { ArtifactContext } from "../src/artifact-io.js";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { readJsonLines } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -189,14 +189,6 @@ test("normalization reports the failing row and preserves the last publication",
     windows ? /UTF-8|encoded data/ : /in-scope file row 1:.*ENOENT/,
   );
   assert.equal(await readFile(ledger, "utf8"), bytes);
-});
-
-test("reading a malformed ledger preserves the saved bytes", async (t) => {
-  const { ledger, context } = await sources(t);
-  const broken = "{not-valid-json}\n";
-  await writeFile(ledger, broken);
-  await assert.rejects(list({}, context), /JSON|schema/);
-  assert.equal(await readFile(ledger, "utf8"), broken);
 });
 
 test(

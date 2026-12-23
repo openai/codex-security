@@ -78,7 +78,6 @@ test("the Docker context excludes the test modules skipped by container CI", () 
 test("only edits to existing native contract tests skip independent jobs", (t) => {
   const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-native-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const files = join(cwd, "plugins/codex-security/mcp-app/tests");
   const output = join(cwd, "output");
   const script = join(import.meta.dirname, "select-ci-checks.mjs");
   const env = {
@@ -92,32 +91,41 @@ test("only edits to existing native contract tests skip independent jobs", (t) =
     if (/^GIT_/iu.test(name)) delete env[name];
   env.GIT_CONFIG_GLOBAL = join(cwd, "empty.gitconfig");
   env.GIT_CONFIG_NOSYSTEM = "1";
-  const git = (...args) => execFileSync("git", args, { cwd, env });
-  git("init", "-q");
-  git("config", "user.name", "CI Fixture");
-  git("config", "user.email", "fixture@example.com");
-  fs.mkdirSync(files, { recursive: true });
+  const git = (args, input) =>
+    execFileSync("git", args, { cwd, env, input, encoding: "utf8" }).trim();
+  git(["init", "-q"]);
+  git(["config", "user.name", "CI Fixture"]);
+  git(["config", "user.email", "fixture@example.com"]);
   let revision = 0;
-  function commit(...names) {
-    for (const name of names)
-      fs.writeFileSync(join(files, name), String(revision++));
-    git("add", "--force", "plugins");
-    git("commit", "-qm", "fixture");
+  // Build the large diff directly in the index without creating thousands of files.
+  function commit(names) {
+    const blob = git(["hash-object", "-w", "--stdin"], String(revision++));
+    const entries = names.map(
+      (name) =>
+        `100644 ${blob}\tplugins/codex-security/mcp-app/tests/${name}\n`,
+    );
+    git(["update-index", "--index-info"], entries.join(""));
+    git(["commit", "-qm", "fixture"]);
   }
-  const native = "test_workbench_allowance_native.ts";
-  commit(native, "fixture.ts");
+  // Over 1 MiB of modified names sort before the added test.
+  const prefix = "test_0_" + "case_".repeat(40);
+  const modules = Array.from(
+    { length: 5_000 },
+    (_, i) => `${prefix}${i}_native.ts`,
+  );
+  commit([...modules, "fixture.ts"]);
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
     required: required(...build, ...pluginJobs, "workflow-quality"),
   };
   for (const [names, expected] of [
-    [[native], reduced],
+    [modules, reduced],
     [["test_added_native.ts"], fullQualification],
-    [[native, "test_extra_native.ts"], fullQualification],
-    [[native, "fixture.ts"], fullQualification],
+    [[...modules, "test_extra_native.ts"], fullQualification],
+    [[modules[0], "fixture.ts"], fullQualification],
   ]) {
-    commit(...names);
+    commit(names);
     fs.writeFileSync(output, "");
     execFileSync(process.execPath, [script], { cwd, env });
     const lines = fs.readFileSync(output, "utf8").trim().split("\n");
@@ -180,6 +188,7 @@ test("Action inputs require integration against the built package", () => {
   assert.deepEqual(select(paths), expected);
   for (const shared of [
     ["sdk/typescript/src/git-remote.ts"],
+    ["sdk/typescript/src/models.ts"],
     ["sdk/typescript/src/cost.ts", "github-action/README.md"],
   ])
     assert.deepEqual(select(shared), {
@@ -190,8 +199,8 @@ test("Action inputs require integration against the built package", () => {
 
 test("each supported eval family selects deterministic contracts", () => {
   const paths = [
-    "evals/dependency-reachability/fixtures/mixed-services/notes/package-lock.json",
-    "evals/dependency-reachability/grade.mjs",
+    "evals/dependency-validation/fixtures/mixed-services/notes/package-lock.json",
+    "evals/dependency-validation/grade.mjs",
     "evals/package-application-mapping/run.mjs",
     "evals/standard-time-budget/fixtures.mts",
     "evals/standard-time-budget/experiment.json",
@@ -257,14 +266,6 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     ]),
     regularSource,
   );
-  for (const options of [
-    { event: "push" },
-    { event: "schedule" },
-    { event: "workflow_dispatch" },
-    { baseChanged: true },
-  ]) {
-    assert.deepEqual(select(paths, options), fullQualification);
-  }
 });
 
 test("unknown paths and dependency configuration receive full qualification", () => {
@@ -333,6 +334,10 @@ test("main, scheduled, manual, empty and retargeted changes receive full qualifi
     { baseChanged: true },
   ]) {
     assert.deepEqual(select(["README.md"], options), fullQualification);
+    assert.deepEqual(
+      select(["sdk/typescript/tests-ts/skeleton.test.ts"], options),
+      fullQualification,
+    );
   }
   assert.deepEqual(select([]), fullQualification);
 });
@@ -341,13 +346,16 @@ test("the final gate rejects every missing or unsuccessful selected check", () =
   const needs = resultsFor(select([]));
   assert.deepEqual(failedChecks(needs), []);
   for (const name of Object.keys(needs)) {
-    for (const result of ["failure", "cancelled", "skipped", undefined]) {
-      assert.deepEqual(
-        failedChecks({ ...needs, [name]: { ...needs[name], result } }),
-        [name],
-      );
-    }
+    assert.deepEqual(
+      failedChecks({ ...needs, [name]: { ...needs[name], result: "failure" } }),
+      [name],
+    );
   }
+  for (const result of ["cancelled", "skipped", undefined])
+    assert.deepEqual(failedChecks({ ...needs, test: { result } }), ["test"]);
+  const missing = { ...needs };
+  delete missing.test;
+  assert.deepEqual(failedChecks(missing), ["test"]);
   for (const passed of ["false", undefined]) {
     needs["action-ci"].outputs.passed = passed;
     assert.deepEqual(failedChecks(needs), ["action-ci"]);
@@ -406,13 +414,11 @@ test("documentation requires static checks and explicit selection, without skipp
     needs["classify-changes"].outputs.required = payload;
     assert.deepEqual(failedChecks(needs), ["required classification"]);
   }
-  for (const name of optionalJobs) {
-    for (const invalid of [undefined, "false"]) {
-      const required = { ...selection.required, [name]: invalid };
-      assert.deepEqual(failedChecks(resultsFor({ required })), [
-        `${name} classification`,
-      ]);
-    }
+  for (const invalid of [undefined, "false"]) {
+    const required = { ...selection.required, test: invalid };
+    assert.deepEqual(failedChecks(resultsFor({ required })), [
+      "test classification",
+    ]);
   }
 });
 

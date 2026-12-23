@@ -120,6 +120,21 @@ tracks usage, and controls publication. Neither operation publishes a pull
 request or closes a finding. If saving a result fails, retry that write without
 resubmitting execution.
 
+## Resumable patches
+
+Run `cs patch run skill` for the
+[input and dispatch loop](hosted-multi-pass-patch/SKILL.md) when your host runs
+the [multi-pass roles](../../../docs/multi-pass.md) across separate CLI calls.
+The host provides the agents and enforces their sandboxes.
+Protect the state directory because it contains source, responses and reviews.
+
+`next` returns outstanding requests with stable IDs. Preserve pending workspaces
+until submission. The CLI can rebuild completed checkouts from captured diffs.
+`finalize` returns the same decision on each call and leaves the original
+checkout untouched. Inspect `executions`, `evidence` and `trees` before using a
+patch. File submissions lack the authenticated command history needed to
+confirm an existing fix.
+
 ## JSON-RPC launcher
 
 Use the public CLI to run the hosted protocol:

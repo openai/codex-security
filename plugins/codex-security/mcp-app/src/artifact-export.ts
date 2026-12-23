@@ -1,5 +1,6 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import * as z from "zod/v4";
 import {
   ARTIFACT_EXPORT_FILENAMES,
   resolveArtifactFormat,
@@ -9,6 +10,7 @@ import {
 } from "./artifact-format";
 import { checkTemplateOutput, writeExportFile } from "./artifact-output";
 import { renderFindingsCsv, renderServiceNowAvit } from "./findings-csv";
+import { renderFindingsHtml } from "./findings-html";
 import { findingsSarif } from "./findings-sarif";
 import { loadSealedContract, readThreatModelExport } from "./sealed-contract";
 
@@ -61,6 +63,17 @@ async function projectFindings(
     : "";
   if (format === "json")
     return { scanIdentity, contents: sealed.findingsBytes!, stderr };
+  if (format === "html")
+    return {
+      scanIdentity,
+      contents: renderFindingsHtml(
+        scan,
+        findings.findings,
+        sealed.coverage!,
+        count,
+      ),
+      stderr,
+    };
   if (format === "csv")
     return {
       scanIdentity,
@@ -116,6 +129,13 @@ export async function exportScanArtifact(
   const stderr = "stderr" in result ? result.stderr : "";
   signal?.throwIfAborted();
   if (options.output === "-") return { contents, stderr };
+  let metadata: ArtifactProjection["metadata"];
+  if (options.includeMetadata && "threatModel" in result) {
+    const { provenance, threatModel } = result;
+    if (!z.record(z.string(), z.json()).validate(provenance))
+      throw new Error("Invalid threat model export provenance.");
+    metadata = { path: resolve(options.output), provenance, threatModel };
+  }
   await writeExportFile(
     options,
     ARTIFACT_EXPORT_FILENAMES[format],
@@ -123,13 +143,5 @@ export async function exportScanArtifact(
     scanIdentity,
     "unsealed" in result && result.unsealed,
   );
-  const metadata =
-    options.includeMetadata && "threatModel" in result
-      ? JSON.stringify({
-          path: resolve(options.output),
-          provenance: result.provenance,
-          threatModel: result.threatModel,
-        })
-      : undefined;
   return { stderr, metadata };
 }

@@ -1,13 +1,19 @@
-import { workflowBashCommand, writeSource } from "./support/shell.js";
+import { writeSource } from "./support/shell.js";
+import {
+  argumentsFor,
+  runCliInstallation,
+  runWorkflowScript,
+} from "./support/workflow-script.js";
 import { releaseRunner } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import {
   workflow as loadWorkflow,
   expression,
+  interpolate,
+  namedStep,
   stepEnabled,
   type WorkflowStep,
 } from "./support/workflow.js";
@@ -16,12 +22,8 @@ const workflow = loadWorkflow("invoice-desk-scan");
 const job = workflow.jobs["scan"]!;
 const steps = job.steps!;
 const scan = steps.find((step) => step.id === "scan")!;
-const sarif = steps.find(
-  (step) => step.name === "Export completed findings as SARIF",
-)!;
-const metrics = steps.find(
-  (step) => step.name === "Summarize and measure the scan",
-)!;
+const sarif = namedStep(steps, "Export completed findings as SARIF");
+const metrics = namedStep(steps, "Summarize and measure the scan");
 const sourceSha = "a".repeat(40);
 const temporaryDirectories = createTemporaryDirectoriesSync();
 
@@ -42,7 +44,8 @@ test("Invoice Desk uses the trusted SDK release version for the package cache an
   const result = pin("1.2.3");
   expect(result.status, result.stderr).toBe(0);
   expect(readFileSync(env, "utf8").trim()).toBe("CODEX_SECURITY_VERSION=1.2.3");
-  const version = expression(workflow.jobs["target"]!.outputs!["version"]!, {
+  const target = workflow.jobs["target"]!;
+  const version = expression(target.outputs!["version"]!, {
     steps: { pin: result },
   });
   expect(
@@ -50,6 +53,14 @@ test("Invoice Desk uses the trusted SDK release version for the package cache an
       needs: { target: { outputs: { version } } },
     }),
   ).toBe("1.2.3");
+  const populate = namedStep(
+    target.steps!,
+    "Populate CLI package download cache",
+  );
+  const install = steps.find((step) => step.id === "install")!;
+  expect(install.run).toBe(populate.run);
+  const installed = runCliInstallation(directory, install.run!, false);
+  expect(installed.status, installed.stderr).toBe(0);
   expect(pin("latest").status).not.toBe(0);
 });
 
@@ -65,15 +76,11 @@ test("Invoice Desk cancels only duplicate scans of an eligible target revision",
   const policy = job.concurrency!;
   expect(policy["cancel-in-progress"]).toBe(true);
   const group = (pr: string, sha: string) =>
-    policy.group.replace(/\$\{\{(.*?)\}\}/g, (_, source: string) =>
-      String(
-        expression(source, {
-          needs: needs(pr, sha),
-          format: (template: string, value: string) =>
-            template.replace("{0}", value),
-        }),
-      ),
-    );
+    interpolate(policy.group, {
+      needs: needs(pr, sha),
+      format: (template: string, value: string) =>
+        template.replace("{0}", value),
+    });
   const groups = new Set([
     group("7", sourceSha),
     group("7", "second"),
@@ -93,7 +100,7 @@ function fixture() {
     join(bin, "codex-security"),
     `#!/usr/bin/env bash
 printf '%s\\0' "$@" > "$RUNNER_TEMP/arguments"
-printf '%s\\n' "$MOCK_RESULT"
+echo '{"mock":true}'
 exit "$MOCK_EXIT_CODE"
 `,
     { mode: 0o755 },
@@ -107,42 +114,23 @@ function runStep(
   overrides: Record<string, string> = {},
 ) {
   const root = directory.replaceAll("\\", "/");
-  const result = spawnSync(
-    workflowBashCommand(),
-    ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step.run!],
-    {
-      cwd: join(directory, "invoice-desk"),
-      encoding: "utf8",
-      env: {
-        PATH: process.env["PATH"],
-        SYSTEMROOT: process.env["SYSTEMROOT"],
-        RUNNER_TEMP: root,
-        GITHUB_OUTPUT: `${root}/outputs`,
-        GITHUB_STEP_SUMMARY: `${root}/summary.md`,
-        GITHUB_SHA: "b".repeat(40),
-        SOURCE_SHA: sourceSha,
-        PR_NUMBER: "7",
-        ...workflow.env,
-        CODEX_SECURITY_VERSION: "0.13.0",
-        OPENAI_API_KEY: "synthetic-workflow-key",
-        MOCK_EXIT_CODE: "0",
-        MOCK_RESULT: '{"mock":true}',
-        SCAN_EXIT_CODE: "0",
-        SCAN_ELAPSED_SECONDS: "12",
-        PREVIOUS_CACHE_HIT: "false",
-        SCAN_CACHE_HIT: "true",
-        ...overrides,
-      },
-    },
-  );
-  if (result.error) throw result.error;
+  const result = runWorkflowScript(join(directory, "invoice-desk"), step.run, {
+    RUNNER_TEMP: root,
+    GITHUB_OUTPUT: `${root}/outputs`,
+    GITHUB_STEP_SUMMARY: `${root}/summary.md`,
+    GITHUB_SHA: "b".repeat(40),
+    SOURCE_SHA: sourceSha,
+    PR_NUMBER: "7",
+    ...workflow.env,
+    CODEX_SECURITY_VERSION: "0.13.0",
+    OPENAI_API_KEY: "synthetic-workflow-key",
+    SCAN_EXIT_CODE: "0",
+    SCAN_ELAPSED_SECONDS: "12",
+    PREVIOUS_CACHE_HIT: "false",
+    SCAN_CACHE_HIT: "true",
+    ...overrides,
+  });
   return { ...result, root };
-}
-
-function argumentsFor(directory: string) {
-  return readFileSync(join(directory, "arguments"), "utf8")
-    .split("\0")
-    .slice(0, -1);
 }
 
 const read = (dir: string, name: string) =>
@@ -212,9 +200,7 @@ test("Invoice Desk exports SARIF only for a completed report-only scan", () => {
 });
 
 test("only completed scans export SARIF while failures still produce metrics", () => {
-  const upload = steps.find(
-    (step) => step.name === "Save reports and metrics",
-  )!;
+  const upload = namedStep(steps, "Save reports and metrics");
   const enabled = (code: string, cancelled = false) =>
     [sarif, metrics, upload].map((step) =>
       stepEnabled(
@@ -252,7 +238,12 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
   mkdirSync(join(dir, "invoice-desk-scan"));
   const json = (name: string, value: unknown) =>
     writeFileSync(join(dir, name), JSON.stringify(value));
-  const tokenUsage = { input_tokens: 23, output_tokens: 5 };
+  const tokenUsage = {
+    input_tokens: 23,
+    output_tokens: 5,
+    cached_input_tokens: 21,
+    cache_write_input_tokens: 3,
+  };
   const estimatedUsdRange = { min: 0.01, max: 0.02 };
   const scope = {
     includePaths: ["app/résumé/"],
@@ -284,7 +275,11 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
     findings: 3,
     findingsBySeverity: { high: 2, low: 1 },
     scope,
-    tokenUsage,
+    tokenUsage: {
+      ...tokenUsage,
+      cached_input_tokens: null,
+      cache_write_input_tokens: null,
+    },
     estimatedUsdRange,
     seedRecall: null,
   });
@@ -296,6 +291,33 @@ test("Invoice Desk stores the assessed scope, severity counts and measured cost"
     "Package cache reused from an earlier run: **false**.",
   );
   expect(read(dir, "invoice-desk-metrics.json")).toContain('"app/résumé/"');
+});
+
+test("Invoice Desk rejects misleading scope and severity but keeps scans with unavailable measurements", () => {
+  const dir = fixture();
+  const scan = join(dir, "invoice-desk-scan");
+  mkdirSync(scan);
+  const manifest = join(scan, "scan-manifest.json");
+  const findings = join(scan, "findings.json");
+  writeFileSync(manifest, '{"scan":{"scope":{"includePaths":true}}}');
+  writeFileSync(findings, '{"findings":[]}');
+  expect(measure(dir, "0").status).not.toBe(0);
+  writeFileSync(manifest, '{"scan":{"scope":{}}}');
+  writeFileSync(findings, '{"findings":[{"severity":{"level":null}}]}');
+  expect(measure(dir, "0").status).not.toBe(0);
+  writeFileSync(findings, '{"findings":[]}');
+  writeFileSync(
+    join(dir, "invoice-desk-result.json"),
+    JSON.stringify({
+      turn: { usage: { input_tokens: "lost", output_tokens: 17 } },
+      cost: { estimatedUsdRange: { min: -1, max: false } },
+    }),
+  );
+  expect(measure(dir, "0").status).toBe(0);
+  expect(saved(dir)).toMatchObject({
+    tokenUsage: { input_tokens: null, output_tokens: 17 },
+    estimatedUsdRange: null,
+  });
 });
 
 test("missing artifacts prevent success metrics and produce explicit unknowns on failure", () => {

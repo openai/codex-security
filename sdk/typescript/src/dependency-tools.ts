@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { basename, join, posix, relative, sep } from "node:path";
 import Papa from "papaparse";
@@ -18,7 +19,7 @@ import {
   isExternalSource,
 } from "./dependency-sources.js";
 import { ConfigurationError } from "./errors.js";
-import { pythonName } from "./exploitability/package.js";
+import { pythonName } from "./validation/package.js";
 import { findJavaSource } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import {
@@ -108,7 +109,13 @@ interface SourceFile {
   prefix?: string;
 }
 
-const unpackedMavenSource = /(?:^|\/)\.m2\/repository\/.+\/src\//u;
+function isUnpackedMavenSource(path: string) {
+  // Consume the cache-relative path once, even with nested cache directories.
+  // Require a nonempty release path before /src/.
+  for (const [, tail] of path.matchAll(/(?:^|\/)\.m2\/repository\/(.+)/gu))
+    if (tail!.includes("/src/", 1)) return true;
+  return false;
+}
 
 // A JAR may list several shaded dependencies. Only the release's own cached
 // POM identifies its sibling sources JAR and the files unpacked under src/.
@@ -166,7 +173,7 @@ export async function ownsSource(
   if (installedMetadata(path) || isMavenArtifact(path) || isLockfile(path))
     return false;
   if (pin.ecosystem === "Maven") {
-    if (unpackedMavenSource.test(path))
+    if (isUnpackedMavenSource(path))
       return !!(await cachedMavenSource(pin, file, path));
     // Detached Maven source has no install root. Bind subsequent citations
     // to the implementation the resolver selected.
@@ -212,8 +219,7 @@ async function ownsPythonSource(
       if (!rows.errors.length && rows.data.some(([path]) => path === file))
         return true;
     } catch (error) {
-      if (requireRecord || (error as NodeJS.ErrnoException).code !== "ENOENT")
-        continue;
+      if (requireRecord || nodeErrorCode(error) !== "ENOENT") continue;
       // Without a file list only trust a direct name match.
       const name = file.split("/")[0]!.replace(/\.py$/u, "");
       if (pythonName(name) === pythonName(pin.name)) return true;

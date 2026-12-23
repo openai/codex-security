@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
-import {
-  mkdir,
-  readFile,
-  writeFile,
-  unlink,
-  symlink,
-  utimes,
-} from "node:fs/promises";
+import { mkdir, writeFile, unlink, symlink, utimes } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
@@ -20,6 +13,7 @@ import {
   unchangedSelection,
 } from "./retention-reference.ts";
 import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import {
   createWorkerFixture,
   createDeepScan,
@@ -73,18 +67,19 @@ for (const retry of [true, false]) {
           findings: { findings: input.findings },
           reviewState: input.reviewState,
         };
-        await writeFile(request.checkpointPath, JSON.stringify(input));
-        await writeFile(request.draftPath, JSON.stringify(draft));
+        await writeJson(request.checkpointPath, input);
+        await writeJson(request.draftPath, draft);
         assert.equal(
           (await scanWriteCommand(f.state, "write-scan-draft", request)).status,
           "draft_written",
         );
       }
-      const read = async (path: string) =>
-        JSON.parse(await readFile(join(scanDir, path), "utf8"));
-      const manifest = await read("scan-manifest.json");
-      const head = await read("checkpoint-head.json");
-      const input = await read("checkpoints/" + head.inputCheckpoint);
+      const manifest = await readJson(scanDir, "scan-manifest.json");
+      const head = await readJson(scanDir, "checkpoint-head.json");
+      const input = await readJson(
+        scanDir,
+        "checkpoints/" + head.inputCheckpoint,
+      );
       assert.ok(input.publication.previousInputCheckpoint);
       let archive: string | undefined;
       if (retry) {
@@ -121,10 +116,9 @@ for (const retry of [true, false]) {
           join(worker.artifactDir, "checkpoints", checkpoint),
           result,
         );
-        await writeFile(
-          join(worker.artifactDir, "checkpoint-head.json"),
-          JSON.stringify({ checkpoint }),
-        );
+        await writeJson(join(worker.artifactDir, "checkpoint-head.json"), {
+          checkpoint,
+        });
         archive = join(dirname(worker.artifactDir), "attempts", "attempt-01");
         await archiveDirectory(worker.artifactDir, archive);
         await mkdir(join(worker.artifactDir, "artifacts"), { recursive: true });
@@ -132,14 +126,11 @@ for (const retry of [true, false]) {
           join(worker.artifactDir, "artifacts/qualified.txt"),
           "retry",
         );
-        await writeFile(
-          worker.resultPath,
-          JSON.stringify({
-            ...workerDraft([finding("retry", "fixture.py")]),
-            scanId,
-            complete: false,
-          }),
-        );
+        await writeJson(worker.resultPath, {
+          ...workerDraft([finding("retry", "fixture.py")]),
+          scanId,
+          complete: false,
+        });
         insertWorker(db, worker, "running", 2);
       }
       const capture = () => captureWorkers(db, scan(), binding, manifest);
@@ -186,7 +177,7 @@ for (const retry of [true, false]) {
       assert.equal(stopped.deepScan.status, "interrupted");
       assert.deepEqual(await f.command("fail-deep-scan", args), stopped);
       assert.equal(
-        (await read("findings.json")).findings.length,
+        (await readJson(scanDir, "findings.json")).findings.length,
         retry ? 3 : 1,
       );
       assert.ok(unchangedSelection(db, scan()));

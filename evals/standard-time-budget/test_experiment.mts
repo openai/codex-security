@@ -34,12 +34,19 @@ const result = {
   semanticResult,
 };
 
-test("the staged account portal type-checks", async (context) => {
-  const repo = await mkdtemp(join(tmpdir(), "portal-types-"));
-  context.after(() => rm(repo, { recursive: true, force: true }));
+test("the staged account portal contains only source and type-checks", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "portal-types-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const { repo, fixture } = await prepareStandardEval(
+    root,
+    "/synthetic/plugin",
+  );
+  assert.deepEqual(
+    Object.keys(await snapshotFiles(repo)).sort(),
+    Object.keys(fixture.files).sort(),
+  );
   await writeFixture(repo, {
     files: {
-      ...preparedStub.fixture.files,
       "tsconfig.json": JSON.stringify({
         extends: join(import.meta.dirname, "../tsconfig.json"),
         include: ["src/*.mts"],
@@ -100,6 +107,7 @@ test("evaluator provenance tracks implementation and shared helpers, not reports
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
   ];
@@ -119,19 +127,11 @@ test("evaluator provenance tracks implementation and shared helpers, not reports
   );
 });
 
-test("stages only source and alternates the advisory budget, measuring runner time alone", async (context) => {
-  const root = await mkdtemp(join(tmpdir(), "time-budget-eval-"));
-  context.after(() => rm(root, { recursive: true, force: true }));
-  const prepared = await prepareStandardEval(root, "/synthetic/plugin");
-  const sourceBefore = await snapshotFiles(prepared.repo);
-  assert.deepEqual(
-    Object.keys(sourceBefore).sort(),
-    Object.keys(prepared.fixture.files).sort(),
-  );
+test("alternate the advisory budget and measure runner time alone", async () => {
   let elapsed = 0;
   const budgets: (number | undefined)[] = [];
   const records = await runComparison({
-    prepared,
+    prepared: preparedStub,
     config,
     elapsedNow: () => elapsed,
     onStart: async () => {
@@ -289,6 +289,13 @@ test("regrading shared cases exposes a release regression hidden by new cases", 
   assert.equal(unsuccessful.comparableRecallDelta, null);
   assert.equal(baseline.reference.missing, 1);
   assert.equal(unsuccessful.reference.delivery.recall, 0.25);
+
+  assert.equal(unsuccessful.reference.meanElapsedMs, null);
+  await saveJson(join(cwd, "after", "runs.json"), [
+    { ...runs[1], elapsedMs: "20" },
+    { ...runs[2], elapsedMs: 30 },
+  ]);
+  assert.throws(() => compare("after"), /Invalid elapsedMs/u);
 
   for (const mixed of [
     { ...runs[0], advisoryBudgetMinutes: config.budgetMinutes },

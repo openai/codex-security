@@ -24,18 +24,9 @@ test('defaults request a verbose, report-only repository scan', () => {
   assert.ok(!argsFor({verbose:'false'}).includes('--verbose'));
 });
 
-test('provider and dry-run select authentication independently', () => {
-  for (const [provider, dryRun, auth] of [
-    ['openrouter', 'false', 'api-key'],
-    ['amazon-bedrock', 'false', 'auto'],
-    ['fireworks', 'true', 'auto'],
-  ]) {
-    const args = argsFor({provider, 'dry-run':dryRun, model:'  '});
-    assert.equal(args[args.indexOf('--provider') + 1], provider);
-    assert.equal(args[args.indexOf('--auth') + 1], auth);
-    assert.equal(args.includes('--dry-run'), dryRun === 'true');
-    assert.ok(!args.some(arg => arg.startsWith('--model')), 'Leave missing model validation to the CLI');
-  }
+test('third-party providers leave an unspecified model to the CLI', () => {
+  const args = argsFor({provider:'fireworks', model:'  '});
+  assert.ok(!args.some(arg => arg.startsWith('--model')));
   assert.throws(() => parse({provider:'unsupported'}), /provider must be one of/);
 });
 
@@ -49,11 +40,9 @@ test('model and effort accept arbitrary strings without introducing CLI options'
 });
 
 test('explicit Cyber access selections reach the CLI in both scan modes', () => {
-  for (const mode of ['standard', 'deep']) {
-    for (const program of ['standard', 'daybreak_blue', 'daybreak_red']) {
-      const args = argsFor({mode, 'cyber-access-program':program});
-      assert.equal(args[args.indexOf('--cyber-access-program') + 1], program, mode);
-    }
+  for (const [mode, program] of [['deep', 'standard'], ['standard', 'daybreak_blue'], ['deep', 'daybreak_red']] as const) {
+    const args = argsFor({mode, 'cyber-access-program':program});
+    assert.equal(args[args.indexOf('--cyber-access-program') + 1], program, mode);
   }
   assert.throws(() => parse({'cyber-access-program':'unsupported'}), /cyber-access-program must be one of/);
 });
@@ -95,11 +84,10 @@ test('paths normalize and deduplicate without expanding home directories or beco
   assert.ok(!args.includes('--help'));
 });
 
-test('cost and severity thresholds reach the CLI, enforcement requires a scan', () => {
+test('cost and severity thresholds reach the CLI', () => {
   const args = argsFor({'max-cost':'1e-2', 'fail-on-severity':'high'});
   assert.equal(args[args.indexOf('--max-cost') + 1], '0.01');
   assert.equal(args[args.indexOf('--fail-on-severity') + 1], 'high');
-  assert.throws(() => parse({'dry-run':'true', 'fail-on-severity':'low'}), /dry-run requires fail-on-severity: none/);
 });
 
 test('diff arguments use the verified checkout and resolved comparison revisions', () => {

@@ -1,5 +1,7 @@
+import { instructionDigest } from "./instruction-digest";
 import { isDeepStrictEqual } from "node:util";
 import { matchesGeneration, setupTools } from "./repository-scope";
+import { sameDevice } from "./git-generation";
 import { optionalText } from "./scan-text";
 import { deepSettings } from "./deep-begin";
 import { randomUUID } from "node:crypto";
@@ -14,7 +16,11 @@ import {
   workspaceVersion,
 } from "./deep-admission";
 import { withWorkbenchDatabase } from "./database";
-import { targetChanged, captureTarget } from "./registration-target";
+import {
+  targetChanged,
+  captureTarget,
+  checkoutSnapshot,
+} from "./registration-target";
 import {
   createScanDirectory,
   insertRunningScan,
@@ -25,6 +31,7 @@ import {
 import { requireModelOwner, requireUuid, scanOwner } from "./scan-owner";
 import { scanContext } from "./scan-context";
 import {
+  deepSetup,
   inspectSetup,
   inspectTarget,
   diffSummary,
@@ -36,6 +43,7 @@ import { savedSetup, targetBinding } from "./workspace-setup";
 export type ScanStart = Partial<Setup> & {
   workspaceId?: string;
   workspaceVersion?: string;
+  includeDependencies?: boolean;
   confirmedConcurrentScanId?: string[];
   threadId?: string;
   scanRoot: string;
@@ -78,47 +86,49 @@ export async function retryScanStart<T>(
   }
 }
 
-export function launchBinding(
+export async function launchTarget(
   db: DatabaseSync,
   inspected: Awaited<ReturnType<typeof inspectSetup>>,
   before: ReturnType<typeof dataVersion>,
 ) {
-  // A concurrent first launch can register a checkout after setup saw no
-  // target. Read ownership from the same database version as that lookup.
-  return transaction(db, "BEGIN", () => {
-    if (
-      dataVersion(db) !== before &&
-      !isDeepStrictEqual(
-        setupTools(inspected.setup.target.targetPath, db),
-        inspected.tools,
-      )
-    )
-      throw new RetryStart(targetChanged);
-    return targetBinding(db, inspected.setup.target, inspected.tools);
-  });
-}
-
-async function inspect(
-  db: DatabaseSync,
-  args: Setup,
-  before: ReturnType<typeof dataVersion>,
-) {
-  const inspected = await inspectSetup(args, db);
   const {
     setup: { target, scope, diffTarget },
     tools,
     git,
   } = inspected;
-  const binding = launchBinding(db, inspected, before);
+  // A concurrent first launch can register a checkout after setup saw no
+  // target. Read ownership from the same database version as that lookup.
+  const binding = transaction(db, "BEGIN", () => {
+    if (
+      dataVersion(db) !== before &&
+      !isDeepStrictEqual(setupTools(target.targetPath, db), tools)
+    )
+      throw new RetryStart(targetChanged);
+    return targetBinding(db, target, tools);
+  });
+  const checkout = { target, tools, git };
   const identity = await captureTarget(
-    { target, tools, git },
+    checkout,
     [scope],
     diffTarget ?? undefined,
   );
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
   const summary = diffTarget ? diffSummary(diffTarget) : null;
-  return { binding, identity, scope, summary };
+  // Earlier Node scans used component order. Only hash that inventory
+  // for possible matches, before taking the writer lock.
+  const digest = identity.snapshot ?? identity.diff?.contentDigest;
+  const previousDigest = (candidates: string, ...params: string[]) => {
+    if (!target.targetMetadata.isGit || !digest) return;
+    const row = db
+      .prepare(
+        `SELECT 1 ${candidates} AND s.target_revision=?
+         AND coalesce(s.target_snapshot_digest,s.diff_content_digest)<>? LIMIT 1`,
+      )
+      .get(...params, identity.revision, digest);
+    if (row) return checkoutSnapshot(checkout, "component")?.digest();
+  };
+  return { binding, identity, scope, summary, previousDigest };
 }
 
 type Selection = Pick<ScanRequest, "binding" | "scope" | "identity">;
@@ -137,8 +147,6 @@ function sameTarget(first: Selection, second: Selection) {
   );
 }
 
-export { inspect as inspectScanTarget };
-
 // Recheck the checkout after waiting for writers. Never hold the write
 // lock while hashing or wait on it after the final snapshot.
 export async function recheckScanTarget<T extends Selection>(
@@ -153,13 +161,25 @@ export async function recheckScanTarget<T extends Selection>(
   return current;
 }
 
+// Match the volume serials stored by Python just as history lookup does.
+// A serial can use all 64 bits or be stored as text above SQLite's signed range.
+export function registerDeviceMatch(db: DatabaseSync) {
+  db.function(
+    "same_device",
+    { deterministic: true, useBigIntArguments: true },
+    (saved, device) => Number(sameDevice(saved, device as bigint | string)),
+  );
+}
+
 function joinedScan(
   db: DatabaseSync,
   submission: ScanRequest,
   thread: string,
   headless: boolean,
+  previous?: string,
 ) {
   const { binding } = submission;
+  registerDeviceMatch(db);
   const row = db
     .prepare(
       `SELECT s.id,s.target_id,s.repository_generation
@@ -168,17 +188,24 @@ function joinedScan(
          AND w.target_path=$path AND w.default_scope=$scope AND w.default_mode=$mode
          AND w.user_context IS $context AND w.target_summary IS $summary AND w.submitted=1
          AND w.diff_target_kind IS $diff AND w.diff_base_revision IS $base
-         AND w.diff_head_revision IS $head AND w.diff_content_digest IS $digest
-         AND s.target_revision=$revision AND s.target_snapshot_digest IS $snapshot
+         AND w.diff_head_revision IS $head AND s.target_revision=$revision
+         AND (w.diff_content_digest IS $digest OR ($digest IS NOT NULL
+            AND w.diff_content_digest=$previous AND s.diff_content_digest=$previous))
+         AND (s.target_snapshot_digest IS $snapshot OR ($snapshot IS NOT NULL AND s.target_snapshot_digest=$previous))
          AND (s.target_volume_uuid=$volume OR (s.target_volume_uuid IS NULL AND
-            (s.target_device=$device OR ($volume IS NOT NULL AND s.target_path=$path))))
+            (same_device(s.target_device,$device) OR ($volume IS NOT NULL AND s.target_path=$path))))
          AND s.target_inode=$inode AND s.status='running'
          AND s.handoff_status='delivered'
          AND (s.handoff_claim_token IS NOT NULL)=$headless
          AND (s.handoff_claim_token IS NULL OR s.continuation_thread_id=w.thread_id)
        ORDER BY s.updated_at DESC,s.started_at DESC,s.id LIMIT 1`,
     )
-    .get({ ...scanValues(submission), thread, headless: Number(headless) });
+    .get({
+      ...scanValues(submission),
+      thread,
+      headless: Number(headless),
+      previous: previous ?? null,
+    });
   if (!row) return;
   if (
     row.target_id !== binding.id ||
@@ -254,6 +281,14 @@ async function start(
   const mode = headless ? ("standard" as const) : fields.mode;
   if (!fields.targetPath || !mode || (!saved && mode === "deep"))
     throw new Error("A standard or diff scan target is required.");
+  const includeDependencies = args.includeDependencies ?? false;
+  if (
+    includeDependencies &&
+    (!saved || mode !== "standard" || fields.scope !== ".")
+  )
+    throw new Error(
+      "Dependency review requires a full-repository Standard scan.",
+    );
   const setup = { ...fields, targetPath: fields.targetPath, mode };
   const repository = resolvedPathText(
     expandHome(setup.targetPath, process.env.HOME),
@@ -269,7 +304,7 @@ async function start(
   const active = () =>
     db
       .prepare(
-        "SELECT id,target_id,repository_generation FROM scans WHERE workspace_id=? AND status='running' AND canceled_at IS NULL",
+        "SELECT id,target_id,repository_generation,include_dependencies FROM scans WHERE workspace_id=? AND status='running' AND canceled_at IS NULL",
       )
       .get(workspaceId);
   const consent = () => {
@@ -294,6 +329,10 @@ async function start(
         );
     }
     if (existing) {
+      if (Boolean(existing.include_dependencies) !== includeDependencies)
+        throw new Error(
+          "The running scan has a different dependency review selection.",
+        );
       const inspected = inspectTarget(repository, db);
       const binding = targetBinding(db, inspected.target, inspected.tools);
       if (
@@ -303,17 +342,19 @@ async function start(
         throw new Error(targetChanged);
       return context(db, String(existing.id), true, "joined");
     }
-    if (mode === "deep" && workspace.config !== undefined) {
+    if (mode === "deep") {
+      // A migrated workspace may have no settings snapshot. Validate before
+      // registering a scan, while setup can still be corrected.
       const parsed = deepSettings.safeParse(
-        JSON.parse(workspace.config)?.settings,
+        workspace.config === undefined
+          ? deepSetup().settings
+          : JSON.parse(workspace.config)?.settings,
       );
       if (!parsed.success)
         throw new Error(
           "Invalid saved Deep Scan settings. Save the setup again. " +
             parsed.error.message,
         );
-    }
-    if (mode === "deep") {
       const pending = consent();
       if (pending) {
         const checked = await inspectSetup(setup, db);
@@ -336,7 +377,9 @@ async function start(
       newScanTarget: inspectTarget(setup.targetPath, db).target.targetPath,
     };
   }
-  const selected = await inspect(db, setup, before);
+  const inspect = async () =>
+    launchTarget(db, await inspectSetup(setup, db), before);
+  const selected = await inspect();
   const { binding, scope, identity } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
@@ -347,7 +390,18 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
-  await recheckScanTarget(db, selected, () => inspect(db, setup, before));
+  const previous =
+    !workspace && !setup.diffContentDigest
+      ? await selected.previousDigest(
+          `FROM scans s JOIN workspaces w ON w.active_scan_id=s.id
+         WHERE s.status='running' AND s.recipe_json IS NULL
+           AND coalesce(s.continuation_thread_id,w.thread_id)=? AND s.target_path=?`,
+          thread!,
+          repository,
+        )
+      : undefined;
+  const instructions = instructionDigest();
+  await recheckScanTarget(db, selected, inspect);
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {
@@ -370,7 +424,7 @@ async function start(
         userContext,
       };
       if (!workspace) {
-        const existing = joinedScan(db, request, thread!, headless);
+        const existing = joinedScan(db, request, thread!, headless, previous);
         if (existing) {
           binding.verify();
           return context(db, existing, false, "joined");
@@ -393,10 +447,12 @@ async function start(
         insertWorkspace(db, submission, args.validationProjectJson);
       scanDir = createScanDirectory(args.scanRoot, submission);
       insertRunningScan(db, {
+        instructions,
         ...submission,
         scanId,
         scanDir,
         handoffStatus: workspace ? "pending" : "delivered",
+        includeDependencies,
         model: optionalText(args.model, 200),
         reasoningEffort: args.reasoningEffort,
       });

@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { importPluginSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const { savedExport } = (await importPluginSource(
@@ -37,31 +38,25 @@ test(
     const findings = join(scanDir, "findings.json");
     const { allowedKinds, targetId, displayName, requiredSnapshotDigest } =
       contract.target;
-    await writeFile(
-      manifest,
-      JSON.stringify({
-        scan: {
-          id: scanId,
-          target: {
-            kind: allowedKinds[0],
-            targetId,
-            displayName,
-            snapshotDigest: requiredSnapshotDigest,
-          },
-          scope: { includePaths: ["."], excludePaths: [] },
-          mode: "repository",
-          threatModel: { summary: "A synthetic model." },
-          reviewState: {
-            surfaces: [],
-            deferred: [{ id: "later", reason: "Pending review" }],
-          },
+    await writeJson(manifest, {
+      scan: {
+        id: scanId,
+        target: {
+          kind: allowedKinds[0],
+          targetId,
+          displayName,
+          snapshotDigest: requiredSnapshotDigest,
         },
-      }),
-    );
-    await writeFile(
-      findings,
-      JSON.stringify({ findings: [finding("issue", "fixture.py")] }),
-    );
+        scope: { includePaths: ["."], excludePaths: [] },
+        mode: "repository",
+        threatModel: { summary: "A synthetic model." },
+        reviewState: {
+          surfaces: [],
+          deferred: [{ id: "later", reason: "Pending review" }],
+        },
+      },
+    });
+    await writeJson(findings, { findings: [finding("issue", "fixture.py")] });
     await assert.rejects(
       native({ validateOnly: true }),
       /after the scan completes/,
@@ -83,6 +78,14 @@ test(
     await command("complete-scan", { scanId });
     const db = openDatabase();
     const initial = await readFile(manifest);
+    const measured = db
+      .prepare("SELECT instruction_digest FROM scans WHERE id=?")
+      .get(scanId)!.instruction_digest;
+    assert.match(String(measured), /^sha256:[a-f0-9]{64}$/);
+    assert.deepEqual(
+      JSON.parse(initial.toString()).scan.producer.instructionDigests,
+      [measured],
+    );
     const digest = "sha256:" + hash("sha256", initial);
     const pin = () =>
       db
@@ -102,7 +105,7 @@ test(
     }
     const changed = JSON.parse(initial.toString());
     changed.scan.id = "unrelated-scan";
-    await writeFile(manifest, JSON.stringify(changed));
+    await writeJson(manifest, changed);
     await assert.rejects(
       native({ validateOnly: true }),
       /registered workbench scan/,
@@ -161,17 +164,14 @@ test("published lead references survive export and search without rewriting the 
     kind: "repository",
     paths: [],
   });
-  await writeFile(
-    join(scanDir, "scan-manifest.json"),
-    JSON.stringify({
-      scan: {
-        target: { kind: contract.target.allowedKinds[0] },
-        scope: { includePaths: ["."], excludePaths: [] },
-        mode: "repository",
-        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-      },
-    }),
-  );
+  await writeJson(join(scanDir, "scan-manifest.json"), {
+    scan: {
+      target: { kind: contract.target.allowedKinds[0] },
+      scope: { includePaths: ["."], excludePaths: [] },
+      mode: "repository",
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    },
+  });
   const primary = {
     report: "report.sarif",
     run: 0,
@@ -187,12 +187,9 @@ test("published lead references survive export and search without rewriting the 
     corroboratingLeads: [{ ...supporting, severity: { level: "low" } }],
   };
   const path = join(scanDir, "findings.json");
-  await writeFile(
-    path,
-    JSON.stringify({ findings: [{ ...issue, summary, provenance }] }),
-  );
+  await writeJson(path, { findings: [{ ...issue, summary, provenance }] });
   await command("complete-scan", { scanId });
-  const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+  const [saved] = (await readJson(path)).findings;
   assert.equal(saved.summary, summary);
   assert.deepEqual(saved.provenance, provenance);
   const report = await readFile(join(scanDir, "report.md"), "utf8");
@@ -201,9 +198,7 @@ test("published lead references survive export and search without rewriting the 
     format: "csv",
   });
   const rows = await readFile(csv.path, "utf8");
-  const sarif = JSON.parse(
-    await readFile(join(scanDir, "exports/results.sarif"), "utf8"),
-  );
+  const sarif = await readJson(scanDir, "exports/results.sarif");
   const [result] = sarif.runs[0].results;
   assert.deepEqual(result.properties.leads, [primary, supporting]);
   for (const { ruleId } of [primary, supporting]) {

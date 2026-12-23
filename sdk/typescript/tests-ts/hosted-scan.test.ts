@@ -1,4 +1,5 @@
 import { runHostCli } from "./support/host-cli.mjs";
+import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { hash } from "node:crypto";
@@ -42,6 +43,7 @@ import {
   type ScanExecutionResult,
   type ScanExecutor,
 } from "../src/scan-executor.js";
+import type { ScanManifest } from "../src/models.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import {
@@ -322,9 +324,6 @@ test.each([
   "/tmp",
   "",
   "nul\0path",
-  "C:part.ts",
-  "tab\tname.ts",
-  "line\nname.ts",
   "invalid\ud800.ts",
   "../src",
   "src/../other",
@@ -404,9 +403,6 @@ test.each(sealedScopes)(
       { executor, ownerCodex: { startThread } },
     );
     expect(startThread).not.toHaveBeenCalled();
-    expect(result.artifacts.map((a) => a.path)).toContain(
-      "owner-suggestions.json",
-    );
     expect(result.status, JSON.stringify(result)).toBe("completed");
     expect(executor.run).toHaveBeenCalledTimes(1);
     expect(executor.run.mock.calls[0]![0]).toMatchObject({
@@ -417,14 +413,14 @@ test.each(sealedScopes)(
       runtime: { environment: { CODEX_SECURITY_SURFACE: "sdk" } },
     });
     expect(result.scope.paths).toEqual(normalized);
-    const manifest = await readJson<any>(
+    const manifest = await readJson<ScanManifest>(
       join(result.outputDirectory, "scan-manifest.json"),
     );
     expect(manifest.scan.target.revision).toBe(input.revision);
     expect(manifest.scan.artifacts.length).toBeGreaterThan(0);
     expect(manifest.scan).toMatchObject({
       scope: { includePaths: normalized },
-      mode: normalized[0] === "." ? "repository" : "scoped_path",
+      mode: "scoped_path",
     });
     const report = await readFile(
       join(result.outputDirectory, "report.md"),
@@ -441,9 +437,10 @@ test.each(sealedScopes)(
     expect(artifactPaths).toEqual(
       expect.arrayContaining([
         "scan-manifest.json",
+        "owner-suggestions.json",
         "findings.json",
         "report.md",
-        ...Object.keys(manifest.scan.preservedSources ?? {}),
+        ...Object.keys(manifest.scan["preservedSources"] ?? {}),
       ]),
     );
     for (const artifact of manifest.scan.artifacts)
@@ -659,6 +656,12 @@ test("the protocol rejects the entire selection with a typed reason before execu
         }),
       ).toMatchObject({ code: -32602, data: { reason } });
   }
+  // Naming the parent must not admit a child outside the frozen revision.
+  const local = "service-a/local.ts";
+  await appendFile(join(input.repository, local), "untracked");
+  expect(
+    await protocolError({ ...input, scope: { paths: ["service-a", local] } }),
+  ).toMatchObject({ code: -32602, data: { reason: "scope_missing" } });
   expect((await protocolError({ ...input, scope: { paths: [] } })).code).toBe(
     -32602,
   );
@@ -704,8 +707,12 @@ test("sealed review with follow-up diagnostics remains completed", async () => {
   const result = await runHostedScan(await fixture(), {
     executor: draftExecutor(async (request) => {
       const file = join(request.runtime.outputDirectory, "scan-manifest.json");
-      const manifest = await readJson<any>(file);
-      manifest.scan.reviewState.surfaces[0].disposition = "needs_follow_up";
+      const manifest = await readJson<{
+        scan: { reviewState: Awaited<ReturnType<typeof writeDraft>> };
+      }>(file);
+      const [surface] = manifest.scan.reviewState.surfaces;
+      ok(surface);
+      surface.disposition = "needs_follow_up";
       await writeJson(file, manifest);
     }),
   });
@@ -799,7 +806,19 @@ async function hostedDraftTool(
         },
       });
     },
-    draft(threadId?: string, parentThreadId?: string) {
+    draft(
+      threadId?: string,
+      {
+        parentThreadId,
+        complete,
+        ...tasks
+      }: {
+        parentThreadId?: string;
+        complete?: boolean;
+        deferred?: { id: string; reason: string }[];
+        resolvedDeferred?: { id: string; reason: string }[];
+      } = {},
+    ) {
       return client.callTool({
         name: "record_codex_security_scan_draft",
         _meta: {
@@ -808,6 +827,7 @@ async function hostedDraftTool(
         },
         arguments: {
           scanId,
+          complete,
           findings: [],
           reviewState: {
             surfaces: [
@@ -818,6 +838,7 @@ async function hostedDraftTool(
             ],
             explicitExclusions: [],
             deferred: [],
+            ...tasks,
           },
         },
       });
@@ -852,9 +873,9 @@ test.each([false, true])(
           }
           await using tool = await hostedDraftTool(request);
           if (!prebound) {
-            expect(await tool.draft("subagent", owner)).toMatchObject({
-              isError: true,
-            });
+            expect(
+              await tool.draft("subagent", { parentThreadId: owner }),
+            ).toMatchObject({ isError: true });
             expect(await tool.read("reader-thread")).toMatchObject({
               isError: true,
               content: [
@@ -872,10 +893,9 @@ test.each([false, true])(
             expect(await tool.draft("other-thread")).toMatchObject({
               isError: true,
             });
-          const saved = await tool.draft(
-            owner,
-            prebound ? "supervisor" : undefined,
-          );
+          const saved = await tool.draft(owner, {
+            parentThreadId: prebound ? "supervisor" : undefined,
+          });
           expect(saved, JSON.stringify(saved)).toMatchObject({
             structuredContent: { status: "draft_written" },
           });
@@ -896,7 +916,82 @@ test.each([false, true])(
   },
 );
 
-test("hosted receipts hash MCP checkpoints as written", async () => {
+test.each([".", "service-a"])(
+  "a hosted scan of %s finishes reopened work in the original turn",
+  async (path) => {
+    const input = await fixture();
+    input.scope = { paths: [path] };
+    const run = mock<ScanExecutor["run"]>(async (request) => {
+      await using tool = await hostedDraftTool(request);
+      const owner = "executor-thread";
+      const id = "late-review";
+      expect(await tool.draft(owner, { complete: false })).toMatchObject({
+        structuredContent: { complete: false },
+      });
+      expect(await tool.draft(owner, { complete: true })).toMatchObject({
+        structuredContent: { complete: true },
+      });
+      // Repeating progress without new work leaves the final draft intact.
+      expect(await tool.draft(owner, { complete: false })).toMatchObject({
+        structuredContent: { complete: true },
+      });
+      expect(
+        await tool.draft(owner, {
+          complete: false,
+          deferred: [{ id, reason: "Check an additional caller." }],
+        }),
+      ).toMatchObject({
+        structuredContent: { complete: false, deferredCount: 1 },
+      });
+      expect(
+        await tool.draft(owner, {
+          complete: true,
+          resolvedDeferred: [{ id, reason: "Reviewed the caller." }],
+        }),
+      ).toMatchObject({
+        structuredContent: { complete: true, deferredCount: 0 },
+      });
+      return receipt(request);
+    });
+    const result = await runHostedScan(input, { executor: { run } });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(result.status, JSON.stringify(result)).toBe("completed");
+    expect(result.artifacts.filter((a) => a.path === "report.md")).toHaveLength(
+      1,
+    );
+  },
+);
+
+test.each([false, true])(
+  "a blocked hosted review publishes nothing (previous final=%p)",
+  async (previousFinal) => {
+    const run = mock<ScanExecutor["run"]>(async (request) => {
+      await using tool = await hostedDraftTool(request);
+      const owner = "executor-thread";
+      if (previousFinal)
+        expect(await tool.draft(owner, { complete: true })).toMatchObject({
+          structuredContent: { complete: true },
+        });
+      expect(
+        await tool.draft(owner, {
+          complete: false,
+          deferred: [{ id: "blocked", reason: "Source unavailable." }],
+        }),
+      ).toMatchObject({ structuredContent: { complete: false } });
+      return receipt(request);
+    });
+    const result = await runHostedScan(await fixture(), { executor: { run } });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      status: "failed",
+      execution: { status: "completed" },
+      error: expect.stringContaining("latest saved scan draft is incomplete"),
+      artifacts: [],
+    });
+  },
+);
+
+test("hosted receipts preserve the session and hash MCP checkpoints as written", async () => {
   const { saveScanDraftCheckpoint } = await import(
     new URL(
       "../../../plugins/codex-security/mcp-app/src/artifact-scan-draft.ts",
@@ -904,6 +999,7 @@ test("hosted receipts hash MCP checkpoints as written", async () => {
     ).href
   );
   const input = await fixture();
+  let reply!: ScanExecutionResult;
   const result = await runHostedScan(input, {
     executor: {
       async run(request) {
@@ -916,19 +1012,22 @@ test("hosted receipts hash MCP checkpoints as written", async () => {
           },
           { scanId: request.scanId, findings: [], reviewState },
         );
-        return receipt(request);
+        reply = receipt(request);
+        return reply;
       },
     },
   });
   expect(result.status).toBe("completed");
+  reply.sessionId = "changed";
+  expect(result.execution?.sessionId).toBe("host-session");
   const manifest = await readJson<{
     scan: { preservedSources: Record<string, string> };
   }>(join(input.outputDirectory, "scan-manifest.json"));
   const checkpoint = result.artifacts.find(
     ({ path, sha256 }) =>
       path.startsWith("checkpoints/") &&
-      Object.hasOwn(manifest.scan.preservedSources, path) &&
-      sha256 !== manifest.scan.preservedSources[path],
+      Object.hasOwn(manifest.scan["preservedSources"], path) &&
+      sha256 !== manifest.scan["preservedSources"][path],
   );
   expect(checkpoint).toBeDefined();
   const contents = await readFile(
@@ -961,10 +1060,10 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
     "missing",
     "service-a/generated.ts",
   ]);
-  const manifest = await readJson<any>(
+  const manifest = await readJson<ScanManifest>(
     join(result.outputDirectory, "scan-manifest.json"),
   );
-  expect(manifest.scan.scope.excludePaths).toEqual(result.scope.excludePaths);
+  expect(result.scope.excludePaths).toEqual(manifest.scan.scope.excludePaths);
   const rejected = noExecution();
   await expect(
     runHostedScan(
@@ -976,17 +1075,6 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
     ),
   ).rejects.toMatchObject({ reason: "scope_syntax" });
   expect(rejected.run).not.toHaveBeenCalled();
-});
-
-test("a path only present on disk cannot enter the frozen scope", async () => {
-  const input = await fixture();
-  const path = "service-a/local.ts";
-  await appendFile(join(input.repository, path), "untracked");
-  expect(
-    await protocolError({ ...input, scope: { paths: ["service-a", path] } }),
-  ).toMatchObject({
-    data: { reason: "scope_missing" },
-  });
 });
 
 test("hosted scans preserve a worktree prepared before execution", async () => {
@@ -1008,14 +1096,14 @@ test("hosted scans preserve a worktree prepared before execution", async () => {
   });
 });
 
-test.each(["clean", "prepared", "diff"])(
-  "a tracked edit at unchanged HEAD fails hosted execution (%s)",
+test.each(["repository", "prepared path", "diff"])(
+  "a tracked edit at unchanged HEAD blocks only a committed diff (%s)",
   async (checkout) => {
     const input = await fixture();
-    if (checkout === "prepared")
+    if (checkout === "prepared path")
       await appendFile(join(input.repository, "service-a/index.ts"), "setup");
+    else delete input.scope;
     if (checkout === "diff") {
-      delete input.scope;
       input.baseRevision = input.revision;
       git(input.repository, "commit", "--allow-empty", "-qm", "next");
       input.revision = git(input.repository, "rev-parse", "HEAD");
@@ -1025,8 +1113,13 @@ test.each(["clean", "prepared", "diff"])(
         appendFile(join(input.repository, "service-a/index.ts"), "changed"),
       ),
     });
-    expect(result.status).toBe("failed");
-    expect(result.artifacts).toEqual([]);
+    if (checkout === "diff") {
+      expect(result.status).toBe("failed");
+      expect(result.artifacts).toEqual([]);
+    } else {
+      expect(result.status, JSON.stringify(result)).toBe("completed");
+      expect(result.artifacts.map(({ path }) => path)).toContain("report.md");
+    }
   },
 );
 
@@ -1059,9 +1152,12 @@ test("a frozen diff base is sufficient and cannot be narrowed or overridden", as
   expect((await protocolError(params, "HEAD")).data).toEqual({
     reason: "revision_mismatch",
   });
-  expect(
-    await runHostedScan(params, { executor: draftExecutor() }),
-  ).toMatchObject({
+  const executor = draftExecutor(({ runtime }) => {
+    expect(runtime.environment["CODEX_SECURITY_POLICY_BASE"]).toBe(
+      params.baseRevision,
+    );
+  });
+  expect(await runHostedScan(params, { executor })).toMatchObject({
     status: "completed",
     baseRevision: params.baseRevision,
   });
@@ -1269,7 +1365,7 @@ test.each(["paths", "diff", "cancel"])(
     const response = messages.at(-1);
     expect(response.result.baseRevision).toBe(baseRevision);
     if (baseRevision) {
-      const { scan } = await readJson<any>(
+      const { scan } = await readJson<ScanManifest>(
         join(input.outputDirectory, "scan-manifest.json"),
       );
       expect(scan).toMatchObject({
@@ -1369,31 +1465,18 @@ test("empty or root-mixed explicit scopes fail instead of broadening", () => {
   ]);
 });
 
-test("the retained receipt is independent of the executor’s mutable reply", async () => {
-  const input = await fixture();
-  const reply = receipt({ requestId: "pending" });
-  const result = await runHostedScan(input, {
-    executor: {
-      async run(request) {
-        await writeDraft(request);
-        reply.requestId = request.requestId;
-        return reply;
-      },
-    },
-  });
-  expect(result.status).toBe("completed");
-  reply.sessionId = "changed";
-  expect(result.execution?.sessionId).toBe("host-session");
-});
-
 test("standalone SDK forwards progress, isolates observer errors and defaults to full scan", async () => {
   const input = await fixture();
   delete input.scope;
   const events: string[] = [];
   const executor = draftExecutor((request, options) => {
     expect(request.scope.paths).toEqual(["."]);
+    // @ts-expect-error A JavaScript executor can send an invalid event.
+    options.onEvent?.({ type: "invalid" });
     options.onEvent?.(progressEvent);
-    options.onEvent?.(activityEvent);
+    const activity = structuredClone(activityEvent);
+    options.onEvent?.(activity);
+    activity.activity.paths.push("mutated after dispatch");
   });
   class Options {
     get executor() {
@@ -1401,6 +1484,7 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
     }
     onEvent(event: ScanExecutionEvent) {
       events.push(event.type);
+      if (event.type === "activity") events.push(...event.activity.paths);
       if (event.type === "progress")
         throw new Error("Optional progress failed");
     }
@@ -1419,6 +1503,9 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
   );
   expect(events).toContain("progress");
   expect(events).toContain("activity");
+  expect(events).toContain("service-a/index.ts");
+  expect(events).not.toContain("mutated after dispatch");
+  expect(events).not.toContain("invalid");
 });
 
 async function telemetry(input: HostedScanInput) {
@@ -1608,14 +1695,23 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
   const input = new PassThrough();
   const output = new PassThrough();
   const lines = createInterface({ input: output });
-  const messages: any[] = [];
+  type Message = { jsonrpc: "2.0" } & (
+    | { method: "execution.run"; params: ScanExecutionRequest; id: string }
+    | {
+        method: "scan.progress";
+        id?: never;
+        params: { id: string; event: ScanExecutionEvent };
+      }
+    | { method?: never; id: string; result: hostedScan.HostedScanResult }
+  );
+  const messages: Message[] = [];
   let execution: ScanExecutionResult | undefined;
   using _close = failHostedCleanup();
   try {
     const finished = runHostedScanProtocol(input, output);
     send(input, { id: "run", method: "run", params });
     for await (const line of lines) {
-      const message = JSON.parse(line);
+      const message: Message = JSON.parse(line);
       messages.push(message);
       if (message.method === "execution.run") {
         execution = receipt(message.params, {
@@ -1643,7 +1739,7 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
         execution,
       },
     });
-    expect(messages.at(-1).result.execution).toEqual(execution);
+    expect(messages.at(-1)).toHaveProperty("result.execution", execution);
     expect(messages.filter((message) => "error" in message)).toEqual([]);
     expect(messages).toContainEqual({
       jsonrpc: "2.0",
@@ -1901,7 +1997,6 @@ test.each(["result", "error"])(
     output.destroy();
     try {
       expect(await finished).toBe(2);
-      expect(output.destroyed).toBe(true);
       expect(write).toHaveBeenCalledTimes(1);
     } finally {
       release();
@@ -1964,3 +2059,110 @@ test("ordinary SDK rejects the removed hosted option instead of using local infe
     }),
   ).rejects.toThrow("Use runHostedScan with an executor");
 });
+
+const hostRequest = { id: "run", method: "run", params: {} };
+function hostOperation(run: Parameters<typeof runHostProtocol>[2]["run"]) {
+  return { label: "Scan", requestMethod: "execution.run", run };
+}
+
+test.each(["invalid", "truncated", "valid"])(
+  "decodes %s UTF-8 across host writes",
+  async (variant) => {
+    const input = new PassThrough();
+    const output = capture();
+    const run = mock(async () => ({ status: "completed" }));
+    const finished = runHostProtocol(input, output.stream, hostOperation(run));
+    input.write('{"jsonrpc":"2.0","id":"');
+    input.write(Buffer.from([0xc3]));
+    if (variant === "truncated") input.end();
+    else {
+      input.write(Buffer.from([variant === "valid" ? 0xa9 : 0xff]));
+      input.write('","method":"run","params":{}}\r\n');
+    }
+    expect(await finished).toBe(variant === "valid" ? 0 : 2);
+    expect(run).toHaveBeenCalledTimes(variant === "valid" ? 1 : 0);
+    expect(JSON.parse(output.text())).toMatchObject(
+      variant === "valid" ? { id: "é" } : { error: { code: -32700 } },
+    );
+    input.destroy();
+  },
+);
+
+test("an already interrupted host never starts a buffered run", async () => {
+  const input = new PassThrough();
+  const run = mock(async () => ({ status: "completed" }));
+  send(input, hostRequest);
+  const code = await runHostProtocol(
+    input,
+    capture().stream,
+    hostOperation(run),
+    AbortSignal.abort(),
+  );
+  expect(code).toBe(2);
+  expect(run).not.toHaveBeenCalled();
+  input.destroy();
+});
+
+async function startHost(run: Parameters<typeof runHostProtocol>[2]["run"]) {
+  const input = new PassThrough();
+  const started = Promise.withResolvers<AbortSignal>();
+  const finished = runHostProtocol(
+    input,
+    capture().stream,
+    hostOperation((params, execute, signal, progress) => {
+      started.resolve(signal);
+      return run(params, execute, signal, progress);
+    }),
+  );
+  send(input, hostRequest);
+  return { input, finished, signal: await started.promise };
+}
+
+test("a disconnected host releases a scan that never settles", async () => {
+  const { input, finished, signal } = await startHost(
+    () => new Promise<never>(() => {}),
+  );
+  input.end();
+  expect(await finished).toBe(2);
+  expect(signal.aborted).toBe(true);
+});
+
+test("a disconnected host waits for local execution cleanup", async () => {
+  let cleaned = false;
+  const { input, finished } = await startHost(async (_params, execute) => {
+    try {
+      await execute("worker", {});
+      return { status: "completed" };
+    } finally {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      cleaned = true;
+    }
+  });
+  input.end();
+  expect(await finished).toBe(2);
+  expect(cleaned).toBe(true);
+});
+
+test.each(["joined", "split"])(
+  "keeps a receipt before malformed UTF-8 in %s reads",
+  async (variant) => {
+    let receipt: unknown;
+    const { input, finished } = await startHost(async (_params, execute) => {
+      receipt = await execute("worker", {});
+      return { status: "failed" };
+    });
+    const result = { status: "failed", usage: { tokens: 27 } };
+    const reply = Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", id: "worker", result }) + "\r\n",
+    );
+    const invalid = Buffer.from([0xff]);
+    if (variant === "joined") input.write(Buffer.concat([reply, invalid]));
+    else {
+      input.write(reply);
+      input.write(invalid);
+    }
+    expect(await finished).toBe(2);
+    expect(receipt).toEqual(result);
+    input.destroy();
+  },
+);

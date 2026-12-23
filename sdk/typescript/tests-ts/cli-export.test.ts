@@ -39,7 +39,7 @@ import {
 } from "./cli-fixtures.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { runCapturedCli, failingOutput } from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 
 const temporaryDirectory = useTestDirectory(
   afterEach,
@@ -191,25 +191,26 @@ describe("CLI", () => {
 
   test.each(
     [
-      ["--full-output"],
-      ["--filter-output", "findings"],
-      ["--token-count"],
-      ["--token-limit", "1"],
-      ["--token-offset", "1"],
-      ["--format", "jsonl"],
-    ].map((flags) => ({ flags })),
+      ["-", "--full-output"],
+      ["-", "--filter-output", "findings"],
+      ["-", "--token-count"],
+      ["-", "--token-limit", "1"],
+      ["-", "--token-offset", "1"],
+      ["-", "--format", "jsonl"],
+      ["existing.json", "--filter-output=path", "--json"],
+    ].map(([output, ...flags]) => ({ output, flags })),
   )(
-    "refuses $flags on raw artifact stdout before exporting",
-    async ({ flags }) => {
+    "rejects unsupported $flags for export to $output before writing",
+    async ({ output, flags }) => {
       const deps = dependencies();
       deps.exportFindings = mock(async () => Buffer.from("unexpected"));
       const cli = await expectCliExit(
         2,
-        ["export", "scan", "--output", "-", ...flags],
+        ["export", "scan", "--output", output!, ...flags],
         deps,
       );
-      expect(cli.stdout).toBe("");
-      expect(cli.stderr).toContain(flags[0]!);
+      if (output === "-") expect(cli.stdout).toBe("");
+      expect(cli.stderr).toContain(flags[0]!.split("=")[0]!);
       expect(deps.exportFindings).not.toHaveBeenCalled();
     },
   );
@@ -236,7 +237,7 @@ describe("CLI", () => {
       "json",
     ];
     for (const output of [[], ["--output", "saved.json"]]) {
-      expect(await runCapturedCli(main, [...args, ...output], deps)).toBe(0);
+      await expectCliExit(0, [...args, ...output], deps);
       expect(
         await readFile(join(directory, output[1] ?? "findings.json")),
       ).toEqual(await readFile(join(scanDir, "findings.json")));
@@ -244,29 +245,29 @@ describe("CLI", () => {
     expect(link).toHaveBeenCalledTimes(1);
   });
 
-  test("atomically preserves the default file and explicitly replaces a requested output", async () => {
+  test.each(["json", "html"])("preserves %s by default", async (format) => {
     const directory = await temporaryDirectory("export-no-clobber-");
     const scan = await copyCompletedScan(directory);
     const deps = {
       ...dependencies({ currentDirectory: directory }),
       exportFindings: runArtifactExport,
     };
-    const args = ["export", scan, "--export-format", "json"];
+    const args = ["export", scan, "--export-format", format];
     const [first, second] = await Promise.all([
-      runCapturedCli(main, args, deps),
-      runCapturedCli(main, args, deps),
+      createCliTest(main).runCli(args, deps),
+      createCliTest(main).runCli(args, deps),
     ]);
     expect([first, second].sort()).toEqual([0, 2]);
-    const path = join(directory, "findings.json");
+    const path = join(directory, "findings." + format);
     const artifact = await readFile(path, "utf8");
-    expect(JSON.parse(artifact).findings).toHaveLength(1);
+    if (format === "json")
+      expect(JSON.parse(artifact).findings).toHaveLength(1);
+    else expect(artifact).toStartWith("<!DOCTYPE html>");
     await writeFile(path, "my report");
     const refused = await expectCliExit(2, args, deps);
     expect(refused.stderr).toContain("already exists. Use --output FILE");
     expect(await readFile(path, "utf8")).toBe("my report");
-    expect(await runCapturedCli(main, [...args, "--output", path], deps)).toBe(
-      0,
-    );
+    await expectCliExit(0, [...args, "--output", path], deps);
     expect(await readFile(path, "utf8")).toBe(artifact);
   });
 
@@ -450,9 +451,7 @@ describe("CLI", () => {
     const exporter = mock<typeof deps.exportFindings>(async () => undefined);
     deps.exportFindings = exporter;
     for (const args of [[], ["--artifact", "threat-model"]])
-      expect(
-        await runCapturedCli(main, ["export", "saved", ...args], deps),
-      ).toBe(0);
+      await expectCliExit(0, ["export", "saved", ...args], deps);
     expect(exporter.mock.calls.map(([arg]) => arg)).toMatchObject([
       {
         artifact: "findings",
@@ -492,6 +491,10 @@ describe("CLI", () => {
           "--json",
         ],
         "CSV stdout cannot",
+      ],
+      [
+        ["saved", "--export-format", "html", "--output", "-", "--json"],
+        "HTML stdout cannot",
       ],
       [
         ["saved", "--artifact", "threat-model", "--output", "-", "--json"],
@@ -539,11 +542,10 @@ describe("CLI", () => {
     const args = ["export", "--scan", "scan_example_001", "--output", "-"];
     const deps = dependencies();
     deps.exportFindings = runArtifactExport;
-    deps.runWorkbench = async () => ({
-      scan: { scanDir, savedDeferredCount: 2 },
-    });
+    const scan = { scanDir, savedDeferredCount: 2 };
+    deps.runWorkbench = async () => ({ scan });
     const note = "Deferred review items: 2";
-    for (const format of ["json", "csv", "sarif"]) {
+    for (const format of ["json", "csv", "html", "sarif"]) {
       const { stdout, stderr } = await expectCliExit(
         0,
         [...args, "--export-format", format],
@@ -557,9 +559,18 @@ describe("CLI", () => {
         expect(stderr).toBe("");
       } else {
         expect(stderr.trim()).toBe("codex-security: warning: " + note);
-        expect(stdout).not.toContain(note);
+        expect(stdout.includes(note)).toBe(format === "html");
       }
     }
+    const html = [...args, "--export-format", "html"];
+    scan.savedDeferredCount = 0;
+    const { stdout, stderr } = await expectCliExit(0, html, deps);
+    expect(stdout).not.toContain("omits details of deferred review");
+    expect(stderr).toBe("");
+    deps.runWorkbench = async () => ({ scan: { scanDir } });
+    expect((await expectCliExit(0, html, deps)).stdout).toContain(
+      "omits details of deferred review",
+    );
   });
 
   test("warns about deferred review without changing raw findings exports", async () => {
@@ -864,9 +875,7 @@ describe("CLI", () => {
         async () => new Uint8Array(),
       );
       deps.exportFindings = exporter;
-      expect(
-        await runCapturedCli(main, ["export", input, "--output", output], deps),
-      ).toBe(0);
+      await expectCliExit(0, ["export", input, "--output", output], deps);
       expect(exporter.mock.calls[0]?.[0].scanDir).toBe(await realpath(scan));
     }
   });

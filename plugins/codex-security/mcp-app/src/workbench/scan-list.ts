@@ -1,3 +1,5 @@
+import * as lists from "./collection-filters";
+import { z } from "zod";
 import { lstatSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
@@ -6,28 +8,29 @@ import { decodedRows } from "./sqlite-rows";
 import { repositoryScopeReader } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseDecoder, readHistory, requireSqliteText } from "./database";
-import { validPage } from "./finding-index";
-import { caseFold, folderName, stripScanText } from "./scan-text";
+import { caseFold, folded, folderName, stripScanText } from "./scan-text";
 import {
   registerScanTime,
   scanSummary,
   scanSummaryColumns,
 } from "./scan-summary";
 
-export type ScanList = {
-  scanId?: string;
-  targetId?: string;
-  mode?: string;
-  status?: string;
-  sort?: string;
-  query?: string;
-  scanRoot?: string;
-  repository?: string;
-  skipUnverifiedRepository?: boolean;
-  preferWorktree?: boolean;
-  offset?: number;
-  limit?: number;
-};
+// The CLI and SDK also accept filesystem selectors and larger pages than MCP.
+const absolutePath = z.string().refine(isAbsolute).optional();
+const scanFilters = z.object({
+  sort: lists.scans.sort,
+  mode: lists.scans.mode,
+  status: lists.scans.status,
+  query: z.string().optional(),
+  targetId: z.string().optional(),
+  scanId: z.string().optional(),
+  scanRoot: absolutePath,
+  repository: absolutePath,
+  skipUnverifiedRepository: z.boolean().optional(),
+  preferWorktree: z.boolean().optional(),
+});
+export type ScanList = z.infer<typeof scanFilters> &
+  z.infer<typeof lists.pagination>;
 
 function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const filters: string[] = [];
@@ -92,12 +95,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     filters.push("scans.status = ? AND scans.canceled_at IS NULL");
     values.push(request.status);
   }
-  const query = caseFold(stripScanText(request.query ?? ""));
+  const query = folded(stripScanText(request.query ?? ""));
   if (query) {
     database.function("scan_matches", { deterministic: true }, (value) =>
       Number(
         value !== null &&
-          caseFold(decoder.decode(value as Uint8Array)).includes(query),
+          folded(decoder.decode(value as Uint8Array)).includes(query),
       ),
     );
     const matches = [
@@ -185,17 +188,10 @@ function page(
 }
 
 export async function listScans(path: string, request: ScanList) {
-  if (
-    (request.repository !== undefined && !isAbsolute(request.repository)) ||
-    (request.sort &&
-      !["started_asc", "started_desc", "name_asc", "name_desc"].includes(
-        request.sort,
-      )) ||
-    (request.scanRoot && !isAbsolute(request.scanRoot))
-  )
+  if (!scanFilters.validate(request))
     throw new Error("Invalid scan filters or sort order.");
   const { offset = 0, limit = offset ? 20 : undefined } = request;
-  if (!validPage({ limit, offset }))
+  if (!lists.pagination.validate(request))
     throw new Error(
       "limit must be a positive integer and offset a non-negative integer.",
     );

@@ -4,7 +4,7 @@ import { serve } from "./http.mts";
 export function routeRequest(
   path: string,
   query: URLSearchParams,
-  diagnostics = process.env.ENABLE_DIAGNOSTIC === "1",
+  diagnostics = process.env["ENABLE_DIAGNOSTIC"] === "1",
 ): [number, object] {
   if (path === "/health") return [200, { status: "ok" }];
   if (path === "/run") {

@@ -87,6 +87,11 @@ link to that issue on the selected branch or pull request. The primary file
 range requires a verified project base directory. Other flow locations and
 their messages remain in the original issue under `evidence.source_data.issue.flows`.
 
+Sonar's `updateDate` must start with a valid `YYYY-MM-DD` date. The importer
+checks that date before applying the time zone offset. An impossible date
+such as `2026-02-30` puts the issue in the exclusion list. If `updateDate`
+is missing, the update time stays empty even when the issue has a `creationDate`.
+
 ## Use a native JSON export
 
 Supply one complete `GET /api/issues/search` page or an ordered array of

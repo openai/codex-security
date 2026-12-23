@@ -11,13 +11,12 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { setFindingIdentity } from "./support/finding-identity.js";
 import { readJson, writeJson } from "./support/json.js";
 import { reseal } from "./support/sealed-scan.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures();
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function example(name: string) {
-  const dir = await fixtures.temporaryDirectory();
+  const dir = await temporaryDirectory();
   await cp(join(PLUGIN_ROOT, "examples", name), dir, { recursive: true });
   return {
     dir,

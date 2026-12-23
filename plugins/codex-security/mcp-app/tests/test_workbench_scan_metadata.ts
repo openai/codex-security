@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { stringifyJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 
 const { readScanRecipe, renameScan, setScanCostLimit } = (await importSource(
@@ -16,8 +16,7 @@ const { readScanRecipe, renameScan, setScanCostLimit } = (await importSource(
 const native = (await importSource(
   "src/workbench/completion-lock.ts",
 )) as typeof import("../src/workbench/completion-lock.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const id = "abcdef01-0001-4000-8000-000000000001";
 const parent = "abcdef01-0002-4000-8000-000000000002";
 
@@ -164,6 +163,52 @@ test("portable completion locks serialize callers and release on failure", async
     publish(withScanCompletionLock),
     publish(native.withScanCompletionLock),
   ]);
+});
+
+test("draft locks isolate scans, cancel waiters and release on error", async () => {
+  const state = await temporary.create("draft-lock-");
+  const { withScanDraftLock } = native;
+  await assert.rejects(
+    withScanDraftLock(state, id, async () => {
+      const controller = new AbortController();
+      const pending = withScanDraftLock(
+        state,
+        id.toUpperCase(),
+        () => assert.fail("canceled draft ran"),
+        controller.signal,
+      );
+      assert.equal(await withScanDraftLock(state, parent, () => 42), 42);
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+      throw new Error("interrupted draft");
+    }),
+    /interrupted draft/,
+  );
+  assert.equal(await withScanDraftLock(state, id, () => 43), 43);
+  await assert.rejects(
+    withScanDraftLock(state, "../scan", () => 0),
+    /UUID/,
+  );
+});
+
+test("draft locks reject aliases of the completion lock", async () => {
+  const state = await temporary.create("draft-alias-");
+  const completions = join(state, "completion-locks");
+  await native.withScanCompletionLock(state, id, () => {});
+  linkSync(
+    join(completions, id + ".lock.sqlite"),
+    join(completions, id + ".draft.lock.sqlite"),
+  );
+  await assert.rejects(
+    native.withScanDraftLock(state, id, () => {}),
+    /regular, unshared file/,
+  );
+  const alias = await temporary.create("draft-directory-");
+  symlinkSync(completions, join(alias, "completion-locks"), "junction");
+  await assert.rejects(
+    native.withScanDraftLock(alias, parent, () => {}),
+    /non-symlink scan lock directory/,
+  );
 });
 
 test("budget increases retain private recipe data and reject invalid updates", async (t) => {

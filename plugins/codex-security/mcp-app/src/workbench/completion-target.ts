@@ -1,8 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
+import { sourceReferenceWarnings } from "../finding-source";
+import type {
+  FindingScope,
+  PreparedScanFinalization,
+} from "../scan-finalization";
 import { savedVolume } from "./scan-target";
 import { prepareCheckoutSnapshot } from "./remediation-checkout";
 import type { CompletionScan } from "./completion-binding";
 import { databaseDecoder } from "./database";
+import { scanRecipe } from "./scan-contract";
 
 const drift = {
   directory:
@@ -21,6 +27,29 @@ const unverifiable = (problem: string) =>
 export function targetWarnings(warnings: string[]) {
   return warnings.filter(
     (w) => Object.values(drift).includes(w) || w.startsWith(prefix),
+  );
+}
+
+// A diff can cite deleted files. Imports and old seals can refer to a different checkout.
+export async function findingSourceWarnings(
+  scan: CompletionScan,
+  scope: FindingScope | undefined,
+  prepared: PreparedScanFinalization,
+) {
+  if (
+    !scope ||
+    "has" in scope ||
+    prepared.wasSealed ||
+    !scan.target_snapshot_digest ||
+    scan.mode === "diff" ||
+    scan.launch_kind === "import" ||
+    scanRecipe(scan)?.mock === true
+  )
+    return [];
+  return sourceReferenceWarnings(
+    String(scan.target_path),
+    prepared.findings.findings,
+    { ...scope, excludePaths: prepared.manifest.scan.scope.excludePaths },
   );
 }
 

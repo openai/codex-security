@@ -1,7 +1,8 @@
+import { nodeErrorCode } from "./record.js";
 import { lstat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
-import { isConfigTable, writeCodexConfig, type JsonObject } from "./config.js";
+import { isTomlTable, writeCodexConfig, type JsonObject } from "./config.js";
 import { readUtf8File } from "./utf8.js";
 import { canonicalConfigPath } from "./runtime.js";
 import {
@@ -100,7 +101,7 @@ export async function resolveDeepScanConfig(
     document = await readDeepScanDocument(source, signal);
   }
   const configured = document["deep_scan"] ?? {};
-  if (!isConfigTable(configured)) {
+  if (!isTomlTable(configured)) {
     throw new CodexSecurityError(
       `Codex Security configuration [deep_scan] at ${source} must be a TOML table.`,
     );
@@ -147,43 +148,27 @@ interface WorkerRuntime {
 export async function writeDeepScanConfig(
   destination: string,
   resolved: ResolvedDeepScanConfig,
-  workerRuntime?: WorkerRuntime,
+  { config, environment, nativeProfile }: WorkerRuntime,
 ): Promise<void> {
   const [source, target] = await Promise.all([
     canonicalConfigPath(resolved.source),
     runtimeConfigPath(destination),
   ]);
-  const ambient = source === target;
-  const fields = DEEP_SCAN_SETTINGS.filter(
-    ([name]) => !ambient || resolved.sources[name] === "override",
-  );
-  if (fields.length === 0) return;
-  const document = ambient
-    ? await readDeepScanDocument(destination)
-    : resolved.document;
-  // A complete snapshot replaces the Deep table. Partial ambient writes preserve other keys.
+  if (relative(source, target) === "")
+    throw new CodexSecurityError(
+      "Deep Scan worker settings must be separate from the user's configuration.",
+    );
   await writeCodexConfig(destination, {
-    ...document,
-    ...(workerRuntime && {
-      worker_runtime: {
-        ...workerRuntime.config,
-        ...(workerRuntime.environment && {
-          environment: workerRuntime.environment,
-        }),
-        ...(workerRuntime.nativeProfile && {
-          native_profile: workerRuntime.nativeProfile,
-        }),
-      },
-    }),
-    deep_scan: {
-      ...(fields.length < DEEP_SCAN_SETTINGS.length
-        ? (document["deep_scan"] as TomlTable | undefined)
-        : {}),
-      ...Object.fromEntries(
-        fields.map(([name, key]) => [key, resolved.settings[name]]),
-      ),
+    ...resolved.document,
+    worker_runtime: {
+      ...config,
+      ...(environment && { environment }),
+      ...(nativeProfile && { native_profile: nativeProfile }),
     },
-  } as JsonObject);
+    deep_scan: Object.fromEntries(
+      DEEP_SCAN_SETTINGS.map(([name, key]) => [key, resolved.settings[name]]),
+    ),
+  });
 }
 
 async function runtimeConfigPath(path: string): Promise<string> {
@@ -191,7 +176,7 @@ async function runtimeConfigPath(path: string): Promise<string> {
     return await canonicalConfigPath(path);
   } catch (error) {
     if (
-      (error as NodeJS.ErrnoException).code !== "ELOOP" ||
+      nodeErrorCode(error) !== "ELOOP" ||
       !(await lstat(path)).isSymbolicLink()
     )
       throw error;
@@ -206,10 +191,12 @@ async function readDeepScanDocument(
   signal?: AbortSignal,
 ): Promise<TomlTable> {
   try {
-    return parseToml(await readUtf8File(source, signal));
+    return parseToml(await readUtf8File(source, signal), {
+      integersAsBigInt: "asNeeded",
+    });
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (nodeErrorCode(error) === "ENOENT") return {};
     throw new CodexSecurityError(
       `Cannot read Codex Security configuration at ${source}.`,
       { cause: error },

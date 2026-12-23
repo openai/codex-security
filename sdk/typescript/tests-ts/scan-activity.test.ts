@@ -1,8 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { shellEnvironmentReference } from "../src/codex-prompt.js";
 import {
   scanActivitiesFromEvent,
-  scanActivityFromEvent,
   scanActivityFromSessionEvent,
 } from "../src/scan-activity.js";
 
@@ -10,11 +9,18 @@ const repo = "/repo";
 const windows = process.platform === "win32";
 type Payload = Record<string, unknown>;
 
-function live(item: Payload, repository = repo, type = "item.started") {
-  return scanActivityFromEvent(
+function live(
+  item: Payload,
+  repository = repo,
+  type = "item.started",
+  verify?: Parameters<typeof scanActivitiesFromEvent>[2],
+) {
+  const [activity] = scanActivitiesFromEvent(
     { type, item: { id: "live", ...item } },
     repository,
+    verify,
   );
+  return activity ?? null;
 }
 
 function command(cmd: string, shell?: string, repository = repo) {
@@ -50,6 +56,53 @@ function message(payload: Payload) {
 function customExec(input: string) {
   return session({ type: "custom_tool_call", name: "exec", input });
 }
+
+describe("source-host Windows activity", () => {
+  test("checks only drive-directory case aliases and keeps verified suffix spelling", () => {
+    const repository = "C:/Work/Repo";
+    const verify = mock(
+      (_repository: string, alias: string) => alias === "c:/WORK/REPO",
+    );
+    const paths = [
+      "c:/WORK/REPO/Src/App.ts",
+      "c:/Work/repo/Other.ts",
+      "c:/Work/Repo/Src/Exact.ts",
+      "c:/Work/Repo-other/Foreign.ts",
+      "D:/WORK/REPO/Foreign.ts",
+    ];
+    const read = (root: string, paths: string[]) =>
+      live(
+        { type: "mcp_tool_call", tool: "read_file", arguments: { paths } },
+        root,
+        "item.started",
+        verify,
+      )?.paths;
+    expect(read(repository, paths)).toEqual(["Src/App.ts", "Src/Exact.ts"]);
+    expect(read("//Server/Share", ["//server/share/File.ts"])).toEqual([]);
+    expect(verify.mock.calls).toEqual([
+      [repository, "c:/WORK/REPO"],
+      [repository, "c:/Work/repo"],
+    ]);
+
+    const cmd = 'type "c:/WORK/REPO//Src/App.ts"';
+    const item = { type: "command_execution", command: cmd };
+    const saved = {
+      type: "response_item",
+      payload: {
+        type: "local_shell_call",
+        call_id: "worker",
+        action: { type: "exec", command: ["type", paths[0]] },
+      },
+    };
+    expect(live(item, repository, "item.started", verify)?.paths).toEqual([
+      "Src/App.ts",
+    ]);
+    expect(
+      scanActivityFromSessionEvent(saved, repository, verify)?.paths,
+    ).toEqual(["Src/App.ts"]);
+    expect(scanActivityFromSessionEvent(saved, repository)?.paths).toEqual([]);
+  });
+});
 
 describe("scan activity", () => {
   test.each([
@@ -294,16 +347,16 @@ describe("scan activity", () => {
         'cat "/code/scan project/src/a b.ts" "$CODEX_SECURITY_REPOSITORY/src/a b.ts"',
       paths: ["src/a  b.ts", "src/a\u00a0b.ts"],
     };
-    expect(
-      command("/bin/zsh -lc '" + script + "'", undefined, repository),
-    ).toMatchObject(expected);
-    expect(
-      call(
-        "exec_command",
-        { cmd: "/usr/bin/sh -c '" + script + "'" },
-        repository,
-      ),
-    ).toMatchObject(expected);
+    for (const launcher of [
+      "/bin/zsh -lc",
+      "/usr/bin/sh -c",
+      "/opt/homebrew/bin/zsh -lc",
+      "/nix/store/abc-bash-5.3/bin/bash -lc",
+    ]) {
+      const cmd = `${launcher} '${script}'`;
+      expect(command(cmd, undefined, repository)).toMatchObject(expected);
+      expect(call("exec_command", { cmd }, repository)).toMatchObject(expected);
+    }
   });
 
   test("extracts operands from partially quoted launcher output", () => {
@@ -349,6 +402,7 @@ describe("scan activity", () => {
       "/bin/zsh -lc unquoted-script",
       "/bin/zsh -oNoRcs '/repo/my file.zsh'",
       "/bin/sh -i 'text'",
+      "/opt/bin/notbash -lc 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
       "pwsh -f example.ps1 -c 'argument'",
@@ -391,7 +445,7 @@ describe("scan activity", () => {
 
   test("POSIX variables remain case-sensitive for Windows repositories", () => {
     const script =
-      'cat "$CODEX_SECURITY_REPOSITORY/Src/App.ts" "${CODEX_SECURITY_REPOSITORY}/Src/Other.ts" "$codex_security_repository/bad.ts" "${Codex_Security_Repository}/bad.ts"';
+      'cat "$CODEX_SECURITY_REPOSITORY//Src/App.ts" "${CODEX_SECURITY_REPOSITORY}/Src/Other.ts" "$codex_security_repository/bad.ts" "${Codex_Security_Repository}/bad.ts"';
     expect(command(script, undefined, "C:\\repo")?.paths).toEqual([
       "Src/App.ts",
       "Src/Other.ts",
@@ -410,6 +464,7 @@ describe("scan activity", () => {
       ],
     ],
     ["C:/", "c:", ["D:"]],
+    ["C:/", "C:/", ["D:/"]],
     ["C:Repo", "C:Repo", ["c:Repo"]],
     ["//?/C:/Repo", "//?/c:/Repo", []],
     [

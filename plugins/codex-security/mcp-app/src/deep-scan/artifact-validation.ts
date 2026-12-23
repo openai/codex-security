@@ -4,12 +4,13 @@ import { isDeepStrictEqual } from "node:util";
 import { workerAttemptsPath } from "../workbench/worker-archives.js";
 import { asRecord } from "../record.js";
 import type { JsonObject } from "../types.js";
-import { artifactSource, type ArtifactContext } from "../artifact-io.js";
+import { artifactSource, type WorkerFindingScope } from "../artifact-io.js";
 import {
   validateRetainedCoverage,
   validateWorkerReport,
 } from "../coverage-publication.js";
 import {
+  buildFindings,
   recordedScanReceipts,
   parsePersistedScanDraft,
   scanDraftInputSchema,
@@ -23,16 +24,59 @@ import type { DeepScanArtifacts } from "./artifacts.js";
 import { errorMessage } from "./errors.js";
 import type { AcceptedDiscovery } from "./worker-runner.js";
 
+type Finding = ScanDraftInput["findings"][number];
+const publicationIdentitySchema =
+  scanDraftInputSchema.shape.findings.element.shape.identity;
+
 export type ScanUnion = Omit<ScanDraftInput, "reviewState"> & {
   /** Host-owned accepted coverage, omitted from the legacy persisted reducer format. */
   sourceCoverage?: ScanDraftInput["reviewState"];
 };
 const aggregateSchema = scanDraftInputSchema.omit({ reviewState: true });
 
+function publicationIdentity(finding: Finding) {
+  return publicationIdentitySchema.safeParse(
+    finding.provenance.deepScanPublicationIdentity,
+  ).data;
+}
+
+/** Keep each surviving aggregate finding's first published identity. */
+export function allocatePublicationIdentities(findings: Finding[]): void {
+  const retained: Finding[] = [];
+  const added: Finding[] = [];
+  for (const finding of findings) {
+    const identity = publicationIdentity(finding);
+    if (identity) retained.push({ ...finding, identity });
+    else added.push(finding);
+  }
+  // Reserve existing allocations first, even if the reducer has reordered groups.
+  if (added.length === 0) return;
+  const allocated = buildFindings([...retained, ...added], "deep");
+  for (const [index, finding] of added.entries()) {
+    finding.provenance.deepScanPublicationIdentity =
+      allocated[retained.length + index].identity;
+  }
+}
+
+/** Use the same public identity for live passes, ordinary publication and stopped scans. */
+export function restorePublicationIdentity(row: JsonObject) {
+  const provenance = asRecord(row.provenance);
+  if (!provenance) return;
+  const identity = publicationIdentitySchema.safeParse(
+    provenance.deepScanPublicationIdentity,
+  ).data;
+  delete provenance.deepScanRepairGroups;
+  delete provenance.deepScanPublicationIdentity;
+  if (identity) {
+    if (row.identity && !isDeepStrictEqual(row.identity, identity))
+      provenance.preservedIdentity ??= row.identity;
+    row.identity = identity;
+  }
+}
+
 export function scanUnionToDraft(result: ScanUnion): ScanDraftInput {
   const { sourceCoverage, ...draft } = structuredClone(result);
-  for (const finding of draft.findings)
-    delete finding.provenance.deepScanRepairGroups;
+  for (const finding of draft.findings) restorePublicationIdentity(finding);
   return {
     ...draft,
     reviewState: sourceCoverage ?? {
@@ -64,10 +108,7 @@ export async function validateDiscoveryArtifacts(
   artifacts: DeepScanArtifacts,
   resultPath: string,
   expectedScanId: string,
-  boundScope: Pick<
-    ArtifactContext,
-    "scope" | "includePaths" | "filePaths" | "excludePaths"
-  > = {},
+  boundScope: WorkerFindingScope = {},
   admission: "new" | "previously-accepted" = "new",
 ): Promise<ScanDraftInput> {
   const root = dirname(resultPath);
@@ -117,8 +158,8 @@ export async function validateDiscoveryArtifacts(
     }
   }
   const receiptPaths = new Map<string, string>();
-  for (const row of result.reviewState.surfaces as JsonObject[]) {
-    for (const ref of (row.receiptRefs as string[] | undefined) ?? []) {
+  for (const row of result.reviewState.surfaces) {
+    for (const ref of row.receiptRefs ?? []) {
       const location = workerCoverageReceiptLocation(
         context,
         ref,
@@ -201,11 +242,11 @@ export function projectAcceptedReview(
       }),
     };
   };
-  const surfaceIds = new Map<unknown, string>();
+  const surfaceIds = new Map<string | undefined, string>();
   const surfaces = coverage.surfaces.map((surface, index) => {
     const id = `${prefix}-surface-${index + 1}`;
     if (!surfaceIds.has(surface.id)) surfaceIds.set(surface.id, id);
-    const receipts = (surface.receiptRefs as string[] | undefined) ?? [];
+    const receipts = surface.receiptRefs ?? [];
     const scanRefs = new Set(
       artifactPrefix && receipts.length ? recordedScanReceipts(surface) : [],
     );
@@ -237,9 +278,7 @@ export function projectAcceptedReview(
       ...(item.surfaceIds === undefined
         ? {}
         : {
-            surfaceIds: (item.surfaceIds as string[]).map(
-              (id) => surfaceIds.get(id) ?? id,
-            ),
+            surfaceIds: item.surfaceIds.map((id) => surfaceIds.get(id) ?? id),
           }),
     })),
     ...(coverage.resolvedDeferred === undefined

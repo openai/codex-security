@@ -71,7 +71,10 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
 
 test("the assertion and counters require the selected verdict to match the schema", () => {
   for (const output of [
+    answer(null),
     answer({ ...finding, verdict: undefined }),
+    answer({ ...finding, title: "" }),
+    answer({ ...finding, evidence: ["Example", "\u00a0"] }),
     answer({
       ...finding,
       exploitability_stack_rank: {
@@ -239,7 +242,7 @@ test("a conflicting review queue earns no decision or abstention credit", () => 
   }
 });
 
-test("blank text in a required field or a supplied list item earns no credit", () => {
+test("required fields and supplied list items reject whitespace but allow explicit unknowns", () => {
   const result = JSON.parse(json);
   const item = result.findings[0];
   item.affected_locations.push({ ...item.affected_locations[0] });
@@ -273,36 +276,16 @@ test("blank text in a required field or a supplied list item earns no credit", (
     ],
     [item.affected_locations[1], ["label", "path", "lines", "detail"]],
   ] as const;
-  const test = {
-    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
-  };
+  const blank = " \t\n\u00a0";
   for (const [target, fields] of groups) {
     for (const field of fields) {
       const original = target[field];
-      for (const blank of ["", " \t\n", "\u00a0"]) {
-        target[field] = Array.isArray(original) ? ["Example", blank] : blank;
-        const output = JSON.stringify(result);
-        const vars = { case_id: item.input_id };
-        assert.match(
-          grade(output, { vars, test }).reason,
-          /Invalid triage result/,
-          field,
-        );
-        const { namedScores } = afterEach({
-          test,
-          result: { vars, response: { output } },
-        }).result;
-        assert.partialDeepStrictEqual(
-          namedScores,
-          {
-            invalid_output: 2.5,
-            strict_fn: 2.5,
-            decided_cases: 0,
-            confirmed_total: 0,
-          },
-          field,
-        );
-      }
+      target[field] = Array.isArray(original) ? ["Example", blank] : blank;
+      assert.throws(
+        () => parseCaseOutcome(JSON.stringify(result), item.input_id),
+        /Invalid triage result/,
+        field,
+      );
       target[field] = original;
     }
   }

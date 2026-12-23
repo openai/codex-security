@@ -139,27 +139,32 @@ function scopePath(
   return resolved;
 }
 
-async function scopeCandidates(repo: string, scope: string): Promise<string[]> {
+function listFiles(repo: string, scope: string, mode: "scoped" | "inventory") {
+  const flags =
+    mode === "scoped" ? ["--no-require-git"] : ["--path-separator", "/"];
+  const globs = ["--glob", "!**/{.git,.svn}", "--glob", "!**/{.git,.svn}/**"];
+  return runRipgrep(
+    ["--files", "--hidden", "--null", ...flags, ...globs, "--", scope],
+    repo,
+  );
+}
+
+async function scopeCandidates(
+  repo: string,
+  scope: string,
+  exclusions: readonly string[],
+): Promise<string[]> {
   if (regular(scope)) return [scope];
-  const indexed = await directoryPaths(scope);
+  const indexed = await directoryPaths(
+    scope,
+    exclusions.length
+      ? (path) => excluded(inside(repo, path), exclusions)
+      : undefined,
+  );
   if (indexed !== undefined) return indexed;
   let result;
   try {
-    result = await runRipgrep(
-      [
-        "--files",
-        "--hidden",
-        "--no-require-git",
-        "--null",
-        "--glob",
-        "!**/{.git,.svn}",
-        "--glob",
-        "!**/{.git,.svn}/**",
-        "--",
-        relative(repo, scope) || ".",
-      ],
-      repo,
-    );
+    result = await listFiles(repo, relative(repo, scope) || ".", "scoped");
   } catch {
     const ignoreNames = [".gitignore", ".ignore", ".rgignore"];
     const isIgnoreFile = (path: string) => {
@@ -303,26 +308,13 @@ export async function generateInventory(
       replaceFile(output, []);
       return { count: 0, output };
     }
-    const result = await runRipgrep(
-      [
-        "--files",
-        "--null",
-        "--hidden",
-        "--path-separator",
-        "/",
-        "--glob",
-        "!**/{.git,.svn}",
-        "--glob",
-        "!**/{.git,.svn}/**",
-        "--",
-        requested,
-      ],
-      repo,
-    ).catch((error: unknown) => {
-      throw new Error(
-        `could not run ripgrep: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    });
+    const result = await listFiles(repo, requested, "inventory").catch(
+      (error: unknown) => {
+        throw new Error(
+          `could not run ripgrep: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
+    );
     if (result.status !== 0 && result.status !== 1)
       throw new Error(
         `ripgrep ${result.signal ? `terminated by ${result.signal}` : `exited with status ${result.status}`}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ""}`,
@@ -446,7 +438,7 @@ export async function generateInventory(
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));
     for (const selected of resolved) {
-      for (const path of await scopeCandidates(repo, selected)) {
+      for (const path of await scopeCandidates(repo, selected, exclusions)) {
         let name: string;
         try {
           if (!regular(path)) continue;

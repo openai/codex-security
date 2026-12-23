@@ -10,10 +10,16 @@ import {
   enclosingCheckouts,
   filesystemId,
   gitGeneration,
+  launchBoundary,
   repositoryTools,
+  sameDevice,
 } from "./git-generation";
 import { macAliases, macOwner } from "./mac-history";
-import { historyPredates } from "./repository-migrations";
+import {
+  historyPredates,
+  legacyTargetPath,
+  stableTargetId,
+} from "./repository-migrations";
 import { canonicalScanRoot } from "./state-path";
 
 type Target = {
@@ -108,7 +114,7 @@ function historyTools(
       if (target.root === null) savedRoots.add(target.path);
     }
   }
-  const paths = new Set([process.cwd(), requested]);
+  const paths = new Set([...launchBoundary(), requested]);
   const roots = new Set(savedRoots);
   // Explicit Git may still be used when historical boundaries are missing.
   // Never trust a tool inside a known checkout, even on a cached lookup
@@ -240,12 +246,49 @@ function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
   return targets;
 }
 
+// A Python draft could retain the submitted path while hashing its pathlib
+// spelling. Only repair that mismatch before the first scan. Never infer a
+// binding from an ID alone or collapse a parent across a symlink.
+function protectDraftTarget(
+  database: DatabaseSync,
+  targets: Target[],
+  requested: string,
+) {
+  const id = stableTargetId(requested);
+  const index = targets.findIndex((entry) => entry.id === id);
+  const target = targets[index];
+  if (!target?.identity || legacyTargetPath(target.path) !== requested) return;
+  const draft = database
+    .prepare(
+      `
+      SELECT 1 FROM workspaces WHERE target_id=$id AND target_path=$stored
+        AND NOT EXISTS (SELECT 1 FROM scans
+          WHERE target_id=$id OR target_path IN ($stored,$requested)
+            OR workspace_id IN (SELECT id FROM workspaces WHERE target_id=$id))
+        AND NOT EXISTS (SELECT 1 FROM workspaces
+          WHERE (target_id=$id OR target_path IN ($stored,$requested))
+            AND (target_id IS NOT $id OR target_path IS NOT $stored OR submitted
+              OR target_path_unvalidated OR active_scan_id IS NOT NULL))
+      LIMIT 1
+    `,
+    )
+    .get({ id, stored: target.path, requested });
+  if (!draft) return;
+  // Protect the canonical directory during Git lookup, but keep the original
+  // binding for the writer's comparison under the registration lock.
+  targets[index] = { ...target, path: requested };
+  return target;
+}
+
 // Standalone inspection has no database. Workspace operations must also
 // exclude checkout boundaries recorded by every earlier scan.
 export function setupTools(requested: string, database?: DatabaseSync) {
   const targets = database
     ? recordedTargets(database, databaseDecoder(database))
     : [];
+  const target =
+    targets.find(({ path }) => path === requested) ??
+    (database && protectDraftTarget(database, targets, requested));
   let tools;
   try {
     tools = historyTools(database, targets, requested);
@@ -256,8 +299,26 @@ export function setupTools(requested: string, database?: DatabaseSync) {
   return {
     git: tools?.git ?? "",
     stat: tools?.stat,
-    target: targets.find(({ path }) => path === requested),
+    target,
   };
+}
+
+/** Inspect a checkout with the complete volume serials in its saved history. */
+export function liveGeneration(
+  database: DatabaseSync,
+  path: string,
+  { git, stat }: { git: string; stat: string | undefined },
+) {
+  let serials: (bigint | string)[] = [];
+  if (process.platform === "win32") {
+    // Serials above SQLite's integer range are text, which sorts after integers.
+    const rows = database.prepare(
+      "SELECT DISTINCT target_device AS serial FROM scans WHERE target_device>0xffffffff",
+    );
+    rows.setReadBigInts(true);
+    serials = rows.all().map((row) => row.serial as bigint | string);
+  }
+  return gitGeneration(path, git, stat, true, serials);
 }
 
 // A target's current checkout and historical rows must agree. Missing owner
@@ -311,7 +372,7 @@ export function repositoryOwner(
       purpose === "local-only" &&
       (row.target_id !== targetId ||
         row.target_revision !== "unversioned" ||
-        row.target_device !== device ||
+        !sameDevice(row.target_device, device) ||
         row.target_inode !== inode)
     )
       return;
@@ -332,7 +393,7 @@ export function repositoryOwner(
     // generation also allows a component directory to be recreated.
     if (
       row.target_inode !== inode ||
-      (process.platform !== "linux" && row.target_device !== device)
+      (process.platform !== "linux" && !sameDevice(row.target_device, device))
     )
       mismatch = true;
   }
@@ -491,7 +552,7 @@ export function repositoryScopeReader(
         return { path, targetId: target.id, ...scanFilter(null, target.id) };
       }
       const inspect = (selected: string) =>
-        gitGeneration(selected, tools.git, tools.stat);
+        liveGeneration(database, selected, tools);
       let live = inspect(target?.path ?? path);
       if (!live) return;
       // A component with its own history, even in a sibling worktree, wins

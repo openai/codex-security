@@ -63,7 +63,10 @@ export async function buildMcpApp({ output }) {
     statSync(join(sdk, "node_modules"), {
       throwIfNoEntry: false,
     })?.isDirectory()
-      ? { "#validation-runtime": validation }
+      ? {
+          "#validation-runtime": validation,
+          "#dependency-runtime": join(sdk, "src/native-dependency-review.ts"),
+        }
       : {};
 
   await writeRuntime("server", "main.ts");

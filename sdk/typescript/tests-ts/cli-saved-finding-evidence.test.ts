@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { exportEnvironment, runRepositoryCommand } from "../src/cli.js";
-import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
+import type { Finding, FindingsDocument } from "../src/models.js";
 import { dependencies, completePatch } from "./cli-fixtures.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -23,7 +23,6 @@ import {
   creation,
   registeredSource,
 } from "./support/continuum-validation-fixtures.js";
-import { setFindingIdentity } from "./support/finding-identity.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
@@ -34,7 +33,6 @@ function createRepository(repository: string, slug: string) {
   git(dirname(repository), "init", "-q", repository);
   git(repository, "commit", "--allow-empty", "--no-gpg-sign", "-qm", slug);
   git(repository, "remote", "add", "origin", `https://github.com/${slug}`);
-  return git(repository, "rev-parse", "HEAD");
 }
 
 const temporaryDirectory = useTestDirectory(
@@ -51,24 +49,16 @@ async function savedEvidence(git = false) {
   };
   const workbench = workbenchCommand(environment);
   await mkdir(join(repository, "src"), { recursive: true });
-  const revision = git
-    ? createRepository(repository, "example/repo")
-    : undefined;
+  if (git) createRepository(repository, "example/repo");
   await mkdir(scanDir, { mode: 0o700 });
   const registered = await workbench(
     scanRegistrationArguments(repository, scanDir),
   );
   const scanId = registered["scanId"] as string;
   await copyRegisteredDraft(scanDir, scanId, {
-    kind: revision ? "git_worktree" : "directory_snapshot",
-    displayName: "repository",
-    targetId: registered["targetId"]!,
-    ...(revision ? { revision } : {}),
+    kind: git ? "git_worktree" : "directory_snapshot",
   });
   const findingsPath = join(scanDir, "findings.json");
-  const manifest = await readJson<ScanManifest>(
-    join(scanDir, "scan-manifest.json"),
-  );
   const document = await readJson<FindingsDocument>(findingsPath);
   const finding = document.findings[0]!;
   const slug = "synthetic".repeat(28);
@@ -100,9 +90,9 @@ async function savedEvidence(git = false) {
   });
   const closed = structuredClone(finding);
   closed.identity.anchor = "closed-synthetic-finding";
+  closed.title = "before\u009d0;test\u009cafter";
   delete closed.writeup;
   document.findings.push(closed);
-  document.findings.forEach((item) => setFindingIdentity(manifest.scan, item));
   await mkdir(dirname(join(scanDir, reportPath)), { recursive: true });
   await writeFile(join(scanDir, reportPath), "# Synthetic finding report\n");
   await writeJson(findingsPath, document);
@@ -110,11 +100,12 @@ async function savedEvidence(git = false) {
   const canonical = await readJson<FindingsDocument>(findingsPath);
   expect(canonical.findings).toHaveLength(2);
   const occurrenceId = canonical.findings[1]!.occurrenceId;
-  const deps = dependencies({ onWorkbench: workbench });
+  const onWorkbench = mock(workbench);
+  const deps = dependencies({ onWorkbench });
   deps.createSecurity = () => {
     throw new Error("Triage started Codex");
   };
-  const note = "--dry-run is an option in the sample.";
+  const note = "--dry-run";
   const { stdout } = await expectCliExit(
     0,
     [
@@ -127,9 +118,12 @@ async function savedEvidence(git = false) {
     ],
     deps,
   );
+  expect(onWorkbench).toHaveBeenCalledTimes(1);
+  expect(stdout).not.toMatch(/[\u007f-\u009f]/u);
   expect(JSON.parse(stdout).scan.findings).toContainEqual(
     expect.objectContaining({
       occurrenceId,
+      title: closed.title,
       triage: expect.objectContaining({
         status: "closed",
         closeReason: "false_positive",
@@ -313,15 +307,15 @@ test("saved patch and verification tasks receive complete sealed evidence and li
         return 0;
       },
     });
-    if (command === "patch") {
-      const closed = await expectCliExit(
-        2,
-        ["patch", fixture.canonical.findings[1]!.occurrenceId],
-        current,
-      );
-      expect(closed.stderr).toContain("requested open finding was not found");
-      expect(received).toHaveLength(0);
-    }
+    const closedId = fixture.canonical.findings[1]!.occurrenceId;
+    const closed = await expectCliExit(
+      2,
+      [command, full.occurrenceId, closedId],
+      current,
+    );
+    expect(closed.stderr).toContain(closedId);
+    expect(closed.stderr).not.toContain(full.occurrenceId);
+    expect(received).toHaveLength(0);
     const selection =
       command === "patch" ? [full.occurrenceId] : ["--scan", scanId];
     await expectCliExit(0, [command, ...selection, "--json"], current);
@@ -405,6 +399,9 @@ test("patch rechecks files against the workbench's identity and digest before st
     expect(onCodex).not.toHaveBeenCalled();
     expect(stderr).toContain(message);
   }
+  scan.findings = [{ ...findings[0]!, findingId: "csf_" + "0".repeat(24) }];
+  await reject("missing from the saved scan artifacts");
+  scan.findings = findings;
   scan.scanId = "another-scan";
   await reject("do not match selected scan");
   scan.scanId = scanId;

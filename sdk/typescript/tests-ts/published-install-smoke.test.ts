@@ -1,55 +1,43 @@
 import { afterEach, expect, test } from "bun:test";
 import { runCommand } from "./support/shell.js";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { writeCompactJson } from "./support/json.js";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
   verifyInstalledPackage,
   verifyInstalledPlugin,
 } from "../scripts/smoke-published-package.mjs";
-import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const directories = createTemporaryDirectories();
-afterEach(directories.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
-async function installedFixture(cliVersion: string, suffix = "&") {
-  const consumer = await directories.create(
+async function installedFixture(suffix = "&", name = "codex-security") {
+  const consumer = await temporaryDirectory(
     `published smoke %SystemRoot% ${suffix} `,
   );
-  const installedRoot = join(
-    consumer,
-    "node_modules",
-    "@openai",
-    "codex-security",
-  );
-  const bin = join(consumer, "node_modules", ".bin");
+  const modules = join(consumer, "node_modules");
+  const installedRoot = join(modules, "@openai", name);
+  const bin = join(modules, ".bin");
   await mkdir(installedRoot, { recursive: true });
   await mkdir(bin);
-  await writeFile(
-    join(installedRoot, "package.json"),
-    JSON.stringify({
-      name: "@openai/codex-security",
-      version: "99.1.2",
-    }),
-  );
-  const shim = join(
-    bin,
-    process.platform === "win32" ? "codex-security.cmd" : "codex-security",
-  );
-  await writeFile(
-    shim,
-    process.platform === "win32"
-      ? `@echo off\r\nif "%~1"=="--version" (echo ${cliVersion}) else (echo Usage: codex-security)\r\n`
-      : `#!/bin/sh\nif [ "$1" = "--version" ]; then printf '%s\\n' '${cliVersion}'; else printf '%s\\n' 'Usage: codex-security'; fi\n`,
-  );
-  await chmod(shim, 0o755);
+  await writeCompactJson(join(installedRoot, "package.json"), {
+    name: "@openai/" + name,
+    version: "99.1.2",
+    bin: { [name]: "bin/codex-security.mjs" },
+  });
+  const shim = join(bin, process.platform === "win32" ? name + ".cmd" : name);
   return { consumer, shim };
 }
 
-test.each([undefined, "99.1.2"])(
-  "reports the failed install and cleanup for version %s",
-  async (version) => {
-    const directory = await directories.create("published smoke npm ");
+test.each([
+  { name: "@openai/codex-security", version: undefined },
+  { name: "@openai/codex-security", version: "99.1.2" },
+  { name: "@openai/daybreak", version: "99.1.2" },
+])(
+  "reports the failed install and cleanup for $name@$version",
+  async ({ name, version }) => {
+    const directory = await temporaryDirectory("published smoke npm ");
     const npm = join(directory, "npm-cli.js");
     const preload = join(directory, "cleanup-failure.cjs");
     await writeFile(
@@ -68,6 +56,7 @@ test.each([undefined, "99.1.2"])(
       "../scripts/smoke-published-package.mjs",
     );
     const args = ["--require", preload, script];
+    if (name === "@openai/daybreak") args.push("--daybreak");
     if (version) args.push(version);
     const result = await runCommand("node", args, {
       env: {
@@ -78,7 +67,7 @@ test.each([undefined, "99.1.2"])(
       },
     });
     expect(JSON.parse(result.stdout)).toContain(
-      "@openai/codex-security@" + (version ?? "latest"),
+      name + "@" + (version ?? "latest"),
     );
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("Command failed:");
@@ -86,27 +75,84 @@ test.each([undefined, "99.1.2"])(
   },
 );
 
+test("rejects a Daybreak shim that advertises the legacy command", async () => {
+  const { consumer, shim } = await installedFixture("&", "daybreak");
+  await writeFile(
+    shim,
+    process.platform === "win32"
+      ? `@echo off\r\nif "%~1"=="--version" (echo 99.1.2) else (echo Usage: codex-security)\r\n`
+      : `#!/bin/sh\nif [ "$1" = "--version" ]; then printf '%s\\n' '99.1.2'; else printf '%s\\n' 'Usage: codex-security'; fi\n`,
+    { mode: 0o755 },
+  );
+  await expect(
+    verifyInstalledPackage(consumer, process.env, "99.1.2", true),
+  ).rejects.toThrow("Usage: daybreak");
+});
+
+test.skipIf(process.platform === "win32")(
+  "stops the Daybreak release smoke on a failed firewall audit before launching installed code",
+  async () => {
+    const directory = await temporaryDirectory("daybreak firewall ");
+    const sfw = join(directory, "sfw");
+    await writeFile(
+      sfw,
+      '#!/bin/sh\necho "$@"\nif [ "$2" = audit ]; then exit 7; fi\n',
+      { mode: 0o755 },
+    );
+    const result = await runCommand(
+      "node",
+      [
+        join(import.meta.dirname, "../scripts/smoke-daybreak.mjs"),
+        "--audit",
+        "example.tgz",
+      ],
+      {
+        env: {
+          ...process.env,
+          PATH: directory + ":" + process.env["PATH"],
+          npm_config_offline: "true",
+        },
+      },
+    );
+    expect(result.status).toBe(1);
+    const [install, audit] = result.stdout.trim().split("\n");
+    expect(install).toContain("npm install");
+    expect(install).toContain("--ignore-scripts");
+    expect(install).toContain("--package-lock=true");
+    expect(audit).toBe("npm audit --omit=dev --audit-level=high");
+    expect(result.stderr).toContain("Command failed: sfw npm audit");
+  },
+);
+
 test("fails when the installed package differs from the requested release", async () => {
-  const { consumer } = await installedFixture("99.1.2");
+  const { consumer } = await installedFixture();
   await expect(
     verifyInstalledPackage(consumer, process.env, "99.1.3"),
   ).rejects.toThrow("99.1.3");
 });
 
 test("fails when the installed CLI reports a different package version", async () => {
-  const { consumer } = await installedFixture("99.1.1");
-  await expect(verifyInstalledPackage(consumer, process.env)).rejects.toThrow(
-    "99.1.2",
+  const { consumer, shim } = await installedFixture();
+  await writeFile(
+    shim,
+    process.platform === "win32"
+      ? '@echo off\r\nif "%~1"=="--version" echo 99.1.1\r\n'
+      : '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 99.1.1; fi\n',
+    { mode: 0o755 },
   );
+  const check = verifyInstalledPackage(consumer, process.env);
+  await expect(check).rejects.toThrow("99.1.1");
+  await expect(check).rejects.toThrow("99.1.2");
 });
 
 test("fails when the installed CLI cannot start", async () => {
-  const { consumer, shim } = await installedFixture("99.1.2");
+  const { consumer, shim } = await installedFixture();
   await writeFile(
     shim,
     process.platform === "win32"
       ? "@echo off\r\necho synthetic CLI startup failure 1>&2\r\nexit /b 7\r\n"
       : "#!/bin/sh\nprintf '%s\\n' 'synthetic CLI startup failure' >&2\nexit 7\n",
+    { mode: 0o755 },
   );
   await expect(verifyInstalledPackage(consumer, process.env)).rejects.toThrow(
     "synthetic CLI startup failure",
@@ -116,7 +162,7 @@ test("fails when the installed CLI cannot start", async () => {
 test.skipIf(process.platform !== "win32").each(["&", "^"])(
   "rejects npm's unquoted Windows shim before launch in a directory containing %s",
   async (suffix) => {
-    const { consumer, shim } = await installedFixture("99.1.2", suffix);
+    const { consumer, shim } = await installedFixture(suffix);
     await writeFile(
       shim,
       "@echo off\r\necho started > started\r\nSET dp0=%~dp0\r\n",
@@ -133,26 +179,20 @@ test.skipIf(process.platform !== "win32").each(["&", "^"])(
 test.each(["node", "./scripts/launch_codex_security_mcp"])(
   "initializes an installed plugin using %s",
   async (command) => {
-    const pluginRoot = await directories.create(
+    const pluginRoot = await temporaryDirectory(
       "published plugin smoke %SystemRoot% & ",
     );
     await mkdir(join(pluginRoot, "mcp"));
-    await mkdir(join(pluginRoot, "scripts"));
-    await writeFile(
-      join(pluginRoot, ".mcp.json"),
-      JSON.stringify({
-        mcpServers: {
-          "codex-security": {
-            command,
-            args:
-              command === "node"
-                ? ["./mcp/server.mjs", "--stdio"]
-                : ["--stdio"],
-            cwd: ".",
-          },
+    await writeCompactJson(join(pluginRoot, ".mcp.json"), {
+      mcpServers: {
+        "codex-security": {
+          command,
+          args:
+            command === "node" ? ["./mcp/server.mjs", "--stdio"] : ["--stdio"],
+          cwd: ".",
         },
-      }),
-    );
+      },
+    });
     await writeFile(
       join(pluginRoot, "mcp", "server.mjs"),
       `import assert from "node:assert/strict";
@@ -164,16 +204,17 @@ assert.equal(request.method, "initialize");
 console.log(JSON.stringify({ id: request.id, result: { serverInfo: { name: "codex-security" } } }));
 `,
     );
-    const launcher = join(pluginRoot, "scripts", "launch_codex_security_mcp");
-    await writeFile(
-      launcher,
-      '#!/bin/sh\nexec "$CODEX_MCP_NODE_PATH" ./mcp/server.mjs "$@"\n',
-    );
-    await chmod(launcher, 0o755);
-    await writeFile(
-      `${launcher}.cmd`,
-      '@echo off\r\n"%CODEX_MCP_NODE_PATH%" .\\mcp\\server.mjs %*\r\n',
-    );
+    if (command !== "node") {
+      await mkdir(join(pluginRoot, "scripts"));
+      const windows = process.platform === "win32";
+      await writeFile(
+        join(pluginRoot, command + (windows ? ".cmd" : "")),
+        windows
+          ? '@echo off\r\n"%CODEX_MCP_NODE_PATH%" .\\mcp\\server.mjs %*\r\n'
+          : '#!/bin/sh\nexec "$CODEX_MCP_NODE_PATH" ./mcp/server.mjs "$@"\n',
+        { mode: 0o755 },
+      );
+    }
     await verifyInstalledPlugin(pluginRoot, {
       ...process.env,
       CODEX_MCP_NODE_PATH: process.execPath,

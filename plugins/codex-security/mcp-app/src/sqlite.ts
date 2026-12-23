@@ -3,16 +3,21 @@ import type { DatabaseSyncOptions } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { sqliteFilename } from "./windows-path.js";
 
-/** Load SQLite on demand so importing the SDK does not initialize the database runtime. */
+/** Keep SDK imports and commands that don't use a database independent of SQLite. */
+export function requireSqlite(
+  feature: "DatabaseSync" | "backup" = "DatabaseSync",
+) {
+  const sqlite = process.getBuiltinModule("node:sqlite");
+  if (typeof sqlite?.[feature] !== "function")
+    throw new Error(`node:sqlite.${feature} is unavailable.`);
+  return sqlite;
+}
+
 export function openSqliteDatabase(
   path: string,
   options: DatabaseSyncOptions = {},
 ) {
-  const sqlite = process.getBuiltinModule("node:sqlite");
-  if (!sqlite)
-    throw new Error(
-      "The selected Node.js runtime does not provide node:sqlite.",
-    );
+  const sqlite = requireSqlite();
   return new sqlite.DatabaseSync(sqliteFilename(path), options);
 }
 

@@ -16,7 +16,7 @@ import {
 import { tableColumns } from "./sqlite-rows.ts";
 import { completionKey } from "./scan-summary.ts";
 
-const repairHistory = JSON.stringify(history);
+const repairHistory = JSON.stringify(history, ["version", "name"]);
 
 export interface Migration {
   version: number;
@@ -28,7 +28,14 @@ export interface Migration {
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
   ({ version }) =>
-    version <= 72 || (version >= 81 && version <= 85) || version === 91,
+    version <= 72 ||
+    version === 78 ||
+    (version >= 81 && version <= 87) ||
+    version === 89 ||
+    version === 90 ||
+    version === 91 ||
+    version === 92 ||
+    version === 93,
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -47,7 +54,7 @@ function applyRepairStatement(database: DatabaseSync, statement: string): void {
   else
     database.exec(
       statement.replace(
-        /^CREATE (UNIQUE INDEX|INDEX|TABLE|TRIGGER) /u,
+        /^CREATE (UNIQUE INDEX|INDEX|TABLE|TRIGGER) (?!IF NOT EXISTS )/u,
         "CREATE $1 IF NOT EXISTS ",
       ),
     );
@@ -64,7 +71,7 @@ function normalizeHistory(database: DatabaseSync): void {
       .prepare(query.join("\n"))
       .all({ ":history": repairHistory })) {
       if (operation === "error") throw new Error(String(value));
-      if (operation === "additive") repairSchema(database, Number(value));
+      if (operation === "repair") repairSchema(database, Number(value));
       else if (operation === "column") addColumn(database, String(value));
       else if (operation === "timestamp")
         database.prepare(String(value)).run(new Date().toISOString());
@@ -274,12 +281,20 @@ export function applyMigrations(
           (item.version === 84 && process.platform === "darwin"))
       ) {
         upgradeRepositoryGenerations(database);
+      } else if (item.version === 89 || item.version === 90) {
+        // Restore missing columns before the one-time backfill. Older
+        // clients also need the trigger to invalidate superseded evidence.
+        if (item.version === 89 || !applied.has(90))
+          repairSchema(database, item.version);
+        else applyRepairStatement(database, item.statements[1]);
       } else if (item.version === 91) {
         repairSchema(database, item.version);
         if (!applied.has(91) && process.platform === "darwin")
           upgradeMacVolumes(database);
-      } else if ([69, 70, 71, 81, 82, 83, 85].includes(item.version)) {
-        // These releases only add columns. Keep partially recorded previews.
+      } else if (
+        [69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93].includes(item.version)
+      ) {
+        // These migrations are additive. Keep partially recorded previews.
         repairSchema(database, item.version);
       } else if (applied.has(item.version)) {
         if (

@@ -7,6 +7,7 @@ import {
   checkoutBoundaries,
   gitGeneration,
   filesystemId,
+  launchBoundary,
   repositoryTools,
 } from "./git-generation.ts";
 import { historicalTime } from "./completion-time.ts";
@@ -36,7 +37,7 @@ function migrationTools(database: DatabaseSync) {
     )
     .all();
   const roots = new Set<string>();
-  const paths = new Set<string>([process.cwd()]);
+  const paths = new Set<string>(launchBoundary());
   for (const target of targets) {
     if (target.root) roots.add(String(target.root));
     else if (!configured) return;
@@ -269,7 +270,7 @@ export function stableTargetId(path: string): string {
 
 // Match str(Path(path)) when hashing old rows. Resolving '..' could silently
 // reassign scans beneath a symlink to a different checkout.
-function targetPath(path: string): string {
+export function legacyTargetPath(path: string): string {
   if (sep === "\\") path = path.replaceAll("/", sep);
   const root =
     sep === "/" && /^\/\/(?!\/)/u.test(path) ? "//" : parse(path).root;
@@ -332,7 +333,7 @@ export function backfillTargets(database: DatabaseSync): void {
     const path = String(row.target_path);
     let id = lookup.get(path)?.id;
     if (id === undefined) {
-      const canonical = targetPath(path);
+      const canonical = legacyTargetPath(path);
       id = stableTargetId(canonical);
       const timestamp = new Date().toISOString();
       const name = canonical === "." ? "" : parse(canonical).base;
@@ -342,7 +343,7 @@ export function backfillTargets(database: DatabaseSync): void {
           .get(id);
         if (
           !existing ||
-          !samePath(targetPath(String(existing.current_path)), canonical)
+          !samePath(legacyTargetPath(String(existing.current_path)), canonical)
         )
           throw new Error(
             "The repository target changed while it was being registered.",

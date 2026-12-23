@@ -351,7 +351,12 @@ test("large graph replies preserve counts and exact citations within the byte bu
 test("oversized witness scope is explicitly omitted without clipping its receipt", () => {
   const graph = new EvidenceGraph();
   graph.recordObservations(
-    [observation("wide", [frame("a")], { detail: "例".repeat(20_000) })],
+    [
+      observation("wide", [frame("a")], {
+        detail: "例".repeat(20_000),
+        receiptSelections: null,
+      }),
+    ],
     "receipt-wide",
   );
   const result = graph.query();

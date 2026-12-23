@@ -385,6 +385,9 @@ export function deepSetup(projectJson?: string) {
         new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
           readFileSync(path),
         ),
+        // Validate effective values below, after project overrides. Never
+        // round an unsafe TOML integer into a JavaScript number.
+        { integersAsBigInt: "asNeeded" },
       ).deep_scan;
     } catch (cause) {
       throw new Error(

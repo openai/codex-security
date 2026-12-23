@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { migrationsThrough } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as External from "../src/workbench/external-findings.ts";
 import type * as Publications from "../src/workbench/external-finding-publications.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
@@ -19,8 +19,7 @@ const { recordExternalFindingPublications, listExternalFindingPublications } =
   (await importSource(
     "src/workbench/external-finding-publications.ts",
   )) as typeof Publications;
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const repository = join(process.cwd(), "synthetic-repository");
 const created = "2026-01-01T00:00:00.123456Z";
 const updated = "2026-01-02T00:00:00.789012Z";

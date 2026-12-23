@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -15,6 +15,30 @@ import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const { workbenchCli } = await importSource("src/workbench/cli.ts", {
   define: bundledMcpDefine("helpers"),
+});
+
+test("workbench commands only require SQLite when using a database", async (t) => {
+  const { state } = await createWorkbenchFixture(t);
+  const run = (command: string) =>
+    execFileSync(
+      process.execPath,
+      ["--no-experimental-sqlite", workbenchPath, command],
+      {
+        encoding: "utf8",
+        stdio: "pipe",
+        env: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
+      },
+    );
+  assert.match(run("--help"), /usage:/i);
+  assert.equal(
+    JSON.parse(run("resolve-scan-root")).scanRoot,
+    join(state, "scans"),
+  );
+  assert.throws(() => run("database-info"), {
+    status: 1,
+    message: /node:sqlite/,
+  });
+  await assert.rejects(stat(state), { code: "ENOENT" });
 });
 
 test(

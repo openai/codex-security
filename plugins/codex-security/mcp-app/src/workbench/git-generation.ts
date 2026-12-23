@@ -56,6 +56,20 @@ export function* checkoutBoundaries(path: string, strict = true) {
   }
 }
 
+// A genuine filesystem root also contains the installed tools. Leave it
+// unprotected only if we can confirm that it has no checkout marker.
+export function launchBoundary(cwd = process.cwd()) {
+  // A network share can expose a checkout below its .git marker.
+  if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
+  try {
+    // A Windows drive mapped to a directory is a root in name only.
+    if (relative(cwd, resolvedPathText(cwd, false)) !== "") return [cwd];
+    return lstatSync(join(cwd, ".git"), { throwIfNoEntry: false }) ? [cwd] : [];
+  } catch {
+    return [cwd];
+  }
+}
+
 // Treat every recorded and live checkout as untrusted, including the path
 // reached through each symlink. Schema migrations require a native image.
 export function repositoryTools(
@@ -146,6 +160,18 @@ function run(executable: string, args: string[], env: NodeJS.ProcessEnv) {
 export function filesystemId(value: bigint) {
   const id = BigInt.asUintN(64, value);
   return id < 1n << 63n ? id : "stat:" + id.toString(16);
+}
+
+/** Python 3.12 and later saved the 64-bit serial number of a Windows volume.
+ * libuv reports its low 32 bits. */
+export function sameDevice(saved: unknown, device: bigint | string) {
+  if (saved === device) return true;
+  if (process.platform !== "win32" || typeof device !== "bigint") return false;
+  const serial =
+    typeof saved === "string" && /^stat:[0-9a-f]+$/u.test(saved)
+      ? BigInt("0x" + saved.slice(5))
+      : saved;
+  return typeof serial === "bigint" && BigInt.asUintN(32, serial) === device;
 }
 
 type GitProbe = (...args: string[]) => Buffer;
@@ -282,6 +308,7 @@ export function gitGeneration(
   git: string,
   stat: string | undefined,
   useVolumes = true,
+  serials: (bigint | string)[] = [],
 ) {
   if (
     (process.platform === "linux" &&
@@ -294,20 +321,24 @@ export function gitGeneration(
   const probe = (...args: string[]) =>
     run(git, [...checkoutGitFlags(path), ...args], env);
   try {
-    const fields = decodeUtf8(
-      probe(
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-        "--git-path",
-        "objects",
-        "--show-toplevel",
-        "--show-prefix",
-      ),
-    ).split(process.platform === "win32" ? /\r?\n/u : "\n");
-    // Extra line feeds make the fields ambiguous. Defer those paths.
-    if (fields.length !== 5 || fields[4] !== "") return;
-    const [common, objects, top, prefix] = fields;
+    const paths = [
+      ["--git-common-dir"],
+      ["--git-path", "objects"],
+      ["--show-toplevel"],
+      ["--show-prefix"],
+    ];
+    const read = (args: string[]) =>
+      decodeUtf8(probe("rev-parse", "--path-format=absolute", ...args));
+    const fields = read(paths.flat()).split(
+      process.platform === "win32" ? /\r?\n/u : "\n",
+    );
+    if (fields.pop() !== "" || fields.length < paths.length) return;
+    // POSIX checkout paths can contain line feeds. Read those fields
+    // individually and remove only Git's final line feed.
+    const [common, objects, top, prefix] =
+      fields.length === paths.length
+        ? fields
+        : paths.map((args) => read(args).replace(/\n$/u, ""));
     if (![common, objects, top].every(isAbsolute)) return;
     const root = canonical(top);
     const component = relative(root, canonical(path)).split(sep).join("/");
@@ -337,10 +368,13 @@ export function gitGeneration(
       : undefined;
     const v3 = directory.fsid !== undefined || !!volumes;
     const mac = process.platform === "darwin";
+    const serial = serials.find((saved) =>
+      evidence.every((e) => sameDevice(saved, e.dev)),
+    );
     const generationDigest = (
       previous: boolean,
       rounded = previous && mac,
-      device?: bigint,
+      device = serial,
     ) =>
       digest(
         v3 && !previous ? "git-generation-v3" : "git-generation-v2",
@@ -364,7 +398,8 @@ export function gitGeneration(
       );
     return {
       generation,
-      previous: v3 || mac ? generationDigest(true) : generation,
+      previous:
+        v3 || mac || serial !== undefined ? generationDigest(true) : generation,
       volumes: volumes && {
         target: volumes[2],
         created: Math.max(volumes[0].created, volumes[1].created),

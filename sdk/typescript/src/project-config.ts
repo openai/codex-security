@@ -16,7 +16,7 @@ import {
   DEFAULT_CODEX_CONFIG,
   deepMerge,
   isExternalModelProvider,
-  providerOverrideLayer,
+  nativeOverrideLayer,
   scanModelProvider,
   selectedScanProfile,
   type JsonObject,
@@ -31,6 +31,7 @@ import {
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import { asRecord, isRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
 import { resolveLeadSources } from "./scan-leads.js";
@@ -44,6 +45,7 @@ import {
   type ScanSettings,
 } from "./scan-settings.js";
 import { DiffTarget, pathAncestors, type ScanTarget } from "./targets.js";
+import { PACKAGE_NAME, SHORT_CLI_NAME } from "./version.js";
 
 const validateProjectConfig = new Ajv({
   allErrors: true,
@@ -186,7 +188,9 @@ export async function readProjectConfig(
   let value: unknown;
   try {
     if (extension === ".json") {
-      value = JSON.parse(text.replace(/^\uFEFF/u, ""));
+      const json = text.replace(/^\uFEFF/u, "");
+      value = JSON.parse(json);
+      assertUniqueJsonKeys(json);
     } else {
       const { parseDocument } = await import("yaml");
       const document = parseDocument(text, { prettyErrors: false });
@@ -220,7 +224,9 @@ export function projectConfigStarter(
 ): string {
   const schemaPath = resolve(
     directory,
-    "node_modules/@openai/codex-security/schemas/project-config.schema.json",
+    "node_modules",
+    PACKAGE_NAME,
+    "schemas/project-config.schema.json",
   );
   const relativeSchema = relative(
     dirname(resolve(directory, path)),
@@ -256,7 +262,7 @@ export function projectConfigStarter(
     ...DEEP_SCAN_SETTINGS.filter(([name]) => name !== "maxTimeHours").map(
       ([name, , key]) => `#     ${key}: ${DEFAULT_DEEP_SCAN_SETTINGS[name]}`,
     ),
-    "# validation: # Settings for cs validate.",
+    `# validation: # Settings for ${SHORT_CLI_NAME} validate.`,
     "#   scope:",
     "#     instructions: Check callers in production services and workers.",
     "# codex:",
@@ -366,8 +372,8 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
     }
   }
 
-  const projectLayer = providerOverrideLayer(project);
-  const cliLayer = providerOverrideLayer(cli);
+  const cliLayer = nativeOverrideLayer(cli);
+  const projectLayer = nativeOverrideLayer(project, cliLayer);
   // Keep the layers intact for provenance. A selected profile can override
   // a root --codex model_provider, while --provider also sets the profile.
   const codexOverrides = deepMerge({ ...projectLayer }, cliLayer);

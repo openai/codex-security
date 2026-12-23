@@ -23,7 +23,7 @@ The CLI prints a summary. Add `--format md` to see the evidence and open questio
 - To review findings as a scan finishes, use [`cs scan . --validate`](cli.md#follow-up-finding-validation). Without a configured validation provider, the scan reviews each finding separately.
 - To send saved occurrences to a [validation provider](cli.md#host-side-validation-providers), use `cs validate --scan SCAN_ID` with a trusted project file. Review the exported findings first. Providers can receive sensitive data and Tenzai tests incur charges. To read assessments locally without contacting a provider, use `cs validate --scan SCAN_ID --history`.
 - For a custom JSON response to a finding, [supply an output schema](#use-a-custom-output-schema).
-- If your application runs the model, use [`cs validate --records`](validate-records.md) for first-party findings. For dependencies, enable [`cs validate session`](dependency-exploitability.md) with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` so your agent can save progress, resume an investigation and export a report.
+- If your application runs the model, use [`cs validate --records`](validate-records.md) for first-party findings. For dependencies, use [`cs validate session`](validation-session.md) so your agent can save progress, resume an investigation and export a report.
 
 ## Check first-party findings
 
@@ -60,11 +60,11 @@ You can also pass captured GitHub code scanning alerts and Continuum findings, i
 
 ### Pass text or files
 
-Use an existing local path or a file URL such as `file:///home/reviewer/finding.md` or `file:///C:/reviews/finding.md`. In Node, use `pathToFileURL(absolutePath).href` to encode spaces and special characters. For file URLs, absolute paths and paths starting with `~/`, `./` or `../`, a missing file stops the command before the model runs. A missing `.json` file also stops the investigation.
+Use an existing local path or a file URL such as `file:///home/reviewer/finding.md` or `file:///C:/reviews/finding.md`. In Node, use `pathToFileURL(absolutePath).href` to encode spaces and special characters. For file URLs, absolute paths and paths starting with `~/`, `./` or `../`, a missing file stops the command before the model runs. When reading finding inputs, `validate`, `patch` and `verify-fix` also reject missing `.json` files, even without a path prefix. Use `text:finding.json` to pass the name as literal text.
 
 Prefix literal text with `text:` to prevent file or CVE lookup. For example, `cs validate text:CVE-2019-10744` treats the ID as a claim. Use `text:/path is exposed` for path-shaped prose and `text:text:example` for a claim that starts with `text:`.
 
-`cs validate session` is reserved for [dependency validation sessions](dependency-exploitability.md). Use `cs validate text:session` for the literal word or `cs validate ./session` for a file named `session`.
+`cs validate session` is reserved for [dependency validation sessions](validation-session.md). Use `cs validate text:session` for the literal word or `cs validate ./session` for a file named `session`.
 
 ### Add context
 
@@ -102,7 +102,7 @@ cs validate CVE-2019-10744 --format html --report-file review.html
 cs validate --package npm:lodash --report-file review.json
 ```
 
-With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates a timestamped file in the working directory. For JSON on stdout, use `--format json` or `--json`.
+With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates `validation_report_<timestamp>.html` in the working directory. For JSON on stdout, use `--format json` or `--json`.
 
 Use a new filename on a filesystem that supports hard links. The CLI stages the report in the destination directory and links the complete file into place. Keep reports and progress logs in a trusted directory outside the checkout. The CLI follows directory links in the paths you choose.
 
@@ -120,6 +120,8 @@ Check **Analyzed commit** and **Coverage** before acting on the result. The conc
 For **first-party findings**, each result lists the paths investigated. A decisive verdict requires source citations, and the CLI checks the cited line ranges at the analyzed commit. An `unknown` result requires an open question and can have no citations. The repository analyzer reviews the batch in one read-only investigation without an independent reviewer. Run a separate reproduction step if you need runtime proof.
 
 For **dependencies**, check the findings for each caller or captured call. An API can call an affected Lodash release while a worker loads a fixed one. Ruling out the worker leaves the API question open. If there are no findings, inspect the search coverage and limitations. A [blocked investigation](#handle-a-blocked-check) retains completed findings and identifies what prevented a result.
+
+The terminal shows each reason for an incomplete repository search once per vulnerability, even if synthesis is blocked. Counts of unvisited scopes describe the sample recorded at the trace hop limit. Inspect `vulnerabilities[].analyses[].coverage.searches` in JSON for individual searches.
 
 ### Read a dependency finding
 
@@ -145,7 +147,9 @@ You can keep scope and analyzer settings in the checkout. Store project files th
 
 The CLI reads the project once per investigation. An explicit `--auth` overrides the project’s `auth` setting, which defaults to `auto`.
 
-Use `--model` and `--effort` to choose a model and reasoning effort. Individual review steps can use different effort settings. To select a [cyber access program](cli.md#select-a-cyber-access-program), pass `--cyber-access-program` with a value available to your account and model.
+Use `--model` and `--effort` to choose a model and reasoning effort. Individual review steps can use different effort settings.
+
+With bundled Codex and the built-in OpenAI provider, local validation requests Daybreak Blue when the configured model's catalog offers it. It requests Standard when Blue is unavailable or cannot be verified. A Red-only model requires explicit opt-in. This default also applies to custom-schema validation. Use `--codex daybreak=false` for Standard. For an investigation, an explicit [Cyber access program](cli.md#select-a-cyber-access-program) passed with `--cyber-access-program` takes precedence. Provider submissions through `validate --scan` use the selected provider's settings.
 
 ### Trace an input to a function
 
@@ -252,6 +256,8 @@ cs validate CVE-2019-10744 --config stacks-only.yaml --format md
 
 Add `repository: {}` alongside `stacks` to run both. The configured input is relative to the project file. A project file in a Git worktree can select captures inside the checkout. For external captures, use a trusted project file outside Git worktrees or pass `--analyzer-input stacks=./other-capture` directly. The flag overrides the configured input and resolves relative to your working directory. Without a capture, the CLI skips stacks. If that leaves no analyzer, the command asks for input.
 
+For dependency stacks, the CLI reviews and finalizes a private copy of the completed investigation. If a SQLite journal or another sidecar remains when the investigator returns, the check stops before review. Retry the check with a fresh investigation.
+
 ### Identify the loaded dependency
 
 A frame named `defaultsDeep` does not identify its package. If the debugger resolved the loaded module path and manifest, replace the first frame (`{"name":"defaultsDeep"}`) in `capture/stacks.json` with this object. If you only have a list of installed packages, leave `package` out. An inventory alone cannot identify the loaded copy.
@@ -308,7 +314,7 @@ Each completed vulnerability has a result, even if the analyzers recorded no fin
 
 ### Find results in JSON
 
-Version 4 reports separate each vulnerability’s result from the calls and searches behind it. Validate a report with `@openai/codex-security/schemas/exploitability-report.schema.json` from the installed package.
+Version 4 reports separate each vulnerability’s result from the calls and searches behind it. Validate a report with `@openai/codex-security/schemas/validation-report.schema.json` from the installed package.
 
 For `subject.kind: "findings"`, each entry in `vulnerabilities` corresponds to one input finding in order. It carries its own `coverage` and `evidence`. The result records `review.status: "not_reviewed"` and an empty `findingRefs` list. When available, the top-level `usage` covers the batch. Add `input_tokens` and `output_tokens` for the total. Cached inputs are already counted in input tokens.
 
@@ -506,7 +512,7 @@ The CLI pins a Git commit and creates one investigation scope per package in the
 
 For npm, the investigator can follow the requesting project’s installed path in a v2 or v3 lockfile. For Python, it can cite a literal, unconditional version pin in a requirements file. Both are build inputs. A deployment needs a separate observation that connects the running package to its source revision. Imports and OpenGrep call locations identify candidates for review.
 
-The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. A `null` result is inconclusive. These tools compare supplied versions. The investigation must establish which version ran.
+The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. The last one knows the release order of npm, PyPI, Maven, Go, crates.io, NuGet, RubyGems and Packagist. A `null` result is inconclusive. These tools compare supplied versions. The investigation must establish which version ran.
 
 With `--analyzer-input stacks=PATH`, the stack analyzer also assesses captured calls against the advisory. A matching frame name identifies a lead. Ruling out an affected version requires evidence identifying the copy that supplied the frame. The host exports a draft for independent review. The investigator can correct an assessment in the same state before the host finalizes it. Queries with no matching frames contribute to search coverage.
 
@@ -546,7 +552,9 @@ Add `--report install.json` to the build’s `pip install` command. In `install`
 
 Source code can establish that a caller selects a dependency and passes input to an affected operation. It cannot, by itself, establish that the selected build is running or that a particular caller can reach it.
 
-The repository investigator queries [configured evidence sources](#set-the-scope-and-evidence-sources) when it needs those facts. For example, it can ask a service inventory for the deployed revision, an artifact inventory for the dependency copy in that build, or a telemetry service for observed access. The CLI records the original tool responses, follows linked records from the same server, and associates claims with precise citations. A partial response can support an observed match. Before using an empty result to establish absence, the investigator must establish that the source covered the requested search. For a service catalog, `resolve-services` requires `coverage.complete=true` and keeps the lookup open if the response indicates truncation or another page.
+The repository investigator queries [configured evidence sources](#set-the-scope-and-evidence-sources) when it needs those facts. For example, it can ask a service inventory for the deployed revision, an artifact inventory for the dependency copy in that build, or a telemetry service for observed access. The CLI records the original tool responses, follows linked records from the same server, and associates claims with precise citations. The terminal distinguishes skipped sources from servers that failed to start. A later response with a matching server and tool receipt clears the notice. JSON preserves the full search history.
+
+A partial response can support an observed match. Before using an empty result to establish absence, the investigator must establish that the source covered the requested search. For a service catalog, `resolve-services` requires `coverage.complete=true` and keeps the lookup open if the response indicates truncation or another page.
 
 If the evidence is missing, the finding retains the open question. A required source that cannot provide the requested scope can block the investigation. The report distinguishes an incomplete investigation from an individual use whose verdict requires more information.
 

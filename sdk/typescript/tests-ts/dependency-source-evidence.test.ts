@@ -6,8 +6,8 @@ import type { JsonObject } from "../src/config.js";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
-} from "../src/exploitability/attempt-store.js";
-import { createDependencySourceTools } from "../src/exploitability/analyzers/repository/source-evidence.js";
+} from "../src/validation/attempt-store.js";
+import { createDependencySourceTools } from "../src/validation/analyzers/repository/source-evidence.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -116,8 +116,10 @@ test("captures a pinned public source or advisory once and binds only actual lin
   await expect(partial.fetch(retry)).rejects.toThrow("Unknown source evidence");
   store.set("source-request", requestId, sourceId);
   await expect(partial.fetch(retry)).rejects.toThrow("does not match");
+  const artifact = store.get("source-artifact", sourceId);
+  if (!artifact) throw new Error("Expected saved source.");
   store.set("source-artifact", sourceId, {
-    ...store.get<JsonObject>("source-artifact", sourceId),
+    ...artifact,
     source: "changed",
   });
   await expect(

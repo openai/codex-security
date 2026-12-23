@@ -10,7 +10,7 @@ import {
 import { parseJson } from "../helpers/json";
 import { decodePosixBytes } from "../helpers/posix-path";
 import { isRecord } from "../record";
-import { caseFold } from "./scan-text";
+import { folded } from "./scan-text";
 
 const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
@@ -50,10 +50,6 @@ export function safeSourcePath(target: string, path: string) {
   }
 }
 
-function folded(name: string) {
-  return caseFold(name.normalize("NFD")).normalize("NFC");
-}
-
 type Entry = { name: string; kind: "file" | "directory" | "other"; id: string };
 
 function ordinary(path: string) {
@@ -63,15 +59,15 @@ function ordinary(path: string) {
 
 // Even an exact match in a colliding tree needs a filesystem witness for
 // each sibling. A missing name or a link cannot establish which one was read.
-function witnessed(
+function witnessed<T extends { name: string; kind: Entry["kind"] }>(
   selected: string,
   parent: string,
   name: string,
-  entries: Entry[],
+  entries: T[],
 ) {
   const info = ordinary(selected);
   if (!info) return;
-  let match: Entry | undefined;
+  let match: T | undefined;
   for (const entry of entries) {
     const candidate = ordinary(join(parent, entry.name));
     if (!candidate) return;
@@ -90,9 +86,48 @@ function witnessed(
     return match;
 }
 
+// Keep distinct case-sensitive names separate. A differently spelled scope
+// can select a snapshot file only when the filesystem confirms the alias.
+export function directoryScopeResolver(
+  target: string,
+  files: Iterable<string>,
+) {
+  type Child = { name: string; kind: "file" | "directory" };
+  const children = new Map<string, Map<string, Child>>();
+  for (const path of files) {
+    let parent = target;
+    const parts = path.split("/");
+    for (const [i, name] of parts.entries()) {
+      const key = join(parent, folded(name));
+      const group = children.get(key) ?? new Map<string, Child>();
+      group.set(name, {
+        name,
+        kind: i === parts.length - 1 ? "file" : "directory",
+      });
+      children.set(key, group);
+      parent = join(parent, name);
+    }
+  }
+  return (scope: string) => {
+    const names = scope.split("/");
+    let parent = target;
+    for (const [i, name] of names.entries()) {
+      const group = children.get(join(parent, folded(name)));
+      if (!group) return scope;
+      const selected =
+        group.get(name) ??
+        witnessed(join(parent, name), parent, name, [...group.values()]);
+      if (!selected) return scope;
+      names[i] = selected.name;
+      parent = join(parent, selected.name);
+    }
+    return names.join("/");
+  };
+}
+
 // Each tree is indexed only once per request. No caller-provided path or
 // revision expression is passed to Git. Replace refs and network I/O stay off.
-function gitTreeReader(git: string, root: string) {
+export function gitTreeReader(git: string, root: string) {
   const env = { ...offlineGitEnvironment(), GIT_NO_REPLACE_OBJECTS: "1" };
   function read(...args: string[]) {
     return execFileSync(git, [...checkoutGitFlags(root), ...args], {
@@ -203,7 +238,11 @@ export function captureSourceScopes(
   return result;
 }
 
-function savedScopes(json: string, revision: string, paths: Set<string>) {
+export function savedScopes(
+  json: string,
+  revision: string,
+  paths: Set<string>,
+) {
   const saved = parseJson(json);
   if (
     !isRecord(saved) ||
@@ -317,7 +356,36 @@ export function sourceReader(
       }
     }
   }
+  // Resolution needs the registered scope and its committed contents. A
+  // broader parent selection cannot vouch for an unbound local-only child.
+  function committedSelection() {
+    if (!saved || reader.targetTree(revision, target) !== targetTree) return;
+    const unbound = new Set(paths);
+    for (const scope of scopes) unbound.delete(scope.path);
+    function canonical(path: string) {
+      return (
+        reader.select(targetTree, path) ??
+        reader.select(targetTree, path, target)
+      );
+    }
+    return {
+      canonical,
+      file(path: string) {
+        for (const prefix of unbound)
+          if (
+            prefix === "." ||
+            path === prefix ||
+            path.startsWith(prefix + "/")
+          )
+            return;
+        const entry = canonical(path);
+        if (entry?.kind === "file" && entry.objectId === blob(path))
+          return entry.canonicalPath;
+      },
+    };
+  }
   return {
+    committedSelection,
     blob,
     read: (id: string) => reader.read("cat-file", "blob", id),
   };

@@ -16,7 +16,7 @@ import { expandHome, windowsRelativePath } from "./resolve-security-md";
 
 const { discoveryCandidate, rawDiscoveryCandidate, rawDiscoveryLocation } =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
-const roles: readonly string[] = rawDiscoveryLocation.shape.role.options;
+const roles = rawDiscoveryLocation.shape.role.options;
 const fields = new Set(Object.keys(discoveryCandidate.shape));
 const locationFields = new Set(Object.keys(rawDiscoveryLocation.shape));
 const jsonFields = [...fields, ...locationFields].sort();
@@ -121,55 +121,42 @@ function readScope(
       return false;
     }
   };
+  // On POSIX the CR may belong to the filename. Probe both spellings
+  // before deciding whether ambiguous rows use CRLF or literal CR.
   const carriageRows = new Map<string, [boolean, boolean]>();
-  if (!windows) {
-    for (const line of lines) {
-      if (line.endsWith("\r") && line !== "\r") {
+  if (!windows)
+    for (const line of lines)
+      if (line.endsWith("\r") && line !== "\r")
         carriageRows.set(line, [
           isScopeFile(line),
           isScopeFile(line.slice(0, -1)),
         ]);
-      }
-    }
-  }
+
   const crlfEvidence = lines.slice(0, -1).some((line) => {
-    if (line === "\r") return true;
     const paths = carriageRows.get(line);
-    return paths !== undefined && paths[1] && !paths[0];
+    return line === "\r" || (paths !== undefined && paths[1] && !paths[0]);
   });
   const literalEvidence = [...carriageRows.values()].some(
     ([literal, stripped]) => literal && !stripped,
   );
+  function scopeLine(row: string, index: number) {
+    if (index === lines.length - 1 || !row.endsWith("\r")) return row;
+    const trimmed = row.slice(0, -1);
+    if (windows || row === "\r") return trimmed;
+    const [literal, stripped] = carriageRows.get(row)!;
+    if (!literal) return stripped || crlfEvidence ? trimmed : row;
+    if (listedRows.has(trimmed)) return row;
+    // If both files exist, require evidence of exactly one convention.
+    // A missing stripped path can still be a deleted file in a diff.
+    if (stripped ? crlfEvidence === literalEvidence : allowMissing)
+      throw new Error(
+        `in-scope file row ${index + 1}: ambiguous carriage-return paths`,
+      );
+    return stripped && crlfEvidence ? trimmed : row;
+  }
   const scope = new Set<string>();
   for (const [index, row] of lines.entries()) {
-    let line = row;
-    const finalLiteral = index === lines.length - 1;
-    if (!finalLiteral && (windows || line === "\r")) {
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-    } else if (!finalLiteral && line.endsWith("\r")) {
-      const [literal, stripped] = carriageRows.get(line)!;
-      const trimmed = line.slice(0, -1);
-      if (allowMissing && literal && !stripped && !listedRows.has(trimmed)) {
-        throw new Error(
-          `in-scope file row ${index + 1}: ambiguous carriage-return paths`,
-        );
-      }
-      if (stripped && !literal) {
-        line = trimmed;
-      } else if (stripped && literal) {
-        if (!listedRows.has(trimmed)) {
-          if (crlfEvidence && !literalEvidence) {
-            line = trimmed;
-          } else if (!literalEvidence || crlfEvidence) {
-            throw new Error(
-              `in-scope file row ${index + 1}: ambiguous carriage-return paths`,
-            );
-          }
-        }
-      } else if (!literal && crlfEvidence) {
-        line = trimmed;
-      }
-    }
+    const line = scopeLine(row, index);
     if (line === "") continue;
     try {
       scope.add(relativeFile(line, root, sources)[0]);
@@ -192,16 +179,11 @@ function readScope(
   return scope;
 }
 
-function textField(
-  row: Row,
-  field: string,
-  required = true,
-): string | undefined {
+function textField(row: Row, field: string) {
   const value = row[field];
-  if ((value === undefined || value === null) && !required) return undefined;
-  if (typeof value !== "string" || value.trim() === "")
-    throw new Error(`${field}: expected a non-empty string`);
-  return value.trim();
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text) throw new Error(`${field}: expected a non-empty string`);
+  return text;
 }
 
 function cweIds(row: Row): string[] {
@@ -212,9 +194,7 @@ function cweIds(row: Row): string[] {
     if (typeof value !== "string")
       throw new Error("cwe_ids: expected CWE strings");
     const match = /^CWE-(\d+)$/iu.exec(value.trim());
-    if (match === null)
-      throw new Error(`cwe_ids: unsupported value ${JSON.stringify(value)}`);
-    const number = BigInt(match[1]!);
+    const number = match ? BigInt(match[1]!) : 0n;
     if (number < 1n)
       throw new Error(`cwe_ids: unsupported value ${JSON.stringify(value)}`);
     found.add(number);
@@ -241,22 +221,31 @@ export function sourceLineCount(data: Buffer): number {
   );
 }
 
+function checkFields(row: Row, allowed: Set<string>, prefix = "") {
+  const unknown = Object.keys(row)
+    .filter((key) => !allowed.has(key))
+    .sort();
+  if (unknown.length)
+    throw new Error(`${prefix}unsupported fields ${unknown.join(", ")}`);
+}
+
+interface SourceContext {
+  scope: ReadonlySet<string>;
+  root: string;
+  lineCounts: Map<string, number>;
+  sources?: ReadonlyMap<string, CandidateSource>;
+}
+
 function normalizeLocations(
   row: Row,
-  root: string,
-  lineCounts: Map<string, number>,
-  sources?: ReadonlyMap<string, CandidateSource>,
+  { root, lineCounts, sources }: SourceContext,
 ): Location[] {
   if (!Array.isArray(row.locations) || row.locations.length === 0)
     throw new Error("locations: expected a non-empty array");
   const normalized = new Map<string, Location>();
   for (const item of row.locations) {
     if (!object(item)) throw new Error("locations: expected location objects");
-    const unknown = Object.keys(item)
-      .filter((key) => !locationFields.has(key))
-      .sort();
-    if (unknown.length)
-      throw new Error(`locations: unsupported fields ${unknown.join(", ")}`);
+    checkFields(item, locationFields, "locations: ");
     const [name, source, selectedLineCount] = relativeFile(
       item.path,
       root,
@@ -272,20 +261,22 @@ function normalizeLocations(
     if (end < start)
       throw new Error("end_line: must be greater than or equal to start_line");
     const key = pathKey(source);
-    if (selectedLineCount === undefined && !lineCounts.has(key)) {
-      lineCounts.set(key, sourceLineCount(readFile(source)));
+    let count = selectedLineCount ?? lineCounts.get(key);
+    if (count === undefined) {
+      count = sourceLineCount(readFile(source));
+      lineCounts.set(key, count);
     }
-    const count = selectedLineCount ?? lineCounts.get(key)!;
     // Empty files have a single file-level anchor at line 1.
     if (end > Math.max(1, count))
       throw new Error(`line range ${start}-${end} exceeds ${name}:${count}`);
-    if (typeof item.role !== "string" || !roles.includes(item.role))
+    const role = roles.find((role) => role === item.role);
+    if (role === undefined)
       throw new Error(`role: unsupported value ${String(item.role)}`);
     const location = {
       path: name,
       start_line: start,
       end_line: end,
-      role: item.role as Location["role"],
+      role,
     };
     normalized.set(stableJson(location), location);
   }
@@ -298,31 +289,20 @@ function normalizeLocations(
   );
 }
 
-function normalizeCandidate(
-  row: Row,
-  root: string,
-  scope: Set<string>,
-  lineCounts: Map<string, number>,
-  sources?: ReadonlyMap<string, CandidateSource>,
-): Candidate {
-  const unknown = Object.keys(row)
-    .filter((key) => !fields.has(key))
-    .sort();
-  if (unknown.length)
-    throw new Error(`unsupported fields ${unknown.join(", ")}`);
+function normalizeCandidate(row: Row, context: SourceContext): Candidate {
+  checkFields(row, fields);
   if ("candidate_id" in row) textField(row, "candidate_id");
-  const locations = normalizeLocations(row, root, lineCounts, sources);
-  if (!locations.some((item) => scope.has(item.path)))
+  const locations = normalizeLocations(row, context);
+  if (!locations.some((item) => context.scope.has(item.path)))
     throw new Error("locations: expected at least one in-scope file");
   const result: Candidate = {
     cwe_ids: cweIds(row),
     locations,
-    summary: textField(row, "summary")!,
-    evidence: textField(row, "evidence")!,
+    summary: textField(row, "summary"),
+    evidence: textField(row, "evidence"),
   };
   for (const field of ["context", "instance"] as const) {
-    const value = textField(row, field, false);
-    if (value !== undefined) result[field] = value;
+    if (row[field] != null) result[field] = textField(row, field);
   }
   return result;
 }
@@ -331,16 +311,14 @@ function combine(groups: Map<string, Candidate[]>) {
   return [...groups]
     .sort(([a], [b]) => compare(a, b))
     .map(([key, group]) => {
-      const merged = (field: "summary" | "evidence" | "context") =>
-        [
-          ...new Set(
-            group
-              .map((row) => row[field])
-              .filter((value): value is string => value !== undefined),
-          ),
-        ]
-          .sort()
-          .join("\n");
+      function merged(field: "summary" | "evidence" | "context") {
+        const values = new Set<string>();
+        for (const row of group) {
+          const value = row[field];
+          if (value !== undefined) values.add(value);
+        }
+        return [...values].sort().join("\n");
+      }
       const result = {
         ...group[0]!,
         candidate_id: `candidate-${hash("sha256", key).slice(0, 16)}`,
@@ -353,28 +331,27 @@ function combine(groups: Map<string, Candidate[]>) {
     });
 }
 
-function createCandidateNormalizer(
-  repoRoot: string,
-  inventory: Uint8Array,
+function createCandidateNormalizer({
+  repoRoot,
+  inventory,
   allowMissing = false,
-  sources?: ReadonlyMap<string, CandidateSource>,
-) {
+  sources,
+}: Omit<CandidateNormalizationInput, "candidates">) {
   const root = resolvedPath(repoRoot);
   if (!stat(root).isDirectory())
     throw new Error("--repo-root: expected a directory");
   const scope = readScope(inventory, root, allowMissing, sources);
-  const lineCounts = new Map<string, number>();
+  const context: SourceContext = {
+    root,
+    sources,
+    scope,
+    lineCounts: new Map(),
+  };
   const groups = new Map<string, Candidate[]>();
   return {
     add(row: unknown) {
       if (!object(row)) throw new Error("expected a JSON object");
-      const candidate = normalizeCandidate(
-        row,
-        root,
-        scope,
-        lineCounts,
-        sources,
-      );
+      const candidate = normalizeCandidate(row, context);
       const key = stableJson({
         cwe_ids: candidate.cwe_ids,
         locations: candidate.locations,
@@ -397,12 +374,7 @@ export interface CandidateNormalizationInput {
 }
 
 export function normalizeCandidateBatch(input: CandidateNormalizationInput) {
-  const normalizer = createCandidateNormalizer(
-    input.repoRoot,
-    input.inventory,
-    input.allowMissing,
-    input.sources,
-  );
+  const normalizer = createCandidateNormalizer(input);
   for (const [index, candidate] of input.candidates.entries()) {
     try {
       normalizer.add(candidate);
@@ -468,25 +440,23 @@ export function normalizeCandidatesCommand(
       throw new Error("--repo-root: expected a directory");
     const output = resolve(values.out!, false);
     const scopePath = resolve(values["in-scope-files"]!);
-    const inputs = [
-      ...new Map(
-        values.input!.map((value) => {
-          const path = resolve(value);
-          return [pathKey(path), path];
-        }),
-      ).values(),
-    ].sort((a, b) => compare(pathKey(a), pathKey(b)));
-    if (inputs.some((path) => pathKey(path) === pathKey(output)))
+    const inputs = new Map<string, string>();
+    for (const value of values.input!) {
+      const path = resolve(value);
+      inputs.set(pathKey(path), path);
+    }
+    if (inputs.has(pathKey(output)))
       throw new Error("--out: must not also be an input");
     if (pathKey(output) === pathKey(scopePath))
       throw new Error("--out: must not replace --in-scope-files");
-    const normalizer = createCandidateNormalizer(
-      root,
-      readFile(scopePath),
-      values["allow-missing-in-scope"] ?? false,
-    );
+    const normalizer = createCandidateNormalizer({
+      repoRoot: root,
+      inventory: readFile(scopePath),
+      allowMissing: values["allow-missing-in-scope"] ?? false,
+    });
     let rowCount = 0;
-    for (const source of inputs) {
+    for (const key of [...inputs.keys()].sort()) {
+      const source = inputs.get(key)!;
       const lines = decodeUtf8(readFile(source)).split(/\r?\n/u);
       for (const [index, line] of lines.entries()) {
         if (line.trim() === "") continue;

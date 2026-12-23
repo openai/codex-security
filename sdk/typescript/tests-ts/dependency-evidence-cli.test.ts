@@ -3,7 +3,7 @@ import { expect, mock, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
 import {
   synthesisAnswer,
   checkReportSchema,
@@ -12,14 +12,13 @@ import { main, readSkillCommandOutput } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import {
   answer,
-  enabled,
   checkPackage,
   preparePackage,
   progressEvents,
   promptPacket,
 } from "./support/dependency-cli-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-import { writeJson } from "./support/json.js";
+import { writeCompactJson, writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -36,7 +35,7 @@ test.each([
 ])("names the missing option in the nested command for %s", async (command) => {
   const { stdout, runCli } = createCliTest(main);
   const argv = command.split(" ");
-  expect(await runCli(argv, dependencies({ environment: enabled }))).toBe(2);
+  expect(await runCli(argv, dependencies())).toBe(2);
   expect(JSON.parse(stdout.text())).toMatchObject({
     error: {
       code: "VALIDATION_ERROR",
@@ -59,7 +58,6 @@ test("check rejects invalid analyzer options before launching an investigation",
   let launches = 0;
   const deps = dependencies({
     currentDirectory: repo.path,
-    environment: enabled,
     onCodex() {
       launches++;
       return 1;
@@ -94,8 +92,7 @@ test("check rejects invalid analyzer options before launching an investigation",
     ],
   ] as const) {
     const { stdout, stderr, runCli } = createCliTest(main);
-    if (project)
-      await writeFile(config, JSON.stringify({ validation: project }));
+    if (project) await writeCompactJson(config, { validation: project });
     const code = await runCli(
       [
         "exploitability",
@@ -143,7 +140,7 @@ test.each([
             profile: "review",
             profiles: { review },
           };
-    await writeFile(config, JSON.stringify({ codex }));
+    await writeCompactJson(config, { codex });
     await writeFile(
       join(repo.path, "config.toml"),
       '[model_providers.gateway]\nbase_url="https://ambient.invalid/"',
@@ -165,7 +162,7 @@ test.each([
         async onCodex() {
           throw new Error("Unexpected investigator launch");
         },
-        environment: { CODEX_HOME: repo.path, ...enabled },
+        environment: { CODEX_HOME: repo.path },
       }),
     );
     expect(status, stderr.text()).toBe(2);
@@ -225,6 +222,49 @@ test.each(["stdio", "remote"])(
   },
 );
 
+test.each([
+  { program: "daybreak_blue", override: undefined },
+  { program: "standard", override: undefined },
+  { program: "daybreak_blue", override: "standard" },
+] as const)(
+  "validate forwards the selected Cyber access program %p",
+  async ({ program, override }) => {
+    await using repo = await scopedTemporaryDirectory("validation-program-");
+    preparePackage(repo.path);
+    const config = join(repo.path, "project.json");
+    await writeJson(config, { scan: { cyber_access_program: program } });
+    const { runCli, stderr, stdout } = createCliTest(main);
+    const programs = new Set<string | undefined>();
+    const status = await runCli(
+      [
+        "validate",
+        "--package",
+        "npm:sample",
+        "Supplied condition",
+        "--config",
+        config,
+        ...(override ? ["--cyber-access-program", override] : []),
+      ],
+      dependencies({
+        currentDirectory: repo.path,
+        onCodex(args, output, env, prompt) {
+          const index = args.indexOf("--cyber-access-program");
+          programs.add(
+            output?.appServer
+              ? output.appServer.cyberAccessProgram
+              : index < 0
+                ? undefined
+                : args[index + 1],
+          );
+          return answer(args, output, env, prompt);
+        },
+      }),
+    );
+    expect(status, stderr.text() + stdout.text()).toBe(0);
+    expect([...programs]).toEqual([override ?? program]);
+  },
+);
+
 test.each(["inline", "native"] as const)(
   "loads the %s profile and selects settings for each role",
   checkReviewed,
@@ -243,27 +283,24 @@ async function checkReviewed(source: "inline" | "native") {
       'model = "fixture-model"\n[model_providers.unused]\nexperimental_bearer_token = "synthetic-private-value"\n',
     );
   }
-  await writeFile(
-    config,
-    JSON.stringify({
-      codex: {
-        profile: "review",
-        ...(source === "inline" && {
-          profiles: { review: { model: "fixture-model" } },
-        }),
-        agents: {
-          max_concurrent_threads_per_session: 7,
-          default_subagent_reasoning_effort: "xhigh",
-        },
-        mcp_servers: { builds: server, unused: { command: "unselected" } },
+  await writeCompactJson(config, {
+    codex: {
+      profile: "review",
+      ...(source === "inline" && {
+        profiles: { review: { model: "fixture-model" } },
+      }),
+      agents: {
+        max_concurrent_threads_per_session: 7,
+        default_subagent_reasoning_effort: "xhigh",
       },
-      validation: {
-        evidence_sources: [
-          { server: "builds", instructions: "Look up the deployed build." },
-        ],
-      },
-    }),
-  );
+      mcp_servers: { builds: server, unused: { command: "unselected" } },
+    },
+    validation: {
+      evidence_sources: [
+        { server: "builds", instructions: "Look up the deployed build." },
+      ],
+    },
+  });
   let reviewed = false;
   const { stdout, stderr, runCli } = createCliTest(main);
   const reportPath = join(repo.path, "report.json");
@@ -302,10 +339,7 @@ async function checkReviewed(source: "inline" | "native") {
     ],
     dependencies({
       currentDirectory: repo.path,
-      environment: {
-        CODEX_HOME: home.path,
-        ...enabled,
-      },
+      environment: { CODEX_HOME: home.path },
       async onCodex(args, output, _environment, prompt) {
         expect(args.join(" ")).not.toContain("synthetic-private-value");
         expect(args).toContain(

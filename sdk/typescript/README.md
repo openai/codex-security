@@ -2,7 +2,7 @@
 
 The CLI and TypeScript SDK scan repositories, selected paths, or Git changes
 for vulnerabilities. You can validate findings, generate patches,
-verify fixes, and export results as SARIF, JSON, or CSV. The package includes
+verify fixes, and export results as SARIF, JSON, CSV, or HTML. The package includes
 the Codex runtime and security plugin.
 
 ## Install
@@ -18,6 +18,10 @@ PowerShell to verify native directory IDs across Node.js upgrades. External
 plugins keep their own requirements.
 
 ### Install the CLI
+
+This package continues to provide `cs` and `codex-security`. For releases
+published under both names, [Daybreak](docs/cli.md#daybreak-cli) is an
+optional second installation. Existing projects need no changes.
 
 ```sh
 npm install --global @openai/codex-security

@@ -7,15 +7,20 @@ import { afterEach, expect, mock, test } from "bun:test";
 import modelscan from "../../../examples/modelscan/report.json";
 import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { readLocalExternalFindings } from "../src/external-findings-local.js";
+import {
+  prepareNormalizedLocalImport,
+  readLocalExternalFindings,
+} from "../src/external-findings-local.js";
 import { rejecting } from "./support/errors.js";
 import {
   dependencies,
   FakeSignals,
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { createCliTest } from "./support/cli-run.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
 import {
   inspectorReport,
   inspectorRepositoryUrl,
@@ -81,10 +86,8 @@ async function fixture(provider = "wiz", destination = "local") {
     "tenant-example/findings",
     ...(provider === "opengrep" ? ["--source-repository-url", url] : []),
   ];
-  async function run(args: string[], exit = 0, tty = false) {
-    const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
-    expect(await runCli(args, deps), stderr.text()).toBe(exit);
-    return { stdout: stdout.text(), stderr: stderr.text() };
+  function run(args: string[], exit = 0, tty = false) {
+    return expectCliExit(exit, args, deps, { stdout: tty });
   }
   return {
     root,
@@ -121,6 +124,10 @@ test.each([
 test("ModelScan distinguishes no coverage, a clean scan and partial findings", async () => {
   const f = await fixture("modelscan");
   const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  await f.write({ summary: modelscan.summary, issues: [], errors: [] });
+  expect(await f.json(args, 2)).toMatchObject({
+    error: expect.stringContaining("total_scanned or scanned_files"),
+  });
   const summary = { ...modelscan.summary, scanned: { total_scanned: 0 } };
   await f.write({ summary, issues: [], errors: [] });
   expect(await f.json(args, 2)).toMatchObject({
@@ -377,6 +384,77 @@ test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner o
   );
 });
 
+test("the terminal groups imported packages only when their primary advisory is known", async () => {
+  const f = await fixture("trivy");
+  await f.write(trivyReport());
+  await f.json([...f.command, "--trivy-scan-root", ".", "--yes"]);
+  const id = "CVE-2099-0001";
+  const ghsa = "GHSA-2345-6789-cfgh";
+  function grype(
+    source_finding_id: string,
+    advisory_ids: string[],
+    source_data = {},
+  ) {
+    return {
+      source_finding_id,
+      evidence: {
+        title: "Synthetic dependency",
+        severity: "high" as const,
+        advisory_ids,
+        packages: [
+          { name: "example" },
+          { name: "other", fixed_versions: [" "] },
+        ],
+        source_data,
+      },
+    };
+  }
+  const match = { vulnerability: { id: ` ${id} ` } };
+  const findings = [
+    grype("omitted-primary", [ghsa], { match }),
+    grype("ambiguous", [ghsa, id]),
+    grype("conflict", [ghsa, id], { match, vulnerability: { id: ghsa } }),
+    grype("reordered", [ghsa, id.toLowerCase()], { match }),
+    grype("single-id", [id]),
+    grype("direct", [ghsa, id], { vulnerability: { id: ghsa.toUpperCase() } }),
+    grype("duplicates", [ghsa, ghsa.toUpperCase()]),
+  ];
+  const prepared = await prepareNormalizedLocalImport(
+    { findings, read: findings.length, excluded: [] },
+    { repository: f.repository, provider: "grype", sourceKey: "sample" },
+    { environment: f.deps.environment },
+  );
+  await prepared.import();
+  const { stdout } = await f.run(readback, 0, true);
+  const [grouped, other] = stdout.split("Other imported findings");
+  expect(grouped).toContain(`${id} · 3 package findings`);
+  expect(grouped).toContain(`${ghsa} · 2 package findings`);
+  expect(grouped).toContain("Source: trivy");
+  expect(grouped).toContain(
+    "Source to confirm: package-lock.json\n  Once confirmed: Generate a patch",
+  );
+  expect(grouped).toContain(
+    "Package: other\n  Next: Identify the consuming repository and build input.\n  Once confirmed: Investigate exposure",
+  );
+  expect(grouped).toContain("Finding ID: reordered");
+  expect(grouped).toContain("Finding ID: single-id");
+  expect(other).toContain("Finding ID: omitted-primary");
+  expect(other).toContain("Finding ID: ambiguous");
+  expect(other).toContain("Finding ID: conflict");
+  expect(other).not.toContain("Once confirmed:");
+  const saved = await f.json(readback);
+  expect(saved.findings).toHaveLength(findings.length + 1);
+  expect(saved.findings).toContainEqual(
+    expect.objectContaining({
+      sourceFindingId: "reordered",
+      evidence: expect.objectContaining({
+        advisory_ids: [ghsa, id.toLowerCase()],
+      }),
+      assessment: { state: "not_assessed" },
+    }),
+  );
+});
+
 test("the terminal summarizes only known package fields while machine output preserves details", async () => {
   const f = await fixture();
   const reference = "https://github.com/example/project/alerts/42";
@@ -391,6 +469,7 @@ test("the terminal summarizes only known package fields while machine output pre
   const evidence = {
     title: "Dependency\nissue",
     severity: "high",
+    advisory_ids: ["CVE-2099-0001"],
     url: reference,
     details: { kind: "sast", repository: { url }, file_url: reference },
     packages: [pkg],
@@ -451,17 +530,18 @@ test.skipIf(process.platform === "win32")(
     const replacement = join(entry, "replacement");
     await symlink(join(f.repository, "child"), link);
     await symlink(join(other, "child"), replacement);
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(["findings", "imported", `${link}${sep}..`, "--json"], {
+    const cli = await expectCliExit(
+      0,
+      ["findings", "imported", `${link}${sep}..`, "--json"],
+      {
         ...f.deps,
         readLocalExternalFindings: async (selection, settings) => {
           await rename(replacement, link);
           return readLocalExternalFindings(selection, settings);
         },
-      }),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual({
+      },
+    );
+    expect(JSON.parse(cli.stdout)).toEqual({
       repository: other,
       findings: [],
     });

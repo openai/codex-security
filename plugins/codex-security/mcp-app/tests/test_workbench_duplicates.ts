@@ -4,18 +4,17 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DatabaseSync } from "node:sqlite";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { open } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { stringifyJson } from "../src/helpers/json.ts";
 import type * as Duplicates from "../src/workbench/duplicates.ts";
 
 const { findPotentialDuplicates, storeDedupeGroups, listDedupeGroups } =
   (await importSource("src/workbench/duplicates.ts")) as typeof Duplicates;
 
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function finding(
   database: DatabaseSync,
@@ -87,6 +86,25 @@ test("local neighborhoods keep repository associations separate from finding bod
     "repositoryIds" in findPotentialDuplicates(database, anchor.findingId),
     false,
   );
+});
+
+test("lookup rejects an anchor or neighbor with a different stored finding ID", (t) => {
+  const database = open(t);
+  const first = finding(database, 1);
+  const second = finding(database, 2);
+  database
+    .prepare("UPDATE findings SET details_json = ? WHERE id = ?")
+    .run(stringifyJson(first), second.findingId);
+  // Updating the body invalidates the embedding. Restore the stale index.
+  database
+    .prepare(
+      "INSERT OR REPLACE INTO finding_embeddings (finding_id, model, vector_json) VALUES (?, 'synthetic-model', '[1,0]')",
+    )
+    .run(second.findingId);
+  for (const { findingId } of [first, second])
+    assert.deepEqual(findPotentialDuplicates(database, findingId), {
+      error: "finding_not_indexed",
+    });
 });
 
 test("cache-bound searches and group writes reject a stale or unknown member", (t) => {
@@ -278,11 +296,40 @@ test("duplicate retrieval filters before scoring and loads only the stable top 5
   });
 });
 
+test("malformed vectors fail duplicate lookup for either the anchor or a neighbor", (t) => {
+  const database = open(t);
+  const anchor = finding(database, 1);
+  const neighbor = finding(database, 2);
+  const update = database.prepare(
+    "UPDATE finding_embeddings SET vector_json = ? WHERE finding_id = ?",
+  );
+  const huge = [Number.MAX_VALUE, Number.MAX_VALUE];
+  for (const id of [anchor.findingId, neighbor.findingId]) {
+    for (const vector of [
+      null,
+      {},
+      "10",
+      [true, 0],
+      ["1", 0],
+      [null, 0],
+      huge,
+    ]) {
+      update.run(JSON.stringify(vector), id);
+      assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
+        error: "embedding_failed",
+      });
+    }
+    update.run("[1,0]", id);
+  }
+});
+
 test("cosine scoring handles large and scaled vectors without argument spreading", (t) => {
   const database = open(t);
   const vector = Array<number>(150_000).fill(0);
-  vector[0] = Number.MIN_VALUE;
+  // Its cosine with the first axis is 1 / sqrt(3), above the 0.55 threshold.
+  vector.fill(Number.MIN_VALUE, 0, 3);
   const anchor = finding(database, 1, vector);
+  vector.fill(0);
   vector[0] = Number.MAX_VALUE;
   const candidate = finding(database, 2, vector);
   assert.deepEqual(findPotentialDuplicates(database, anchor.findingId), {
@@ -295,6 +342,7 @@ test("cosine scoring includes the threshold and excludes scores below it", (t) =
   const database = open(t);
   const anchor = finding(database, 1, [7, 0]);
   const candidate = finding(database, 2, [0.55, Math.sqrt(1 - 0.55 ** 2)]);
+  finding(database, 6, [1, 0, 0]); // Different dimensions are not comparable.
   finding(database, 3, [0.54, Math.sqrt(1 - 0.54 ** 2)]);
   const strongest = finding(database, 4, [1, 0]);
   finding(database, 5, [0.549e-161, Math.sqrt(1 - 0.549 ** 2) * 1e-161]);

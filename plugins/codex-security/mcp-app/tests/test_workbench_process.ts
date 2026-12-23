@@ -1,12 +1,13 @@
+import { setEnv, saveEnvironment } from "./support/environment.ts";
 import { installedPlugin, workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { workbenchArgs } from "../src/workbench-arguments.ts";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { importSource } from "./import-module.ts";
 
 async function workbench(root = installedPlugin) {
@@ -16,19 +17,15 @@ async function workbench(root = installedPlugin) {
 }
 
 async function fixture(t: TestContext) {
-  const root = await temporaryDirectory("workbench-process-", true);
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const env = {
-    CODEX_SECURITY_STATE_DIR: process.env.CODEX_SECURITY_STATE_DIR,
-    CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH,
-    PATH: process.env.PATH,
-  };
-  t.after(() => {
-    for (const [key, value] of Object.entries(env)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
+  const root = await testDirectories(t).create("workbench-process-");
+  t.after(
+    saveEnvironment([
+      "CODEX_SECURITY_STATE_DIR",
+      "CODEX_SECURITY_SCAN_ROOT",
+      "CODEX_MCP_NODE_PATH",
+      "PATH",
+    ]),
+  );
   process.env.CODEX_SECURITY_STATE_DIR = path.join(root, "state");
   return root;
 }
@@ -78,8 +75,7 @@ await test("workbench helpers use the active runtime with an empty PATH", async 
   const { runWorkbench: execute } = await fixtureWorkbench(root);
   process.env.PATH = "";
   for (const configured of [undefined, "", path.join(root, "selected node")]) {
-    if (configured === undefined) delete process.env.CODEX_MCP_NODE_PATH;
-    else process.env.CODEX_MCP_NODE_PATH = configured;
+    setEnv("CODEX_MCP_NODE_PATH", configured);
     const result = await execute(["database-info"]);
     assert.equal(result.node, process.execPath);
     assert.equal(result.configured, configured || process.execPath);
@@ -275,13 +271,11 @@ await test(
     const result = await execute(["database-info"]);
     assert.equal(result.stateDirectory, path.join(root, "other", "state"));
     assert.equal(result.configuredState, root + "/linked/../state");
+    process.env.CODEX_SECURITY_SCAN_ROOT = "linked/../artifacts";
     const { scanRoot } = await importSource("src/workbench-client.ts", {
       define: {
         __dirname: JSON.stringify(path.join(root, "mcp")),
         "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root),
-        "process.env.CODEX_SECURITY_SCAN_ROOT": JSON.stringify(
-          "linked/../artifacts",
-        ),
       },
     });
     assert.equal(await scanRoot(), path.join(root, "other", "artifacts"));

@@ -17,11 +17,14 @@ export {
   scanRestorationIdentity,
 } from "./src/scan-read-root.js";
 export { exportScanArtifact } from "./src/artifact-export.js";
+export { sourceReferenceWarnings } from "./src/finding-source.js";
+export { chainReferences } from "./src/lead-citations.js";
 export { projectSavedModel } from "./src/scan-finalization.js";
 export { readRolloutUsage } from "./src/workbench/rollout-usage.js";
 export { preserveProfilePaths } from "./src/helpers/helper-files.js";
 export { rolloutLines } from "./src/workbench/rollout-files.js";
 export { timestamp as usageTimestamp } from "./src/workbench/usage-values.js";
+export { chainMarkdown } from "./src/report-leads.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,
@@ -53,6 +56,7 @@ import { parseArgs } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { resolveSecurityMdCommand } from "./src/helpers/resolve-security-md";
 import { decodePosixBytes } from "./src/helpers/posix-path";
+export { decodePosixBytes };
 import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
@@ -77,14 +81,11 @@ const entryPath = import.meta.url.startsWith("file:")
   ? fileURLToPath(import.meta.url)
   : import.meta.url;
 lazyCommands.set("snapshot-sqlite", async (args) => {
-  const { snapshotSqlite } = await import("./src/helpers/snapshot-sqlite");
   if (args.length !== 2) {
     console.error("Usage: snapshot-sqlite <source> <destination>");
-    console.error(
-      "On Node.js 22.13, use a new destination file for each snapshot, even if the previous snapshot is closed.",
-    );
     return args.includes("--help") ? 0 : 2;
   }
+  const { snapshotSqlite } = await import("./src/helpers/snapshot-sqlite");
   await snapshotSqlite(args[0], args[1]);
   return 0;
 });
@@ -206,7 +207,7 @@ async function runHelper(): Promise<void> {
       inventoryCommand(command, args),
     );
   } else if (command === "resolve-security-md") {
-    process.exitCode = resolveSecurityMdCommand(args, posixHome);
+    process.exitCode = await resolveSecurityMdCommand(args, posixHome);
   } else if (command === "normalize-candidates") {
     process.exitCode = normalizeCandidatesCommand(args, posixHome);
   } else if (command === "validate-patch-risk-assessment") {

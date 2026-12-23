@@ -1,19 +1,18 @@
-export { usesDeepPresentation } from "./contract-values";
-import { explicitCandidateId } from "./contract-values";
-import {
-  codeCatalogs,
-  evidenceRefs,
-  mergeCauses,
-  nonblank,
-} from "./finding-evidence";
-import type { Finding } from "./models";
+import { explicitCandidateId, hasRequiredFindingText } from "./contract-values";
+import { mergeCauses, nonblank } from "./finding-evidence";
+import type { Finding, FindingLocation } from "./models";
 import { asRecord, isRecord, stringValues } from "./record";
+import {
+  appendEvidence,
+  appendValidation,
+  assessmentLines,
+  evidenceCatalog,
+} from "./report-evidence";
 import { attackChains } from "./report-leads";
 import {
   blockText,
   bulletSection,
   cell,
-  codeFence,
   escapeMarker,
   heading,
   normalized,
@@ -23,8 +22,25 @@ import {
   text,
 } from "./report-format";
 
+// Scoped scans share a coverage mode. Deep Scan records worker provenance
+// or legacy child metadata. Standard scans also keep provenance.candidateId.
+export function usesDeepPresentation(
+  mode: string,
+  findings: readonly Finding[],
+) {
+  return (
+    mode === "deep_repository" ||
+    (mode === "scoped_path" &&
+      findings.some(
+        (f) =>
+          hasRequiredFindingText(f.extensions?.candidateId) ||
+          hasRequiredFindingText(f.extensions?.reportId) ||
+          sourceWorker(f) !== undefined,
+      ))
+  );
+}
+
 type Fields = Record<string, unknown>;
-type Evidence = Fields & { code: string };
 
 export function writeupReportPath(finding: Finding) {
   if (finding.writeup == null) return;
@@ -50,10 +66,7 @@ function reportId(f: Finding) {
   );
 }
 
-function candidateKey({ finding, id }: Report) {
-  const candidate = explicitCandidateId(finding);
-  if (candidate === undefined) return JSON.stringify(id);
-  const { provenance } = finding;
+function sourceWorker({ provenance }: Finding) {
   const ids = provenance?.sourceFindingIds;
   const sources =
     Array.isArray(ids) && ids.length ? ids : provenance?.sourceFindings;
@@ -64,10 +77,16 @@ function candidateKey({ finding, id }: Report) {
       ? /^([^\n]+):[0-9]+$/u.exec(source)?.[1]
       : undefined;
   const owner = provenance?.workerId;
-  return JSON.stringify([
-    worker ?? (typeof owner === "string" && owner.trim() ? owner : null),
-    candidate,
-  ]);
+  return (
+    worker ?? (typeof owner === "string" && owner.trim() ? owner : undefined)
+  );
+}
+
+function candidateKey({ finding, number }: Report) {
+  const candidate = explicitCandidateId(finding);
+  // Report labels can repeat across unrelated findings.
+  if (candidate === undefined) return number;
+  return JSON.stringify([sourceWorker(finding), candidate]);
 }
 
 function titleParts(f: Finding, id: string) {
@@ -140,78 +159,18 @@ export function deepFindingRows(findings: Finding[]) {
   return Array.from(Map.groupBy(rows, candidateKey).values(), groupRow);
 }
 
-function* evidence(section: Fields) {
-  for (const rows of codeCatalogs(section)) {
-    for (const row of rows)
-      if (isRecord(row) && nonblank(row.code)) yield row as Evidence;
-  }
-}
-
-function evidenceCatalog(f: Finding) {
-  const catalog = new Map<string, Evidence>();
-  for (const item of evidence(f))
-    if (typeof item.id === "string" && !catalog.has(item.id))
-      catalog.set(item.id, item);
-  return (...sections: Fields[]) => {
-    const rows = new Map<string, Evidence>();
-    function add(item: Evidence | undefined) {
-      if (!item) return;
-      const key = JSON.stringify([String(item.id ?? ""), item.code]);
-      if (!rows.has(key)) rows.set(key, item);
-    }
-    for (const section of sections) {
-      for (const ref of evidenceRefs(section)) add(catalog.get(ref));
-      for (const item of evidence(section)) add(item);
-    }
-    return [...rows.values()];
-  };
-}
-
-function integer(value: unknown): value is number | bigint {
-  return typeof value === "bigint" || Number.isSafeInteger(value);
-}
-
-function coordinates(item: Evidence) {
-  if (typeof item.location === "string") return normalized(item.location);
-  const nested = asRecord(item.location);
-  const { path, startLine: start, endLine: end } = nested?.path ? nested : item;
-  if (typeof path !== "string" || !path) return "";
-  const name = pathLabel(path);
-  if (!integer(start) || start < 1) return name;
-  return `${name}:${start}` + (integer(end) && end > start ? `-${end}` : "");
-}
-
-function appendEvidence(lines: string[], rows: Evidence[]) {
-  for (const [i, item] of rows.entries()) {
-    let label = "**" + text(item.label, `Code evidence ${i + 1}`) + "**";
-    const location = coordinates(item);
-    if (location) {
-      const marker = codeFence(location, 1);
-      const space =
-        location.startsWith("`") || location.endsWith("`") ? " " : "";
-      label += " — " + marker + space + location + space + marker;
-    }
-    lines.push("", label);
-    const explanation = blockText(item.explanation);
-    if (explanation) lines.push("", explanation);
-    const language =
-      typeof item.language === "string" &&
-      /^[A-Za-z0-9_+.-]*$/u.test(item.language)
-        ? item.language
-        : "";
-    const fence = codeFence(item.code);
-    lines.push("", fence + language, item.code, fence);
-  }
+export function locationLabel(
+  { path, startLine, endLine = startLine }: FindingLocation,
+  formatPath = pathLabel,
+) {
+  return (
+    `${formatPath(path)}:${startLine}` +
+    (startLine === endLine ? "" : `-${endLine}`)
+  );
 }
 
 function locations(f: Finding) {
-  return f.locations
-    .map(
-      ({ path, startLine, endLine = startLine }) =>
-        `${pathText(path)}:${startLine}` +
-        (startLine === endLine ? "" : `-${endLine}`),
-    )
-    .join(", ");
+  return f.locations.map((row) => locationLabel(row, pathText)).join(", ");
 }
 
 function appendRemediation(lines: string[], f: Finding) {
@@ -256,13 +215,6 @@ function asSection(value: unknown): Fields {
     : (asRecord(value) ?? {});
 }
 
-function labeled(items: Fields, fields: string[]) {
-  return fields.flatMap((label) => {
-    const value = text(items[label.toLowerCase()]);
-    return value ? [`- **${label}:** ${value}`] : [];
-  });
-}
-
 export function findingSection(
   number: number,
   f: Finding,
@@ -282,7 +234,7 @@ export function findingSection(
     `| Confidence rationale | ${cell(confidence.rationale)} |`,
     `| Category | ${cell(taxonomy.category)} |`,
     `| CWE | ${cell(taxonomy.cwe.join(", "))} |`,
-    ...attackChains(f).map(
+    ...attackChains([f]).map(
       ({ cves }) =>
         `| Linked CVEs | ${cves || "None"} · [How they link](#attack-chains) |`,
     ),
@@ -335,31 +287,8 @@ export function findingSection(
     appendEvidence(lines, controls);
   }
   const validation = asRecord(f.validation) ?? {};
-  const outcomes = labeled(validation, ["Status", "Disposition", "Result"]);
-  section(
-    "Validation",
-    blockText(
-      validation.summary,
-      outcomes.length
-        ? "Validation outcomes are recorded below."
-        : confidence.rationale +
-            " Validation details were not recorded separately.",
-    ),
-  );
-  if (validation.method)
-    lines.push(
-      "",
-      "Validation method: " + text(validation.method, "not recorded"),
-    );
-  if (outcomes.length) lines.push("", ...outcomes);
-  appendEvidence(lines, citations(validation));
-  bullets("Assertions", strings(validation.assertions));
-  bullets("Evidence", strings(validation.evidence));
-  bullets(
-    "Counterevidence and remaining uncertainty",
-    strings(validation.counterEvidence),
-  );
-  bullets("Limitations", strings(validation.limitations));
+  lines.push("", "#### Validation");
+  appendValidation(lines, validation, citations, confidence);
 
   const attack = asRecord(f.attackPath) ?? {};
   const flows = [attack.dataFlow, attack.dataflow, attack.data_flow].map(
@@ -424,13 +353,8 @@ export function findingSection(
     ),
   );
   for (const label of ["Impact", "Likelihood"]) {
-    const value = attack[label.toLowerCase()];
-    if (isRecord(value)) {
-      const details = labeled(value, ["Level", "Rationale", "Why"]);
-      if (details.length) lines.push("", `${label} assessment:`, ...details);
-    } else if (nonblank(value)) {
-      lines.push("", `**${label} assessment:** ${text(value)}`);
-    }
+    const details = assessmentLines(label, attack[label.toLowerCase()]);
+    if (details.length) lines.push("", ...details);
   }
   appendRemediation(lines, f);
   return lines;

@@ -64,6 +64,10 @@ updates:
         patterns: [pnpm/action-setup]
       install-action:
         patterns: [taiki-e/install-action]
+      upload-sarif:
+        patterns: [github/codeql-action/upload-sarif]
+      configure-aws-credentials:
+        patterns: [aws-actions/configure-aws-credentials]
     commit-message:
       prefix: ci
 

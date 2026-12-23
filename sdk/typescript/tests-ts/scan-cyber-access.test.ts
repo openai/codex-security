@@ -186,6 +186,20 @@ test("native catalog routing follows the scan's selected identity", async () => 
   );
 });
 
+test("stored login keeps private endpoints off catalog probe arguments", async () => {
+  using spawn = spyOn(await import("node:child_process"), "spawn");
+  const route = { openai_base_url: endpoint + "/v1?token=synthetic-secret" };
+  const options = { ...stored, onWarning: mock() };
+  expect(
+    await select("gpt-test", { ...route, model_catalog_json: null }, options),
+  ).toBe("standard");
+  expect(options.onWarning).toHaveBeenCalledTimes(1);
+  expect(await select("gpt-test", route, options)).toBe("daybreak_blue");
+  const args = JSON.stringify(spawn.mock.calls.map((call) => call[1]));
+  expect(args).toContain("app-server");
+  expect(args).not.toContain("synthetic-secret");
+});
+
 test.each([false, true])(
   "keeps the project catalog private (inherited: %p)",
   async (inherited) => {
@@ -481,16 +495,24 @@ test.each(["standard", "daybreak_blue"] as const)(
 );
 
 test("explicit opt-outs request Standard even for a Red-only model", async () => {
-  for (const config of [
-    { daybreak: false },
-    { "features.cli_daybreak": false },
+  const flag = { "features.cli_daybreak": false };
+  for (const spelling of [
+    flag,
     { "features.cli_daybreak ": false },
     { features: { "cli_daybreak ": false } },
     { " features": { cli_daybreak: false } },
-    scanPreflightCodexConfig({ "features.cli_daybreak": false }),
   ] as JsonObject[]) {
-    for (const credentials of [stored, {}])
-      expect(await select("red", config, credentials)).toBe("standard");
+    expect(resolveCodexProfile(spelling)).toEqual({
+      features: { cli_daybreak: false },
+    });
+  }
+  for (const credentials of [stored, {}]) {
+    expect(await select("red", { daybreak: false }, credentials)).toBe(
+      "standard",
+    );
+    expect(
+      await select("red", scanPreflightCodexConfig(flag), credentials),
+    ).toBe("standard");
   }
   await expect(
     select("red", {

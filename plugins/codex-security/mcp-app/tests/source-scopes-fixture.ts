@@ -25,7 +25,7 @@ import {
   type WorkbenchFields,
 } from "../src/workbench-arguments.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import {
   applyMigrations,
@@ -398,7 +398,14 @@ test("avoids working-tree filters when registering a committed-ref scan", () => 
   );
   assert.equal(existsSync(marker), false);
   assert.deepEqual(records(record), []);
-  assert.deepEqual(JSON.parse(record.recipe!), recipe);
+  assert.deepEqual(JSON.parse(record.recipe!), {
+    ...recipe,
+    _codexSecurityHostedScanId: null,
+  });
+  assert.deepEqual(
+    command("get-scan-recipe", { scanId: record.id }).recipe,
+    recipe,
+  );
 });
 
 test("omits source authority when replacement refs changed the scanned tree", () => {

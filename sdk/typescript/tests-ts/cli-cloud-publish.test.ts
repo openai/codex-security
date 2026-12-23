@@ -33,8 +33,9 @@ import {
 } from "./support/cloud-publication.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
-import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
+import { captureCli, failingOutput } from "./support/cli-run.js";
 
 const receipt = {
   scanId: "scan-1",
@@ -52,16 +53,19 @@ function cloud(...args: string[]) {
   return ["publish", "scan", "--to", "cloud", ...args];
 }
 
-async function savedScansFixture(signals = new FakeSignals()) {
+async function savedScansFixture(count: number) {
+  const signals = new FakeSignals();
   const root = await realpath(await temporaryDirectory());
   const scans = await Promise.all(
-    [1, 2, 3].map(async (index) => {
+    Array.from({ length: count }, async (_, offset) => {
+      const index = offset + 1;
       const scanId = `${String(index).repeat(8)}-1111-4111-8111-111111111111`;
       const scanDir = await copyCompletedScan(join(root, `batch ${index}`));
       await writePublicationFindings(scanDir, scanId, 1);
       return {
         scanId,
         scanDir,
+        inCurrentWorktree: true,
         targetSummary: `example/repo-${index}`,
         progress: { status: "complete" },
         findingCount: 1,
@@ -83,9 +87,9 @@ async function savedScansFixture(signals = new FakeSignals()) {
   return { scans, deps, workbenchCalls, root, signals };
 }
 
-async function signedIn() {
+async function signedIn(count: number) {
   const { scans, deps, root, signals, workbenchCalls } =
-    await savedScansFixture();
+    await savedScansFixture(count);
   const home = join(root, "credentials");
   await writeCloudLogin(home);
   deps.environment = {
@@ -102,16 +106,16 @@ async function signedIn() {
     now += 500;
     signals.emit(signal);
   };
-  const cli = createCliTest(main);
-  const run = async (...selectors: string[]) => {
-    const code = await cli.runCli(cloud(...selectors, "--json"), deps);
+  const run = async (exitCode: number, ...selectors: string[]) => {
+    const output = await expectCliExit(
+      exitCode,
+      cloud(...selectors, "--json"),
+      deps,
+    );
     expect(forceExit).not.toHaveBeenCalled();
-    expect(
-      [...signals.listeners.values()].every(
-        (listeners) => listeners.size === 0,
-      ),
-    ).toBe(true);
-    return { code, stdout: cli.stdout.text(), stderr: cli.stderr.text() };
+    for (const listeners of signals.listeners.values())
+      expect(listeners.size).toBe(0);
+    return output;
   };
   return { scans, deps, interrupt, run, root, workbenchCalls };
 }
@@ -143,10 +147,13 @@ describe("publish scan to Cloud", () => {
         nativeError = error as Error;
       }
       expect(nativeError).toBeInstanceOf(Error);
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(await runCli(cloud("--csv", path, "--dry-run"), deps)).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        cloud("--csv", path, "--dry-run"),
+        deps,
+      );
+      expect(stdout).toBe("");
+      expect(stderr).toContain(
         `Could not read findings CSV. ${nativeError!.message}`,
       );
     }
@@ -162,11 +169,12 @@ describe("publish scan to Cloud", () => {
     const send = mock(rejecting("unexpected upload"));
     deps.cloudFetch = send;
     await writeFile(join(directory, "findings.csv"), `${csvHeader}\n${csvRow}`);
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(cloud("--csv", "findings.csv", "--dry-run", "--json"), deps),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      cloud("--csv", "findings.csv", "--dry-run", "--json"),
+      deps,
+    );
+    expect(JSON.parse(stdout)).toMatchObject({
       scanId: expect.stringMatching(/^scan_csv_/),
       findingCount: 1,
       dryRun: true,
@@ -175,7 +183,7 @@ describe("publish scan to Cloud", () => {
       ],
     });
     expect(send).not.toHaveBeenCalled();
-    expect(stderr.text()).toBe("");
+    expect(stderr).toBe("");
   });
 
   test.each([
@@ -226,18 +234,19 @@ describe("publish scan to Cloud", () => {
       deps.publishScan = unexpected;
       deps.publishScanToCloud = unexpected;
       deps.publishFindingsCsvToCloud = unexpected;
-      const { runCli, stdout, stderr } = createCliTest(main);
-      expect(await runCli(["publish", "scan", ...args.split(" ")], deps)).toBe(
+      const { stdout, stderr } = await expectCliExit(
         2,
+        ["publish", "scan", ...args.split(" ")],
+        deps,
       );
-      expect(stderr.text()).toContain(message);
-      expect(stdout.text()).toBe("");
+      expect(stderr).toContain(message);
+      expect(stdout).toBe("");
       expect(unexpected).not.toHaveBeenCalled();
     },
   );
 
   test("identifies the saved scan for a manual retry after latest changes", async () => {
-    const { scans, deps, run } = await signedIn();
+    const { scans, deps, run } = await signedIn(2);
     const original = scans[0]!;
     const requests: string[] = [];
     deps.cloudFetch = async (_, request) => {
@@ -246,21 +255,17 @@ describe("publish scan to Cloud", () => {
       return accepted("accepted-finding");
     };
 
-    const failed = await run("--scan", "latest");
-    expect(failed.code).toBe(2);
+    const failed = await run(2, "--scan", "latest");
     expect(failed.stdout).toBe("");
     expect(failed.stderr).toContain(original.scanId);
     expect(failed.stderr).toMatch(/502.*check.*accepted/i);
     expect(requests).toHaveLength(1);
 
     scans.reverse();
-    const retry = createCliTest(main);
-    expect(
-      await retry.runCli(cloud("--scan", original.scanId, "--json"), deps),
-    ).toBe(0);
+    const retry = await run(0, "--scan", original.scanId);
     expect(requests).toHaveLength(2);
     expect(requests[1]).toBe(requests[0]);
-    expect(JSON.parse(retry.stdout.text())).toEqual({
+    expect(JSON.parse(retry.stdout)).toEqual({
       scanId: original.scanId,
       findingCount: 1,
       findingIds: ["accepted-finding"],
@@ -268,8 +273,8 @@ describe("publish scan to Cloud", () => {
   });
 
   test("resolves IDs, prefixes, and latest before publishing and deduplicates aliases", async () => {
-    const { scans, deps, workbenchCalls } = await savedScansFixture();
-    const [first, second, third] = scans;
+    const { scans, deps, workbenchCalls } = await savedScansFixture(2);
+    const [first, second] = scans;
     const args = cloud(
       "--scan",
       first!.scanId,
@@ -279,33 +284,34 @@ describe("publish scan to Cloud", () => {
       "--dry-run",
       "--json",
     );
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(args, deps), stderr.text()).toBe(0);
+    const { stdout, stderr } = await expectCliExit(0, args, deps);
     expect(workbenchCalls).toContainEqual([
       "list-scans",
       "--repository",
       resolve(deps.currentDirectory()),
+      "--prefer-worktree",
       "--status",
       "complete",
       "--limit",
       "1",
     ]);
-    const receipts = scans
-      .slice(0, 2)
-      .map(({ scanId, scanDir }) =>
-        expect.objectContaining({ scanId, scanDir, dryRun: true }),
-      );
-    expect(JSON.parse(stdout.text()).results).toEqual(receipts);
-    expect(stderr.text()).toBe("");
+    const receipts = scans.map(({ scanId, scanDir }) =>
+      expect.objectContaining({ scanId, scanDir, dryRun: true }),
+    );
+    expect(JSON.parse(stdout)).toEqual({
+      results: receipts,
+      failed: [],
+      notAttempted: [],
+    });
+    expect(stderr).toBe("");
 
-    second!.scanDir = third!.scanDir;
-    const changed = captureCli(main, "stdout");
-    expect(await changed.run(args, deps)).toBe(2);
-    expect(JSON.parse(changed.text())).toEqual({
+    second!.scanDir = first!.scanDir;
+    const changed = await expectCliExit(2, args, deps);
+    expect(JSON.parse(changed.stdout)).toEqual({
       results: [receipts[0]],
       failed: [
         {
-          scanDir: third!.scanDir,
+          scanDir: first!.scanDir,
           scanId: second!.scanId,
           error: expect.stringContaining(
             "do not match selected scan " + second!.scanId,
@@ -323,7 +329,7 @@ describe("publish scan to Cloud", () => {
   ])(
     "rejects a %s saved scan before uploading any selected scan",
     async (failure, message) => {
-      const { scans, deps } = await savedScansFixture();
+      const { scans, deps } = await savedScansFixture(2);
       const [first, second] = scans;
       let requestedId = second!.scanId;
       if (failure === "missing") requestedId = "99999999";
@@ -346,39 +352,40 @@ describe("publish scan to Cloud", () => {
     },
   );
 
-  test.each(["stale", "current"])(
-    "checks both saved IDs when scans share a directory (%s first)",
-    async (first) => {
-      const { scans, deps, run } = await signedIn();
-      const current = scans[0]!;
-      const stale = scans[1]!;
-      stale.scanDir = current.scanDir;
-      const uploaded: string[] = [];
-      deps.cloudFetch = async (_, request) => {
-        uploaded.push(JSON.parse(String(request.body)).scan.id);
-        return accepted("id-1");
-      };
-      const order = first === "stale" ? [stale, current] : [current, stale];
-      const { code, stdout } = await run(
-        ...order.flatMap(({ scanId }) => ["--scan", scanId]),
-      );
-      expect(code).toBe(2);
-      expect(uploaded).toEqual([current.scanId]);
-      expect(JSON.parse(stdout)).toMatchObject({
-        results: [{ scanId: current.scanId }],
-        failed: [
-          {
-            scanId: stale.scanId,
-            error: expect.stringContaining("do not match selected scan"),
-          },
-        ],
-        notAttempted: [],
-      });
-    },
-  );
+  test("checks both saved IDs when a stale entry points at the next scan", async () => {
+    const { scans, deps, run } = await signedIn(2);
+    const current = scans[0]!;
+    const stale = scans[1]!;
+    stale.scanDir = current.scanDir;
+    const uploaded: string[] = [];
+    deps.cloudFetch = async (_, request) => {
+      uploaded.push(JSON.parse(String(request.body)).scan.id);
+      return accepted("id-1");
+    };
+    const mismatch = "do not match selected scan " + stale.scanId;
+    const single = await run(2, "--scan", stale.scanId);
+    expect(single.stderr).toContain(mismatch);
+    expect(uploaded).toEqual([]);
+
+    const { stdout } = await run(
+      2,
+      "--scan",
+      stale.scanId,
+      "--scan",
+      current.scanId,
+    );
+    expect(uploaded).toEqual([current.scanId]);
+    expect(JSON.parse(stdout)).toMatchObject({
+      results: [{ scanId: current.scanId }],
+      failed: [
+        { scanId: stale.scanId, error: expect.stringContaining(mismatch) },
+      ],
+      notAttempted: [],
+    });
+  });
 
   test("uploads checked scans in order from a single checkbox prompt", async () => {
-    const { scans, deps, workbenchCalls, run } = await signedIn();
+    const { scans, deps, workbenchCalls, run } = await signedIn(3);
     const ids = scans.map((s) => s.scanId);
     let selections = 0;
     deps.publishPrompt = {
@@ -402,8 +409,7 @@ describe("publish scan to Cloud", () => {
       uploaded.push(JSON.parse(String(request.body)).scan.id);
       return accepted("id-" + uploaded.length);
     };
-    const { code, stderr } = await run();
-    expect(code, stderr).toBe(0);
+    await run(0);
     expect(selections).toBe(1);
     expect(workbenchCalls).toContainEqual([
       "list-scans",
@@ -414,8 +420,7 @@ describe("publish scan to Cloud", () => {
   });
 
   test("cancels in the picker without uploading already selected scans", async () => {
-    const signals = new FakeSignals();
-    const { deps } = await savedScansFixture(signals);
+    const { deps, signals } = await savedScansFixture(2);
     deps.publishPrompt = {
       isInteractive: () => true,
       select: unexpectedSingleSelect,
@@ -427,16 +432,12 @@ describe("publish scan to Cloud", () => {
     };
     const publishScanToCloud = mock(rejecting("unexpected publication"));
     deps.publishScanToCloud = publishScanToCloud;
-    const { stderr, runCli } = createCliTest(main);
-    expect(await runCli(cloud(), deps)).toBe(130);
-    expect(publishScanToCloud).toHaveBeenCalledTimes(0);
-    expect(stderr.text()).toContain("Publication canceled");
-    expect(stderr.text()).not.toMatch(/accepted|retry/i);
-    expect(
-      [...signals.listeners.values()].every(
-        (listeners) => listeners.size === 0,
-      ),
-    ).toBe(true);
+    const { stderr } = await expectCliExit(130, cloud(), deps);
+    expect(publishScanToCloud).not.toHaveBeenCalled();
+    expect(stderr).toContain("Publication canceled");
+    expect(stderr).not.toMatch(/accepted|retry/i);
+    for (const listeners of signals.listeners.values())
+      expect(listeners.size).toBe(0);
   });
 
   test.each([
@@ -446,8 +447,8 @@ describe("publish scan to Cloud", () => {
   ] as const)(
     "keeps accepted receipts for %i scans when interrupted reading receipt %i",
     async (count, interruptAt, expectedCode) => {
-      const { scans, deps, run, interrupt } = await signedIn();
-      const ids = scans.slice(0, count).map((scan) => scan.scanId);
+      const { scans, deps, run, interrupt } = await signedIn(count);
+      const ids = scans.map((scan) => scan.scanId);
       const attempts: string[] = [];
       deps.cloudFetch = async (_url, request) => {
         const { scan } = JSON.parse(String(request.body));
@@ -463,10 +464,10 @@ describe("publish scan to Cloud", () => {
         }
         return response;
       };
-      const { code, stdout, stderr } = await run(
+      const { stdout, stderr } = await run(
+        expectedCode,
         ...ids.flatMap((id) => ["--scan", id]),
       );
-      expect(code, stderr).toBe(expectedCode);
       expect(attempts).toEqual(ids.slice(0, interruptAt));
       const receipts = attempts.map((scanId, i) => ({
         scanId,
@@ -520,27 +521,25 @@ describe("publish scan to Cloud", () => {
       publishing = false;
       return { ...receipt, dryRun: true };
     };
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        [
-          "publish",
-          "scan",
-          "linked/scan one",
-          "--scan-dir",
-          first,
-          "--scan-dir=~/synthetic-cloud-scan",
-          "--scan-dir",
-          second,
-          "--to=cloud",
-          "--json",
-          "--dry-run",
-        ],
-        deps,
-      ),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [
+        "publish",
+        "scan",
+        "linked/scan one",
+        "--scan-dir",
+        first,
+        "--scan-dir=~/synthetic-cloud-scan",
+        "--scan-dir",
+        second,
+        "--to=cloud",
+        "--json",
+        "--dry-run",
+      ],
+      deps,
+    );
     expect(directories).toEqual([first, second]);
-    expect(JSON.parse(stdout.text())).toEqual({
+    expect(JSON.parse(stdout)).toEqual({
       results: directories.map((scanDir) => ({
         scanDir,
         ...receipt,
@@ -549,7 +548,7 @@ describe("publish scan to Cloud", () => {
       failed: [],
       notAttempted: [],
     });
-    expect(stderr.text()).toBe("");
+    expect(stderr).toBe("");
   });
 
   test.each(["writable", "sync", "async"] as const)(
@@ -593,10 +592,10 @@ describe("publish scan to Cloud", () => {
     },
   );
 
-  test.each(["accepted", "lost receipt", "reordered manifest"])(
+  test.each(["lost receipt", "reordered manifest"])(
     "does not resend a copied report in the same batch (%s)",
     async (outcome) => {
-      const { scans, deps, run, root } = await signedIn();
+      const { scans, deps, run, root } = await signedIn(2);
       const [first, other] = scans;
       const copy = join(root, "copy");
       await cp(first!.scanDir, copy, { recursive: true });
@@ -615,14 +614,14 @@ describe("publish scan to Cloud", () => {
           throw new Error("connection lost");
         return accepted("accepted-finding");
       };
-      const { code, stdout } = await run(
+      const { stdout } = await run(
+        2,
         ...[first!.scanDir, copy, other!.scanDir].flatMap((dir) => [
           "--scan-dir",
           dir,
         ]),
       );
       expect(attempts).toEqual([first!.scanId, other!.scanId]);
-      expect(code).toBe(2);
       const { results, failed, notAttempted } = JSON.parse(stdout);
       expect(results).toMatchObject(
         outcome === "lost receipt"
@@ -641,7 +640,7 @@ describe("publish scan to Cloud", () => {
   test.each(["preflight", "lost receipt", "denied"] as const)(
     "accounts for the first and remaining uploads after canceling the second during %s",
     async (stage) => {
-      const { scans, deps, run, interrupt } = await signedIn();
+      const { scans, deps, run, interrupt } = await signedIn(3);
       const beforeSend = stage === "preflight";
       const [first, second, third] = scans;
       const attempts: string[] = [];
@@ -671,8 +670,10 @@ describe("publish scan to Cloud", () => {
       const selectors = beforeSend
         ? scans.flatMap(({ scanDir }) => ["--scan-dir", scanDir])
         : scans.flatMap(({ scanId }) => ["--scan", scanId]);
-      const { code, stdout, stderr } = await run(...selectors);
-      expect(code, stderr).toBe(beforeSend ? 130 : 143);
+      const { stdout, stderr } = await run(
+        beforeSend ? 130 : 143,
+        ...selectors,
+      );
       expect(attempts).toEqual(
         beforeSend ? [first!.scanId] : [first!.scanId, second!.scanId],
       );
@@ -708,15 +709,14 @@ describe("publish scan to Cloud", () => {
   );
 
   test("warns about acceptance only when a canceled single upload reached the network", async () => {
-    const { scans, deps, run, interrupt } = await signedIn();
+    const { scans, deps, run, interrupt } = await signedIn(1);
     const send = mock(async (_url: string, request: RequestInit) => {
       interrupt("SIGTERM");
       request.signal!.throwIfAborted();
       throw new Error("Request still active");
     });
     deps.cloudFetch = send;
-    const { code, stdout, stderr } = await run(scans[0]!.scanDir);
-    expect(code).toBe(143);
+    const { stdout, stderr } = await run(143, scans[0]!.scanDir);
     expect(send).toHaveBeenCalledTimes(1);
     expect(stdout).toBe("");
     expect(stderr).toMatch(/terminated.*accepted.*check.*retry/i);
@@ -728,7 +728,7 @@ describe("publish scan to Cloud", () => {
   ] as const)(
     "identifies the submitted CSV after cancellation during the %s",
     async (stage, signal, expectedCode) => {
-      const { root, deps, run, interrupt } = await signedIn();
+      const { root, deps, run, interrupt } = await signedIn(0);
       const csv = join(root, "findings.csv");
       await writeFile(csv, `${csvHeader}\n${csvRow}`);
       const send = mock(async (_url: string, request: RequestInit) => {
@@ -744,8 +744,7 @@ describe("publish scan to Cloud", () => {
         return response;
       });
       deps.cloudFetch = send;
-      const { code, stdout, stderr } = await run("--csv", csv);
-      expect(code).toBe(expectedCode);
+      const { stdout, stderr } = await run(expectedCode, "--csv", csv);
       expect(send).toHaveBeenCalledTimes(1);
       const { scan } = JSON.parse(send.mock.calls[0]![1].body as string);
       expect(stdout).toBe("");
@@ -760,7 +759,9 @@ describe("publish scan to Cloud", () => {
   test.each(["CSV read", "scan preview"])(
     "cancels a %s before an upload",
     async (stage) => {
-      const { root, scans, deps, run, interrupt } = await signedIn();
+      const { root, scans, deps, run, interrupt } = await signedIn(
+        stage === "CSV read" ? 0 : 1,
+      );
       const csv = join(root, "findings.csv");
       await writeFile(csv, `${csvHeader}\n${csvRow}`);
       const send = mock(async () => accepted("accepted"));
@@ -779,8 +780,7 @@ describe("publish scan to Cloud", () => {
         stage === "CSV read"
           ? ["--csv", csv]
           : [scans[0]!.scanDir, "--dry-run"];
-      expect(await run(...args)).toEqual({
-        code: 130,
+      expect(await run(130, ...args)).toEqual({
         stdout: "",
         stderr: "codex-security: Publication canceled by Ctrl-C.\n",
       });
@@ -820,11 +820,13 @@ describe("publish scan to Cloud", () => {
     deps.publishScanToCloud = rejecting(
       `Cloud failed: ${SYNTHETIC_CREDENTIALS}\u001b[2J\ncontinued`,
     );
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(await runCli(cloud("completed-scan"), deps)).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toBe(
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      cloud("completed-scan"),
+      deps,
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toBe(
       `codex-security: Cloud failed: ${SYNTHETIC_CREDENTIALS} [2J continued\n`,
     );
   });

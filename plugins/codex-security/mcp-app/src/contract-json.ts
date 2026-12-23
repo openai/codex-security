@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Finding } from "./models.js";
 import {
   compareCodePoints,
@@ -24,15 +25,23 @@ export function isDecimalField(row: object, key: string) {
   return decimals.get(row)?.has(key) ?? false;
 }
 
-export function parseContractJson(bytes: Buffer): unknown {
-  return JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    function (key, value, context?: { source?: string }) {
-      if (Number.isInteger(value) && !Number.isSafeInteger(value))
-        throw new TypeError("Unsafe integer-valued JSON number.");
-      return rememberDecimal.call(this, key, value, context);
-    },
+// A reviver makes V8 track source text for every value. Only a decimal,
+// exponent or potentially unsafe integer needs that information. Matching
+// inside a string simply takes the full parser path.
+export function needsNumberReviver(text: string) {
+  return /(?:^|[\s[:,])-?(?:\d{16,}|\d+\.\d+|\d+(?:\.\d+)?[eE][+-]?\d+)(?=$|[\s,}\]])/u.test(
+    text,
   );
+}
+
+export function parseContractJson(bytes: Buffer): unknown {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  if (!needsNumberReviver(text)) return JSON.parse(text);
+  return JSON.parse(text, function (key, value, context?: { source?: string }) {
+    if (Number.isInteger(value) && !Number.isSafeInteger(value))
+      throw new TypeError("Unsafe integer-valued JSON number.");
+    return rememberDecimal.call(this, key, value, context);
+  });
 }
 
 // Canonical finding coordinates are integers regardless of their JSON spelling.
@@ -46,52 +55,89 @@ export function normalizeFindingLines(finding: Finding) {
 
 // Seal and checkpoint digests bind the exact serialized bytes.
 // JSON.stringify would reorder numeric member names after sorting.
-export function contractJson(
+function writeJson(
   value: unknown,
-  pretty = false,
-  sort = true,
-): string {
-  function members(item: object) {
-    const entries = Object.entries(item).filter(
-      ([, element]) => element !== undefined,
-    );
-    if (sort) entries.sort(([a], [b]) => compareCodePoints(a, b));
-    return entries;
+  pretty: boolean | "spaced",
+  sort: boolean,
+  flush: (part: string) => void,
+): void {
+  // Flush complete tokens so large finding arrays do not retain a tree of strings.
+  let chunk = "";
+  function emit(text: string) {
+    chunk += text;
+    if (chunk.length >= 65536) {
+      flush(escapeNonAscii(chunk));
+      chunk = "";
+    }
   }
-  function write(item: unknown, depth: number, decimal = false): string {
+  function write(item: unknown, depth: number, decimal = false): void {
     if (typeof item === "number") {
       if (!Number.isFinite(item))
         throw new TypeError("Expected a finite JSON number.");
       if (!Number.isInteger(item) || (decimal && Number.isSafeInteger(item)))
-        return jsonFloat(item);
-      return JSON.stringify(item);
+        return emit(jsonFloat(item));
     }
-    if (item === null || typeof item !== "object") return JSON.stringify(item);
+    if (item === null || typeof item !== "object") {
+      const token = JSON.stringify(item);
+      if (token === undefined) throw new TypeError("Expected a JSON value.");
+      return emit(token);
+    }
     const array = Array.isArray(item);
     const fields = decimals.get(item);
-    const entries = array
-      ? item.map((element, index) =>
-          write(element, depth + 1, fields?.has(String(index))),
-        )
-      : members(item).map(
-          ([key, element]) =>
-            JSON.stringify(key) +
-            (pretty ? ": " : ":") +
-            write(element, depth + 1, fields?.has(key)),
-        );
-    const pad = pretty && entries.length ? "\n" + "  ".repeat(depth) : "";
+    const pad = pretty === true ? "\n" + "  ".repeat(depth) : "";
     const gap = pad && pad + "  ";
-    return (
-      (array ? "[" : "{") +
-      gap +
-      entries.join("," + gap) +
-      pad +
-      (array ? "]" : "}")
-    );
+    const separator = pretty === "spaced" ? ", " : "," + gap;
+    emit(array ? "[" : "{");
+    let first = true;
+    if (array) {
+      for (let index = 0; index < item.length; index++) {
+        emit(first ? gap : separator);
+        first = false;
+        write(item[index] ?? null, depth + 1, fields?.has(String(index)));
+      }
+    } else {
+      const object = item as Record<string, unknown>;
+      const keys = Object.keys(object);
+      if (sort) keys.sort(compareCodePoints);
+      for (const key of keys) {
+        const element = object[key];
+        if (element === undefined) continue;
+        emit(first ? gap : separator);
+        first = false;
+        emit(JSON.stringify(key) + (pretty ? ": " : ":"));
+        write(element, depth + 1, fields?.has(key));
+      }
+    }
+    if (!first) emit(pad);
+    emit(array ? "]" : "}");
   }
-  return escapeNonAscii(write(value, 0));
+  write(value, 0);
+  flush(escapeNonAscii(chunk));
+}
+
+export function contractJson(
+  value: unknown,
+  pretty: boolean | "spaced" = false,
+  sort = true,
+): string {
+  const chunks: string[] = [];
+  writeJson(value, pretty, sort, (part) => chunks.push(part));
+  return chunks.join("");
+}
+
+function writeManifest(value: unknown, flush: (part: string) => void) {
+  writeJson(value, true, true, flush);
+  flush("\n");
 }
 
 export function canonicalManifestBytes(value: unknown): Buffer {
-  return Buffer.from(contractJson(value, true) + "\n");
+  const chunks: Buffer[] = [];
+  writeManifest(value, (part) => chunks.push(Buffer.from(part, "ascii")));
+  return Buffer.concat(chunks);
+}
+
+export function canonicalManifestDigest(value: unknown): string {
+  const hash = createHash("sha256");
+  writeManifest(value, (part) => hash.update(part));
+  return hash.digest("hex");
 }
