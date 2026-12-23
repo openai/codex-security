@@ -1497,11 +1497,7 @@ function findingProgress(
     );
   }
 
-  function reportRepair(
-    summary: string,
-    limitations: string[],
-    reviewNote?: string,
-  ): void {
+  function reportRepair(summary: string, limitations: string[]): void {
     const width = Math.min(stream.columns ?? 80, 88);
     // The solver's scratch checkout has already been removed.
     const text = safePatchReport(summary)
@@ -1513,12 +1509,6 @@ function findingProgress(
     const lines: string[] = [];
     if (text)
       lines.push("", paint("Summary", 1), ...wrapActivity("  ", text, width));
-    if (reviewNote)
-      lines.push(
-        "",
-        paint("Review", 1),
-        ...wrapActivity("  ", reviewNote, width),
-      );
     const notes = limitations.flatMap((note) =>
       wrapActivity("  • ", note.trim(), width),
     );
@@ -8653,7 +8643,7 @@ export async function main(
           args: { issues: ["finding.md"] },
           options: { mode: "multi-pass" },
           description:
-            "Review and refine a patch, then apply the best qualifying version.",
+            "Compare two patches and apply the best qualifying patch.",
         },
       ],
       output: jsonDocument.optional(),
@@ -13033,6 +13023,7 @@ async function runMultiPassPatches(
   const { applyMultiPassWinner, runMultiPassWorker, withFinalPatch } =
     await import("./multi-pass/patch.js");
   const { flow } = await import("./multi-pass/prompts.js");
+  const minScore = options.minScore ?? flow.acceptThreshold;
   const { digest, runTurn, verifyFinal } = await prepareMultiPassRuntime(
     options,
     repository,
@@ -13136,7 +13127,7 @@ async function runMultiPassPatches(
           submodules,
           candidates,
           allowNoPatch: options.allowNoPatch,
-          minScore: options.minScore,
+          minScore,
           maxRounds,
           snapshotObjects: snapshots.directory,
           autocrlf,
@@ -13197,10 +13188,10 @@ async function runMultiPassPatches(
       rejected++;
       const { rating, ...failure } = result;
       const reason = rating
-        ? `The best patch scored ${rating.score}/10, below the minimum of ${options.minScore ?? flow.acceptThreshold}/10. ${rating.feedback}`
-        : "No patch was proposed and the judge could not confirm an existing fix.";
+        ? `The best patch scored ${rating.score}/10, below the minimum of ${minScore}/10. ${rating.feedback}`
+        : "No candidate qualified after multi-pass review.";
       patches.push({ ...id, ...failure, ...rating, reason, files: [] });
-      stderr.write(safePatchReport(reason) + "\n");
+      progress.note(reason);
       continue;
     }
 
@@ -13226,14 +13217,13 @@ async function runMultiPassPatches(
       rating.score < flow.acceptThreshold
         ? `This patch received ${rating.score}/10 in its final review. ${rating.feedback}`
         : undefined;
-    descriptions.set(i, {
-      body: [
-        `Multi-pass review selected round ${accepted_round} of ${rounds}.`,
-        candidate.output.pr_desc_md,
-        ...(reviewNote ? [] : [`Final score ${rating.score}/10.`]),
-      ].join("\n\n"),
-      reviewNote,
-    });
+    const body = [
+      `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
+      candidate.output.pr_desc_md,
+    ];
+    if (reviewNote) progress.note(reviewNote);
+    else body.push(`Final score ${rating.score}/10.`);
+    descriptions.set(i, { body: body.join("\n\n"), reviewNote });
     patches.push({
       ...id,
       status: result.status,
@@ -13246,7 +13236,7 @@ async function runMultiPassPatches(
     });
     Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
-    notify(() => progress.reportRepair(summary, limitations, reviewNote));
+    notify(() => progress.reportRepair(summary, limitations));
 
     if (publication) {
       const recorded = await publication.record(["."], before, after);
@@ -13376,7 +13366,7 @@ async function runMultiPassPatches(
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",
-      `No patch applied or existing fix confirmed for ${rejected} of ${findings.length} findings.`,
+      `No patch qualified for ${rejected} of ${findings.length} findings.`,
     );
 }
 

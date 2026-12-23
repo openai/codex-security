@@ -258,34 +258,30 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("a lower minScore exports a reviewed diff without changing round selection", async () => {
-  const { cli, judge, submit, repository } = await fixture({ minScore: 5 });
+test("a rejected patch exports evidence without a winner", async () => {
+  const { cli, judge, submit, repository } = await fixture();
   const { request, decision } = await judge(5);
   expect(await submit(request, decision)).toMatchObject({ status: "ready" });
   expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
   const outcome = await cli("finalize");
   expect(outcome).toMatchObject({
-    status: "accepted",
-    rating: { score: 5, feedback: "Reviewed the diff." },
-    justification: decision.justification,
-    candidate: { output: { patch: expect.stringContaining("+fix 1") } },
+    status: "failed",
+    reason: "Reviewed the diff.",
+    rating: { score: 5 },
   });
-  expect(outcome.trees[outcome.candidate.patch_id]).toBeDefined();
-  expect(outcome.evidence[0].selected_patch_id).toBeNull();
+  expect(outcome).not.toHaveProperty("candidate");
   expect(outcome.evidence[0].attempts[0].rating.score).toBe(5);
   expect(git(repository, "status", "--porcelain")).toBe("");
 });
 
-test("the default minimum exports feedback without a below-threshold diff", async () => {
-  const { cli, judge, submit } = await fixture();
+test("minScore can return a patch the judge did not select", async () => {
+  const { cli, judge, submit } = await fixture({ minScore: 6 });
   const { request, decision } = await judge(6);
   await submit(request, decision);
   const result = await cli("finalize");
-  expect(result).toMatchObject({
-    status: "failed",
-    rating: { score: 6, feedback: "Reviewed the diff." },
-  });
-  expect(result).not.toHaveProperty("candidate");
+  expect(result.status).toBe("accepted");
+  expect(result.evidence[0].selected_patch_id).toBeNull();
+  expect(result.candidate.output.patch).toContain("+fix 1");
 });
 
 const node = Bun.which("node")!;

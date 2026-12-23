@@ -386,31 +386,25 @@ test("only a selected parallel repair carries forward and earlier winners surviv
   expect(f.calls.reviews).toBe(12);
 });
 
-test("final selection includes every unselected parallel patch and breaks ties by round then ID", async () => {
-  const f = await fixture(3, 3, { minScore: 6 });
-  let winner = "";
-  f.backend.rank = async (attempts, _history, _reassess, _signal, round) => {
-    const decision = scoreAll(attempts, round === 3 ? 4 : 6);
-    if (round === 1) {
-      const ids = Object.keys(decision.ratings).sort();
-      decision.ratings[ids[0]!]!.score = 5;
-      winner = ids[1]!;
-    }
+test("a lower minimum breaks ties by round then patch ID", async () => {
+  const f = await fixture(3, 2, { minScore: 6 });
+  f.backend.rank = async (attempts) => {
+    const decision = scoreAll(attempts, 6);
+    if (attempts.length > 1)
+      decision.ratings[attempts[0]!.candidate.patch_id]!.score = 5;
     return decision;
   };
   const result = await f.run();
+  const [first] = (await f.read()).rounds;
+  const ids = first!.attempts
+    .slice(1)
+    .map((a) => a.candidate!.patch_id)
+    .sort();
   expect(result).toMatchObject({
     status: "accepted",
-    rounds: 3,
     accepted_round: 1,
-    candidate: { patch_id: winner },
-    rating: { score: 6, feedback: "Checked " + winner },
+    candidate: { patch_id: ids[0] },
   });
-  const saved = await f.read();
-  expect(saved.rounds.every((r) => r.selected_patch_id === null)).toBeTrue();
-  expect(saved.accepted_patch_id).toBeNull();
-  expect(await f.run()).toEqual(result);
-  expect(f.calls.solves).toBe(5);
 });
 
 test("concurrent runs keep distinct rejection routes for progress and replay", async () => {

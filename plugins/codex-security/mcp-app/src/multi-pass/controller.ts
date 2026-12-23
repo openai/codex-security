@@ -3,7 +3,6 @@ import { CodexSecurityError, errorMessage } from "../errors.js";
 import { notify, openCheckpoint, type Checkpoint } from "./host.js";
 import {
   alreadyFixedSchema,
-  bestPatchId,
   candidateSchema,
   reviewSchema,
   reviewedAttempt,
@@ -106,12 +105,6 @@ function patchProposals(record: Round) {
   return record.attempts.filter((p) => !p.already_fixed);
 }
 
-function roundRatings(record: Round) {
-  return Object.fromEntries(
-    patchProposals(record).map((p) => [p.candidate!.patch_id!, p.rating!]),
-  );
-}
-
 function fixedReports(record: Round) {
   return record.attempts.flatMap((p) => p.already_fixed ?? []);
 }
@@ -180,10 +173,7 @@ function terminal(action: Action | undefined) {
   return action === "reassess" || action === "select";
 }
 
-function bestResult(
-  rounds: Round[],
-  minScore = flow.acceptThreshold,
-): MultiPassPatchResult {
+function bestResult(rounds: Round[]): MultiPassPatchResult {
   if (rounds[0] && alreadyFixed(rounds[0])) {
     const reports = fixedReports(rounds[0]);
     return {
@@ -198,19 +188,21 @@ function bestResult(
   }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
-    let proposal = proposalFor(record);
-    // A rejected parallel round still has individually reviewed patches.
-    if (!proposal && record.aggregator_container_calls) {
-      const id = bestPatchId(roundRatings(record));
-      proposal = record.attempts.find((a) => a.candidate?.patch_id === id);
-    }
-    const rating = record.reassessment ?? proposal?.rating;
+    // A parallel round can have ratings even when the judge selected no patch.
+    const proposal = record.attempts.reduce((a, b) => {
+      if (!a.rating) return b;
+      if (!b.rating) return a;
+      if (a.rating.score !== b.rating.score)
+        return a.rating.score > b.rating.score ? a : b;
+      return a.candidate!.patch_id! < b.candidate!.patch_id! ? a : b;
+    });
+    const rating = record.reassessment ?? proposal.rating;
     if (
       !rating ||
       (best.status === "accepted" && best.rating.score >= rating.score)
     )
       continue;
-    const candidate = proposal?.candidate;
+    const candidate = proposal.candidate;
     if (!candidate?.patch_id)
       throw new CodexSecurityError("Missing accepted patch.");
     best = {
@@ -223,9 +215,17 @@ function bestResult(
         record.reassessment_justification ?? record.aggregator_justification!,
     };
   }
-  if (best.status === "accepted" && best.rating.score < minScore)
-    return { status: "failed", rounds: rounds.length, rating: best.rating };
   return best;
+}
+
+// Checkpoints use the round threshold so changing --min-score can reuse the reviews.
+function withMinimum(
+  result: MultiPassPatchResult,
+  minScore = flow.acceptThreshold,
+): MultiPassPatchResult {
+  return result.status === "accepted" && result.rating.score < minScore
+    ? { status: "failed", rounds: result.rounds, rating: result.rating }
+    : result;
 }
 
 function retain(state: RunState, result: MultiPassPatchResult) {
@@ -353,7 +353,9 @@ function verifyCheckpoint(
     const attempts = reviewed(r);
     validateDecision(
       {
-        ratings: roundRatings(r),
+        ratings: Object.fromEntries(
+          patchProposals(r).map((p) => [p.candidate!.patch_id!, p.rating]),
+        ),
         selected_patch_id: r.selected_patch_id ?? null,
         justification: r.aggregator_justification,
         verifiedCalls: r.aggregator_container_calls,
@@ -378,11 +380,12 @@ function verifyCheckpoint(
       throw invalid;
   }
   // Running checkpoints retain the initial winner until reassessment finishes.
-  const result = bestResult(
+  const best = bestResult(
     status === "running"
       ? rounds.map((r) => ({ ...r, reassessment: undefined }))
       : rounds,
   );
+  const result = withMinimum(best);
   const accepted = result.status === "accepted" ? result : undefined;
   if (
     (status !== "running" && result.status !== status) ||
@@ -392,7 +395,7 @@ function verifyCheckpoint(
     throw new CodexSecurityError(
       "Accepted output differs from the reviewed candidate.",
     );
-  return status === "running" ? undefined : result;
+  return status === "running" ? undefined : withMinimum(best, input.minScore);
 }
 
 /** One caller holds the checkpoint lock until all workers and writes have drained. */
@@ -481,17 +484,9 @@ export async function runController(
     notify(() => onProgress(event));
   }
 
-  // Checkpoints keep the default review decision. A different delivery
-  // minimum can reuse the same reviews without changing round selection.
-  function deliver(result: MultiPassPatchResult): MultiPassPatchResult {
-    return input.minScore === undefined
-      ? result
-      : bestResult(state.rounds, input.minScore);
-  }
-
   const completed = verifyCheckpoint(state, input, used, actions);
   for (const record of state.rounds) progress(record, undefined, true);
-  if (completed) return deliver(completed);
+  if (completed) return completed;
 
   // Serialize writes so a slow reviewer cannot replace a newer checkpoint.
   let writing = Promise.resolve();
@@ -605,7 +600,7 @@ export async function runController(
     recordDecision(record, await judge(record, history, false));
     actions[record.round - 1] = actionFor(record);
     progress(record);
-    retain(state, bestResult(state.rounds));
+    retain(state, withMinimum(bestResult(state.rounds)));
     await save();
   }
 
@@ -646,11 +641,12 @@ export async function runController(
       }
     }
     signal.throwIfAborted();
-    const result = bestResult(rounds);
+    const best = bestResult(rounds);
+    const result = withMinimum(best);
     retain(state, result);
     state.status = result.status;
     await save();
-    return deliver(result);
+    return withMinimum(best, input.minScore);
   } catch (error) {
     if (error instanceof PendingPatchTurn) throw error;
     state.error = errorMessage(error);

@@ -171,15 +171,6 @@ export type MultiPassPatchResult =
       justification: string;
     };
 
-// Use the same tie-break for round selection and final delivery.
-export function bestPatchId(ratings: Decision["ratings"]) {
-  let best: string | null = null;
-  for (const id of Object.keys(ratings).sort()) {
-    if (best === null || ratings[id]!.score > ratings[best]!.score) best = id;
-  }
-  return best;
-}
-
 export function validateDecision(
   value: unknown,
   attempts: Attempt[],
@@ -205,12 +196,14 @@ export function validateDecision(
       "Judge must rate exactly the submitted patch IDs.",
     );
   }
-  const best = bestPatchId(ratings);
-  if (!best) {
+  if (!ids.length) {
     if (selected_patch_id !== null)
       throw new CodexSecurityError("No patch was submitted for selection.");
     return decision;
   }
+  const best = ids
+    .sort()
+    .reduce((a, b) => (ratings[a]!.score >= ratings[b]!.score ? a : b));
   if (
     selected_patch_id !==
     (ratings[best]!.score >= flow.acceptThreshold ? best : null)

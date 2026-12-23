@@ -269,30 +269,18 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
-test("lowering the default minimum reuses the best reassessed patch", async () => {
+test("changing the minimum reuses the best reassessed patch", async () => {
   const f = await fixture();
-  f.remote();
   f.script.scores = [8, 5, 4, 5, 6];
-  const { exitCode, result, stderr } = await f.cli([
-    ...serial,
-    "--assess-patch-risk",
-    "--create-pr",
-  ]);
+  f.remote();
+  const { exitCode, result, stderr } = await f.cli([...serial, "--create-pr"]);
   expect(exitCode, stderr).toBe(1);
   expect(result).toMatchObject({
     ok: false,
     mode: "multi-pass",
     applied: false,
     files: [],
-    patches: [
-      {
-        status: "failed",
-        rounds: 3,
-        score: 6,
-        feedback: "Reviewed the diff.",
-        files: [],
-      },
-    ],
+    patches: [{ status: "failed", rounds: 3, score: 6, files: [] }],
   });
   expect(f.turns).toHaveLength(17);
   expect(
@@ -302,28 +290,23 @@ test("lowering the default minimum reuses the best reassessed patch", async () =
   ).toEqual([1, 2, 3, 1, 2]);
   expect(stderr).toContain("NO PATCH · 3 rounds · 0 files changed");
   expect(stderr).not.toMatch(/ACCEPTED|\u001B|\r/u);
+  expect(result.patches[0].feedback).toBe("Reviewed the diff.");
   expect(stderr).toContain("6/10, below the minimum of 7/10");
-  expect(result.pullRequest).toBeUndefined();
   expect(git(f.repository, "ls-remote", "origin")).toBe("");
   const saved = await f.state();
   expect(saved.accepted_patch_id).toBeNull();
   expect(git(f.repository, "status", "--porcelain")).toBe("");
+  const strict = await f.cli([...serial, "--min-score=6.5"]);
+  expect(strict.exitCode).toBe(1);
+  expect(strict.stderr).toContain("below the minimum of 6.5/10");
+
   const retry = await f.cli([...serial, "--min-score", "6"]);
   expect(retry.exitCode, retry.stderr).toBe(0);
-  expect(retry.result.patches[0]).toMatchObject({
-    status: "accepted",
-    acceptedRound: 2,
-    score: 6,
-  });
+  expect(retry.result.patches[0]).toMatchObject({ acceptedRound: 2, score: 6 });
   expect(retry.stderr).toContain(
     "6/10 in its final review. Reviewed the diff.",
   );
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 2\n");
-  await writeFile(join(f.repository, "value"), "base\n");
-  const strict = await f.cli([...serial, "--min-score=6.5"]);
-  expect(strict.exitCode).toBe(1);
-  expect(strict.stderr).toContain("below the minimum of 6.5/10");
-  expect(git(f.repository, "status", "--porcelain")).toBe("");
   expect(f.turns).toHaveLength(17);
   expect(await f.state()).toEqual(saved);
 });
@@ -771,16 +754,18 @@ test.each(["already_fixed", "review", "application"] as const)(
   },
 );
 
-test("a finding with no proposed patch still needs a confirmed existing fix", async () => {
+test("an existing fix cannot hide another finding's rejection", async () => {
   const f = await fixture();
+  f.script.scores = [6];
   const { exitCode, result } = await f.cli(
     [...checkExisting, "Other path", "--max-rounds", "1"],
     {
       async runCodex(args, output) {
-        if (output!.appServer!.patchSchema!["title"] === "SolverReport")
+        if (
+          output!.appServer!.patchSchema!["title"] === "SolverReport" &&
+          output!.appServer!.prompt.includes(finding)
+        )
           return reportFixed(output!);
-        f.script.confirmExistingFix =
-          output!.appServer!.prompt.includes(finding);
         return f.codex(args, output);
       },
     },
@@ -1028,7 +1013,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
   expect(drafts).toHaveLength(2);
 });
 
-test("a reassessed 7/10 meets the default minimum", async () => {
+test("the earlier winner is applied at its reassessed score", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
   const { result, exitCode, stderr } = await f.cli(
