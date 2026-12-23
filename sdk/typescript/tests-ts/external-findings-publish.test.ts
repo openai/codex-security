@@ -7428,58 +7428,105 @@ async function crowdstrikePublicationFixture() {
   return { ...cloud, prepare };
 }
 
-test("CrowdStrike rejects conflicting provider enrollment across catalog pages", async () => {
-  const { f, prepare, deps } = await crowdstrikePublicationFixture();
-  f.state.mediaType = scannerMedia;
-  f.state.catalogHeaders[scopeHeader] = "workspace";
-  await expect(
-    prepare(async (input, init) => {
-      const url = new URL(input);
-      if (
-        !url.pathname.endsWith("/repositories") ||
-        url.searchParams.has("page")
-      )
-        return deps.fetch(input, init);
-      return Response.json(
-        { object: "page", data: [], has_more: true, next: "second" },
-        {
-          headers: {
-            "Content-Type": scannerMedia,
-            [scopeHeader]: "workspace",
-            [privateProvidersHeader]: "semgrep",
-          },
-        },
-      );
-    }),
-  ).rejects.toThrow(/provider/i);
-});
+const scopeChanged = /invalid import scope/;
+const providerChanged = /provider availability changed/;
 
 test.each([
-  ["personal", "scope"],
-  ["personal", "environment"],
-  ["workspace", "provider"],
-  ["workspace", "repository"],
+  ["personal", "crowdstrike", "workspace", "crowdstrike", scopeChanged],
+  ["workspace", "crowdstrike", "personal", "crowdstrike", scopeChanged],
+  ["workspace", "semgrep", "workspace", "crowdstrike", providerChanged],
+  ["workspace", "crowdstrike", "workspace", "semgrep", providerChanged],
 ] as const)(
-  "CrowdStrike rechecks the %s destination after preview if the %s changes",
-  async (scope, change) => {
-    const { f, uploads, jobs, prepare } = await crowdstrikePublicationFixture();
+  "CrowdStrike rejects a catalog change from %s/%s to %s/%s across pages",
+  async (firstScope, firstProvider, secondScope, secondProvider, error) => {
+    const { f, prepare, deps, uploads, jobs } =
+      await crowdstrikePublicationFixture();
     f.state.mediaType = scannerMedia;
-    f.state.catalogHeaders[scopeHeader] = scope;
-    const prepared = await prepare();
-    if (change === "scope") f.state.catalogHeaders[scopeHeader] = "workspace";
-    if (change === "provider")
-      delete f.state.catalogHeaders[privateProvidersHeader];
-    if (change === "environment") f.state.environmentId = "different";
-    if (change === "repository")
-      f.state.repositoryUrl = "https://github.com/other/project";
-    await expect(prepared.publish()).rejects.toThrow(
-      /scope|provider|repository changed/i,
-    );
+    f.state.catalogHeaders[scopeHeader] = secondScope;
+    f.state.catalogHeaders[privateProvidersHeader] = secondProvider;
+    await expect(
+      prepare(async (input, init) => {
+        const url = new URL(input);
+        if (
+          !url.pathname.endsWith("/repositories") ||
+          url.searchParams.has("page")
+        )
+          return deps.fetch(input, init);
+        return Response.json(
+          { object: "page", data: [], has_more: true, next: "second" },
+          {
+            headers: {
+              "Content-Type": scannerMedia,
+              [scopeHeader]: firstScope,
+              [privateProvidersHeader]: firstProvider,
+            },
+          },
+        );
+      }),
+    ).rejects.toThrow(error);
     expect(uploads).toHaveLength(0);
     expect(jobs).toHaveLength(0);
     expect(f.posts).toHaveLength(0);
   },
 );
+
+test.each([
+  ["personal", "scope", scopeChanged],
+  ["workspace", "scope", scopeChanged],
+  ["personal", "environment", /repository changed/],
+  ["workspace", "provider", providerChanged],
+  ["workspace", "repository", /repository changed/],
+] as const)(
+  "CrowdStrike rechecks the %s destination after preview if the %s changes",
+  async (scope, change, error) => {
+    const { f, uploads, jobs, prepare } = await crowdstrikePublicationFixture();
+    f.state.mediaType = scannerMedia;
+    f.state.catalogHeaders[scopeHeader] = scope;
+    const prepared = await prepare();
+    if (change === "scope")
+      f.state.catalogHeaders[scopeHeader] =
+        scope === "personal" ? "workspace" : "personal";
+    if (change === "provider")
+      delete f.state.catalogHeaders[privateProvidersHeader];
+    if (change === "environment") f.state.environmentId = "different";
+    if (change === "repository")
+      f.state.repositoryUrl = "https://github.com/other/project";
+    await expect(prepared.publish()).rejects.toThrow(error);
+    expect(uploads).toHaveLength(0);
+    expect(jobs).toHaveLength(0);
+    expect(f.posts).toHaveLength(0);
+  },
+);
+
+test("a conflicting first confirmation page leaves the approved workspace route intact for retry", async () => {
+  const { f, prepare, deps, uploads, jobs, inbox } =
+    await crowdstrikePublicationFixture();
+  f.state.mediaType = scannerMedia;
+  f.state.catalogHeaders[scopeHeader] = "workspace";
+  inbox.interruptUpload = false;
+  let revoked = false;
+  const prepared = await prepare(async (input, init) => {
+    const url = new URL(input);
+    if (!revoked || !url.pathname.endsWith("/repositories"))
+      return deps.fetch(input, init);
+    expect(url.searchParams.has("page")).toBe(false);
+    return Response.json(
+      { object: "page", data: [], has_more: true, next: "second" },
+      { headers: { "Content-Type": scannerMedia, [scopeHeader]: "workspace" } },
+    );
+  });
+  revoked = true;
+  await expect(prepared.publish()).rejects.toThrow(providerChanged);
+  expect(uploads).toHaveLength(0);
+  expect(jobs).toHaveLength(0);
+  expect(f.posts).toHaveLength(0);
+
+  revoked = false;
+  expect((await prepared.publish()).privateJob?.status).toBe("completed");
+  expect(uploads).toHaveLength(1);
+  expect(jobs).toHaveLength(1);
+  expect(f.posts).toHaveLength(0);
+});
 
 test("CrowdStrike checks the Cloud representation, scope and private provider before uploading", async () => {
   const { f, uploads, prepare, inbox, jobs } =
