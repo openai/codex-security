@@ -2568,6 +2568,37 @@ describe("scan and patch workflow", () => {
     }
   });
 
+  test.each([true, false])(
+    "checks earlier edits after a repository-external patch claim (overlap: %p)",
+    async (overlap) => {
+      const f = await publicationFixtures(initialPatchFiles, ["high", "high"]);
+      let calls = 0;
+      const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+        ...f,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: (...args) => {
+          if (++calls === 1) return f.onCodex(...args);
+          writeSource(
+            f.currentDirectory,
+            overlap ? "src/finding-1.ts" : "separate.ts",
+            "unsafe\n",
+          );
+          completePatch(args[1], { files: ["../outside.ts"] });
+          return 0;
+        },
+      });
+      expect(outcome.exitCode).toBe(2);
+      expect(outcome.stderr).toContain("Patch files must remain inside");
+      const { patches, pullRequest } = JSON.parse(outcome.stdout);
+      expect(pullRequest).toBeUndefined();
+      expect(patches).toMatchObject([
+        { status: overlap ? "failed" : "verified" },
+      ]);
+      if (overlap) expect(patches[0]).not.toHaveProperty("verification");
+      expect(f.git("branch", "--show-current")).toBe("main");
+    },
+  );
+
   test("keeps verified findings in the scan error envelope on publication failure", async () => {
     const message = "GitHub authentication failed.";
     const outcome = await runWorkflow(
@@ -3321,8 +3352,10 @@ test.each([
   [130, true],
   [143, true],
   [130, false],
+  [2, true],
+  [2, false],
 ] as const)(
-  "interrupt %i clears only pending verification (overlap: %p)",
+  "early exit %i clears only pending verification (overlap: %p)",
   async (exit, overlap) => {
     const f = await publicationFixtures(initialPatchFiles, [
       "high",
@@ -3332,7 +3365,11 @@ test.each([
     let turn = 0;
     const outcome = await runWorkflow(savedPatch, {
       ...f,
-      onRepositoryCommand: runGitRepositoryCommand,
+      onRepositoryCommand: (...args) => {
+        if (exit === 2 && turn === 2 && args[1].includes("--show-toplevel"))
+          throw new Error("Next baseline unavailable");
+        return runGitRepositoryCommand(...args);
+      },
       onCodex: (...args) => {
         if (++turn === 3) return exit;
         if (turn === 1) return f.onCodex(...args);
@@ -3347,6 +3384,10 @@ test.each([
       },
     });
     expect(outcome.exitCode, outcome.stderr).toBe(exit);
+    if (exit === 2) {
+      expect(turn).toBe(2);
+      expect(outcome.stderr).toContain("Next baseline unavailable");
+    }
     const { patches } = JSON.parse(outcome.stdout);
     expect(patches).toMatchObject([
       { status: overlap ? "failed" : "verified" },

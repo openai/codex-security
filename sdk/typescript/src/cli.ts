@@ -12433,7 +12433,8 @@ async function runFindingPatches(
       : publication!.diff(changes.before, changes.after);
   }
   const verifier = publication && (await loadPublicationVerifier(publication));
-  for (const finding of await remediationFindings(selected, dependencies)) {
+  let touched: Awaited<ReturnType<typeof touchedPaths>> | undefined;
+  async function patchFinding(finding: Finding) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
     const progress = findingProgress(
@@ -12447,13 +12448,14 @@ async function runFindingPatches(
     const patchErrors = progress.errorStream();
     let workerFailure: string | undefined;
     let status: number | undefined;
-    let changes: Changes | undefined;
+    let changes: Changes;
     let base: PatchBase | undefined;
     try {
       base =
         publication && !reviewed.length
           ? await snapshot()
           : await snapshotPatchState(repository, dependencies);
+      touched = undefined;
       status = await runSkill(
         "fix-finding",
         [],
@@ -12479,34 +12481,27 @@ async function runFindingPatches(
       changes = await collectChanges(base);
     } finally {
       progress.stop();
-      if (changes === undefined && reviewed.length) {
-        // An interrupted worker may have changed or restored a verified
-        // file. Compare once, without retrying a failed snapshot or masking
-        // the original exit. Unknown changes invalidate all earlier proofs.
-        const touched =
-          base !== undefined &&
-          (status === undefined || isInterruptedExit(status))
-            ? await collectChanges(base)
-                .then(touchedPaths)
-                .catch(() => undefined)
-            : undefined;
-        for (const { patch, paths, overlap } of reviewed)
-          if (
-            patch.status === "verified" &&
-            (overlap || !touched || !paths.isDisjointFrom(touched))
-          )
-            invalidatePatch(
-              patch,
-              "The batch stopped before the earlier fix could be rechecked.",
-              stderr,
-            );
-      }
+      // Compare an incomplete turn once, without retrying failed snapshots
+      // or masking the original error or interrupt.
+      if (
+        reviewed.length &&
+        base !== undefined &&
+        (status === undefined || isInterruptedExit(status))
+      )
+        touched = await collectChanges(base)
+          .then(touchedPaths)
+          .catch(() => undefined);
     }
 
     const changed =
       changes instanceof Set
         ? changes.size > 0
         : changes.before !== changes.after;
+    // Recording the worker's claimed files can itself fail.
+    touched =
+      reviewed.length && changed
+        ? await touchedPaths(changes)
+        : new Set<string>();
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -12569,7 +12564,6 @@ async function runFindingPatches(
       }
     }
     if (reviewed.length && changed) {
-      const touched = await touchedPaths(changes);
       for (const earlier of reviewed) {
         const overlap = earlier.paths.intersection(touched);
         if (!overlap.size) continue;
@@ -12596,44 +12590,70 @@ async function runFindingPatches(
       overlap: false,
     });
   }
-  // A second verified turn can restore an earlier file while changing others.
-  for (const { patch, base, paths, overlap } of reviewed) {
-    if (!overlap || patch.status !== "verified") continue;
-    const remaining =
-      publication && typeof base === "string"
-        ? await publication.diff(base, publication.tree)
-        : await localChanges(base);
-    if (!paths.isSubsetOf(remaining))
-      invalidatePatch(
-        patch,
-        "A verified file was restored to its pre-patch state.",
-        stderr,
-      );
+  let exit: number | undefined;
+  try {
+    for (const finding of await remediationFindings(selected, dependencies)) {
+      const interrupted = await patchFinding(finding);
+      if (interrupted !== undefined) return interrupted;
+      // A completed turn has already recorded its overlaps.
+      touched = new Set<string>();
+    }
+    exit = await finishBatch();
+    return exit;
+  } finally {
+    if (exit === undefined)
+      for (const { patch, paths, overlap } of reviewed)
+        if (
+          patch.status === "verified" &&
+          (overlap || !touched || !paths.isDisjointFrom(touched))
+        )
+          invalidatePatch(
+            patch,
+            "The batch stopped before the earlier fix could be rechecked.",
+            stderr,
+          );
   }
-  const patchExit = patches.some(({ status }) => status === "failed")
-    ? 2
-    : patches.some(({ status }) => status === "blocked")
-      ? 1
-      : 0;
-  if (publication && !publication.hasChanges) return patchExit;
-  // Even when publication is blocked, overlapping edits can invalidate earlier fixes.
-  const affected = reviewed.filter(({ patch, tree, overlap }) =>
-    publication && !patchExit
-      ? localInputs.present || tree !== publication.tree
-      : overlap && patch.status === "verified",
-  );
-  if (!affected.length) return patchExit;
 
-  const verificationExit = await verifySavedPatchTree(
-    affected,
-    repository,
-    verifier,
-    configuration,
-    options,
-    stderr,
-    dependencies,
-  );
-  return verificationExit || patchExit;
+  async function finishBatch() {
+    // A second verified turn can restore an earlier file while changing others.
+    for (const { patch, base, paths, overlap } of reviewed) {
+      if (!overlap || patch.status !== "verified") continue;
+      const remaining =
+        publication && typeof base === "string"
+          ? await publication.diff(base, publication.tree)
+          : await localChanges(base);
+      if (!paths.isSubsetOf(remaining))
+        invalidatePatch(
+          patch,
+          "A verified file was restored to its pre-patch state.",
+          stderr,
+        );
+    }
+    const patchExit = patches.some(({ status }) => status === "failed")
+      ? 2
+      : patches.some(({ status }) => status === "blocked")
+        ? 1
+        : 0;
+    if (publication && !publication.hasChanges) return patchExit;
+    // Even when publication is blocked, overlapping edits can invalidate earlier fixes.
+    const affected = reviewed.filter(({ patch, tree, overlap }) =>
+      publication && !patchExit
+        ? localInputs.present || tree !== publication.tree
+        : overlap && patch.status === "verified",
+    );
+    if (!affected.length) return patchExit;
+
+    const verificationExit = await verifySavedPatchTree(
+      affected,
+      repository,
+      verifier,
+      configuration,
+      options,
+      stderr,
+      dependencies,
+    );
+    return verificationExit || patchExit;
+  }
 }
 
 function invalidatePatch(
