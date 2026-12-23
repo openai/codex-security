@@ -32,7 +32,10 @@ export const workerUpdate = versionedCredential.extend({
   patchBase64: z.string().optional(),
 });
 type Update = z.infer<typeof workerUpdate>;
-const transitions: Record<Update["state"], [string | null, string[]]> = {
+const transitions: Record<
+  Update["state"],
+  [Attempt["pending_action"], Attempt["state"][]]
+> = {
   generated: ["generate", ["requested", "generated", "failed"]],
   applied: ["apply", ["generated", "applied", "failed"]],
   verifying: ["verify", ["applied", "verifying", "verified", "failed"]],

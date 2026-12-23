@@ -10,6 +10,10 @@ import { test } from "node:test";
 import { profileConfigOverrides } from "../../scripts/codex_profile.mjs";
 import { executor } from "./support/deep-scan-executor-module.ts";
 import { importSource } from "./import-module.ts";
+import {
+  CODEX_SANDBOX_STATE_META_CAPABILITY,
+  resolveDeepWorkerParentSandbox,
+} from "./support/parent-sandbox.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
 const {
@@ -18,12 +22,6 @@ const {
   withPreflightClient,
 }: typeof import("../src/deep-scan/permission-profile-preflight.js") = await importSource(
   "src/deep-scan/permission-profile-preflight.ts",
-);
-const {
-  CODEX_SANDBOX_STATE_META_CAPABILITY,
-  resolveDeepWorkerParentSandbox,
-}: typeof import("../src/deep-scan/parent-sandbox.js") = await importSource(
-  "src/deep-scan/parent-sandbox.ts",
 );
 const sdk = createRequire(import.meta.resolve("@openai/codex-sdk"));
 const sandboxSetupErrors = [

@@ -15,6 +15,7 @@
 /multi-pass/
 /src/cli-daybreak.ts
 /src/codex-prompt.ts
+/src/deep-scan/session-schema.ts
 /src/deduplication/refusal.ts
 /src/finding-prompt.ts
 /src/json-keys.ts

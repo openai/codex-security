@@ -1,3 +1,4 @@
+import { sessionSchema } from "./deep-scan/session-schema.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { join, resolve } from "node:path";
 import type { CodexOptions } from "@openai/codex-sdk";
@@ -344,10 +345,8 @@ export async function* runDeepScan(
   const profile = await nativeProfileClient(options.pluginRoot);
   const configured = options.codexOptions;
   const { command, environment } = await deepScanLaunch(options);
-  const session = (await withCodexPreflightLock(
-    environment,
-    options.signal,
-    () =>
+  const session = sessionSchema.parse(
+    await withCodexPreflightLock(environment, options.signal, () =>
       native.prepareCliDeepScanSession({
         codexPath: command.command,
         commandArgs: command.args,
@@ -364,12 +363,8 @@ export async function* runDeepScan(
           options.prompt +
           "\n\nThe host runs this Deep Scan coordinator directly and owns finalization. This saved request supplies context for later follow-up; do not start a replacement scan.",
       }),
-  )) as {
-    threadId: string;
-    model: string;
-    reasoningEffort?: string;
-    permissionProfile: unknown;
-  };
+    ),
+  );
   yield { type: "thread.started", thread_id: session.threadId };
   options.signal.throwIfAborted();
   const node = process.versions["bun"]

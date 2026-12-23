@@ -1,7 +1,12 @@
 import { AsyncLock } from "../async-lock.js";
-import type { DeepScanCommand } from "../workbench/deep-state.js";
+import type {
+  DeepScanCommand,
+  DeepScanInput,
+} from "../workbench/deep-state.js";
 import type { savedScanCommand } from "../workbench-client.js";
-import type { WorkbenchFields } from "../workbench-arguments.js";
+import type { JsonObject } from "../types.js";
+import type { ProgressInput } from "../workbench/scan-progress.js";
+import type { PreserveInput } from "../workbench/scan-recovery.js";
 import { readDeepScanProjectConfig } from "./project-config.js";
 import { bindValidationProviderConfiguration } from "../validation-provider.js";
 import {
@@ -35,13 +40,25 @@ import type {
   PersistedDeepScanWorker,
 } from "./types.js";
 
-type JsonObject = Record<string, unknown>;
-
 const WORKFLOW_VERSION = "deep-scan-mcp/v1";
 const MAX_IDEMPOTENT_PERSISTENCE_ATTEMPTS = 3;
 const PERSISTENCE_RETRY_BASE_DELAY_MS = 100;
 
 type MutationIds = { scanId?: string; workerId?: string };
+// Begin selects a registered scan or a new target. The receiver checks the
+// selector after the transport has removed undefined fields.
+type Writes = {
+  [
+    K in Exclude<DeepScanCommand, "begin-deep-scan" | "get-deep-scan">
+  ]: DeepScanInput<K>;
+} & {
+  "begin-deep-scan": Omit<
+    DeepScanInput<"begin-deep-scan">,
+    "scanId" | "targetPath"
+  > & { scanId?: string; targetPath?: string };
+  "update-progress": ProgressInput;
+  "preserve-scan-results": PreserveInput;
+};
 type Mutation = MutationIds & { operation: string };
 
 class DeepScanPersistenceError extends Error {
@@ -118,7 +135,7 @@ export class WorkbenchDeepScanStore {
 
   constructor(private readonly savedCommand: typeof savedScanCommand) {}
 
-  preserveResults(fields: WorkbenchFields) {
+  preserveResults(fields: PreserveInput) {
     return this.enqueueWrite("preserve-scan-results", structuredClone(fields));
   }
 
@@ -152,7 +169,7 @@ export class WorkbenchDeepScanStore {
       serviceTier: input.serviceTier,
       scanRoot: input.scanRoot,
       workflowVersion: WORKFLOW_VERSION,
-    };
+    } satisfies Writes["begin-deep-scan"];
     const initial = {
       ...args,
       joinOnly: input.projectConfigPath !== undefined,
@@ -393,15 +410,14 @@ export class WorkbenchDeepScanStore {
   }
 
   // Serialize this store's mutations. Reads and lease renewals remain concurrent.
-  private enqueueWrite(
-    operation:
-      | Exclude<DeepScanCommand, "get-deep-scan">
-      | "update-progress"
-      | "preserve-scan-results",
-    fields: WorkbenchFields & MutationIds,
+  private enqueueWrite<K extends keyof Writes>(
+    operation: K,
+    fields: Writes[K],
   ) {
-    const { scanId, workerId } = fields;
-    const run = () => this.savedCommand(operation, structuredClone(fields));
+    const payload: Writes[keyof Writes] = fields;
+    const { scanId } = payload;
+    const workerId = "workerId" in payload ? payload.workerId : undefined;
+    const run = () => this.savedCommand(operation, structuredClone(payload));
     return this.writes.run(async () => {
       try {
         if (!RETRYABLE_PERSISTENCE_COMMANDS.has(operation)) return await run();

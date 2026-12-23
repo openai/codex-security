@@ -9,6 +9,7 @@ const plugin = resolve(sdk, "../../plugins/codex-security");
 for (const module of [
   "cli-daybreak",
   "codex-prompt",
+  "deep-scan/session-schema",
   "deduplication/refusal",
   "finding-prompt",
   "json-keys",

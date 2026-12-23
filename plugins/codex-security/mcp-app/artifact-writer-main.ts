@@ -7,7 +7,16 @@ import {
 import { CODEX_SANDBOX_STATE_META_CAPABILITY } from "./src/deep-scan/parent-sandbox.js";
 import { registerCompactWorkerArtifactTools } from "./src/server/compact-artifact-tools.js";
 import { version as MCP_APP_VERSION } from "./package.json";
-import { isRecord } from "./src/record.js";
+import { z } from "zod";
+
+const paths = z.array(z.string());
+const boundScope = z
+  .object({
+    paths,
+    filePaths: paths.optional(),
+    excludePaths: paths.optional(),
+  })
+  .optional();
 
 /** Build the narrow worker-only MCP from coordinator-inherited state. */
 export async function createCodexSecurityArtifactWriterServer(
@@ -34,18 +43,10 @@ export async function createCodexSecurityArtifactWriterServer(
           await readFile(environment.CODEX_SECURITY_INCLUDE_PATHS_FILE, "utf8"),
         );
   // Older coordinators sent only the requested paths, with lexical scope matching.
-  const includePaths = isRecord(scopeInput) ? scopeInput.paths : scopeInput;
-  const filePaths = isRecord(scopeInput) ? scopeInput.filePaths : undefined;
-  const excludePaths = isRecord(scopeInput)
-    ? scopeInput.excludePaths
-    : undefined;
-  const isPathList = (paths: unknown): paths is string[] =>
-    Array.isArray(paths) && paths.every((path) => typeof path === "string");
-  if (
-    (scopeInput !== undefined && !isPathList(includePaths)) ||
-    (filePaths !== undefined && !isPathList(filePaths)) ||
-    (excludePaths !== undefined && !isPathList(excludePaths))
-  ) {
+  const selection = boundScope.safeParse(
+    Array.isArray(scopeInput) ? { paths: scopeInput } : scopeInput,
+  );
+  if (!selection.success) {
     throw new Error(
       "The coordinator-bound include paths must be an array of paths.",
     );
@@ -69,9 +70,9 @@ export async function createCodexSecurityArtifactWriterServer(
     }),
     scanId,
     scope,
-    includePaths: includePaths as string[] | undefined,
-    filePaths,
-    excludePaths,
+    includePaths: selection.data?.paths,
+    filePaths: selection.data?.filePaths,
+    excludePaths: selection.data?.excludePaths,
     pluginRoot,
   };
   const server = new McpServer(
