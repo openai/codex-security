@@ -9,19 +9,18 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import {
   enclosingCheckouts,
   filesystemId,
   gitGeneration,
 } from "../src/workbench/git-generation.ts";
 import { importModule, syncBuiltinMocks } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { migrationsThrough, open } from "./workbench-database-fixture.ts";
 
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const posix = { skip: process.platform === "win32" };
 const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
 

@@ -3,6 +3,7 @@ import { hash } from "node:crypto";
 import { appendFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
+import { saveEnvironment } from "./support/environment.ts";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
@@ -104,12 +105,7 @@ test(
     );
     const pair = { beforeScanId: first, afterScanId: second };
     const reverse = { beforeScanId: second, afterScanId: first };
-    const previousFormat = process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT;
-    t.after(() => {
-      if (previousFormat === undefined)
-        delete process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT;
-      else process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT = previousFormat;
-    });
+    t.after(saveEnvironment(["CODEX_SECURITY_MATCHING_PLAN_FORMAT"]));
     const plan = async (
       options: { afterScanId?: string; force?: boolean } = {},
       compact = false,
