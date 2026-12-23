@@ -161,25 +161,20 @@ for (const status of [0, 1, 2, 130]) {
   });
 }
 
-for (const status of [0, 2]) {
-  test(`keeps both export streams out of the agent log on exit ${status}`, () => {
-    const result = runStep(sarif, {
-      MOCK_STDERR: diagnostic,
-      MOCK_EXIT_CODE: String(status),
-    });
-    expect(result.status).toBe(status);
-    expect(result.stdout).toBe(
-      status === 0 ? "##vso[task.setvariable variable=sarifReady]true\n" : "",
-    );
-    expect(result.stderr).toBe("");
-    expect(
-      readFileSync(join(result.directory, "reports/export.log"), "utf8"),
-    ).toBe('{"mock":true}\n' + diagnostic);
+function exportSarif(status: number) {
+  const result = runStep(sarif, {
+    MOCK_STDERR: diagnostic,
+    MOCK_EXIT_CODE: String(status),
   });
+  expect(result.stderr).toBe("");
+  expect(
+    readFileSync(join(result.directory, "reports/export.log"), "utf8"),
+  ).toBe('{"mock":true}\n' + diagnostic);
+  return result;
 }
 
 test("exports fingerprints and only signals readiness after a successful export", () => {
-  const result = runStep(sarif);
+  const result = exportSarif(0);
   expect(result.status).toBe(0);
   expect(result.args).toEqual([
     "export",
@@ -191,12 +186,12 @@ test("exports fingerprints and only signals readiness after a successful export"
     "--output",
     `${result.root}/reports/results.sarif`,
   ]);
-  expect(result.stdout).toContain(
+  expect(result.stdout).toBe(
     "##vso[task.setvariable variable=sarifReady]true\n",
   );
-  const failed = runStep(sarif, { MOCK_EXIT_CODE: "2" });
+  const failed = exportSarif(2);
   expect(failed.status).toBe(2);
-  expect(failed.stdout).not.toContain("variable=sarifReady");
+  expect(failed.stdout).toBe("");
   expect(sarif.condition).toBe(
     "and(succeededOrFailed(), in(variables['scanExitCode'], '0', '1'))",
   );
