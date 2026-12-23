@@ -28,7 +28,7 @@ import { selectRow } from "./sqlite-rows";
 
 // History and completion read different projections of the same scan.
 // Keep the keys tied to the SELECT and treat migrated values as nullable.
-export const scanFields = [
+const scanFields = [
   "id",
   "workspace_id",
   "status",
@@ -62,20 +62,28 @@ export const scanFields = [
   "retained_source_digests_json",
   "retained_checkpoint_heads_json",
 ] as const;
-const completionFields = [
+type ScanRow = Record<(typeof scanFields)[number], SQLOutputValue>;
+
+export function scanReader<K extends string>(extra: readonly K[]) {
+  const fields = selectRow([...scanFields, ...extra].join(" "));
+  return (database: DatabaseSync, id: string) => {
+    const row = database
+      .prepare(`SELECT ${fields} FROM scans WHERE id=?`)
+      .get(id);
+    if (!row) throw new Error("Codex Security scan not found.");
+    return parseJson(String(row.data)) as ScanRow & Record<K, SQLOutputValue>;
+  };
+}
+
+const readCompletion = scanReader([
   "launch_kind",
   "source_scopes_json",
   "instruction_digest",
-] as const;
-type CompletionFields = Record<
-  (typeof completionFields)[number],
-  SQLOutputValue
->;
-export type CompletionScan = Record<
-  (typeof scanFields)[number],
-  SQLOutputValue
-> &
-  Partial<CompletionFields> & { worker_digests?: SQLOutputValue };
+]);
+type CompletionRow = ReturnType<typeof readCompletion> & {
+  worker_digests?: SQLOutputValue;
+};
+export type CompletionScan = ScanRow & Partial<CompletionRow>;
 
 export function expectedCoverageMode(scan: CompletionScan) {
   if (scan.mode === "diff") {
@@ -319,14 +327,8 @@ export function publishedManifestDigest(
   return "sha256:" + hash("sha256", published);
 }
 
-const fields = selectRow([...scanFields, ...completionFields].join(" "));
-
 export function completionScan(database: DatabaseSync, id: string) {
-  const row = database
-    .prepare(`SELECT ${fields} FROM scans WHERE id=?`)
-    .get(id);
-  if (!row) throw new Error("Codex Security scan not found.");
-  const scan = parseJson(String(row.data)) as CompletionScan & CompletionFields;
+  const scan: CompletionRow = readCompletion(database, id);
   if (scan.mode === "deep" && scan.instruction_digest)
     scan.worker_digests = workerDigests(database, id);
   return scan;

@@ -10,7 +10,7 @@ import { isRecord } from "../record";
 import { readHistory } from "./database";
 import { scanFindingLimit, scanFindings } from "./finding-page";
 import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
-import { scanFields } from "./completion-binding";
+import { scanReader } from "./completion-binding";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
 import { latestActivity, storedCost } from "./scan-summary";
@@ -22,8 +22,7 @@ import {
 
 type Row = Record<string, SQLOutputValue>;
 
-const contextFields = [
-  ...scanFields,
+const readContext = scanReader([
   "parent_scan_id",
   "target_summary",
   "updated_at",
@@ -36,8 +35,7 @@ const contextFields = [
   "user_context",
   "investigation_policy",
   "completed_scope_file_count",
-] as const;
-const scanColumns = selectRow(contextFields.join(" "));
+]);
 
 const workspaceColumns = selectRow(`
   id target_path target_title target_summary default_scope default_mode user_context
@@ -125,14 +123,7 @@ export function scanResult(
   occurrenceId?: string,
   includeCoverageDetails?: boolean,
 ) {
-  const row = database
-    .prepare(`SELECT ${scanColumns} FROM scans WHERE id=?`)
-    .get(scanId);
-  if (!row) throw new Error("Codex Security scan not found.");
-  const scan = parseJson(String(row.data)) as Record<
-    (typeof contextFields)[number],
-    SQLOutputValue
-  >;
+  const scan = readContext(database, scanId);
   const findings = scanFindings(database, scanId, occurrenceId);
   if (!findings) return;
   const lifecycle = database
