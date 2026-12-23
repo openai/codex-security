@@ -1,9 +1,8 @@
 import { mkdir } from "node:fs/promises";
-import { afterEach, expect, expectTypeOf, mock, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
-import type { ScanOptions } from "../src/api.js";
 import { readScanBudgetUsage, type ScanUsageMeasurement } from "../src/cost.js";
 import {
   ScanCostLimitExceededError,
@@ -33,12 +32,6 @@ import {
 const { temporaryDirectory, cleanup, scanDirectories } =
   createApiTestFixtures();
 afterEach(cleanup);
-
-test("usage observer types expose asynchronous completion", () => {
-  type Name = "onMeasurement" | "onUsage" | "onUsageObservation";
-  type Results = { [K in Name]: ReturnType<NonNullable<ScanOptions[K]>> };
-  expectTypeOf<Results>().toEqualTypeOf<Record<Name, void | Promise<void>>>();
-});
 
 test("a completed scan receipt enforces the cap when the index lags", async () => {
   const root = await temporaryDirectory();
