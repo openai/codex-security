@@ -89,7 +89,7 @@ test(
     const profiles = { control, [workerId]: profile };
 
     const received = { tcp: 0, udp: [] as string[] };
-    const proxy = createServer((_req, res) => res.end());
+    const proxy = createServer((req, res) => res.end(req.url));
     t.after(() => proxy.close());
     proxy.on("connection", () => received.tcp++);
     await once(proxy.listen(0, "127.0.0.1"), "listening");
