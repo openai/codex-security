@@ -1672,6 +1672,22 @@ interface ScanOutcome {
   error?: string;
 }
 
+interface ScanOutput {
+  exitCode: number;
+  data: unknown;
+  error?: { code: string; message: string };
+  format: Formatter.Format;
+}
+
+function scanEnvelope({ data, error, format }: ScanOutput, meta: unknown) {
+  // A completed scan can exit 1 on a severity policy without an error.
+  if (!error) return { ok: true, data, meta };
+  // Preserve the field order of each public format.
+  return isJsonFormat(format)
+    ? { ok: false, data, meta, error }
+    : { ok: false, error, data, meta };
+}
+
 const jsonDocument = z.record(z.string(), z.unknown());
 const scanArtifactFields = {
   manifest: jsonDocument,
@@ -3281,6 +3297,7 @@ export async function main(
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
   let renderedOutput: string | undefined;
   let structuredError = false;
+  let scanOutput: ScanOutput | undefined;
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
@@ -3298,6 +3315,17 @@ export async function main(
   const outputPaths = () => Filter.parse(frameworkFlags.filters.at(-1) ?? "");
   // Batch handlers can return useful results after a failure. Keep Incur's
   // field selection and add the original outcome and totals for JSON callers.
+  function batchFailurePaths(result: object) {
+    const paths = outputPaths();
+    for (const [key, value] of Object.entries(result)) {
+      if (
+        typeof value === "number" ||
+        ["counts", "status", "error", "indeterminate"].includes(key)
+      )
+        paths.push([{ key }]);
+    }
+    return paths;
+  }
   function recordBatchFailure(
     format: string,
     code: string,
@@ -3307,15 +3335,7 @@ export async function main(
     if (includeFailureResults(format))
       failedResultOutput = { format, code, message };
     if (!frameworkFlags.filters.length || !isJsonFormat(format)) return;
-    const paths = outputPaths();
-    for (const [key, value] of Object.entries(result)) {
-      if (
-        typeof value === "number" ||
-        ["counts", "status", "error", "indeterminate"].includes(key)
-      )
-        paths.push([{ key }]);
-    }
-    const selected = Filter.apply(result, paths);
+    const selected = Filter.apply(result, batchFailurePaths(result));
     if (isJsonObject(selected)) failureData = selected;
   }
   function recordValidationFailure(format: string) {
@@ -3346,13 +3366,28 @@ export async function main(
   ): Record<string, unknown> | undefined => {
     exitCode = outcome.exitCode;
     const { error: message, data } = outcome;
-    if (message === undefined) return data;
+    const { scanFormat, filters } = frameworkFlags;
     if (data !== undefined) {
-      if (includeFailureResults(format))
-        failedResultOutput = { format, code, message };
-      return data;
+      const keepTotals =
+        batchScan &&
+        message !== undefined &&
+        !!jsonFormat &&
+        filters.length > 0;
+      const outputFormat = keepTotals ? jsonFormat : scanFormat;
+      if (!outputFormat) return data;
+      // Incur can't return data and an error together. Give it no scan data
+      // to format, and use only its command metadata (including notices).
+      const paths = keepTotals ? batchFailurePaths(data) : outputPaths();
+      scanOutput = {
+        exitCode: outcome.exitCode,
+        data: Filter.apply(data, paths),
+        error: message === undefined ? undefined : { code, message },
+        format: outputFormat,
+      };
+      return;
     }
-    if (isJsonFormat(format)) {
+    if (message === undefined) return;
+    if (isJsonFormat(scanFormat ?? format)) {
       if (!fullOutput) {
         const failure = { status: "failed", code, message };
         if (frameworkFlags.filters.length) failureData = failure;
@@ -3386,7 +3421,7 @@ export async function main(
         args,
         errorOutput,
         dependencies,
-        format !== "json" && format !== "jsonl",
+        !isJsonFormat(frameworkFlags.scanFormat ?? format),
         includeFailureResults(format),
       ),
     );
@@ -7223,7 +7258,7 @@ export async function main(
         "Choose exactly one of --component, --components-file, or --auto.",
       ),
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
         const stopDashboard = (): void => {
@@ -7440,27 +7475,38 @@ export async function main(
               `Run this plan: ${diagnosticValue(nextCommand)}\n`,
             );
             if (nextCommandNote) errorOutput.write(`${nextCommandNote}\n`);
-            return {
-              ...result,
-              nextCommand,
-              ...(nextCommandNote && { nextCommandNote }),
-            };
+            return finishScan(
+              {
+                exitCode: 0,
+                data: {
+                  ...result,
+                  nextCommand,
+                  ...(nextCommandNote && { nextCommandNote }),
+                },
+              },
+              format,
+              incurError,
+            );
           }
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed || result.deduplication?.status === "failed"
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Component scan or finding matching failed.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Component scan or finding matching failed."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           stopDashboard();
           failCommand(error, interruptedExitCode(signal));
@@ -7537,7 +7583,7 @@ export async function main(
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -7771,21 +7817,25 @@ export async function main(
             errorOutput.write(
               `${CLI_NAME}: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed > 0 || result.deferred
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Bulk scan has failed or deferred repositories.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Bulk scan has failed or deferred repositories."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           exitCode =
             interruptedExitCode(signal) ??
@@ -9747,8 +9797,16 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
+  const batchScan =
+    commandPath === "bulk-scan" || commandPath === "scan-components";
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
+    scanResult:
+      !inspection &&
+      (scanCommand ||
+        commandPath === "scans resume" ||
+        commandPath === "scans rerun" ||
+        batchScan),
     dependencyReport,
     report:
       !inspection &&
@@ -9986,6 +10044,22 @@ export async function main(
       if (exitCode === 0) exitCode = 2;
     } else {
       if (exitCode !== 0 && !envelopeFormat) return exitCode;
+      // Restore Incur's native diagnostic window if argument parsing failed
+      // before a scan result could supply its own data.
+      if (
+        frameworkFlags.scanFormat &&
+        !jsonFormat &&
+        frameworkFlags.tokenView
+      ) {
+        const diagnostic = asRecord(parseJson(() => frameworkOutput));
+        if (diagnostic?.["ok"] === false)
+          frameworkOutput = formatOutputView(
+            diagnostic,
+            frameworkFlags.scanFormat,
+            true,
+            frameworkFlags.tokenView,
+          );
+      }
       const envelope = jsonFormat
         ? parseJson(() => frameworkOutput)
         : undefined;
@@ -10044,11 +10118,27 @@ export async function main(
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
+    scanOutput === undefined &&
     failureData === undefined &&
     deferredVerificationDiagnostic === undefined
   )
     return exitCode;
   try {
+    if (scanOutput) {
+      const response = fullOutput
+        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+        : { data: scanOutput.data };
+      await writeCliOutput(
+        output,
+        formatOutputView(
+          response,
+          scanOutput.format,
+          fullOutput,
+          frameworkFlags.tokenView,
+        ),
+      );
+      return scanOutput.exitCode;
+    }
     // Incur can add a stale-skills CTA after the logs handler returns.
     const logOutput =
       streamedLogs === undefined
@@ -10268,9 +10358,15 @@ function parseFrameworkArguments(
   argv: readonly string[],
   {
     scan,
+    scanResult,
     dependencyReport,
     report,
-  }: { scan: boolean; dependencyReport: boolean; report: boolean },
+  }: {
+    scan: boolean;
+    scanResult: boolean;
+    dependencyReport: boolean;
+    report: boolean;
+  },
 ) {
   if (scan) {
     for (const flag of OUTPUT_SWITCHES) {
@@ -10377,12 +10473,20 @@ function parseFrameworkArguments(
   const reportFormat: Formatter.Format | undefined = report
     ? (jsonFormat ?? (format === "md" || format === "yaml" ? format : "toon"))
     : undefined;
-  if (!jsonFormat && reportFormat && transformFlag)
+  // Full scans use JSON to carry metadata only. Keep the requested format
+  // for progress, diagnostics and the final structured result.
+  const scanFormat: Formatter.Format | undefined =
+    scanResult && fullOutput && format !== "md"
+      ? (jsonFormat ?? (format === "yaml" ? "yaml" : "toon"))
+      : undefined;
+  if (!jsonFormat && scanFormat) args.push("--json");
+  else if (!jsonFormat && reportFormat && transformFlag)
     args.push("--json", "--full-output");
   else if (!jsonFormat) args.push(...tokenArguments);
   return {
     args,
     formats,
+    scanFormat,
     reportFormat,
     htmlReport,
     jsonFormat,
