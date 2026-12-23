@@ -4672,11 +4672,11 @@ test("readback retry preserves acknowledged findings and scanner diagnostics", a
   expect(retried.report?.["errors"]).toEqual(input.errors);
 });
 
-test("each discovery page requests the repository and refreshes its private import capabilities", async () => {
+test.each([1, 2, "both"])("catalog match on page %p", async (page) => {
   const f = await fixture(blackDuckBomReport());
   const repository = `${f.destination().url}.git`;
   const queries: URLSearchParams[] = [];
-  const prepared = await prepareExternalPublication(
+  const preparing = prepareExternalPublication(
     f.file,
     {
       ...options,
@@ -4692,10 +4692,11 @@ test("each discovery page requests the repository and refreshes its private impo
           return f.deps.fetch(input, init);
         queries.push(url.searchParams);
         const first = queries.length === 1;
+        const matched = page === "both" || queries.length === page;
         return Response.json(
           {
             object: "page",
-            data: first ? [] : [f.destination()],
+            data: matched ? [f.destination()] : [],
             has_more: first,
             next: first ? "next-page" : null,
           },
@@ -4711,6 +4712,12 @@ test("each discovery page requests the repository and refreshes its private impo
       },
     },
   );
+  if (page === "both") {
+    await expect(preparing).rejects.toThrow("matches multiple connectors");
+    expect(f.posts).toHaveLength(0);
+    return;
+  }
+  const prepared = await preparing;
   expect(prepared.preview.privateImport).toBeUndefined();
   expect(prepared.preview.destination.id).toBe(options.repository);
   expect(queries.map((query) => query.get("repository"))).toEqual([

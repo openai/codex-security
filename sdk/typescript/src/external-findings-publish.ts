@@ -1324,7 +1324,8 @@ async function preparePublicationInput(
 
   async function discoverDestination(previous?: CatalogSettings) {
     let settings = previous;
-    const destinations: ImportRepository[] = [];
+    const key = catalogKey(repository);
+    let match: ImportRepository | undefined;
     let page: string | null = null;
     const seenPages = new Set<string>();
     do {
@@ -1333,13 +1334,18 @@ async function preparePublicationInput(
       );
       settings = readCatalogSettings(response.headers, settings);
       const result = validateRepositories(await response.json());
-      destinations.push(
-        ...result.data.filter(
-          (item) =>
-            item.id === repository ||
-            catalogKey(item.url) === catalogKey(repository),
-        ),
-      );
+      for (const destination of result.data) {
+        if (
+          destination.id !== repository &&
+          catalogKey(destination.url) !== key
+        )
+          continue;
+        if (match)
+          throw new CodexSecurityError(
+            "The repository matches multiple connectors. Select an unambiguous Cloud repository.",
+          );
+        match = destination;
+      }
       page = result.next;
       if (
         result.has_more !== (page !== null) ||
@@ -1350,15 +1356,13 @@ async function preparePublicationInput(
         );
       if (page !== null) seenPages.add(page);
     } while (page !== null);
-    const [destination] = destinations;
-    if (!destination || destinations.length !== 1)
+    if (!match)
       throw new CodexSecurityError(
-        destinations.length
-          ? "The repository matches multiple connectors. Select an unambiguous Cloud repository."
-          : "The destination repository is not available to this Cloud account. Copy its repository URL or ID from Codex Security Cloud and check that you are signed into the intended account.",
+        "The destination repository is not available to this Cloud account. Copy its repository URL or ID from Codex Security Cloud and check that you are signed into the intended account.",
       );
-    if (trivyReportUrls) validateTrivyRepositoryUrl(destination.url);
-    return { destination, settings };
+    if (trivyReportUrls) validateTrivyRepositoryUrl(match.url);
+    // Legacy JSON capabilities reflect the last page, even for an earlier match.
+    return { destination: match, settings };
   }
   const { destination, settings } = await discoverDestination();
   const { importScope, canStartJob, repositorySeverities } = settings;
