@@ -123,7 +123,12 @@ function terminal(options: DashboardOptions = {}, columns = 80, rows = 24) {
   };
 }
 
-function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
+function toolOutput(
+  dashboard: ScanDashboard,
+  output: string,
+  worker?: number,
+  timestamp?: string,
+) {
   dashboard.recordDetails({
     threadId: "synthetic-thread",
     parentThreadId: null,
@@ -131,6 +136,7 @@ function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
     event: {
       type: "response_item",
       payload: { type: "function_call_output", output },
+      timestamp,
     },
   });
 }
@@ -653,6 +659,12 @@ test("large allowance readings move to scrollable details without hiding the clo
   t.send("\r");
   await expect(budget).resolves.toBeUndefined();
   t.send("d");
+  t.dashboard.scroll(1);
+  const reading = t.frame();
+  expect(reading).toContain("pool-1");
+  toolOutput(t.dashboard, "Background event");
+  expect(t.frame()).toEqual(reading);
+  t.send("\u001B[F");
   const pages = new Set<string>();
   while (!pages.has(t.frame())) {
     pages.add(t.frame());
@@ -1748,16 +1760,12 @@ test.each(["complete", "partial", "missing"] as const)(
 test("a late earlier worker event does not move the scrolled Details viewport", () => {
   using t = terminal({}, 100, 10);
   const event = (second: number, label: string, worker = 1) =>
-    t.dashboard.recordDetails({
-      threadId: String(worker),
-      parentThreadId: null,
+    toolOutput(
+      t.dashboard,
+      label,
       worker,
-      event: {
-        type: "response_item",
-        payload: { type: "function_call_output", output: label },
-        timestamp: new Date(STARTED_AT + second * 1_000).toISOString(),
-      },
-    });
+      new Date(STARTED_AT + second * 1_000).toISOString(),
+    );
   for (let i = 0; i < 12; i++) event(i * 2, "row " + i);
   t.send("d");
   t.dashboard.scroll(3);
@@ -1782,4 +1790,13 @@ test("a late earlier worker event does not move the scrolled Details viewport", 
   expect(visible()).toEqual(filtered);
   event(5, "visible worker output", 1);
   expect(visible()).toEqual(filtered);
+
+  event(24, "wrapped ".repeat(100));
+  t.stream.columns = 64;
+  t.send("\u001B[F");
+  t.dashboard.scroll(2);
+  const wrapped = t.frame();
+  expect(wrapped).toContain("wrapped");
+  event(7, "earlier after resize");
+  expect(t.frame()).toEqual(wrapped);
 });

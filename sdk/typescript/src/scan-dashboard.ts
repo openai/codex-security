@@ -184,13 +184,15 @@ export class ScanDashboard {
     TimedScanActivity,
     { width: number; icon: string | undefined; lines: DashboardActivityLine[] }
   >();
-  readonly #details: (ScanSessionEvent & { recordedAt: number })[] = [];
+  readonly #details: (ScanSessionEvent & {
+    recordedAt: number;
+    row: number;
+  })[] = [];
   #detailsCache: {
     width: number;
     source: "all" | "main" | number;
     count: number;
     lines: DashboardActivityLine[];
-    rowStarts: number[];
     summaries: Map<string, Set<string>>;
   } | null = null;
   #stage = "Preparing scan";
@@ -711,6 +713,7 @@ export class ScanDashboard {
       typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
     const entry = {
       ...session,
+      row: 0,
       recordedAt: Number.isNaN(recordedAt)
         ? this.#options.clock.now()
         : recordedAt,
@@ -723,46 +726,33 @@ export class ScanDashboard {
     const index = this.#details.findLastIndex(
       (event) => event.recordedAt <= entry.recordedAt,
     );
-    const before = this.#detailsCache;
     const offset = this.#scrollOffset;
-    // For an out-of-order event, anchor the first visible row to its event.
-    let anchor = -1;
-    if (previousRows !== undefined && index + 1 < this.#details.length) {
+    let anchor;
+    let firstRow = 0;
+    if (previousRows !== undefined) {
       const { footer, details } = this.#usageLayout();
-      const anchorRow = Math.max(
+      firstRow = Math.max(
         0,
         previousRows +
           details.length -
           this.#activityRows(footer.length) -
           offset,
       );
-      if (anchorRow < previousRows)
-        anchor =
-          before?.rowStarts.findLastIndex((start) => start <= anchorRow) ?? -1;
+      if (firstRow < previousRows && index + 1 < this.#details.length)
+        anchor = this.#details.findLast((detail) => detail.row <= firstRow);
     }
+    const oldStart = anchor?.row ?? 0;
     this.#details.splice(index + 1, 0, entry);
-    if (index + 1 < (this.#detailsCache?.count ?? 0)) {
-      this.#detailsCache = null;
-    }
-    if (previousRows !== undefined) {
+    if (index + 1 < (this.#detailsCache?.count ?? 0)) this.#detailsCache = null;
+    // Usage readings follow every event. If they fill the viewport, its
+    // distance from the end is already correct.
+    if (previousRows !== undefined && firstRow < previousRows) {
       const change = detailRows() - previousRows;
-      // Formatting an event can switch the view or return it to live.
-      if (this.#view === "details" && this.#scrollOffset !== 0) {
-        const after = this.#detailsCache;
-        const oldStart = before?.rowStarts[anchor];
-        const newStart = after?.rowStarts[anchor + (index < anchor ? 1 : 0)];
-        if (
-          oldStart !== undefined &&
-          newStart !== undefined &&
-          before?.width === after?.width &&
-          before?.source === after?.source &&
-          offset === this.#scrollOffset
-        ) {
-          const rowsBefore = newStart - oldStart;
-          this.#scrollOffset = Math.max(0, offset + change - rowsBefore);
-        } else {
-          this.#scrollOffset += Math.max(0, change);
-        }
+      // Reformatting updates the same event's row, even across wrapped lines.
+      // A view or scroll change made during formatting takes precedence.
+      if (this.#view === "details" && this.#scrollOffset === offset) {
+        const moved = (anchor?.row ?? 0) - oldStart;
+        this.#scrollOffset = Math.max(0, offset + change - moved);
       }
     }
     if (this.#view === "details") this.#scheduleRefresh();
@@ -1227,14 +1217,13 @@ export class ScanDashboard {
           source: this.#source,
           count: 0,
           lines: [],
-          rowStarts: [],
           summaries: new Map(),
         };
       }
       while (cache.count < this.#details.length) {
-        cache.rowStarts[cache.count] = cache.lines.length;
-        const { threadId, worker, event, recordedAt } =
-          this.#details[cache.count++]!;
+        const detail = this.#details[cache.count++]!;
+        detail.row = cache.lines.length;
+        const { threadId, worker, event, recordedAt } = detail;
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }
