@@ -121,7 +121,7 @@ export class SessionUsage {
   nativeUsage: ScanTokenUsage | null = null;
   tokensUpdatedAt: string | null = null;
   accountRateLimits: Map<string, ScanAccountRateLimit> | null;
-  responseUsage: ScanTokenUsage | null = null;
+  responseUsage: ScanTokenUsage | null | undefined;
   responseIds = new Set<string>();
   eventPosition = 0;
   events?: SessionObservation<Record<string, unknown>>[];
@@ -222,6 +222,10 @@ export function readSessionEvent(
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
     const responses = session.responseUsage;
+    if (responses === null) {
+      session.nativeUsage = session.usage = null;
+      return;
+    }
     const recorded =
       total !== null && shouldReplaceUsage(responses, total)
         ? total
@@ -415,6 +419,7 @@ export function readSessionEvent(
   // A later legacy snapshot can correct earlier writes only if the native
   // record for those counters omitted them.
   const measured =
+    session.responseUsage !== null &&
     ownUsage !== null &&
     shouldReplaceUsage(session.usage, ownUsage) &&
     shouldReplaceUsage(session.nativeUsage, ownUsage, true);
