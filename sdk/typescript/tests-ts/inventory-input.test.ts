@@ -21,7 +21,7 @@ import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
-import { normalizeExcludedPaths, normalizeTarget } from "../src/targets.js";
+import { normalizeScanScope } from "../src/targets.js";
 
 const inventory = "generate-in-scope-files";
 const scoped = "make-repo-scope-input";
@@ -218,11 +218,9 @@ test.each([
   },
 );
 
-test("folder exclusions follow case aliases only when they select the same directory", async () => {
+test("folder exclusions follow case aliases only when they select the same directory", () => {
   const f = fixture();
-  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = JSON.stringify(
-    normalizeExcludedPaths(["alias/skip"]),
-  );
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["alias/skip"]';
   f.write("src/skip/file");
   f.write("src/skip-other/file");
   f.write(".gitignore", "tracked\n");
@@ -236,8 +234,37 @@ test("folder exclusions follow case aliases only when they select the same direc
   }
   expect(f.files("ALIAS")).toEqual(["ALIAS/skip-other/file"]);
   expect(f.files(alternate)).toEqual(["src/skip-other/file"]);
-  const target = await normalizeTarget(f.repo, ["ALIAS"]);
-  expect(f.paths(...target.paths)).toEqual(["src/skip-other/file"]);
+});
+
+test("SDK path scans preserve exclusions only through selected aliases", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  f.write("src/keep");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  const alternate = join(f.repo, "ALIAS");
+  if (!existsSync(alternate)) {
+    symlinkSync(join(f.repo, "src"), alternate, "junction");
+    f.write("Alias/skip/file");
+    expect(await scan("Alias", "alias/skip")).toEqual(["Alias/skip/file"]);
+  }
+  async function scan(path: string, exclusion: string) {
+    const { normalized, excludePaths } = await normalizeScanScope(
+      f.repo,
+      [path],
+      [exclusion],
+    );
+    f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+      JSON.stringify(excludePaths);
+    return f.paths(...normalized.paths);
+  }
+  expect(await scan("ALIAS", "alias/skip")).toEqual(["src/keep"]);
+  expect(await scan("alias/skip/..", "alias/skip")).toEqual(["src/keep"]);
+  expect(await scan("ALIAS", "alias")).toEqual([]);
+  expect(await scan("ALIAS/skip/file", "alias/skip")).toEqual([]);
+  expect(await scan("src", "alias/skip")).toEqual([
+    "src/keep",
+    "src/skip/file",
+  ]);
 });
 
 test("a denied exclusion lookup preserves the previous inventory", () => {

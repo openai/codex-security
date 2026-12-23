@@ -5,11 +5,8 @@ import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutFailure, savedVolume } from "./scan-target";
-import {
-  type FileVersions,
-  openScanReadRoot,
-  requireScanParents,
-} from "../scan-read-root";
+import { openScanReadRoot, requireScanParents } from "../scan-read-root";
+import { verifyCompletionFiles } from "./completion-parent";
 import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
@@ -244,12 +241,14 @@ export async function remediationCheckoutSnapshot(
   return snapshot;
 }
 
+export type PatchCheck = { verify?: () => void };
+
 export async function requireMatchingPatchDigest(
   database: DatabaseSync,
   scanId: string,
   relative: string | null,
   digest: string | null,
-  versions?: FileVersions,
+  check?: PatchCheck,
 ) {
   if (relative === null || digest === null)
     throw new Error(
@@ -265,16 +264,19 @@ export async function requireMatchingPatchDigest(
   let bytes;
   try {
     const uid = process.geteuid?.();
-    if (uid !== undefined && reader.verify().uid !== BigInt(uid))
+    const identity = reader.verify();
+    if (uid !== undefined && identity.uid !== BigInt(uid))
       throw new Error("Scan directory must be owned by the current user.");
     if (uid !== undefined) requireScanParents(directory, uid);
     try {
       const path = portableRelativePath(relative, "Patch path");
-      if (versions) {
+      if (check) {
         const file = reader.openFile(path);
         if (!file) throw new Error("The reviewed patch file was not found.");
         try {
-          versions.set(path, file.stat());
+          const versions = new Map([[path, file.stat()]]);
+          check.verify = () =>
+            verifyCompletionFiles(directory, identity, versions);
           bytes = await file.readBytes();
         } finally {
           file.close();
@@ -283,7 +285,7 @@ export async function requireMatchingPatchDigest(
       } else actual = (await fileHash(reader, path)).digest;
       reader.verify();
     } catch (cause) {
-      if (versions) throw cause;
+      if (check) throw cause;
       throw new Error(patchError);
     }
   } finally {

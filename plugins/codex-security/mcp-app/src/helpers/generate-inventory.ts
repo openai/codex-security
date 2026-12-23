@@ -454,21 +454,7 @@ export async function generateInventory(
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));
-    // The SDK writes canonical targets to the scopes file. Project exclusions
-    // under an alias of a selected directory onto that same directory only.
-    const names = new Set(exclusions);
-    const targets = new Set(resolved);
-    for (const scope of exclusions) {
-      for (const prefix of ancestors(dirname(scope))) {
-        if (prefix === ".") break;
-        const dir = canonical(append(repo, prefix), false);
-        if (targets.has(dir)) {
-          names.add(inside(repo, append(dir, scope.slice(prefix.length + 1))));
-          break;
-        }
-      }
-    }
-    const excluded = exclusionMatcher(repo, [...names]);
+    const excluded = exclusionMatcher(repo, exclusions);
     for (const selected of resolved) {
       for (const path of await scopeCandidates(repo, selected, excluded)) {
         let name: string;

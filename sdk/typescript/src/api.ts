@@ -387,8 +387,7 @@ import {
 import {
   pathAncestors,
   normalizeRepository,
-  normalizeTarget,
-  normalizeExcludedPaths,
+  normalizeScanScope,
   gitMarkerRoot,
   repositoryRevision,
   resolveRepositoryPath,
@@ -2404,7 +2403,9 @@ export class CodexSecurity {
         leads,
         prompts,
       } = inputs;
-      options = { ...options, ...prompts, excludePaths: inputs.excludePaths };
+      // Recovery identifies the caller's request before checkout-specific alias expansion.
+      const request = { ...options, ...prompts };
+      options = { ...request, excludePaths: inputs.excludePaths };
       checkOpen();
       let temporaryRoot: string | undefined;
       if (
@@ -2990,7 +2991,7 @@ export class CodexSecurity {
       checkOpen();
       const recipe = {
         ...scanRecipe(expectation, options, scanKnowledge),
-        scanRequestDigest: scanRequestDigest(this.config, options, repo),
+        scanRequestDigest: scanRequestDigest(this.config, request, repo),
         scanRequestMaxCostUsd: options.maxCostUsd,
         config: recipeConfig,
         ...(deepScanConfiguration && {
@@ -6028,8 +6029,12 @@ export class CodexSecurity {
     throwIfAborted(signal);
     const requestedTarget = options.target ?? "repository";
     validatedGitEnvironment(this.#dependencies.environment);
-    const normalized = await normalizeTarget(repo, requestedTarget, signal);
-    const excludePaths = normalizeExcludedPaths(options.excludePaths);
+    const { normalized, excludePaths } = await normalizeScanScope(
+      repo,
+      requestedTarget,
+      options.excludePaths,
+      signal,
+    );
     throwIfAborted(signal);
     const mode = options.mode ?? DEFAULT_SCAN_MODE;
     validateMode(normalized, mode);

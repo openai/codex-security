@@ -13,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { FileVersions } from "../scan-read-root";
 import { decodeGitPath, encodeGitPath } from "../helpers/inventory-git";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
@@ -26,6 +25,7 @@ import {
   untrackedNames,
 } from "./checkout-digest";
 import {
+  type PatchCheck,
   prepareCheckoutSnapshot,
   readScan,
   remediationCheckoutSnapshot,
@@ -149,7 +149,7 @@ export async function appliedDigest(
   database: DatabaseSync,
   scanId: string,
   current: Attempt,
-  versions: FileVersions = new Map(),
+  check: PatchCheck = {},
 ) {
   const {
     base_revision: revision,
@@ -164,7 +164,7 @@ export async function appliedDigest(
     scanId,
     path,
     digest,
-    versions,
+    check,
   ).catch(applyNotRecorded);
   if (!bytes) return;
   const snapshot = await prepareCheckoutSnapshot(

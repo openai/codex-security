@@ -1,9 +1,10 @@
-import { type FileVersions, openScanReadRoot } from "../scan-read-root";
+import { openScanReadRoot } from "../scan-read-root";
 import { hash } from "node:crypto";
 import { posix } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import {
+  type PatchCheck,
   readScan,
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
@@ -177,7 +178,7 @@ export async function prepareWorker(
     throw new Error(
       "The remediation base revision changed. Regenerate the patch before applying it.",
     );
-  const versions: FileVersions = new Map();
+  const check: PatchCheck = {};
   let replay = current.replay_paths_json;
   if (action === "generate" || action === "verify") {
     const generate = action === "generate";
@@ -188,7 +189,7 @@ export async function prepareWorker(
         scanId,
         patch.path,
         patch.digest,
-        generate ? versions : undefined,
+        generate ? check : undefined,
       ));
     if (
       !(await remediationCheckoutSnapshot(
@@ -209,7 +210,7 @@ export async function prepareWorker(
     throw new Error("Verified remediation requires a verification summary.");
   const applied =
     action === "apply"
-      ? await appliedDigest(database, scanId, current, versions)
+      ? await appliedDigest(database, scanId, current, check)
       : current.applied_content_digest;
   if (applied === undefined) return;
 
@@ -217,15 +218,8 @@ export async function prepareWorker(
     // Replay and rendering can outlive the patch we read. Check its name
     // and version just before commit, even for a response without a preview.
     verifyPatch() {
-      if (!versions.size) return;
       try {
-        const { directory } = readScan(database, scanId);
-        const root = openScanReadRoot(directory, true, versions);
-        try {
-          root.verifyOutputs();
-        } finally {
-          root.close();
-        }
+        check.verify?.();
       } catch (cause) {
         if (action === "apply") applyNotRecorded(cause);
         throw cause;

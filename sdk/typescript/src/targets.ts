@@ -24,6 +24,7 @@ import {
   dirname,
   isAbsolute,
   join,
+  posix,
   relative,
   resolve,
   sep,
@@ -699,14 +700,67 @@ export async function normalizeTarget(
   target: ScanTarget,
   signal?: AbortSignal,
 ): Promise<ResolvedTarget> {
-  const resolved = await normalizeSourceTarget(repository, target, signal);
+  return (await normalizeScanScope(repository, target, undefined, signal))
+    .normalized;
+}
+
+export async function normalizeScanScope(
+  repository: string,
+  target: ScanTarget,
+  rawExclusions: readonly string[] | undefined,
+  signal?: AbortSignal,
+) {
+  const literal = normalizeExcludedPaths(rawExclusions);
+  const exclusions = new Set(literal);
+  const fold = (name: string) => name.normalize().toLowerCase().toUpperCase();
+  // Only the requested spelling tells us which alias the user selected.
+  // Preserve its exclusions when the SDK saves canonical paths for a retry.
+  async function project(root: string, candidate: string, selected: string) {
+    const requested = relativeWithin(root, candidate)?.split(sep).join("/");
+    if (!requested || requested === selected) return;
+    // On POSIX, collapsing link/.. can name an entirely different directory.
+    if (
+      candidate !== resolve(candidate) &&
+      (await abortable(
+        () => realpath(resolve(candidate)).catch(nullIfMissingPath),
+        signal,
+      )) !== resolve(root, selected)
+    )
+      return;
+    const parts = requested.split("/");
+    for (const path of literal) {
+      const excluded = path.split("/");
+      const depth = Math.min(parts.length, excluded.length);
+      const left = parts.slice(0, depth).join("/");
+      const right = excluded.slice(0, depth).join("/");
+      if (left !== right) {
+        if (fold(left) !== fold(right)) continue;
+        const [actual, alternate] = await abortable(
+          () =>
+            Promise.all([
+              realpath(join(root, left)),
+              realpath(join(root, right)).catch(nullIfMissingPath),
+            ]),
+          signal,
+        );
+        if (actual !== alternate) continue;
+      }
+      exclusions.add(posix.join(selected, ...excluded.slice(depth)));
+    }
+  }
+  const resolved = await normalizeSourceTarget(
+    repository,
+    target,
+    signal,
+    literal.length ? project : undefined,
+  );
   for (const normalized of resolved.paths) {
     if (normalizedScanRelativePath(normalized, true) === undefined)
       throw new InvalidTargetError(
         `Path target cannot be stored in a scan manifest: ${JSON.stringify(normalized)}`,
       );
   }
-  return resolved;
+  return { normalized: resolved, excludePaths: [...exclusions] };
 }
 
 // Policy drafts share checkout safeguards but do not store scan path targets.
@@ -714,6 +768,11 @@ export async function normalizeSourceTarget(
   repository: string,
   target: ScanTarget,
   signal?: AbortSignal,
+  project?: (
+    root: string,
+    candidate: string,
+    selected: string,
+  ) => Promise<void>,
 ): Promise<ResolvedTarget> {
   const root = await normalizeRepository(repository, signal);
   throwIfAborted(signal);
@@ -805,6 +864,7 @@ export async function normalizeSourceTarget(
       );
     }
     const normalized = relativePath.split(sep).join("/") || ".";
+    if (project) await project(root, candidate, normalized);
     paths.add(normalized);
   }
   const [first, ...rest] = paths;
