@@ -1,14 +1,37 @@
-<!-- release-version: 0.16.0 -->
+<!-- release-version: 0.17.0 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-`cs optimize-container` is now a regular CLI command. It can compare services deployed together, test batch jobs and estimate storage across hosts.
+`cs patch --mode multi-pass` now applies the best reviewed patch even if every candidate scores below 7/10. The CLI shows the score and the judge’s full feedback in the terminal and in draft pull or merge requests. The [multi-pass skill](https://github.com/openai/codex-security/blob/npm-v0.17.0/docs/multi-pass.md#propose-a-patch-in-the-plugin) returns the reviewed diff and leaves your checkout unchanged.
 
-- **Scan results.** Standard scans count each explicitly reviewed file once. [Scan comparisons](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#matching-saved-scans) mark a finding `resolved` only when every prior occurrence has a documented fix at the scanned commit and the review covered every affected location.
-- **Credential alerts.** Standard, Deep and diff scans can [skip standalone alerts for known-format API keys and tokens](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#checked-in-credentials) via `SECURITY.md`. Passwords and runtime leaks remain in scope. Diff scans use the base commit’s policy.
-- **Cloud publishing.** Preview and publish a [saved scanner import](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#import-vendor-findings-locally) with `--import-id` without the original export. Cloud now accepts verified CrowdStrike Falcon Cloud Security 4.x IaC and Tenable One Code Repository findings.
+- **Saved findings.** Run `cs findings show OCCURRENCE_ID` in a terminal to preview the validation method, outcome, evidence and limitations. Check the scan report for the full details.
+- **Dependency investigations.** Validation instructions now tell agents to follow multiline imports and distinguish runtime aliases from type-only imports. Resuming an investigation preserves pending service lookups and the project each file belongs to.
+- **Finding evidence.** Standard and Deep scans now ask reviewers to trace distinct inputs to the same operation, verify each claimed effect and flag unresolved parser behavior in the report. A grouped finding should explain how each input reaches the reported effect.
+- **Scan scope and recovery.** New local scans recognize exclusions when the same file has a different spelling on disk. Deep Scan respects Git ignore rules in selected directories and preserves worker errors during recovery. Stopped scans retain findings with non-Latin identifiers.
+- **Progress and cost.** Worker events count once as saved logs catch up. Component costs use recorded usage, and token totals too large to report accurately are omitted.
+
+<details>
+<summary>How version checks changed for NuGet, RubyGems and Packagist</summary>
+
+`cs validate` now uses each ecosystem’s version rules to check OSV advisory ranges and lists of affected releases.
+
+**Before and after.** In this example, the OSV advisory saved in `run.sqlite` covers every release of `NuGet:Example.Codec` before `6.0.0`. The command is unchanged.
+
+```sh
+echo '{"package":"NuGet:Example.Codec","version":"6.0.0-rc.1"}' |
+  cs validate session is-version-affected --state run.sqlite --json-stdin
+```
+
+| Version checked | `affected` in 0.16.0  | `affected` in 0.17.0 |
+| --------------- | --------------------- | -------------------- |
+| `6.0.0-rc.1`    | `null` (inconclusive) | `true`               |
+| `6.0.0`         | `null` (inconclusive) | `false`              |
+
+To assess exposure, verify which build ran and whether your application can reach the vulnerable code.
+
+</details>
 
 <!-- release-section: highlights:end -->
 
@@ -16,30 +39,10 @@
 
 ## Upgrade notes
 
-**Container jobs.** Remove `--experimental` from `--plan`, `--demo` and `--skill` invocations. The old syntax exits with status 2.
+**Breaking change for multi-pass automation.** In 0.16.0, the CLI withheld patches below 7/10. In 0.17.0, `accepted` can include a lower score. If your workflow depends on the old threshold, run [multi-pass patching](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#choose-a-patch-mode) in a clean, disposable checkout with `--json` and omit `--create-pr`. Check each accepted patch’s `score` and `feedback` before keeping or publishing the edits. To review a diff before applying it, use the plugin skill or the [resumable workflow](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/hosted-remediation.md#resumable-patches).
 
-```sh
-# Before (0.15.1)
-cs optimize-container --experimental --plan plan.json
-
-# After (0.16.0)
-cs optimize-container --plan plan.json
-```
-
-- **Probes.** Both app and dev images must pass the workload. Return boolean `true` for each check, list string results under `observations` and add `stateRead` and `stateWrite` for stateful plans.
-- **Selection.** By default, the app must shrink without increasing either combined app/dev storage or the bytes needed to install and update the app once. Shared layers count once. Unknown costs block selection. If no pair qualifies (exit 1), check `savings.blockers` on compatible pairs. See the [plan guide](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#optimize-a-container-image).
-
-**OpenAI defaults.** Local `patch`, `verify-fix` and `validate` prefer Daybreak Blue when available. Use `--codex daybreak=false` for Standard access. [Multi-pass CLI patches](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#choose-a-patch-model) default to `gpt-6-sol`. Use `--model` for all roles or set `--solver-model`, `--reviewer-model` and `--judge-model` separately. Changing models starts a new checkpoint.
-
-**CI scripts.** For patching, fix verification, publishing and validation provider submissions, `--scan latest` stays in the current worktree. Pass a scan ID to select another checkout. Use `--dry-run=false` instead of `--dry-run false`. The same rule applies to `--mock`, `--create-pr` and `--external-sandbox`.
-
-<details>
-<summary>Other checks for scan runners</summary>
-
-- **Deep Scan.** Temporary profiles can contain credentials. After a crash, wait for all scans sharing `CODEX_HOME` to stop before [removing leftover profiles](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#configure-deep-scans).
-- **Bulk scans.** If a saved request can’t be verified, restore its registration and receipt. [`--recover`](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#recovering-failed-or-interrupted-bulk-scans) can start a new, billable attempt.
-- **Pre-commit hooks.** [Reinstall generated hooks](https://github.com/openai/codex-security/blob/npm-v0.16.0/sdk/typescript/docs/cli.md#local-pre-commit-checks) to check staged files marked `assume-unchanged` or `skip-worktree`.
-
-</details>
+- **Validation in CI.** Package reports distinguish a `blocked` investigation from `pending` checks that never started. Treat both as unresolved. The blocked advisory shows the reason and, when available, the affected scope and evidence.
+- **Automated patches.** `cs patch --create-pr` stops before pushing if GitHub or GitLab returns incomplete review data or a full page of 100 results without a match for the source project and commit. Inspect the branch’s open pull or merge requests before publishing the saved commit manually.
+- **GitHub Enterprise Server.** If you use `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` for [draft patch reviews](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#create-or-resume-a-draft-pull-request), set `GH_HOST` to the push host and HTTPS port or use a host-qualified `GH_REPO`.
 
 <!-- release-section: upgrades:end -->
