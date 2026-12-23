@@ -3967,9 +3967,10 @@ These flags customize `--mode multi-pass` (serial by default).
 - `--allow-no-patch` enables judge-confirmed existing fixes. Requires
   `--candidates` and defaults off.
 - `--min-score N` sets the minimum final score to apply or publish a patch
-  (0–10, including decimals). The **strict default is 7/10**. For custom
-  workflows, use `--min-score 6` to accept 6/10 or higher, or `--min-score 0`
-  to accept any reviewed score. Review rounds and early stopping stay the same.
+  (0–10, including decimals). The default (`0`) accepts the best reviewed
+  patch regardless of score. The judge considers 7/10 the lowest score
+  for a plausible fix. Use `--min-score 7` to withhold lower-scoring
+  patches. Review rounds and early stopping stay the same.
 - `--max-rounds N` limits rounds per finding (default `3`).
 
 `--candidates` and `--max-rounds` take positive integers. Larger values

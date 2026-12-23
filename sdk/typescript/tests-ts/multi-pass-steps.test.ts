@@ -258,8 +258,8 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("a rejected patch exports evidence without a winner", async () => {
-  const { cli, judge, submit, repository } = await fixture();
+test("minScore 7 withholds a rejected patch and exports evidence", async () => {
+  const { cli, judge, submit, repository } = await fixture({ minScore: 7 });
   const { request, decision } = await judge(5);
   expect(await submit(request, decision)).toMatchObject({ status: "ready" });
   expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
@@ -274,12 +274,13 @@ test("a rejected patch exports evidence without a winner", async () => {
   expect(git(repository, "status", "--porcelain")).toBe("");
 });
 
-test("minScore can return a patch the judge did not select", async () => {
-  const { cli, judge, submit } = await fixture({ minScore: 6 });
-  const { request, decision } = await judge(6);
+test("finalize returns even a zero-score patch by default", async () => {
+  const { cli, judge, submit } = await fixture();
+  const { request, decision } = await judge(0);
   await submit(request, decision);
   const result = await cli("finalize");
   expect(result.status).toBe("accepted");
+  expect(result.rating.score).toBe(0);
   expect(result.evidence[0].selected_patch_id).toBeNull();
   expect(result.candidate.output.patch).toContain("+fix 1");
 });

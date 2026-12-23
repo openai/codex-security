@@ -221,7 +221,7 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
 // Checkpoints use the round threshold so changing --min-score can reuse the reviews.
 function withMinimum(
   result: MultiPassPatchResult,
-  minScore = flow.acceptThreshold,
+  minScore = 0,
 ): MultiPassPatchResult {
   return result.status === "accepted" && result.rating.score < minScore
     ? { status: "failed", rounds: result.rounds, rating: result.rating }
@@ -385,7 +385,7 @@ function verifyCheckpoint(
       ? rounds.map((r) => ({ ...r, reassessment: undefined }))
       : rounds,
   );
-  const result = withMinimum(best);
+  const result = withMinimum(best, flow.acceptThreshold);
   const accepted = result.status === "accepted" ? result : undefined;
   if (
     (status !== "running" && result.status !== status) ||
@@ -600,7 +600,7 @@ export async function runController(
     recordDecision(record, await judge(record, history, false));
     actions[record.round - 1] = actionFor(record);
     progress(record);
-    retain(state, withMinimum(bestResult(state.rounds)));
+    retain(state, withMinimum(bestResult(state.rounds), flow.acceptThreshold));
     await save();
   }
 
@@ -642,7 +642,7 @@ export async function runController(
     }
     signal.throwIfAborted();
     const best = bestResult(rounds);
-    const result = withMinimum(best);
+    const result = withMinimum(best, flow.acceptThreshold);
     retain(state, result);
     state.status = result.status;
     await save();

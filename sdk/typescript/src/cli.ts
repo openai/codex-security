@@ -781,9 +781,9 @@ const MULTI_PASS_OPTIONS = commandOptions({
     .min(0)
     .max(10)
     .optional()
-    .meta({ default: 7 })
+    .meta({ default: 0 })
     .describe(
-      "Minimum score to apply a multi-pass patch (0–10). The strict default is 7/10. Use 0 to accept any reviewed score.",
+      "Minimum final score to apply a patch (0–10, default 0). Use 7 to require a fix the judge considers plausible.",
     ),
   maxRounds: positiveInteger
     .optional()
@@ -8642,8 +8642,7 @@ export async function main(
         {
           args: { issues: ["finding.md"] },
           options: { mode: "multi-pass" },
-          description:
-            "Compare two patches and apply the best qualifying patch.",
+          description: "Apply the best reviewed patch regardless of score.",
         },
       ],
       output: jsonDocument.optional(),
@@ -13023,7 +13022,7 @@ async function runMultiPassPatches(
   const { applyMultiPassWinner, runMultiPassWorker, withFinalPatch } =
     await import("./multi-pass/patch.js");
   const { flow } = await import("./multi-pass/prompts.js");
-  const minScore = options.minScore ?? flow.acceptThreshold;
+  const minScore = options.minScore ?? 0;
   const { digest, runTurn, verifyFinal } = await prepareMultiPassRuntime(
     options,
     repository,

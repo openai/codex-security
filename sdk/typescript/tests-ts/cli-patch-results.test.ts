@@ -219,7 +219,7 @@ describe("patch outcomes", () => {
     ["standard", 0],
     ["multi-pass", 0],
     ["standard", 2], // No edit.
-    ["multi-pass", 1], // Judge rejected the edit.
+    ["multi-pass", 1], // Below the requested minimum.
   ] as const)(
     "%s preserves local work and reports the applied diff (exit %i)",
     async (mode, status) => {
@@ -237,7 +237,7 @@ describe("patch outcomes", () => {
       const args = ["issue", "--mode", mode];
       if (mode === "multi-pass") {
         args.push("--candidates", "1", "--max-rounds", "1");
-        if (applied) args.push("--min-score", "0");
+        args.push("--min-score", applied ? "0" : "7");
         script.scores = [0];
       }
       const outcome = await f.patch(args, {

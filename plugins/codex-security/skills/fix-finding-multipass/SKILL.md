@@ -42,7 +42,7 @@ After judging, add the round's finalized patches, reviews, ratings and selection
 
 Choose the highest-scoring patch across all rounds, including rejected patches. Use reassessed scores when available. Break ties by earlier round, then lowest patch ID. If no patch was reviewed, explain why and stop.
 
-Enforce a strict 7/10 minimum by default. Apply any user-specified minimum (0–10) only to the final score. For example, “Accept 6/10 or higher” means `--min-score 6`. With `--min-score 0`, return the best reviewed patch regardless of its score.
+By default (`--min-score 0`), return the best reviewed patch regardless of score. Apply any requested minimum (0–10) only to the final score. The judge considers 7/10 the lowest score for a plausible fix. Use `--min-score 7` if the user asks to withhold patches with substantial defects or uncertainty.
 
 - **Below the minimum**, return only the score and the judge's feedback.
 - **At or above the minimum**, replay the diff on a fresh copy of the base. If the Git tree ID differs from the reviewed tree ID, report the mismatch and stop. Return the unapplied diff, PR description, score, evidence and remaining risks. For scores below 7/10, include the judge's explanation in both the response and the PR description.

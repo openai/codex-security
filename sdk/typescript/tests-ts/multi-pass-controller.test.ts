@@ -96,7 +96,7 @@ const existingFix = {
 test.each([6, 9])(
   "a mixed round scores only the real patch (%i/10) and preserves the dissenting report",
   async (score) => {
-    const f = await fixture(2, 1, { allowNoPatch: true });
+    const f = await fixture(2, 1, { allowNoPatch: true, minScore: 7 });
     f.backend.solve = async () =>
       ++f.calls.solves === 1
         ? { already_fixed: existingFix }
@@ -386,8 +386,8 @@ test("only a selected parallel repair carries forward and earlier winners surviv
   expect(f.calls.reviews).toBe(12);
 });
 
-test("a lower minimum breaks ties by round then patch ID", async () => {
-  const f = await fixture(3, 2, { minScore: 6 });
+test("default selection includes rejected patches and breaks ties by round then ID", async () => {
+  const f = await fixture(3, 2);
   f.backend.rank = async (attempts) => {
     const decision = scoreAll(attempts, 6);
     if (attempts.length > 1)
@@ -410,6 +410,7 @@ test("a lower minimum breaks ties by round then patch ID", async () => {
 test("concurrent runs keep distinct rejection routes for progress and replay", async () => {
   const stop = await fixture(1, 3, {
     routes: { ...flow.graph.serial, on_rejected: "select" },
+    minScore: 7,
   });
   const refine = await fixture();
   for (const f of [stop, refine])
@@ -417,7 +418,7 @@ test("concurrent runs keep distinct rejection routes for progress and replay", a
   const results = await Promise.all([stop.run(), refine.run()]);
   expect(results).toMatchObject([
     { status: "failed", rounds: 1, rating: { score: 6 } },
-    { status: "failed", rounds: 3, rating: { score: 6 } },
+    { status: "accepted", rounds: 3, rating: { score: 6 } },
   ]);
   expect(stop.events.at(-1)).toMatchObject({ stage: "scored", revise: false });
   expect(refine.events.find((e) => e.stage === "scored")?.revise).toBe(true);
@@ -483,7 +484,7 @@ test("a mixed parallel rejection restarts and retains the parallel policy after 
 });
 
 test("resumes a failed reassessment with the same evidence and discards a provisional winner", async () => {
-  const f = await fixture();
+  const f = await fixture(undefined, 3, { minScore: 7 });
   const judgments: number[] = [];
   f.backend.rank = async (attempts, history, reassess, _signal, round) => {
     judgments.push(round);

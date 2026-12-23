@@ -212,7 +212,7 @@ describe("scan and patch workflow", () => {
       mode: { enum: ["standard", "multi-pass"], default: "standard" },
       candidates: { type: "integer" },
       allowNoPatch: { type: "boolean", default: false },
-      minScore: { type: "number", minimum: 0, maximum: 10, default: 7 },
+      minScore: { type: "number", minimum: 0, maximum: 10, default: 0 },
       maxRounds: { type: "integer", default: 3 },
     });
     expect((await schema("patch")).candidates).not.toHaveProperty("default");

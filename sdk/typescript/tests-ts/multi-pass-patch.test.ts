@@ -269,11 +269,16 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
-test("changing the minimum reuses the best reassessed patch", async () => {
+test("the default publishes the best reassessed patch withheld by --min-score 7", async () => {
   const f = await fixture();
   f.script.scores = [8, 5, 4, 5, 6];
   f.remote();
-  const { exitCode, result, stderr } = await f.cli([...serial, "--create-pr"]);
+  const { exitCode, result, stderr } = await f.cli([
+    ...serial,
+    "--create-pr",
+    "--min-score",
+    "7",
+  ]);
   expect(exitCode, stderr).toBe(1);
   expect(result).toMatchObject({
     ok: false,
@@ -300,8 +305,9 @@ test("changing the minimum reuses the best reassessed patch", async () => {
   expect(strict.exitCode).toBe(1);
   expect(strict.stderr).toContain("below the minimum of 6.5/10");
 
-  const retry = await f.cli([...serial, "--min-score", "6"]);
+  const retry = await runPatch(f, true);
   expect(retry.exitCode, retry.stderr).toBe(0);
+  expect(retry.result.pullRequest.url).toBe("https://example.test/review/1");
   expect(retry.result.patches[0]).toMatchObject({ acceptedRound: 2, score: 6 });
   expect(retry.stderr).toContain(
     "6/10 in its final review. Reviewed the diff.",
@@ -758,7 +764,7 @@ test("an existing fix cannot hide another finding's rejection", async () => {
   const f = await fixture();
   f.script.scores = [6];
   const { exitCode, result } = await f.cli(
-    [...checkExisting, "Other path", "--max-rounds", "1"],
+    [...checkExisting, "Other path", "--max-rounds", "1", "--min-score=7"],
     {
       async runCodex(args, output) {
         if (
@@ -1017,7 +1023,7 @@ test("the earlier winner is applied at its reassessed score", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
   const { result, exitCode, stderr } = await f.cli(
-    [...serial, "--max-rounds", "2"],
+    [...serial, "--max-rounds", "2", "--min-score=7"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
     createCliTest(main, { stderr: true }),
   );
@@ -2028,7 +2034,8 @@ test.each([true, false])(
         return reportFixed(output!);
       return f.codex(args, output);
     };
-    const run = () => f.cli([...parallel, "--allow-no-patch"], { runCodex });
+    const run = () =>
+      f.cli([...parallel, "--allow-no-patch", "--min-score=7"], { runCodex });
     const first = await run();
     expect(first.exitCode, first.stderr).toBe(confirmed ? 0 : 1);
     expect(first.result.patches[0]).toMatchObject(
