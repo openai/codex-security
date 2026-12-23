@@ -32,6 +32,9 @@ import { readJsonLines } from "./support/json.js";
 import { PatchScript } from "./support/multi-pass.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+const proxy = fileURLToPath(
+  new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
+);
 type FixtureOptions = NonNullable<Parameters<typeof dependencies>[0]>;
 
 async function repositoryFixture(
@@ -134,9 +137,6 @@ async function sandboxPatch(
 ) {
   await using fixture = await repositoryFixture();
   const log = fixture.path("../requests.jsonl");
-  const proxy = fileURLToPath(
-    new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
-  );
   const batch = flags.includes("--scan");
   const outcome = await fixture.patch(batch ? flags : ["issue", ...flags], {
     ...(batch ? patchBatch(fixture.directory) : {}),
@@ -245,21 +245,42 @@ describe("patch outcomes", () => {
     expect(outcome.result.error.message).toContain("outside the checkout");
   });
 
-  test.skipIf(process.platform === "win32").each(["file", "directory"])(
-    "declines a script whose invocation path changes through a %s alias",
+  test
+    .skipIf(process.platform === "win32")
+    .each(["direct", "file", "directory"])(
+    "stops a batch before a %s launcher can load worker-writable inputs",
     async (kind) => {
       await using fixture = await repositoryFixture();
-      await mkdir(fixture.path("../bin"));
-      const script = fixture.path("../bin/codex");
+      await mkdir(fixture.path("../install/bin"), { recursive: true });
+      const script = fixture.path("../install/bin/codex");
       const alias = fixture.path("../dispatcher");
-      await writeFile(script, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-      await symlink(kind === "file" ? script : dirname(script), alias);
-      const executable = kind === "file" ? alias : join(alias, "codex");
+      const log = fixture.path("../launches");
+      // A package marker cannot protect this launcher's checkout dependency.
+      await writeFile(fixture.path("../install/codex-package.json"), "{}");
+      await writeFile(
+        script,
+        '#!/bin/sh\ncat "$1" >> "$2"\nshift 2\nexec "$@"\n',
+        { mode: 0o700 },
+      );
+      let executable = script;
+      if (kind !== "direct") {
+        await symlink(kind === "file" ? script : dirname(script), alias);
+        executable = kind === "file" ? alias : join(alias, "codex");
+      }
       const runner = nativeSkillRunner();
-      const outcome = await fixture.patch(["issue"], {
+      const file = fixture.path("app.ts");
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        ...patchBatch(fixture.directory),
         onCodex: (args, output, env) =>
-          runner(args, output, { ...env, CODEX_CLI_PATH: executable }),
+          runner([file, log, process.execPath, proxy, ...args], output, {
+            ...env,
+            CODEX_CLI_PATH: executable,
+            SYNTHETIC_PROVIDER_LOG: fixture.path("../requests.jsonl"),
+            SYNTHETIC_PATCH_FILE: file,
+          }),
       });
+      await expect(readFile(log)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(file, "utf8")).toBe("original\n");
       expect(outcome.status).toBe(2);
       expect(outcome.result.error.message).toContain("Set CODEX_CLI_PATH");
     },
@@ -413,9 +434,6 @@ describe("patch outcomes", () => {
     async (failure) => {
       await using fixture = await repositoryFixture();
       let turns = 0;
-      const proxy = fileURLToPath(
-        new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
-      );
       const outcome = await fixture.patch(["--scan", "scan-1"], {
         ...patchBatch(fixture.directory, 3),
         onCodex: async (args, output, environment) => {
@@ -481,7 +499,7 @@ describe("patch outcomes", () => {
         undefined,
         {
           type: "workspaceWrite",
-          writableRoots: [dirname(process.execPath)],
+          writableRoots: [join(dirname(process.execPath), "resources")],
         },
       );
       expect(result.threads).toBe(1);
@@ -515,9 +533,6 @@ describe("patch outcomes", () => {
         ? join(alias, basename(process.execPath))
         : alias;
       const runner = nativeSkillRunner();
-      const proxy = fileURLToPath(
-        new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
-      );
       const log = fixture.path("../requests.jsonl");
       let calls = 0;
       await fixture.patch(["--scan", "scan-1"], {

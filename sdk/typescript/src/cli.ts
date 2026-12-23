@@ -2111,7 +2111,7 @@ export async function hasStoredChatGPTSignIn(
 }
 
 interface SkillInvocation {
-  patch?: CodexCommand & { launcher: string };
+  patch?: Awaited<ReturnType<typeof pinPatchCommand>>;
 }
 
 // Later findings and verification reuse the first standard patch's executable.
@@ -2422,32 +2422,38 @@ async function pinPatchCommand(command: CodexCommand, checkout: string) {
   checkPatchRoot(checkout, selected);
   const [launcher, native] = await codexExecutableReadPaths(selected[0]);
   const alias = native === undefined && launcher !== command.command;
-  // Allow macOS system aliases without ignoring a user-controlled parent link.
-  const requested = resolve(command.command);
-  const systemAlias =
-    process.platform === "darwin" &&
-    /^\/(?:tmp|var|etc)\//u.test(requested) &&
-    launcher === "/private" + requested;
-  if (
-    alias &&
-    process.platform !== "win32" &&
-    requested !== launcher &&
-    !systemAlias
-  ) {
-    // Unlike a native shim, a shebang interpreter ignores argv[0].
-    const file = await open(launcher, "r");
-    const header = Buffer.alloc(2);
-    await file.read(header).finally(() => file.close());
-    if (header.toString() === "#!")
-      throw new ConfigurationError(
-        "Standard patching cannot preserve a script launcher's alias. Set CODEX_CLI_PATH to a direct Codex executable or launcher outside the checkout.",
-      );
-  }
+  const executable = native ?? launcher;
+  const directory = dirname(executable);
+  const parent = dirname(directory);
+  // Current installations and legacy npm packages keep resources beside
+  // the binary directory. A standalone binary owns its containing directory.
+  const distribution =
+    existsSync(join(parent, "codex-package.json")) ||
+    (basename(directory) === "codex" && basename(dirname(parent)) === "vendor")
+      ? parent
+      : directory;
+  // A script can load mutable dependencies even when its path is pinned.
+  // Only launch native binaries, including when npm metadata was present.
+  const file = await open(executable, "r");
+  const header = Buffer.alloc(4);
+  await file.read(header).finally(() => file.close());
+  const magic = header.toString("hex");
+  const supported =
+    process.platform === "win32"
+      ? magic.startsWith("4d5a") // PE
+      : process.platform === "darwin"
+        ? ["cffaedfe", "cafebabe", "cafebabf"].includes(magic) // Mach-O or universal
+        : magic === "7f454c46"; // ELF
+  if (!supported)
+    throw new ConfigurationError(
+      "Standard patching requires a native Codex executable. Set CODEX_CLI_PATH to that executable or use the bundled Codex installation.",
+    );
   return {
     ...command,
-    command: native ?? launcher,
+    command: executable,
     argv0: alias ? command.command : command.argv0,
     launcher,
+    distribution,
   };
 }
 
@@ -2458,15 +2464,12 @@ async function patchInstallCheck(
   directory: string,
   checkout: string,
 ) {
-  const distribution = dirname(dirname(command.command));
   const paths = [
     dirname(dirname(fileURLToPath(import.meta.url))),
     await bundledPluginRoot(),
     process.execPath,
     command.launcher,
-    existsSync(join(distribution, "codex-package.json"))
-      ? distribution
-      : command.command,
+    command.distribution,
   ];
   const installed = (await Promise.all(paths.map(patchToolPaths))).flat();
   checkPatchRoot(checkout, installed);

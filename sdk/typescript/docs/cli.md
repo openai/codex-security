@@ -4035,9 +4035,12 @@ the shell's environment filters. Use an absolute `TMPDIR` on Unix or a
 fully qualified `TEMP` or `TMP` on Windows. Keep paths and links stable and
 check mount aliases separately.
 
-On Unix, if a `CODEX_CLI_PATH`
-symlink changes a custom script's name or directory, select a direct Codex
-executable or launcher. The script interpreter cannot preserve that alias.
+Use the bundled Codex installation or set `CODEX_CLI_PATH` to a trusted
+native executable. Standard patches resolve supported npm launchers to
+their native binary and refuse other scripts. Keep the distribution, or
+the entire directory containing a standalone executable, outside writable
+roots. If a custom native executable loads code or resources from other
+directories, you must protect those too.
 On Windows, patches require a configured sandbox backend. Standalone
 patches with stored logins read the private credential home's settings.
 Scans rewrite that configuration, so `scan --patch` with a stored login
