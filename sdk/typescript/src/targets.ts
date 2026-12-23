@@ -1,4 +1,5 @@
 import { nodeErrorCode } from "./record.js";
+import { foldExclusion, sameExclusionAlias } from "./exclusion-alias.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
@@ -710,46 +711,45 @@ export async function normalizeScanScope(
   rawExclusions: readonly string[] | undefined,
   signal?: AbortSignal,
 ) {
+  const root = await normalizeRepository(repository, signal);
+  const supplied = resolveRepositoryPath(repository);
   const literal = normalizeExcludedPaths(rawExclusions);
   const exclusions = new Set(literal);
-  const fold = (name: string) => name.normalize().toLowerCase().toUpperCase();
   // Only the requested spelling tells us which alias the user selected.
   // Preserve its exclusions when the SDK saves canonical paths for a retry.
-  async function project(root: string, candidate: string, selected: string) {
-    const requested = relativeWithin(root, candidate)?.split(sep).join("/");
-    if (!requested || requested === selected) return;
-    // On POSIX, collapsing link/.. can name an entirely different directory.
-    if (
-      candidate !== resolve(candidate) &&
-      (await abortable(
-        () => realpath(resolve(candidate)).catch(nullIfMissingPath),
-        signal,
-      )) !== resolve(root, selected)
+  async function project(candidate: string, selected: string) {
+    const requested = (
+      relativeWithin(supplied, candidate) ?? relativeWithin(root, candidate)
     )
-      return;
+      ?.split(sep)
+      .join("/");
+    if (!requested || requested === selected) return;
+    // Confirm a linked repository or collapsed link/.. still selects this target.
+    const path = join(root, requested);
+    if (path !== candidate) {
+      const actual = await abortable(
+        () => realpath(path, { encoding: "buffer" }).catch(nullIfMissingPath),
+        signal,
+      );
+      if (!actual?.equals(Buffer.from(resolve(root, selected)))) return;
+    }
     const parts = requested.split("/");
     for (const path of literal) {
       const excluded = path.split("/");
       const depth = Math.min(parts.length, excluded.length);
       const left = parts.slice(0, depth).join("/");
       const right = excluded.slice(0, depth).join("/");
-      if (left !== right) {
-        if (fold(left) !== fold(right)) continue;
-        const [actual, alternate] = await abortable(
-          () =>
-            Promise.all([
-              realpath(join(root, left)),
-              realpath(join(root, right)).catch(nullIfMissingPath),
-            ]),
-          signal,
-        );
-        if (actual !== alternate) continue;
-      }
+      if (
+        left !== right &&
+        (foldExclusion(left) !== foldExclusion(right) ||
+          !sameExclusionAlias(root, left, right))
+      )
+        continue;
       exclusions.add(posix.join(selected, ...excluded.slice(depth)));
     }
   }
-  const resolved = await normalizeSourceTarget(
-    repository,
+  const resolved = await resolveSourceTarget(
+    root,
     target,
     signal,
     literal.length ? project : undefined,
@@ -760,7 +760,40 @@ export async function normalizeScanScope(
         `Path target cannot be stored in a scan manifest: ${JSON.stringify(normalized)}`,
       );
   }
-  return { normalized: resolved, excludePaths: [...exclusions] };
+  // Findings are matched against the saved names without reading the checkout.
+  // Keep missing paths literal and never follow links supplied as exclusions.
+  if (resolved.kind === "paths" || resolved.kind === "repository") {
+    for (const path of [...exclusions]) {
+      if (process.platform === "win32" && windowsUnsafePathComponent(path))
+        continue;
+      let current = root;
+      for (const part of path.split("/")) {
+        const child = join(current, part);
+        const info = await abortable(
+          () => lstat(child).catch(nullIfMissingPath),
+          signal,
+        );
+        if (!info || info.isSymbolicLink()) break;
+        current = child;
+      }
+      if (current !== join(root, path) || current === root) continue;
+      const actual = await abortable(
+        () => realpath(current, { encoding: "buffer" }),
+        signal,
+      );
+      if (!isUtf8(actual)) continue;
+      const name = relativeWithin(root, actual.toString())
+        ?.split(sep)
+        .join("/");
+      if (name && foldExclusion(name) === foldExclusion(path))
+        exclusions.add(name);
+    }
+  }
+  return {
+    repository: root,
+    normalized: resolved,
+    excludePaths: [...exclusions],
+  };
 }
 
 // Policy drafts share checkout safeguards but do not store scan path targets.
@@ -768,13 +801,20 @@ export async function normalizeSourceTarget(
   repository: string,
   target: ScanTarget,
   signal?: AbortSignal,
-  project?: (
-    root: string,
-    candidate: string,
-    selected: string,
-  ) => Promise<void>,
 ): Promise<ResolvedTarget> {
-  const root = await normalizeRepository(repository, signal);
+  return resolveSourceTarget(
+    await normalizeRepository(repository, signal),
+    target,
+    signal,
+  );
+}
+
+async function resolveSourceTarget(
+  root: string,
+  target: ScanTarget,
+  signal?: AbortSignal,
+  project?: (candidate: string, selected: string) => Promise<void>,
+): Promise<ResolvedTarget> {
   throwIfAborted(signal);
   if (target === "repository") {
     return { kind: "repository", paths: [] };
@@ -864,7 +904,7 @@ export async function normalizeSourceTarget(
       );
     }
     const normalized = relativePath.split(sep).join("/") || ".";
-    if (project) await project(root, candidate, normalized);
+    if (project) await project(candidate, normalized);
     paths.add(normalized);
   }
   const [first, ...rest] = paths;

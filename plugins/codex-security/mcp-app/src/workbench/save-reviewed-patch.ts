@@ -98,14 +98,16 @@ export async function prepareReviewedPatch(
   const folders = new Map<string, BigIntStats>();
   let reader: Reader | undefined;
   let staging: { path: string; info: BigIntStats } | undefined;
-  function intact() {
-    for (const [path, info] of folders)
-      if (!unchanged(path, info)) return false;
+  function intact(cleanup = false) {
+    // Linux staging paths are anchored to the open parent even after a rename.
+    if (!cleanup || process.platform !== "linux")
+      for (const [path, info] of folders)
+        if (!unchanged(path, info)) return false;
     return !staging || unchanged(staging.path, staging.info);
   }
   function close() {
     try {
-      if (staging && intact()) unlinkSync(staging.path);
+      if (staging && intact(true)) unlinkSync(staging.path);
     } finally {
       for (const fd of fds) closeSync(fd);
       reader?.close();

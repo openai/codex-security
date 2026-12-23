@@ -1001,6 +1001,17 @@ export async function ignoredTrackedPaths(repo: string, scope: string) {
   }
 }
 
+function inventoryEntry(target: string, path: string) {
+  try {
+    if (linkedParent(target, path)) return;
+    const entry = lstat(path);
+    if (entry.isFile() || entry.isDirectory()) return entry;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+  }
+}
+
 export function scopedGitListing(
   repository: string,
   target: string,
@@ -1044,14 +1055,15 @@ export function scopedGitListing(
       }
       if (!matching.get(indexed)) return;
     }
-    const local = parts.slice(depth);
-    if (!excluded?.(append(target, local.join(sep)))) return local;
+    return parts.slice(depth);
   }
-  const resolvePath = gitPathResolver(
-    repository,
-    ignoreCase,
-    (parts) => scopedPath(parts) !== undefined,
-  );
+  const resolvePath = gitPathResolver(repository, ignoreCase, (parts) => {
+    const local = scopedPath(parts);
+    if (!local) return false;
+    if (!excluded || !local.length) return true;
+    const path = append(target, local.join(sep));
+    return !!inventoryEntry(target, path) && !excluded(path);
+  });
   function selected(name: string) {
     const parts = resolvePath(name);
     if (parts.length < depth || parts.some((part) => sourceMetadata.has(part)))
@@ -1090,15 +1102,9 @@ export async function directoryPaths(
     const parts = selected(name);
     if (!parts?.length) continue;
     const path = append(target, parts.join(sep));
-    let metadata;
-    try {
-      if (linkedParent(target, path)) continue;
-      metadata = lstat(path);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") continue;
-      throw error;
-    }
+    // Reject linked entries before looking up any exclusion spellings.
+    const metadata = inventoryEntry(target, path);
+    if (!metadata || excluded?.(path)) continue;
     found.add(path);
     if (metadata.isDirectory()) {
       const nestedRoot = await git(path, ["rev-parse", "--show-toplevel"]);

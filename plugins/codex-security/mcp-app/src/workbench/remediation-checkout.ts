@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -21,6 +21,7 @@ import { scanCheckoutScope, setupTools } from "./repository-scope";
 const changed =
   "Repository HEAD changed. Regenerate the remediation patch against the current checkout.";
 const patchError = "Patch path must identify a scan-local regular file.";
+const patchMismatch = "Patch digest does not match the scan-local patch file.";
 
 export function readScan(database: DatabaseSync, scanId: string) {
   const query = database.prepare(`
@@ -274,10 +275,23 @@ export async function requireMatchingPatchDigest(
         const file = reader.openFile(path);
         if (!file) throw new Error("The reviewed patch file was not found.");
         try {
-          const versions = new Map([[path, file.stat()]]);
+          // Reject a large replacement before allocating, then reread only the
+          // verified extent from the same descriptor. Hash the bytes we use.
+          const version = file.stat();
+          if (!file.matchesSha256(version, digest))
+            throw new Error(patchMismatch);
+          bytes = Buffer.allocUnsafe(Number(version.size));
+          for (let offset = 0; offset < bytes.length;) {
+            const count = readSync(file.descriptor, bytes, {
+              offset,
+              position: offset,
+            });
+            if (!count) throw new Error(patchMismatch);
+            offset += count;
+          }
+          const versions = new Map([[path, version]]);
           check.verify = () =>
             verifyCompletionFiles(directory, identity, versions);
-          bytes = await file.readBytes();
         } finally {
           file.close();
         }
@@ -292,6 +306,6 @@ export async function requireMatchingPatchDigest(
     reader.close();
   }
   if ("sha256:" + actual.toString("hex") !== digest)
-    throw new Error("Patch digest does not match the scan-local patch file.");
+    throw new Error(patchMismatch);
   return bytes;
 }

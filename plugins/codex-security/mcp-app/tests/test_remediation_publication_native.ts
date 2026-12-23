@@ -118,6 +118,8 @@ test("legacy seals are verified before publication and competing writers never o
     saved.close();
   }
   assert.equal(await readFile(join(parent, temp!), "utf8"), "replacement");
+  if (process.platform === "linux")
+    assert.deepEqual(await readdir(parent + ".moved"), []);
   await assert.rejects(stat(join(scanDir, moved)), { code: "ENOENT" });
 });
 

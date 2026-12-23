@@ -390,7 +390,6 @@ import {
   normalizeScanScope,
   gitMarkerRoot,
   repositoryRevision,
-  resolveRepositoryPath,
   type NormalizedTarget,
   type ScanMode,
   validatedGitEnvironment,
@@ -6024,13 +6023,14 @@ export class CodexSecurity {
         "The scan cost limit must be a positive USD amount.",
       );
     }
-    const repositoryPath = resolveRepositoryPath(repository);
-    const repo = await normalizeRepository(repositoryPath, signal);
-    throwIfAborted(signal);
     const requestedTarget = options.target ?? "repository";
     validatedGitEnvironment(this.#dependencies.environment);
-    const { normalized, excludePaths } = await normalizeScanScope(
-      repo,
+    const {
+      repository: repo,
+      normalized,
+      excludePaths,
+    } = await normalizeScanScope(
+      repository,
       requestedTarget,
       options.excludePaths,
       signal,

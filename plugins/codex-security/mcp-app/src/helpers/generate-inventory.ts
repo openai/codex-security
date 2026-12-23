@@ -20,6 +20,7 @@ import {
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
 import { findingPathMatcher } from "../finding-scope";
+import { foldExclusion, sameExclusionAlias } from "../exclusion-alias";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { asciiJson, compareCodePoints } from "./json";
 import {
@@ -33,6 +34,7 @@ import {
   append,
   directory,
   exists,
+  fsPath,
   inside,
   isSourceMetadata,
   lstat,
@@ -80,17 +82,15 @@ export interface InventoryOptions {
 function exclusionMatcher(repo: string, exclusions: readonly string[]) {
   if (!exclusions.length) return;
   const matches = new Map(exclusions.map((scope) => [scope, true]));
-  const fold = (name: string) => name.normalize().toLowerCase().toUpperCase();
-  const variants = Map.groupBy(exclusions, fold);
+  const variants = Map.groupBy(exclusions, foldExclusion);
   return (path: string) => {
     for (const name of ancestors(path.replace(/^\.\/|\/$/gu, ""))) {
       if (!matches.has(name)) {
-        const scopes = variants.get(fold(name));
+        const scopes = variants.get(foldExclusion(name));
         if (!scopes) continue;
-        const target = append(repo, name);
         matches.set(
           name,
-          scopes.some((scope) => sameExistingFile(target, append(repo, scope))),
+          scopes.some((scope) => sameExclusionAlias(repo, name, scope, fsPath)),
         );
       }
       if (matches.get(name)) return true;
