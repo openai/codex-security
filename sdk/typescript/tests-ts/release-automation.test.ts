@@ -925,7 +925,8 @@ describe("GitHub release publication verification", () => {
         publishedMetadata,
         archive,
         expected,
-        undefined as unknown as typeof provenance,
+        // @ts-expect-error Verification always requires signed provenance.
+        undefined,
       ),
     ).toThrow("Verified signed npm provenance must match the GitHub release.");
   });

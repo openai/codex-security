@@ -39,6 +39,7 @@ function status(value) {
       action_required: "Needs attention",
       skipped: "Skipped",
       neutral: "Neutral",
+      stale: "Stale",
       waiting: "Waiting for approval",
       queued: "Queued",
       pending: "Queued",
@@ -59,9 +60,13 @@ function jobStatus(jobs, run) {
     return run?.status === "completed" ? "Not reached" : "Not started";
   const unfinished = jobs.find((job) => job.status !== "completed");
   if (unfinished) return status(unfinished);
-  return jobs.every((job) => job.conclusion === "skipped")
-    ? "Skipped"
-    : "Passed";
+  const other = jobs.find(
+    (job) => job.conclusion !== "skipped" && job.conclusion !== "success",
+  );
+  if (other) return other.conclusion ? status(other) : "Not recorded";
+  return jobs.some((job) => job.conclusion === "success")
+    ? "Passed"
+    : "Skipped";
 }
 
 function actionStatus(jobs, run) {

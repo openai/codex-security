@@ -8,9 +8,9 @@ import { safeSourcePath, parseSarif } from './sarif.ts';
 
 export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 } satisfies Record<SeverityLevel, number>;
 export type Severity = keyof typeof SEVERITY_RANK;
-export interface Finding extends Pick<CliFinding, 'title' | 'summary'>, Partial<Pick<FindingLocation, 'path' | 'startLine' | 'endLine'>> {
-  severity: Severity;
-}
+type Location = Required<Pick<FindingLocation, 'path' | 'startLine' | 'endLine'>>;
+export type Finding = Pick<CliFinding, 'title' | 'summary'> & {severity: Severity} &
+  (Location | Partial<Record<keyof Location, never>>);
 export interface ResultOptions extends Pick<Target, 'scannedSha' | 'diffBase' | 'publishable'> {
   stdout: string;
   resultsDirectory: string;
@@ -45,7 +45,9 @@ export interface ScanResults {
   sarifUploadReady: boolean;
 }
 
-const REPORT_FILES = new Set(['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif']);
+const names = ['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif'] as const;
+export type ReportName = (typeof names)[number];
+const REPORT_FILES: ReadonlySet<string> = new Set(names);
 
 /** Access only owned report files after the scanner exits; never follow links. */
 async function processReportFile(root: string, name: string, adapt?: (bytes: Buffer) => Buffer | undefined): Promise<Buffer> {

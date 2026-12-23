@@ -89,6 +89,29 @@ test("release verification reports a failed packaged macOS check when publicatio
   expect(progress).toContain("| Release verification | Failed |");
 });
 
+test("verification requires at least one success and no unverified jobs", () => {
+  const packaged = workflow("node-release").jobs["macos-review-items"]!.name!;
+  for (const [conclusion, expected] of [
+    ["success", "Passed"],
+    ["skipped", "Skipped"],
+    ["neutral", "Neutral"],
+    ["stale", "Stale"],
+    [null, "Not recorded"],
+  ] as const) {
+    const body = renderProgress(
+      { "node-release": { status: "completed", conclusion: "success" } },
+      {
+        "node-release": [
+          completed("verify", "skipped"),
+          { ...completed(packaged), conclusion },
+        ],
+      },
+      false,
+    );
+    expect(body).toContain(`| Release verification | ${expected} |`);
+  }
+});
+
 test("connects the coordinator's job names to their release stages", () => {
   const stage = "node-github-release";
   const jobs = workflow(stage).jobs;
