@@ -1,8 +1,6 @@
-import semverValid from "semver/functions/valid.js";
-import { comparePythonVersions } from "./python-version.js";
-
 // One to four numbers, then SemVer prerelease labels and build metadata.
-const release = /^(\d+(?:\.\d+){0,3})(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
+const release =
+  /^(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/u;
 
 // NuGet's VersionComparer uses Int32.TryParse. Larger labels retain their
 // spelling and sort with the other case-insensitive strings.
@@ -15,9 +13,27 @@ function labelValue(label: string) {
 }
 
 function parse(version: string) {
-  const [, numeric, labels = ""] = release.exec(version.trim()) ?? [];
-  if (!numeric || !semverValid(`0.0.0${labels}`)) return;
-  return { numeric, prerelease: labels.slice(1).toLowerCase() };
+  const [, core, labels, build] = release.exec(version.trim()) ?? [];
+  if (!core) return;
+  // NuGetVersion.TryParse uses System.Version components. Only numeric
+  // prerelease labels reject leading zeros. Build metadata does not sort.
+  const numeric = core.split(".").map(Number);
+  if (
+    numeric.some((part) => part > 2147483647) ||
+    labels?.split(".").some((part) => !part || /^0\d+$/u.test(part)) ||
+    build?.split(".").includes("")
+  )
+    return;
+  return { numeric, prerelease: labels?.toLowerCase() };
+}
+
+function compareCore(a: number[], b: number[]) {
+  // Missing components count as zero, so 4.7 matches 4.7.0.0.
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff) return Math.sign(diff);
+  }
+  return 0;
 }
 
 // NuGet compares release labels as strings for equality, even when two
@@ -27,8 +43,7 @@ export function nugetVersionMatches(version: string, listed: string) {
   const b = parse(listed);
   if (!a || !b) return;
   return (
-    a.prerelease === b.prerelease &&
-    comparePythonVersions(a.numeric, b.numeric) === 0
+    a.prerelease === b.prerelease && compareCore(a.numeric, b.numeric) === 0
   );
 }
 
@@ -36,8 +51,7 @@ export function compareNugetVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  // 4.7 and 4.7.0.0 are the same release, as in PEP 440.
-  const order = comparePythonVersions(a.numeric, b.numeric);
+  const order = compareCore(a.numeric, b.numeric);
   if (order) return order;
   if (a.prerelease === b.prerelease) return 0;
   // A stable release sorts after every prerelease.
