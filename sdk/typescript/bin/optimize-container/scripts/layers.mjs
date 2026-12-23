@@ -107,26 +107,31 @@ function sharedBytes(image, installed, group, measurements, needed) {
     prefix.every((layer, i) => other.RootFS?.Layers?.[i] === layer),
   );
   let common;
+  let verified;
   for (const match of matches) {
-    const sizes = prefixSizes(match, measurements.get(match.Id), longest);
+    const history = measurements.get(match.Id);
+    const sizes = prefixSizes(match, history, longest);
     if (sizes) common = common ? common.intersection(sizes) : sizes;
+    // Another price may already have required this image's configuration.
+    // Even a unique history estimate must agree with that evidence.
+    if (history?.layers) {
+      if (!verified) verified = history.layers.slice(0, longest);
+      else if (!verified.every((size, i) => history.layers[i] === size))
+        return null;
+    }
   }
+  const exact = verified && sum(verified);
+  if (verified && !common?.has(exact)) return null;
   if (common?.size > 1 && needed) {
     // Every matching image needs a verified configuration. Don't export
     // any of them if a required history or earlier export failed.
     if (matches.some((match) => measurements.get(match.Id).warning))
       return null;
-    const exact = matches.map((match) => {
-      const { layers } = measurements.get(match.Id);
-      if (!layers) needed.add(match);
-      return layers;
-    });
-    if (exact.some((sizes) => !sizes)) return undefined;
-    const shared = exact[0].slice(0, longest);
-    if (!exact.every((sizes) => shared.every((size, i) => sizes[i] === size)))
-      return null;
-    const bytes = sum(shared);
-    return common.has(bytes) ? bytes : null;
+    const missing = matches.filter(
+      (match) => !measurements.get(match.Id).layers,
+    );
+    for (const match of missing) needed.add(match);
+    return missing.length ? undefined : exact;
   }
   if (common?.size !== 1) return null;
   const [bytes] = common;

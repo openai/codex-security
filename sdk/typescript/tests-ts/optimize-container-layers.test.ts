@@ -659,6 +659,30 @@ test("failed or inconsistent configuration evidence cannot supply a missing pric
   }
 });
 
+test("a definitive peer cannot override contradictory verified layer sizes", async () => {
+  const a = version("a");
+  const b = version("b", [false, false, false, false, true]);
+  const c = version("c", [false, false, false, false]);
+  const reads: string[] = [];
+  const read = createLayerMeter(
+    async (...args: string[]) =>
+      args.at(-1) === c.Id ? "0\n30\n20\n10" : ambiguous(),
+    async (img: typeof a) => {
+      reads.push(img.Id);
+      return img.config;
+    },
+  );
+  // The ambiguous pair needs both configs. C's history agrees only with A.
+  const costs = await read([a, b, c], ({ additional }) => [
+    additional([a, b]),
+    additional([a, b, c]),
+    additional([b, c]),
+    additional([a, c]),
+  ]);
+  assert.deepEqual(costs, [null, null, null, 90]);
+  assert.deepEqual(reads.sort(), [a.Id, b.Id].sort());
+});
+
 test("missing history or a failed export prevents further exports for that prefix", async () => {
   const old = version("v1");
   const next = version("v2");
