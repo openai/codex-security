@@ -12,9 +12,9 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
-import { apiSurface } from "./scan-draft-fixture.ts";
+import { apiSurface, finding } from "./scan-draft-fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import {
   createDeepScan,
@@ -399,34 +399,116 @@ for (const reportable of [0, 1]) {
   });
 }
 
+async function budgetFixture(t: TestContext) {
+  const fixture = await createDeepScan(t);
+  const { targetPath: repository, db, scanId, scanDir } = fixture;
+  db.prepare("UPDATE scans SET recipe_json=? WHERE id=?").run(
+    JSON.stringify({
+      repository,
+      target: { kind: "repository", paths: [] },
+      mode: "deep",
+      maxCostUsd: 0.00001,
+    }),
+    scanId,
+  );
+  const discovery = join(scanDir, "artifacts", "02_discovery");
+  db.prepare(
+    "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated',manifest_path=? WHERE scan_id=?",
+  ).run(join(discovery, "discovery.json"), scanId);
+  await mkdir(discovery, { recursive: true });
+  await writeFile(join(discovery, "in_scope_files.txt"), "./fixture.py\n");
+  const ledger = join(discovery, "candidate_ledger.jsonl");
+  const costJson = JSON.stringify({
+    model: "test",
+    inputTokens: 1,
+    cacheWriteInputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 1,
+    estimatedUsd: 2.12345678,
+  });
+  return { ...fixture, costJson, ledger };
+}
+
+for (const retry of ["fail-scan", "complete-scan"]) {
+  test(
+    `${retry} recovers a sealed budget stop with its partial findings and original failure`,
+    linux,
+    async (t) => {
+      const { command, db, scanId, scanDir, costJson, ledger } =
+        await budgetFixture(t);
+      const saved = finding("saved", "fixture.py");
+      const message = "The scan exceeded its spending limit.";
+      const manifest = join(scanDir, "scan-manifest.json");
+      const findings = join(scanDir, "findings.json");
+      await writeFile(ledger, "");
+      await writeJson(manifest, {
+        scan: {
+          target: { kind: "directory_snapshot" },
+          complete: false,
+          reviewState: { surfaces: [], deferred: [] },
+        },
+      });
+      await writeJson(findings, { findings: [saved] });
+
+      // Leave the sealed files on disk but roll back the index and terminal status.
+      db.exec(`CREATE TRIGGER interrupt_commit BEFORE UPDATE OF status ON scans
+        WHEN NEW.status = 'failed' BEGIN SELECT RAISE(ABORT, 'interrupted commit'); END`);
+      await assert.rejects(
+        command("complete-budget-exhausted-scan", {
+          scanId,
+          costJson,
+          message,
+        }),
+        /interrupted commit/,
+      );
+      db.exec("DROP TRIGGER interrupt_commit");
+      const seal = await readFile(manifest);
+      const sealedFindings = await readFile(findings);
+      assert.equal(JSON.parse(seal.toString()).scan.status, "failed");
+      const row = db.prepare(
+        "SELECT status, failure_message FROM scans WHERE id=?",
+      );
+      assert.equal(row.get(scanId)!.status, "running");
+      await assert.rejects(
+        command("cancel-scan", { scanId }),
+        /already stopped at its cost limit/,
+      );
+
+      const later = {
+        scanId,
+        costJson: JSON.stringify({
+          ...JSON.parse(costJson),
+          estimatedUsd: 0.1,
+        }),
+      };
+      const failure = { ...later, message: "A later failure" };
+      const { scan } = await command(
+        retry,
+        retry === "fail-scan" ? failure : later,
+      );
+      assert.equal(scan.progress.status, "failed");
+      assert.equal(scan.cost.estimatedUsd, JSON.parse(costJson).estimatedUsd);
+      assert.equal(scan.findings.length, 1);
+      assert.equal(scan.findings[0].title, saved.title);
+      assert.deepEqual((await command("fail-scan", failure)).scan, scan);
+      assert.deepEqual(
+        (await command("complete-budget-exhausted-scan", { scanId, costJson }))
+          .scan,
+        scan,
+      );
+      assert.equal(row.get(scanId)!.failure_message, message);
+      assert.deepEqual(await readFile(manifest), seal);
+      assert.deepEqual(await readFile(findings), sealedFindings);
+    },
+  );
+}
+
 test(
   "budget exhaustion binds terminal discovery and refuses out-of-scope ledger locations",
   linux,
   async (t) => {
-    const {
-      targetPath: repository,
-      command,
-      state,
-      scanId,
-      scanDir,
-      db,
-    } = await createDeepScan(t);
-    db.prepare("UPDATE scans SET recipe_json=? WHERE id=?").run(
-      JSON.stringify({
-        repository,
-        target: { kind: "repository", paths: [] },
-        mode: "deep",
-        maxCostUsd: 0.00001,
-      }),
-      scanId,
-    );
-    const discovery = join(scanDir, "artifacts", "02_discovery");
-    db.prepare(
-      "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated',manifest_path=? WHERE scan_id=?",
-    ).run(join(discovery, "discovery.json"), scanId);
-    await mkdir(discovery, { recursive: true });
-    await writeFile(join(discovery, "in_scope_files.txt"), "./fixture.py\n");
-    const ledger = join(discovery, "candidate_ledger.jsonl");
+    const { command, state, scanId, scanDir, db, costJson, ledger } =
+      await budgetFixture(t);
     const record = (path: string) =>
       JSON.stringify({
         candidate_id: "test",
@@ -434,14 +516,6 @@ test(
         summary: "Missing validation",
         evidence: "A statement.",
       });
-    const costJson = JSON.stringify({
-      model: "test",
-      inputTokens: 1,
-      cacheWriteInputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 1,
-      estimatedUsd: 2.12345678,
-    });
     const native = async () =>
       completionCommand(db, state, "complete-budget-exhausted-scan", {
         scanId,
