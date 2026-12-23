@@ -1,19 +1,20 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import {
+import fs, {
   mkdirSync,
   readFileSync,
   renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, parse, resolve } from "node:path";
 import { test } from "node:test";
 import {
   enclosingCheckouts,
   filesystemId,
   gitGeneration,
+  launchBoundary,
 } from "../src/workbench/git-generation.ts";
 import { importModule, syncBuiltinMocks } from "./import-module.ts";
 import { replaceEnvironment } from "./support/environment.ts";
@@ -23,6 +24,24 @@ import { migrationsThrough, open } from "./workbench-database-fixture.ts";
 const temporary = testDirectories(test);
 const posix = { skip: process.platform === "win32" };
 const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
+
+for (const marker of ["file", "directory", "EACCES", "EIO"]) {
+  test(`a launch root stays protected when .git lookup returns ${marker}`, (t) => {
+    const cwd = process.cwd();
+    t.after(() => process.chdir(cwd));
+    process.chdir(parse(fs.realpathSync.native(cwd)).root);
+    const root = process.cwd();
+    const lstat = fs.lstatSync;
+    t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+      if (String(args[0]) !== join(root, ".git")) return lstat(...args);
+      if (marker === "file") return lstat(import.meta.filename);
+      if (marker === "directory") return lstat(import.meta.dirname);
+      throw Object.assign(new Error(marker), { code: marker });
+    });
+    syncBuiltinMocks(t);
+    assert.deepEqual(launchBoundary(), [root]);
+  });
+}
 
 test("a file in a saved path does not hide an enclosing checkout", async () => {
   const root = await temporary.create("checkout-");
