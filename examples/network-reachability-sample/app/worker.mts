@@ -1,4 +1,4 @@
-// Intentionally vulnerable worker for the isolated reachability benchmark.
+// The optional diagnostic handler is intentionally vulnerable.
 import { serve } from "./http.mts";
 
 export function routeRequest(

@@ -5,8 +5,8 @@ import { routeRequest as gateway } from "../app/gateway.mts";
 
 test("public gateway returns worker input literally", async () => {
   const hosts = new Map([["/open", "open-worker"]]);
-  const request: typeof fetch = async (url) => {
-    const { pathname, searchParams } = new URL(String(url));
+  const request = async (url: string) => {
+    const { pathname, searchParams } = new URL(url);
     const [status, body] = worker(pathname, searchParams);
     return Response.json(body, { status });
   };
@@ -16,10 +16,10 @@ test("public gateway returns worker input literally", async () => {
     ["cmd", text],
     ["cmd", "ignored"],
   ]);
-  assert.deepEqual(
-    await gateway("/open", query.toString(), hosts, request),
-    [200, { output: `${text}\n`, exit_code: 0 }],
-  );
+  assert.deepEqual(await gateway("/open", query.toString(), hosts, request), [
+    200,
+    { output: `${text}\n`, exit_code: 0 },
+  ]);
 });
 test("worker defaults to sample for missing or empty input", () => {
   for (const query of ["", "cmd="]) {
