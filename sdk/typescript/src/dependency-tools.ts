@@ -109,7 +109,13 @@ interface SourceFile {
   prefix?: string;
 }
 
-const unpackedMavenSource = /(?:^|\/)\.m2\/repository\/.+\/src\//u;
+function isUnpackedMavenSource(path: string) {
+  // Consume the cache-relative path once, even with nested cache directories.
+  // Require a nonempty release path before /src/.
+  for (const [, tail] of path.matchAll(/(?:^|\/)\.m2\/repository\/(.+)/gu))
+    if (tail!.includes("/src/", 1)) return true;
+  return false;
+}
 
 // A JAR may list several shaded dependencies. Only the release's own cached
 // POM identifies its sibling sources JAR and the files unpacked under src/.
@@ -167,7 +173,7 @@ export async function ownsSource(
   if (installedMetadata(path) || isMavenArtifact(path) || isLockfile(path))
     return false;
   if (pin.ecosystem === "Maven") {
-    if (unpackedMavenSource.test(path))
+    if (isUnpackedMavenSource(path))
       return !!(await cachedMavenSource(pin, file, path));
     // Detached Maven source has no install root. Bind subsequent citations
     // to the implementation the resolver selected.

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { join, sep } from "node:path";
+import { dirname, join, parse, sep } from "node:path";
 import { test, type TestContext } from "node:test";
+import { repositoryTools } from "../src/workbench/git-generation.ts";
 import { stableTargetId } from "../src/workbench/repository-migrations.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
@@ -13,7 +14,7 @@ import {
 
 const temporary = testDirectories(test);
 
-test("repairing an unscanned target uses ambient Git only with a recorded checkout boundary", async (t) => {
+test("history repair requires a recorded checkout and can find Git from the filesystem root", async (t) => {
   const repo = await temporary.create("unscanned-workspace-");
   execFileSync("git", ["init", "-q", repo]);
   t.after(replaceEnvironment({ CODEX_SECURITY_GIT: undefined }));
@@ -42,6 +43,13 @@ test("repairing an unscanned target uses ambient Git only with a recorded checko
     DROP INDEX scans_by_target;
     UPDATE security_targets SET git_checkout_root = current_path;
   `);
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  // A second Git on another drive would mask a rejected launch root.
+  const tools = repositoryTools(new Set([repo]), false);
+  assert.ok(tools, "history repair requires a native Git executable");
+  t.after(replaceEnvironment({ PATH: dirname(tools.git) }));
+  process.chdir(parse(tools.git).root);
   applyMigrations(database);
   assert.ok(
     database

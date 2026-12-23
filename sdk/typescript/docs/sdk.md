@@ -587,6 +587,10 @@ reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
 
+`onMeasurement`, `onUsage`, and `onUsageObservation` can return a promise.
+The scan continues without waiting for it. If it rejects, the SDK reports
+the observer name and error to `onObserverError` when provided.
+
 On a local Windows drive, `onActivity` can report a repository-relative path
 when the tool spells the checkout directory with different casing. The SDK
 compares the directories' filesystem identities on the scan host and preserves
