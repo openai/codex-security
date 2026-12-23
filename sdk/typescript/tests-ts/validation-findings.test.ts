@@ -179,8 +179,9 @@ test("validate saves an HTML validation report for first-party findings", async 
   const path = result.stdout.trim().split("\n").at(-1)!;
   expect(path).toMatch(/validation_report_\d{8}T\d{9}Z\.html$/u);
   const html = await readFile(path, "utf8");
-  expect(html).toContain("Validation report</title>");
-  expect(html).toContain("Validation report</span>");
+  expect(html).toMatch(/<title>[^<]*validation/iu);
+  expect(html).toContain(finding.title);
+  expect(html).toContain(assessment.reason);
 });
 
 test("the report filter returns assessment text in a committed checkout", async () => {
