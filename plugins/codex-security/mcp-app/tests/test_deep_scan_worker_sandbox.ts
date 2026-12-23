@@ -9,13 +9,22 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { profileConfigOverrides } from "../../scripts/codex_profile.mjs";
 import { executor } from "./support/deep-scan-executor-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { importSource } from "./import-module.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID: workerId,
   prepareCliDeepScanSession,
   withPreflightClient,
-}: typeof import("../src/deep-scan/permission-profile-preflight.js") = executor;
+}: typeof import("../src/deep-scan/permission-profile-preflight.js") = await importSource(
+  "src/deep-scan/permission-profile-preflight.ts",
+);
+const {
+  CODEX_SANDBOX_STATE_META_CAPABILITY,
+  resolveDeepWorkerParentSandbox,
+}: typeof import("../src/deep-scan/parent-sandbox.js") = await importSource(
+  "src/deep-scan/parent-sandbox.ts",
+);
 const sdk = createRequire(import.meta.resolve("@openai/codex-sdk"));
 const sandboxSetupErrors = [
   "error building bubblewrap command: app-server socket directory must be a user-owned directory with mode 0700",
@@ -27,8 +36,7 @@ test(
   "native Deep Scan commands restrict workspace writes, private reads and loopback access",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(dirs.cleanup);
+    const dirs = testDirectories(t);
     const root = await dirs.create("worker-sandbox-");
     const state = join(root, "state");
     const home = join(state, "codex-home");
@@ -79,12 +87,12 @@ test(
       configOverrides: selectProfile("control", control),
       prompt: "Sandbox fixture",
     });
-    const sandbox = executor.resolveDeepWorkerParentSandbox({
+    const sandbox = resolveDeepWorkerParentSandbox({
       _meta: {
-        [executor.CODEX_SANDBOX_STATE_META_CAPABILITY]: { permissionProfile },
+        [CODEX_SANDBOX_STATE_META_CAPABILITY]: { permissionProfile },
       },
     });
-    assert.ok(sandbox.literalFilesystemDenies.includes(state));
+    assert.ok(sandbox.literalFilesystemDenies?.includes(state));
     const profile = executor.workerPermissionProfile(sandbox, usage);
     const profiles = { control, [workerId]: profile };
 

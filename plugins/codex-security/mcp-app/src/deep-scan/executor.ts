@@ -779,7 +779,7 @@ function workerSubagentConfig(
   };
 }
 
-function workerPermissionProfile(
+export function workerPermissionProfile(
   sandbox: DeepWorkerParentSandbox,
   workerUsageDirectory?: string,
 ) {
@@ -838,7 +838,7 @@ function workerPermissionProfile(
 }
 
 /** Retain SDK failure messages for a later deterministic artifact check. */
-function appendItemDiagnostic(
+export function appendItemDiagnostic(
   diagnostics: CodexWorkerDiagnostic[],
   item: unknown,
 ): void {
@@ -955,7 +955,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-async function bindCodexExecutable(
+export async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
   signal?: AbortSignal,
@@ -981,7 +981,7 @@ async function bindCodexExecutable(
   return { path, identity, sha256 };
 }
 
-async function verifyBoundCodexExecutable(
+export async function verifyBoundCodexExecutable(
   executable: BoundCodexExecutable,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1024,7 +1024,7 @@ async function verifyBoundCodexExecutable(
   }
 }
 
-async function codexExecutableDigest(
+export async function codexExecutableDigest(
   path: string,
   signal?: AbortSignal,
 ): Promise<string> {
@@ -1275,7 +1275,9 @@ export async function workerRuntimeSettings(
   return settings;
 }
 
-async function snapshotWorkerEnvironment(): Promise<Record<string, string>> {
+export async function snapshotWorkerEnvironment(): Promise<
+  Record<string, string>
+> {
   const environment = Object.fromEntries(
     Object.entries(process.env).filter(
       (entry): entry is [string, string] => entry[1] !== undefined,

@@ -8,7 +8,7 @@ if you prefer a scan step with managed CLI installation and sandbox setup.
 
 ## Setup
 
-1. Configure [GitHub OIDC in AWS](https://github.com/aws-actions/configure-aws-credentials#oidc-recommended)
+1. Configure [GitHub OIDC in AWS](https://github.com/aws-actions/configure-aws-credentials#oidc-configuration-details)
    and create a role that can invoke your approved Bedrock model or inference
    profile, including streaming invocation when required. Restrict its trust
    policy to your repository and the `sts.amazonaws.com` audience. Without a

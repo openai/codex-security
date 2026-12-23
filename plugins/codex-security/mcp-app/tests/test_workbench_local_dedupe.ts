@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { applyMigrations, openRaw } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as Local from "../src/workbench/local-dedupe.ts";
 import type { Finding } from "../src/workbench/findings.ts";
 
 const { localDedupe } = (await importSource("src/workbench/local-dedupe.ts", {
   define: bundledMcpDefine("server"),
 })) as typeof Local;
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const timestamp = "2026-01-01T00:00:00Z";
 const space = "synthetic-space";
 
