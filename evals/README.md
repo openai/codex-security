@@ -20,12 +20,13 @@ Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/
 - [Finding chains](finding-chains/README.md) compares Standard scans on a cross-team disclosure and two controls that each repair one required link.
 - [Triage finding](triage-finding/README.md) tests supported inputs, OSS calibration cases, and SastBench. It has its own package and lockfile.
 - [Secret discovery](secret-discovery/README.md) checks whether the core audit finds synthetic credentials in source and includes them in its final findings.
+- [Input bounds](input-bounds/README.md) checks whether Standard and Deep detect unbounded image resizing and unsafe input length conversion, with fixed controls for both.
 - [Standard time budget](standard-time-budget/README.md) compares Standard scans with and without an advisory time allowance using synthetic vulnerabilities and safe controls.
 - [Encryption and PQC audit](encryption-pqc-audit/README.md) compares paired synthetic cases for cryptographic settings, saved protocol evidence, key lifecycle and migration risk. It explains how to measure the value of the additional audit.
 - [Workflow routing](workflow-routing/README.md) tests whether natural-language requests load the appropriate repository-installed skill. It stops before the skill runs.
 - [Skill review fixtures](check-skills/README.md) test pre-install decisions for individual skill files and bundles, including cross-file behavior.
 
-CI runs the deterministic triage, [container optimization](optimize-container/README.md#quick-checks), [finding-chains](finding-chains/README.md#check-the-fixture), [secret-discovery](secret-discovery/README.md#deterministic-checks), [time-budget](standard-time-budget/README.md#interpretation-and-checks), and [workflow-routing](workflow-routing/README.md#deterministic-checks) checks. The [MCP suite](../plugins/codex-security/mcp-app/TESTING.md) covers Deep Scan iterations, recovery, and publication.
+CI runs the deterministic triage, [container optimization](optimize-container/README.md#quick-checks), [finding-chains](finding-chains/README.md#check-the-fixture), [input bounds](input-bounds/README.md), [secret-discovery](secret-discovery/README.md#deterministic-checks), [time-budget](standard-time-budget/README.md#interpretation-and-checks), and [workflow-routing](workflow-routing/README.md#deterministic-checks) checks. The [MCP suite](../plugins/codex-security/mcp-app/TESTING.md) covers Deep Scan iterations, recovery, and publication.
 
 ## Build the evaluation tools
 

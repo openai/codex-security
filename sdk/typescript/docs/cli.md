@@ -1956,7 +1956,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Final embeddings URL. Required for models other than `text-embedding-3-small` and `text-embedding-3-large`.          |
 | `CODEX_SECURITY_EMBEDDINGS_API_KEY`                                         | Dedicated bearer token. A custom URL with a model override never inherits OpenAI or Codex keys.                      |
 | `CODEX_SECURITY_EMBEDDINGS_MODEL`, `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS`   | Custom local dedupe embedding model and its vector length. Set both together.                                        |
-| `GH_HOST`                                                                   | GitHub Enterprise host for bulk discovery.                                                                           |
+| `GH_HOST`                                                                   | GitHub host for bulk discovery and draft patch reviews.                                                              |
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |
 | `CODEX_SECURITY_NPM_REGISTRY`, `npm_config_registry`, `NPM_CONFIG_REGISTRY` | Update registry, in precedence order.                                                                                |
 | `CI`                                                                        | Disable interactive update notices.                                                                                  |
@@ -4240,8 +4240,19 @@ or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
 Use a single push URL for `origin`. GitHub lookup and draft creation both
 use its host and repository. The GitHub API host, including any custom HTTPS
 port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
-host-qualified `GH_REPO`. To send a draft from a fork to an upstream
-repository, configure `origin` to fetch from the upstream and push to the fork
+host-qualified `GH_REPO`. If you set `GH_HOST`, it must match the push host
+and HTTPS port even if `GH_REPO` also specifies a host. Use `github.com` as
+the API host for GitHub's `ssh.github.com` SSH endpoint. Push hosts starting
+with `www.` are rejected because `gh` removes that prefix.
+
+For GitHub Enterprise Server, if `GH_ENTERPRISE_TOKEN` or
+`GITHUB_ENTERPRISE_TOKEN` is set, explicitly select the host with `GH_HOST`
+or `GH_REPO=HOST/OWNER/REPO`. This is required even when the fetch and push
+hosts match. This token check does not apply to `github.com` or `*.ghe.com`
+on the default HTTPS port.
+
+To send a draft from a fork to an upstream repository, configure `origin`
+to fetch from the upstream and push to the fork
 on the same host. Set `GH_REPO` to the upstream repository. An unrelated
 `GH_REPO` stops publication before a push. An open review for the same source
 branch at another commit also stops publication.
@@ -4300,7 +4311,10 @@ After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
 the same repository if a receipt was saved. It reuses the commit and rejects
 changed branches. New commits save a digest of the checkout and publication
 settings in the local branch configuration. Restore those settings before
-retrying. Older commits without a digest use the current settings.
+retrying. If a GitHub receipt was saved without `GH_HOST`, you can add
+`GH_HOST` with the original push host and HTTPS port to confirm the destination.
+Leave `GH_REPO` and all other publication settings unchanged. Older commits
+without a digest use the current settings.
 
 ### Patch Linear issues
 
@@ -4406,9 +4420,10 @@ the old per-command skills when it creates the combined skill.
 `mcp add` registers detected compatible clients. If it finds none in the
 selected scope, choose a client with `--agent NAME` (repeatable), or register
 every compatible client with `--all`. For example, `mcp add --scope project
---agent cursor` writes Cursor's project configuration. In user scope, Codex
-detection and registration use `CODEX_HOME` when set. Amp supports user
-registration only.
+--agent cursor` writes Cursor's project configuration. Resolved configuration
+paths must be valid UTF-8. Project links must resolve inside the project.
+In user scope, Codex detection and registration use `CODEX_HOME` when set.
+Amp supports user registration only.
 
 By default, `mcp add` stores absolute paths to the current runtime and CLI
 with the argument `--mcp`. Clients use that installation regardless of their
