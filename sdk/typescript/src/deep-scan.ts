@@ -1,4 +1,8 @@
-import { sessionSchema } from "./deep-scan/session-schema.js";
+import type { z } from "zod";
+import {
+  sessionSchema,
+  type engineInputSchema,
+} from "./deep-scan/session-schema.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { join, resolve } from "node:path";
 import type { CodexOptions } from "@openai/codex-sdk";
@@ -372,15 +376,16 @@ export async function* runDeepScan(
     : undefined;
   if (node === null)
     throw new CodexSecurityError("Node.js is not available on PATH.");
+  const request: z.input<typeof engineInputSchema> = {
+    ...session,
+    scanId: options.scanId,
+  };
+  if (options.onDiagnostic) request.diagnosticsVersion = 1;
   const output = await runEngine(
     node?.executable ?? process.execPath,
     [join(options.pluginRoot, "mcp", "server.mjs"), "--deep-scan-engine"],
     node?.environment ?? environment,
-    JSON.stringify({
-      scanId: options.scanId,
-      ...session,
-      ...(options.onDiagnostic && { diagnosticsVersion: 1 }),
-    }),
+    JSON.stringify(request),
     options.signal,
     options.onDiagnostic,
   );
