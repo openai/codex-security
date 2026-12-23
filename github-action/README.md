@@ -537,7 +537,7 @@ Set `id: security` on the scan step, then add this step after it:
 ```yaml
 - name: Upload security findings
   if: ${{ always() && steps.security.outputs.sarif-upload-ready == 'true' }}
-  uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
+  uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
   with:
     sarif_file: ${{ steps.security.outputs.sarif-path }}
     sha: ${{ steps.security.outputs.scanned-sha }}
