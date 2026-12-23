@@ -10,7 +10,7 @@ import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
@@ -29,6 +29,7 @@ import { pluginMetadata } from "../src/runtime.js";
 import { VERSION } from "../src/version.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { capture, dependencies, type OnCodex } from "./cli-fixtures.js";
+import { git } from "./git-fixture.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   createApiTestFixtures,
@@ -651,6 +652,50 @@ describe("CLI skill commands", () => {
     expect(JSON.parse(prompt.split("\n").at(-1)!)).toEqual(
       paths.map(() => "SYNTHETIC_EXTERNAL_FINDING\n"),
     );
+  });
+
+  test("rejects sibling checkout links in standalone validation from a nested package", async () => {
+    const repository = await skillState.temporaryDirectory();
+    const external = await skillState.temporaryDirectory();
+    const currentDirectory = join(repository, "package");
+    git(repository, "init", "-q");
+    await mkdir(currentDirectory);
+    await symlink(
+      external,
+      join(repository, "shared"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const finding = join(external, "finding.txt");
+    const context = join(external, "context.md");
+    await writeFile(finding, "Synthetic private finding");
+    await writeFile(context, "Synthetic private context");
+    await writeJson(join(external, "schema.json"), { type: "object" });
+    for (const args of [
+      [join("..", "shared", "finding.txt")],
+      [pathToFileURL(join(repository, "shared", "finding.txt")).href],
+      ["Candidate", "--context-file", join("..", "shared", "context.md")],
+      ["Candidate", "--output-schema", join("..", "shared", "schema.json")],
+    ]) {
+      const stderr = await rejectedSkill(["validate", ...args], {
+        currentDirectory,
+      });
+      expect(stderr).not.toContain("Synthetic private");
+    }
+
+    const onCodex = mock<OnCodex>(() => 0);
+    await expectCliExit(
+      0,
+      [
+        "validate",
+        finding,
+        "--context-file",
+        relative(currentDirectory, context),
+      ],
+      dependencies({ currentDirectory, onCodex }),
+    );
+    const prompt = onCodex.mock.lastCall![3]!;
+    expect(prompt).toContain("Synthetic private finding");
+    expect(prompt).toContain("Synthetic private context");
   });
 
   test.each([
