@@ -48,7 +48,7 @@ const {
   },
 });
 
-function checkout(t: TestContext) {
+function checkout(t: TestContext, source?: string) {
   const root = realpathSync.native(
     mkdtempSync(join(tmpdir(), "native-history-")),
   );
@@ -70,6 +70,10 @@ function checkout(t: TestContext) {
   const git = (...args: string[]) =>
     execFileSync(tools.git, ["-C", repository, ...args]);
   git("init", "--quiet");
+  if (source) {
+    writeFileSync(join(repository, source), "fixture");
+    git("add", source);
+  }
   git(
     "-c",
     "user.name=Fixture",
@@ -98,7 +102,7 @@ function checkout(t: TestContext) {
       resolve(import.meta.dirname, "../.."),
     );
   }
-  return { repository, linked, outputs, path, start };
+  return { repository, linked, outputs, path, start, git: tools.git };
 }
 
 test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
@@ -253,22 +257,7 @@ for (const [type, high] of serials)
 
 if (process.platform === "win32")
   test("Windows Deep Scan target check accepts external Git from the MCP launcher", async (t) => {
-    const { repository, path, start } = checkout(t);
-    const git = process.env.CODEX_SECURITY_GIT!;
-    writeFileSync(join(repository, "source.txt"), "fixture");
-    execFileSync(git, ["-C", repository, "add", "source.txt"]);
-    execFileSync(git, [
-      "-C",
-      repository,
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qm",
-      "source",
-    ]);
+    const { repository, path, start, git } = checkout(t, "source.txt");
     await start(repository, "registered");
 
     // Stage the launcher on the user profile drive, as the CLI does. The
