@@ -4,34 +4,25 @@
 
 ## Highlights
 
-<details>
-<summary>Changes to review for highlights</summary>
+`cs validate` now uses NuGet, RubyGems and Packagist (Composer) version rules to check OSV advisory ranges and lists of affected releases.
 
-- reconcile live worker progress with saved session events ([#4216](https://github.com/openai/codex-security/pull/4216))
-- align Deep Scan worker draft guidance with MCP input schema ([#761](https://github.com/openai/codex-security/pull/761))
-- stop suggesting git grep for first-party findings ([#4242](https://github.com/openai/codex-security/pull/4242))
-- verify applied patches when the temporary directory is a link ([#4236](https://github.com/openai/codex-security/pull/4236))
-- trace multiline dependency imports and runtime aliases ([#2776](https://github.com/openai/codex-security/pull/2776))
-- preserve paths from Homebrew and Nix shell commands ([#4235](https://github.com/openai/codex-security/pull/4235))
-- simplify app-server catalog pagination ([#3854](https://github.com/openai/codex-security/pull/3854))
-- keep findings with anchors in other scripts when a scan stops ([#4232](https://github.com/openai/codex-security/pull/4232))
-- preserve precision in scan matching order ([#3606](https://github.com/openai/codex-security/pull/3606))
-- match composed and decomposed text in search ([#4231](https://github.com/openai/codex-security/pull/4231))
-- make scan and browser test references portable ([#4233](https://github.com/openai/codex-security/pull/4233))
-- block pushes when review metadata is inconclusive ([#4192](https://github.com/openai/codex-security/pull/4192))
-- preserve exact service paths and pending lookups on replay ([#4214](https://github.com/openai/codex-security/pull/4214))
-- preserve investigation options and resource provenance on recovery ([#4219](https://github.com/openai/codex-security/pull/4219))
-- distinguish blocked advisories from pending checks ([#4220](https://github.com/openai/codex-security/pull/4220))
-- render component costs from recorded measurements ([#4224](https://github.com/openai/codex-security/pull/4224))
-- avoid creating the database for comparisons and imported findings on a fresh profile ([#4252](https://github.com/openai/codex-security/pull/4252))
-- compare NuGet, RubyGems and Packagist releases with advisory ranges ([#4247](https://github.com/openai/codex-security/pull/4247))
-- stop reporting combined token totals past the safe integer range ([#4240](https://github.com/openai/codex-security/pull/4240))
-- update React types to 19.3.4 ([#4239](https://github.com/openai/codex-security/pull/4239))
-- align SARIF uploads on CodeQL Action 4.39.7 ([#4237](https://github.com/openai/codex-security/pull/4237))
-- update taiki-e/install-action to 2.91.2 ([#4257](https://github.com/openai/codex-security/pull/4257))
-- align Bedrock examples on AWS credentials action 6.3.3 ([#4258](https://github.com/openai/codex-security/pull/4258))
+**Before and after.** In this example, the OSV advisory saved in `run.sqlite` covers every release of `NuGet:Example.Codec` before `6.0.0`. The command is unchanged.
 
-</details>
+```sh
+echo '{"package":"NuGet:Example.Codec","version":"6.0.0-rc.1"}' |
+  cs validate session is-version-affected --state run.sqlite --json-stdin
+```
+
+| Version checked | `affected` in 0.16.0  | `affected` in 0.16.1 |
+| --------------- | --------------------- | -------------------- |
+| `6.0.0-rc.1`    | `null` (inconclusive) | `true`               |
+| `6.0.0`         | `null` (inconclusive) | `false`              |
+
+To assess exposure, verify which build ran and whether your application can reach the vulnerable code.
+
+- **Dependency investigations.** Validation instructions now tell agents to follow multiline imports and distinguish runtime aliases from type-only imports. Resuming an investigation preserves pending service lookups and the project each file belongs to.
+- **Scan results.** Stopped scans retain findings with non-Latin identifiers. Deep Scan workers are now instructed to omit fields that could cause draft findings to be rejected.
+- **Progress and cost.** Worker events count once as saved logs catch up. Component costs use recorded usage, and token totals too large to report accurately are omitted.
 
 <!-- release-section: highlights:end -->
 
@@ -39,6 +30,9 @@
 
 ## Upgrade notes
 
-No additional migration steps are documented for this release.
+No configuration or database migration is required.
+
+- **Validation in CI.** Package reports distinguish a `blocked` investigation from `pending` checks that never started. Treat both as unresolved. The blocked advisory shows the reason and, when available, the affected scope and evidence.
+- **Automated patches.** `cs patch --create-pr` stops before pushing if GitHub or GitLab returns incomplete review data or a full page of 100 results without a match for the source project and commit. Inspect the branch’s open pull or merge requests before publishing the saved commit manually.
 
 <!-- release-section: upgrades:end -->
