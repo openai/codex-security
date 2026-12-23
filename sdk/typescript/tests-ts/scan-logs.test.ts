@@ -686,6 +686,27 @@ describe("saved scan logs", () => {
     ).toEqual(owned);
   });
 
+  test("legacy saved links recover orphaned scan turns without later private work", async () => {
+    const home = await temporaryHome();
+    const audit = taskEvent("task_started", "audit", during);
+    const followup = taskEvent("task_started", "private", finish);
+    await writeSession(home, "child", [audit, followup], {
+      parent: "expired",
+      timestamp: during,
+    });
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt: start, finishedAt: finish },
+      progress: completion,
+      rolloutSessions: [{ threadId: "child", parentThreadId: "expired" }],
+    };
+    const logs = await readSavedScanLogs(scan, home, {
+      ...allowMissingRoot,
+      includeSavedSessions: true,
+    });
+    expect(logs.events.slice(1)).toEqual([{ threadId: "child", event: audit }]);
+  });
+
   test("keeps worker events if the parent disappears after discovery", async () => {
     const home = await temporaryHome();
     const parent = await writeSession(home, "parent");

@@ -178,10 +178,13 @@ export async function readScanLogs(options: ScanLogOptions) {
     );
   }
 
-  const startsAfterCompletion = (timestamp: unknown) =>
-    typeof options.logCompletedAt === "string" &&
+  const startsAfterCompletion = (
+    timestamp: unknown,
+    end = options.logCompletedAt,
+  ) =>
+    typeof end === "string" &&
     typeof timestamp === "string" &&
-    compareTimestamps(timestamp, options.logCompletedAt) >= 0;
+    compareTimestamps(timestamp, end) >= 0;
 
   const included = new Set([
     ...(options.threadId ? [options.threadId] : []),
@@ -270,13 +273,17 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   // A worker can outlive its parent's file. Include saved IDs without
   // widening traversal to other tasks in those threads.
+  const recovered = new Set<string>();
   for (const link of options.rolloutSessions ?? []) {
+    if (included.has(link.threadId)) continue;
     const session = logs.get(link.threadId)?.[0];
     if (
       session?.parentThreadId === link.parentThreadId &&
       withinScanWindow(session, startedAt, options)
-    )
+    ) {
+      recovered.add(link.threadId);
       included.add(link.threadId);
+    }
   }
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
@@ -297,15 +304,19 @@ export async function readScanLogs(options: ScanLogOptions) {
     { includeLive: true },
   );
   const events: Record<string, unknown>[] = [];
-  const logStart =
-    options.completedAt === null ||
-    sessionStartedAt(options.logCompletedAt) !== null
-      ? options.startedAt
-      : undefined;
   // Keep the preamble and both boundary turns, even if a scan starts or
   // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
     const { threadId } = session;
+    // A legacy owner may have resumed after sealing. Bound newly recovered
+    // workers by the same window that qualified them for this export.
+    const end =
+      options.logCompletedAt ??
+      (recovered.has(threadId) ? options.completedAt : null);
+    const logStart =
+      options.completedAt === null || sessionStartedAt(end) !== null
+        ? options.startedAt
+        : undefined;
     let pendingTurn:
       { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
@@ -319,7 +330,7 @@ export async function readScanLogs(options: ScanLogOptions) {
       const timestamp = event["timestamp"];
       if (taskStarted) {
         if (replaying && !sessionOwnsTurn(session, message)) continue;
-        if (startsAfterCompletion(timestamp)) break;
+        if (startsAfterCompletion(timestamp, end)) break;
         replaying = false;
         // Another start ends an interrupted turn. Keep the preamble.
         if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
@@ -335,7 +346,7 @@ export async function readScanLogs(options: ScanLogOptions) {
         !inTurn &&
         (message || event["type"] === "response_item") &&
         typeof timestamp === "string" &&
-        (startsAfterCompletion(timestamp) ||
+        (startsAfterCompletion(timestamp, end) ||
           (logStart !== undefined &&
             compareTimestamps(timestamp, logStart) < 0))
       )
