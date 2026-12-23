@@ -1,5 +1,6 @@
 import { asRecord } from "./record.js";
 import {
+  isGitHubCloudHost,
   isGitHubSshOverHttps,
   isGitSsh,
   parseGitRemote,
@@ -92,7 +93,7 @@ export function resolvePatchReviewPublisher(
       );
     // Unlike a saved login, an enterprise environment token is not host-bound.
     if (
-      review.host !== "github.com" &&
+      !isGitHubCloudHost(review.host) &&
       (environment["GH_ENTERPRISE_TOKEN"] ||
         environment["GITHUB_ENTERPRISE_TOKEN"])
     )

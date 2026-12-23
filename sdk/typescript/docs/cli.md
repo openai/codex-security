@@ -1952,7 +1952,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Final embeddings URL. Required for models other than `text-embedding-3-small` and `text-embedding-3-large`.          |
 | `CODEX_SECURITY_EMBEDDINGS_API_KEY`                                         | Dedicated bearer token. A custom URL with a model override never inherits OpenAI or Codex keys.                      |
 | `CODEX_SECURITY_EMBEDDINGS_MODEL`, `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS`   | Custom local dedupe embedding model and its vector length. Set both together.                                        |
-| `GH_HOST`                                                                   | GitHub Enterprise host for bulk discovery.                                                                           |
+| `GH_HOST`                                                                   | GitHub host for bulk discovery and draft patch reviews.                                                              |
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |
 | `CODEX_SECURITY_NPM_REGISTRY`, `npm_config_registry`, `NPM_CONFIG_REGISTRY` | Update registry, in precedence order.                                                                                |
 | `CI`                                                                        | Disable interactive update notices.                                                                                  |
@@ -4197,8 +4197,17 @@ or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
 Use a single push URL for `origin`. GitHub lookup and draft creation both
 use its host and repository. The GitHub API host, including any custom HTTPS
 port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
-host-qualified `GH_REPO`. To send a draft from a fork to an upstream
-repository, configure `origin` to fetch from the upstream and push to the fork
+host-qualified `GH_REPO`. If you set `GH_HOST`, it must match the push host
+and HTTPS port even if `GH_REPO` also specifies a host.
+
+For GitHub Enterprise Server, if `GH_ENTERPRISE_TOKEN` or
+`GITHUB_ENTERPRISE_TOKEN` is set, explicitly select the host with `GH_HOST`
+or `GH_REPO=HOST/OWNER/REPO`. This is required even when the fetch and push
+hosts match. This token check does not apply to `github.com` or `*.ghe.com`
+on the default HTTPS port.
+
+To send a draft from a fork to an upstream repository, configure `origin`
+to fetch from the upstream and push to the fork
 on the same host. Set `GH_REPO` to the upstream repository. An unrelated
 `GH_REPO` stops publication before a push. An open review for the same source
 branch at another commit also stops publication.

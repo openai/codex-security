@@ -227,6 +227,11 @@ test.each([
     "github.com",
     { GH_ENTERPRISE_TOKEN: "synthetic" },
   ],
+  [
+    "https://tenant.ghe.com/team/project.git",
+    "tenant.ghe.com",
+    { GH_TOKEN: "synthetic-cloud", GH_ENTERPRISE_TOKEN: "synthetic-server" },
+  ],
   ["ssh://git@gitlab.example.test/team/project.git", "gitlab.example.test", {}],
   [
     "ssh://git@gitlab.example.test/team/project.git",
