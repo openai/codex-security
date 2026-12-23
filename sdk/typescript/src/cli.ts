@@ -1848,7 +1848,7 @@ interface SkillCommandOutput {
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
   readonly telemetryMode?: OperationTelemetryEvent["mode"];
-  readonly requestMetadata?: Readonly<Record<string, string>>;
+  readonly requestMetadata?: Readonly<JsonObject>;
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly appServer?: SkillAppServer & { readonly directory: string };
@@ -15884,8 +15884,8 @@ function isLocalScanFailure(
     (typeof error === "object" &&
       error !== null &&
       "code" in error &&
-      typeof (error as { code: unknown }).code === "string" &&
-      LOCAL_SYSCALL_CODES.has((error as { code: string }).code)) ||
+      typeof error.code === "string" &&
+      LOCAL_SYSCALL_CODES.has(error.code)) ||
     (error instanceof Error && isLocalScanFailure(error.cause, seen))
   );
 }

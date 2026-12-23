@@ -169,6 +169,12 @@ function selectedRows(
   return { read: findings.length, findings, excluded: [] };
 }
 
+test("snapshot metadata describes serialized values", () => {
+  const date = new Date(0);
+  const { report } = snapshotNormalizedFindings({ report: { date } });
+  expect(report?.["date"]).toBe(date.toISOString());
+});
+
 test.each(["local", "cloud"] as const)(
   "checks raw numbers before capturing normalized evidence and reports on %s",
   (target) => {

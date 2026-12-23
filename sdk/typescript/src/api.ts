@@ -5163,7 +5163,7 @@ export class CodexSecurity {
                     stateDirectory: launch.stateDirectory,
                     outputDirectory: launch.outputDirectory,
                     environment,
-                    requestMetadata: requestContext.metadata,
+                    requestMetadata: requestContext.attribution,
                   },
                 };
                 // A transport failure is terminal; only the host can reconcile
@@ -6506,29 +6506,34 @@ export async function runScanEvents(
     signal.throwIfAborted();
     const documents = ["scan-manifest.json", "findings.json"];
     await requireScanArtifacts(scanDir, documents, signal);
+    function draftObject(value: unknown, context: string) {
+      if (!isRecord(value))
+        throw new IncompleteScanError(
+          `Expected a scan draft object at ${context}.`,
+        );
+      return value;
+    }
     const readDraft = async (name: string, context = name) => {
       const bytes = await readScanFile(scanDir, name, context, signal);
-      return JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      );
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return draftObject(JSON.parse(text), context);
     };
-    const [manifest, findings] = await Promise.all(
-      documents.map((name) => readDraft(name)),
-    );
+    const [manifest, findings] = await Promise.all([
+      readDraft("scan-manifest.json"),
+      readDraft("findings.json"),
+    ]);
+    const scan = draftObject(manifest["scan"], "manifest.scan");
     const helper = await contractHelper();
     const draft = helper.parseCanonicalScanDraft({
       scanId: options.scanId,
       manifest,
       findings,
       reviewState:
-        manifest.scan.reviewState ??
-        (manifest.scan.coverageRef
-          ? await readDraft("coverage.json", "legacy review state")
-          : {
-              surfaces: [],
-              explicitExclusions: [],
-              deferred: [],
-            }),
+        scan["reviewState"] != null
+          ? draftObject(scan["reviewState"], "manifest.scan.reviewState")
+          : scan["coverageRef"]
+            ? await readDraft("coverage.json", "legacy review state")
+            : { surfaces: [], explicitExclusions: [], deferred: [] },
     });
     signal.throwIfAborted();
     if (draft.complete === false) {

@@ -959,6 +959,7 @@ imports, pass `{ repository, findings: [{ id, version }] }`.
 ```ts
 import { prepareStoredFindingsPublication } from "@openai/codex-security";
 
+if (!importId) throw new Error("No findings to publish.");
 const { groups, excluded } = await prepareStoredFindingsPublication(
   { repository: checkout, importId },
   { repository: cloudRepository },

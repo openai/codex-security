@@ -655,6 +655,17 @@ describe("one-shot scan events", () => {
   });
 });
 
+test.each(["null", "{}"])(
+  "an invalid draft manifest %s remains an incomplete scan",
+  async (manifest) => {
+    const scanDir = await copyCompletedScan(await temporaryDirectory());
+    await writeFile(join(scanDir, "scan-manifest.json"), manifest);
+    await expect(runEvents(scanDir, completedEvents())).rejects.toBeInstanceOf(
+      IncompleteScanError,
+    );
+  },
+);
+
 test("preserves the reason a required scan artifact cannot be read", async () => {
   const scanDir = await copyCompletedScan(await temporaryDirectory());
   const artifact = join(scanDir, "findings.json");

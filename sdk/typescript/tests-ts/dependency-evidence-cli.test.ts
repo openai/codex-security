@@ -361,7 +361,7 @@ async function checkReviewed(source: "inline" | "native") {
           ).toMatchObject({ api_key_cyber_access_programs: true });
         }
         expect(output?.command).toBe("exploitability");
-        expect(requestMetadata(args)).toEqual(output?.requestMetadata);
+        expect<unknown>(requestMetadata(args)).toEqual(output?.requestMetadata);
         expect(output?.requestMetadata).toMatchObject({
           codex_security_surface: "cli",
           codex_security_command: "exploitability",
