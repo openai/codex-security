@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import { codexExecutableReadPaths } from "../src/runtime.js";
 import {
   main,
   nativeSkillRunner,
@@ -114,17 +115,29 @@ async function repositoryFixture(
   return { ...temp, directory, git, path, write, patch, expectChanges };
 }
 
+function patchBatch(directory: string, count = 2) {
+  const result = resultWithFindings(
+    Array.from({ length: count }, () => "high"),
+  );
+  for (const finding of result.findings.findings)
+    finding.locations[0]!.path = "app.ts";
+  return { result, onWorkbench: () => savedScan(result, "scan-1", directory) };
+}
+
 async function sandboxPatch(
   flags: string[],
   response?: unknown,
   policy?: unknown,
+  shell?: Record<string, string>,
 ) {
   await using fixture = await repositoryFixture();
   const log = fixture.path("../requests.jsonl");
   const proxy = fileURLToPath(
     new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
   );
-  const outcome = await fixture.patch(["issue", ...flags], {
+  const batch = flags.includes("--scan");
+  const outcome = await fixture.patch(batch ? flags : ["issue", ...flags], {
+    ...(batch ? patchBatch(fixture.directory) : {}),
     onCodex: (args, output, environment) =>
       runCodexSkillCommand(
         [proxy, ...args],
@@ -136,6 +149,11 @@ async function sandboxPatch(
           SYNTHETIC_PATCH_FILE: fixture.path("app.ts"),
           SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
           SYNTHETIC_PATCH_POLICY: JSON.stringify(policy),
+          SYNTHETIC_CONFIG_RESPONSE:
+            shell &&
+            JSON.stringify({
+              config: { shell_environment_policy: { set: shell } },
+            }),
         },
       ),
   });
@@ -144,6 +162,8 @@ async function sandboxPatch(
   expect(events.map((event) => event.mode)).toEqual(["standard", "standard"]);
   return {
     ...outcome,
+    threads: requests.filter((request) => request.method === "thread/start")
+      .length,
     source: await readFile(fixture.path("app.ts"), "utf8"),
     request: (method: string) =>
       requests.find((request) => request.method === method)?.params,
@@ -192,16 +212,26 @@ describe("patch outcomes", () => {
     );
   });
 
-  test("rejects a worker-writable native executable before launching it", async () => {
+  test("rejects an enclosing checkout's launcher before reading npm metadata", async () => {
     await using fixture = await repositoryFixture();
+    const component = fixture.path("component");
+    await mkdir(component);
     const binary = fixture.path("node_modules");
     await mkdir(binary);
     const launcher = join(binary, "codex.exe");
     await writeFile(launcher, "synthetic native executable", { mode: 0o700 });
+    await fixture.write(
+      "package.json",
+      JSON.stringify({
+        name: "@openai/codex",
+        bin: { codex: "node_modules/codex.exe" },
+      }),
+    );
     const alias = fixture.path("../outside");
     await symlink(binary, alias, "junction");
     const runner = nativeSkillRunner();
     const outcome = await fixture.patch(["issue"], {
+      currentDirectory: component,
       onCodex: (args, output, env) =>
         runner(args, output, {
           ...env,
@@ -212,11 +242,83 @@ describe("patch outcomes", () => {
     expect(outcome.result.error.message).toContain("outside the checkout");
   });
 
+  test.skipIf(process.platform === "win32").each(["file", "directory"])(
+    "declines a script whose invocation path changes through a %s alias",
+    async (kind) => {
+      await using fixture = await repositoryFixture();
+      await mkdir(fixture.path("../bin"));
+      const script = fixture.path("../bin/codex");
+      const alias = fixture.path("../dispatcher");
+      await writeFile(script, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+      await symlink(kind === "file" ? script : dirname(script), alias);
+      const executable = kind === "file" ? alias : join(alias, "codex");
+      const runner = nativeSkillRunner();
+      const outcome = await fixture.patch(["issue"], {
+        onCodex: (args, output, env) =>
+          runner(args, output, { ...env, CODEX_CLI_PATH: executable }),
+      });
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain("Set CODEX_CLI_PATH");
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "does not confuse a raw-byte launcher with a literal replacement character",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("patch-launcher-");
+      const raw = Buffer.concat([
+        Buffer.from(temp.path + "/"),
+        Buffer.from([0xff]),
+      ]);
+      const valid = join(temp.path, "\ufffd");
+      const alias = join(temp.path, "codex");
+      await writeFile(raw, "selected");
+      await writeFile(valid, "sibling");
+      await symlink(raw, alias);
+      await expect(codexExecutableReadPaths(alias)).rejects.toThrow("UTF-8");
+      expect(basename((await codexExecutableReadPaths(valid))[0])).toBe(
+        "\ufffd",
+      );
+    },
+  );
+
+  test.each([false, true])(
+    "honors the shell temporary root when enabled (excluded: %p)",
+    async (excludeTmpdirEnvVar) => {
+      const key = process.platform === "win32" ? "Temp" : "TMPDIR";
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite", excludeSlashTmp: true, excludeTmpdirEnvVar },
+        { [key]: dirname(process.execPath) },
+      );
+      expect(Boolean(result.request("turn/start"))).toBe(excludeTmpdirEnvVar);
+      if (!excludeTmpdirEnvVar)
+        expect(result.result.error.message).toContain("outside the checkout");
+    },
+  );
+
+  test.skipIf(process.platform === "win32").each([".", "~/tmp"])(
+    "declines a writable Unix TMPDIR of %s",
+    async (TMPDIR) => {
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite" },
+        { TMPDIR },
+      );
+      expect(result.status).toBe(2);
+      expect(result.result.error.message).toContain("absolute TMPDIR");
+      expect(result.request("turn/start")).toBeUndefined();
+    },
+  );
+
   test.each(["readOnly", "dangerFullAccess"])(
     "declines a %s native patch policy without overriding it",
     async (type) => {
       const result = await sandboxPatch([], undefined, { type });
       expect(result.status).not.toBe(0);
+      expect(result.result.error.code).toBe("SANDBOX_UNAVAILABLE");
       expect(result.result.error.message).toContain("workspace-write sandbox");
       expect(result.request("command/exec")).toBeUndefined();
       expect(result.request("turn/start")).toBeUndefined();
@@ -224,50 +326,140 @@ describe("patch outcomes", () => {
     },
   );
 
-  test("rejects additional writable roots from the native patch policy before the model turn", async () => {
-    const result = await sandboxPatch([], undefined, {
-      type: "workspaceWrite",
-      writableRoots: [dirname(process.execPath)],
-    });
-    expect(result.status).not.toBe(0);
-    expect(result.result.error.message).toContain("outside the checkout");
-    expect(result.request("turn/start")).toBeUndefined();
-    expect(result.source).toBe("original\n");
-  });
-
-  test("a batch keeps using the same external executable after its alias is removed", async () => {
-    await using fixture = await repositoryFixture();
-    const alias = fixture.path("tools");
-    await symlink(dirname(process.execPath), alias, "junction");
-    const executable = join(alias, basename(process.execPath));
-    const runner = nativeSkillRunner();
-    const proxy = fileURLToPath(
-      new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
-    );
-    const log = fixture.path("../requests.jsonl");
-    const result = resultWithFindings(["high", "high"]);
-    for (const finding of result.findings.findings)
-      finding.locations[0]!.path = "app.ts";
-    let calls = 0;
-    await fixture.patch(["--scan", "scan-1"], {
-      result,
-      onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
-      onCodex: async (args, output, env) => {
-        const status = await runner([proxy, ...args], output, {
-          ...env,
-          CODEX_CLI_PATH: executable,
-          SYNTHETIC_PROVIDER_LOG: log,
+  test.each(["sandbox", "installation", "comparison"])(
+    "preserves earlier edits and diagnostics after %s failure",
+    async (failure) => {
+      await using fixture = await repositoryFixture();
+      let turns = 0;
+      const proxy = fileURLToPath(
+        new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
+      );
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        ...patchBatch(fixture.directory, 3),
+        onCodex: async (args, output, environment) => {
+          if (++turns < 3) {
+            await fixture.write("app.ts", `edit ${turns}\n`);
+            completePatch(output, { files: ["app.ts"] });
+            return 0;
+          }
+          if (failure === "comparison") fixture.git("init", "-q", "nested");
+          return runCodexSkillCommand(
+            [proxy, ...args],
+            output,
+            { command: process.execPath },
+            {
+              ...environment,
+              SYNTHETIC_PROVIDER_LOG: fixture.path("../requests.jsonl"),
+              SYNTHETIC_PATCH_POLICY: JSON.stringify(
+                failure === "installation"
+                  ? {
+                      type: "workspaceWrite",
+                      writableRoots: [dirname(process.execPath)],
+                    }
+                  : { type: "readOnly" },
+              ),
+            },
+          );
+        },
+      });
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.patches).toMatchObject([
+        { status: "failed" },
+        { status: "verified" },
+      ]);
+      expect(outcome.result.patches[0]).not.toHaveProperty("verification");
+      expect(outcome.result.error.code).toBe(
+        failure === "installation" ? "PATCH_FAILED" : "SANDBOX_UNAVAILABLE",
+      );
+      expect(outcome.result.error.message).toContain(
+        failure === "installation"
+          ? "outside the checkout"
+          : "workspace-write sandbox",
+      );
+      if (failure === "comparison") {
+        expect(outcome.result.error.message).toContain("nested");
+        expect(outcome.result).not.toHaveProperty("filesChanged");
+      } else {
+        expect(outcome.result).toMatchObject({
+          applied: true,
+          files: ["app.ts"],
+          filesChanged: 1,
         });
-        if (++calls === 1) await rm(alias);
-        return status;
-      },
-    });
-    expect(
-      (await readJsonLines(log)).filter(
-        (entry) => entry.method === "turn/start",
-      ),
-    ).toHaveLength(2);
-  });
+        expect(outcome.result.error.message).toContain("1 file changed.");
+      }
+      expect(outcome.stderr).not.toContain("0 files changed.");
+    },
+  );
+
+  test.each([false, true])(
+    "stops at the first unsafe patch policy (batch: %p)",
+    async (batch) => {
+      const result = await sandboxPatch(
+        batch ? ["--scan", "scan-1"] : [],
+        undefined,
+        {
+          type: "workspaceWrite",
+          writableRoots: [dirname(process.execPath)],
+        },
+      );
+      expect(result.threads).toBe(1);
+      expect(result.status).toBe(2);
+      if (batch)
+        expect(result.result).toMatchObject({
+          applied: false,
+          filesChanged: 0,
+          files: [],
+        });
+      expect(result.result.error.code).not.toBe("SANDBOX_UNAVAILABLE");
+      expect(result.result.error.message).toContain("outside the checkout");
+      expect(result.request("turn/start")).toBeUndefined();
+      expect(result.source).toBe("original\n");
+    },
+  );
+
+  test.each(
+    process.platform === "win32"
+      ? ["codex"]
+      : ["codex", basename(process.execPath)],
+  )(
+    "a batch retains the executable and invocation name after removing the %s alias",
+    async (name) => {
+      await using fixture = await repositoryFixture();
+      const alias = fixture.path(name);
+      const windows = process.platform === "win32";
+      if (windows) await symlink(dirname(process.execPath), alias, "junction");
+      else await symlink(process.execPath, alias);
+      const executable = windows
+        ? join(alias, basename(process.execPath))
+        : alias;
+      const runner = nativeSkillRunner();
+      const proxy = fileURLToPath(
+        new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
+      );
+      const log = fixture.path("../requests.jsonl");
+      let calls = 0;
+      await fixture.patch(["--scan", "scan-1"], {
+        ...patchBatch(fixture.directory),
+        onCodex: async (args, output, env) => {
+          const status = await runner([proxy, ...args], output, {
+            ...env,
+            CODEX_CLI_PATH: executable,
+            SYNTHETIC_PROVIDER_LOG: log,
+          });
+          if (++calls === 1) await rm(alias);
+          return status;
+        },
+      });
+      const entries = await readJsonLines(log);
+      expect(
+        entries.filter((entry) => entry.method === "turn/start"),
+      ).toHaveLength(2);
+      if (!windows)
+        expect(
+          entries.filter((entry) => entry.argv0 === executable),
+        ).toHaveLength(2);
+    },
+  );
 
   const diagnostic =
     "sandbox: unshare: Permission denied /synthetic/repository sk-proj-SYNTHETIC_SECRET";

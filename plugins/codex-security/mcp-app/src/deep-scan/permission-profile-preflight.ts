@@ -73,6 +73,7 @@ type RuntimeConfigReadOptions = Pick<
   "codexPath" | "cwd" | "configOverrides" | "env" | "signal"
 > & {
   readonly context?: PreflightContext;
+  readonly argv0?: string;
   readonly commandArgs?: readonly string[];
   readonly configCwd?: string;
   /** Full app-server invocation for callers that already constructed its arguments. */
@@ -619,6 +620,7 @@ class AppServerPreflightClient {
     }
 
     this.child = spawn(executablePathForSpawn(options.codexPath), args, {
+      argv0: options.argv0,
       cwd: options.cwd,
       ...(options.env === undefined ? {} : { env: options.env }),
       stdio: ["pipe", "pipe", "pipe"],

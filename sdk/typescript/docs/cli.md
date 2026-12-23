@@ -4020,9 +4020,18 @@ applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 Run standard patches (including `scan --patch`) from a Codex Security
 installation outside the checkout, for example a global npm installation.
 Keep Codex and the CLI runtime outside any other worker-writable roots,
-including temporary directories when enabled. The CLI checks the installation
-location before starting the patch turn. On Windows, enable the Codex
-sandbox so the patch thread can use workspace-write permissions. With
+including temporary directories when enabled. On Unix, writable `TMPDIR`
+values must be absolute, including any shell environment overrides.
+The CLI checks the installation before each patch turn. Keep writable
+paths and their links stable throughout the turn. Check mount aliases
+and temporary directories set in Codex's `.env` separately.
+On Unix, if a `CODEX_CLI_PATH`
+symlink changes a custom script's name or directory, select a direct Codex
+executable or launcher. The script interpreter cannot preserve that alias.
+On Windows, patches require a configured sandbox backend. Standalone
+patches with stored logins read the private credential home's settings.
+Scans rewrite that configuration, so `scan --patch` with a stored login
+can lose a backend set only in that home. With
 `--external-sandbox`, the container must also protect the installation.
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected

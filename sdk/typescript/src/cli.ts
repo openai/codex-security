@@ -476,6 +476,8 @@ import {
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
   codexExecutableReadPaths,
+  realToolPath,
+  sameFile,
   pluginMetadata,
   runWorkbench,
   workbenchEnvironment,
@@ -1869,7 +1871,7 @@ class PatchCommandError extends CodexSecurityError {
 }
 
 const SANDBOX_UNAVAILABLE_MESSAGE =
-  "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
+  "The patch sandbox could not start. Check the runner's sandbox permissions and retry.";
 
 interface SkillRunOptions {
   readonly onFailure?: (message: string) => void;
@@ -2103,28 +2105,22 @@ export async function hasStoredChatGPTSignIn(
   return isChatGPTLogin(ambient);
 }
 
-function standardPatchDirectory(server: SkillCommandOutput["appServer"]) {
-  return server?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation &&
-    server.patchRole === undefined
-    ? server.directory
-    : undefined;
+interface SkillInvocation {
+  patch?: CodexCommand & { launcher: string };
 }
 
-// Resolve once per CLI invocation, before the first write-enabled patch.
-// Later findings and verification must not repeat package or symlink discovery.
+// Later findings and verification reuse the first standard patch's executable.
 export function nativeSkillRunner(): CliDependencies["runCodex"] {
-  let pinned: CodexCommand | undefined;
-  return async (args, output, environment, input) => {
-    let command = pinned ?? resolveCodexCommand(environment);
-    if (!pinned && standardPatchDirectory(output?.appServer) !== undefined) {
-      const [bin, native = bin] = await codexExecutableReadPaths(
-        command.command,
-      );
-      pinned ??= { ...command, command: native };
-      command = pinned;
-    }
-    return runCodexSkillCommand(args, output, command, environment, input);
-  };
+  const invocation: SkillInvocation = {};
+  return (args, output, environment, input) =>
+    runCodexSkillCommand(
+      args,
+      output,
+      invocation.patch ?? resolveCodexCommand(environment),
+      environment,
+      input,
+      invocation,
+    );
 }
 
 const DEFAULT_DEPENDENCIES: Omit<CliDependencies, "runCodex"> = {
@@ -2248,6 +2244,7 @@ export async function runCodexSkillCommand(
   command: CodexCommand = resolveCodexCommand(),
   processEnvironment: NodeJS.ProcessEnv = process.env,
   input?: string,
+  invocation: SkillInvocation = {},
 ): Promise<number> {
   if (args[0] === "login" && args.includes("--with-api-key")) {
     if (input === undefined && !process.stdin.isTTY) {
@@ -2298,6 +2295,7 @@ export async function runCodexSkillCommand(
       output,
       command,
       definedEnvironment(processEnvironment),
+      invocation,
       input,
     );
     const canceled =
@@ -2389,51 +2387,126 @@ async function checkSkillHome(
     );
 }
 
-// Keep the CLI, its lazy plugin imports and the native distribution outside
-// the directories in which a standard patch may write.
-async function patchInstallCheck(command: string, directory: string) {
-  const executable = await realpath(command);
-  const distribution = dirname(dirname(executable));
+// realpath keeps both spellings of a macOS Data volume firmlink.
+async function patchToolPaths(selected: string) {
+  const path = await realToolPath(selected);
+  if (process.platform === "darwin") {
+    const data = "/System/Volumes/Data";
+    const alias = path.startsWith(data + "/")
+      ? path.slice(data.length)
+      : data + path;
+    if (await sameFile(path, alias)) return [path, alias] as const;
+  }
+  return [path] as const;
+}
+
+function checkPatchRoot(writable: string, installed: readonly string[]) {
+  if (
+    installed.some(
+      (path) => isWithin(writable, path) || isWithin(path, writable),
+    )
+  )
+    throw new ConfigurationError(
+      "The patch worker could modify the host installation. Install and run Codex Security and Codex outside the checkout and all other worker-writable directories, including writable temporary directories.",
+    );
+}
+
+async function pinPatchCommand(command: CodexCommand, checkout: string) {
+  // Check the selected file before reading adjacent npm metadata.
+  const selected = await patchToolPaths(command.command);
+  checkPatchRoot(checkout, selected);
+  const [launcher, native] = await codexExecutableReadPaths(selected[0]);
+  const alias = native === undefined && launcher !== command.command;
+  // Allow macOS system aliases without ignoring a user-controlled parent link.
+  const requested = resolve(command.command);
+  const systemAlias =
+    process.platform === "darwin" &&
+    /^\/(?:tmp|var|etc)\//u.test(requested) &&
+    launcher === "/private" + requested;
+  if (
+    alias &&
+    process.platform !== "win32" &&
+    requested !== launcher &&
+    !systemAlias
+  ) {
+    // Unlike a native shim, a shebang interpreter ignores argv[0].
+    const file = await open(launcher, "r");
+    const header = Buffer.alloc(2);
+    await file.read(header).finally(() => file.close());
+    if (header.toString() === "#!")
+      throw new ConfigurationError(
+        "Standard patching cannot preserve a script launcher's alias. Set CODEX_CLI_PATH to a direct Codex executable or launcher outside the checkout.",
+      );
+  }
+  return {
+    ...command,
+    command: native ?? launcher,
+    argv0: alias ? command.command : command.argv0,
+    launcher,
+  };
+}
+
+// Keep the CLI, plugin, runtime and both npm entrypoints out of the checkout
+// and all additional directories in which the worker may write.
+async function patchInstallCheck(
+  command: NonNullable<SkillInvocation["patch"]>,
+  directory: string,
+  checkout: string,
+) {
+  const distribution = dirname(dirname(command.command));
   const paths = [
     dirname(dirname(fileURLToPath(import.meta.url))),
     await bundledPluginRoot(),
     process.execPath,
+    command.launcher,
     existsSync(join(distribution, "codex-package.json"))
       ? distribution
-      : executable,
+      : command.command,
   ];
-  const installed = await Promise.all(paths.map((path) => realpath(path)));
-  async function check(roots: string[]) {
-    for (const root of roots) {
-      const writable = await canonicalConfigPath(resolve(directory, root));
-      if (
-        installed.some(
-          (path) => isWithin(writable, path) || isWithin(path, writable),
-        )
-      )
-        throw new ConfigurationError(
-          "The patch worker could modify the host installation. Install and run Codex Security and Codex outside the checkout and all other worker-writable directories, including writable temporary directories.",
-        );
-    }
-  }
-  await check([directory]);
-  return async (policy: JsonObject, environment: NodeJS.ProcessEnv) => {
+  const installed = (await Promise.all(paths.map(patchToolPaths))).flat();
+  checkPatchRoot(checkout, installed);
+  return async (
+    policy: JsonObject,
+    config: JsonObject,
+    environment: NodeJS.ProcessEnv,
+  ) => {
     if (policy["type"] !== "workspaceWrite")
-      throw new ConfigurationError(
+      throw new SandboxUnavailableError(
         "Standard patching requires a workspace-write sandbox. Check the Codex sandbox settings and retry.",
       );
     const roots = z.array(z.string()).parse(policy["writableRoots"] ?? []);
     if (policy["excludeTmpdirEnvVar"] !== true) {
+      // Shell commands can override the app-server's environment. Linux
+      // resolves relative temporary grants against each command's workdir.
+      const overrides = asRecord(
+        asRecord(config["shell_environment_policy"])?.["set"],
+      );
       const keys =
-        process.platform === "win32" ? ["TMPDIR", "TEMP", "TMP"] : ["TMPDIR"];
-      for (const key of keys) {
-        const temporary = environmentEntry(environment, key);
-        if (temporary) roots.push(temporary);
-      }
+        process.platform === "win32" ? /^(?:TMPDIR|TEMP|TMP)$/iu : /^TMPDIR$/u;
+      for (const settings of [environment, overrides ?? {}])
+        for (const [key, value] of Object.entries(settings)) {
+          if (!keys.test(key) || typeof value !== "string" || !value) continue;
+          // Windows workload overrides grant only absolute TEMP and TMP.
+          if (
+            process.platform === "win32" &&
+            settings === overrides &&
+            (key.toUpperCase() === "TMPDIR" || !isAbsolute(value))
+          )
+            continue;
+          if (process.platform !== "win32" && !isAbsolute(value))
+            throw new ConfigurationError(
+              "Standard patching requires an absolute TMPDIR when temporary writes are enabled.",
+            );
+          roots.push(value);
+        }
     }
     if (process.platform !== "win32" && policy["excludeSlashTmp"] !== true)
       roots.push("/tmp");
-    await check(roots);
+    for (const root of roots)
+      checkPatchRoot(
+        await canonicalConfigPath(resolve(directory, root)),
+        installed,
+      );
   };
 }
 
@@ -2442,6 +2515,7 @@ async function runCodexSkillProcess(
   output: SkillCommandOutput | undefined,
   command: CodexCommand,
   processEnvironment: NodeJS.ProcessEnv,
+  invocation: SkillInvocation,
   input?: string,
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
@@ -2452,11 +2526,31 @@ async function runCodexSkillProcess(
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
     let checkPatchAccount = false;
-    const patchDirectory = standardPatchDirectory(output?.appServer);
-    const checkPatchInstall =
-      patchDirectory === undefined
-        ? undefined
-        : await patchInstallCheck(command.command, patchDirectory);
+    let checkPatchInstall:
+      Awaited<ReturnType<typeof patchInstallCheck>> | undefined;
+    let patchWorktrees: string[] | undefined;
+    if (
+      output?.appServer?.threadSource ===
+        CODEX_SECURITY_THREAD_SOURCES.remediation &&
+      !output.appServer.patchRole
+    ) {
+      const directory = await realpath(output.appServer.directory);
+      patchWorktrees = await enclosingGitWorktreeRoots(
+        directory,
+        output.signal,
+      );
+      const checkout = patchWorktrees.at(-1) ?? directory;
+      if (!invocation.patch) {
+        const pinned = await pinPatchCommand(command, checkout);
+        invocation.patch ??= pinned;
+      }
+      checkPatchInstall = await patchInstallCheck(
+        invocation.patch,
+        directory,
+        checkout,
+      );
+      command = invocation.patch;
+    }
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const directory = await realpath(
@@ -2470,7 +2564,8 @@ async function runCodexSkillProcess(
           : directory;
       const protectedRoots = [
         directory,
-        ...(await enclosingGitWorktreeRoots(checkout, output.signal)),
+        ...(patchWorktrees ??
+          (await enclosingGitWorktreeRoots(checkout, output.signal))),
       ];
       if (output.stackTarget)
         protectedRoots.push(
@@ -2861,6 +2956,7 @@ async function runCodexSkillProcess(
         executablePathForSpawn(command.command),
         [...args],
         {
+          argv0: command.argv0,
           env: environment,
           cwd: output?.appServer?.linkedEvidence
             ? NEUTRAL_CODEX_CWD
@@ -2949,7 +3045,8 @@ async function runCodexSkillProcess(
                       checkPatchAccount,
                       checkPatchInstall:
                         checkPatchInstall &&
-                        ((policy) => checkPatchInstall(policy, environment)),
+                        ((policy, config) =>
+                          checkPatchInstall(policy, config, environment)),
                       modelProvider,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
@@ -3194,6 +3291,7 @@ async function skillStartupConfigOverrides(
     response = await withCodexPreflightLock(preflightEnvironment, signal, () =>
       native.readDeepScanRuntimeConfigWithOrigins({
         codexPath: command.command,
+        argv0: command.argv0,
         appServerArgs: args,
         cwd: directory,
         configOverrides: [],
@@ -8878,6 +8976,23 @@ export async function main(
           const patches: FindingPatch[] = [];
           let report: ReturnType<typeof captureOutput> | undefined;
           let workerFailure: string | undefined;
+          let preflightError: PatchCommandError | undefined;
+          // Stop the batch, but inventory edits from earlier turns before
+          // reporting a later failure to start the sandbox.
+          const preflightFailure = (error: unknown) => {
+            if (
+              error instanceof PatchCommandError &&
+              error.code === "SANDBOX_UNAVAILABLE"
+            )
+              preflightError = error;
+            else if (selected && error instanceof ConfigurationError)
+              preflightError = new PatchCommandError(
+                "PATCH_FAILED",
+                error.message,
+              );
+            else throw error;
+            return 2;
+          };
           if (selected) {
             patchResult = { scanId: selected.scanId, repository, patches };
             exitCode = await runFindingPatches(
@@ -8887,7 +9002,7 @@ export async function main(
               errorOutput,
               dependencies,
               { ...skillOptions, publication, target },
-            );
+            ).catch(preflightFailure);
           } else {
             report = captureOutput();
             exitCode = await runSkill(
@@ -8904,7 +9019,7 @@ export async function main(
                   workerFailure = message;
                 },
               },
-            );
+            ).catch(preflightFailure);
             if (!structuredOutput)
               await writeCliOutput(
                 output,
@@ -8913,7 +9028,15 @@ export async function main(
           }
 
           const interrupted = selected && isInterruptedExit(exitCode);
-          if (!selected) await target?.check();
+          const comparisonFailed = (error: unknown): never => {
+            if (!interrupted && !preflightError) throw error;
+            throw new PatchCommandError(
+              preflightError?.code ?? "PATCH_FAILED",
+              `${preflightError?.message ?? PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
+            );
+          };
+          if (!selected || preflightError)
+            await target?.check().catch(comparisonFailed);
           const diffOptions = publication ? ["--ignore-submodules=none"] : [];
           if (publication && !selected) diffOptions.unshift("--relative");
           const { files, git } = await capturePatchChanges(
@@ -8921,16 +9044,20 @@ export async function main(
             patchBase,
             dependencies,
             diffOptions,
-          ).catch((error: unknown) => {
-            if (!interrupted) throw error;
-            throw new CodexSecurityError(
-              `${PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
-            );
-          });
+          ).catch(comparisonFailed);
           patchResult = {
             ...(selected ? patchResult : { repository }),
             ...patchInventory(files),
           };
+          if (preflightError) {
+            const state = files.length
+              ? `${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`
+              : "No patch was applied; 0 files changed.";
+            throw new PatchCommandError(
+              preflightError.code,
+              `${preflightError.message}\n${state}`,
+            );
+          }
           if (exitCode !== 0 || files.length === 0) {
             const message = selected
               ? `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`
@@ -12227,6 +12354,15 @@ async function runFindingPatches(
       } else {
         changes = await localChanges(base);
       }
+    } catch (error) {
+      for (const { patch, overlap } of reviewed)
+        if (overlap && patch.status === "verified")
+          invalidatePatch(
+            patch,
+            "The batch stopped before overlapping edits could be rechecked.",
+            stderr,
+          );
+      throw error;
     } finally {
       progress.stop();
     }
@@ -13801,7 +13937,10 @@ export async function readSkillCommandOutput(
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
-    readonly checkPatchInstall?: (policy: JsonObject) => Promise<void>;
+    readonly checkPatchInstall?: (
+      policy: JsonObject,
+      config: JsonObject,
+    ) => Promise<void>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
@@ -14195,8 +14334,11 @@ export async function readSkillCommandOutput(
             }
             if (!externalSandbox) {
               try {
-                await appServer.checkPatchInstall?.(sandboxPolicy);
+                await appServer.checkPatchInstall?.(sandboxPolicy, config);
               } catch (error) {
+                sandboxUnavailable = error instanceof SandboxUnavailableError;
+                if (error instanceof ConfigurationError)
+                  callbackFailure = { cause: error };
                 fail(errorMessage(error));
                 continue;
               }

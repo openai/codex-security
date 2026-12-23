@@ -16,6 +16,7 @@ const record = (value) =>
 const configPath = join(process.env.CODEX_HOME, "config.toml");
 record({
   args: process.argv.slice(2),
+  argv0: process.argv0,
   home: process.env.CODEX_HOME,
   searchPath: process.env.PATH,
   credentialNames: Object.keys(process.env).filter((name) =>
@@ -117,12 +118,13 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
           thread: { id: "synthetic-thread" },
           sandbox: process.env.SYNTHETIC_PATCH_POLICY
             ? JSON.parse(process.env.SYNTHETIC_PATCH_POLICY)
-            : {
-                type:
-                  request.params.sandbox === "read-only"
-                    ? "readOnly"
-                    : "workspaceWrite",
-              },
+            : request.params.sandbox === "read-only"
+              ? { type: "readOnly" }
+              : {
+                  type: "workspaceWrite",
+                  excludeSlashTmp: true,
+                  excludeTmpdirEnvVar: true,
+                },
         },
       });
     } else if (request.method === "command/exec") {

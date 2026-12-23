@@ -19,6 +19,10 @@ export const nativeSkillArgs = [
     ? ["--config", 'windows.sandbox="unelevated"']
     : []),
   "--config",
+  "sandbox_workspace_write.exclude_slash_tmp=true",
+  "--config",
+  "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+  "--config",
   'openai_base_url="http://127.0.0.1:9/v1"',
   "--disable",
   "plugins",

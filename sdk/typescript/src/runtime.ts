@@ -100,6 +100,7 @@ import {
   InvalidTargetError,
   OutputDirectoryError,
   OutputDirectoryNotEmptyError,
+  ConfigurationError,
   OutputInsideProtectedRootError,
   PluginBootstrapError,
   LocalPluginBootstrapError,
@@ -180,6 +181,7 @@ export interface PluginInstall {
 
 export interface CodexCommand {
   command: string;
+  argv0?: string;
   args?: readonly string[];
 }
 
@@ -2548,10 +2550,19 @@ export function resolveCodexCommand(
   return { command: resolveBundledCodexExecutable() };
 }
 
+// A symlink may target raw POSIX bytes. Decoding them lossily can select a
+// different executable with a literal replacement character in its name.
+export async function realToolPath(path: string): Promise<string> {
+  const bytes = await realpath(path, { encoding: "buffer" });
+  if (!isUtf8(bytes))
+    throw new ConfigurationError("The selected tool path is not valid UTF-8.");
+  return bytes.toString();
+}
+
 export async function codexExecutableReadPaths(
   command: string,
 ): Promise<[executable: string] | [launcher: string, native: string]> {
-  const executable = await realpath(command);
+  const executable = await realToolPath(command);
   const packageJson = resolve(dirname(executable), "..", "package.json");
   try {
     const metadata = JSON.parse(await readFile(packageJson, "utf8"));
@@ -2560,7 +2571,7 @@ export async function codexExecutableReadPaths(
       typeof metadata.bin?.codex !== "string"
     )
       return [executable];
-    const launcher = await realpath(
+    const launcher = await realToolPath(
       resolve(dirname(packageJson), metadata.bin.codex),
     );
     if (launcher !== executable) return [executable];
@@ -2572,7 +2583,7 @@ export async function codexExecutableReadPaths(
   // npm's entrypoint launches a native binary, which Linux re-executes in the sandbox.
   return [
     executable,
-    await realpath(resolveBundledCodexExecutable(packageJson)),
+    await realToolPath(resolveBundledCodexExecutable(packageJson)),
   ];
 }
 
@@ -3306,6 +3317,7 @@ export async function runCodexCommand(
     executablePathForSpawn(executable),
     [...(command.args ?? []), ...commandArgs],
     {
+      argv0: command.argv0,
       cwd,
       env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake
