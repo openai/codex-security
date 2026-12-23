@@ -100,6 +100,53 @@ async function json(path: string) {
   return JSON.parse(await readRegularInputFile(path, null));
 }
 
+// A resumed "next" returns pending requests without re-entering checkout().
+async function validatePending(run: Run, root: string) {
+  const pending = Object.entries(run.pending);
+  if (!pending.length) return;
+  async function directory(path: string) {
+    const stat = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+    if (!stat?.isDirectory()) throw new Error("Invalid patch workspace.");
+    return stat;
+  }
+  await directory(root);
+  const ids = new Set<string>();
+  for (const [key, { request }] of pending) {
+    if (!requestSchema.validate(request) || ids.has(request.requestId))
+      throw new Error("Invalid pending patch request.");
+    ids.add(request.requestId);
+    const { role } = request;
+    const judge = role === "judge";
+    const slot = Number(key.slice(role.length + 1));
+    if (
+      judge
+        ? key !== role
+        : !Number.isSafeInteger(slot) || slot < 1 || key !== role + "-" + slot
+    )
+      throw new Error("Invalid pending patch request.");
+    const location = judge || role === "solver" ? role : "review";
+    const workspace = join(root, judge ? location : location + "-" + slot);
+    const repo = join(workspace, "repo");
+    if (
+      workspace !== request.workspace ||
+      request.directory !== (judge ? workspace : repo)
+    )
+      throw new Error("Invalid patch workspace.");
+    await directory(workspace);
+    const { dev, ino } = await directory(repo);
+    const slots = judge ? Object.values(run.slots) : [run.slots[slot]];
+    if (
+      !slots.some(
+        (saved) =>
+          saved?.location === location &&
+          saved.dev === String(dev) &&
+          saved.ino === String(ino),
+      )
+    )
+      throw new Error("Invalid patch workspace.");
+  }
+}
+
 async function advance(run: Run, source: StepSource, step: PatchStep) {
   const { input } = run;
   const { candidates, maxRounds } = input;
@@ -334,30 +381,7 @@ export async function runPatchStep(
     if (run.fingerprint !== fingerprint)
       throw new Error("The saved patch inputs or runtime changed.");
     run.input = input;
-    for (const [key, { request }] of Object.entries(run.pending)) {
-      if (!requestSchema.validate(request))
-        throw new Error("Invalid pending patch request.");
-      const { role } = request;
-      const slot = Number(key.slice(role.length + 1));
-      const judge = role === "judge";
-      if (
-        judge
-          ? key !== "judge"
-          : !Number.isSafeInteger(slot) || slot < 1 || key !== role + "-" + slot
-      )
-        throw new Error("Invalid pending patch request.");
-      const workspace = join(
-        root,
-        judge ? "judge" : (role === "solver" ? "solver-" : "review-") + slot,
-      );
-      if (
-        request.workspace !== workspace ||
-        request.directory !== (judge ? workspace : join(workspace, "repo"))
-      )
-        throw new Error("Invalid patch workspace.");
-      const entry = await lstat(request.directory).catch(nullIfMissingFile);
-      if (!entry?.isDirectory()) throw new Error("Invalid patch workspace.");
-    }
+    await validatePending(run, root);
     const completed = await advance(
       run,
       {

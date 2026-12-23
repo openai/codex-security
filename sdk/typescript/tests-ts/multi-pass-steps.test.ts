@@ -2,7 +2,16 @@ import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { writeCompactJson } from "./support/json.js";
-import { readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
 import { main } from "../src/cli.js";
@@ -385,12 +394,17 @@ test("a hosted reviewer exercises SW-002 and the exported patch reproduces the t
   execFileSync(node, args, { cwd: replay });
 });
 
-test("invalid saved permissions never reach a resumed dispatcher", async () => {
-  const { root, next } = await fixture({ candidates: 1 });
+test("invalid saved permissions and duplicate IDs never reach a resumed dispatcher", async () => {
+  const { root, next } = await fixture({ candidates: 2 });
   await next();
   const file = join(root, "state", "run.json");
   const saved = JSON.parse(await readFile(file, "utf8"));
   const request = saved.pending["solver-1"].request;
+  const id = request.requestId;
+  request.requestId = saved.pending["solver-2"].request.requestId;
+  await writeCompactJson(file, saved);
+  await expect(next()).rejects.toThrow(/Invalid pending patch request/);
+  request.requestId = id;
   const workspace = request.workspace;
   request.workspace = root;
   await writeCompactJson(file, saved);
@@ -402,4 +416,18 @@ test("invalid saved permissions never reach a resumed dispatcher", async () => {
     await writeCompactJson(file, saved);
     await expect(next()).rejects.toThrow(/Invalid pending patch request/);
   }
+});
+
+test("next cannot redispatch a redirected workspace or a replacement checkout", async () => {
+  const { next } = await fixture({ candidates: 1 });
+  const [{ workspace, directory }] = await next();
+  const moved = workspace + "-moved";
+  await rename(workspace, moved);
+  await symlink(moved, workspace, "junction");
+  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
+  await unlink(workspace);
+  await rename(moved, workspace);
+  await rename(directory, directory + "-moved");
+  await mkdir(join(directory, ".git"), { recursive: true });
+  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
 });
