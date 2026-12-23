@@ -1183,8 +1183,9 @@ paths. Keep state and scan artifacts private and outside the repository.
 - When constructing a `DiffTarget` directly, supply both `base` and `head` for
   `kind: "refs"`. Omit `head` for `kind: "working_tree"`. The factories
   `DiffTarget.refs({ base })` and `DiffTarget.workingTree()` still use their
-  existing defaults. If you extended `DiffTargetOptions` with an interface,
-  use a type alias that intersects the union with your additional fields.
+  existing defaults. To extend the constructor options, intersect
+  `ConstructorParameters<typeof DiffTarget>[0]` with your additional fields
+  in a type alias.
 - For a sealed scan, check `target.kind` before reading its identity. A Git
   revision requires `revision`. A worktree, diff or directory snapshot
   requires `snapshotDigest`. Include the corresponding field in fixtures.

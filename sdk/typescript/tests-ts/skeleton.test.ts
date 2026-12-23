@@ -10,6 +10,7 @@ import {
   type DeduplicationReviewRunner,
   type RemediationExecutionRequest,
   type RemediationExecutor,
+  type ScanTargetRecord,
   type ValidationProvider,
   CodexSecurity,
 } from "../src/index.js";
@@ -27,6 +28,11 @@ describe("TypeScript package skeleton", () => {
   expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
     string | undefined
   >();
+
+  type Revision = Extract<ScanTargetRecord, { kind: "git_revision" }>;
+  type Snapshot = Exclude<ScanTargetRecord, Revision>;
+  expectTypeOf<Revision["revision"]>().toEqualTypeOf<string>();
+  expectTypeOf<Snapshot["snapshotDigest"]>().toEqualTypeOf<string>();
 
   type Handler<T> = (input: T) => never;
   type PatchOnly = Extract<RemediationExecutionRequest, { operation: "patch" }>;
