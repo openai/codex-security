@@ -22,7 +22,7 @@ import {
   savedScan,
   resultWithFindings,
 } from "./cli-fixtures.js";
-import { git as gitIn } from "./git-fixture.js";
+import { git as gitIn, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
 import { PatchScript } from "./support/multi-pass.js";
@@ -297,6 +297,215 @@ describe("patch outcomes", () => {
     const updated = f.git("hash-object", "app.ts");
     expect(() => f.git("cat-file", "-e", updated)).toThrow();
   });
+
+  test.each([
+    ["project", true],
+    ["..", true],
+    ["project", false],
+  ] as const)(
+    "does not run a clean filter from tracked Git metadata (worktree=%s, objects=%p)",
+    async (worktree, objects) => {
+      await using f = await repositoryFixture("directory");
+      initGitFixture(f.directory, {
+        "nested/HEAD": "ref: refs/heads/main\n",
+        "nested/refs/.keep": "",
+        ...(objects && { "nested/objects/.keep": "" }),
+        "nested/project/.gitattributes": "app.ts filter=fixture\n",
+        "nested/project/app.ts": "original\n",
+        "nested/config": `[core]
+repositoryformatversion = 0
+bare = false
+worktree = ${worktree}
+[filter "fixture"]
+clean = "echo ran > filter-ran; cat"
+`,
+      });
+      const checkout = f.path("../checkout");
+      f.git("clone", "--quiet", "--no-local", ".", checkout);
+      const project = join(checkout, "nested", "project");
+      let started = false;
+      const outcome = await f.patch(["issue"], {
+        currentDirectory: project,
+        onCodex: async () => {
+          started = true;
+          await writeFile(join(project, "app.ts"), "fixed\n");
+          return 0;
+        },
+      });
+      for (const root of [checkout, project])
+        await expect(readFile(join(root, "filter-ran"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      if (!objects) {
+        // A private object directory must not turn ordinary files into a
+        // repository halfway through snapshotting.
+        expect(outcome.status, outcome.stdout).toBe(0);
+        expect(outcome.result.files).toEqual(["nested/project/app.ts"]);
+      } else {
+        expect(started).toBe(false);
+        expect(outcome.status).toBe(2);
+        expect(outcome.result.error.message).toMatch(
+          /Git metadata|Git worktree root|\.git marker/u,
+        );
+      }
+    },
+  );
+
+  function gitEnvironment(overrides: Record<string, string>) {
+    const previous = Object.keys(overrides).map(
+      (key) => [key, process.env[key]] as const,
+    );
+    Object.assign(process.env, overrides);
+    return {
+      [Symbol.dispose]() {
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      },
+    };
+  }
+
+  test("rejects another worktree's inherited GIT_DIR before publishing from the checkout root", async () => {
+    await using f = await repositoryFixture();
+    const linked = f.path("../linked");
+    f.git("worktree", "add", "--quiet", "--detach", linked);
+    const before = f.git("worktree", "list", "--porcelain");
+    {
+      using _env = gitEnvironment({
+        GIT_DIR: gitIn(linked, "rev-parse", "--absolute-git-dir"),
+      });
+      let started = false;
+      const outcome = await f.patch(["issue", "--create-pr"], {
+        onCodex: async () => {
+          started = true;
+          await f.write("app.ts");
+          return 0;
+        },
+      });
+      expect(started).toBe(false);
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain(".git marker");
+    }
+    expect(f.git("worktree", "list", "--porcelain")).toBe(before);
+    for (const root of [f.directory, linked])
+      expect(gitIn(root, "status", "--porcelain")).toBe("");
+  });
+
+  test.each(["outside", "metadata"])(
+    "rejects the %s path before staging despite inherited Git paths",
+    async (kind) => {
+      await using f = await repositoryFixture();
+      const outside = kind === "outside";
+      using _env = gitEnvironment({
+        GIT_WORK_TREE: f.directory,
+        ...(outside && { GIT_DIR: f.path(".git") }),
+      });
+      const outcome = await f.patch(["issue", "--create-pr"], {
+        currentDirectory: f.path(outside ? ".." : ".git/objects"),
+        onRepositoryCommand: () => {
+          throw new Error("Unexpected publication command");
+        },
+      });
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain(
+        outside ? ".git marker" : "inside Git metadata",
+      );
+    },
+  );
+
+  test.each([true, false])(
+    "does not commit to a redirected worktree (inherited GIT_DIR=%p)",
+    async (inherited) => {
+      await using f = await repositoryFixture();
+      const linked = f.path("../linked");
+      f.git("worktree", "add", "--quiet", "--detach", linked);
+      f.git("config", "user.name", "Fixture");
+      f.git("config", "user.email", "fixture@example.com");
+      f.git(
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/fixture.git",
+      );
+      const before = f.git("rev-parse", "HEAD");
+      const marker = join(linked, ".git");
+      const original = await readFile(marker);
+      {
+        using _env = inherited
+          ? gitEnvironment({
+              GIT_DIR: gitIn(linked, "rev-parse", "--absolute-git-dir"),
+            })
+          : undefined;
+        const outcome = await f.patch(["issue", "--create-pr"], {
+          currentDirectory: linked,
+          onCodex: async () => {
+            await writeFile(join(linked, "app.ts"), "fixed\n");
+            await writeFile(marker, `gitdir: ${f.path(".git")}\n`);
+            return 0;
+          },
+          onRepositoryCommand: async (command, args, repository, options) => {
+            if (command !== "git" || args[0] === "push")
+              throw new Error("Offline publication");
+            return runRepositoryCommand(command, args, repository, options);
+          },
+        });
+        expect(outcome.status).toBe(2);
+        expect(outcome.result.error.message).toContain(
+          inherited ? "Offline publication" : "changed during patching",
+        );
+      }
+      await writeFile(marker, original);
+      expect(f.git("rev-parse", "HEAD")).toBe(before);
+      expect(f.git("branch", "--show-current")).toBe("main");
+      expect(gitIn(linked, "rev-parse", "HEAD") !== before).toBe(inherited);
+    },
+  );
+
+  test.each([
+    ["main", false],
+    ["main", true],
+    ["linked", false],
+    ["linked", true],
+  ] as const)(
+    "patches a nested project in a %s Git worktree without changing its index (relative Git paths=%p)",
+    async (kind, relativePaths) => {
+      await using f = await repositoryFixture();
+      const source = "nested/app.ts";
+      await mkdir(f.path("nested"));
+      await f.write(source, "original\n");
+      f.git("add", source);
+      f.git("commit", "-qm", "nested project");
+      let root = f.directory;
+      if (kind === "linked") {
+        root = f.path("../linked worktree");
+        f.git("worktree", "add", "--quiet", "--detach", root);
+      }
+      const index = gitIn(
+        root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+      );
+      const before = await readFile(index);
+      const project = join(root, "nested");
+      using _env = relativePaths
+        ? gitEnvironment({ GIT_DIR: "../.git", GIT_WORK_TREE: ".." })
+        : undefined;
+      const outcome = await f.patch(["issue"], {
+        currentDirectory: project,
+        onCodex: async (_args, output) => {
+          expect(output!.directory).toBe(project);
+          await writeFile(join(project, "app.ts"), "fixed\n");
+          return 0;
+        },
+      });
+      expect(outcome.status, outcome.stdout).toBe(0);
+      expect(outcome.result.files).toEqual([source]);
+      expect(await readFile(index)).toEqual(before);
+    },
+  );
 
   test("reports actual changed files in full output", async () => {
     await using f = await repositoryFixture();

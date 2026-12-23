@@ -292,6 +292,13 @@ type ReadWorktreeGit = (
 ) => Promise<string>;
 
 export async function enclosingGitWorktreeRoot(
+  ...args: Parameters<typeof inspectGitWorktree>
+) {
+  return (await inspectGitWorktree(...args))?.root ?? null;
+}
+
+/** Strict inspection returns the metadata paths that passed the binding checks. */
+export async function inspectGitWorktree(
   repository: string,
   signal?: AbortSignal,
   options: {
@@ -299,7 +306,7 @@ export async function enclosingGitWorktreeRoot(
     readGit?: ReadWorktreeGit;
     ancestor?: boolean;
   } = {},
-): Promise<string | null> {
+) {
   const strict = options.requireIfPresent === true;
   const readGit = options.readGit ?? gitOutput;
   const markerRoot = strict
@@ -349,9 +356,13 @@ export async function enclosingGitWorktreeRoot(
       "Git's worktree root does not match the selected checkout's .git marker. Select the intended checkout explicitly or fix its Git configuration.",
     );
   }
-  if (markerRoot !== null)
-    await requireGitWorktreeBinding(canonicalRoot, signal, readGit);
-  return canonicalRoot;
+  return {
+    root: canonicalRoot,
+    metadata:
+      markerRoot === null
+        ? null
+        : await requireGitWorktreeBinding(canonicalRoot, signal, readGit),
+  };
 }
 
 export async function enclosingGitWorktreeRoots(
@@ -635,7 +646,7 @@ async function requireGitWorktreeBinding(
   repository: string,
   signal: AbortSignal | undefined,
   readGit: ReadWorktreeGit,
-): Promise<void> {
+) {
   let cause: unknown;
   try {
     const [directory, commonDirectory] = await gitMetadataDirectories(
@@ -643,16 +654,17 @@ async function requireGitWorktreeBinding(
       signal,
       { readGit },
     );
+    const binding = { directory, commonDirectory };
     if (
       [directory, commonDirectory].every((path) => isWithin(repository, path))
     )
-      return;
+      return binding;
     if (relative(directory, commonDirectory) === "") {
       // The toplevel check already verified the configured worktree path.
       if (
         await readGit(repository, ["config", "--get", "core.worktree"], signal)
       )
-        return;
+        return binding;
     } else {
       // A copied backlink is not registration in the common Git directory.
       const worktreesDirectory = await abortable(
@@ -672,7 +684,7 @@ async function requireGitWorktreeBinding(
             await abortable(() => realpath(dirname(backlink)), signal),
           ) === ""
         )
-          return;
+          return binding;
       }
     }
   } catch (error) {
