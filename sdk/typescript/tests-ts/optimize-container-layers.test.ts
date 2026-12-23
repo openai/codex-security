@@ -540,12 +540,34 @@ test("failed or inconsistent configuration evidence cannot supply a missing pric
     }
     assert.equal(calls.length, 2);
   }
-  const failed = createLayerMeter(ambiguous, async () => {
-    throw new Error("export failed");
-  });
-  const report = await layerCosts(failed, old, old, version("v2"));
-  assert.equal(report.pairBytes, null);
-  assert.match(report.warnings.join(" "), /export failed/);
+});
+
+test("missing history or a cached export failure prevents further exports for that prefix", async () => {
+  const old = version("v1");
+  const next = version("v2");
+  const reads: string[] = [];
+  const meter = createLayerMeter(
+    async (...args: string[]) => {
+      if (args.at(-1) === old.Id) throw new Error("history unavailable");
+      return ambiguous();
+    },
+    async (img: typeof old) => {
+      reads.push(img.Id);
+      if (img.Id === next.Id) throw new Error("export failed");
+      return img.config;
+    },
+  );
+  const missing = await layerCosts(meter, old, old, next);
+  assert.equal(missing.pairBytes, null);
+  assert.equal(reads.length, 0);
+
+  const failed = await layerCosts(meter, next, next, version("v3"));
+  assert.equal(failed.pairBytes, null);
+  const later = version("v4");
+  const retry = await layerCosts(meter, later, later, next);
+  assert.equal(retry.pairBytes, null);
+  assert.match(retry.warnings.join(" "), /export failed/);
+  assert.ok(!reads.includes(later.Id));
 });
 
 test("separate services can first encounter ambiguity in the combined deployment", async () => {

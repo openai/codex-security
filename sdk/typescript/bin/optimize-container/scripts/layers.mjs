@@ -87,7 +87,7 @@ function prefixSizes(image, history, n) {
 
 // Reusable chains are nested prefixes of this image. Only the longest
 // prefix counts, even if several installed images contain the same layers.
-function sharedBytes(image, installed, group, measurements, resolve) {
+function sharedBytes(image, installed, group, measurements, pending) {
   const layers = image.RootFS?.Layers;
   if (!layers?.length) return null;
   let longest = 0;
@@ -110,12 +110,16 @@ function sharedBytes(image, installed, group, measurements, resolve) {
     const sizes = prefixSizes(match, measurements.get(match.Id), longest);
     if (sizes) common = common ? common.intersection(sizes) : sizes;
   }
-  if (common?.size > 1) {
-    // A size-only history can admit several cuts. Refine only these
-    // ambiguous intersections, preserving any existing disagreements.
-    const exact = matches.map((match) =>
-      resolve(match, measurements.get(match.Id)),
-    );
+  if (common?.size > 1 && pending) {
+    // Every matching image needs a verified configuration. Don't export
+    // any of them if a required history or earlier export failed.
+    if (matches.some((match) => measurements.get(match.Id).warning))
+      return null;
+    const exact = matches.map((match) => {
+      const { layers } = measurements.get(match.Id);
+      if (!layers) pending.set(match.Id, match);
+      return layers;
+    });
     if (exact.some((sizes) => !sizes)) return null;
     const shared = exact[0].slice(0, longest);
     if (!exact.every((sizes) => shared.every((size, i) => sizes[i] === size)))
@@ -146,13 +150,7 @@ export function createLayerMeter(docker, readConfig) {
     }
     // Pricing also covers fleets and multi-service configurations. Only
     // export an image if an actual cost needs its ambiguous shared prefix.
-    const pending = new Map();
-    function resolve(image, history) {
-      if (!history?.sizes) return null;
-      if (readConfig && history.layers === undefined)
-        pending.set(image.Id, image);
-      return history.layers;
-    }
+    const pending = readConfig && new Map();
     function additional(requested, installed = []) {
       const present = [...installed];
       const group = [...installed, ...requested];
@@ -160,7 +158,7 @@ export function createLayerMeter(docker, readConfig) {
       for (const image of requested) {
         if (present.some((other) => other.Id === image.Id)) continue;
         const shared = present.length
-          ? sharedBytes(image, present, group, measurements, resolve)
+          ? sharedBytes(image, present, group, measurements, pending)
           : 0;
         if (shared === null) total = null;
         else if (total !== null) total += image.Size - shared;
@@ -173,7 +171,7 @@ export function createLayerMeter(docker, readConfig) {
     // A short-circuited fleet cost may reveal another prefix on retry.
     for (;;) {
       const result = price({ additional, last, warnings: [...warnings] });
-      if (!pending.size) return result;
+      if (!pending?.size) return result;
       for (const image of pending.values()) {
         const history = measurements.get(image.Id);
         try {
@@ -183,7 +181,6 @@ export function createLayerMeter(docker, readConfig) {
             await readConfig(image),
           );
         } catch (error) {
-          history.layers = null;
           history.warning = image.Id + ": " + error.message;
           warnings.add(history.warning);
         }
