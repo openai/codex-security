@@ -51,7 +51,7 @@ const location = object({
 });
 
 // A compact projection of the production semantic draft, with no case labels.
-const semanticDraft = object({
+export const semanticDraft = object({
   threatModel: object({
     summary: text,
     assets: array(text),

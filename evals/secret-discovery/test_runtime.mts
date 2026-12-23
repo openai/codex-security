@@ -21,7 +21,7 @@ import { delimiter, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { Codex } from "../../sdk/typescript/scripts/eval-sdk.mjs";
-import { codexSettings, preflightEval } from "./harness.mts";
+import { codexSettings, preflightEval, semanticDraft } from "./harness.mts";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   withEvalState,
@@ -374,28 +374,17 @@ test(
       output_tokens: 7,
     });
     assert.equal(report.requestedModel, "fixture-model");
-    const result = await readJson(join(output, "result.json"));
+    const { findings } = semanticDraft.parse(
+      await readJson(join(output, "result.json")),
+    );
+    const expectedLocation = (path: string, startLine: number) => [
+      { path, startLine, endLine: null, role: "root_control" },
+    ];
     assert.deepEqual(
-      result.findings.map(
-        (finding: { locations: unknown }) => finding.locations,
-      ),
+      findings.map(({ locations }) => locations),
       [
-        [
-          {
-            path: "src/retired.ts",
-            startLine: 2,
-            endLine: null,
-            role: "root_control",
-          },
-        ],
-        [
-          {
-            path: "config/.env",
-            startLine: 1,
-            endLine: null,
-            role: "root_control",
-          },
-        ],
+        expectedLocation("src/retired.ts", 2),
+        expectedLocation("config/.env", 1),
       ],
     );
 
