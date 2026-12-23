@@ -4406,9 +4406,10 @@ the old per-command skills when it creates the combined skill.
 `mcp add` registers detected compatible clients. If it finds none in the
 selected scope, choose a client with `--agent NAME` (repeatable), or register
 every compatible client with `--all`. For example, `mcp add --scope project
---agent cursor` writes Cursor's project configuration. In user scope, Codex
-detection and registration use `CODEX_HOME` when set. Amp supports user
-registration only.
+--agent cursor` writes Cursor's project configuration. Resolved configuration
+paths must be valid UTF-8. Project links must resolve inside the project.
+In user scope, Codex detection and registration use `CODEX_HOME` when set.
+Amp supports user registration only.
 
 By default, `mcp add` stores absolute paths to the current runtime and CLI
 with the argument `--mcp`. Clients use that installation regardless of their
