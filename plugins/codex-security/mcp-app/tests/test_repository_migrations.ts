@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { join, parse, sep } from "node:path";
+import { statSync } from "node:fs";
+import { delimiter, isAbsolute, join, parse, sep } from "node:path";
 import { test, type TestContext } from "node:test";
 import { stableTargetId } from "../src/workbench/repository-migrations.ts";
 import { replaceEnvironment } from "./support/environment.ts";
@@ -12,6 +13,25 @@ import {
 } from "./workbench-database-fixture.ts";
 
 const temporary = testDirectories(test);
+
+// The migration discovers Git on PATH. A root launch only hides it when the
+// launch directory shares the installed Git's drive, so start from that
+// executable's own drive root rather than the test runner's.
+function installedGitRoot() {
+  // POSIX has a single filesystem root, which is also every executable's root.
+  if (process.platform !== "win32") return "/";
+  // On Windows, follow the same PATH order the migration uses to find Git and
+  // launch from that executable's drive. Skip relative entries: they have no
+  // stable drive root and would chdir to "".
+  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
+    const directory = entry.replace(/^"|"$/gu, "");
+    if (!directory || !isAbsolute(directory)) continue;
+    const candidate = join(directory, "git.exe");
+    if (statSync(candidate, { throwIfNoEntry: false })?.isFile())
+      return parse(candidate).root;
+  }
+  return parse(process.cwd()).root;
+}
 
 test("repairing an unscanned target uses ambient Git only with a recorded checkout boundary", async (t) => {
   const repo = await temporary.create("unscanned-workspace-");
@@ -76,7 +96,7 @@ test("history repair started from the filesystem root still uses the installed G
     .run(repo);
   const cwd = process.cwd();
   t.after(() => process.chdir(cwd));
-  process.chdir(parse(cwd).root);
+  process.chdir(installedGitRoot());
   database.exec("DROP INDEX scans_by_target");
   applyMigrations(database);
   const { identity } = database
