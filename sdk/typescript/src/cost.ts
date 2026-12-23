@@ -1942,7 +1942,7 @@ export class ScanCostTracker {
     // The workbench reconciles individual threads. An older workbench or
     // an in-flight index read may still return less than the SDK alone saw.
     // A subtotal can stop a scan, but cannot prove complete worker coverage.
-    let subtotal: ScanTokenUsage | null = null;
+    let subtotal: ScanTokenUsage | null | undefined;
     let threadCount = 0;
     const scope = new Set(measured.coverageScope);
     for (const { usage, threadId } of this.#receipts.values()) {
@@ -1953,14 +1953,15 @@ export class ScanCostTracker {
     }
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
+    if (subtotal === undefined) return this.#updateCost(measured);
     const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
     const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
     if (
-      subtotal &&
-      (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
-        receiptUsd > indexedUsd)
+      subtotal === null ||
+      subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
+      receiptUsd > indexedUsd
     ) {
-      const useIndex = indexedUsd > receiptUsd;
+      const useIndex = subtotal === null || indexedUsd > receiptUsd;
       this.#updateCost({
         usage: useIndex ? measured.usage : subtotal,
         complete: false,
@@ -1988,7 +1989,7 @@ export class ScanCostTracker {
     if (
       this.#options.readBudgetUsage ||
       this.#receipts.size > 0 ||
-      this.#measurement.usage !== null ||
+      this.#measurement.threadCount > 0 ||
       this.#measurement.missingThreadCount > 0
     )
       return this.#snapshot;
@@ -2127,6 +2128,7 @@ export class ScanCostTracker {
 
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
+    const overflowed = new Set<string>();
     let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
@@ -2177,6 +2179,8 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
+      // A shorter copy or fallback receipt cannot cover an overflowed thread.
+      if (session.responseUsage === null) overflowed.add(threadId);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
@@ -2321,7 +2325,7 @@ export class ScanCostTracker {
       }
       this.#reportedSessionPositions.set(eventStream, reported);
     }
-    let usage: ScanTokenUsage | null = null;
+    let usage: ScanTokenUsage | null | undefined;
     let threadCount = 0;
     for (const [threadId, value] of usages) {
       if (value === null) {
@@ -2329,17 +2333,18 @@ export class ScanCostTracker {
         continue;
       }
       threadCount += 1;
-      if (pendingWorkers.has(threadId)) missingThreadCount += 1;
+      if (pendingWorkers.has(threadId) || overflowed.has(threadId))
+        missingThreadCount += 1;
       usage = addTokenUsage(usage, value);
     }
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
-    const complete = missingThreadCount === 0 && usage !== null && !interrupted;
+    const complete = missingThreadCount === 0 && usage != null && !interrupted;
     if (observeUsage) this.#reportUsageObservation(usages, complete);
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(
         {
-          usage,
+          usage: usage ?? null,
           complete,
           threadCount,
           missingThreadCount,
