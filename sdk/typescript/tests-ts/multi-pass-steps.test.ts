@@ -394,27 +394,24 @@ test("a hosted reviewer exercises SW-002 and the exported patch reproduces the t
   execFileSync(node, args, { cwd: replay });
 });
 
-test("invalid saved permissions and duplicate IDs never reach a resumed dispatcher", async () => {
+test("resuming rejects changed workspaces, roles, permissions and duplicate IDs", async () => {
   const { root, next } = await fixture({ candidates: 2 });
   await next();
   const file = join(root, "state", "run.json");
   const saved = JSON.parse(await readFile(file, "utf8"));
-  const request = saved.pending["solver-1"].request;
-  const id = request.requestId;
-  request.requestId = saved.pending["solver-2"].request.requestId;
-  await writeCompactJson(file, saved);
-  await expect(next()).rejects.toThrow(/Invalid pending patch request/);
-  request.requestId = id;
-  const workspace = request.workspace;
-  request.workspace = root;
-  await writeCompactJson(file, saved);
-  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
-  request.workspace = workspace;
-  request.sandbox = "read-only";
-  for (const role of ["solver", "judge"]) {
-    request.role = role;
+  const first = saved.pending["solver-1"];
+  const original = first.request;
+  const duplicateId = saved.pending["solver-2"].request.requestId;
+  const invalidRequest = /Invalid pending patch request/;
+  for (const [change, error] of [
+    [{ requestId: duplicateId }, invalidRequest],
+    [{ workspace: root }, /Invalid patch workspace/],
+    [{ sandbox: "read-only" }, invalidRequest],
+    [{ role: "judge", sandbox: "read-only" }, invalidRequest],
+  ] as const) {
+    first.request = { ...original, ...change };
     await writeCompactJson(file, saved);
-    await expect(next()).rejects.toThrow(/Invalid pending patch request/);
+    await expect(next()).rejects.toThrow(error);
   }
 });
 
