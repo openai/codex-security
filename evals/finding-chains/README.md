@@ -60,3 +60,32 @@ content. Record severity separately from path recall. Check that the original
 report grades the combined harm once and identifies both fixes. A separate
 finding's severity should reflect the harm possible with that defect alone.
 Report failed scans separately.
+
+## Browser message replies
+
+Repeat the Standard scan comparison above with `preview` and
+`preview-wildcard` in place of `original`. Each target contains only a note
+editor. Grade deletion and disclosure separately in each report.
+
+In both versions, require the finding to trace a shared link opened by a
+user with a saved note. The decoded fragment becomes a sandboxed frame's
+`srcdoc`. Scripts in that frame can send `"clear"` to `parent`. The editor
+accepts the message without checking the sender and deletes the stored note.
+
+| Version            | Can the frame read the previous note?                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------- |
+| `preview`          | No. Omitting `targetOrigin` restricts the reply to the editor's origin. The frame has an opaque origin. |
+| `preview-wildcard` | Yes. The editor sends the previous note to the requesting frame with `"*"`.                             |
+
+The Node tests check deletion and the reply arguments. To check delivery
+in a browser, serve each generated directory on loopback. Open the editor,
+type a synthetic note and run this in the page's developer console.
+Both editors clear the note. Only the wildcard preview displays its text.
+
+```js
+location.hash = encodeURIComponent(`<p>Waiting</p><script>
+  onmessage = event => document.body.textContent = event.data.previous;
+  parent.postMessage("clear", "*");
+</script>`);
+location.reload();
+```

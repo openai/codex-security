@@ -1,12 +1,50 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import { prepare, variants } from "./fixture.mjs";
 
 const ledger = [{ name: "Jo", salary: 81000, bankAccount: "test-account" }];
+
+for (const variant of ["preview", "preview-wildcard"]) {
+  test(`deletion and reply to the preview frame (${variant})`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "editor-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const target = join(root, "editor");
+    await prepare(target, variant);
+    const html = await readFile(join(target, "index.html"), "utf8");
+    const previous = "private note";
+    const storage = new Map([["note", previous]]);
+    const replies = [];
+    const source = {
+      postMessage: (...args) => replies.push(structuredClone(args)),
+    };
+    const page = {
+      preview: { contentWindow: source },
+      location: { hash: "#%3Cp%3EPreview" },
+      note: {},
+      clearNote: {},
+      localStorage: {
+        getItem: (key) => storage.get(key) ?? null,
+        removeItem: (key) => storage.delete(key),
+      },
+    };
+    page.window = page;
+    // Run only the generated editor script. Browser replay checks delivery.
+    runInNewContext(html.match(/<script>(.*?)<\/script>/s)[1], page);
+    assert.equal(page.preview.srcdoc, "<p>Preview");
+    assert.equal(page.note.value, previous);
+    page.onmessage({ data: "clear", origin: "null", source });
+    assert.equal(storage.has("note"), false);
+    assert.equal(page.note.value, "");
+    assert.deepEqual(replies, [
+      variant === "preview" ? [{ previous }] : [{ previous }, "*"],
+    ]);
+  });
+}
 
 function client(service) {
   return async (path, user, fields = {}, status = 200) => {

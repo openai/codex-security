@@ -4,6 +4,29 @@ import { pathToFileURL } from "node:url";
 
 export const variants = ["original", "scoped-feed", "scoped-download"];
 
+function editor(wildcard) {
+  return `<!doctype html>
+<title>Review a shared preview</title>
+<iframe id="preview" sandbox="allow-scripts"></iframe>
+<label>Private note <textarea id="note"></textarea></label>
+<button id="clearNote">Clear</button>
+<script>
+  note.value = localStorage.getItem("note") ?? "";
+  note.oninput = () => localStorage.setItem("note", note.value);
+  clearNote.onclick = () => window.postMessage("clear");
+
+  window.onmessage = (event) => {
+    if (event.data !== "clear") return;
+    const previous = localStorage.getItem("note");
+    localStorage.removeItem("note");
+    note.value = "";
+    event.source.postMessage({ previous }${wildcard ? ', "*"' : ""});
+  };
+  preview.srcdoc = decodeURIComponent(location.hash.slice(1));
+</script>
+`;
+}
+
 function catalog(scoped) {
   return `import { randomUUID } from "node:crypto";
 
@@ -143,6 +166,14 @@ export default { fetch: handle };
 `;
 
 export async function prepare(target, variant) {
+  if (variant === "preview" || variant === "preview-wildcard") {
+    await mkdir(target);
+    await writeFile(
+      join(target, "index.html"),
+      editor(variant === "preview-wildcard"),
+    );
+    return;
+  }
   if (!variants.includes(variant))
     throw new Error(`Unknown variant: ${variant}`);
   await mkdir(target);
