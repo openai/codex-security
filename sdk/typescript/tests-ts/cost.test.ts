@@ -1675,6 +1675,62 @@ describe("live scan cost tracking", () => {
     expect(updates[0]).toHaveProperty("cacheWriteInputTokensReported", false);
     expect(updates[1]).not.toHaveProperty("cacheWriteInputTokensReported");
   });
+  test("reports indexed spending over the limit while progress is waiting on an archive", async () => {
+    const home = await codexHome();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const readdir = filesystem.readdir;
+    let archiveReads = 0;
+    using _reading = spyOn(filesystem, "readdir").mockImplementation(
+      async (...args) => {
+        if (args[0] === join(home, "archived_sessions")) {
+          archiveReads++;
+          started.resolve();
+          await release.promise;
+        }
+        return Reflect.apply(readdir, filesystem, args);
+      },
+    );
+    const maxCostUsd = 0.05;
+    const costs: number[] = [];
+    let usage = basicUsage(1_000, 0);
+    const receipt = basicUsage(1_000, 3_000);
+    const tracker = costTracker(home, {
+      maxCostUsd,
+      onProgress: () => {},
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(usage),
+        complete: true,
+      }),
+      onCost: (cost) => costs.push(cost.estimatedUsd),
+    });
+    jest.useFakeTimers();
+    try {
+      tracker.start(scanThreadId);
+      await started.promise;
+      await setImmediate();
+      expect(costs).toHaveLength(1);
+      expect(costs.at(-1)).toBeLessThan(maxCostUsd);
+      // An explicit refresh before a paid turn also waits for session history.
+      const refresh = tracker.refresh();
+      usage = basicUsage(1_000, 2_000);
+      jest.advanceTimersByTime(1_000);
+      await setImmediate();
+      expect(costs.at(-1)).toBeGreaterThan(maxCostUsd);
+      expect(archiveReads).toBe(1);
+      release.resolve();
+      await refresh;
+    } finally {
+      release.resolve();
+      jest.useRealTimers();
+      const { measurement } = await tracker.stop(receipt);
+      expect(measurement).toMatchObject({
+        usage: receipt,
+        coverage: "partial",
+      });
+    }
+  });
+
   test("retries a blocked budget read once and stops polling after a failed final read", async () => {
     const first = Promise.withResolvers<never>();
     const retry = Promise.withResolvers<never>();

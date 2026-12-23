@@ -317,6 +317,7 @@ export class ScanCostTracker {
   #observingWorkers = true;
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> = Promise.resolve();
+  #observation: Promise<void> | undefined;
   #measurement: ObservedMeasurement = {
     usage: null,
     cost: null,
@@ -1893,6 +1894,10 @@ export class ScanCostTracker {
   }
 
   public async refresh(polling = false): Promise<ScanCostSnapshot> {
+    // Resume and stop need a fresh pass through session history. Wait outside
+    // the receipt and budget queue so live checks can continue in the meantime.
+    const observation = this.#observeSessions(polling);
+    if (!polling && observation) await observation;
     const update = this.#pending.then(async () => {
       try {
         await this.#refreshUsage(polling);
@@ -1914,11 +1919,10 @@ export class ScanCostTracker {
     return this.#snapshot;
   }
 
-  async #refreshUsage(polling: boolean): Promise<void> {
-    const { readBudgetUsage } = this.#options;
-    if (readBudgetUsage === undefined) return this.#readSessions();
-    const root = this.#threadId ?? this.#receipts.keys().next().value;
-    if (root === undefined) return;
+  #observeSessions(polling: boolean): Promise<void> | undefined {
+    if (!this.#options.readBudgetUsage) return;
+    // Coalesce live observations instead of queuing more archive walks.
+    if (polling && this.#observation) return;
     if (
       this.#options.onActivity ||
       this.#options.activityObservations?.verifyDirectory ||
@@ -1927,10 +1931,25 @@ export class ScanCostTracker {
       this.#options.onSessionEvent ||
       this.#options.onUsageObservation
     ) {
-      await this.#readSessions().catch((error) =>
-        this.#options.onObservationError?.(error),
-      );
+      // Include receipts queued before this pass without blocking later writes.
+      const observation = Promise.all([this.#pending, this.#observation])
+        .then(() => this.#readSessions())
+        .catch((error) => this.#options.onObservationError?.(error))
+        .catch(() => {}) // The optional diagnostic callback can also fail.
+        .finally(() => {
+          if (this.#observation === observation) this.#observation = undefined;
+        });
+      this.#observation = observation;
+      return observation;
     }
+    return undefined;
+  }
+
+  async #refreshUsage(polling: boolean): Promise<void> {
+    const { readBudgetUsage } = this.#options;
+    if (readBudgetUsage === undefined) return this.#readSessions();
+    const root = this.#threadId ?? this.#receipts.keys().next().value;
+    if (root === undefined) return;
     // Reading the indexed graph is more expensive than tailing session activity.
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
