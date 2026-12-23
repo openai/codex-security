@@ -160,7 +160,7 @@ for (const file of ["result.json", "threatmodel.md"]) {
         existsSync(destination),
       );
       // The attempt marker is revoked even while the active write is blocked.
-      await t.waitFor(() => !existsSync(token));
+      await t.waitFor(() => assert.equal(existsSync(token), false));
       release.resolve();
       assert.equal(await published, true);
       assert.equal((await queued).isError, true);
