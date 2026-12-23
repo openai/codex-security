@@ -135,6 +135,9 @@ export function cancelActiveWorkers(
 
 const replacedAttempt =
   "coordinator_shutdown_recovered: replacement attempt required";
+const checkpointWorker = upsert
+  .pick({ kind: true, artifactDir: true, attempt: true })
+  .required();
 
 // Unaccepted checkpoints remain inspectable. Only deadline recovery
 // incorporates them into the published report.
@@ -154,7 +157,8 @@ export function warnAboutCheckpoints(
   try {
     const saved = inspect(dir, (root) =>
       workers.some(({ worker }) => {
-        const outputs = getWorkerOutputs(dir, JSON.parse(String(worker)), root);
+        const savedWorker = checkpointWorker.parse(JSON.parse(String(worker)));
+        const outputs = getWorkerOutputs(dir, savedWorker, root);
         if (!outputs) throw new DeepStateUnavailable();
         return outputs.some(
           ({ path }) => entries(root, path + "/checkpoints").length,
@@ -357,7 +361,7 @@ export function failDeepScan(
   db: DatabaseSync,
   dir: string,
   request: z.infer<typeof failure> | z.infer<typeof publicationFailure>,
-  state: DeepState,
+  { state, original }: { state: DeepState; original: string | null },
   workers: () => Worker[],
 ) {
   const { scanId } = request;
@@ -366,12 +370,11 @@ export function failDeepScan(
   requireGeneration(state.coordinatorGeneration, request.coordinatorGeneration);
   const scan = db
     .prepare(
-      `SELECT scans.status, scans.canceled_at, scans.seal_manifest_digest, json_quote(scans.failure_message) AS failure,
-        scans.recipe_json IS NULL AS plugin, ${pluginRunning} AS running, ${hasSnapshot} AS snapshot,
-        json_quote(r.error_message) AS original
-      FROM scans JOIN deep_scan_runs r ON r.scan_id=scans.id WHERE scans.id=?`,
+      `SELECT status, canceled_at, seal_manifest_digest, failure_message IS ? AS same_failure,
+        recipe_json IS NULL AS plugin, ${pluginRunning} AS running, ${hasSnapshot} AS snapshot
+      FROM scans WHERE id=?`,
     )
-    .get(scanId)!;
+    .get(original, scanId)!;
   const now = timestamp();
   if (!("deepStatus" in request)) {
     if (
@@ -400,7 +403,6 @@ export function failDeepScan(
       request.stagedManifestPath,
       "Deep Scan failure manifest path",
     );
-  const original = JSON.parse(String(scan.original)) as string | null;
   // Siblings can hit different limits. Keep each attempt's diagnostic and
   // make the coordinator's pause request replayable even if its reply is lost.
   const permanent =
@@ -431,9 +433,7 @@ export function failDeepScan(
     if (
       state.status === status &&
       original === message &&
-      (pause ||
-        (scan.status === "failed" &&
-          JSON.parse(String(scan.failure)) === message)) &&
+      (pause || (scan.status === "failed" && scan.same_failure)) &&
       state.manifestPath === manifestPath
     )
       return;

@@ -102,6 +102,7 @@ for (const [status, message] of [
       const expected =
         publication + "\nOriginal Deep Scan failure:\n" + message;
       assert.equal(recorded.deepScan.error, expected);
+      assert.equal((await fail(message)).error, expected);
       assert.equal(
         (await command("get-deep-scan", owner)).deepScan.error,
         expected,

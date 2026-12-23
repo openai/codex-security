@@ -169,6 +169,12 @@ test("progress and history show a quota pause until explicit resume", async (t) 
     }
   };
   await pause();
+  // History must remain readable if the lease cannot advance safely.
+  db.exec(
+    "UPDATE deep_scan_runs SET coordinator_generation=9223372036854775807",
+  );
+  await check(false);
+  db.exec("UPDATE deep_scan_runs SET coordinator_generation=2");
   db.exec("UPDATE deep_scan_runs SET created_at=x'00'");
   await check(true);
   db.exec("UPDATE deep_scan_runs SET created_at='unknown'");
@@ -272,12 +278,17 @@ for (const sdk of [true, false]) {
         `UPDATE scans SET recipe_json='{"target":{"kind":"paths","paths":["fixture.py"]}}'`,
       );
     const message = sdk
-      ? quota
+      ? quota + "\0additional detail"
       : "Quota exceeded. Check your plan and billing details.";
     const final = await pause(2, message);
     assert.equal(final.status, "failed");
     assert.equal(final.error, message);
     assert.equal(final.resumeAvailable, undefined);
+    assert.deepEqual(await pause(2, message), final);
+    if (sdk) {
+      db.prepare("UPDATE scans SET failure_message=?").run(quota);
+      await assert.rejects(pause(2, message), /immutable/);
+    }
   });
 }
 

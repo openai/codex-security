@@ -4,7 +4,7 @@ import { instructionDigest } from "./instruction-digest";
 import { requireClaim } from "./scan-owner";
 import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import * as z from "zod/v4";
 import type { DeepScanRunState } from "../deep-scan/types.js";
 import { parseJson } from "../helpers/json";
@@ -95,6 +95,12 @@ function workers(
     });
 }
 
+function savedText(decode: TextDecoder, bytes: SQLOutputValue) {
+  if (bytes === null) return null;
+  if (!(bytes instanceof Uint8Array)) throw new DeepStateUnavailable();
+  return decode.decode(bytes);
+}
+
 function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
   const row = db
     .prepare(
@@ -134,10 +140,11 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     noNewStreak: number;
     config: { maxDiscoveryRuns: number; stopAfterNoNew: number };
   };
-  const errors = [row.publication, row.original]
-    .filter((value) => value !== null)
-    .map((value) => decode.decode(value as Uint8Array));
+  const publication = savedText(decode, row.publication);
+  const original = savedText(decode, row.original);
+  const errors = [publication, original].filter((value) => value !== null);
   return {
+    original,
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
@@ -243,10 +250,7 @@ export async function deepScanCommand(
           );
         const thread = optionalText(request.threadId, 512);
         if (!thread) throw new Error("thread-id is required.");
-        requireOrchestrator(
-          thread,
-          row.owner === null ? null : decode.decode(row.owner as Uint8Array),
-        );
+        requireOrchestrator(thread, savedText(decode, row.owner));
       }
       const scan = parseJson(decode.decode(row.scan as Uint8Array)) as {
         scanDir: string;
@@ -314,8 +318,7 @@ export async function deepScanCommand(
           );
           if (pending) return pending;
         } else {
-          const token =
-            row.token === null ? null : decode.decode(row.token as Uint8Array);
+          const token = savedText(decode, row.token);
           requireClaim({ row, token }, lease.claimToken, deepClaimError);
           requireRunning();
         }
@@ -334,7 +337,7 @@ export async function deepScanCommand(
       } else if ("terminalReason" in request)
         plan = finishDeepScan(db, scan.scanDir, request, state, requireRunning);
       else if ("message" in request)
-        plan = failDeepScan(db, scan.scanDir, request, state, () =>
+        plan = failDeepScan(db, scan.scanDir, request, run, () =>
           workers(db, scanId, decode),
         );
       else if ("workerId" in request) {
