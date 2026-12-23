@@ -610,13 +610,19 @@ test("configured directory links create missing destinations privately", async (
 test(
   "an ASCII state alias opens its raw-byte POSIX target without changing a sibling database",
   { skip: process.platform === "win32" },
-  async () => {
+  async (t) => {
     const directory = await temporary.create("workbench-raw-target-");
     const target = Buffer.concat([
       Buffer.from(directory + "/state-"),
       Buffer.from([0xff]),
     ]);
-    await mkdir(target);
+    try {
+      await mkdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
     const alias = join(directory, "alias");
     await symlink(target, alias);
     const sibling = join(directory, "state-\ufffd");
