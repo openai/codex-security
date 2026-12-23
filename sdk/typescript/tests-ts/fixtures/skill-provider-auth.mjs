@@ -115,12 +115,14 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
         id: request.id,
         result: {
           thread: { id: "synthetic-thread" },
-          sandbox: {
-            type:
-              request.params.sandbox === "read-only"
-                ? "readOnly"
-                : "workspaceWrite",
-          },
+          sandbox: process.env.SYNTHETIC_PATCH_POLICY
+            ? JSON.parse(process.env.SYNTHETIC_PATCH_POLICY)
+            : {
+                type:
+                  request.params.sandbox === "read-only"
+                    ? "readOnly"
+                    : "workspaceWrite",
+              },
         },
       });
     } else if (request.method === "command/exec") {

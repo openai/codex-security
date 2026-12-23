@@ -475,6 +475,7 @@ import {
   resolveParentTraversal,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
+  codexExecutableReadPaths,
   pluginMetadata,
   runWorkbench,
   workbenchEnvironment,
@@ -2102,7 +2103,27 @@ export async function hasStoredChatGPTSignIn(
   return isChatGPTLogin(ambient);
 }
 
-const DEFAULT_DEPENDENCIES: CliDependencies = {
+// Resolve once per CLI invocation, before the first write-enabled patch.
+// Later findings and verification must not repeat package or symlink discovery.
+export function nativeSkillRunner(): CliDependencies["runCodex"] {
+  let pinned: CodexCommand | undefined;
+  return async (args, output, environment, input) => {
+    let command = pinned ?? resolveCodexCommand(environment);
+    if (
+      !pinned &&
+      output?.appServer?.threadSource ===
+        CODEX_SECURITY_THREAD_SOURCES.remediation &&
+      !output.appServer.patchRole
+    ) {
+      // For the npm launcher, the last path is its resolved native binary.
+      const paths = await codexExecutableReadPaths(command.command);
+      pinned = command = { ...command, command: paths.at(-1)! };
+    }
+    return runCodexSkillCommand(args, output, command, environment, input);
+  };
+}
+
+const DEFAULT_DEPENDENCIES: Omit<CliDependencies, "runCodex"> = {
   createSecurity: (config, onDeepScanDiagnostic) =>
     new CodexSecurity(config, undefined, {
       surface: "cli",
@@ -2128,14 +2149,6 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     writeSync(stream.fd, value);
   },
   forceExit: (signal) => process.kill(process.pid, signal),
-  runCodex: (args, output, environment, input) =>
-    runCodexSkillCommand(
-      args,
-      output,
-      resolveCodexCommand(environment),
-      environment,
-      input,
-    ),
   runRepositoryCommand,
   exportFindings: runArtifactExport,
   runWorkbench: async (
@@ -2372,6 +2385,49 @@ async function checkSkillHome(
     );
 }
 
+// Keep the CLI, its lazy plugin imports and the native distribution outside
+// the directories in which a standard patch may write.
+async function patchInstallCheck(command: string, directory: string) {
+  const executable = await realpath(command);
+  const distribution = dirname(dirname(executable));
+  const paths = [
+    dirname(dirname(fileURLToPath(import.meta.url))),
+    await bundledPluginRoot(),
+    process.execPath,
+    existsSync(join(distribution, "codex-package.json"))
+      ? distribution
+      : executable,
+  ];
+  const installed = await Promise.all(paths.map((path) => realpath(path)));
+  async function check(roots: string[]) {
+    for (const root of roots) {
+      const writable = await canonicalConfigPath(resolve(directory, root));
+      if (
+        installed.some(
+          (path) => isWithin(writable, path) || isWithin(path, writable),
+        )
+      )
+        throw new ConfigurationError(
+          "The patch worker could modify the host installation. Install and run Codex Security and Codex outside the checkout and all other worker-writable directories, including writable temporary directories.",
+        );
+    }
+  }
+  await check([directory]);
+  return async (policy: JsonObject, environment: NodeJS.ProcessEnv) => {
+    if (policy["type"] !== "workspaceWrite")
+      throw new ConfigurationError(
+        "Codex did not return a workspace-write patch policy.",
+      );
+    const roots = z.array(z.string()).parse(policy["writableRoots"] ?? []);
+    const temporary = environmentEntry(environment, "TMPDIR");
+    if (temporary && policy["excludeTmpdirEnvVar"] !== true)
+      roots.push(temporary);
+    if (process.platform !== "win32" && policy["excludeSlashTmp"] !== true)
+      roots.push("/tmp");
+    await check(roots);
+  };
+}
+
 async function runCodexSkillProcess(
   args: readonly string[],
   output: SkillCommandOutput | undefined,
@@ -2387,6 +2443,11 @@ async function runCodexSkillProcess(
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
     let checkPatchAccount = false;
+    const checkPatchInstall =
+      output?.appServer?.threadSource ===
+        CODEX_SECURITY_THREAD_SOURCES.remediation && !output.appServer.patchRole
+        ? await patchInstallCheck(command.command, output.appServer.directory)
+        : undefined;
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const directory = await realpath(
@@ -2877,6 +2938,9 @@ async function runCodexSkillProcess(
                       ...output.appServer,
                       apiKey,
                       checkPatchAccount,
+                      checkPatchInstall:
+                        checkPatchInstall &&
+                        ((policy) => checkPatchInstall(policy, environment)),
                       modelProvider,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
@@ -3217,7 +3281,7 @@ export async function runCli(
     argv,
     process.stdout,
     process.stderr,
-    DEFAULT_DEPENDENCIES,
+    undefined,
     () => {
       signInInterrupted = true;
     },
@@ -3232,7 +3296,10 @@ export async function main(
   argv: readonly string[] = process.argv.slice(2),
   output: Writable = process.stdout,
   errorOutput: Writable = process.stderr,
-  dependencies: CliDependencies = DEFAULT_DEPENDENCIES,
+  dependencies: CliDependencies = {
+    ...DEFAULT_DEPENDENCIES,
+    runCodex: nativeSkillRunner(),
+  },
   onInterruptedSignIn?: () => void,
 ): Promise<number> {
   // Build the command tree with no executable arguments for shell callbacks.
@@ -13725,6 +13792,7 @@ export async function readSkillCommandOutput(
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
+    readonly checkPatchInstall?: (policy: JsonObject) => Promise<void>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
@@ -14115,6 +14183,14 @@ export async function readSkillCommandOutput(
             if (!sandboxPolicy) {
               fail("Codex did not return the patch thread's sandbox policy.");
               continue;
+            }
+            if (!externalSandbox) {
+              try {
+                await appServer.checkPatchInstall?.(sandboxPolicy);
+              } catch (error) {
+                fail(errorMessage(error));
+                continue;
+              }
             }
             sendRequest(5, "command/exec", {
               command: [process.execPath, "-e", ""],

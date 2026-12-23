@@ -2,17 +2,19 @@ import {
   chmod,
   mkdir,
   readFile,
+  symlink,
   rm,
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import {
   main,
+  nativeSkillRunner,
   runCodexSkillCommand,
   runRepositoryCommand,
 } from "../src/cli.js";
@@ -112,7 +114,11 @@ async function repositoryFixture(
   return { ...temp, directory, git, path, write, patch, expectChanges };
 }
 
-async function sandboxPatch(flags: string[], response?: unknown) {
+async function sandboxPatch(
+  flags: string[],
+  response?: unknown,
+  policy?: unknown,
+) {
   await using fixture = await repositoryFixture();
   const log = fixture.path("../requests.jsonl");
   const proxy = fileURLToPath(
@@ -129,6 +135,7 @@ async function sandboxPatch(flags: string[], response?: unknown) {
           SYNTHETIC_PROVIDER_LOG: log,
           SYNTHETIC_PATCH_FILE: fixture.path("app.ts"),
           SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
+          SYNTHETIC_PATCH_POLICY: JSON.stringify(policy),
         },
       ),
   });
@@ -183,6 +190,71 @@ describe("patch outcomes", () => {
     expect(result.stderr).toContain(
       "WARNING: --external-sandbox disables Codex sandbox enforcement",
     );
+  });
+
+  test("rejects a worker-writable native executable before launching it", async () => {
+    await using fixture = await repositoryFixture();
+    const binary = fixture.path("node_modules");
+    await mkdir(binary);
+    const launcher = join(binary, "codex.exe");
+    await writeFile(launcher, "synthetic native executable", { mode: 0o700 });
+    const alias = fixture.path("../outside");
+    await symlink(binary, alias, "junction");
+    const runner = nativeSkillRunner();
+    const outcome = await fixture.patch(["issue"], {
+      onCodex: (args, output, env) =>
+        runner(args, output, {
+          ...env,
+          CODEX_CLI_PATH: join(alias, "codex.exe"),
+        }),
+    });
+    expect(outcome.status).toBe(2);
+    expect(outcome.result.error.message).toContain("outside the checkout");
+  });
+
+  test("rejects additional writable roots from the native patch policy before the model turn", async () => {
+    const result = await sandboxPatch([], undefined, {
+      type: "workspaceWrite",
+      writableRoots: [dirname(process.execPath)],
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.result.error.message).toContain("outside the checkout");
+    expect(result.request("turn/start")).toBeUndefined();
+    expect(result.source).toBe("original\n");
+  });
+
+  test("a batch keeps using the same external executable after its alias is removed", async () => {
+    await using fixture = await repositoryFixture();
+    const alias = fixture.path("tools");
+    await symlink(dirname(process.execPath), alias, "junction");
+    const executable = join(alias, basename(process.execPath));
+    const runner = nativeSkillRunner();
+    const proxy = fileURLToPath(
+      new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
+    );
+    const log = fixture.path("../requests.jsonl");
+    const result = resultWithFindings(["high", "high"]);
+    for (const finding of result.findings.findings)
+      finding.locations[0]!.path = "app.ts";
+    let calls = 0;
+    await fixture.patch(["--scan", "scan-1"], {
+      result,
+      onWorkbench: () => savedScan(result, "scan-1", fixture.directory),
+      onCodex: async (args, output, env) => {
+        const status = await runner([proxy, ...args], output, {
+          ...env,
+          CODEX_CLI_PATH: executable,
+          SYNTHETIC_PROVIDER_LOG: log,
+        });
+        if (++calls === 1) await rm(alias);
+        return status;
+      },
+    });
+    expect(
+      (await readJsonLines(log)).filter(
+        (entry) => entry.method === "turn/start",
+      ),
+    ).toHaveLength(2);
   });
 
   const diagnostic =
