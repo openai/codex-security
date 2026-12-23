@@ -869,7 +869,11 @@ Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 With a cost limit, `scan --dry-run` reports `maxCostUsd` and a `costLimitNote`
 explaining how usage is measured and why in-flight requests can exceed
-the limit. For Deep Scan it also shows where to check for deferred work.
+the limit. A Standard scan stopped before its first checkpoint may leave
+no report. After a checkpoint, `report.md` and `findings.json` may contain
+partial results. Run `codex-security scans show SCAN_ID` with the ID from
+the failure summary to inspect the saved scan. For Deep Scan the preview
+shows where to check for deferred work.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.

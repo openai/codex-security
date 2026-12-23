@@ -3,7 +3,6 @@ import { execFileSync } from "node:child_process";
 import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
-const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
@@ -22,6 +21,7 @@ import workbenchMigrations from "../../shared/workbench-migrations.json" with { 
 import type * as Database from "../src/workbench/database.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const { openWorkbenchDatabase, databaseInfo } = (await importSource(
   "src/workbench/database.ts",
   {
@@ -610,13 +610,19 @@ test("configured directory links create missing destinations privately", async (
 test(
   "an ASCII state alias opens its raw-byte POSIX target without changing a sibling database",
   { skip: process.platform === "win32" },
-  async () => {
+  async (t) => {
     const directory = await temporary.create("workbench-raw-target-");
     const target = Buffer.concat([
       Buffer.from(directory + "/state-"),
       Buffer.from([0xff]),
     ]);
-    await mkdir(target);
+    try {
+      await mkdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
     const alias = join(directory, "alias");
     await symlink(target, alias);
     const sibling = join(directory, "state-\ufffd");
