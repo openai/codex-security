@@ -1,13 +1,24 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
+import { git as fixtureGit } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { runWorkflowScript } from "./support/workflow-script.js";
-import { expression, interpolate, workflow } from "./support/workflow.js";
+import {
+  readStepOutputs,
+  runWorkflowScript,
+} from "./support/workflow-script.js";
+import {
+  expression,
+  interpolate,
+  namedStep,
+  workflow,
+} from "./support/workflow.js";
 
 const ci = workflow("node-ci");
+const classifier = ci.jobs["classify-changes"]!;
+const gate = ci.jobs["ci"]!;
 
 test("cache cleanup only deletes the merge ref of a PR merged at the pushed main commit", () => {
   const cleanup = workflow("clean-merged-pr-caches");
@@ -68,15 +79,11 @@ test.each([
   "routes %s / %p without replacing required source checks",
   (action, changes, sourceEvent) => {
     const context = eventContext(action, changes);
-    const classifier = ci.jobs["classify-changes"]!;
     expect(interpolate(classifier["timeout-minutes"] as string, context)).toBe(
       sourceEvent ? "10" : "40",
     );
-    const proof = classifier.steps!.find(
-      ({ name }) => name === "Verify pull request source",
-    )!;
+    const proof = namedStep(classifier.steps!, "Verify pull request source");
     expect(expression(proof.if!, context)).toBe(action === "edited");
-    const gate = ci.jobs["ci"]!;
     expect(gate.name).toBe("ci");
     expect(expression(gate.if!, context)).toBe(true);
     const confirmation = gate.steps!.at(-1)!;
@@ -144,23 +151,21 @@ test("all source jobs depend on classification and titles cannot block source ch
       expect(dependencies, id).toContain("classify-changes");
     }
   }
-  const classifier = ci.jobs["classify-changes"]!;
   expect(JSON.stringify(classifier)).not.toContain("PR_TITLE");
   expect(classifier.if).toBeUndefined();
 });
 
 test("requires every selected source validation in the centralized gate", async () => {
-  const classifier = ci.jobs["classify-changes"]!;
-  const checkout = classifier.steps!.find(
-    ({ name }) => name === "Checkout repository for change classification",
+  const checkout = namedStep(
+    classifier.steps!,
+    "Checkout repository for change classification",
   );
-  expect(checkout?.with).toMatchObject({
+  expect(checkout.with).toMatchObject({
     "fetch-depth": 2,
     "persist-credentials": false,
   });
   expect(checkout).not.toHaveProperty("if");
 
-  const gate = ci.jobs["ci"]!;
   const checks = Object.entries(ci.jobs).filter(
     ([name]) => name !== "classify-changes" && name !== "ci",
   );
@@ -212,9 +217,7 @@ test("requires every selected source validation in the centralized gate", async 
     );
     expect(scheduled.map(([name]) => name)).toEqual(enabled ? [enabled] : []);
   }
-  expect(
-    gate.steps!.find(({ name }) => name === "Require selected checks"),
-  ).toMatchObject({
+  expect(namedStep(gate.steps!, "Require selected checks")).toMatchObject({
     run: "node .github/scripts/check-ci-results.mjs",
     env: { CI_RESULTS: "${{ toJSON(needs) }}" },
   });
@@ -227,9 +230,7 @@ test("title corrections validate independently on every target branch", () => {
 });
 
 test("classification uses the merge diff for source changes and all checks for retargets", async () => {
-  const scope = ci.jobs["classify-changes"]!.steps!.find(
-    (step) => step.name === "Select required checks",
-  )!;
+  const scope = namedStep(classifier.steps!, "Select required checks");
   const [command, script] = scope.run!.split(" ");
   expect(command).toBe("node");
   await using fixture = await scopedTemporaryDirectory("ci-merge-diff-");
@@ -237,15 +238,8 @@ test("classification uses the merge diff for source changes and all checks for r
   const repository = join(directory, "repository");
   const output = join(directory, "outputs");
   await mkdir(repository);
-  const git = (...args: string[]) =>
-    execFileSync("git", args, {
-      cwd: repository,
-      encoding: "utf8",
-      stdio: "pipe",
-    }).trim();
+  const git = fixtureGit.bind(null, repository);
   git("init", "-b", "main");
-  git("config", "user.name", "CI Test");
-  git("config", "user.email", "ci@example.invalid");
   git("config", "commit.gpgsign", "false");
   await writeFile(join(repository, "README.md"), "Original documentation\n");
   git("add", ".");
@@ -258,38 +252,22 @@ test("classification uses the merge diff for source changes and all checks for r
   git("add", ".");
   git("commit", "-m", "Independent base change");
   git("merge", "--no-ff", "docs", "-m", "Merge fixture");
-  const classify = (env: Record<string, string> = {}) =>
-    spawnSync(
-      command!,
-      [fileURLToPath(new URL(`../../../${script}`, import.meta.url))],
-      {
-        cwd: repository,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          EVENT_NAME: "pull_request",
-          GITHUB_SHA: git("rev-parse", "HEAD"),
-          BASE_CHANGED: "false",
-          GITHUB_OUTPUT: output,
-          ...env,
-        },
+  const path = fileURLToPath(new URL(`../../../${script}`, import.meta.url));
+  for (const retarget of [false, true]) {
+    await writeFile(output, "");
+    execFileSync(command!, [path], {
+      cwd: repository,
+      env: {
+        ...process.env,
+        EVENT_NAME: "pull_request",
+        GITHUB_SHA: git("rev-parse", "HEAD"),
+        BASE_CHANGED: String(retarget),
+        GITHUB_OUTPUT: output,
       },
-    );
-  const result = classify();
-  expect(result.status, result.stderr).toBe(0);
-  const outputs = Object.fromEntries(
-    (await readFile(output, "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => line.split("=")),
-  );
-  expect(JSON.parse(outputs["required"]!)).toMatchObject({
-    test: false,
-    "workflow-quality": false,
-  });
-
-  await writeFile(output, "");
-  const retarget = classify({ BASE_CHANGED: "true" });
-  expect(retarget.status, retarget.stderr).toBe(0);
-  expect(await readFile(output, "utf8")).toContain('"workflow-quality":true');
+    });
+    expect(JSON.parse(readStepOutputs(output)["required"]!)).toMatchObject({
+      test: retarget,
+      "workflow-quality": retarget,
+    });
+  }
 });

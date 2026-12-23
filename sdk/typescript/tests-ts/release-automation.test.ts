@@ -1113,11 +1113,12 @@ describe("GitHub release workflow safeguards", () => {
   });
 
   test("requires reviewed notes for new npm publications", () => {
-    const step = protectedReleaseWorkflow.jobs["eligibility"]!.steps!.find(
-      (step) => step.name === "Validate reviewed release notes",
+    const step = namedStep(
+      protectedReleaseWorkflow.jobs["eligibility"]!.steps!,
+      "Validate reviewed release notes",
     );
-    expect(step?.if).toBe("steps.release.outputs.mode == 'publish'");
-    expect(step?.env?.["RELEASE_VERSION"]).toBe(
+    expect(step.if).toBe("steps.release.outputs.mode == 'publish'");
+    expect(step.env?.["RELEASE_VERSION"]).toBe(
       "${{ steps.release.outputs.version }}",
     );
   });
@@ -1553,20 +1554,22 @@ ${script}`,
       recover,
       "macos-review-items": macos,
     } = protectedReleaseWorkflow.jobs;
-    const archive = verify!.steps!.find(
-      (s) => s.name === "Recover the published npm release archive",
+    const archive = namedStep(
+      verify!.steps!,
+      "Recover the published npm release archive",
     );
-    const audit = recover!.steps!.find(
-      (s) => s.name === "Verify recovered npm release provenance",
+    const audit = namedStep(
+      recover!.steps!,
+      "Verify recovered npm release provenance",
     );
-    expect(archive?.if).toBe("needs.eligibility.outputs.mode == 'recover'");
+    expect(archive.if).toBe("needs.eligibility.outputs.mode == 'recover'");
     expect(recover).toMatchObject({
       needs: ["verify", "test"],
       name: recoveryPublisher,
       environment: "npm",
     });
     expect(recover?.permissions).toEqual({ contents: "read" });
-    expect(audit?.if).toBeUndefined();
+    expect(audit.if).toBeUndefined();
     for (const mode of ["publish", "recover", ""]) {
       const context = { needs: { verify: { outputs: { mode } } } };
       expect(expression(macos!.if!, context)).toBe(mode === "publish");
@@ -1751,13 +1754,11 @@ npm() {
       contents: "read",
       "id-token": "write",
     });
-    expect(
-      jobs["test"]?.steps?.find((step) => step.name === "Test TypeScript shard")
-        ?.run,
-    ).toContain("scripts/run-ci-tests.mts ${{ matrix.suite }}/3");
-    expect(
-      jobs["test"]?.steps?.find((step) => step.name === "Test MCP app")?.run,
-    ).toContain("run test:mcp");
+    const steps = jobs["test"]!.steps!;
+    expect(namedStep(steps, "Test TypeScript shard").run).toContain(
+      "scripts/run-ci-tests.mts ${{ matrix.suite }}/3",
+    );
+    expect(namedStep(steps, "Test MCP app").run).toContain("run test:mcp");
   });
 
   test("dispatches GitHub releases from a dedicated job only after successful publication", () => {
@@ -1948,10 +1949,8 @@ node() {
 
   test("runs GitHub releases from the selected main commit", () => {
     const release = githubReleaseWorkflow.jobs["release"]!;
-    const checkout = release.steps!.find(
-      (s) => s.name === "Checkout release automation",
-    );
-    expect(checkout?.with?.["ref"]).toBe("${{ github.sha }}");
+    const checkout = namedStep(release.steps!, "Checkout release automation");
+    expect(checkout.with?.["ref"]).toBe("${{ github.sha }}");
     for (const [ref, allowed] of [
       ["refs/heads/main", true],
       ["refs/tags/main", false],

@@ -1,10 +1,9 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bindValues, type Workflow } from "./workflow.js";
-import { runWorkflowScript } from "./workflow-script.js";
+import { readStepOutputs, runWorkflowScript } from "./workflow-script.js";
 
 // Run a release step with the env bindings and workspace selected by the YAML.
-// These workflows use single-line key=value outputs.
 export function releaseRunner(
   directory: string,
   context: Record<string, unknown>,
@@ -40,13 +39,6 @@ export function releaseRunner(
         ...extra,
       },
     );
-    const outputs: Record<string, string> = {};
-    for (const line of readFileSync(output, "utf8").split(/\r?\n/)) {
-      const i = line.indexOf("=");
-      if (!line) continue;
-      if (i < 1) throw new Error("Invalid step output: " + line);
-      outputs[line.slice(0, i)] = line.slice(i + 1);
-    }
-    return { ...result, outputs };
+    return { ...result, outputs: readStepOutputs(output) };
   };
 }

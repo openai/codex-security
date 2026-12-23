@@ -44,10 +44,7 @@ test("example sets up Python only for a legacy CLI", () => {
       legacy,
     );
     expect(result.status, result.stderr).toBe(0);
-    const outputs = Object.fromEntries(
-      new URLSearchParams(result.output.trim()),
-    );
-    expect(stepEnabled(setup, { install: { outputs } })).toBe(legacy);
+    expect(stepEnabled(setup, { install: result })).toBe(legacy);
   }
 });
 
@@ -91,6 +88,7 @@ test("scans PR changes at the default merge checkout with literal arguments", ()
 test("manual scans have no default severity or diff gate", () => {
   const result = runStep(scan);
   expect(result.status).toBe(0);
+  expect(result.args[0]).toBe("scan");
   expect(result.args).not.toContain("--diff");
   expect(result.args).not.toContain("--fail-on-severity");
   expect(job.env!["FAIL_ON_SEVERITY"]).toBe("");

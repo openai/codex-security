@@ -95,7 +95,7 @@ function runStep(
     },
     [], // Azure inline Bash does not enable errexit or pipefail.
   );
-  return { ...result, directory, root, args: argumentsFor(directory) };
+  return { ...result, directory, root };
 }
 
 test("runs a report-only full scan outside the target checkout", () => {
@@ -104,7 +104,7 @@ test("runs a report-only full scan outside the target checkout", () => {
   expect(result.stdout).toContain(
     "##vso[task.setvariable variable=scanExitCode]0\n",
   );
-  expect(result.args).toEqual([
+  expect(argumentsFor(result.directory)).toEqual([
     "scan",
     `${result.root}/repository with spaces`,
     "--provider",
@@ -127,7 +127,7 @@ test("passes a diff revision literally, without evaluating shell syntax", () => 
   const base = "revision with spaces; $(exit 99)";
   const result = runStep(scan, { SCAN_MODE: "diff", BASE_REVISION: base });
   expect(result.status).toBe(0);
-  expect(result.args.slice(-2)).toEqual(["--diff", base]);
+  expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
 });
 
 for (const status of [1, 130]) {
@@ -137,7 +137,10 @@ for (const status of [1, 130]) {
       FAIL_ON_SEVERITY: "high",
     });
     expect(result.status).toBe(status);
-    expect(result.args.slice(-2)).toEqual(["--fail-on-severity", "high"]);
+    expect(argumentsFor(result.directory).slice(-2)).toEqual([
+      "--fail-on-severity",
+      "high",
+    ]);
     expect(result.stdout).toBe(
       `##vso[task.setvariable variable=scanExitCode]${status}\n`,
     );
@@ -152,7 +155,7 @@ for (const status of [1, 130]) {
 test("exports fingerprints and only signals readiness after a successful export", () => {
   const result = runStep(sarif);
   expect(result.status).toBe(0);
-  expect(result.args).toEqual([
+  expect(argumentsFor(result.directory)).toEqual([
     "export",
     `${result.root}/scan`,
     "--export-format",

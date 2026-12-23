@@ -12,6 +12,8 @@ import { afterEach, expect, test } from "bun:test";
 import {
   workflow as loadWorkflow,
   expression,
+  interpolate,
+  namedStep,
   stepEnabled,
   type WorkflowStep,
 } from "./support/workflow.js";
@@ -20,12 +22,8 @@ const workflow = loadWorkflow("invoice-desk-scan");
 const job = workflow.jobs["scan"]!;
 const steps = job.steps!;
 const scan = steps.find((step) => step.id === "scan")!;
-const sarif = steps.find(
-  (step) => step.name === "Export completed findings as SARIF",
-)!;
-const metrics = steps.find(
-  (step) => step.name === "Summarize and measure the scan",
-)!;
+const sarif = namedStep(steps, "Export completed findings as SARIF");
+const metrics = namedStep(steps, "Summarize and measure the scan");
 const sourceSha = "a".repeat(40);
 const temporaryDirectories = createTemporaryDirectoriesSync();
 
@@ -55,9 +53,10 @@ test("Invoice Desk uses the trusted SDK release version for the package cache an
       needs: { target: { outputs: { version } } },
     }),
   ).toBe("1.2.3");
-  const populate = target.steps!.find(
-    (step) => step.name === "Populate CLI package download cache",
-  )!;
+  const populate = namedStep(
+    target.steps!,
+    "Populate CLI package download cache",
+  );
   const install = steps.find((step) => step.id === "install")!;
   expect(install.run).toBe(populate.run);
   const installed = runCliInstallation(directory, install.run!, false);
@@ -77,15 +76,11 @@ test("Invoice Desk cancels only duplicate scans of an eligible target revision",
   const policy = job.concurrency!;
   expect(policy["cancel-in-progress"]).toBe(true);
   const group = (pr: string, sha: string) =>
-    policy.group.replace(/\$\{\{(.*?)\}\}/g, (_, source: string) =>
-      String(
-        expression(source, {
-          needs: needs(pr, sha),
-          format: (template: string, value: string) =>
-            template.replace("{0}", value),
-        }),
-      ),
-    );
+    interpolate(policy.group, {
+      needs: needs(pr, sha),
+      format: (template: string, value: string) =>
+        template.replace("{0}", value),
+    });
   const groups = new Set([
     group("7", sourceSha),
     group("7", "second"),
@@ -205,9 +200,7 @@ test("Invoice Desk exports SARIF only for a completed report-only scan", () => {
 });
 
 test("only completed scans export SARIF while failures still produce metrics", () => {
-  const upload = steps.find(
-    (step) => step.name === "Save reports and metrics",
-  )!;
+  const upload = namedStep(steps, "Save reports and metrics");
   const enabled = (code: string, cancelled = false) =>
     [sarif, metrics, upload].map((step) =>
       stepEnabled(
