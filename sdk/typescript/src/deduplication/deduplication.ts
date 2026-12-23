@@ -248,14 +248,12 @@ export class FindingDeduplicator<
       concurrency,
       this.signal,
     );
-    const pairs = new Map<
-      string,
-      {
-        ids: [string, string];
-        screeningApprovalsNeeded: number;
-        verdict: GroupingDecision["decision"] | undefined;
-      }
-    >();
+    type Pair = {
+      ids: [string, string];
+      screeningApprovalsNeeded: number;
+      verdict?: GroupingDecision["decision"];
+    };
+    const pairs = new Map<string, Pair>();
     const ready: Job[] = [];
     const pending: Job[] = [];
     // Freeze records, insertion order, and the last nominating anchor's pair
@@ -271,10 +269,9 @@ export class FindingDeduplicator<
           neighbor.findingId,
         ];
         const key = pairKey(ids);
-        const pair = pairs.get(key) ?? {
+        const pair: Pair = pairs.get(key) ?? {
           ids,
           screeningApprovalsNeeded: 0,
-          verdict: undefined,
         };
         pair.ids = ids;
         pair.screeningApprovalsNeeded++;
