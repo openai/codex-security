@@ -12428,7 +12428,7 @@ async function runFindingPatches(
     const patchErrors = progress.errorStream();
     let workerFailure: string | undefined;
     let status: number;
-    let changes: Set<string> | { before: string; after: string };
+    let changes: Set<string> | { before: string; after: string } | undefined;
     let base: PatchBase;
     try {
       base =
@@ -12463,16 +12463,15 @@ async function runFindingPatches(
       } else {
         changes = await localChanges(base);
       }
-    } catch (error) {
-      for (const { patch, overlap } of reviewed)
-        if (overlap && patch.status === "verified")
-          invalidatePatch(
-            patch,
-            "The batch stopped before overlapping edits could be rechecked.",
-            stderr,
-          );
-      throw error;
     } finally {
+      if (changes === undefined)
+        for (const { patch, overlap } of reviewed)
+          if (overlap && patch.status === "verified")
+            invalidatePatch(
+              patch,
+              "The batch stopped before overlapping edits could be rechecked.",
+              stderr,
+            );
       progress.stop();
     }
 

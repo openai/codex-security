@@ -3317,6 +3317,45 @@ test.each([
   );
 });
 
+test.each([
+  [130, true],
+  [143, true],
+  [130, false],
+] as const)(
+  "interrupt %i clears only pending verification (overlap: %p)",
+  async (exit, overlap) => {
+    const f = await publicationFixtures(initialPatchFiles, [
+      "high",
+      "high",
+      "high",
+    ]);
+    let turn = 0;
+    const outcome = await runWorkflow(savedPatch, {
+      ...f,
+      onRepositoryCommand: runGitRepositoryCommand,
+      onCodex: (...args) => {
+        if (++turn === 3) return exit;
+        if (turn === 1) return f.onCodex(...args);
+        const file = overlap ? "src/finding-1.ts" : "unrelated.ts";
+        writeSource(
+          f.currentDirectory,
+          file,
+          overlap ? initialPatchFiles[file] : "fixed\n",
+        );
+        completePatch(args[1], { files: [file] });
+        return 0;
+      },
+    });
+    expect(outcome.exitCode, outcome.stderr).toBe(exit);
+    const { patches } = JSON.parse(outcome.stdout);
+    expect(patches).toMatchObject([
+      { status: overlap ? "failed" : "verified" },
+      { status: "verified" },
+    ]);
+    if (overlap) expect(patches[0]).not.toHaveProperty("verification");
+  },
+);
+
 test.each(["failed", "blocked"] as const)(
   "rechecks overlapping edits when a third patch is %s",
   async (status) => {
