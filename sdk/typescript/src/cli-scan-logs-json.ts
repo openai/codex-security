@@ -1,4 +1,5 @@
 import { Formatter } from "incur";
+import { escapeReportOutput } from "./cli-token-view.js";
 import type { readSavedScanLogs } from "./scan-logs.js";
 
 // Format records separately: a saved log document can exceed the runtime's
@@ -14,10 +15,10 @@ export function* scanLogsJson(
     yield Buffer.from(`,\n  "${key}": [`);
     let first = true;
     for (const record of logs[key]) {
-      const formatted = Formatter.format(record, "json").replaceAll(
-        "\n",
-        "\n    ",
-      );
+      const formatted = escapeReportOutput(
+        Formatter.format(record, "json"),
+        "json",
+      ).replaceAll("\n", "\n    ");
       yield Buffer.from(`${first ? "\n" : ",\n"}    ${formatted}`);
       first = false;
     }
