@@ -85,7 +85,17 @@ export function chainMarkdown(finding: Finding) {
     .join("\n\n");
 }
 
-export function attackChains(findings: Finding[]) {
+function chainLabel(ids: readonly unknown[]) {
+  return ids.map(cell).join(" → ");
+}
+
+export function* linkedCveRows(finding: Finding) {
+  // A shared chain can have different CVE labels on individual findings.
+  for (const { cves } of groupedChains([finding]))
+    yield `| Linked CVEs | ${chainLabel(cves) || "None"} · [How they link](#attack-chains) |`;
+}
+
+function attackChains(findings: Finding[]) {
   return Array.from(
     groupedChains(findings),
     ({ cves, numbers, reference, reviews }) => {
@@ -120,8 +130,8 @@ export function attackChains(findings: Finding[]) {
       }
       return {
         numbers,
-        path: rules.map(cell).join(" → "),
-        cves: cves.map(cell).join(" → "),
+        path: chainLabel(rules),
+        cves: chainLabel(cves),
         description: blockText(description),
         details,
       };
