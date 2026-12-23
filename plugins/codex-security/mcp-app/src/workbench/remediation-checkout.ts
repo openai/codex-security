@@ -279,14 +279,13 @@ async function verifiedPatch(
     )
       throw new Error(patchMismatch);
   };
-  // Reject large replacements before allocating. Only replay and
-  // generation need a second pass over the same descriptor.
-  await verify();
-  let bytes;
-  if (!digestOnly) {
-    bytes = Buffer.allocUnsafe(Number(version.size));
-    await verify(bytes);
-  }
+  // Verify a large file before allocating according to its reported size.
+  // Smaller patches can be collected and verified in a single pass.
+  if (!digestOnly && version.size > buffer.length) await verify();
+  const bytes = digestOnly
+    ? undefined
+    : Buffer.allocUnsafe(Number(version.size));
+  await verify(bytes);
   return { version, bytes };
 }
 

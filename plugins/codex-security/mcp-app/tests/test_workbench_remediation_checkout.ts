@@ -309,7 +309,11 @@ linuxTest(
     const patch = Buffer.alloc(100000, 255);
     const digest = "sha256:" + hash("sha256", patch);
     await writeFile(path, patch);
-    await assert.doesNotReject(verify(db, scanId, "./saved.diff", digest));
+    assert.equal(await verify(db, scanId, "./saved.diff", digest), undefined);
+    assert.deepEqual(
+      await verify(db, scanId, "./saved.diff", digest, {}),
+      patch,
+    );
     await symlink(path, join(scanDir, "linked.diff"));
     const reject = (name: string | null, error: RegExp) =>
       assert.rejects(verify(db, scanId, name, digest), error);
