@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { SastBenchRecord } from "../../types.ts";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -45,8 +46,11 @@ const positive = {
     ],
     commit_context: { repo, commit: sha },
   },
-};
-const negative = { ...positive, ground_truth: "false_positive" };
+} satisfies SastBenchRecord;
+const negative = {
+  ...positive,
+  ground_truth: "false_positive",
+} satisfies SastBenchRecord;
 const analyzer = positive.to_analyzer;
 const targetRoot = path.resolve("sastbench-targets");
 const cacheRoot = path.resolve("cache");
@@ -80,6 +84,26 @@ test("the loader rejects a wrong corpus size, label balance or analyzed revision
         pair,
       ),
     /commit_context\.commit/,
+  );
+});
+
+test("rejects malformed sampling and ticket fields before generating prompts", () => {
+  const noRepo = {
+    ...analyzer,
+    commit_context: { commit: negative.commit_hash },
+  };
+  assert.throws(
+    () =>
+      validateDataset([positive, { ...negative, to_analyzer: noRepo }], pair),
+    /repo/,
+  );
+  assert.throws(
+    () =>
+      validateDataset(
+        [positive, { ...negative, metadata: { languages: "JavaScript" } }],
+        pair,
+      ),
+    /languages/,
   );
 });
 
@@ -170,6 +194,9 @@ test("opaque prompt paths hydrate once per revision, sharing only the repository
     /multiple repository URLs/,
   );
   assert.equal(parseArgs(["--", "--dry-run"]).dryRun, true);
+  assert.throws(() => parseArgs(["--target-root", "--dry-run"]), {
+    code: "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+  });
 });
 
 test("the representative sample allocates excess slots to large strata and weights each selected case", () => {
@@ -217,21 +244,27 @@ test("v1 collation preserves the established cohort across punctuation and case"
     "example/Z",
     "example/z",
   ];
-  const collationDataset = Array.from({ length: 48 }, (_, index) => ({
-    ...positive,
-    repo_name: collationRepositories[index % collationRepositories.length],
-    ground_truth: index < 24 ? "true_positive" : "false_positive",
-    metadata: {
-      cwe_id: "CWE-79",
-      languages: ["JavaScript"],
-    },
-    to_analyzer: {
-      ...positive.to_analyzer,
-      locations: [
-        { ...positive.to_analyzer.locations[0], file: `src/file-${index}.js` },
-      ],
-    },
-  }));
+  const collationDataset = Array.from(
+    { length: 48 },
+    (_, index): SastBenchRecord => ({
+      ...positive,
+      repo_name: collationRepositories[index % collationRepositories.length],
+      ground_truth: index < 24 ? "true_positive" : "false_positive",
+      metadata: {
+        cwe_id: "CWE-79",
+        languages: ["JavaScript"],
+      },
+      to_analyzer: {
+        ...positive.to_analyzer,
+        locations: [
+          {
+            ...positive.to_analyzer.locations[0],
+            file: `src/file-${index}.js`,
+          },
+        ],
+      },
+    }),
+  );
   assert.deepEqual(
     selectRepresentativeSample(collationDataset, {
       profile: "test-v1-collation",

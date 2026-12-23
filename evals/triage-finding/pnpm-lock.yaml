@@ -20,6 +20,9 @@ importers:
       promptfoo:
         specifier: 0.128.0
         version: 0.128.0(@openai/codex-sdk@0.180.0)(@types/json-schema@7.0.15)(@types/node@26.6.12)
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
     devDependencies:
       yaml:
         specifier: 2.9.1
