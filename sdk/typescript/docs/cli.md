@@ -4026,21 +4026,66 @@ The CLI loads the requested publication verifier and patch-risk helpers
 before the first patch turn, but a write through a hardlink still changes
 the installation on disk.
 
-Before each turn, the CLI checks the writable directories and passes the
-same explicit grants to sandbox preflight and the patch worker. A temporary
-directory set only in `CODEX_HOME/.env` gets no additional write access.
-To use a custom temporary directory, set it in the environment that launches
-the CLI or in Codex's shell environment policy. The variable must survive
-the shell's environment filters. Use an absolute `TMPDIR` on Unix or a
-fully qualified `TEMP` or `TMP` on Windows. Keep paths and links stable and
-check mount aliases separately.
+Standard patches request Codex's built-in workspace-write policy. The
+CLI stops if the thread has a different active permission profile,
+because the patch policy cannot preserve that profile's restrictions.
 
-Use the bundled Codex installation or set `CODEX_CLI_PATH` to a trusted
-native executable. Standard patches resolve supported npm launchers to
-their native binary and refuse other scripts. Keep the distribution, or
-the entire directory containing a standalone executable, outside writable
-roots. If a custom native executable loads code or resources from other
-directories, you must protect those too.
+Before each turn, the CLI checks the writable directories and passes the
+same policy to sandbox preflight and the patch worker. Use separate
+directories with direct paths. The CLI rejects symlink redirects and
+nested workspace grants. Keep paths stable and check mount aliases
+separately. When enabled, Unix `/tmp` retains Codex's shared-directory
+protections. The CLI omits a temporary grant that contains another
+writable directory, such as `/tmp` when patching `/tmp/project`.
+
+Temporary environment variables do not grant additional write access.
+On Windows, the patch can write only in its workspace and configured
+writable directories. If a tool needs writable temporary storage, create
+a dedicated directory and include its absolute path in
+`sandbox_workspace_write.writable_roots` in a trusted Codex configuration.
+Set `TEMP` and `TMP` on Windows or `TMPDIR` on Unix to that directory.
+Managed policies can restrict additional grants.
+
+With a stored login, the worker uses the private credential home's
+writable roots. An extra root listed only in the launching user's
+`CODEX_HOME/config.toml` is not forwarded. For standalone patches,
+configure extra roots in the private home. Scans can rewrite that
+configuration.
+
+For `scan --patch`, keep the CLI's temporary directory outside the checkout.
+The scan rejects a host temporary directory inside the checkout. If a
+validation command needs writable temporary storage, the CLI instructs
+the patch worker to create a unique workspace subdirectory, use it only
+for the command and clean it up afterward. This requires no extra grant.
+For example, the worker can run an authorized Go test on Unix with
+
+```sh
+(
+  scratch=$(mktemp -d "$PWD/.patch-XXXXXXXX") || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  TMPDIR="$scratch" go test ./...
+)
+```
+
+On Windows the worker can use a fresh PowerShell process for the check.
+
+```powershell
+$scratch = New-Item -ItemType Directory -Name ([guid]::NewGuid().ToString()) -ErrorAction Stop
+try {
+  $env:TEMP = $env:TMP = $scratch.FullName
+  go test ./...
+  exit $LASTEXITCODE
+} finally {
+  Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
+```
+
+Standard patches require the native Codex distribution bundled with Codex
+Security. A `CODEX_CLI_PATH` override must resolve to that executable,
+directly or through its npm launcher. The CLI runs the native executable
+for each finding and for subsequent verification. Unset the override if
+you use a custom wrapper or a separate Codex installation.
+
 On Windows, patches require a configured sandbox backend. Standalone
 patches with stored logins read the private credential home's settings.
 Scans rewrite that configuration, so `scan --patch` with a stored login

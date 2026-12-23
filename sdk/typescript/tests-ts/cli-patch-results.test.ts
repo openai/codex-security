@@ -8,12 +8,16 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
-import { codexExecutableReadPaths } from "../src/runtime.js";
+import {
+  codexExecutableReadPaths,
+  resolveCodexCommand,
+  sameFile,
+} from "../src/runtime.js";
 import {
   main,
   nativeSkillRunner,
@@ -29,6 +33,7 @@ import {
 import { git as gitIn } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
+import { proxyInvocation } from "./support/native-skill.js";
 import { PatchScript } from "./support/multi-pass.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -158,6 +163,8 @@ async function sandboxPatch(
               config: { shell_environment_policy: shell },
             }),
         },
+        undefined,
+        proxyInvocation,
       ),
   });
   const requests = await readJsonLines(log);
@@ -165,6 +172,7 @@ async function sandboxPatch(
   expect(events.map((event) => event.mode)).toEqual(["standard", "standard"]);
   return {
     ...outcome,
+    directory: fixture.directory,
     threads: requests.filter((request) => request.method === "thread/start")
       .length,
     source: await readFile(fixture.path("app.ts"), "utf8"),
@@ -282,9 +290,26 @@ describe("patch outcomes", () => {
       await expect(readFile(log)).rejects.toMatchObject({ code: "ENOENT" });
       expect(await readFile(file, "utf8")).toBe("original\n");
       expect(outcome.status).toBe(2);
-      expect(outcome.result.error.message).toContain("Set CODEX_CLI_PATH");
+      expect(outcome.result.error.message).toContain("Unset CODEX_CLI_PATH");
     },
   );
+
+  test("rejects an unknown native executable before starting a two-finding batch", async () => {
+    await using fixture = await repositoryFixture();
+    const runner = nativeSkillRunner();
+    const outcome = await fixture.patch(["--scan", "scan-1"], {
+      ...patchBatch(fixture.directory),
+      onCodex: (args, output, env) =>
+        runner(args, output, { ...env, CODEX_CLI_PATH: process.execPath }),
+    });
+    expect(outcome.status).toBe(2);
+    expect(outcome.result).toMatchObject({
+      applied: false,
+      filesChanged: 0,
+      files: [],
+    });
+    expect(outcome.result.error.message).toContain("Unset CODEX_CLI_PATH");
+  });
 
   test.skipIf(process.platform !== "linux")(
     "does not confuse a raw-byte launcher with a literal replacement character",
@@ -300,121 +325,133 @@ describe("patch outcomes", () => {
       await writeFile(valid, "sibling");
       await symlink(raw, alias);
       await expect(codexExecutableReadPaths(alias)).rejects.toThrow("UTF-8");
+      const grant = await sandboxPatch([], undefined, {
+        type: "workspaceWrite",
+        writableRoots: [alias],
+      });
+      expect(grant.result.error.message).toContain("UTF-8");
+      expect(grant.request("turn/start")).toBeUndefined();
       expect(basename((await codexExecutableReadPaths(valid))[0])).toBe(
         "\ufffd",
       );
     },
   );
 
-  test("pins checked temporary roots for both preflight and the patch turn", async () => {
+  test("passes only checked workspace roots to preflight and the patch turn", async () => {
     await using temp = await scopedTemporaryDirectory("patch-roots-");
     const extra = join(temp.path, "extra");
     const shell = join(temp.path, "shell");
-    const alias = join(temp.path, "alias");
     await mkdir(extra);
     await mkdir(shell);
-    await symlink(shell, alias, "junction");
     const windows = process.platform === "win32";
     const result = await sandboxPatch(
       [],
       undefined,
       { type: "workspaceWrite", networkAccess: true, writableRoots: [extra] },
-      { set: { [windows ? "TEMP" : "TMPDIR"]: alias } },
-      { [windows ? "TEMP" : "TMPDIR"]: temp.path },
+      undefined,
+      { [windows ? "TEMP" : "TMPDIR"]: shell },
     );
     expect(result.status, result.stderr).toBe(0);
     const policy = result.request("command/exec").sandboxPolicy;
     expect(policy).toMatchObject({
       type: "workspaceWrite",
       networkAccess: true,
-      excludeSlashTmp: true,
       excludeTmpdirEnvVar: true,
     });
-    expect(policy.writableRoots).toContain(extra);
-    expect(policy.writableRoots).toContain(shell);
-    expect(policy.writableRoots).not.toContain(alias);
-    expect(policy.writableRoots).not.toContain(temp.path);
-    if (!windows)
-      expect(policy.writableRoots).toContain(await realpath("/tmp"));
+    expect(policy.writableRoots).toEqual([extra]);
+    if (!windows) {
+      const slashTmp = await realpath("/tmp");
+      expect(policy.writableRoots).not.toContain(slashTmp);
+      expect(policy.excludeSlashTmp).toBe(extra.startsWith(slashTmp + sep));
+    }
     expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
   });
 
-  test.each([
-    [{ inherit: "core" }, false, true],
-    [{ inherit: "none" }, false, false],
-    [{ exclude: ["t?*"] }, false, false],
-    [{ exclude: ["t?*"], include_only: ["T*"] }, true, true],
-    [{ include_only: ["PATH"] }, true, false],
-  ] as const)(
-    "respects temporary environment filters %o (set: %p)",
-    async (filters, set, granted) => {
-      await using temp = await scopedTemporaryDirectory("patch-env-");
-      const path = {
-        [process.platform === "win32" ? "TEMP" : "TMPDIR"]: temp.path,
-      };
+  test.skipIf(process.platform === "win32")(
+    "keeps shared /tmp implicit even with TMPDIR=/tmp",
+    async () => {
       const result = await sandboxPatch(
         [],
         undefined,
-        { type: "workspaceWrite", excludeSlashTmp: true },
-        { ...filters, ...(set && { set: path }) },
-        path,
+        { type: "workspaceWrite" },
+        undefined,
+        { TMPDIR: "/tmp" },
       );
       const policy = result.request("turn/start").sandboxPolicy;
-      expect(policy.writableRoots.includes(temp.path)).toBe(granted);
-    },
-  );
-
-  test.each([false, true])(
-    "honors the shell temporary root when enabled (excluded: %p)",
-    async (excludeTmpdirEnvVar) => {
-      const key = process.platform === "win32" ? "Temp" : "TMPDIR";
-      const result = await sandboxPatch(
-        [],
-        undefined,
-        { type: "workspaceWrite", excludeSlashTmp: true, excludeTmpdirEnvVar },
-        { set: { [key]: dirname(process.execPath) } },
-      );
-      expect(Boolean(result.request("turn/start"))).toBe(excludeTmpdirEnvVar);
-      if (excludeTmpdirEnvVar)
-        expect(
-          result.request("turn/start").sandboxPolicy.writableRoots,
-        ).toEqual([]);
-      else
-        expect(result.result.error.message).toContain("outside the checkout");
-    },
-  );
-
-  test.skipIf(process.platform !== "win32")(
-    "does not grant TMPDIR or relative Windows temporary paths",
-    async () => {
-      await using temp = await scopedTemporaryDirectory("patch-win-temp-");
-      const result = await sandboxPatch(
-        [],
-        undefined,
-        { type: "workspaceWrite" },
-        { set: { TMP: "\\root-relative" } },
-        { TEMP: "relative", TMPDIR: temp.path },
-      );
-      expect(result.request("turn/start").sandboxPolicy.writableRoots).toEqual(
-        [],
+      expect(policy.writableRoots).toEqual([]);
+      expect(policy.excludeSlashTmp).toBe(
+        result.directory.startsWith((await realpath("/tmp")) + sep),
       );
     },
   );
 
-  test.skipIf(process.platform === "win32").each([".", "~/tmp"])(
-    "declines a writable Unix TMPDIR of %s",
-    async (TMPDIR) => {
-      const result = await sandboxPatch(
-        [],
-        undefined,
-        { type: "workspaceWrite" },
-        { set: { TMPDIR } },
-      );
-      expect(result.status).toBe(2);
-      expect(result.result.error.message).toContain("absolute TMPDIR");
+  test("accepts a differently cased direct path on case-insensitive volumes", async () => {
+    await using temp = await scopedTemporaryDirectory("patch-case-");
+    const actual = join(temp.path, "scratch");
+    const requested = join(temp.path, "SCRATCH");
+    await mkdir(actual);
+    if (!(await sameFile(actual, requested))) return;
+    const result = await sandboxPatch([], undefined, {
+      type: "workspaceWrite",
+      excludeSlashTmp: true,
+      writableRoots: [requested],
+    });
+    expect(result.request("turn/start").sandboxPolicy.writableRoots).toContain(
+      actual,
+    );
+  });
+
+  test.each(process.platform === "win32" ? [""] : ["", "/../scratch"])(
+    "rejects a writable root through a directory link (%s)",
+    async (suffix) => {
+      await using temp = await scopedTemporaryDirectory("patch-traversal-");
+      const child = join(temp.path, "actual", "child");
+      const alias = join(temp.path, "alias");
+      await mkdir(child, { recursive: true });
+      await symlink(child, alias, "junction");
+      const result = await sandboxPatch([], undefined, {
+        type: "workspaceWrite",
+        excludeSlashTmp: true,
+        writableRoots: [alias + suffix],
+      });
+      expect(result.result.error.message).toContain("direct writable paths");
       expect(result.request("turn/start")).toBeUndefined();
     },
   );
+
+  test("rejects nested workspace grants even through macOS firmlinks", async () => {
+    await using temp = await scopedTemporaryDirectory("patch-nested-");
+    const data = "/System/Volumes/Data" + temp.path;
+    const parent =
+      process.platform === "darwin" && (await sameFile(data, temp.path))
+        ? data
+        : temp.path;
+    const result = await sandboxPatch([], undefined, {
+      type: "workspaceWrite",
+      writableRoots: [parent, join(temp.path, "missing")],
+      excludeSlashTmp: true,
+    });
+    expect(result.result.error.message).toContain("separate writable roots");
+    expect(result.request("turn/start")).toBeUndefined();
+  });
+
+  test("does not promote shared or project-selected temporary paths to workspace grants", async () => {
+    const shared =
+      process.platform === "win32" ? process.env["TEMP"] : "/var/tmp";
+    const override = dirname(process.execPath);
+    const result = await sandboxPatch(
+      [],
+      undefined,
+      { type: "workspaceWrite", excludeSlashTmp: true },
+      { set: { TMPDIR: override, TEMP: override, TMP: override } },
+      { TMPDIR: shared, TEMP: shared, TMP: shared },
+    );
+    expect(result.request("turn/start").sandboxPolicy).toMatchObject({
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: true,
+      writableRoots: [],
+    });
+  });
 
   test.each(["readOnly", "dangerFullAccess"])(
     "declines a %s native patch policy without overriding it",
@@ -426,6 +463,44 @@ describe("patch outcomes", () => {
       expect(result.request("command/exec")).toBeUndefined();
       expect(result.request("turn/start")).toBeUndefined();
       expect(result.source).toBe("original\n");
+    },
+  );
+
+  test.each([":workspace", "restricted"])(
+    "checks the active %s profile before applying a standard patch policy",
+    async (profile) => {
+      const custom = profile !== ":workspace";
+      const outcome = await sandboxPatch(
+        custom ? ["--scan", "scan-1"] : [],
+        undefined,
+        undefined,
+        undefined,
+        { SYNTHETIC_PATCH_PROFILE: profile },
+      );
+      expect(outcome.threads).toBe(1);
+      if (custom) {
+        expect(outcome.status).toBe(2);
+        expect(outcome.result.error.message).toContain(
+          "active permission profile",
+        );
+        expect(outcome.request("command/exec")).toBeUndefined();
+        expect(outcome.request("turn/start")).toBeUndefined();
+      } else expect(outcome.status).toBe(0);
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "stops a batch if a writable root cannot be inspected",
+    async () => {
+      const outcome = await sandboxPatch(["--scan", "scan-1"], undefined, {
+        type: "workspaceWrite",
+        writableRoots: ["app.ts/scratch"],
+      });
+      expect(outcome.threads).toBe(1);
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.filesChanged).toBe(0);
+      expect(outcome.result.error.message).toContain("ENOTDIR");
+      expect(outcome.request("turn/start")).toBeUndefined();
     },
   );
 
@@ -459,6 +534,8 @@ describe("patch outcomes", () => {
                   : { type: "readOnly" },
               ),
             },
+            undefined,
+            proxyInvocation,
           );
         },
       });
@@ -517,46 +594,28 @@ describe("patch outcomes", () => {
     },
   );
 
-  test.each(
-    process.platform === "win32"
-      ? ["codex"]
-      : ["codex", basename(process.execPath)],
-  )(
-    "a batch retains the executable and invocation name after removing the %s alias",
-    async (name) => {
-      await using fixture = await repositoryFixture();
-      const alias = fixture.path(name);
-      const windows = process.platform === "win32";
-      if (windows) await symlink(dirname(process.execPath), alias, "junction");
-      else await symlink(process.execPath, alias);
-      const executable = windows
-        ? join(alias, basename(process.execPath))
-        : alias;
-      const runner = nativeSkillRunner();
-      const log = fixture.path("../requests.jsonl");
-      let calls = 0;
-      await fixture.patch(["--scan", "scan-1"], {
-        ...patchBatch(fixture.directory),
-        onCodex: async (args, output, env) => {
-          const status = await runner([proxy, ...args], output, {
+  test("pins the bundled executable across changes to the configured path", async () => {
+    await using fixture = await repositoryFixture();
+    const runner = nativeSkillRunner();
+    const bundled = resolveCodexCommand({}).command;
+    const data = "/System/Volumes/Data" + bundled;
+    const selected =
+      process.platform === "darwin" && (await sameFile(data, bundled))
+        ? data
+        : bundled;
+    for (const command of [selected, process.execPath]) {
+      const outcome = await fixture.patch(["issue"], {
+        onCodex: (args, output, env) =>
+          runner(args, output, {
             ...env,
-            CODEX_CLI_PATH: executable,
-            SYNTHETIC_PROVIDER_LOG: log,
-          });
-          if (++calls === 1) await rm(alias);
-          return status;
-        },
+            CODEX_CLI_PATH: command,
+            // Stop after command selection without starting a worker.
+            CODEX_HOME: fixture.directory,
+          }),
       });
-      const entries = await readJsonLines(log);
-      expect(
-        entries.filter((entry) => entry.method === "turn/start"),
-      ).toHaveLength(2);
-      if (!windows)
-        expect(
-          entries.filter((entry) => entry.argv0 === executable),
-        ).toHaveLength(2);
-    },
-  );
+      expect(outcome.result.error.message).toContain("Keep CODEX_HOME");
+    }
+  });
 
   const diagnostic =
     "sandbox: unshare: Permission denied /synthetic/repository sk-proj-SYNTHETIC_SECRET";

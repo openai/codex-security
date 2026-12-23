@@ -23,6 +23,7 @@ import { createCliTest } from "./support/cli-run.js";
 import {
   nativeSkillArgs,
   nativeSkillEnvironment,
+  proxyInvocation,
 } from "./support/native-skill.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -125,6 +126,8 @@ async function patchSettings(
           { ...output!, stdout: receipt.stream },
           { command: process.execPath },
           env,
+          undefined,
+          proxyInvocation,
         );
         if (status === 0) {
           if (options.standalone) output!.stdout.write("Patch complete.");
@@ -447,6 +450,15 @@ test("inline patch keeps the selected ChatGPT endpoint for account authenticatio
     { auth: "chatgpt" },
   );
   expect(child.config.chatgpt_base_url).toBe(endpoint);
+});
+
+test("stored inline patches describe worker-only temporary storage", async () => {
+  const child = await patchSettings({}, { auth: "chatgpt" });
+  expect(child.prompt).toContain(
+    process.platform === "win32" ? "TEMP and TMP" : "TMPDIR",
+  );
+  expect(child.prompt).toContain("for that command only");
+  expect(child.prompt).toContain("even on failure");
 });
 
 test("inline patch takes scan defaults when the home enables fast Daybreak", async () => {

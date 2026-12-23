@@ -100,7 +100,6 @@ import {
   extname,
   isAbsolute,
   join,
-  matchesGlob,
   parse,
   relative,
   resolve,
@@ -553,6 +552,9 @@ import {
   abortable,
   DiffTarget,
   resolveRepositoryPath,
+  resolveTargetPath,
+  nullIfMissingFile,
+  pathAncestors,
   requireCleanSubmodules,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
@@ -2114,6 +2116,26 @@ interface SkillInvocation {
   patch?: Awaited<ReturnType<typeof pinPatchCommand>>;
 }
 
+function standardPatchDirectory(output?: SkillCommandOutput) {
+  const server = output?.appServer;
+  return server?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation &&
+    !server.patchRole
+    ? server.directory
+    : undefined;
+}
+
+function resolvePatchCommand(environment: NodeJS.ProcessEnv = process.env) {
+  try {
+    return resolveCodexCommand(environment);
+  } catch (cause) {
+    if (!(cause instanceof PluginBootstrapError)) throw cause;
+    throw new ConfigurationError(
+      "Standard patching requires the bundled Codex installation. Reinstall Codex Security with optional dependencies enabled.",
+      { cause },
+    );
+  }
+}
+
 // Later findings and verification reuse the first standard patch's executable.
 export function nativeSkillRunner(): CliDependencies["runCodex"] {
   const invocation: SkillInvocation = {};
@@ -2121,7 +2143,10 @@ export function nativeSkillRunner(): CliDependencies["runCodex"] {
     runCodexSkillCommand(
       args,
       output,
-      invocation.patch ?? resolveCodexCommand(environment),
+      invocation.patch ??
+        (standardPatchDirectory(output) === undefined
+          ? resolveCodexCommand(environment)
+          : resolvePatchCommand(environment)),
       environment,
       input,
       invocation,
@@ -2405,6 +2430,20 @@ async function patchToolPaths(selected: string) {
   return [path] as const;
 }
 
+// Resolve existing ancestors losslessly and use the same verified firmlink
+// spelling for the implicit working directory and all additional grants.
+async function patchRootPath(path: string): Promise<string> {
+  const paths = await patchToolPaths(path).catch(nullIfMissingFile);
+  if (paths) {
+    const [physical, alias] = paths;
+    return alias && alias.length < physical.length ? alias : physical;
+  }
+  const parent = dirname(path);
+  if (parent === path || (await lstat(path).catch(nullIfMissingFile)))
+    throw new ConfigurationError(`Cannot resolve patch write grant: ${path}`);
+  return join(await patchRootPath(parent), basename(path));
+}
+
 function checkPatchRoot(writable: string, installed: readonly string[]) {
   if (
     installed.some(
@@ -2420,18 +2459,19 @@ async function pinPatchCommand(command: CodexCommand, checkout: string) {
   // Check the selected file before reading adjacent npm metadata.
   const selected = await patchToolPaths(command.command);
   checkPatchRoot(checkout, selected);
+  const bundled = await patchToolPaths(resolvePatchCommand({}).command);
   const [launcher, native] = await codexExecutableReadPaths(selected[0]);
-  const alias = native === undefined && launcher !== command.command;
-  const executable = native ?? launcher;
-  const directory = dirname(executable);
-  const parent = dirname(directory);
-  // Current installations and legacy npm packages keep resources beside
-  // the binary directory. A standalone binary owns its containing directory.
-  const distribution =
-    existsSync(join(parent, "codex-package.json")) ||
-    (basename(directory) === "codex" && basename(dirname(parent)) === "vendor")
-      ? parent
-      : directory;
+  const executable = bundled[0];
+  const distribution = dirname(dirname(executable));
+  // An arbitrary launcher can reload worker-modified inputs on the next
+  // finding. Only run the native binary shipped with this installation.
+  if (
+    !bundled.includes(native ?? launcher) ||
+    !existsSync(join(distribution, "codex-package.json"))
+  )
+    throw new ConfigurationError(
+      "Standard patching requires the bundled Codex installation. Unset CODEX_CLI_PATH and reinstall Codex Security with optional dependencies enabled if necessary.",
+    );
   // A script can load mutable dependencies even when its path is pinned.
   // Only launch native binaries, including when npm metadata was present.
   const file = await open(executable, "r");
@@ -2446,15 +2486,9 @@ async function pinPatchCommand(command: CodexCommand, checkout: string) {
         : magic === "7f454c46"; // ELF
   if (!supported)
     throw new ConfigurationError(
-      "Standard patching requires a native Codex executable. Set CODEX_CLI_PATH to that executable or use the bundled Codex installation.",
+      "The bundled Codex executable is not a native binary. Reinstall Codex Security with optional dependencies enabled.",
     );
-  return {
-    ...command,
-    command: executable,
-    argv0: alias ? command.command : command.argv0,
-    launcher,
-    distribution,
-  };
+  return { command: executable, launcher, distribution };
 }
 
 // Keep the CLI, plugin, runtime and both npm entrypoints out of the checkout
@@ -2469,82 +2503,75 @@ async function patchInstallCheck(
     await bundledPluginRoot(),
     process.execPath,
     command.launcher,
+    command.command,
     command.distribution,
   ];
   const installed = (await Promise.all(paths.map(patchToolPaths))).flat();
   checkPatchRoot(checkout, installed);
-  return async (
-    policy: JsonObject,
-    config: JsonObject,
-    environment: NodeJS.ProcessEnv,
-  ) => {
+  return async (policy: JsonObject) => {
     if (policy["type"] !== "workspaceWrite")
       throw new SandboxUnavailableError(
         "Standard patching requires a workspace-write sandbox. Check the Codex sandbox settings and retry.",
       );
+    const windows = process.platform === "win32";
     const writableRoots = new Set<string>();
-    async function check(root: string, grant = true) {
-      const path = await canonicalConfigPath(resolve(directory, root));
-      checkPatchRoot(path, installed);
-      if (grant) writableRoots.add(path);
-    }
-    const strings = z.array(z.string());
-    for (const root of strings.parse(policy["writableRoots"] ?? []))
-      await check(root);
-    if (policy["excludeTmpdirEnvVar"] !== true) {
-      // Shell commands can override the app-server's environment. Linux
-      // resolves relative temporary grants against each command's workdir.
-      const shell = asRecord(config["shell_environment_policy"]);
-      const overrides = asRecord(shell?.["set"]) ?? {};
-      const exclude = strings.parse(shell?.["exclude"] ?? []);
-      const include = strings.parse(shell?.["include_only"] ?? []);
-      const windows = process.platform === "win32";
-      const keys = windows ? /^(?:TMPDIR|TEMP|TMP)$/iu : /^TMPDIR$/u;
-      for (const settings of [environment, overrides])
-        for (const [key, value] of Object.entries(settings)) {
-          if (!keys.test(key) || typeof value !== "string" || !value) continue;
-          const name = key.toUpperCase();
-          // The Windows sandbox uses fully qualified TEMP and TMP paths.
-          // Node also calls a root-relative path like \temp absolute.
-          const temp = !windows || (name !== "TMPDIR" && isAbsolute(value));
-          if (!temp && settings === overrides) continue;
-          if (!windows && !isAbsolute(value))
-            throw new ConfigurationError(
-              "Standard patching requires an absolute TMPDIR when temporary writes are enabled.",
-            );
-          // Check both sources, but never promote a filtered or shadowed
-          // variable to a write grant. Codex matches names with * and ?.
-          const matches = (pattern: string) =>
-            /^[a-zA-Z*?]+$/.test(pattern) &&
-            matchesGlob(name, pattern.toUpperCase());
-          const sameKey = (candidate: string) =>
-            windows ? candidate.toUpperCase() === name : candidate === name;
-          const active =
-            settings === overrides ||
-            (shell?.["inherit"] !== "none" &&
-              !Object.keys(overrides).some(sameKey) &&
-              !exclude.some(matches));
-          // Case variants can assign conflicting Windows values.
-          const usable =
-            !windows ||
-            (temp &&
-              parse(value).root.length > 1 &&
-              Object.keys(settings).filter(sameKey).length === 1);
-          await check(
-            value,
-            usable && active && (!include.length || include.some(matches)),
+    async function grantPath(root: string) {
+      const requested = resolveTargetPath(root, directory);
+      const path = await patchRootPath(await resolveParentTraversal(requested));
+      // Case, Windows short names and firmlinks can change the spelling
+      // without redirecting the grant. Inspect the uncollapsed path for links.
+      if (requested !== path) {
+        for (const part of pathAncestors(requested)) {
+          if (!(await lstat(part).catch(nullIfMissingFile))?.isSymbolicLink())
+            continue;
+          if (
+            process.platform === "darwin" &&
+            /^\/(?:tmp|var|etc)$/iu.test(part) &&
+            (await realToolPath(part)) === "/private" + part.toLowerCase()
+          )
+            continue;
+          throw new ConfigurationError(
+            "Standard patching requires direct writable paths. Use a directory without symlinks for temporary and workspace write grants.",
           );
         }
+      }
+      return path;
     }
-    if (process.platform !== "win32" && policy["excludeSlashTmp"] !== true)
-      await check("/tmp");
-    // Codex can load temporary paths from CODEX_HOME/.env after launch.
-    // Grant only the paths we checked, for both preflight and the turn.
+    for (const root of z.array(z.string()).parse(policy["writableRoots"] ?? []))
+      writableRoots.add(await grantPath(root));
+    const slashTmp =
+      !windows && policy["excludeSlashTmp"] !== true
+        ? await grantPath("/tmp")
+        : undefined;
+    let useSlashTmp = slashTmp !== undefined;
+    // A worker can replace a nested grant through its writable parent.
+    // Dropping the child instead could remove its metadata protections.
+    const roots = [directory, ...writableRoots];
+    if (slashTmp) roots.push(slashTmp);
+    for (const parent of roots)
+      for (const child of roots) {
+        const nested = relativeWithin(parent, child);
+        if (!nested) continue;
+        const first = nested.split(sep, 1)[0]!.toLowerCase();
+        if (
+          parent === directory ||
+          writableRoots.has(parent) ||
+          [".git", ".agents", ".aws", ".codex"].includes(first)
+        )
+          throw new ConfigurationError(
+            "Standard patching requires separate writable roots. Remove overlapping sandbox_workspace_write.writable_roots or disable shared temporary writes with sandbox_workspace_write.exclude_slash_tmp.",
+          );
+        useSlashTmp = false;
+      }
+    for (const root of writableRoots) checkPatchRoot(root, installed);
+    if (slashTmp && useSlashTmp) checkPatchRoot(slashTmp, installed);
+    // Keep /tmp implicit. Promoting environment paths to workspace roots
+    // changes Codex's metadata protections and can violate managed policies.
     return {
       ...policy,
       writableRoots: [...writableRoots],
       excludeTmpdirEnvVar: true,
-      excludeSlashTmp: true,
+      excludeSlashTmp: !useSlashTmp,
     };
   };
 }
@@ -2568,15 +2595,12 @@ async function runCodexSkillProcess(
     let checkPatchInstall:
       Awaited<ReturnType<typeof patchInstallCheck>> | undefined;
     let patchWorktrees: string[] | undefined;
-    if (
-      output?.appServer?.threadSource ===
-        CODEX_SECURITY_THREAD_SOURCES.remediation &&
-      !output.appServer.patchRole
-    ) {
-      const directory = await realpath(output.appServer.directory);
+    const patchDirectory = standardPatchDirectory(output);
+    if (patchDirectory !== undefined) {
+      const directory = await patchRootPath(patchDirectory);
       patchWorktrees = await enclosingGitWorktreeRoots(
         directory,
-        output.signal,
+        output?.signal,
       );
       const checkout = patchWorktrees.at(-1) ?? directory;
       if (!invocation.patch) {
@@ -2739,6 +2763,8 @@ async function runCodexSkillProcess(
                 directory,
                 ambientConfig,
                 signal,
+                patchDirectory !== undefined &&
+                  !output.appServer.externalSandbox,
               )),
             ];
           } catch (error) {
@@ -2995,7 +3021,6 @@ async function runCodexSkillProcess(
         executablePathForSpawn(command.command),
         [...args],
         {
-          argv0: command.argv0,
           env: environment,
           cwd: output?.appServer?.linkedEvidence
             ? NEUTRAL_CODEX_CWD
@@ -3082,10 +3107,7 @@ async function runCodexSkillProcess(
                       ...output.appServer,
                       apiKey,
                       checkPatchAccount,
-                      checkPatchInstall:
-                        checkPatchInstall &&
-                        ((policy, config) =>
-                          checkPatchInstall(policy, config, environment)),
+                      checkPatchInstall,
                       modelProvider,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
@@ -3282,6 +3304,7 @@ async function skillStartupConfigOverrides(
   directory: string,
   ambientConfig: JsonObject,
   signal: AbortSignal,
+  standardPatch: boolean,
 ): Promise<string[]> {
   const ambientFeatures = isJsonObject(ambientConfig["features"])
     ? ambientConfig["features"]
@@ -3293,6 +3316,15 @@ async function skillStartupConfigOverrides(
       ambientFeatures[key],
     ]),
   ];
+  // Carry a user's /tmp restriction across the credential-home switch,
+  // without promoting ambient directories to new workspace write grants.
+  if (
+    standardPatch &&
+    asRecord(ambientConfig["sandbox_workspace_write"])?.[
+      "exclude_slash_tmp"
+    ] === true
+  )
+    settings.push(["sandbox_workspace_write.exclude_slash_tmp", true]);
   // App-server has no private profile-file option. Keep inherited exporter
   // credentials in their native home rather than exposing them in arguments or
   // temporarily changing shared settings while other scans are running.
@@ -3330,7 +3362,6 @@ async function skillStartupConfigOverrides(
     response = await withCodexPreflightLock(preflightEnvironment, signal, () =>
       native.readDeepScanRuntimeConfigWithOrigins({
         codexPath: command.command,
-        argv0: command.argv0,
         appServerArgs: args,
         cwd: directory,
         configOverrides: [],
@@ -13727,6 +13758,10 @@ async function runSkill(
     (metadata) => metadata.version,
     () => undefined,
   );
+  const scratch =
+    process.platform === "win32"
+      ? "create a uniquely named directory in the workspace and set TEMP and TMP to its absolute path"
+      : 'create a unique workspace directory with mktemp -d "$PWD/.patch-XXXXXXXX" and set TMPDIR to its absolute path';
   const preparedPrompt =
     patchRole ??
     (await prepareFindingPrompt(
@@ -13753,6 +13788,13 @@ async function runSkill(
           ].join("\n");
         }
         return [
+          ...(patch &&
+          !options.externalSandbox &&
+          options.verificationMode !== "static"
+            ? [
+                `If an authorized validation command needs writable temporary storage, ${scratch} for that command only. Remove only that temporary directory afterward, even on failure. Keep temporary files out of the patch.`,
+              ]
+            : []),
           validate
             ? await standaloneValidationPrompt(
                 plugin,
@@ -14004,10 +14046,7 @@ export async function readSkillCommandOutput(
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
-    readonly checkPatchInstall?: (
-      policy: JsonObject,
-      config: JsonObject,
-    ) => Promise<JsonObject>;
+    readonly checkPatchInstall?: (policy: JsonObject) => Promise<JsonObject>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
@@ -14402,14 +14441,29 @@ export async function readSkillCommandOutput(
             }
             if (!externalSandbox && appServer.checkPatchInstall) {
               try {
-                turnSandbox = await appServer.checkPatchInstall(
-                  sandboxPolicy,
-                  config,
-                );
+                // A legacy policy can discard a named profile's read-only
+                // exceptions when applied to command/exec or turn/start.
+                const profile = result.activePermissionProfile;
+                if (
+                  sandboxPolicy["type"] === "workspaceWrite" &&
+                  profile &&
+                  profile.id !== ":workspace"
+                )
+                  throw new ConfigurationError(
+                    "Standard patching cannot preserve this active permission profile. The patch requires Codex's built-in workspace-write policy.",
+                  );
+                turnSandbox = await appServer.checkPatchInstall(sandboxPolicy);
               } catch (error) {
                 sandboxUnavailable = error instanceof SandboxUnavailableError;
-                if (error instanceof ConfigurationError)
-                  callbackFailure = { cause: error };
+                if (!sandboxUnavailable)
+                  callbackFailure = {
+                    cause:
+                      error instanceof ConfigurationError
+                        ? error
+                        : new ConfigurationError(errorMessage(error), {
+                            cause: error,
+                          }),
+                  };
                 fail(errorMessage(error));
                 continue;
               }

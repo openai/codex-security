@@ -6,6 +6,7 @@ import {
 import { jsonLines, readJsonLines, writeJson } from "./support/json.js";
 import { paginated } from "./support/linear-pagination.js";
 import { completedMessage } from "./support/usage-rollout.js";
+import { proxyInvocation } from "./support/native-skill.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -1794,6 +1795,8 @@ process.stdout.write(JSON.stringify({
         SYNTHETIC_PROVIDER_LOG: path,
         SYNTHETIC_TURN_EVENTS: JSON.stringify(events),
       },
+      undefined,
+      proxyInvocation,
     );
     return {
       status,

@@ -16,7 +16,6 @@ const record = (value) =>
 const configPath = join(process.env.CODEX_HOME, "config.toml");
 record({
   args: process.argv.slice(2),
-  argv0: process.argv0,
   home: process.env.CODEX_HOME,
   searchPath: process.env.PATH,
   credentialNames: Object.keys(process.env).filter((name) =>
@@ -116,6 +115,9 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
         id: request.id,
         result: {
           thread: { id: "synthetic-thread" },
+          activePermissionProfile: process.env.SYNTHETIC_PATCH_PROFILE
+            ? { id: process.env.SYNTHETIC_PATCH_PROFILE }
+            : null,
           sandbox: process.env.SYNTHETIC_PATCH_POLICY
             ? JSON.parse(process.env.SYNTHETIC_PATCH_POLICY)
             : request.params.sandbox === "read-only"

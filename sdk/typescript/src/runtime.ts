@@ -181,7 +181,6 @@ export interface PluginInstall {
 
 export interface CodexCommand {
   command: string;
-  argv0?: string;
   args?: readonly string[];
 }
 
@@ -3317,7 +3316,6 @@ export async function runCodexCommand(
     executablePathForSpawn(executable),
     [...(command.args ?? []), ...commandArgs],
     {
-      argv0: command.argv0,
       cwd,
       env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake

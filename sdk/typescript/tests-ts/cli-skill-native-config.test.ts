@@ -319,6 +319,36 @@ test("stored patch and verification inherit the selected profile without moving 
   );
 });
 
+test("stored patches keep the user’s /tmp restriction without copying write grants", async () => {
+  await using temp = await scopedTemporaryDirectory("stored-sandbox-");
+  const { repository, environment, ambientHome } = await storedApiKey(
+    temp.path,
+  );
+  const scratch = join(repository, "scratch");
+  const extra = join(temp.path, "extra");
+  await mkdir(scratch);
+  await mkdir(extra);
+  await writeCodexConfig(join(ambientHome, "config.toml"), {
+    sandbox_workspace_write: {
+      exclude_slash_tmp: true,
+      writable_roots: [extra],
+    },
+  });
+  const { inspection } = await runNativeSkill(
+    "patch",
+    repository,
+    { ...environment, TMPDIR: scratch, TEMP: scratch, TMP: scratch },
+    {},
+    { useConfiguredSandbox: true },
+  );
+  expect(inspection.config.sandbox_workspace_write.exclude_slash_tmp).toBe(
+    true,
+  );
+  expect(
+    inspection.config.sandbox_workspace_write.writable_roots ?? [],
+  ).not.toContain(extra);
+});
+
 test("patch preserves native project and explicit Daybreak precedence with a stored API key", async () => {
   await using temp = await scopedTemporaryDirectory("stored-config-");
   const { ambientHome, repository, run } = await storedApiKey(temp.path);

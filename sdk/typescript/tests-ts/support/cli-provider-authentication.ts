@@ -11,6 +11,7 @@ import {
 } from "../../src/cli.js";
 import type { JsonObject } from "../../src/index.js";
 import { dependencies as cliDependencies } from "../cli-fixtures.js";
+import { proxyInvocation } from "./native-skill.js";
 import { createCliTest } from "./cli-run.js";
 import { readJsonLines } from "./json.js";
 
@@ -95,6 +96,7 @@ export async function runProviderSkill(
           { command: process.execPath },
           environment,
           input,
+          proxyInvocation,
         );
         expect(output?.codexOverrides).toEqual(originalOverrides);
         return result;
