@@ -12,12 +12,9 @@ import {
   boundTraceResponse,
   traceResponse,
 } from "../src/dependency-trace/response.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
-import {
-  trace,
-  traceDirectories,
-  writeSources,
-} from "./support/dependency-trace.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import { trace, writeSources } from "./support/dependency-trace.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const basic = (pattern: string, id = "model.arbitrary.operation") => ({
   id,
@@ -38,7 +35,7 @@ const input = (files: string[], rules?: Record<string, unknown>[]) =>
   });
 const native = { skip: !(await available("opengrep")) && "opengrep required" };
 async function setup(t: TestContext, files: Record<string, string>) {
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-custom-rules-");
   await writeSources(root, files);
   const provider = localProvider(root);
@@ -377,7 +374,7 @@ test(
 
 test("only supplied rules invoke OpenGrep and failed attempts retain their diagnostics", async (t) => {
   if (process.platform === "win32") return t.skip("POSIX executable fixture");
-  const tools = await traceDirectories(t).create("trusted-rule-tool-");
+  const tools = await testDirectories(t).create("trusted-rule-tool-");
   const marker = join(tools, "invocations.jsonl");
   const executable = join(tools, "opengrep");
   await writeFile(

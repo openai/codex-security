@@ -22,7 +22,7 @@ import { installedPlugin as pluginRoot } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { scanId } from "./scan-draft-fixture.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 
 const { effectiveWriterSettings, writerSettings } = await importSource(
   "src/deep-scan/worker-writer.ts",

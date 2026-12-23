@@ -20,6 +20,7 @@ import {
   writeWorkerCheckpoint,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { captureSavedResults } from "./support/saved-results.ts";
 import { finding, apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
 import {
@@ -125,10 +126,9 @@ for (const withParent of [true, false])
             join(worker.artifactDir, "checkpoints", checkpoint),
             bytes,
           );
-          await writeFile(
-            join(worker.artifactDir, "checkpoint-head.json"),
-            JSON.stringify({ checkpoint }),
-          );
+          await writeJson(join(worker.artifactDir, "checkpoint-head.json"), {
+            checkpoint,
+          });
           extra = join(
             worker.artifactDir,
             "checkpoints",
@@ -155,14 +155,10 @@ for (const withParent of [true, false])
           }
         : undefined;
       if (manifest) {
-        await writeFile(
-          join(scanDir, "scan-manifest.json"),
-          JSON.stringify(manifest),
-        );
-        await writeFile(
-          join(scanDir, "findings.json"),
-          JSON.stringify({ findings: [finding("parent", "fixture.py")] }),
-        );
+        await writeJson(join(scanDir, "scan-manifest.json"), manifest);
+        await writeJson(join(scanDir, "findings.json"), {
+          findings: [finding("parent", "fixture.py")],
+        });
       }
       const plan = captureWorkers(db, scan, binding, manifest);
       const labels = withParent
@@ -219,14 +215,11 @@ for (const withParent of [true, false])
       if (withParent) return;
       await unlink(extra);
       const late = await createWorkerFixture(run, "late", "discovery");
-      await writeFile(
-        late.resultPath,
-        JSON.stringify({
-          scanId,
-          findings: [finding("late", "fixture.py")],
-          reviewState: { surfaces: [], deferred: [] },
-        }),
-      );
+      await writeJson(late.resultPath, {
+        scanId,
+        findings: [finding("late", "fixture.py")],
+        reviewState: { surfaces: [], deferred: [] },
+      });
       insertRetainedWorker(db, late, "canceled");
       const before = db
         .prepare("SELECT id FROM finding_occurrences WHERE scan_id=?")
@@ -397,9 +390,7 @@ for (const payload of [true, false]) {
       );
       const { scan } = await command("preserve-scan-results", args);
       assert.ok(scan.sealManifestDigest);
-      const manifest = JSON.parse(
-        await readFile(join(deepScan.scanDir, "scan-manifest.json"), "utf8"),
-      );
+      const manifest = await readJson(deepScan.scanDir, "scan-manifest.json");
       // The independent task and automatic scan-stopped task remain open.
       assert.equal(manifest.scan.review.deferredCount, 2);
     },

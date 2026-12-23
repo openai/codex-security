@@ -3,11 +3,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, linkSync, mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { stringifyJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 
 const { readScanRecipe, renameScan, setScanCostLimit } = (await importSource(
@@ -16,8 +16,7 @@ const { readScanRecipe, renameScan, setScanCostLimit } = (await importSource(
 const native = (await importSource(
   "src/workbench/completion-lock.ts",
 )) as typeof import("../src/workbench/completion-lock.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const id = "abcdef01-0001-4000-8000-000000000001";
 const parent = "abcdef01-0002-4000-8000-000000000002";
 
