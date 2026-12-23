@@ -4198,7 +4198,9 @@ Use a single push URL for `origin`. GitHub lookup and draft creation both
 use its host and repository. The GitHub API host, including any custom HTTPS
 port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
 host-qualified `GH_REPO`. If you set `GH_HOST`, it must match the push host
-and HTTPS port even if `GH_REPO` also specifies a host.
+and HTTPS port even if `GH_REPO` also specifies a host. Use `github.com` as
+the API host for GitHub's `ssh.github.com` SSH endpoint. Push hosts starting
+with `www.` are rejected because `gh` removes that prefix.
 
 For GitHub Enterprise Server, if `GH_ENTERPRISE_TOKEN` or
 `GITHUB_ENTERPRISE_TOKEN` is set, explicitly select the host with `GH_HOST`
@@ -4266,7 +4268,10 @@ After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
 the same repository if a receipt was saved. It reuses the commit and rejects
 changed branches. New commits save a digest of the checkout and publication
 settings in the local branch configuration. Restore those settings before
-retrying. Older commits without a digest use the current settings.
+retrying. If a GitHub receipt was saved without `GH_HOST`, you can add
+`GH_HOST` with the original push host and HTTPS port to confirm the destination.
+Leave `GH_REPO` and all other publication settings unchanged. Older commits
+without a digest use the current settings.
 
 ### Patch Linear issues
 
