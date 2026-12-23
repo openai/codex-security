@@ -149,7 +149,7 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   const f = await createWorkbenchFixture(t);
   const { pause, start, owner, db } = await launch(f);
   const { scanId } = owner;
-  const check = async (paused: boolean) => {
+  const check = async (paused: boolean, deadline?: string) => {
     const { scan } = await f.command("get-scan", { scanId });
     const {
       scans: [summary],
@@ -165,10 +165,24 @@ test("progress and history show a quota pause until explicit resume", async (t) 
       assert.equal(p.pauseReason, paused ? "usage_limit" : undefined);
       assert.equal(p.resumeGeneration, paused ? 2 : undefined);
       assert.equal(p.resumeAvailable, paused ? true : undefined);
+      assert.equal(p.discoveryDeadlineAt, deadline);
     }
   };
   await pause();
+  db.exec("UPDATE deep_scan_runs SET created_at=x'00'");
   await check(true);
+  db.exec("UPDATE deep_scan_runs SET created_at='unknown'");
+  await check(true);
+  db.exec(
+    "UPDATE deep_scan_runs SET created_at='2000-01-02T01:00:00Z', max_time_hours=97",
+  );
+  await check(true);
+  // An offset start and a fractional millisecond cutoff exercise UTC
+  // conversion and the first millisecond when discovery can no longer start.
+  db.exec(
+    "UPDATE deep_scan_runs SET created_at='2000-01-02T01:00:00.123+01:00', max_time_hours=0.5000001",
+  );
+  await check(true, "2000-01-02T00:30:00.124Z");
   const replies = await Promise.all([start(2), start(2)]);
   assert.equal(
     replies.filter((r) => r.coordinatorDisposition === "adopted").length,

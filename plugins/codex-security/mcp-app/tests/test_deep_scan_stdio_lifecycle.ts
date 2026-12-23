@@ -761,10 +761,18 @@ lifecycle(
     );
     const pause = await first.success(startTool, target);
     const resume = { scanId, resumeGeneration: pause.resumeGeneration };
-    assert.match(pause.instructions, /usage limit.*deadline keeps running/s);
+    assert.match(pause.instructions, /usage limit.*continue discovery/s);
+    const context = await first.checkDiscoveryContext({ scanId }, "running");
+    assert.equal(
+      context.structuredContent.scan.progress.discoveryDeadlineAt,
+      pause.discoveryDeadlineAt,
+    );
+    assert.ok(pause.instructions.includes(pause.discoveryDeadlineAt));
+    assert.ok(context.content[0].text.includes(pause.discoveryDeadlineAt));
     assert.equal(pause.status, "interrupted");
     assert.equal(pause.resumeAvailable, true);
-    assert.equal((await fixture.deep(scanId)).completionSequence, 1);
+    const saved = await fixture.deep(scanId);
+    assert.equal(saved.completionSequence, 1);
     assert.equal((await fixture.scan(scanId)).reportAvailable, false);
     const writes = (await fixture.helpers()).filter(
       (c) => c.command === "fail-deep-scan",
@@ -776,6 +784,20 @@ lifecycle(
     const next = await fixture.connect();
     const other = await fixture.connect();
     assert.deepEqual(await next.success(startTool, { scanId }, later), pause);
+    const setStart = (createdAt: string) =>
+      fixture.query(
+        "UPDATE deep_scan_runs SET created_at=? WHERE scan_id=?",
+        createdAt,
+        scanId,
+      );
+    setStart("2000-01-01T00:00:00Z");
+    const expired = await next.success(startTool, { scanId }, later);
+    assert.match(
+      expired.instructions,
+      /expired.*cannot start new discovery.*tokens/s,
+    );
+    assert.ok(expired.instructions.includes(expired.discoveryDeadlineAt));
+    setStart(saved.createdAt);
     assert.equal((await fixture.starts()).length, 2);
     const progress = await next.call(
       "update_codex_security_scan_progress",
@@ -1241,8 +1263,10 @@ async function createFixture(t: TestContext) {
     );
     assert.match(record.signal, /^SIG(?:INT|TERM)$/);
   }
-  function query(sql: string, id: string) {
-    return withDatabase(stateDir, (db) => ({ ...db.prepare(sql).get(id) }));
+  function query(sql: string, ...values: string[]) {
+    return withDatabase(stateDir, (db) => ({
+      ...db.prepare(sql).get(...values),
+    }));
   }
   return {
     env,

@@ -1,3 +1,5 @@
+import { discoveryDeadlineAt } from "../deep-scan/deadline.ts";
+
 // Only plugin-owned scans can keep their parent running during a quota pause.
 // The SDK owns completion and failure for launches with a saved CLI recipe.
 export const pluginRunning = `scans.mode='deep' AND scans.status='running' AND scans.canceled_at IS NULL
@@ -12,12 +14,19 @@ export const pausedGeneration = `CASE WHEN run.status='interrupted' AND run.phas
   AND ${pluginRunning} AND json_type(scans.source_scopes_json,'$.quotaPausedAt')='text'
   AND ${hasSnapshot} THEN run.coordinator_generation END`;
 
-export function pausedProgress(generation: unknown) {
-  return generation
-    ? {
-        resumeAvailable: true,
-        pauseReason: "usage_limit",
-        resumeGeneration: Number(generation),
-      }
-    : {};
+export const pauseDetails = `CASE WHEN ${pausedGeneration} THEN
+  CASE WHEN typeof(run.created_at)='text' AND run.max_time_hours>0 AND run.max_time_hours<=96
+    THEN json_array(run.coordinator_generation,run.created_at,run.max_time_hours)
+    ELSE json_array(run.coordinator_generation) END END`;
+
+export function pausedProgress(details: unknown) {
+  if (!details) return {};
+  const [generation, start, hours] = JSON.parse(String(details));
+  const deadline = discoveryDeadlineAt(start, hours);
+  return {
+    resumeAvailable: true,
+    pauseReason: "usage_limit",
+    resumeGeneration: generation,
+    ...(deadline && { discoveryDeadlineAt: deadline }),
+  };
 }

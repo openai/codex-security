@@ -44,6 +44,7 @@ import {
   DeepScanCoordinatorRegistry,
   DeepScanCoordinator,
 } from "./src/deep-scan/registry.js";
+import { discoveryDeadlineAt } from "./src/deep-scan/deadline.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
 import type { DeepScanParentTurn } from "./src/deep-scan/permission-profile-preflight.js";
 import {
@@ -1431,9 +1432,16 @@ export function createCodexSecurityServer(): McpServer {
           : "Loaded Codex Security scan context.";
       const progress = asRecord(scan?.progress);
       const running = !occurrenceId && progress?.status === "running";
-      if (running && progress.independentReviews)
+      const paused = running && progress.resumeAvailable === true;
+      if (paused)
+        guidance = pausedScanGuidance(
+          scanId,
+          progress.resumeGeneration,
+          progress.discoveryDeadlineAt,
+        );
+      else if (running && progress.independentReviews)
         guidance = deepScanWaitGuidance;
-      if (running && scan?.includeDependencies === true) {
+      if (running && !paused && scan?.includeDependencies === true) {
         scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
       }
@@ -1987,6 +1995,20 @@ const deepScanWaitGuidance =
   "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
   "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
   "Never rejoin after cancellation, refusal or a terminal error.";
+
+function pausedScanGuidance(
+  scanId: string,
+  generation: unknown,
+  deadline: unknown,
+) {
+  const recovery =
+    typeof deadline !== "string"
+      ? "The discovery deadline is unavailable. It is unclear whether time remains for new discovery."
+      : Date.now() >= Date.parse(deadline)
+        ? `The discovery deadline expired at ${deadline} (UTC). Resume cannot start new discovery.`
+        : `Until the deadline at ${deadline} (UTC), resume can continue discovery and reuse accepted reviews.`;
+  return `Deep Scan ${scanId} paused at a usage limit. ${recovery} After expiry, comparing and reporting saved evidence may still use tokens. Tell the user the scan ID, deadline and what resuming can do, then end this turn. After the allowance resets, call start_codex_security_deep_scan in the owning thread with this scanId, resumeGeneration ${generation} and any original handoffClaimToken.`;
+}
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
   "For each, page through its catalog to find advisories relevant to those calls. Each catalog row gives the line of the full advisory in the package's evidence file. " +
@@ -2255,8 +2277,11 @@ function deepScanTerminalResult(
   if (run.status === "canceled" || run.resumeAvailable) {
     if (run.status === "canceled" && run.error?.trim())
       return toolErrorResult(deepScanFailureMessage(run));
+    const deadline = run.resumeAvailable
+      ? discoveryDeadlineAt(run.createdAt, run.config.maxTimeHours)
+      : undefined;
     const instructions = run.resumeAvailable
-      ? `${run.error} Deep Scan ${run.scanId} paused. Tell the user the scan ID and that the discovery deadline keeps running, then end this turn. After the allowance resets, call start_codex_security_deep_scan with this scanId, resumeGeneration ${run.coordinatorGeneration} and any original handoffClaimToken. Resume reuses accepted reviews. After the deadline it reports the available evidence without launching more discovery workers.`
+      ? `${run.error} ${pausedScanGuidance(run.scanId, run.coordinatorGeneration, deadline)}`
       : `Deep Scan ${run.scanId} was canceled. Saved findings and pending candidates remain available in the scan's retained results. Do not start additional scan work or claim complete coverage.`;
     return scanActionResult(
       {
@@ -2266,6 +2291,7 @@ function deepScanTerminalResult(
         ...(run.resumeAvailable && {
           resumeAvailable: true,
           resumeGeneration: run.coordinatorGeneration,
+          ...(deadline && { discoveryDeadlineAt: deadline }),
         }),
         instructions,
       },

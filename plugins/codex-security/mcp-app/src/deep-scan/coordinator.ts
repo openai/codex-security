@@ -55,12 +55,12 @@ import type {
   PersistedDeepScanWorker,
 } from "./types.js";
 import { replaceableFailureKinds } from "./types.js";
+import { discoveryCutoff } from "./deadline.js";
 
 const RETRY_DELAYS_MS = [60_000, 180_000, 540_000] as const;
 // Native Codex user-message limit, also used in sdk/typescript/src/codex-prompt.ts.
 const MAX_CODEX_INPUT_CHARACTERS = 1 << 20;
 const COORDINATOR_HEARTBEAT_INTERVAL_MS = 5_000;
-const DEFAULT_DISCOVERY_TIMEOUT_HOURS = 96;
 const NO_REVIEW_BEFORE_DEADLINE =
   "The configured discovery time limit elapsed before any source review completed.";
 
@@ -598,13 +598,12 @@ export class DeepScanCoordinator {
         ? now
         : Date.parse(this.state.createdAt);
     const startedAt = Number.isFinite(createdAt) ? createdAt : now;
-    const discoveryTimeoutMs =
-      this.options.discoveryTimeoutMs ??
-      (this.state.config.maxTimeHours ?? DEFAULT_DISCOVERY_TIMEOUT_HOURS) *
-        60 *
-        60 *
-        1_000;
-    const remainingMs = startedAt + discoveryTimeoutMs - now;
+    const remainingMs =
+      discoveryCutoff(
+        startedAt,
+        this.state.config.maxTimeHours,
+        this.options.discoveryTimeoutMs,
+      ) - now;
     if (remainingMs <= 0) {
       this.stopDiscoveryAtDeadline();
       return;
