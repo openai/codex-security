@@ -414,6 +414,17 @@ test("explicit completion retries pending assessments and preserves terminal res
     ["EXPLOITABLE", "UNCERTAIN"],
   );
   assert.deepEqual((await readCompletedValidation(scan))?.items, items);
+  // A terminal cache has no retry list left to check against the scan.
+  const terminalCache = await readJson(path);
+  await writeJson(path, { ...terminalCache, sealManifestDigest: "other-seal" });
+  assert.equal((await readCompletedValidation(scan))?.status, "failed");
+  assert.equal(
+    (await validateCompletedScan(scan, resolveProvider))?.status,
+    "failed",
+  );
+  assert.deepEqual(calls, [...ids, ids[1]]);
+  assert.equal(terminalCache.sealManifestDigest, scan.sealManifestDigest);
+  await writeJson(path, terminalCache);
   assert.equal(cached?.findings, 2);
   assert.doesNotMatch(validationCompletionText(cached), /Fabricated/);
   assert.match(

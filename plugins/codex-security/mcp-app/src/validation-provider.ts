@@ -131,6 +131,7 @@ export async function bindValidationProviderConfiguration(
 const savedValidation = z.object({
   schemaVersion: z.number().optional(),
   attemptId: z.string().optional(),
+  sealManifestDigest: z.string().optional(),
   configuration: z.unknown(),
   repositoryPath: z.string(),
   records: z.object({ items: z.array(z.unknown()) }),
@@ -144,6 +145,7 @@ async function readSavedValidation(
   path: string,
   configuration: ValidationProviderConfiguration,
   repositoryPath: string,
+  sealManifestDigest: unknown,
 ): Promise<SavedValidation | undefined> {
   let saved: unknown;
   try {
@@ -162,6 +164,11 @@ async function readSavedValidation(
       "Saved validation does not match this scan's provider configuration.",
     );
   }
+  if (
+    saved.sealManifestDigest !== undefined &&
+    saved.sealManifestDigest !== sealManifestDigest
+  )
+    throw new Error("Saved validation does not match the recorded scan seal.");
   // Legacy terminal conclusions and mixed retry lists may both attribute an
   // issue-wide verdict to one finding. Re-evaluate the whole batch from the
   // separate submission receipts only when completion is explicitly requested.
@@ -219,7 +226,12 @@ async function completedScanValidation(
     const recordsPath = join(scanDir, "validation.json");
     const cachePath = `${configurationPath(scanId)}.result`;
     const readSaved = () =>
-      readSavedValidation(cachePath, configuration, repositoryPath);
+      readSavedValidation(
+        cachePath,
+        configuration,
+        repositoryPath,
+        sealManifestDigest,
+      );
     if (!resolveProvider) {
       const saved = await readSaved();
       if (!saved) return;
@@ -339,6 +351,7 @@ async function completedScanValidation(
           saved = {
             schemaVersion: continuumAssessmentVersion,
             attemptId: randomUUID(),
+            sealManifestDigest,
             configuration,
             repositoryPath,
             records,
