@@ -939,7 +939,11 @@ async function runCampaign(
                 checkout,
                 knowledge?.snapshot,
               ),
-              onScanRegistrationStart: claimAttempt,
+              onScanRegistrationStart: (paths) => {
+                claimAttempt();
+                if (task.scope !== undefined && paths?.length === 1)
+                  details.resolvedScope = paths[0];
+              },
               onScanRegistered: claimAttempt,
               telemetryContext: { operationId },
               ...limits,
@@ -965,8 +969,7 @@ async function runCampaign(
           details.targetId = result.manifest.scan.target.targetId;
           details.snapshotDigest = result.manifest.scan.target.snapshotDigest;
           if (task.scope !== undefined)
-            details.resolvedScope ??=
-              result.manifest.scan.scope.includePaths[0];
+            details.resolvedScope = result.manifest.scan.scope.includePaths[0];
 
           // The SDK validated these paths against the checkout, which is
           // removed after completion and cannot resolve aliases on replay.

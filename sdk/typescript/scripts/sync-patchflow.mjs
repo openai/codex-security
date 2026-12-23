@@ -22,6 +22,7 @@ for (const module of [
   "cli-daybreak",
   "codex-prompt",
   "deduplication/refusal",
+  "exclusion-alias",
   "finding-prompt",
   "finding-update-schema",
   "json-keys",

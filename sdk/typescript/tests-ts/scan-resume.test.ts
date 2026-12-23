@@ -70,6 +70,7 @@ type ResumeOptions = {
     | "postScanPrompt"
     | "auth"
     | "knowledgeBasePaths"
+    | "excludePaths"
     | "cyberAccessProgram"
     | "severityRubric"
   > & {
@@ -1036,6 +1037,30 @@ test.each([
     );
   },
 );
+
+test("resume retains the registered literal exclusions on case-insensitive checkouts", async () => {
+  const excludePaths = ["SOURCE.PY"];
+  const f = await interruptedScan({ settings: { excludePaths } });
+  const deps = resumeDependencies(f, ({ env }) => {
+    expect(env?.["CODEX_SECURITY_EXCLUDE_PATHS"]).toBe(
+      JSON.stringify(excludePaths),
+    );
+    expect(env?.["CODEX_SECURITY_LITERAL_EXCLUSIONS"]).toBe("1");
+    throw new Error("resumed with saved scope");
+  });
+  await using client = deps.createSecurity({});
+  const resume = {
+    mode: "deep",
+    resumeScanId: f.scanId,
+    outputDir: f.scanDir,
+  } as const;
+  await expect(client.run(f.repository, resume)).rejects.toThrow(
+    "mismatched scan resume context",
+  );
+  await expect(
+    client.run(f.repository, { ...resume, excludePaths }),
+  ).rejects.toThrow("resumed with saved scope");
+});
 
 test("canceling Standard resume keeps the scan canceled", async () => {
   const f = await interruptedScan({ mode: "standard" });

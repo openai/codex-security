@@ -7,6 +7,7 @@ import {
   checkoutBoundaries,
   gitGeneration,
   filesystemId,
+  launchBoundary,
   repositoryTools,
 } from "./git-generation.ts";
 import { historicalTime } from "./completion-time.ts";
@@ -36,7 +37,7 @@ function migrationTools(database: DatabaseSync) {
     )
     .all();
   const roots = new Set<string>();
-  const paths = new Set<string>([process.cwd()]);
+  const paths = new Set<string>(launchBoundary());
   for (const target of targets) {
     if (target.root) roots.add(String(target.root));
     else if (!configured) return;

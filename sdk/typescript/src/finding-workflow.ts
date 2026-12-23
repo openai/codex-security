@@ -70,6 +70,7 @@ function workflowOptions(options: ScanOptions) {
     ...options,
     target: options.target ?? "repository",
     mode: options.mode ?? DEFAULT_SCAN_MODE,
+    repositorySpelling: undefined,
     workflowId: undefined,
     severityRubric: undefined,
     rubricPath: undefined,

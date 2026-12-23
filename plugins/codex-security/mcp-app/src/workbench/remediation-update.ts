@@ -4,6 +4,7 @@ import { posix } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import {
+  type PatchCheck,
   readScan,
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
@@ -16,7 +17,11 @@ import {
   type Attempt,
 } from "./remediation-requests";
 import { remediationState } from "./remediation-options";
-import { appliedDigest, readPatch, validateNewPatch } from "./reviewed-patch";
+import {
+  appliedDigest,
+  applyNotRecorded,
+  validateNewPatch,
+} from "./reviewed-patch";
 import { prepareReviewedPatch } from "./save-reviewed-patch";
 import { optionalText, stripScanText } from "./scan-text";
 
@@ -155,8 +160,8 @@ export async function prepareWorker(
   if (bytes && bytes.toString("base64") !== request.patchBase64) return;
   const patch = metadata(current, request, bytes);
   if (!patch) return;
-  if (state === "failed" && request.patchPath !== undefined && patch.path) {
-    // A failure can retain an existing artifact even before it has a digest.
+  if (state === "failed" && patch.path && current.patch_path === null) {
+    // Check newly supplied paths. A recorded artifact may itself be unavailable.
     const root = openScanReadRoot(readScan(database, scanId).directory, true);
     try {
       if (!root.hasFile(patch.path))
@@ -166,13 +171,6 @@ export async function prepareWorker(
     }
   }
   const base = optionalText(request.baseRevision, 512);
-  if (action && !bytes)
-    await requireMatchingPatchDigest(
-      database,
-      scanId,
-      patch.path,
-      patch.digest,
-    );
   if (
     (action === "apply" || action === "verify") &&
     base !== current.base_revision
@@ -180,44 +178,53 @@ export async function prepareWorker(
     throw new Error(
       "The remediation base revision changed. Regenerate the patch before applying it.",
     );
+  const check: PatchCheck = { digestOnly: action === "verify" };
+  let replay = current.replay_paths_json;
   if (action === "generate" || action === "verify") {
-    const expected =
-      action === "verify"
-        ? current.applied_content_digest
-        : current.base_content_digest;
+    const generate = action === "generate";
+    const reviewed =
+      bytes ??
+      (await requireMatchingPatchDigest(
+        database,
+        scanId,
+        patch.path,
+        patch.digest,
+        check,
+      ));
     if (
       !(await remediationCheckoutSnapshot(
         database,
         scanId,
         current.base_revision,
-        expected,
-        action === "verify" ? current.replay_paths_json : null,
+        generate ? current.base_content_digest : current.applied_content_digest,
+        generate ? null : replay,
       ))
     )
       return;
+    if (generate) {
+      if (!reviewed) return;
+      replay = validateNewPatch(database, scanId, reviewed);
+    }
   }
-  const replay =
-    action === "generate"
-      ? validateNewPatch(
-          database,
-          scanId,
-          bytes ??
-            (await readPatch(
-              readScan(database, scanId).directory,
-              patch.path!,
-              patch.digest!,
-            )),
-        )
-      : current.replay_paths_json;
   if (state === "verified" && !verification)
     throw new Error("Verified remediation requires a verification summary.");
   const applied =
     action === "apply"
-      ? await appliedDigest(database, scanId, current)
+      ? await appliedDigest(database, scanId, current, check)
       : current.applied_content_digest;
   if (applied === undefined) return;
 
   return {
+    // Replay and rendering can outlive the patch we read. Check its name
+    // and version just before commit, even for a response without a preview.
+    verifyPatch() {
+      try {
+        check.verify?.();
+      } catch (cause) {
+        if (action === "apply") applyNotRecorded(cause);
+        throw cause;
+      }
+    },
     record(time: string) {
       requireOpen(database, occurrenceId);
       const result = database

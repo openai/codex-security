@@ -1170,34 +1170,36 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(stderr).toContain("scan failed sk-proj-SYNTHETIC_KEY_123");
   });
 
-  test("failed bulk scans retain totals in filtered envelopes", async () => {
-    await using tmp = await scopedTemporaryDirectory("cli-bulk-envelope-");
-    await multiscanInventory(tmp.path);
-    const { stdout } = await expectCliExit(
-      2,
-      [
-        "bulk-scan",
-        "repositories.csv",
-        "--output-dir",
-        "results",
-        "--full-output",
-        "--json",
-        "--filter-output",
-        "findingCount",
-      ],
-      dependencies({
-        currentDirectory: tmp.path,
-        onRun: () => {
-          throw new CodexSecurityError("worker unavailable");
-        },
-      }),
-    );
-    expect(JSON.parse(stdout)).toMatchObject({
-      ok: false,
-      error: { code: "SCAN_FAILED" },
-      data: { completed: 0, failed: 1 },
-    });
-  });
+  test.each([true, false])(
+    "failed bulk scans retain filtered totals (full output: %s)",
+    async (full) => {
+      await using tmp = await scopedTemporaryDirectory("cli-bulk-envelope-");
+      await multiscanInventory(tmp.path);
+      const { stdout } = await expectCliExit(
+        2,
+        [
+          "bulk-scan",
+          "repositories.csv",
+          "--output-dir",
+          "results",
+          ...(full ? ["--full-output"] : []),
+          "--json",
+          "--filter-output",
+          "findingCount",
+        ],
+        dependencies({
+          currentDirectory: tmp.path,
+          onRun: () => {
+            throw new CodexSecurityError("worker unavailable");
+          },
+        }),
+      );
+      const data = { completed: 0, failed: 1 };
+      expect(JSON.parse(stdout)).toMatchObject(
+        full ? { ok: false, error: { code: "SCAN_FAILED" }, data } : data,
+      );
+    },
+  );
 
   test("requires a terminal for interactive bulk scans", async () => {
     for (const argv of [
@@ -3942,6 +3944,9 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
+    expect(plan.costLimitNote).toMatch(/first checkpoint.*no report/u);
+    expect(plan.costLimitNote).toMatch(/report\.md.*findings\.json.*partial/u);
+    expect(plan.costLimitNote).toContain("codex-security scans show SCAN_ID");
     expect(plan.costLimitNote).not.toContain("deferredCount");
   });
 

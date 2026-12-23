@@ -213,6 +213,13 @@ const result = await security.run("/path/to/repository", {
 excludes all descendants, and exclusions take precedence over `target`. The default
 is no exclusions. Requested exclusions are recorded in `result.manifest.scan.scope.excludePaths`.
 
+For new local repository and path scans, that list can include the spelling on
+disk when names differ in case or Unicode normalization and identify the same
+entry. It can also include paths reached through selected links. If `alias`
+links to `src`, then `target: ["alias"]` with `excludePaths: ["alias/skip"]`
+also excludes `src/skip`. With `target: ["src"]`, the same exclusion leaves
+`src/skip` in scope. Hosted and resumed scans use their registered exclusions unchanged.
+
 | Option                                      | Use                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
@@ -586,6 +593,10 @@ Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
+
+`onMeasurement`, `onUsage`, and `onUsageObservation` can return a promise.
+The scan continues without waiting for it. If it rejects, the SDK reports
+the observer name and error to `onObserverError` when provided.
 
 On a local Windows drive, `onActivity` can report a repository-relative path
 when the tool spells the checkout directory with different casing. The SDK

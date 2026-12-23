@@ -678,5 +678,13 @@
     "statements": [
       "ALTER TABLE scan_progress ADD COLUMN last_observed_phase_json TEXT;"
     ]
+  },
+  {
+    "version": 94,
+    "name": "record Deep Scan worker stop reasons and recovery times",
+    "statements": [
+      "ALTER TABLE deep_scan_workers ADD COLUMN stop_reason TEXT;",
+      "ALTER TABLE deep_scan_workers ADD COLUMN recovered_at TEXT;"
+    ]
   }
 ]
