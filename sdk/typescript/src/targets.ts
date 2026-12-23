@@ -1,5 +1,9 @@
 import { nodeErrorCode } from "./record.js";
-import { foldExclusion, sameExclusionAlias } from "./exclusion-alias.js";
+import {
+  foldExclusion,
+  sameExclusionAlias,
+  selectedSpelling,
+} from "./exclusion-alias.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
@@ -717,25 +721,16 @@ export async function normalizeScanScope(
   const exclusions = new Set(literal);
   // Only the requested spelling tells us which alias the user selected.
   // Preserve its exclusions when the SDK saves canonical paths for a retry.
-  async function project(candidate: string, selected: string) {
+  function project(candidate: string, selected: string, absolute: boolean) {
+    const spelling = selectedSpelling(candidate);
+    if (!spelling) return;
     const requested = (
-      relativeWithin(supplied, candidate) ?? relativeWithin(root, candidate)
+      (absolute ? relativeWithin(supplied, spelling) : undefined) ??
+      relativeWithin(root, spelling)
     )
       ?.split(sep)
       .join("/");
     if (!requested || requested === selected) return;
-    // POSIX resolves links before .., so never probe a different, collapsed path.
-    if (candidate !== resolve(candidate)) {
-      let parent = "/";
-      for (const part of candidate.split("/")) {
-        if (
-          part === ".." &&
-          (await abortable(() => lstat(parent), signal)).isSymbolicLink()
-        )
-          return;
-        parent = join(parent, part);
-      }
-    }
     const parts = requested.split("/");
     for (const path of literal) {
       const excluded = path.split("/");
@@ -766,7 +761,20 @@ export async function normalizeScanScope(
   // Findings are matched against the saved names without reading the checkout.
   // Keep missing paths literal and never follow links supplied as exclusions.
   if (resolved.kind === "paths" || resolved.kind === "repository") {
+    const roots = resolved.paths.map(foldExclusion);
     for (const path of [...exclusions]) {
+      const key = foldExclusion(path);
+      if (
+        roots.length &&
+        !roots.some(
+          (scope) =>
+            scope === "." ||
+            scope === key ||
+            key.startsWith(scope + "/") ||
+            scope.startsWith(key + "/"),
+        )
+      )
+        continue;
       if (process.platform === "win32" && windowsUnsafePathComponent(path))
         continue;
       let current = root;
@@ -788,8 +796,7 @@ export async function normalizeScanScope(
       const name = relativeWithin(root, actual.toString())
         ?.split(sep)
         .join("/");
-      if (name && foldExclusion(name) === foldExclusion(path))
-        exclusions.add(name);
+      if (name && foldExclusion(name) === key) exclusions.add(name);
     }
   }
   return {
@@ -816,7 +823,7 @@ async function resolveSourceTarget(
   root: string,
   target: ScanTarget,
   signal?: AbortSignal,
-  project?: (candidate: string, selected: string) => Promise<void>,
+  project?: (candidate: string, selected: string, absolute: boolean) => void,
 ): Promise<ResolvedTarget> {
   throwIfAborted(signal);
   if (target === "repository") {
@@ -864,7 +871,8 @@ async function resolveSourceTarget(
       );
     }
     requireUtf8Path("Path target", value);
-    const candidate = resolveTargetPath(expandHome(value), root);
+    const expanded = expandHome(value);
+    const candidate = resolveTargetPath(expanded, root);
     let canonical: string;
     try {
       // Some runtimes cannot canonicalize special files to filesystem paths.
@@ -907,7 +915,7 @@ async function resolveSourceTarget(
       );
     }
     const normalized = relativePath.split(sep).join("/") || ".";
-    if (project) await project(candidate, normalized);
+    project?.(candidate, normalized, isAbsolute(expanded));
     paths.add(normalized);
   }
   const [first, ...rest] = paths;

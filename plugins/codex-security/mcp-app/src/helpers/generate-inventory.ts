@@ -20,7 +20,11 @@ import {
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
 import { findingPathMatcher } from "../finding-scope";
-import { foldExclusion, sameExclusionAlias } from "../exclusion-alias";
+import {
+  foldExclusion,
+  sameExclusionAlias,
+  selectedSpelling,
+} from "../exclusion-alias";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { asciiJson, compareCodePoints } from "./json";
 import {
@@ -84,9 +88,9 @@ function exclusionMatcher(repo: string, exclusions: readonly string[]) {
   if (!exclusions.length) return;
   const matches = new Map(exclusions.map((scope) => [scope, true]));
   const variants = Map.groupBy(exclusions, foldExclusion);
-  return (path: string) => {
+  return (path: string, literalOnly = false) => {
     for (const name of ancestors(path.replace(/^\.\/|\/$/gu, ""))) {
-      if (!matches.has(name)) {
+      if (!literalOnly && !matches.has(name)) {
         const scopes = variants.get(foldExclusion(name));
         if (!scopes) continue;
         matches.set(
@@ -175,7 +179,8 @@ async function scopeCandidates(
   if (regular(scope)) return [scope];
   const indexed = await directoryPaths(
     scope,
-    excluded && ((path) => excluded(inside(repo, path))),
+    excluded &&
+      ((path, literalOnly) => excluded(inside(repo, path), literalOnly)),
   );
   if (indexed !== undefined) return indexed;
   let result;
@@ -308,19 +313,28 @@ export async function generateInventory(
     const resolvedScope = inside(repo, absolute);
     const expanded = expandHome(scope, home);
     const requested = isAbsolute(expanded) ? resolvedScope : scope;
-    // Only use an alias if normalizing link/.. still selects the same scope.
-    const alias =
-      isAbsolute(expanded) && isWithin(repoPath, expanded)
-        ? resolve(repo, relative(repoPath, expanded))
-        : resolve(repo, expanded);
     const roots = [absolute];
-    if (
-      excluded &&
-      alias !== absolute &&
-      isWithin(repo, alias) &&
-      sameExistingFile(alias, absolute)
-    )
-      roots.push(alias);
+    if (excluded) {
+      const spelling = selectedSpelling(
+        windows
+          ? resolve(repo, expanded)
+          : isAbsolute(expanded)
+            ? expanded
+            : repo + sep + expanded,
+        fsPath,
+      );
+      const alias =
+        spelling && isAbsolute(expanded) && isWithin(repoPath, spelling)
+          ? resolve(repo, relative(repoPath, spelling))
+          : spelling;
+      if (
+        alias &&
+        alias !== absolute &&
+        isWithin(repo, alias) &&
+        sameExistingFile(alias, absolute)
+      )
+        roots.push(alias);
+    }
     if (isSourceMetadata(resolvedScope)) {
       replaceFile(output, []);
       return { count: 0, output };
@@ -368,7 +382,10 @@ export async function generateInventory(
       const prefix =
         requested === "." || requested.startsWith("./") ? "./" : "";
       for (const path of await ignoredTrackedPaths(repo, resolvedScope))
-        if (inventoryEntry(repo, append(repo, path))?.isFile())
+        if (
+          !excluded?.(path, true) &&
+          inventoryEntry(repo, append(repo, path))?.isFile()
+        )
           record(prefix + path, absolute);
     }
   } else if (diff) {

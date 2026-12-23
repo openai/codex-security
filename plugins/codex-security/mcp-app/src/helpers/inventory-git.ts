@@ -1017,7 +1017,7 @@ export function scopedGitListing(
   target: string,
   prefix: string,
   ignoreCase: Buffer,
-  excluded?: (path: string) => boolean,
+  excluded?: (path: string, literalOnly?: boolean) => boolean,
 ) {
   const scopeParts = prefix ? prefix.split("/") : [];
   const depth = scopeParts.length;
@@ -1055,7 +1055,9 @@ export function scopedGitListing(
       }
       if (!matching.get(indexed)) return;
     }
-    return parts.slice(depth);
+    // Literal exclusions need no access to the file or its parents.
+    const local = parts.slice(depth);
+    if (!excluded?.(append(target, local.join(sep)), true)) return local;
   }
   const resolvePath = gitPathResolver(repository, ignoreCase, (parts) => {
     const local = scopedPath(parts);
@@ -1075,7 +1077,7 @@ export function scopedGitListing(
 
 export async function directoryPaths(
   target: string,
-  excluded?: (path: string) => boolean,
+  excluded?: (path: string, literalOnly?: boolean) => boolean,
 ): Promise<string[] | undefined> {
   const root = await git(target, ["rev-parse", "--show-toplevel"]);
   if (root.status !== 0 || !root.stdout.length) return undefined;

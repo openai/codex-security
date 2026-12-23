@@ -1,8 +1,35 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
+import { isUtf8 } from "node:buffer";
 
 export const foldExclusion = (name: string) =>
   name.normalize().toLowerCase().toUpperCase();
+
+// POSIX resolves links before "..". Retain the selected alias only while its
+// parent still names the directory reached by the actual traversal.
+export function selectedSpelling(
+  absolute: string,
+  fsPath: (path: string) => string | Buffer = (path) => path,
+) {
+  if (sep !== "/" || !absolute.split("/").includes(".."))
+    return resolve(absolute);
+  const canonical = (path: string) =>
+    realpathSync.native(fsPath(path), { encoding: "buffer" });
+  let current = "/";
+  for (const part of absolute.split("/")) {
+    if (part !== "..") {
+      current = join(current, part);
+      continue;
+    }
+    const actual = canonical(current + "/..");
+    current = dirname(current);
+    if (!actual.equals(canonical(current))) {
+      if (!isUtf8(actual)) return;
+      current = actual.toString();
+    }
+  }
+  return current;
+}
 
 // Compare siblings only under the selected spelling. An alternate link must
 // never redirect a lookup into a different tree.

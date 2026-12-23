@@ -261,6 +261,13 @@ test("SDK path scans preserve exclusions only through selected aliases", async (
   }
   expect(await scan("ALIAS", "alias/skip")).toEqual(["src/keep"]);
   expect(await scan("alias/skip/..", "alias/skip")).toEqual(["src/keep"]);
+  if (!windows) {
+    symlinkSync("skip", join(f.repo, "src/link"));
+    expect(
+      (await normalizeScanScope(f.repo, ["alias/link/.."], ["alias/skip"]))
+        .excludePaths,
+    ).toContain("src/skip");
+  }
   expect(await scan("ALIAS", "alias")).toEqual([]);
   expect(await scan("ALIAS/skip/file", "alias/skip")).toEqual([]);
   expect(await scan("src", "alias/skip")).toEqual([
@@ -306,6 +313,36 @@ test("SDK freezes the actual spelling of excluded descendants without merging di
   if (!same) expect(excludePaths).not.toContain("src/skip");
 });
 
+test("literal exclusions skip unreadable tracked descendants before lookup", () => {
+  const f = fixture();
+  git(f.repo, "config", "core.ignorecase", "false");
+  f.write("src/skip/file.ts");
+  f.write("src/visible.ts");
+  git(f.repo, "add", ".");
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["src/skip"]';
+  const env = f.preload(`
+const fs = require("node:fs");
+const lstat = fs.lstatSync;
+fs.lstatSync = (path, ...args) => {
+  if (require("node:path").basename(String(path)) === "file.ts")
+    throw Object.assign(new Error("EACCES: excluded file"), { code: "EACCES" });
+  return lstat(path, ...args);
+};
+`);
+  expect(f.rows(scoped, f.scopeArgs("src"), env)).toEqual([
+    { path: "src/visible.ts" },
+  ]);
+});
+
+test("relative targets retain their spelling under a repository self-link", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  const link = join(f.repo, "link");
+  symlinkSync(f.repo, link, "junction");
+  const scope = await normalizeScanScope(link, ["link/src"], ["link/src/skip"]);
+  expect(scope.excludePaths).toContain("src/skip");
+});
+
 test("ignored tracked files are skipped after a parent becomes a junction", () => {
   const f = fixture();
   f.write(".gitignore", "src/ignored/\n");
@@ -334,6 +371,8 @@ testPosix(
       ["unrelated"],
     );
     expect(normalized.paths).toEqual(["src/keep"]);
+    f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["unrelated"]';
+    expect(f.files("alias/../keep")).toHaveLength(1);
   },
 );
 
