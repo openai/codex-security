@@ -495,7 +495,11 @@ import {
   type matchScanFindings,
   type ScanComparisonOptions,
 } from "./scan-comparison.js";
-import { scanActivitiesFromEvent, type ScanActivity } from "./scan-activity.js";
+import {
+  scanActivitiesFromEvent,
+  windowsPathKey,
+  type ScanActivity,
+} from "./scan-activity.js";
 import {
   OperationTelemetry,
   type OperationTelemetryEvent,
@@ -2541,12 +2545,15 @@ async function patchInstallCheck(
     // origins we checked in config/read, but must not expand them.
     const workspace = asRecord(config["sandbox_workspace_write"]);
     const rootsSchema = z.array(z.string());
+    // thread/start can change drive and server casing via a file URI.
+    const grantKey = (path: string) => (windows ? windowsPathKey(path) : path);
     const approved = new Set(
-      rootsSchema.parse(workspace?.["writable_roots"] ?? []),
+      rootsSchema.parse(workspace?.["writable_roots"] ?? []).map(grantKey),
     );
+    approved.add(grantKey(directory));
     const requested = rootsSchema.parse(policy["writableRoots"] ?? []);
     if (
-      requested.some((root) => root !== directory && !approved.has(root)) ||
+      requested.some((root) => !approved.has(grantKey(root))) ||
       (!windows &&
         workspace?.["exclude_slash_tmp"] === true &&
         policy["excludeSlashTmp"] !== true)

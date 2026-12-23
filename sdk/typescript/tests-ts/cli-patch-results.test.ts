@@ -14,6 +14,7 @@ import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { ConfigurationError } from "../src/errors.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import { windowsPathKey } from "../src/scan-activity.js";
 import {
   codexExecutableReadPaths,
   resolveCodexCommand,
@@ -475,6 +476,41 @@ describe("patch outcomes", () => {
       expect(result.request("command/exec")).toBeUndefined();
       expect(result.request("turn/start")).toBeUndefined();
       expect(result.source).toBe("original\n");
+    },
+  );
+
+  test("compares only Windows drives and UNC servers case-insensitively", () => {
+    expect(windowsPathKey("D:\\Scratch")).toBe(windowsPathKey("d:/Scratch"));
+    const share = windowsPathKey("\\\\SERVER\\Share\\Scratch");
+    expect(share).toBe(windowsPathKey("//server/Share/Scratch"));
+    expect(share).not.toBe(windowsPathKey("//server/share/Scratch"));
+    expect(share).not.toBe(windowsPathKey("//server/Share/scratch"));
+    expect(share).not.toBe(windowsPathKey("//other/Share/Scratch"));
+  });
+
+  test.skipIf(process.platform !== "win32")(
+    "accepts a change in drive letter case between configuration and thread",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("patch-drive-");
+      const actual = join(temp.path, "scratch");
+      await mkdir(actual);
+      const lower = actual.replace(/^[A-Z]:/u, (drive) => drive.toLowerCase());
+      const upper = actual.replace(/^[a-z]:/u, (drive) => drive.toUpperCase());
+      if (lower === upper) return; // UNC paths have no drive letter.
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        {
+          type: "workspaceWrite",
+          excludeSlashTmp: true,
+          writableRoots: [upper],
+        },
+        workspaceGrants([lower]),
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.request("turn/start").sandboxPolicy.writableRoots).toEqual([
+        actual,
+      ]);
     },
   );
 
