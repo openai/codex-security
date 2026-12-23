@@ -1,7 +1,7 @@
 # Multi-pass patching
 
 Run these commands from the root of a clean Git checkout. The CLI applies
-the best reviewed patch for each finding regardless of score.
+the best reviewed patch.
 
 ```bash
 cs patch finding.md --mode multi-pass
