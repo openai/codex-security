@@ -40,7 +40,12 @@ node --experimental-strip-types --test plugins/codex-security/mcp-app/tests/test
 
 The test captures the configuration and environment of a new worker and a worker resuming a synthetic thread ID. It stops both launches before the model turn and runs a bounded native `command/exec` under each set of settings. It does not resume a saved scan.
 
-The control must write to the workspace and reach the TCP and UDP listeners and the HTTP proxy. All three listen on loopback. The command explicitly sends HTTP `CONNECT` to the inherited `HTTPS_PROXY` address. The proxy acknowledges only the synthetic target and rejects background requests from the app server. It never resolves or forwards a request. A worker connection to the proxy fails the check even if the HTTP exchange fails. With the launch settings for new and resumed workers, the command must read synthetic source, fail to write to the source or workspace, fail to read private state, and reach none of those listeners. Require an explicit pass. A skip, sandbox startup error, or failed control leaves enforcement unverified even if the test runner exits successfully.
+**Require an explicit pass.** A skip, sandbox startup error or failed control leaves enforcement unverified even if the test runner exits successfully.
+
+- The control command must write to the workspace and reach all three loopback listeners (TCP, UDP and an HTTP proxy).
+- Both worker commands must read synthetic source, fail to write to the source or workspace, fail to read private state and reach none of the listeners.
+
+Both worker launches must inherit `HTTP_PROXY` and `HTTPS_PROXY`. The test passes the captured `HTTPS_PROXY` address to the command explicitly so it can attempt `CONNECT` even if Codex filters the command's environment. The proxy acknowledges only the synthetic target and rejects background requests from the app server. It never resolves or forwards a request. If a worker command connects to the proxy, the test fails even if the HTTP exchange fails.
 
 The test checks the configured profile and observes what the command can do. Codex's `command/exec` response does not yet [identify the profile it applied](https://github.com/openai/codex/issues/69619). A pass cannot establish isolation from an external gateway or certify a later scan. During a scan, workers can make their own model requests, so allowing only the parent process through a gateway can block inference. [Issue #2575](https://github.com/openai/codex-security/issues/2575) tracks the request for a supported check before login.
 

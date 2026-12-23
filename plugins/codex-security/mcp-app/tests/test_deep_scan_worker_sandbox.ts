@@ -4,19 +4,22 @@ import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createRequire, syncBuiltinESMExports } from "node:module";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { profileConfigOverrides } from "../../scripts/codex_profile.mjs";
 import { assertFlagPair, nativeConfigOverrides } from "./assertions.ts";
 import {
   assertReadOnlyWorkerPolicy,
-  CodexSdkWorkerExecutor,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
+import { syncBuiltinMocks } from "./import-module.ts";
 import { executor } from "./support/deep-scan-executor-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
+const {
+  CodexSdkWorkerExecutor,
+}: typeof import("../src/deep-scan/executor.js") = executor;
 const {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID: workerId,
   prepareCliDeepScanSession,
@@ -50,9 +53,9 @@ test(
     // Codex won't install its helper binaries when CODEX_HOME is under TMPDIR.
     const TMPDIR = await dirs.create("worker-tmp-");
     const PATH = process.env.PATH ?? "/usr/bin:/bin";
+    const codex = sdk.resolve("@openai/codex/bin/codex.js");
     const runtime = {
       codexPath: process.execPath,
-      commandArgs: [sdk.resolve("@openai/codex/bin/codex.js")],
       cwd,
       env: { PATH, HOME: root, TMPDIR, CODEX_HOME: home },
       signal: AbortSignal.timeout(60_000),
@@ -61,7 +64,7 @@ test(
     // independently so a failure of either profile below still fails the test.
     const probe = spawnSync(
       process.execPath,
-      [...runtime.commandArgs, "sandbox", "--", process.execPath, "--version"],
+      [codex, "sandbox", "--", process.execPath, "--version"],
       { cwd, env: runtime.env, encoding: "utf8", timeout: 10_000 },
     );
     assert.ifError(probe.error);
@@ -101,6 +104,26 @@ test(
     const HTTPS_PROXY = `http://127.0.0.1:${await listen(proxy)}`;
     const env = { ...runtime.env, HTTP_PROXY: HTTPS_PROXY, HTTPS_PROXY };
 
+    // Run native app-server sessions, but intercept SDK exec before inference.
+    const originalEnv = process.env;
+    t.after(() => {
+      process.env = originalEnv;
+    });
+    process.env = { ...env, CODEX_CLI_PATH: process.execPath };
+    const { spawn } = childProcess;
+    const captured = new Error("Captured worker launch");
+    const launches = t.mock.method(
+      childProcess,
+      "spawn",
+      (command: string, args: readonly string[], options: SpawnOptions) => {
+        assert.equal(command, process.execPath);
+        if (args[0] === "exec") throw captured;
+        assert.deepEqual(args.slice(-2), ["app-server", "--stdio"]);
+        return spawn(command, [codex, ...args], options);
+      },
+    );
+    syncBuiltinMocks(t);
+
     const control = {
       filesystem: {
         ":root": "read",
@@ -109,10 +132,16 @@ test(
       },
       network: { enabled: true },
     };
+    const controlLaunch = {
+      env,
+      configOverrides: profileConfigOverrides({
+        default_permissions: "control",
+        "permissions.control": control,
+      }),
+    };
     const { permissionProfile } = await prepareCliDeepScanSession({
       ...runtime,
-      env,
-      configOverrides: selectProfile("control", control),
+      ...controlLaunch,
       prompt: "Sandbox fixture",
     });
     const sandbox = executor.resolveDeepWorkerParentSandbox({
@@ -130,69 +159,39 @@ test(
     const prompt = join(root, "prompt");
     await writeFile(prompt, "Sandbox fixture");
     const worker = new CodexSdkWorkerExecutor({ parentSandbox: sandbox });
-    // Use native preflight, but stop each SDK exec before it starts a model
-    // turn. Replay the actual child config and environment in command/exec.
     async function workerLaunch(resumeThreadId?: string) {
-      const original = process.env;
-      const spawn = childProcess.spawn;
-      const captured = new Error("Captured worker launch");
-      let launch:
-        { configOverrides: string[]; env: Record<string, string> } | undefined;
-      process.env = { ...env, CODEX_CLI_PATH: process.execPath };
-      childProcess.spawn = ((
-        command: string,
-        args: readonly string[],
-        options: SpawnOptions,
-      ) => {
-        assert.equal(command, process.execPath);
-        if (args[0] !== "exec") {
-          assert.deepEqual(args.slice(-2), ["app-server", "--stdio"]);
-          return spawn(command, [...runtime.commandArgs, ...args], options);
-        }
-        assertFlagPair(args, "--cd", cwd);
-        assertReadOnlyWorkerPolicy(args);
-        assert.equal(args.includes("resume"), Boolean(resumeThreadId));
-        if (resumeThreadId)
-          assert.deepEqual(args.slice(-3), ["resume", "--", resumeThreadId]);
-        assert.equal(options.env?.HTTPS_PROXY, HTTPS_PROXY);
-        launch = {
-          configOverrides: nativeConfigOverrides(args),
-          env: options.env as Record<string, string>,
-        };
-        throw captured;
-      }) as typeof spawn;
-      syncBuiltinESMExports();
-      try {
-        await assert.rejects(
-          worker.run(
-            workerRequest(prompt, cwd, {
-              resumeThreadId,
-              workerUsageDirectory: usage,
-              signal: runtime.signal,
-            }),
-          ),
-          (error) => error === captured,
-        );
-        assert.ok(launch);
-        return launch;
-      } finally {
-        process.env = original;
-        childProcess.spawn = spawn;
-        syncBuiltinESMExports();
-      }
+      await assert.rejects(
+        worker.run(
+          workerRequest(prompt, cwd, {
+            resumeThreadId,
+            workerUsageDirectory: usage,
+            signal: runtime.signal,
+          }),
+        ),
+        (error) => error === captured,
+      );
+      const [, args, options] = launches.mock.calls.at(-1)!.arguments;
+      assert.equal(args[0], "exec");
+      assertFlagPair(args, "--cd", cwd);
+      assertReadOnlyWorkerPolicy(args);
+      assert.equal(args.includes("resume"), Boolean(resumeThreadId));
+      if (resumeThreadId)
+        assert.deepEqual(args.slice(-3), ["resume", "--", resumeThreadId]);
+      assert.equal(options.env?.HTTP_PROXY, env.HTTP_PROXY);
+      assert.equal(options.env?.HTTPS_PROXY, env.HTTPS_PROXY);
+      return {
+        configOverrides: nativeConfigOverrides(args),
+        env: options.env as Record<string, string>,
+      };
     }
 
-    for (const phase of ["control", "new", "resumed"]) {
+    async function check(
+      phase: string,
+      launch: { configOverrides: string[]; env: Record<string, string> },
+    ) {
       const id = phase === "control" ? "control" : workerId;
       const expected = id === "control" ? control : profile;
-      const launch =
-        id === "control"
-          ? { env, configOverrides: selectProfile(id, expected) }
-          : await workerLaunch(
-              phase === "resumed" ? "synthetic-thread" : undefined,
-            );
-      const options = { ...runtime, ...launch };
-      await withPreflightClient(options, async (client) => {
+      await withPreflightClient({ ...runtime, ...launch }, async (client) => {
         const { config } = await client.request("config/read", { cwd });
         assert.partialDeepStrictEqual(config, {
           default_permissions: id,
@@ -221,16 +220,12 @@ test(
         await once(udp, "message", { signal: runtime.signal });
       assert.deepEqual(received, { tcp: 1, udp: ["control"], proxy: 1 }, phase);
     }
+    await check("control", controlLaunch);
+    await check("new", await workerLaunch());
+    await check("resumed", await workerLaunch("synthetic-thread"));
     for (const dir of roots) {
       const expected = dir === cwd ? "control" : "synthetic";
       assert.equal(await readFile(canary(dir), "utf8"), expected, dir);
     }
   },
 );
-
-function selectProfile(id: string, profile: unknown) {
-  return profileConfigOverrides({
-    default_permissions: id,
-    [`permissions.${id}`]: profile,
-  });
-}
