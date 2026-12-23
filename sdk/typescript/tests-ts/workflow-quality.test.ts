@@ -4,9 +4,50 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { runWorkflowScript } from "./support/workflow-script.js";
 import { expression, interpolate, workflow } from "./support/workflow.js";
 
 const ci = workflow("node-ci");
+
+test("cache cleanup only deletes the merge ref of a PR merged at the pushed main commit", () => {
+  const cleanup = workflow("clean-merged-pr-caches");
+  expect(cleanup.on).toEqual({ push: { branches: ["main"] } });
+  const repo = { full_name: "example/project" };
+  const merged = {
+    number: 42,
+    base: { repo, ref: "main" },
+    merged_at: "2026-01-01T00:00:00Z",
+    merge_commit_sha: "a".repeat(40),
+  };
+  const result = runWorkflowScript(
+    process.cwd(),
+    `gh() {
+      if [[ $1 == api ]]; then echo "$PULLS"; else echo "$*"; fi
+    }
+    ${process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : ""}
+    ${cleanup.jobs["clean"]!.steps![0]!.run}`,
+    {
+      GITHUB_REPOSITORY: repo.full_name,
+      GITHUB_SHA: merged.merge_commit_sha,
+      PULLS: JSON.stringify([
+        { ...merged, number: 1, merged_at: null },
+        { ...merged, number: 2, merge_commit_sha: "b".repeat(40) },
+        { ...merged, number: 3, base: { repo, ref: "other" } },
+        {
+          ...merged,
+          number: 4,
+          base: { repo: { full_name: "other/project" }, ref: "main" },
+        },
+        merged,
+      ]),
+    },
+    ["-e", "-o", "pipefail"],
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe(
+    "cache delete --all --ref refs/pull/42/merge --succeed-on-no-caches --repo example/project",
+  );
+});
 
 function eventContext(action: string, changes: Record<string, unknown> = {}) {
   return {
