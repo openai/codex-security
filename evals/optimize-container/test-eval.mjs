@@ -161,6 +161,7 @@ function measuredReport() {
   const candidate = {
     id: "app",
     dev: "dev",
+    savedBytes: 10,
     compatible: true,
     updateValidation: { verified: true },
     layerCosts: { pairBytes: 100, update: { appBytes: 10, sourceBytes: 20 } },
@@ -268,16 +269,18 @@ test("a joint deployment compares top-level configurations and fleet costs", asy
   const option = {
     compatible: true,
     indexes: [0],
+    savedBytes: 20,
     savings: {},
     layerCosts: { fleet },
     updateBytes: 24,
   };
-  const result = await compareReleases(entries, () => ({
+  const report = () => ({
     services: [measuredReport()],
     configurations: [
       {
         compatible: true,
         indexes: [null],
+        savedBytes: 0,
         layerCosts: { fleet: { savedBytes: 0, afterOneUpdateSavedBytes: 0 } },
         savings: { blockers: ["No production image savings"] },
       },
@@ -285,11 +288,19 @@ test("a joint deployment compares top-level configurations and fleet costs", asy
     ],
     selected: structuredClone(option),
     sourceUpdateBytes: 22,
-  }));
+  });
+  const result = await compareReleases(entries, report);
   assert.equal(result.status, "stable");
   assert.equal(result.releases[0].selected, 1);
   assert.deepEqual(result.releases[0].options[1].fleet, fleet);
   assert.equal(result.releases[1].options[1].updateBytes, 24);
+  option.savedBytes = null;
+  const unknown = await compareReleases(entries, () => ({
+    ...report(),
+    selected: null,
+  }));
+  assert.equal(unknown.status, "inconclusive");
+  assert.equal(unknown.releases[0].options[1].savedBytes, null);
   entries[0].plan.configurations.reverse();
   await assert.rejects(compareReleases(entries, measuredReport), /may differ/);
 });

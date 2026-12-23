@@ -34,6 +34,7 @@ function costs(pair) {
   return {
     ...key,
     appBytes: pair.bytes,
+    savedBytes: pair.savedBytes,
     pairBytes: pair.pairBytes ?? pair.layerCosts.pairBytes,
     updateBytes: update ? update.appBytes : pair.updateBytes,
     gzipUpdateBytes: pair.transfer?.updateBytes,
@@ -61,12 +62,15 @@ function summarize(name, report) {
       : options.findIndex((pair) => isDeepStrictEqual(pair, report.selected));
   assert.notEqual(selected, -1, "Selected option missing from CLI report");
   // Never count a missing price as evidence that keeping the original wins.
-  const unknown = options.some(({ compatible, savings, layerCosts }) => {
-    if (!compatible) return false;
-    const fleet = layerCosts.fleet;
+  const unknown = options.some((pair) => {
+    if (!pair.compatible) return false;
+    // A fleet with cached peers can be priced even when the standalone
+    // production images cannot. Both savings are required by the CLI.
+    if (pair.savedBytes == null) return true;
+    const { fleet } = pair.layerCosts;
     return fleet
       ? fleet.savedBytes == null || fleet.afterOneUpdateSavedBytes == null
-      : savings.minimumSavedBytes == null;
+      : pair.savings.minimumSavedBytes == null;
   });
   return {
     name,
