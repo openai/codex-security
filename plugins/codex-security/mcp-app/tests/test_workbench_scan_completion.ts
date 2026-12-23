@@ -418,15 +418,22 @@ async function budgetFixture(t: TestContext) {
   await mkdir(discovery, { recursive: true });
   await writeFile(join(discovery, "in_scope_files.txt"), "./fixture.py\n");
   const ledger = join(discovery, "candidate_ledger.jsonl");
-  const costJson = JSON.stringify({
+  const cost = {
     model: "test",
     inputTokens: 1,
     cacheWriteInputTokens: 0,
     cachedInputTokens: 0,
     outputTokens: 1,
     estimatedUsd: 2.12345678,
-  });
-  return { ...fixture, costJson, ledger };
+  };
+  const costJson = JSON.stringify(cost);
+  const finish = (message?: string) =>
+    completionCommand(db, fixture.state, "complete-budget-exhausted-scan", {
+      scanId,
+      costJson,
+      message,
+    });
+  return { ...fixture, cost, costJson, ledger, finish };
 }
 
 // Change an output just after staging the checkpoint, before the publisher
@@ -435,7 +442,7 @@ async function interruptBudgetPublication(
   fixture: Awaited<ReturnType<typeof budgetFixture>>,
   message?: string,
 ) {
-  const { db, state, scanId, scanDir, costJson } = fixture;
+  const { db, scanDir, finish } = fixture;
   const original = await snapshotScanDraft(scanDir);
   const head = join(scanDir, "checkpoint-head.json");
   await writeFile(head + ".next", "{}");
@@ -446,16 +453,10 @@ async function interruptBudgetPublication(
   db.exec(
     "CREATE TEMP TRIGGER interrupt_budget AFTER UPDATE OF finalized_review_json ON scans WHEN NEW.status='running' BEGIN SELECT install_head(); END",
   );
-  const finish = () =>
-    completionCommand(db, state, "complete-budget-exhausted-scan", {
-      scanId,
-      costJson,
-      message,
-    });
-  await assert.rejects(finish(), /changed/i);
+  await assert.rejects(finish(message), /changed/i);
   db.exec("DROP TRIGGER interrupt_budget");
   assert.deepEqual(await snapshotScanDraft(scanDir), original);
-  await assert.rejects(finish(), /checkpoint-head.json changed/);
+  await assert.rejects(finish(message), /checkpoint-head.json changed/);
   await unlink(head);
 }
 
@@ -519,10 +520,7 @@ for (const [retry, stage] of [
 
       const later = {
         scanId,
-        costJson: JSON.stringify({
-          ...JSON.parse(costJson),
-          estimatedUsd: 0.1,
-        }),
+        costJson: JSON.stringify({ ...fixture.cost, estimatedUsd: 0.1 }),
       };
       const failure = { ...later, message: "A later failure" };
       await assert.rejects(
@@ -534,7 +532,7 @@ for (const [retry, stage] of [
         retry === "fail-scan" ? failure : later,
       );
       assert.equal(scan.progress.status, "failed");
-      assert.equal(scan.cost.estimatedUsd, JSON.parse(costJson).estimatedUsd);
+      assert.equal(scan.cost.estimatedUsd, fixture.cost.estimatedUsd);
       assert.equal(scan.findings.length, 1);
       assert.equal(scan.findings[0].title, saved.title);
       assert.equal(scan.failureMessage, message);
@@ -562,7 +560,7 @@ test(
   linux,
   async (t) => {
     const fixture = await budgetFixture(t);
-    const { command, state, scanId, scanDir, db, costJson, ledger } = fixture;
+    const { command, scanId, scanDir, db, ledger, finish } = fixture;
     const record = (path: string) =>
       JSON.stringify({
         candidate_id: "test",
@@ -570,13 +568,8 @@ test(
         summary: "Missing validation",
         evidence: "A statement.",
       });
-    const native = async () =>
-      completionCommand(db, state, "complete-budget-exhausted-scan", {
-        scanId,
-        costJson,
-      });
     await writeFile(ledger, record("other.py"));
-    await assert.rejects(native(), /in-scope inventory/);
+    await assert.rejects(finish(), /in-scope inventory/);
     assert.ok(!(await readdir(scanDir)).includes("scan-manifest.json"));
     await writeFile(ledger, record("fixture.py"));
     const { budgetDraft } = await importSource(
@@ -615,7 +608,7 @@ test(
     ]) {
       file = join(scanDir, name);
       await writeFile(file + ".next", "{}");
-      await assert.rejects(native(), /changed/i, name);
+      await assert.rejects(finish(), /changed/i, name);
       assert.equal(await readFile(file, "utf8"), "{}");
       assert.equal(
         db.prepare("SELECT status FROM scans").get()!.status,
@@ -644,7 +637,7 @@ test(
       JSON.parse(String(row.finalized_review_json)).deferred[0].candidateId,
       "test",
     );
-    assert.deepEqual(completed.scan, (await native()).scan);
+    assert.deepEqual(completed.scan, (await finish()).scan);
   },
 );
 

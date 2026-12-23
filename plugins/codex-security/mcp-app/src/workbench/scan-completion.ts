@@ -203,14 +203,14 @@ async function measuredCost(
 async function sealScanLocked(
   db: DatabaseSync,
   state: string,
-  scan: CompletionScan,
+  command: CompletionCommand,
   req: Request,
-  intent: CompletionCommand | "recover-budget-stop",
+  scan = completionScan(db, req.scanId),
 ) {
   const id = req.scanId;
   const dir = String(scan.scan_dir);
-  const prepare = intent === "prepare-scan-completion";
-  const exhausted = intent === "complete-budget-exhausted-scan";
+  const prepare = command === "prepare-scan-completion";
+  const exhausted = command === "complete-budget-exhausted-scan";
   if (exhausted && committedBudgetStop(scan)) {
     requireClaim(
       scanOwner(db, id),
@@ -641,10 +641,9 @@ export function completionCommand(
 ) {
   const req = schemas[command].parse(payload);
   req.scanId = requireUuid(req.scanId, "scan-id");
-  return withScanCompletionLock(state, req.scanId, () => {
-    const scan = completionScan(database, req.scanId);
-    return sealScanLocked(database, state, scan, req, command);
-  });
+  return withScanCompletionLock(state, req.scanId, () =>
+    sealScanLocked(database, state, command, req),
+  );
 }
 
 export async function stopScan(
@@ -666,9 +665,9 @@ export async function stopScan(
       return sealScanLocked(
         db,
         state,
-        scan,
+        "complete-scan",
         { scanId, claimToken, modelThreadId },
-        "recover-budget-stop",
+        scan,
       );
     }
     if ("message" in request && committedBudgetStop(scan))
