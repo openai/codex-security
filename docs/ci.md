@@ -85,9 +85,7 @@ gate. Mutation diagnostics also measure results without enforcing a minimum
 score. Ordinary report upload failures do not replace the test result.
 
 Only the same pull request can reuse caches saved on `refs/pull/<number>/merge`.
-On pushes to `main`, a maintenance job looks up the PR merged at the pushed
-commit and deletes its merge-ref caches. Pushes without a matching PR leave
-caches alone. The job does not check out code.
+On a push to `main`, cleanup deletes only the caches of a PR merged at that commit.
 
 Measure time until required checks pass separately from summed job execution
 time, prerequisite waits, runner scheduling, approval waits, and manual retry

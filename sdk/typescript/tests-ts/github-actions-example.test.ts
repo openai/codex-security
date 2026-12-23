@@ -9,6 +9,7 @@ import {
   type WorkflowStep,
 } from "./support/workflow.js";
 import {
+  argumentsFor,
   runCliInstallation,
   runWorkflowScript,
 } from "./support/workflow-script.js";
@@ -54,25 +55,17 @@ function runStep(step: WorkflowStep, overrides: Record<string, string> = {}) {
   const directory = temporaryDirectories.create("codex actions example ");
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
-  const result = runWorkflowScript(
-    directory,
-    step.run,
-    {
-      RUNNER_TEMP: root,
-      GITHUB_WORKSPACE: `${root}/repository with spaces`,
-      GITHUB_OUTPUT: `${root}/outputs`,
-      EVENT_NAME: "workflow_dispatch",
-      BASE_SHA: "",
-      FAIL_ON_SEVERITY: "",
-      ...overrides,
-    },
-    ["-e", "-o", "pipefail"],
-    "$RUNNER_TEMP/arguments",
-  );
-  const args = readFileSync(join(directory, "arguments"), "utf8")
-    .split("\0")
-    .slice(0, -1);
-  return { ...result, directory, root, args };
+  const result = runWorkflowScript(directory, step.run, {
+    RUNNER_TEMP: root,
+    ARGUMENTS_PATH: `${root}/arguments`,
+    GITHUB_WORKSPACE: `${root}/repository with spaces`,
+    GITHUB_OUTPUT: `${root}/outputs`,
+    EVENT_NAME: "workflow_dispatch",
+    BASE_SHA: "",
+    FAIL_ON_SEVERITY: "",
+    ...overrides,
+  });
+  return { ...result, directory, root, args: argumentsFor(directory) };
 }
 
 test("scans PR changes at the default merge checkout with literal arguments", () => {

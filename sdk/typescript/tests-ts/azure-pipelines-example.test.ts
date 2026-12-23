@@ -1,15 +1,10 @@
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { parse } from "yaml";
 import {
+  argumentsFor,
   runCliInstallation,
   runWorkflowScript,
 } from "./support/workflow-script.js";
@@ -98,12 +93,9 @@ function runStep(
       FAIL_ON_SEVERITY: "none",
       ...overrides,
     },
+    [], // Azure inline Bash does not enable errexit or pipefail.
   );
-  const argumentsPath = join(directory, "arguments");
-  const args = existsSync(argumentsPath)
-    ? readFileSync(argumentsPath, "utf8").split("\0").slice(0, -1)
-    : [];
-  return { ...result, directory, root, args };
+  return { ...result, directory, root, args: argumentsFor(directory) };
 }
 
 test("runs a report-only full scan outside the target checkout", () => {

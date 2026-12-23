@@ -18,7 +18,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+          # API 2026-03-10 omits merge_commit_sha on this endpoint.
+          gh api -H "X-GitHub-Api-Version: 2022-11-28" --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
             jq -r '.[] | select(.merged_at and .merge_commit_sha == env.GITHUB_SHA
               and .base.ref == "main" and .base.repo.full_name == env.GITHUB_REPOSITORY) | .number' |
             while read -r number; do

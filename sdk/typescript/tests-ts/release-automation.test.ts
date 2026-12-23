@@ -20,6 +20,7 @@ import { createTemporaryDirectoriesSync } from "./support/temporary-directories.
 import {
   gitText,
   bashCommand,
+  jqSetup,
   runCommand,
   writeSource,
 } from "./support/shell.js";
@@ -81,7 +82,7 @@ function runShell(
   env: NodeJS.ProcessEnv,
   options: { cwd?: string; timeout?: number } = {},
 ) {
-  return runCommand(bash, ["-c", script], {
+  return runCommand(bash, ["-c", `${jqSetup}\n${script}`], {
     ...options,
     env: { ...process.env, ...env },
   });
@@ -224,9 +225,6 @@ async function runPublisher(options: {
   return { ...result, writes: mutations };
 }
 
-// Native Windows jq otherwise writes CRLF into shell substitutions.
-const jqSetup =
-  process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : "";
 const archive = Buffer.from("verified codex security release artifact");
 const integrity =
   "sha512-" + createHash("sha512").update(archive).digest("base64");
@@ -389,7 +387,6 @@ async function runTagStep(
     });
   const result = await runShell(
     `
-${jqSetup}
 sleep() { echo "$1" >> waits; RESPONSES=$AFTER; }
 gh() {
   local endpoint=$2
@@ -479,7 +476,6 @@ async function runReleaseLabels(
     "Categorize pull request without checking out its code",
   );
   const mock = `
-${jqSetup}
 issue=repos/test/codex-security/issues/17
 repo_labels=repos/test/codex-security/labels
 gh() {
@@ -1710,7 +1706,6 @@ ${script}`,
         "Check Daybreak publication history",
         { NPM_EXIT: String(status), VERSIONS: versions },
         `
-${jqSetup}
 npm() {
   [[ "$1 $2 $3" == "view @openai/daybreak@>=0.0.0-0 version" ]] || return 64
   [[ " $* " == *" --registry=https://registry.npmjs.org/ "* ]] || return 65
@@ -2130,7 +2125,6 @@ node() {
     );
     const result = await runShell(
       `
-${jqSetup}
 package="@openai/codex-security@$RELEASE_VERSION"
 npm() {
   case "$1" in

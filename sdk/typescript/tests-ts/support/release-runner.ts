@@ -39,7 +39,6 @@ export function releaseRunner(
         ...bindValues(fields, context),
         ...extra,
       },
-      ["-e", "-o", "pipefail"],
     );
     const outputs: Record<string, string> = {};
     for (const line of readFileSync(output, "utf8").split(/\r?\n/)) {

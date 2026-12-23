@@ -33,8 +33,6 @@ const fake = readFileSync(
   new URL("./fixtures/gh-action-release.sh", import.meta.url),
   "utf8",
 );
-const binaryJq =
-  process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : "";
 function path(value: string) {
   return value.replaceAll("\\", "/");
 }
@@ -298,7 +296,6 @@ ${validate.run}`,
         SFW_ARGUMENTS: argumentsPath.replaceAll("\\", "/"),
         FIREWALL_EXIT: String(firewallExit),
       },
-      ["-e", "-o", "pipefail"],
     );
     expect(result.status, result.stderr).toBe(firewallExit);
     const args = readFileSync(argumentsPath, "utf8").split("\0").slice(0, -1);
@@ -426,7 +423,7 @@ function publication() {
         "action",
         publish,
         { INTERRUPT: interrupt, RELEASE_STORE: path(store) },
-        binaryJq + "\n" + fake,
+        fake,
       ),
     state: () => ({
       latest: read("published").trim(),

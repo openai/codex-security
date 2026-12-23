@@ -13,36 +13,25 @@ test("cache cleanup only deletes the merge ref of a PR merged at the pushed main
   const cleanup = workflow("clean-merged-pr-caches");
   expect(cleanup.on).toEqual({ push: { branches: ["main"] } });
   const repo = { full_name: "example/project" };
-  const merged = {
-    number: 42,
-    base: { repo, ref: "main" },
-    merged_at: "2026-01-01T00:00:00Z",
-    merge_commit_sha: "a".repeat(40),
-  };
-  const result = runWorkflowScript(
-    process.cwd(),
-    `gh() {
-      if [[ $1 == api ]]; then echo "$PULLS"; else echo "$*"; fi
-    }
-    ${process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : ""}
-    ${cleanup.jobs["clean"]!.steps![0]!.run}`,
-    {
-      GITHUB_REPOSITORY: repo.full_name,
-      GITHUB_SHA: merged.merge_commit_sha,
-      PULLS: JSON.stringify([
-        { ...merged, number: 1, merged_at: null },
-        { ...merged, number: 2, merge_commit_sha: "b".repeat(40) },
-        { ...merged, number: 3, base: { repo, ref: "other" } },
-        {
-          ...merged,
-          number: 4,
-          base: { repo: { full_name: "other/project" }, ref: "main" },
-        },
-        merged,
-      ]),
-    },
-    ["-e", "-o", "pipefail"],
-  );
+  const base = { ref: "main", repo };
+  const sha = "a".repeat(40);
+  const pr = { base, merge_commit_sha: sha, merged_at: "2026-01-01" };
+  const mock = `gh() {
+    if [[ $1 != api ]]; then echo "$*"; return; fi
+    [[ "$*" == *"X-GitHub-Api-Version: 2022-11-28"* ]] && echo "$PULLS"
+  }`;
+  const script = cleanup.jobs["clean"]!.steps![0]!.run;
+  const result = runWorkflowScript(process.cwd(), `${mock}\n${script}`, {
+    GITHUB_REPOSITORY: repo.full_name,
+    GITHUB_SHA: sha,
+    PULLS: JSON.stringify([
+      { ...pr, number: 1, merged_at: null },
+      { ...pr, number: 2, merge_commit_sha: "b".repeat(40) },
+      { ...pr, number: 3, base: { repo, ref: "other" } },
+      { ...pr, number: 4, base: { ...base, repo: { full_name: "a/b" } } },
+      { ...pr, number: 42 },
+    ]),
+  });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout.trim()).toBe(
     "cache delete --all --ref refs/pull/42/merge --succeed-on-no-caches --repo example/project",

@@ -1,8 +1,11 @@
-import { workflowBashCommand, writeSource } from "./support/shell.js";
-import { runCliInstallation } from "./support/workflow-script.js";
+import { writeSource } from "./support/shell.js";
+import {
+  argumentsFor,
+  runCliInstallation,
+  runWorkflowScript,
+} from "./support/workflow-script.js";
 import { releaseRunner } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
@@ -102,7 +105,7 @@ function fixture() {
     join(bin, "codex-security"),
     `#!/usr/bin/env bash
 printf '%s\\0' "$@" > "$RUNNER_TEMP/arguments"
-printf '%s\\n' "$MOCK_RESULT"
+echo '{"mock":true}'
 exit "$MOCK_EXIT_CODE"
 `,
     { mode: 0o755 },
@@ -116,42 +119,23 @@ function runStep(
   overrides: Record<string, string> = {},
 ) {
   const root = directory.replaceAll("\\", "/");
-  const result = spawnSync(
-    workflowBashCommand(),
-    ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step.run!],
-    {
-      cwd: join(directory, "invoice-desk"),
-      encoding: "utf8",
-      env: {
-        PATH: process.env["PATH"],
-        SYSTEMROOT: process.env["SYSTEMROOT"],
-        RUNNER_TEMP: root,
-        GITHUB_OUTPUT: `${root}/outputs`,
-        GITHUB_STEP_SUMMARY: `${root}/summary.md`,
-        GITHUB_SHA: "b".repeat(40),
-        SOURCE_SHA: sourceSha,
-        PR_NUMBER: "7",
-        ...workflow.env,
-        CODEX_SECURITY_VERSION: "0.13.0",
-        OPENAI_API_KEY: "synthetic-workflow-key",
-        MOCK_EXIT_CODE: "0",
-        MOCK_RESULT: '{"mock":true}',
-        SCAN_EXIT_CODE: "0",
-        SCAN_ELAPSED_SECONDS: "12",
-        PREVIOUS_CACHE_HIT: "false",
-        SCAN_CACHE_HIT: "true",
-        ...overrides,
-      },
-    },
-  );
-  if (result.error) throw result.error;
+  const result = runWorkflowScript(join(directory, "invoice-desk"), step.run, {
+    RUNNER_TEMP: root,
+    GITHUB_OUTPUT: `${root}/outputs`,
+    GITHUB_STEP_SUMMARY: `${root}/summary.md`,
+    GITHUB_SHA: "b".repeat(40),
+    SOURCE_SHA: sourceSha,
+    PR_NUMBER: "7",
+    ...workflow.env,
+    CODEX_SECURITY_VERSION: "0.13.0",
+    OPENAI_API_KEY: "synthetic-workflow-key",
+    SCAN_EXIT_CODE: "0",
+    SCAN_ELAPSED_SECONDS: "12",
+    PREVIOUS_CACHE_HIT: "false",
+    SCAN_CACHE_HIT: "true",
+    ...overrides,
+  });
   return { ...result, root };
-}
-
-function argumentsFor(directory: string) {
-  return readFileSync(join(directory, "arguments"), "utf8")
-    .split("\0")
-    .slice(0, -1);
 }
 
 const read = (dir: string, name: string) =>
