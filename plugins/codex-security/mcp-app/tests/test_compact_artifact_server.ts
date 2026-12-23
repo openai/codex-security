@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Finding } from "../src/models.ts";
@@ -980,13 +980,25 @@ test("a second server waits for an earlier Standard draft before resolving its t
   assert.deepEqual(scan.reviewState.deferred, []);
 });
 
-test("draft input errors identify malformed fields without echoing or dropping evidence", async (t) => {
+async function standardDraft(
+  t: TestContext,
+  files: Record<string, string> = {},
+) {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
+  for (const [file, content] of Object.entries(files))
+    await writeFile(path.join(repo, file), content);
   const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
     "start_codex_security_standard_scan",
     { targetPath: repo },
   );
+  const claim = { scanId, handoffClaimToken };
+  return { tools, scanDir, claim, draft: { ...workerDraft([]), ...claim } };
+}
+
+test("draft input errors identify malformed fields without echoing or dropping evidence", async (t) => {
+  const { tools, scanDir, claim, draft: parent } = await standardDraft(t);
+  const draft = { ...parent, complete: true };
   const sibling = {
     ...finding("other", fixtureFile),
     attackPath: null,
@@ -1001,12 +1013,6 @@ test("draft input errors identify malformed fields without echoing or dropping e
     reachability: "Public handler.",
     impact: "Script execution.",
     likelihood: "Requires a viewer.",
-  };
-  const draft = {
-    ...workerDraft([]),
-    scanId,
-    handoffClaimToken,
-    complete: true,
   };
   const before = await snapshotScanDraft(scanDir);
   const error = await tools.reject(
@@ -1056,7 +1062,7 @@ test("draft input errors identify malformed fields without echoing or dropping e
     ...draft,
     findings: [sibling, { ...row, attackPath: { ...attack, dataflow } }],
   });
-  await tools.call(complete, { scanId, handoffClaimToken });
+  await tools.call(complete, claim);
   const { findings } = await readJson(scanDir, "findings.json");
   assert.equal(findings.length, 2);
   const saved = findings.find((f: Finding) => f.ruleId === row.ruleId);
@@ -1065,18 +1071,11 @@ test("draft input errors identify malformed fields without echoing or dropping e
 });
 
 test("a grouped preview candidate keeps its distinct trigger through sealing", async (t) => {
-  const { repo, connect } = await artifactFixture(t);
-  const tools = await connect();
-  await writeFile(
-    path.join(repo, fixtureFile),
-    "preview.srcdoc = decodeURIComponent(location.hash.slice(1));\n" +
+  const { tools, scanDir, claim, draft } = await standardDraft(t, {
+    [fixtureFile]:
+      "preview.srcdoc = decodeURIComponent(location.hash.slice(1));\n" +
       'onmessage = e => { if (e.data === "clear") localStorage.removeItem("note"); };\n',
-  );
-  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-    "start_codex_security_standard_scan",
-    { targetPath: repo },
-  );
-  const draft = { ...workerDraft([]), scanId, handoffClaimToken };
+  });
   const opener = {
     ...finding("clear", fixtureFile),
     title: "External messages can delete notes",
@@ -1137,7 +1136,7 @@ test("a grouped preview candidate keeps its distinct trigger through sealing", a
   await tools.call(recordDraft, { ...grouped, findings: [merged] });
   // An additions-only final draft can rely on the checkpoint.
   await tools.call(recordDraft, draft);
-  await tools.call(complete, { scanId, handoffClaimToken });
+  await tools.call(complete, claim);
   const { findings } = await readJson(scanDir, "findings.json");
   assert.deepEqual(
     findings.map((row: Finding) => row.summary),
@@ -1146,19 +1145,11 @@ test("a grouped preview candidate keeps its distinct trigger through sealing", a
 });
 
 test("the final scope can explain a deferred parser lead without publishing its raw evidence", async (t) => {
-  const { repo, connect } = await artifactFixture(t);
-  const tools = await connect();
-  await writeFile(
-    path.join(repo, "src/fixture.py"),
-    'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
-  );
-  await writeFile(path.join(repo, "requirements.txt"), "paper-reader==1.4.0\n");
-  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-    "start_codex_security_standard_scan",
-    { targetPath: repo },
-  );
-  const claim = { scanId, handoffClaimToken };
-  const draft = { ...workerDraft([]), ...claim };
+  const { tools, scanDir, claim, draft } = await standardDraft(t, {
+    "src/fixture.py":
+      'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
+    "requirements.txt": "paper-reader==1.4.0\n",
+  });
   const candidateId = "document-marker";
   const reason =
     "src/fixture.py passes raw headers to paper-reader 1.4.0. Inspect the locked source to check whether a header can select a script evaluator.";
