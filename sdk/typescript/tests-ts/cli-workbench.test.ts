@@ -269,14 +269,20 @@ describe("CLI workbench", () => {
       expect(tty).toContain(text);
   });
 
-  test("findings show returns only the requested occurrence and prints its saved decision", async () => {
+  test("findings show previews the selected occurrence without inferring runtime reproduction", async () => {
     const finding = {
       title: "Example",
       occurrenceId: "occ_a",
       scanId: "scan",
       targetPath: "/repo",
       severity: "high",
+      confidence: { level: "high" },
       triage: { status: "closed", note: "Reviewed earlier" },
+      validation: {
+        method: "Static source review",
+        disposition: "confirmed",
+        limitations: ["No runtime available"],
+      },
     };
     const deps = {
       onWorkbench: (args: readonly string[]) => {
@@ -290,6 +296,11 @@ describe("CLI workbench", () => {
       stdout: true,
     });
     expect(tty).toContain("Reviewed earlier");
+    expect(tty).toContain("VALIDATION PREVIEW");
+    expect(tty).toContain("Static source review");
+    expect(tty).toContain("confirmed");
+    expect(tty).toContain("No runtime available");
+    expect(tty.toLowerCase()).not.toContain("reproduced");
     expect(
       await historyError(["findings", "show", "different"], {
         onWorkbench: () => ({ finding }),

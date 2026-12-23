@@ -17,6 +17,61 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  const showFinding = (validation?: unknown) =>
+    renderScanHistory(
+      { finding: { severity: "high", title: "Example", validation } },
+      "finding",
+      { ...plain, columns: 56 },
+    );
+
+  test("shows the recorded validation result and wraps evidence without terminal escapes", () => {
+    const output = showFinding({
+      method: "Isolated test",
+      result: "Reproduced",
+      summary: "Ran the saved test",
+      assertions: ["Destination changed"],
+      evidenceRefs: ["sink"],
+      evidence_refs: ["sink", "source"],
+      evidence: [
+        "\x1b[31mObserved\x1b[0m the same result on both test runs",
+        "Exit code 1",
+      ],
+      counterEvidence: ["Control passed"],
+    });
+    expect(output).toContain("Reproduced");
+    expect(output).toContain("Ran the saved test");
+    expect(output).toContain("Destination changed");
+    expect(output).toContain("sink · source");
+    expect(output).not.toContain("sink · sink");
+    expect(output.replace(/\s+/g, " ")).toContain(
+      "Observed the same result on both test runs",
+    );
+    expect(output).toContain("Exit code 1");
+    expect(output).toContain("Control passed");
+    expect(output).not.toContain("\x1b");
+    for (const line of output.split("\n")) {
+      expect(stringWidth(line)).toBeLessThanOrEqual(56);
+    }
+  });
+
+  test("distinguishes an unavailable validation method from a recorded blocker", () => {
+    for (const validation of [undefined, null, { method: "  " }]) {
+      const output = showFinding(validation);
+      expect(output).toContain("Unavailable in preview");
+      expect(output.toLowerCase()).not.toContain("blocked");
+    }
+    const blocked = showFinding({
+      status: "blocked",
+      conclusion: "Needs a runtime check",
+      evidence: "Runner unavailable",
+    });
+    expect(blocked).toContain("Unavailable in preview");
+    expect(blocked).toContain("blocked");
+    expect(blocked).toContain("Needs a runtime check");
+    expect(blocked).toContain("Runner unavailable");
+    expect(blocked).toContain("report.md");
+  });
+
   test("rejects the wrong history reply before rendering an empty page", () => {
     expect(() => renderScanHistory({ scans: [] }, "compare", plain)).toThrow(
       "findings",

@@ -420,6 +420,33 @@ export function renderScanHistory(
       ["REMEDIATION", entry["remediation"]],
     ] as const)
       if (value) wrap(clean(value), 15, `  ${strong(label.padEnd(11))}  `);
+
+    const validation = asRecord(entry["validation"]);
+    const refs = [validation?.["evidenceRefs"], validation?.["evidence_refs"]];
+    lines.push("", `  ${strong("VALIDATION PREVIEW")}`);
+    for (const [label, value] of [
+      ["METHOD", validation?.["method"]],
+      ["STATUS", validation?.["status"]],
+      ["DISPOSITION", validation?.["disposition"]],
+      ["RESULT", validation?.["result"]],
+      ["CONCLUSION", validation?.["conclusion"]],
+      ["SUMMARY", validation?.["summary"]],
+      ["ASSERTIONS", validation?.["assertions"]],
+      ["EVIDENCE", validation?.["evidence"]],
+      ["EVIDENCE REFS", [...new Set(refs.flat())]],
+      ["COUNTEREVIDENCE", validation?.["counterEvidence"]],
+      ["LIMITATIONS", validation?.["limitations"]],
+    ] as const) {
+      const items = (Array.isArray(value) ? value : [value])
+        .filter((item) => typeof item === "string")
+        .map((item) => clean(item).trim())
+        .filter(Boolean);
+      if (label === "METHOD" && !items.length)
+        items.push("Unavailable in preview");
+      if (items.length)
+        wrap(items.join(" · "), 19, `  ${strong(label.padEnd(15))}  `);
+    }
+    wrap("Details may be shortened or omitted. See report.md if available.", 2);
   } else if (command === "findings") {
     const result = historyViews[command].parse(reply);
     const findings = result.findings;
