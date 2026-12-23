@@ -30,6 +30,7 @@ const findingView = z.looseObject({
 const historyFindings = z.array(findingView);
 const progress = z.looseObject({
   status: z.string(),
+  discoveryDeadlineAt: z.iso.datetime().optional().catch(undefined),
   coverage: record.nullish(),
   lastObservedPhase: z
     .object({ phase: z.string(), observedAt: z.string() })
@@ -182,6 +183,17 @@ export function renderScanHistory(
   const dim = (value: string): string => paint(value, 90);
   const strong = (value: string): string => paint(value, 1);
   const accent = (value: string): string => paint(value, 36);
+  const now = options.now ?? Date.now();
+  const pauseMessage = ({ discoveryDeadlineAt }: z.infer<typeof progress>) => {
+    const label = "Usage limit reached. Discovery deadline";
+    if (!discoveryDeadlineAt) return `${label} unavailable.`;
+    const utc = discoveryDeadlineAt
+      .replace("T", " ")
+      .replace(/(?:\.000)?Z$/u, " UTC");
+    return now >= Date.parse(discoveryDeadlineAt)
+      ? `${label} passed (${utc}). Resume only reports saved evidence.`
+      : `${label} ${utc}. Resume before then to continue discovery.`;
+  };
   const separator = `  ${accent("·")}  `;
   const scanStatusLabel = (status: string) =>
     paint(
@@ -391,13 +403,12 @@ export function renderScanHistory(
           lines.push(display(line));
         }
       }
-      if (status === "paused") wrap("Usage limit reached.", 4);
+      if (status === "paused") wrap(pauseMessage(scan.progress), 4);
       const updatedAt = scan["updatedAt"];
       if (
         status === "running" &&
         typeof updatedAt === "string" &&
-        savedMilliseconds(updatedAt, "ceil") <=
-          (options.now ?? Date.now()) - STALE_SCAN_MILLISECONDS
+        savedMilliseconds(updatedAt, "ceil") <= now - STALE_SCAN_MILLISECONDS
       ) {
         lines.push(display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`));
         if (
@@ -483,7 +494,7 @@ export function renderScanHistory(
     if (status === "paused") {
       message(
         strong("RESUME"),
-        "Usage limit reached. After it resets, ask Codex to resume this scan ID in the owning thread. The discovery deadline continues during the pause.",
+        `${pauseMessage(result.progress)} After the allowance resets, ask Codex to resume this scan ID in the owning thread.`,
       );
     }
     if (canonicalCoverage)

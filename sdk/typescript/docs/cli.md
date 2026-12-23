@@ -1165,7 +1165,8 @@ report to recover. A scan marked `failed` can't resume.
 When a plugin Deep Scan reaches a renewable usage limit, history shows
 `PAUSED` if the scan can resume. JSON retains `progress.status: "running"`
 and includes `progress.pauseReason: "usage_limit"`, `progress.resumeAvailable`
-and `progress.resumeGeneration`. After the allowance resets, ask Codex in
+and `progress.resumeGeneration`. When available, `progress.discoveryDeadlineAt`
+gives the original deadline in UTC. After the allowance resets, ask Codex in
 the original thread to resume the scan by ID with the original checkout.
 The discovery deadline continues during the pause. After expiry, resuming
 reports the evidence already collected.

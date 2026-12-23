@@ -28,18 +28,35 @@ describe("scan history renderer", () => {
         pauseReason: "usage_limit",
       },
     };
-    const details = show(paused);
-    const history = renderScanHistory({ scans: [paused] }, "list", plain);
-    for (const output of [details, history]) {
-      expect(output).toContain("PAUSED");
-      expect(output).toContain("Usage limit");
-      expect(output).not.toContain("RUNNING");
+    const discoveryDeadlineAt = "2026-12-22T16:30:00.125Z";
+    const deadline = Date.parse(discoveryDeadlineAt);
+    const timed = {
+      ...paused,
+      progress: { ...paused.progress, discoveryDeadlineAt },
+    };
+    for (const now of [deadline - 1, deadline]) {
+      const options = { ...plain, now, columns: 48 };
+      const details = renderScanHistory(timed, "show", options);
+      expect(details).toMatch(/owning\s+thread/);
+      const history = renderScanHistory({ scans: [timed] }, "list", options);
+      for (const output of [details, history]) {
+        const text = output.replace(/\s+/gu, " ");
+        expect(text).toContain("PAUSED");
+        expect(text).toContain("Usage limit");
+        expect(text).toContain("2026-12-22 16:30:00.125 UTC");
+        expect(text).toContain(
+          now < deadline ? "continue discovery" : "only reports saved evidence",
+        );
+        expect(text).not.toContain("RUNNING");
+      }
     }
-    expect(details).toMatch(/owning\s+thread/);
-    expect(details).toContain("deadline");
-    expect(show({ ...paused, progress: { status: "running" } })).toContain(
-      "RUNNING",
-    );
+    expect(show(paused)).toContain("deadline unavailable");
+    const resumed = show({
+      ...paused,
+      progress: { status: "running", discoveryDeadlineAt },
+    });
+    expect(resumed).toContain("RUNNING");
+    expect(resumed).not.toContain("deadline");
   });
 
   test("rejects the wrong history reply before rendering an empty page", () => {
