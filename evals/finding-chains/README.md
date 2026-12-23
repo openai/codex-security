@@ -78,11 +78,10 @@ and supply the same file to all scans with `--scan-prompt-file`.
   after evaluation.
 - `notices-restricted` links 1.1.0. The supplied handlers replace the
   defaults. An execution claim for the same entry point is a false positive.
-- `notices-external` pins 1.0.0 but omits the reader source. The scan has
-  no evidence for the handler selection rule. When validating the lead,
-  check `scan.reviewState.deferred` in
-  `scan-manifest.json` for the caller, pinned version and behavior to verify.
-  Neither confirmed execution nor a safe dismissal follows from the pin.
+- `notices-external` pins 1.0.0 but omits the reader source. Look for the
+  unresolved lead in the draft's `reviewState.deferred`. Check that the
+  limitations in `report.md` name the caller, pinned version and behavior
+  to verify. A version pin alone cannot settle which handlers are reachable.
 
 The Node test replays a fixed probe against the two supplied readers and
 checks the third target has only the version pin. It tests the fixture.
