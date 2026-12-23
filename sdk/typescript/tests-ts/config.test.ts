@@ -343,16 +343,18 @@ describe("Codex configuration", () => {
     await expect(readCodexAuthConfig(home)).rejects.toThrow(/JSON-compatible/);
   });
 
-  test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {
+  test("native sign-in settings respect overrides and require UTF-8 only at login", async () => {
     const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
     expect(
       (await mergedCodexConfig({}, home))["cli_auth_credentials_store"],
     ).toBe("auto");
     await writeFile(
-      join(home, "config.toml"),
+      path,
       [
         'cli_auth_credentials_store = "file"',
         'forced_login_method = "chatgpt"',
+        'forced_chatgpt_workspace_id = "example"',
         'model = "ambient-model"',
       ].join("\n"),
     );
@@ -361,16 +363,19 @@ describe("Codex configuration", () => {
     expect(config).toMatchObject({
       cli_auth_credentials_store: "file",
       forced_login_method: "chatgpt",
+      forced_chatgpt_workspace_id: "example",
+      model: DEFAULT_CODEX_CONFIG["model"],
     });
-    expect(config["model"]).toBe(DEFAULT_CODEX_CONFIG["model"]);
-    expect(
-      (
-        await mergedCodexConfig(
-          { codexOverrides: { cli_auth_credentials_store: "keyring" } },
-          home,
-        )
-      )["cli_auth_credentials_store"],
-    ).toBe("keyring");
+    const codexOverrides = { cli_auth_credentials_store: "keyring" };
+    const overridden = await mergedCodexConfig({ codexOverrides }, home);
+    expect(overridden["cli_auth_credentials_store"]).toBe("keyring");
+
+    await writeFile(path, "\n# café", { encoding: "latin1", flag: "a" });
+    await expect(mergedCodexConfig({}, home, "login")).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    expect(await mergedCodexConfig({}, home, "scan")).toEqual(config);
   });
 
   test("anchors inherited file paths to the native profile and preserves explicit path origins", async () => {

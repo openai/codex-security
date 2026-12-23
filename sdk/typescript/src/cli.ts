@@ -13,7 +13,7 @@ import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
   DUPLICATE_SIGNAL_WINDOW_MS,
-  listenForAbort,
+  commandSignal,
   listenForSignals,
   type SignalName,
 } from "./cli-signals.js";
@@ -22,9 +22,12 @@ import {
   daybreakAccountType,
   preferredPatchModel,
 } from "./cli-daybreak.js";
-import type {
+import {
+  continueDependencyInvestigation,
+  createDependencyCoordinatorSession,
   DependencyCoordinatorRecovery,
-  DependencyCoordinatorEvents,
+  recoveredDependencyTurn,
+  type DependencyCoordinatorEvents,
 } from "./validation/analyzers/repository/coordinator.js";
 import {
   createLegacyCheckCli,
@@ -32,11 +35,18 @@ import {
   runInvestigation,
   type DependencyAgentRequest,
   type DependencyCliContext,
+  type InvestigationOverrides,
 } from "./validation/cli.js";
+import {
+  createDependencyEvidenceCapture,
+  investigationServer,
+  selectDependencyEvidenceServers,
+} from "./validation/evidence-sources.js";
 import { investigationOptions } from "./validation/options.js";
 import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
 import { investigationSkill } from "./validation/instructions.js";
 import {
+  nativePermissionPreflight,
   preflightConfigOverrides,
   providerPreflightCommand,
   withCodexPreflightLock,
@@ -44,6 +54,7 @@ import {
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import {
   isNonEmptyString,
+  isSafeNonNegativeInteger,
   notify,
   parseJson,
   unwrapJsonFence,
@@ -127,6 +138,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import type { ValidateFunction } from "ajv/dist/2020.js";
 import { formatCliHelp } from "./cli-help.js";
 import {
+  escapeFindingOutput,
   escapeReportOutput,
   formatOutputView,
   type TokenView,
@@ -159,12 +171,13 @@ import {
   environmentValue,
   formatEnvironmentVariableRemovalGuidance,
   initialCredentialsAvailable,
-  scanCodexHome,
   findingPages,
+  readFindingPage,
+  type FindingQuery,
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
-  runtimeScanAuthentication,
+  withStoredCredentialType,
   selectedScanEnvironment,
   type DeepScanOptions,
   type ScanAuthMode,
@@ -287,6 +300,7 @@ import {
   resolveCompletedScan,
   resolveWorkflowScan,
   type SavedScanDependencies,
+  requireResumeContext,
 } from "./saved-scan.js";
 import {
   publishFindingsCsvToCloud,
@@ -752,6 +766,25 @@ const CREATE_PR_OPTION = optInFlag(
 const ASSESS_PATCH_RISK_OPTION = optInFlag(
   "Assess the completed patch and return the risk report.",
 );
+const DEFAULT_MULTI_PASS_MODEL = "gpt-6-sol";
+const MULTI_PASS_OPTIONS = commandOptions({
+  candidates: positiveInteger
+    .optional()
+    .describe(
+      "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
+    ),
+  allowNoPatch: optInFlag(
+    "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
+  ),
+  maxRounds: positiveInteger
+    .optional()
+    .meta({ default: 3 })
+    .describe("Maximum rounds per finding in multi-pass mode (default: 3)."),
+  solverModel: "Override --model for all multi-pass solvers.",
+  reviewerModel: "Override --model for all three multi-pass reviewers.",
+  judgeModel:
+    "Override --model for the multi-pass judge, including reassessment.",
+});
 
 function optionValue(flag: string) {
   return z
@@ -2415,7 +2448,9 @@ async function runCodexSkillProcess(
           ...resolved.configOverrides.flatMap((value) => ["--config", value]),
         ];
       const stored =
-        authentication.method === "stored_credentials" && requiresOpenAiAuth;
+        authentication.method === "stored_credentials" && requiresOpenAiAuth
+          ? authentication
+          : undefined;
       const isolated =
         !stored &&
         (validationProvider ||
@@ -2482,22 +2517,14 @@ async function runCodexSkillProcess(
         ) {
           throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
         }
-        authentication = await runtimeScanAuthentication(
-          selected,
-          codexHome,
-          output.auth,
-          provider,
-        );
+        authentication = await withStoredCredentialType(stored, codexHome);
         checkPatchAccount =
-          authentication.method === "stored_credentials" &&
           output.appServer?.threadSource ===
-            CODEX_SECURITY_THREAD_SOURCES.remediation;
+          CODEX_SECURITY_THREAD_SOURCES.remediation;
         if (output.appServer !== undefined) {
-          const controller = new AbortController();
-          const signal = output.signal ?? controller.signal;
-          const removeSignals = output.signal
-            ? undefined
-            : listenForAbort(DEFAULT_DEPENDENCIES, controller);
+          const { signal, removeSignals } = output.signal
+            ? { signal: output.signal, removeSignals: undefined }
+            : commandSignal(DEFAULT_DEPENDENCIES);
           try {
             args = [
               ...args,
@@ -2755,15 +2782,8 @@ async function runCodexSkillProcess(
         await rm(emptyHome, { recursive: true, force: true });
       }
     }
-    const recovery: DependencyCoordinatorRecovery | undefined = output
-      ?.appServer?.linkedEvidence
-      ? {
-          sent: false,
-          terminalError: false,
-          pendingWrites: new Set(),
-          parents: new Map(),
-          usage: new Map(),
-        }
+    const recovery = output?.appServer?.linkedEvidence
+      ? new DependencyCoordinatorRecovery()
       : undefined;
     for (let attempt = 0; ; attempt++) {
       output?.signal?.throwIfAborted();
@@ -2847,7 +2867,7 @@ async function runCodexSkillProcess(
           });
         }
         const captured = Promise.race([
-          output === undefined || invocation.stdout === null
+          output === undefined || !invocation.stdout
             ? forwarded?.then(() => undefined)
             : readSkillCommandOutput(
                 invocation.stdout,
@@ -3078,21 +3098,13 @@ async function skillStartupConfigOverrides(
       (entry): entry is [string, string] => entry[1] !== undefined,
     ),
   );
-  const native = await import(
-    pathToFileURL(
-      join(
-        await bundledPluginRoot(),
-        "mcp",
-        "permission-profile-preflight.mjs",
-      ),
-    ).href
-  );
+  const native = await nativePermissionPreflight();
   // A private user-file layer applies consent before native startup without
   // sharing it across scans or overriding native project/CLI precedence.
   const preflightHome = await mkdtemp(
     join(configuredCodexHome(environment), ".startup-"),
   );
-  let response: JsonObject;
+  let response: unknown;
   try {
     const preflightConfig: NativeCodexConfig =
       await readNativeCodexHomeConfig(environment);
@@ -3106,7 +3118,7 @@ async function skillStartupConfigOverrides(
       ...nativeEnvironment,
       CODEX_HOME: preflightHome,
     };
-    response = (await withCodexPreflightLock(preflightEnvironment, signal, () =>
+    response = await withCodexPreflightLock(preflightEnvironment, signal, () =>
       native.readDeepScanRuntimeConfigWithOrigins({
         codexPath: command.command,
         appServerArgs: args,
@@ -3116,12 +3128,11 @@ async function skillStartupConfigOverrides(
         signal,
         context: "helper",
       }),
-    )) as JsonObject;
+    );
   } finally {
     await rm(preflightHome, { recursive: true, force: true });
   }
-  const origins = response["origins"];
-  const layers = response["layers"];
+  const { origins, layers } = asRecord(response) ?? {};
   const malformed = () =>
     new CodexSecurityError(
       "Codex did not return configuration origins for inherited startup settings.",
@@ -3168,6 +3179,7 @@ async function skillStartupConfigOverrides(
         continue;
       const override = layer["config"][key];
       if (override !== undefined) {
+        if (!isJsonSetting(override)) throw malformed();
         inherited = deepMerge(inherited, { [key]: override });
       }
     }
@@ -3401,13 +3413,16 @@ export async function main(
       removeSignals();
     }
   }
+  let findingResult: unknown;
   async function runFindingCommand<T>(
     canceled: string,
     run: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     const { signal, removeSignals } = commandSignal(dependencies);
     try {
-      return await run(signal);
+      const result = await run(signal);
+      if (frameworkFlags.filters.length) findingResult = result;
+      return result;
     } catch (error) {
       errorOutput.write(
         `${CLI_NAME}: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
@@ -3483,9 +3498,8 @@ export async function main(
     operation: (options: ScanComparisonOptions) => Promise<JsonObject>,
     selection: ModelCliOptions,
   ): Promise<JsonObject> => {
-    const controller = new AbortController();
-    const removeListeners = listenForAbort(dependencies, controller, (signal) =>
-      dependencies.forceExit(signal),
+    const { signal, removeSignals } = commandSignal(dependencies, (name) =>
+      dependencies.forceExit(name),
     );
     let previousProgress = "";
     try {
@@ -3496,7 +3510,7 @@ export async function main(
           : { reasoningEffort: selection.effort }),
         environment: dependencies.environment,
         workingDirectory: dependencies.currentDirectory(),
-        signal: controller.signal,
+        signal,
         onProgress(progress) {
           if (errorOutput.isTTY !== true || progress.phase === "complete")
             return;
@@ -3509,11 +3523,11 @@ export async function main(
           errorOutput.write(`${CLI_NAME}: ${message}\n`);
         },
       });
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       return result;
     } catch (error) {
-      const interrupted = controller.signal.reason;
-      exitCode = interruptedExitCode(controller.signal) ?? 2;
+      const interrupted = signal.reason;
+      exitCode = interruptedExitCode(signal) ?? 2;
       const message =
         interrupted === "SIGINT"
           ? "Finding matching canceled by Ctrl-C. Saved comparisons are preserved."
@@ -3523,7 +3537,7 @@ export async function main(
       errorOutput.write(`${CLI_NAME}: ${diagnosticLines(message)}\n`);
       throw error;
     } finally {
-      removeListeners();
+      removeSignals();
     }
   };
   const matchScanPair = async (
@@ -3756,8 +3770,9 @@ export async function main(
           offset !== undefined ||
           limit !== undefined
         ) {
-          const response = await dependencies.runWorkbench(
-            workbenchArgs(scan ? "list-findings" : "list-global-findings", {
+          const result = await readFindingPage(
+            dependencies.runWorkbench,
+            {
               scanId: scan,
               repository: requestedRepository,
               query,
@@ -3765,18 +3780,14 @@ export async function main(
               status: status ?? (scan ? undefined : "open"),
               offset,
               limit,
-            }),
+            },
+            true,
           );
-          const page = scan ? response["findingsPage"] : response;
-          if (
-            !isJsonObject(page) ||
-            !Array.isArray(page["findings"]) ||
-            page["projectionAvailable"] === false
-          )
+          if (!result)
             throw new CodexSecurityError("Saved findings are unavailable.");
           return presentHistory(
             {
-              ...page,
+              ...result.page,
               ...(requestedRepository
                 ? { repository: requestedRepository }
                 : {}),
@@ -3882,21 +3893,20 @@ export async function main(
     options: z.object({}),
     output: jsonDocument,
     async run({ args }) {
-      const controller = new AbortController();
-      const remove = listenForAbort(dependencies, controller);
+      const { signal, removeSignals } = commandSignal(dependencies);
       try {
         const repository = await normalizeRepository(
           resolveRepositoryPath(
             args.repository ?? ".",
             dependencies.currentDirectory(),
           ),
-          controller.signal,
+          signal,
         );
         const { exportDependencyAlerts } =
           await import("./dependency-tools.js");
         return await exportDependencyAlerts(
           repository,
-          controller.signal,
+          signal,
           (warning) =>
             writeOptionalDiagnostic(
               errorOutput,
@@ -3905,11 +3915,11 @@ export async function main(
           dependencies.requestLeadData,
         );
       } catch (error) {
-        exitCode = interruptedExitCode(controller.signal) ?? 2;
+        exitCode = interruptedExitCode(signal) ?? 2;
         errorOutput.write(`${CLI_NAME}: ${diagnosticValue(error)}\n`);
         throw error;
       } finally {
-        remove();
+        removeSignals();
       }
     },
   });
@@ -4007,10 +4017,10 @@ export async function main(
             if (fullOutput && scan["findingsTruncated"]) {
               scan["findings"] = await Array.fromAsync(
                 workbenchFindings(
-                  workbenchArgs("list-findings", {
+                  {
                     scanId: scan.scanId,
                     limit: z.number().optional().parse(scan["findingCount"]),
-                  }),
+                  },
                   dependencies,
                 ),
               );
@@ -4110,14 +4120,7 @@ export async function main(
           const saved = await dependencies.runWorkbench(
             workbenchArgs("get-cli-scan-resume", { scanId: args.scanId }),
           );
-          if (
-            typeof saved["scanId"] !== "string" ||
-            typeof saved["scanDir"] !== "string"
-          ) {
-            throw new CodexSecurityError(
-              "The workbench returned invalid scan resume context.",
-            );
-          }
+          const { scanId, scanDir } = requireResumeContext(saved, args.scanId);
           const directory = dependencies.currentDirectory();
           const { scanInputs, ...replay } =
             await prepareScanArgumentsFromRecipe(
@@ -4127,10 +4130,10 @@ export async function main(
               dependencies.environment,
               options,
             );
-          const outputDir = resolveCliPath(directory, saved["scanDir"]);
+          const outputDir = resolveCliPath(directory, scanDir);
           scanArguments = {
             ...replay,
-            resumeScanId: saved["scanId"],
+            resumeScanId: scanId,
             outputDir,
             knowledgeBaseSnapshot: replay.knowledgeBasePaths.length
               ? await restoreScanKnowledge(
@@ -4212,6 +4215,8 @@ export async function main(
             throw new CodexSecurityError(
               "The workbench returned invalid scan rerun context.",
             );
+          if (parentScanId !== undefined)
+            requireSelectedScan(scanId, parentScanId, localScan === undefined);
           if (
             isJsonObject(recipe) &&
             recipe["import"] !== undefined &&
@@ -4640,7 +4645,10 @@ export async function main(
                   dependencies.environment,
                 )
               : undefined;
-          removeSignalListeners = listenForSignals(dependencies, cancel).remove;
+          removeSignalListeners = listenForSignals(
+            dependencies,
+            cancel,
+          ).removeSignals;
           if (csvPath !== undefined) {
             const result = await (
               dependencies.publishFindingsCsvToCloud ??
@@ -6373,7 +6381,7 @@ export async function main(
                 chooseAuthentication: async (config, auth, signal) => {
                   const effectiveConfig = await mergedCodexConfig(
                     config,
-                    scanCodexHome(dependencies.environment),
+                    configuredCodexHome(dependencies.environment),
                   );
                   return await chooseInteractiveAuthentication(
                     {
@@ -7123,13 +7131,11 @@ export async function main(
               },
             );
             for (const refusal of result.refusals ?? []) {
-              try {
-                errorOutput.write(
-                  `${CLI_NAME}: ${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.\n`,
-                );
-              } catch {
-                // Optional diagnostics must not discard the completed result.
-              }
+              const message = `${refusal.stage} refused by ${refusal.model} for ${refusal.findingIds.join(", ")}: ${refusal.reason} No decision was made; affected pairs were kept separate.`;
+              writeOptionalDiagnostic(
+                errorOutput,
+                `${CLI_NAME}: ${diagnosticValue(message)}\n`,
+              );
             }
             return result;
           });
@@ -7218,19 +7224,15 @@ export async function main(
       ),
       output: jsonDocument.optional(),
       async run({ args, options, format }) {
-        const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
-        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
           } catch {}
         };
-        const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
-          dependencies,
-          (signal) => controller.abort(signal),
-        );
+        const { signal, onInterrupt, removeSignals } =
+          commandSignal(dependencies);
         try {
           const directory = dependencies.currentDirectory();
           const repository = resolveInputPath(
@@ -7286,7 +7288,7 @@ export async function main(
           ) {
             const dashboardConfig = await mergedCodexConfig(
               config,
-              scanCodexHome(dependencies.environment),
+              configuredCodexHome(dependencies.environment),
             );
             const candidate = new ScanDashboard(errorOutput, {
               repository,
@@ -7346,14 +7348,6 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
-                    // Measurements precede legacy totals, which omit incomplete readings.
-                    if (event.type === "measurement")
-                      measuredComponents.add(event.componentId);
-                    else if (
-                      (event.type === "usage" || event.type === "cost") &&
-                      measuredComponents.has(event.componentId)
-                    )
-                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -7379,7 +7373,7 @@ export async function main(
                 );
             },
             environment: dependencies.environment,
-            signal: controller.signal,
+            signal,
             onProgress: (component) => {
               if (dashboard !== null) dashboard.updateComponent(component);
               else {
@@ -7453,7 +7447,7 @@ export async function main(
             };
           }
           exitCode =
-            interruptedExitCode(controller.signal) ??
+            interruptedExitCode(signal) ??
             (result.failed || result.deduplication?.status === "failed"
               ? 2
               : result.policyFailed
@@ -7469,10 +7463,10 @@ export async function main(
           return { ...result };
         } catch (error) {
           stopDashboard();
-          failCommand(error, interruptedExitCode(controller.signal));
+          failCommand(error, interruptedExitCode(signal));
         } finally {
           stopDashboard();
-          removeSignalListeners();
+          removeSignals();
         }
       },
     })
@@ -7685,6 +7679,7 @@ export async function main(
                       );
                       return undefined;
                     }
+                    requireResumeContext(saved, scan.scanId, scanDir);
                     const session =
                       typeof saved["threadId"] === "string"
                         ? await findScanSession(
@@ -8468,11 +8463,9 @@ export async function main(
                   repository,
                   identifiers.length,
                 );
-            const controller = batchedVerification
-              ? new AbortController()
+            const command = batchedVerification
+              ? commandSignal(dependencies)
               : undefined;
-            const removeSignals =
-              controller && listenForAbort(dependencies, controller);
             try {
               progress?.startVerification();
               for (const findings of batches) {
@@ -8497,7 +8490,7 @@ export async function main(
                     auth: options.auth,
                     cyberAccessProgram: "auto",
                     verificationIds: batchIds,
-                    signal: controller?.signal,
+                    signal: command?.signal,
                     verificationMode: options.verificationMode,
                     environment,
                     onEvent: progress?.observe,
@@ -8507,7 +8500,7 @@ export async function main(
                   frameworkExit = exitCode;
                   return undefined;
                 }
-                controller?.signal.throwIfAborted();
+                command?.signal.throwIfAborted();
                 if (exitCode !== 0) {
                   const diagnostic = diagnostics.text();
                   const message = diagnostic.trim();
@@ -8528,13 +8521,13 @@ export async function main(
                   ? 1
                   : 0;
             } catch (error) {
-              if (!controller?.signal.aborted) throw error;
+              if (!command?.signal.aborted) throw error;
             } finally {
               progress?.stop();
-              removeSignals?.();
+              command?.removeSignals();
             }
-            if (controller?.signal.aborted) {
-              exitCode = controller.signal.reason === "SIGINT" ? 130 : 143;
+            if (command?.signal.aborted) {
+              exitCode = command.signal.reason === "SIGINT" ? 130 : 143;
               frameworkExit = exitCode;
               return undefined;
             }
@@ -8606,24 +8599,11 @@ export async function main(
           .describe(
             "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
-        candidates: positiveInteger
-          .optional()
-          .describe(
-            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
-          ),
-        allowNoPatch: optInFlag(
-          "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
-        ),
-        maxRounds: positiveInteger
-          .optional()
-          .meta({ default: 3 })
-          .describe(
-            "Maximum rounds per finding in multi-pass mode (default: 3).",
-          ),
+        ...MULTI_PASS_OPTIONS.shape,
         verificationMode: VERIFICATION_MODE_OPTION,
         auth: SKILL_AUTH_OPTION,
         ...modelOptions(
-          `Pin the patch model. On OpenAI, prefer Daybreak Blue when available and ${PREFERRED_PATCH_MODEL} when compatible with your effort and access settings. Otherwise use ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}. Use --codex daybreak=false for Standard.`,
+          `Set the shared patch model. On OpenAI, multi-pass defaults to ${DEFAULT_MULTI_PASS_MODEL}. Standard patches use ${PREFERRED_PATCH_MODEL} when compatible and ${DEFAULT_SCAN_MODEL_CONFIGURATION.model} otherwise. The CLI requests Daybreak Blue when available. Use --codex daybreak=false for Standard access.`,
         ).shape,
         externalSandbox: optInFlag(
           "Use the container's isolation instead of the Codex sandbox (default: false).",
@@ -8696,14 +8676,14 @@ export async function main(
               throw new CodexSecurityError(
                 "--external-sandbox, --verification-mode and --validation-prompt-file require standard patch mode.",
               );
-          } else if (
-            options.candidates !== undefined ||
-            options.allowNoPatch ||
-            options.maxRounds !== undefined
-          ) {
-            throw new CodexSecurityError(
-              "--candidates, --allow-no-patch and --max-rounds require --mode multi-pass.",
+          } else {
+            const key = MULTI_PASS_OPTIONS.keyof().options.find(
+              (key) => options[key],
             );
+            if (key)
+              throw new CodexSecurityError(
+                `${cliOptionFlag(key)} requires --mode multi-pass.`,
+              );
           }
           const { savedFindings, linear } = resolveRemediationInputs(
             options,
@@ -8754,8 +8734,7 @@ export async function main(
             patchAccess: "auto" as const,
           };
           if (options.mode === "multi-pass") {
-            const controller = new AbortController();
-            const removeSignals = listenForAbort(dependencies, controller);
+            const { signal, removeSignals } = commandSignal(dependencies);
             try {
               const findings = selected
                 ? await remediationFindings(selected, dependencies)
@@ -8773,7 +8752,7 @@ export async function main(
                   ...patchConfiguration,
                   repository,
                   environment,
-                  signal: controller.signal,
+                  signal,
                   snapshots,
                   supplied: selected
                     ? undefined
@@ -8788,7 +8767,7 @@ export async function main(
               return structuredOutput ? patchResult : undefined;
             } catch (error) {
               exitCode =
-                interruptedExitCode(controller.signal) ??
+                interruptedExitCode(signal) ??
                 (error instanceof PatchCommandError ? 1 : 2);
               throw error;
             } finally {
@@ -9031,7 +9010,7 @@ export async function main(
             await prepareLoginConfig(
               environment.CODEX_HOME,
               await readCodexAuthConfig(
-                scanCodexHome(dependencies.environment),
+                configuredCodexHome(dependencies.environment),
                 true,
               ),
             );
@@ -9089,7 +9068,7 @@ export async function main(
             if (authentication.method !== "api_key")
               await initialCredentialsAvailable(
                 dependencies.environment,
-                scanCodexHome(dependencies.environment),
+                configuredCodexHome(dependencies.environment),
                 environment.CODEX_HOME,
               );
             if (!structured)
@@ -9143,7 +9122,7 @@ export async function main(
         exitCode = await withLoginEnvironment((environment) =>
           logoutCredentialHome(
             environment.CODEX_HOME,
-            scanCodexHome(dependencies.environment),
+            configuredCodexHome(dependencies.environment),
             (store) =>
               dependencies.runCodex(
                 nativeLogoutArgs(store),
@@ -9269,7 +9248,7 @@ export async function main(
         );
         const resolved = resolveScanSettings(project, {}, directory);
         deepScanOptions(resolved.options);
-        const home = scanCodexHome(dependencies.environment);
+        const home = configuredCodexHome(dependencies.environment);
         const overrides = resolved.config.codexOverrides;
         const effective = mergeCodexOverrides(
           await readCodexFileProfile(overrides, home),
@@ -9368,13 +9347,14 @@ export async function main(
       },
       recordsInput: dependencies.recordsInput ?? process.stdin,
       withSignal,
-      async createAgent(project, checkoutOwned) {
+      async createAgent(project, checkoutOwned, overrides) {
         if (project?.input.exploitability !== undefined)
           writeOptionalDiagnostic(
             errorOutput,
             "Warning: The exploitability project setting is deprecated. Rename it to validation.\n",
           );
         const launch = {
+          overrides,
           settings: await investigationSettings(
             project,
             dependencies.environment,
@@ -10149,6 +10129,17 @@ export async function main(
           !!reportFormat,
         );
     }
+    if (
+      !inspection &&
+      ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
+    ) {
+      response = escapeFindingOutput(
+        response,
+        formats.at(-1) ?? "toon",
+        findingResult,
+        fullOutput ? undefined : frameworkFlags.filters.at(-1),
+      );
+    }
     await writeCliOutput(output, logOutput ?? response);
     return exitCode;
   } catch (error) {
@@ -10724,12 +10715,13 @@ const scoredOccurrence = z
   });
 
 async function* workbenchFindings(
-  arguments_: readonly string[],
+  query: FindingQuery,
   dependencies: CliDependencies,
 ) {
   for await (const page of findingPages(
     dependencies.runWorkbench,
-    arguments_,
+    query,
+    false,
   )) {
     if (!page) throw new CodexSecurityError("Could not read saved findings.");
     yield* page;
@@ -10776,7 +10768,7 @@ async function selectSavedOccurrences(
     const remaining = new Set(identifiers);
     const scanIds = new Set<JsonValue | undefined>();
     for await (const { occurrenceId, findingId, scanId } of workbenchFindings(
-      ["list-global-findings", "--status", "open"],
+      { status: "open" },
       dependencies,
     )) {
       for (const id of [occurrenceId, findingId])
@@ -10824,10 +10816,7 @@ async function selectSavedOccurrences(
     // Triage can move open findings across offsets. Page the fixed scan
     // order and apply the same status filter as for an inline result.
     rows = await Array.fromAsync(
-      workbenchFindings(
-        ["list-findings", "--scan-id", scan.scanId],
-        dependencies,
-      ),
+      workbenchFindings({ scanId: scan.scanId }, dependencies),
     );
     // Recovery can replace a failed scan between pages. An empty selection
     // skips the artifact digest check below, so verify the seal before filtering.
@@ -11105,10 +11094,13 @@ async function capturePatchTarget(
     );
   return {
     digest: initial.digest,
-    hasOrigin: initial.origin !== false,
     publisher(run: RunPatchReviewCommand) {
+      if (initial.destinations === false)
+        throw new CodexSecurityError(
+          "Publishing a patch requires an origin remote. Local edits were kept for review.",
+        );
       return resolvePatchReviewPublisher(
-        initial.destinations ? initial.destinations.replace(/\r?\n$/u, "") : "",
+        initial.destinations.replace(/\r?\n$/u, ""),
         dependencies.environment,
         run,
         initial.origin ? initial.origin.replace(/\r?\n$/u, "") : undefined,
@@ -11128,17 +11120,12 @@ async function capturePatchTarget(
   };
 }
 
-async function publishPatchBranch(
+function preparePatchPublisher(
   repository: string,
-  branch: string,
-  commit: string,
-  status: PatchApproval,
-  body: string,
-  stderr: Writable,
   dependencies: CliDependencies,
   target: Awaited<ReturnType<typeof capturePatchTarget>>,
   signal?: AbortSignal,
-): Promise<{ branch: string; url: string }> {
+) {
   const run = async (
     command: "git" | "gh" | "glab",
     args: readonly string[],
@@ -11150,8 +11137,18 @@ async function publishPatchBranch(
     }
     return dependencies.runRepositoryCommand(command, args, repository);
   };
+  return { publisher: target.publisher(run), run };
+}
+
+async function publishPatchBranch(
+  { publisher, run }: ReturnType<typeof preparePatchPublisher>,
+  branch: string,
+  commit: string,
+  status: PatchApproval,
+  body: string,
+  stderr: Writable,
+): Promise<{ branch: string; url: string }> {
   try {
-    const publisher = target.publisher(run);
     const url = await publishPatchReview({
       branch,
       commit,
@@ -11220,20 +11217,19 @@ async function resumePatchPullRequest(
     patchPullRequestBodyKey(branch),
     status === "verified" ? PATCH_PR_BODY : undefined,
   );
-  return publishPatchBranch(
+  const target = await capturePatchTarget(
     repository,
+    dependencies,
+    true,
+    await saved(patchTargetKey(branch), ""),
+  );
+  return publishPatchBranch(
+    preparePatchPublisher(repository, dependencies, target),
     branch,
     commit,
     status,
     body,
     stderr,
-    dependencies,
-    await capturePatchTarget(
-      repository,
-      dependencies,
-      true,
-      await saved(patchTargetKey(branch), ""),
-    ),
   );
 }
 
@@ -11393,10 +11389,6 @@ async function prepareSavedPatchPublication(
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
-      if (!target.hasOrigin)
-        throw new CodexSecurityError(
-          "Publishing a patch requires an origin remote. Local edits were kept for review.",
-        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
@@ -11480,6 +11472,13 @@ async function createPatchPullRequest(
     return;
   }
 
+  // A saved commit is bound to these settings, so resolve them before committing.
+  const publication = preparePatchPublisher(
+    repository,
+    dependencies,
+    selection.target,
+    signal,
+  );
   const branch = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
   const body =
     patchRisk === undefined
@@ -11505,17 +11504,7 @@ async function createPatchPullRequest(
       `Could not save publication details for ${commit} on ${branch}: ${diagnosticValue(error)}`,
     );
   }
-  return publishPatchBranch(
-    repository,
-    branch,
-    commit,
-    status,
-    body,
-    stderr,
-    dependencies,
-    selection.target,
-    signal,
-  );
+  return publishPatchBranch(publication, branch, commit, status, body, stderr);
 }
 
 async function capturePatchChanges(
@@ -12323,9 +12312,7 @@ async function verifySavedPatchTree(
   stderr: Writable,
   dependencies: CliDependencies,
 ) {
-  const controller = new AbortController();
-  const removeSignals = listenForAbort(dependencies, controller);
-  const { signal } = controller;
+  const { signal, removeSignals } = commandSignal(dependencies);
   let exit = 0;
   const target =
     tree === undefined ? "the final checkout" : "the tree to publish";
@@ -12440,7 +12427,7 @@ async function investigationSettings(
   checkoutOwned: boolean,
 ) {
   const projectCodex = project?.input.codex ?? {};
-  const home = scanCodexHome(environment);
+  const home = configuredCodexHome(environment);
   const ambient = resolveCodexProfile(await readCodexHomeConfig(environment));
   // The launcher loads ambient provider definitions directly from the private home.
   delete ambient["model_providers"];
@@ -12465,9 +12452,11 @@ async function investigationSettings(
 }
 
 type InvestigationLaunch = {
+  overrides: InvestigationOverrides;
   settings: Awaited<ReturnType<typeof investigationSettings>>;
   command: "validate" | "exploitability";
   project?: ProjectConfigSource;
+  evidenceServers?: JsonObject;
   auth: ScanAuthMode;
 };
 
@@ -12503,11 +12492,11 @@ async function executeDependencyAgent(
   launch: InvestigationLaunch,
   toolsUrl?: string,
 ): Promise<string> {
-  const { command, project, auth } = launch;
+  const { command, project, auth, overrides: options } = launch;
   const explicit = parseCodexOverrideValues(
-    request.codex ?? [],
-    request.model,
-    request.effort,
+    options.codex,
+    options.model,
+    options.effort,
   );
   // The independent reviewer checks a prepared evidence packet at low effort.
   if (request.coordinator === false) explicit["model_reasoning_effort"] = "low";
@@ -12521,22 +12510,20 @@ async function executeDependencyAgent(
     "analytics",
   ];
   // The original investigator CLI accepts the native multi-agent-v2 capacity spelling.
-  let capacity: JsonValue | undefined;
-  const features = explicit["features"];
+  const capacityKey = "max_concurrent_threads_per_session";
+  const table = (value: JsonValue | undefined): JsonObject =>
+    isJsonObject(value) ? value : {};
+  const features = table(explicit["features"]);
+  const native = table(features["multi_agent_v2"]);
+  let override: JsonValue | undefined;
   if (
     request.coordinator !== undefined &&
-    isJsonObject(features) &&
-    Object.keys(features).length === 1
+    Object.keys(features).length === 1 &&
+    Object.keys(native).length === 1 &&
+    Object.hasOwn(native, capacityKey)
   ) {
-    const native = features["multi_agent_v2"];
-    if (
-      isJsonObject(native) &&
-      Object.keys(native).length === 1 &&
-      Object.hasOwn(native, "max_concurrent_threads_per_session")
-    ) {
-      capacity = native["max_concurrent_threads_per_session"];
-      delete explicit["features"];
-    }
+    override = native[capacityKey];
+    delete explicit["features"];
   }
   for (const key of Object.keys(explicit)) {
     if (!modelSettings.includes(key))
@@ -12546,29 +12533,18 @@ async function executeDependencyAgent(
   }
   const { projectCodex, home, profile, selected, file, checkoutSettings } =
     launch.settings;
-  const agents = profile["agents"];
-  const nativeFeatures = profile["features"];
-  const multiAgent = isJsonObject(nativeFeatures)
-    ? nativeFeatures["multi_agent_v2"]
-    : undefined;
-  const configuredCapacity =
-    (isJsonObject(multiAgent)
-      ? multiAgent["max_concurrent_threads_per_session"]
-      : undefined) ??
-    (isJsonObject(agents)
-      ? agents["max_concurrent_threads_per_session"]
-      : undefined);
-  if (request.coordinator) {
-    capacity ??= configuredCapacity ?? 16;
-    if (
-      typeof capacity !== "number" ||
-      !Number.isSafeInteger(capacity) ||
-      capacity < 1
-    )
-      throw new ConfigurationError(
-        "Investigator capacity must be a positive integer.",
-      );
-  }
+  const agents = table(profile["agents"]);
+  const nativeFeatures = table(profile["features"]);
+  const multiAgent = table(nativeFeatures["multi_agent_v2"]);
+  const capacity =
+    override ?? multiAgent[capacityKey] ?? agents[capacityKey] ?? 16;
+  if (
+    request.coordinator &&
+    (!isSafeNonNegativeInteger(capacity) || capacity < 1)
+  )
+    throw new ConfigurationError(
+      "Investigator capacity must be a positive integer.",
+    );
   const configured = Object.fromEntries(
     Object.entries(profile).filter(([key]) => modelSettings.includes(key)),
   );
@@ -12587,7 +12563,7 @@ async function executeDependencyAgent(
     typeof overrides["model_provider"] === "string"
       ? overrides["model_provider"]
       : undefined;
-  if (request.cyberAccessProgram && provider && provider !== "openai")
+  if (options.cyberAccessProgram && provider && provider !== "openai")
     throw new ConfigurationError(
       "Cyber access programs require the OpenAI model provider.",
     );
@@ -12626,26 +12602,25 @@ async function executeDependencyAgent(
     request.readOnly ? undefined : request.directory,
     deny,
   );
-  const evidence = request.onEvidence
-    ? await import("./validation/evidence-sources.js")
-    : undefined;
-  const servers = evidence
-    ? evidence.selectDependencyEvidenceServers(
-        projectValidation(project?.input)?.evidence_sources ?? [],
-        project?.input.codex?.["mcp_servers"],
-      )
-    : {};
-  const captureEvidence = evidence?.createDependencyEvidenceCapture(
-    servers,
-    request.onEvidenceFailure,
-  );
+  const validation = projectValidation(project?.input);
+  const repository = !validation?.analyzers || validation.analyzers.repository;
+  const { onEvidence, onEvidenceFailure } = request;
+  // Stacks can launch first. Only coordinators get a copy to add their own tools.
+  if (onEvidence || (request.stackTarget && repository))
+    launch.evidenceServers ??= selectDependencyEvidenceServers(
+      validation?.evidence_sources ?? [],
+      projectCodex["mcp_servers"],
+    );
+  const servers: JsonObject = onEvidence ? { ...launch.evidenceServers } : {};
+  const captureEvidence =
+    onEvidence && createDependencyEvidenceCapture(servers, onEvidenceFailure);
   const linked =
-    request.coordinator && request.onEvidence && Object.keys(servers).length
+    request.coordinator && onEvidence && Object.keys(servers).length
       ? (
           await import("./validation/linked-resources.js")
         ).createDependencyLinkedResourceCapture({
           servers: { ...servers },
-          onEvidence: request.onEvidence,
+          onEvidence,
           onDiagnostic: (message) => {
             request.onEvidenceDiagnostic?.(message);
             stderr.write(message + "\n");
@@ -12655,11 +12630,11 @@ async function executeDependencyAgent(
   const linkedEvidence: DependencyCoordinatorEvents | undefined =
     request.coordinator
       ? {
-          async item(event, read, invocation) {
+          async item(event, invocation) {
             const origin = captureEvidence?.(event);
             if (!origin) return;
-            request.onEvidence?.(origin);
-            await linked?.(origin, read, invocation);
+            onEvidence?.(origin);
+            await linked?.(origin, invocation);
           },
           usage: request.onUsage,
           startup(name, status, error) {
@@ -12684,12 +12659,6 @@ async function executeDependencyAgent(
         }
       : undefined;
   if (toolsUrl) {
-    const { investigationServer } =
-      await import("./validation/evidence-sources.js");
-    if (Object.hasOwn(servers, investigationServer))
-      throw new ConfigurationError(
-        "The project MCP server name conflicts with the built-in investigation tools.",
-      );
     // This endpoint is created and authenticated by this process. Its tools are
     // the CLI's own investigation operations, including writes to the temporary ledger.
     servers[investigationServer] = {
@@ -12702,7 +12671,7 @@ async function executeDependencyAgent(
   // belong in the private Codex home, never in a child process argument.
   const { model_providers: definitions, ...publicSettings } = overrides;
   const accessFeatures = configuredDaybreakFeatures(nativeFeatures);
-  if (request.cyberAccessProgram)
+  if (options.cyberAccessProgram)
     accessFeatures["api_key_cyber_access_programs"] ??= true;
   const selectedDefinition =
     provider &&
@@ -12743,9 +12712,8 @@ async function executeDependencyAgent(
     },
     ...(request.coordinator && {
       agents: {
-        max_concurrent_threads_per_session: capacity ?? 16,
+        [capacityKey]: capacity,
         default_subagent_reasoning_effort:
-          isJsonObject(agents) &&
           typeof agents["default_subagent_reasoning_effort"] === "string"
             ? agents["default_subagent_reasoning_effort"]
             : model.reasoningEffort,
@@ -12762,8 +12730,8 @@ async function executeDependencyAgent(
         ? ["app-server", "--stdio"]
         : [
             "exec",
-            ...(request.cyberAccessProgram
-              ? ["--cyber-access-program", request.cyberAccessProgram]
+            ...(options.cyberAccessProgram
+              ? ["--cyber-access-program", options.cyberAccessProgram]
               : []),
             "--ignore-user-config",
             "--ephemeral",
@@ -12790,7 +12758,7 @@ async function executeDependencyAgent(
       command,
       directory: request.directory,
       autoValidationModel:
-        !linkedEvidence && !request.cyberAccessProgram
+        !linkedEvidence && !options.cyberAccessProgram
           ? model.model
           : undefined,
       signal: request.signal,
@@ -12813,7 +12781,7 @@ async function executeDependencyAgent(
           threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
           linkedEvidence,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
-          cyberAccessProgram: request.cyberAccessProgram ?? "auto",
+          cyberAccessProgram: options.cyberAccessProgram ?? "auto",
           onAccessWarning: (message) =>
             writeOptionalDiagnostic(stderr, message + "\n"),
         },
@@ -12854,10 +12822,8 @@ async function executeDependencyAgent(
 }
 
 type MultiPassOptions = SkillConfiguration &
-  Pick<
-    MultiPassPatchInput,
-    "repository" | "signal" | "candidates" | "allowNoPatch" | "maxRounds"
-  > & {
+  z.infer<typeof MULTI_PASS_OPTIONS> &
+  Pick<MultiPassPatchInput, "repository" | "signal"> & {
     patchId: string;
     supplied?: readonly { id: string; label?: string }[];
     auth: ScanAuthMode;
@@ -12914,12 +12880,23 @@ async function prepareMultiPassRuntime(
   );
   const effective = mergeCodexOverrides(ambient, overrides);
   const provider = String(effective["model_provider"] ?? "openai");
+  if (provider === "openai" && overrides["model"] === undefined) {
+    // Final verification and optional risk assessment use the shared model.
+    options.model = DEFAULT_MULTI_PASS_MODEL;
+    overrides["model"] = options.model;
+  }
+  const config = scanModelConfiguration(
+    await mergedCodexConfig({ codexOverrides: overrides }),
+  );
+  const models = {
+    solver: options.solverModel ?? config.model,
+    reviewer: options.reviewerModel ?? config.model,
+    judge: options.judgeModel ?? config.model,
+  };
   // Only a digest crosses into the controller or binds a checkpoint.
   const digest = workflowDigest({
-    ...scanModelConfiguration(
-      await mergedCodexConfig({ codexOverrides: overrides }),
-    ),
-    automaticPatchModel: overrides["model"] === undefined,
+    ...config,
+    models,
     provider,
     providerConfiguration: asRecord(effective["model_providers"])?.[provider],
     auth,
@@ -12936,13 +12913,15 @@ async function prepareMultiPassRuntime(
     onEvent,
     ...patchRole
   }) => {
+    const { role } = patchRole;
+    const model =
+      models[role === "solver" || role === "judge" ? role : "reviewer"];
     const response = captureOutput();
     const diagnostic = captureOutput();
     const status = await runSkill(
       "fix-finding",
       [],
-      // Automatic selection by a solver must not pin later or resumed roles.
-      { ...options },
+      options,
       response.stream,
       diagnostic.stream,
       dependencies,
@@ -12953,7 +12932,7 @@ async function prepareMultiPassRuntime(
         signal,
         onEvent,
         patchRole,
-        skillOverrides: overrides,
+        skillOverrides: { ...overrides, model },
       },
     );
     signal.throwIfAborted();
@@ -13430,7 +13409,7 @@ async function runSkill(
   }
   const effectiveOverrides = resolveCommandAuthConfig(
     overrides,
-    scanCodexHome(options.environment ?? dependencies.environment),
+    configuredCodexHome(options.environment ?? dependencies.environment),
   );
   const directory = options.directory ?? dependencies.currentDirectory();
   const context = await readValidationContext(directory, options);
@@ -13800,9 +13779,7 @@ export async function readSkillCommandOutput(
   const resumeId = recovery?.threadId;
   const patchSchema = appServer?.patchSchema;
   const coordinator = appServer?.linkedEvidence
-    ? (
-        await import("./validation/analyzers/repository/coordinator.js")
-      ).createDependencyCoordinatorSession(
+    ? createDependencyCoordinatorSession(
         appServer.linkedEvidence,
         send,
         recovery,
@@ -14146,8 +14123,6 @@ export async function readSkillCommandOutput(
             continue;
           }
           if (resumeId && recovery) {
-            const { recoveredDependencyTurn, continueDependencyInvestigation } =
-              await import("./validation/analyzers/repository/coordinator.js");
             const saved = recoveredDependencyTurn(result.thread, recovery);
             if (saved.kind === "completed") {
               completed = true;
@@ -14525,8 +14500,6 @@ async function executeScan(
   let deepProgress: DeepScanProgress | null = null;
   let deepConsolidating = false;
   let runningCost: Readonly<ScanCost> | null = null;
-  let costUpdateCount = 0;
-  let usageUpdateCount = 0;
   let runningUsage: Readonly<ScanTokenUsage> | null = null;
   let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
   let usageFreshness: string | null = null;
@@ -14605,10 +14578,8 @@ async function executeScan(
     firstSignalAt = dependencies.now();
     preparationAbortController.abort(signal);
   };
-  const { onInterrupt, remove: removeSignalListeners } = listenForSignals(
-    dependencies,
-    handleSignal,
-  );
+  const { onInterrupt, removeSignals: removeSignalListeners } =
+    listenForSignals(dependencies, handleSignal);
 
   let security: ReturnType<CliDependencies["createSecurity"]> | null = null;
   let result: ScanResult | null = null;
@@ -14659,7 +14630,10 @@ async function executeScan(
       (inlineProfiles === undefined ||
         !isJsonObject(inlineProfiles) ||
         !isJsonObject(inlineProfiles[selectedProfileName] ?? null))
-        ? await loadCodexConfig(config, scanCodexHome(dependencies.environment))
+        ? await loadCodexConfig(
+            config,
+            configuredCodexHome(dependencies.environment),
+          )
         : {
             config: { ...DEFAULT_CODEX_CONFIG, ...config.codexOverrides },
             overrides: config.codexOverrides ?? {},
@@ -14815,7 +14789,15 @@ async function executeScan(
       dashboard.setStage(stage);
       dashboard.note(message);
     };
-    const totalsUpdateCount = () => usageUpdateCount + costUpdateCount;
+    let usageRevision = 0;
+    // The tracker queues observation, measurement, usage and cost in order.
+    // Let the last update that needs a redraw render the poll.
+    const refreshUsage = async (usage?: Readonly<ScanTokenUsage>) => {
+      const revision = ++usageRevision;
+      await Promise.resolve();
+      if (revision === usageRevision)
+        refreshProgress(usage && `Tokens: ${formatTokenUsage(usage)}.`);
+    };
     if (arguments_.mock) {
       errorOutput.write(
         `${CLI_NAME}: Mock scan. Synthetic findings only. No analysis or LLM calls.\n`,
@@ -14873,7 +14855,7 @@ async function executeScan(
           failure_category: event.failureCategory,
           usage_coverage: event.measurement?.coverage,
         }),
-      onMeasurement: async (measurement) => {
+      onMeasurement: (measurement) => {
         const previous = latestMeasurement?.coverage ?? null;
         latestMeasurement = measurement;
         runningUsage = measurement.usage;
@@ -14889,6 +14871,7 @@ async function executeScan(
         if (dashboard !== null) {
           dashboard.setMeasurement(measurement);
         } else if (measurement.coverage !== "complete") {
+          usageRevision += 1;
           refreshProgress(
             previous === measurement.coverage
               ? undefined
@@ -14897,39 +14880,23 @@ async function executeScan(
                 : "Usage is unavailable.",
           );
         } else if (previous !== null && previous !== "complete") {
-          // A recovered coverage label can change without a legacy totals update.
-          const count = totalsUpdateCount();
-          await Promise.resolve();
-          if (count === totalsUpdateCount()) refreshProgress();
+          return refreshUsage();
         }
       },
-      onUsageObservation: async (observation) => {
+      onUsageObservation: (observation) => {
         if (dashboard !== null)
           return dashboard.setUsageObservation(observation);
         usageFreshness = formatUsageFreshness(observation);
         accountLimits = formatAccountLimits(observation);
-        const priorUsage = runningUsage;
-        const priorCost = runningCost;
-        // Usage and cost callbacks render the same poll. Refresh here for a receipt alone.
-        await Promise.resolve();
-        if (runningUsage === priorUsage && runningCost === priorCost)
-          refreshProgress();
+        return refreshUsage();
       },
-      onUsage: async (usage) => {
-        usageUpdateCount += 1;
+      onUsage: (usage) => {
         runningUsage = usage;
-        if (dashboard !== null) {
-          dashboard.setUsage(usage);
-          return;
-        }
-        const priorCostUpdateCount = costUpdateCount;
-        // The tracker queues usage before cost; let the paired cost update render once.
-        await Promise.resolve();
-        if (costUpdateCount !== priorCostUpdateCount) return;
-        refreshProgress(`Tokens: ${formatTokenUsage(usage)}.`);
+        if (dashboard !== null) return dashboard.setUsage(usage);
+        return refreshUsage(usage);
       },
       onCost: (cost, limit = maxCostUsd) => {
-        costUpdateCount += 1;
+        usageRevision += 1;
         if (limit !== maxCostUsd && limit !== undefined) {
           dashboard?.note(`Total cost limit increased to ${formatUsd(limit)}.`);
         }
@@ -16377,12 +16344,6 @@ function componentScanEventLine(
         : "")
     );
   }
-  if (event.type === "usage") {
-    const tokens = formatTokenUsage(event.value);
-    return tokens === null
-      ? null
-      : `${CLI_NAME}: ${componentName} | Tokens: ${tokens}\n`;
-  }
   if (event.type === "usage-observation") {
     const details = [
       formatUsageFreshness(event.value) ?? USAGE_TIME_UNAVAILABLE,
@@ -16390,8 +16351,7 @@ function componentScanEventLine(
     ].filter((detail) => detail !== null);
     return `${CLI_NAME}: ${componentName} | ${diagnosticValue(details.join(" | "))}\n`;
   }
-  if (event.type !== "cost" || !showCost) return null;
-  return `${CLI_NAME}: ${componentName} | Cost: ${formatScanCost(event.value)}\n`;
+  return null;
 }
 
 function protectedRootErrorMessage(
@@ -16709,7 +16669,7 @@ async function parseScanCodexOverrides(
     return explicit;
   const profile = await readCodexFileProfile(
     overrides,
-    scanCodexHome(environment),
+    configuredCodexHome(environment),
   );
   return completeProviderOverrides(
     explicit,
@@ -17050,12 +17010,6 @@ function invokedAsMain(): boolean {
   } catch {
     return false;
   }
-}
-
-function commandSignal(dependencies: CliDependencies) {
-  const controller = new AbortController();
-  const removeSignals = listenForAbort(dependencies, controller);
-  return { signal: controller.signal, removeSignals };
 }
 
 const interruptedExitCode = (signal: AbortSignal): number | undefined =>

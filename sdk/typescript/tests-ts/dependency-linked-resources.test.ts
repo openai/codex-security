@@ -4,6 +4,7 @@ import { dependencyRecordHash } from "../src/validation/attempt-store.js";
 import {
   createDependencyLinkedResourceCapture,
   type LinkedDependencyEvidence,
+  type ResourceInvocation,
 } from "../src/validation/linked-resources.js";
 
 const primary = "sample://capture/first";
@@ -31,7 +32,7 @@ function receipt(
 function capture() {
   const records: LinkedDependencyEvidence[] = [];
   const diagnostics: string[] = [];
-  const follow = createDependencyLinkedResourceCapture({
+  const linked = createDependencyLinkedResourceCapture({
     servers: {
       readings: {
         enabled_tools: ["lookup", "blocked", "read_mcp_resource"],
@@ -47,7 +48,11 @@ function capture() {
     },
     onDiagnostic: (m) => diagnostics.push(m),
   });
-  return { records, diagnostics, follow };
+  const follow = (
+    origin: ReturnType<typeof receipt>,
+    read: ResourceInvocation["read"],
+  ) => linked(origin, { threadId: "root", callId: "lookup", read });
+  return { records, diagnostics, follow, linked };
 }
 
 test("a JSON page links a binary receipt on the same server and a cycle closes after two reads", async () => {
@@ -158,10 +163,7 @@ test("denies mismatched identities, forged integrity metadata and malformed enco
     { contents: [{ uri: primary, blob: "b2s=?" }] },
   ]) {
     const { follow, records, diagnostics } = capture();
-    await follow(receipt(lookup), async () => response, {
-      threadId: "root",
-      callId: "lookup",
-    });
+    await follow(receipt(lookup), async () => response);
     expect(records, JSON.stringify(response)).toEqual([]);
     expect(diagnostics).toEqual([
       expect.stringContaining("Coverage is incomplete"),
@@ -329,17 +331,17 @@ test("a graph pin restricts an earlier plain link to one exact, complete graph t
 });
 
 test("repeated delivery shares a read only within the same thread and call", async () => {
-  const { follow, records } = capture();
+  const { linked, records } = capture();
   const calls: string[] = [];
   const attempt = (threadId: string, callId: string) =>
-    follow(
-      receipt(lookup),
-      async () => {
+    linked(receipt(lookup), {
+      threadId,
+      callId,
+      async read() {
         calls.push(threadId + "/" + callId);
         return { contents: [{ uri: primary, text: threadId }] };
       },
-      { threadId, callId },
-    );
+    });
   await Promise.all([
     attempt("a", "1"),
     attempt("a", "1"),

@@ -272,6 +272,7 @@ class Versions {
 type DirectoryOptions = {
   versions?: Versions;
   replay?: CheckoutReplay;
+  reviewedFiles?: Map<string, string>;
   retained?: readonly string[];
   expected?: ExpectedDigest;
   order?: "component" | "path";
@@ -324,7 +325,14 @@ export async function directoryContentDigest(
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
   git?: string,
-  { replay, expected, order, retained, versions }: DirectoryOptions = {},
+  {
+    replay,
+    expected,
+    order,
+    retained,
+    reviewedFiles,
+    versions,
+  }: DirectoryOptions = {},
 ): Promise<string | undefined> {
   if (resolve(target) !== target) return;
   function inventory(path: string, child?: string) {
@@ -357,6 +365,8 @@ export async function directoryContentDigest(
       );
     }
   }
+  if (reviewedFiles)
+    for (const path of reviewedFiles.keys()) reviewedFiles.set(path, "");
   const observed =
     mode === "checkout" ? (versions ?? new Versions(target)) : undefined;
   const subtree = versions ? relative(versions.root, target) : "";
@@ -387,6 +397,7 @@ export async function directoryContentDigest(
     directoryContentDigest(target, excluded, mode, git, {
       replay,
       retained,
+      reviewedFiles,
       order: "component",
     }),
   );
@@ -472,6 +483,8 @@ export async function directoryContentDigest(
           field(hash, "kind", "file");
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
+          if (reviewedFiles?.has(relative))
+            reviewedFiles.set(relative, digest.toString("hex"));
         } else throw new Error("Unsupported local file type: " + relative);
         if (Array.isArray(hash))
           records.push([relative.replaceAll("/", sep), Buffer.concat(hash)]);

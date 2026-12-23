@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
-import { asRecord } from "./record.js";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
@@ -48,6 +47,15 @@ const selection = z.object({
   ),
 });
 
+// Older normalized imports can omit display fields and use local asset IDs.
+// Validate the retained records in place so vendor extensions and ID spelling survive.
+const retainedAsset = selection.shape.asset
+  .partial({ asset_name: true })
+  .extend({ asset_id: nonblank });
+const retainedFinding = selection.shape.findings.element
+  .partial({ finding_name: true, severity: true, state: true })
+  .extend({ asset_id: nonblank });
+
 function findingLocations(rawPath?: string, rawLine?: number | string) {
   if (rawPath === undefined && rawLine === undefined) return [];
   const path = repositoryFilePath(rawPath);
@@ -71,12 +79,11 @@ export function tenableSourceRepository(
   const header =
     input.report ??
     (target === "cloud" ? input.findings[0]?.evidence.source_data : undefined);
-  const asset = asRecord(header?.["asset"]);
+  const asset = header?.["asset"];
   if (
     header?.["format"] !== tenableReportFormat ||
-    asset?.["asset_class"] !== "CODE_REPOSITORY" ||
-    !(target === "cloud" ? assetId : nonblank).safeParse(asset["asset_id"])
-      .success
+    !retainedAsset.validate(asset) ||
+    (target === "cloud" && !assetId.validate(asset.asset_id))
   )
     throw new CodexSecurityError(
       "Tenable imports require a report for one code repository asset.",
@@ -94,14 +101,18 @@ export function tenableSourceRepository(
     const claim = evidence.details?.repository?.url;
     if (claim !== undefined) check(claim);
     const data = evidence.source_data;
-    const rowAsset = asRecord(data?.["asset"]);
-    const finding = asRecord(data?.["finding"]);
+    const rowAsset = data?.["asset"];
+    const finding = data?.["finding"];
+    if (!retainedAsset.validate(rowAsset) || !retainedFinding.validate(finding))
+      throw new CodexSecurityError(
+        "Tenable evidence contains invalid native finding or asset fields.",
+      );
+    findingLocations(finding.code_file_path, finding.code_line_number);
     if (
       data?.["format"] !== tenableReportFormat ||
-      rowAsset?.["asset_class"] !== asset["asset_class"] ||
-      rowAsset["asset_id"] !== asset["asset_id"] ||
-      finding?.["asset_id"] !== asset["asset_id"] ||
-      finding?.["finding_id"] !== source_finding_id
+      rowAsset.asset_id !== asset.asset_id ||
+      finding.asset_id !== asset.asset_id ||
+      finding.finding_id !== source_finding_id
     )
       throw new CodexSecurityError(
         "Tenable findings must retain their native finding ID and one code repository asset.",

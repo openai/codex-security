@@ -4,6 +4,7 @@ import type { WorkflowSource, WorkflowReviewBinding } from "./finding-store.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import type { ResolvedTarget } from "./target-schema.js";
+import { requireSelectedScan } from "./saved-scan.js";
 
 import { isSafeNonNegativeInteger as safeInteger } from "./value.js";
 import {
@@ -295,9 +296,8 @@ import {
   matchScanFindingsInternal,
 } from "./scan-comparison.js";
 import {
-  scanProgressUpdatesFromEvent,
+  scanProgressFromEvent,
   scanPhaseSchema,
-  workerStatusFromEvent,
   type ScanProgress,
   type ScanWorkerStatus,
 } from "./worker-progress.js";
@@ -347,7 +347,6 @@ import {
   executablePathForSpawn,
   expandHome,
   expandHomeForLookup,
-  type importAmbientAuth,
   importManagedAmbientAuth,
   prepareCodexSecurityCredentialHome,
   preserveCredentialHomeSettings,
@@ -425,13 +424,16 @@ interface CodexClientLike {
   resumeThread?(threadId: string, options: ThreadOptions): CodexThreadLike;
 }
 
-interface PreparedRuntime {
+interface RuntimePaths {
   codexHome: string;
   bootstrapWorkspace?: string;
-  pluginZipSource?: PluginZipSource;
-  configPath?: string;
   deepScanConfigDirectory?: string;
   deepScanConfigPath?: string;
+}
+
+interface PreparedRuntime extends RuntimePaths {
+  pluginZipSource?: PluginZipSource;
+  configPath?: string;
   providerProfile?: ProviderProfile;
   plugin: PluginInstall;
   environment: Record<string, string>;
@@ -1749,17 +1751,14 @@ export class CodexSecurity {
       }
       const activeTracker = tracker;
       tracker = null;
-      const snapshot = await activeTracker.stop(turn.usage).catch((error) => {
+      const { cost } = await activeTracker.stop(turn.usage).catch((error) => {
         reportTrackingError(error);
-        return {
-          usage: turn.usage,
-          cost: estimateScanCost(model, turn.usage, pricingContext),
-        };
+        return { cost: estimateScanCost(model, turn.usage, pricingContext) };
       });
       return {
         ...outcome,
         threadId: turn.threadId,
-        cost: snapshot.cost,
+        cost,
       };
     } catch (error) {
       if (this.#closed) this.#requireOpen();
@@ -1830,7 +1829,7 @@ export class CodexSecurity {
     }
     const configuration = await mergedCodexConfig(
       this.config,
-      scanCodexHome(this.#dependencies.environment),
+      configuredCodexHome(this.#dependencies.environment),
       localScan ? "scan" : undefined,
     );
     if (localScan)
@@ -1955,7 +1954,7 @@ export class CodexSecurity {
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let accumulatedCost: ScanCost | null = null;
     let completeCost = true;
-    const stageMeasurements = new Map<string, Readonly<ScanUsageMeasurement>>();
+    const stageMeasurements: Readonly<ScanUsageMeasurement>[] = [];
     const warn = (message: string): void =>
       notifyObserver(options, "onWarning")(message);
     try {
@@ -2053,7 +2052,7 @@ export class CodexSecurity {
       const ambientHome =
         process.platform === "win32"
           ? await canonicalConfigPath(
-              scanCodexHome(this.#dependencies.environment),
+              configuredCodexHome(this.#dependencies.environment),
             )
           : undefined;
       const ambientCredentials =
@@ -2132,7 +2131,7 @@ export class CodexSecurity {
         stage: SecurityPolicyStage,
         prompt: string,
       ): Promise<SecurityPolicyStageResult> => {
-        const measurementId = randomUUID();
+        const stageIndex = stageMeasurements.length;
         const thread = codex.startThread({
           workingDirectory: outputDir,
           additionalDirectories: policyReadRoots,
@@ -2149,11 +2148,10 @@ export class CodexSecurity {
           scanDirectory: outputDir,
           maxCostUsd: options.maxCostUsd,
           onMeasurement: (measurement) => {
-            stageMeasurements.set(measurementId, measurement);
+            stageMeasurements[stageIndex] = measurement;
             if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.measurement = combineMeasurements([
-                ...stageMeasurements.values(),
-              ]);
+              this.#operationTelemetry.measurement =
+                combineMeasurements(stageMeasurements);
           },
           onCost:
             options.onCost === undefined && options.maxCostUsd === undefined
@@ -2332,7 +2330,7 @@ export class CodexSecurity {
     const customValidation = {
       status: "pending" as "pending" | "running" | "complete",
     };
-    let completionCost: ScanCost | ReturnType<typeof measuredScanCost> = null;
+    let completionCost: ReturnType<typeof measuredScanCost> = null;
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
@@ -2592,7 +2590,7 @@ export class CodexSecurity {
             runtimeHome,
             ...(runtime.bootstrapWorkspace ? [runtime.bootstrapWorkspace] : []),
             await canonicalConfigPath(
-              scanCodexHome(this.#dependencies.environment),
+              configuredCodexHome(this.#dependencies.environment),
             ),
           ],
           (path) =>
@@ -2707,14 +2705,16 @@ export class CodexSecurity {
         progress: ScanProgress,
         source?: ParentProgressSource,
       ): void => {
-        const liveEvent =
-          source?.reconciled === true ? undefined : source?.event;
+        const liveEvent = source?.event;
+        // Only worker counts use the last accepted parent phase.
+        const phase =
+          source?.worker && mode !== "deep" ? latestPhase : progress.phase;
         const accepted =
           liveEvent === undefined ||
           tracker.recordParentProgress(progress, liveEvent);
         const inventory =
           source?.inventory === true ||
-          (progress.phase === "discovery" &&
+          (phase === "discovery" &&
             reviewedFileCount === 0 &&
             progress.filesCompleted === 0);
         const filesTotal = inventory ? progress.filesTotal : scopeFileCount;
@@ -2754,10 +2754,10 @@ export class CodexSecurity {
         if (
           source !== undefined ||
           mode === "deep" ||
-          scanPhaseSchema.options.indexOf(progress.phase) >
+          scanPhaseSchema.options.indexOf(phase) >
             scanPhaseSchema.options.indexOf(latestPhase)
         ) {
-          latestPhase = progress.phase;
+          latestPhase = phase;
         }
         const update = {
           ...progress,
@@ -3094,6 +3094,7 @@ export class CodexSecurity {
       } = scanRegistration(registration, scanDir, stateDirectory);
       const { scanId } = launch;
       let savedBudgetStart: string | undefined;
+      let parentStartedAt: number | null | undefined;
       let timing: ScanTimeBudget | undefined;
       const now = this.#dependencies.now ?? Date.now;
       const launchBudget = (minutes: number) =>
@@ -3141,6 +3142,7 @@ export class CodexSecurity {
             `The original Codex session for scan ${scanId} is unavailable. Restore its session logs in the original Codex Security state directory before resuming.`,
           );
         }
+        parentStartedAt = savedSession.startedAt;
         if (typeof registration["sealedProducerVersion"] === "string") {
           expectation.pluginVersion = registration["sealedProducerVersion"];
         }
@@ -3218,6 +3220,7 @@ export class CodexSecurity {
         pricingContext,
         repository: repo,
         reviewDirectory,
+        parentStartedAt,
         scanDirectory: scanDir,
         activityObservations,
         workerReceipts: hosted
@@ -3259,22 +3262,7 @@ export class CodexSecurity {
         onWorkerEvent: optionalObserver(options, "onWorkerEvent"),
         onSessionEvent: optionalObserver(options, "onSessionEvent"),
         onProgress:
-          options.onProgress === undefined
-            ? undefined
-            : (progress, source) =>
-                reportProgress(
-                  {
-                    ...progress,
-                    // Only worker counts use the last accepted parent phase.
-                    phase:
-                      mode === "deep" ||
-                      (source !== undefined &&
-                        (source.reconciled !== true || !source.worker))
-                        ? progress.phase
-                        : latestPhase,
-                  },
-                  source,
-                ),
+          options.onProgress === undefined ? undefined : reportProgress,
         onCost:
           options.onCost === undefined && options.maxCostUsd === undefined
             ? undefined
@@ -4109,6 +4097,11 @@ export class CodexSecurity {
         onReconnect: options.onReconnect,
         onObserverError: options.onObserverError,
       };
+      // Worker dispatches and file progress share the latest accepted phase.
+      const trackLiveProgress =
+        trackStoppedPhase ||
+        options.onProgress !== undefined ||
+        options.onWorkerStatus !== undefined;
       let result = await runScanEvents({
         ...eventOptions,
         events,
@@ -4270,8 +4263,7 @@ export class CodexSecurity {
               "Could not verify the requested scan cost limit because scan-owned token usage is incomplete.",
             );
           }
-          completionCost =
-            measuredScanCost(snapshot.measurement) ?? snapshot.cost;
+          completionCost = measuredScanCost(snapshot.measurement);
           let preparation: JsonObject;
           try {
             preparation = await workbench(
@@ -4303,12 +4295,9 @@ export class CodexSecurity {
         onScanStarted: options.onScanStarted,
         onTrustedAccessStatus: options.onTrustedAccessStatus,
         onActivity: options.onActivity,
-        onProgressItem:
-          options.onProgress === undefined
-            ? undefined
-            : (event) => tracker.recordParentItem(event),
-        onProgress: reportProgress,
-        onWorkerStatus: reportWorkerStatus,
+        onProgressItem: (event) => tracker.recordParentItem(event),
+        onProgress: trackLiveProgress ? reportProgress : undefined,
+        onWorkerStatus: trackLiveProgress ? reportWorkerStatus : undefined,
         onWarning: options.onWarning,
       });
       if (hosted) await snapshotHostedSources(scanDir, result.manifest);
@@ -4548,9 +4537,7 @@ export class CodexSecurity {
               "--scan-id",
               activeScan.id,
               "--cost-json",
-              JSON.stringify(
-                measuredScanCost(snapshot.measurement) ?? verifiedCost,
-              ),
+              JSON.stringify(measuredScanCost(snapshot.measurement)),
               `--message=${failure.message}`,
             ],
           );
@@ -4659,19 +4646,16 @@ export class CodexSecurity {
           }).catch(() => undefined);
         }
         try {
-          const measured =
-            measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
-            snapshot?.cost;
           await stopRegisteredScan(
             workbench,
             activeScan,
             options,
             failureStatus === "canceled",
             priorTurnFailure ?? failure,
-            measured ??
+            measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
               (failure instanceof ScanCostLimitExceededError
                 ? failure.cost
-                : snapshot?.cost),
+                : undefined),
             observedPhase,
           );
           activeScan = null;
@@ -4802,7 +4786,7 @@ export class CodexSecurity {
       }
       const authentication = await this.#authentication();
       this.#requireOpen();
-      const ambientHome = scanCodexHome(this.#dependencies.environment);
+      const ambientHome = configuredCodexHome(this.#dependencies.environment);
       await withCredentialHomeLock(
         authentication.codexHome,
         () =>
@@ -4833,7 +4817,7 @@ export class CodexSecurity {
           const command = await this.#providerPreflightCommand();
           await logoutCredentialHome(
             codexHome,
-            scanCodexHome(this.#dependencies.environment),
+            configuredCodexHome(this.#dependencies.environment),
             (store) => codexLogout(command, environment, signal, store),
             () => {
               if (this.#runtime !== null)
@@ -4876,17 +4860,7 @@ export class CodexSecurity {
     } catch (error) {
       cleanupErrors.push(error);
     }
-    for (const directory of [
-      runtime?.deepScanConfigDirectory,
-      runtime?.bootstrapWorkspace,
-    ]) {
-      if (directory === undefined) continue;
-      try {
-        await cleanupSdkDirectory(directory);
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
+    if (runtime) await cleanupRuntimePaths(runtime, cleanupErrors);
     if (cleanupErrors.length === 1) throw cleanupErrors[0];
     if (cleanupErrors.length > 1) {
       throw new AggregateError(
@@ -4922,7 +4896,7 @@ export class CodexSecurity {
     const authentication = await this.#authentication();
     const config = await mergedCodexConfig(
       this.config,
-      scanCodexHome(this.#dependencies.environment),
+      configuredCodexHome(this.#dependencies.environment),
       "login",
     );
     const command = await this.#providerPreflightCommand(config);
@@ -5477,7 +5451,7 @@ export class CodexSecurity {
       throwIfAborted(signal);
     };
     try {
-      const ambientHome = scanCodexHome(environment);
+      const ambientHome = configuredCodexHome(environment);
       const requestedConfig = resolveCommandAuthConfig(
         await mergedCodexConfig(
           this.config,
@@ -5623,12 +5597,9 @@ export class CodexSecurity {
           throw new AuthenticationRequiredError(noCredentialsMessage(CLI_NAME));
       }
       if (authentication.method === "stored_credentials")
-        authentication = await runtimeScanAuthentication(
-          environment,
+        authentication = await withStoredCredentialType(
+          authentication,
           runtime.codexHome,
-          options.auth,
-          modelProvider,
-          providerEnvKey,
         );
       if (
         options.safetyIdentifier !== undefined &&
@@ -5714,7 +5685,7 @@ export class CodexSecurity {
       config ??
         (await mergedCodexConfig(
           this.config,
-          scanCodexHome(this.#dependencies.environment),
+          configuredCodexHome(this.#dependencies.environment),
         )),
     );
   }
@@ -5741,20 +5712,7 @@ export class CodexSecurity {
       CODEX_HOME: runtime.codexHome,
       CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(environment),
     };
-    if (
-      runtime.bootstrapWorkspace !== undefined &&
-      (await pluginSupportsIsolatedDeepScanConfig(runtime.plugin.pluginRoot))
-    ) {
-      runtime.deepScanConfigDirectory ??= await mkdtemp(
-        join(runtime.codexHome, "codex-security-worker-"),
-      );
-      runtime.deepScanConfigPath = join(
-        runtime.deepScanConfigDirectory,
-        "deep-scan-config.toml",
-      );
-    } else {
-      runtime.deepScanConfigPath = undefined;
-    }
+    await configureDeepScanWorker(runtime, runtime.plugin.pluginRoot);
   }
 
   async #validatePolicyInputs(
@@ -5767,7 +5725,7 @@ export class CodexSecurity {
     policyCodexConfig(
       await mergedCodexConfig(
         this.config,
-        scanCodexHome(this.#dependencies.environment),
+        configuredCodexHome(this.#dependencies.environment),
       ),
     );
     const sources = await inspectSecurityPolicySources(target, signal);
@@ -5867,7 +5825,7 @@ export class CodexSecurity {
       const revision = await repositoryRevision(local.repository, signal);
       const config = await mergedCodexConfig(
         this.config,
-        scanCodexHome(this.#dependencies.environment),
+        configuredCodexHome(this.#dependencies.environment),
       );
       const { model } = scanModelConfiguration(config);
       const pricingContext = scanPricingContext(
@@ -6150,7 +6108,7 @@ export class CodexSecurity {
             deepScanConfiguration: await resolveDeepScanConfig(
               deep,
               join(
-                scanCodexHome(this.#dependencies.environment),
+                configuredCodexHome(this.#dependencies.environment),
                 "codex-security",
                 "config.toml",
               ),
@@ -6170,16 +6128,16 @@ export class CodexSecurity {
     requestedConfig: JsonObject,
     authentication: ScanAuthentication,
   ): Promise<PreparedRuntime> {
-    let bootstrapWorkspace: string | undefined;
-    let deepScanConfigDirectory: string | undefined;
+    const paths: RuntimePaths = { codexHome };
     try {
       throwIfAborted(signal);
-      bootstrapWorkspace = await createIsolatedHome(
+      const bootstrapWorkspace = await createIsolatedHome(
         // Windows sandboxes can grant replacement rights on TEMP. Keep private
         // staging beside the validated home, outside it so ZIP plugins are readable.
         process.platform === "win32" ? dirname(codexHome) : temporaryRoot,
         validateLocation,
       );
+      paths.bootstrapWorkspace = bootstrapWorkspace;
       const { root: pluginRoot, zip: pluginZipSource } =
         await resolvePluginSource(
           this.config.pluginPath,
@@ -6187,7 +6145,7 @@ export class CodexSecurity {
           signal,
           process.platform === "win32",
         );
-      const ambientHome = scanCodexHome(processEnvironment);
+      const ambientHome = configuredCodexHome(processEnvironment);
       await writeSharedCredentialConfig(codexHome, requestedConfig);
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
@@ -6203,15 +6161,7 @@ export class CodexSecurity {
         environment: withoutCodexHome(processEnvironment),
         signal,
       });
-      if (await pluginSupportsIsolatedDeepScanConfig(plugin.pluginRoot)) {
-        deepScanConfigDirectory = await mkdtemp(
-          join(codexHome, "codex-security-worker-"),
-        );
-      }
-      const deepScanConfigPath =
-        deepScanConfigDirectory === undefined
-          ? undefined
-          : join(deepScanConfigDirectory, "deep-scan-config.toml");
+      await configureDeepScanWorker(paths, plugin.pluginRoot);
       const credentialsAvailable =
         authentication.method === "stored_credentials"
           ? await initialCredentialsAvailable(
@@ -6221,12 +6171,9 @@ export class CodexSecurity {
             )
           : null;
       return {
-        codexHome,
-        bootstrapWorkspace,
+        ...paths,
         pluginZipSource,
         configPath,
-        deepScanConfigDirectory,
-        deepScanConfigPath,
         plugin,
         environment: {
           ...withoutCodexHome(processEnvironment),
@@ -6238,14 +6185,7 @@ export class CodexSecurity {
       };
     } catch (error) {
       const cleanupErrors: unknown[] = [];
-      for (const directory of [deepScanConfigDirectory, bootstrapWorkspace]) {
-        if (directory === undefined) continue;
-        try {
-          await cleanupSdkDirectory(directory);
-        } catch (cleanupError) {
-          cleanupErrors.push(cleanupError);
-        }
-      }
+      await cleanupRuntimePaths(paths, cleanupErrors);
       if (cleanupErrors.length > 0) {
         throw new AggregateError(
           [error, ...cleanupErrors],
@@ -6264,34 +6204,68 @@ export class CodexSecurity {
 
 type FindingReader = (args: readonly string[]) => Promise<JsonObject>;
 
+export type FindingQuery = {
+  scanId?: string;
+  repository?: string;
+  targetId?: string;
+  query?: string;
+  severity?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+};
+
 /** Global findings use the top-level reply; per-scan results use findingsPage. */
+export async function readFindingPage(
+  workbench: FindingReader,
+  query: FindingQuery,
+  lookup: boolean,
+) {
+  const { scanId, offset = 0 } = query;
+  const response = await workbench(
+    workbenchArgs(
+      scanId === undefined ? "list-global-findings" : "list-findings",
+      query,
+    ),
+  );
+  const page = scanId === undefined ? response : response["findingsPage"];
+  if (!isRecord(page) || page["projectionAvailable"] === false) return;
+  const { findings, nextOffset: next } = page;
+  if (
+    !Array.isArray(findings) ||
+    !findings.every((row): row is JsonObject => isRecord(row))
+  )
+    return;
+  let selected: string | undefined;
+  if (scanId !== undefined) {
+    if (typeof page["scanId"] !== "string")
+      throw new CodexSecurityError(
+        "Saved findings returned an invalid scan ID.",
+      );
+    selected = page["scanId"];
+    requireSelectedScan(scanId, selected, lookup);
+  }
+  if (
+    (page["offset"] !== undefined && page["offset"] !== offset) ||
+    (next != null && (!safeInteger(next) || next <= offset))
+  )
+    throw new CodexSecurityError(
+      "Saved findings returned an invalid page offset.",
+    );
+  return { page, findings, next, selected };
+}
+
 export async function* findingPages(
   workbench: FindingReader,
-  args: readonly string[],
+  query: FindingQuery,
+  lookup = true,
 ): AsyncGenerator<JsonObject[] | undefined> {
-  let offset = 0;
   while (true) {
-    const response = await workbench(
-      offset ? [...args, "--offset", String(offset)] : args,
-    );
-    const value = response["findingsPage"] ?? response;
-    const page: JsonObject = isRecord(value) ? value : {};
-    const { findings, nextOffset: next, projectionAvailable } = page;
-    if (
-      projectionAvailable === false ||
-      !Array.isArray(findings) ||
-      !findings.every((row): row is JsonObject => isRecord(row))
-    ) {
-      yield undefined;
-      return;
-    }
-    if (next != null && (!safeInteger(next) || next <= offset))
-      throw new CodexSecurityError(
-        "Saved findings returned an invalid page offset.",
-      );
-    yield findings;
-    if (next == null) return;
-    offset = next;
+    const result = await readFindingPage(workbench, query, lookup);
+    yield result?.findings;
+    if (result?.next == null) return;
+    query = { ...query, scanId: result.selected, offset: result.next };
+    lookup = false;
   }
 }
 
@@ -6301,13 +6275,11 @@ export async function listRepositoryFindings(
   status: "open" | "all" = "open",
 ): Promise<JsonObject[] | undefined> {
   const findings: JsonObject[] = [];
-  const selector =
-    typeof target === "string"
-      ? ["--target-id", target]
-      : ["--repository", target.repository];
-  const args = ["list-global-findings", ...selector];
-  if (status === "open") args.push("--status", "open");
-  for await (const page of findingPages(workbench, args)) {
+  const selector = typeof target === "string" ? { targetId: target } : target;
+  for await (const page of findingPages(workbench, {
+    ...selector,
+    status: status === "open" ? status : undefined,
+  })) {
     if (!page) return undefined;
     findings.push(...page);
   }
@@ -6336,7 +6308,6 @@ export async function initialCredentialsAvailable(
   environment: ProcessEnvironment,
   ambientHome: string,
   isolatedHome: string,
-  importer: typeof importAmbientAuth = importManagedAmbientAuth,
 ): Promise<boolean> {
   if (environmentApiKey(environment) !== null) return false;
   if (!(await codexSecurityCredentialAllowsAmbientImport(isolatedHome))) {
@@ -6350,7 +6321,7 @@ export async function initialCredentialsAvailable(
     return false;
   if (await codexSecurityHasStoredFileCredentials(isolatedHome)) return true;
   if (!(await credentialHomeUsesFileStorage(ambientHome))) return false;
-  return await importer(ambientHome, isolatedHome);
+  return await importManagedAmbientAuth(ambientHome, isolatedHome);
 }
 
 // Reports a cleanup failure without letting it decide the result of the scan. Only the
@@ -6488,18 +6459,21 @@ export async function runScanEvents(
           : scanActivitiesFromEvent(event, options.expectation.repository);
         reportActivities(options, activities);
         options.onProgressItem?.(event);
-        for (const progress of scanProgressUpdatesFromEvent(event)) {
-          notifyObserver(
-            {
-              onProgress: (update) => options.onProgress?.(update, { event }),
-              onObserverError: options.onObserverError,
-            },
-            "onProgress",
-          )(progress);
-        }
-        const workerStatus = workerStatusFromEvent(event);
-        if (workerStatus !== null) {
-          notifyObserver(options, "onWorkerStatus")(workerStatus);
+        const { onProgress } = options;
+        if (onProgress || options.onWorkerStatus) {
+          const { updates, workerStatus } = scanProgressFromEvent(event);
+          if (onProgress && updates.length) {
+            const report = notifyObserver(
+              {
+                onProgress: (update) => onProgress(update, { event }),
+                onObserverError: options.onObserverError,
+              },
+              "onProgress",
+            );
+            for (const progress of updates) report(progress);
+          }
+          if (workerStatus !== null)
+            notifyObserver(options, "onWorkerStatus")(workerStatus);
         }
         if (event.type === "thread.started") {
           const id = event["thread_id"];
@@ -7214,19 +7188,10 @@ export function formatEnvironmentVariableRemovalGuidance(
 }
 
 /** @internal */
-export async function runtimeScanAuthentication(
-  environment: ProcessEnvironment,
+export async function withStoredCredentialType(
+  authentication: Extract<ScanAuthentication, { method: "stored_credentials" }>,
   codexHome: string,
-  auth: ScanAuthMode = "auto",
-  modelProvider?: unknown,
-  providerEnvKey?: string,
-): Promise<ScanAuthentication> {
-  const authentication = scanAuthentication(environment, auth, {
-    modelProvider,
-    providerEnvKey,
-  });
-  if (authentication.method !== "stored_credentials") return authentication;
-
+): Promise<typeof authentication> {
   try {
     const stored = JSON.parse(
       await readFile(join(codexHome, "auth.json"), "utf8"),
@@ -8012,32 +7977,54 @@ async function readInstalledDeepScanPluginServers(
   }
 }
 
-async function readDeepScanPluginServers(
-  pluginRoot: string,
-): Promise<Record<string, unknown> | undefined> {
-  try {
-    const configuration: unknown = JSON.parse(
-      await readFile(join(pluginRoot, ".mcp.json"), "utf8"),
-    );
-    const servers = isRecord(configuration)
-      ? configuration["mcpServers"]
-      : undefined;
-    return isRecord(servers) ? servers : undefined;
-  } catch {
-    return undefined;
+async function cleanupRuntimePaths(paths: RuntimePaths, errors: unknown[]) {
+  for (const directory of [
+    paths.deepScanConfigDirectory,
+    paths.bootstrapWorkspace,
+  ]) {
+    if (directory === undefined) continue;
+    try {
+      await cleanupSdkDirectory(directory);
+    } catch (error) {
+      errors.push(error);
+    }
   }
 }
 
-async function pluginSupportsIsolatedDeepScanConfig(
+async function pluginSupportsIsolatedDeepScanConfig(pluginRoot: string) {
+  try {
+    const config = asRecord(
+      JSON.parse(await readFile(join(pluginRoot, ".mcp.json"), "utf8")),
+    );
+    const servers = asRecord(config?.["mcpServers"]);
+    const variables = asRecord(servers?.["codex-security"])?.["env_vars"];
+    return (
+      Array.isArray(variables) &&
+      variables.includes(DEEP_SCAN_CONFIG_PATH_ENVIRONMENT)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function configureDeepScanWorker(
+  paths: RuntimePaths,
   pluginRoot: string,
-): Promise<boolean> {
-  const server = (await readDeepScanPluginServers(pluginRoot))?.[
-    "codex-security"
-  ];
-  const environment = isRecord(server) ? server["env_vars"] : undefined;
-  return (
-    Array.isArray(environment) &&
-    environment.includes(DEEP_SCAN_CONFIG_PATH_ENVIRONMENT)
+) {
+  // Keep ownership across refreshes even if the plugin drops support.
+  if (
+    paths.bootstrapWorkspace === undefined ||
+    !(await pluginSupportsIsolatedDeepScanConfig(pluginRoot))
+  ) {
+    paths.deepScanConfigPath = undefined;
+    return;
+  }
+  paths.deepScanConfigDirectory ??= await mkdtemp(
+    join(paths.codexHome, "codex-security-worker-"),
+  );
+  paths.deepScanConfigPath = join(
+    paths.deepScanConfigDirectory,
+    "deep-scan-config.toml",
   );
 }
 
@@ -8087,10 +8074,6 @@ function bindRuntimeEnvironment(
 }
 
 export { definedEnvironment, environmentValue, type ScanAuthentication };
-
-export function scanCodexHome(environment: ProcessEnvironment): string {
-  return configuredCodexHome(environment);
-}
 
 /** @internal */
 export {

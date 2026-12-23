@@ -12,10 +12,7 @@ import {
   stackPacketSchema,
   stackSubjectSchema,
 } from "./analyzers/stacks/packet.js";
-import {
-  exploitabilityReportSchema,
-  type ExploitabilityReport,
-} from "./report/schema.js";
+import { hostedReportSchema } from "./report/schema.js";
 import { fail, nonempty, text } from "./schemas.js";
 import { dependencyTargetSchema } from "./source-identity.js";
 
@@ -36,19 +33,20 @@ const contextSchema = z.strictObject({
 });
 
 // Reference the existing report type instead of expanding it in the declarations.
-interface SavedReportSchema extends z.ZodType<ExploitabilityReport> {}
+interface SavedReportSchema extends z.ZodType<
+  z.output<typeof hostedReportSchema>
+> {}
 const savedReport: SavedReportSchema = z.preprocess((value) => {
   if (
     isRecord(value) &&
     typeof value["schemaVersion"] === "number" &&
-    value["schemaVersion"] !==
-      exploitabilityReportSchema.shape.schemaVersion.value
+    value["schemaVersion"] !== hostedReportSchema.shape.schemaVersion.value
   )
     fail(
       `This saved report uses unsupported schema version ${value["schemaVersion"]}. Export it with the original CLI version or start a new investigation with a new --state file.`,
     );
   return value;
-}, exploitabilityReportSchema);
+}, hostedReportSchema);
 
 export const investigationSchemas = {
   // Preserve catalog and capture fields exactly as hashed. These schemas

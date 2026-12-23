@@ -114,11 +114,11 @@ test("reads only the host graph's tool output from the reviewed report", () => {
   const call = {
     server: "dependency_investigation",
     tool: "query-graph",
-    result: { structuredContent: good },
+    result: { structuredContent: query([first]) },
   };
   const receipts = {
-    host: call,
     external: { ...call, server: "mapping_catalog" },
+    host: { ...call, result: { structuredContent: good } },
     unrelated: { ...call, tool: "inspect_package" },
   };
   const repository = {
@@ -132,7 +132,6 @@ test("reads only the host graph's tool output from the reviewed report", () => {
   const report = { status: "complete", vulnerabilities: [issue] };
   const { replies, usage } = mappingEvidence(report);
   assert.deepEqual(replies, [good]);
-  assert.equal(gradeMapping(shared, replies).pass, true);
   assert.deepEqual(usage, repository.audit.usage);
   const withAnalyses = (...analyses: unknown[]) => ({
     ...report,

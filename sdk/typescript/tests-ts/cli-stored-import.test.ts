@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
 import { rm, writeFile } from "node:fs/promises";
 import tenzai from "../../../examples/tenzai/findings.json";
-import { main } from "../src/cli.js";
 import { listLocalFindingPublications } from "../src/external-findings-local.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { importedAlert } from "./support/github-import-fixtures.js";
 import { opengrepJson } from "./support/opengrep-import-fixtures.js";
 import { createPublicationFixture } from "./support/publication-fixture.js";
@@ -25,20 +24,21 @@ async function fixture(
     ...local.environment,
     CODEX_HOME: cloud.environment.CODEX_HOME,
   };
-  async function invoke(args: string[], exit = 0, cwd = local.repository) {
-    const cli = createCliTest(main);
-    const code = await cli.runCli(args, {
+  function invoke(args: string[], exit = 0, cwd = local.repository) {
+    return expectCliExit(exit, args, {
       ...cloud.cliDeps,
       currentDirectory: () => cwd,
       environment,
     });
-    expect(code, cli.stderr.text()).toBe(exit);
-    return cli;
   }
   async function run(args: string[], exit = 0, cwd = local.repository) {
-    const cli = await invoke([...args, "--format", "json"], exit, cwd);
-    if (exit !== 0 && !cli.stdout.text()) return { error: cli.stderr.text() };
-    return JSON.parse(cli.stdout.text());
+    const { stdout, stderr } = await invoke(
+      [...args, "--format", "json"],
+      exit,
+      cwd,
+    );
+    if (exit !== 0 && !stdout) return { error: stderr };
+    return JSON.parse(stdout);
   }
   const file = [
     cloud.file,
@@ -71,8 +71,7 @@ async function fixture(
     previewFile,
     history,
     cloud,
-    previewText: async () =>
-      (await invoke([...publish, "--dry-run"])).stderr.text(),
+    previewText: async () => (await invoke([...publish, "--dry-run"])).stderr,
     run,
     save,
     saved,

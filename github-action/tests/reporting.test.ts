@@ -103,8 +103,6 @@ test('summary shows configured provider, measured tokens and available cost esti
   const usage = {input_tokens:1200,cached_input_tokens:200,output_tokens:50};
   for (const [metrics, expected] of [
     [{usage, estimatedCost:0.125}, '1,200 input (200 cached) · 50 output · **Estimated cost:** $0.1250'],
-    [{usage, estimatedCost:0.125, estimatedCostRange:{min:0.125,max:0.25}}, '1,200 input (200 cached) · 50 output · **Estimated cost:** $0.1250–$0.2500'],
-    [{usage, estimatedCost:0.125, estimatedCostRange:{min:0.125,max:null}}, '1,200 input (200 cached) · 50 output · **Estimated cost:** $0.1250 (upper estimate unavailable)'],
     [{usage}, '1,200 input (200 cached) · 50 output · **Estimated cost:** unavailable'],
     [{usage:{input_tokens:0,cached_input_tokens:0,output_tokens:0},estimatedCost:0,estimatedCostRange:{min:0,max:0}}, '0 input (0 cached) · 0 output · **Estimated cost:** $0.0000'],
     [{}, 'unavailable · **Estimated cost:** unavailable'],

@@ -55,6 +55,12 @@ const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
 
+function isolatedTest(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    if (!runTestInSubprocess(import.meta.path, name)) await run();
+  });
+}
+
 function failRemoval(path: string | RegExp, before?: () => Promise<void>) {
   const remove = filesystem.rm;
   return spyOn(filesystem, "rm").mockImplementation(async (...args) => {
@@ -261,7 +267,8 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("stubborn");
     const checkout = join(paths.output, "checkouts", "stubborn");
     const run = mock(completeRun);
-    const configured = options(paths, client(run));
+    const progress = mock();
+    const configured = options(paths, client(run), { onProgress: progress });
     {
       using _remove = failRemoval(checkout);
       const summary = await runMultiscan(configured);
@@ -274,6 +281,12 @@ describe("multiscan", () => {
         },
       ]);
       await access(checkout);
+      expect(progress).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: "completed",
+          error: "Multiscan checkout cleanup failed: Checkout in use",
+        }),
+      );
     }
     expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
     expect(run).toHaveBeenCalledTimes(1);
@@ -446,7 +459,10 @@ describe("multiscan", () => {
     const run = mock(completeRun).mockRejectedValueOnce(
       new Error("Original scan failure"),
     );
-    const summary = await runMultiscan(options(paths, client(run)));
+    const progress = mock();
+    const summary = await runMultiscan(
+      options(paths, client(run), { onProgress: progress }),
+    );
     expect(summary).toMatchObject({ total: 2, completed: 1, failed: 1 });
     expect(run).toHaveBeenCalledTimes(2);
     const receipts = await results(summary.resultsPath);
@@ -467,6 +483,14 @@ describe("multiscan", () => {
       { id: "next", status: "completed", attempt: 1 },
     ]);
     expect(receipts[0]).not.toHaveProperty("cleanupPending");
+    expect(progress).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repository: "retry",
+        attempt: 1,
+        status: "failed",
+        error: receipts[0]!["error"],
+      }),
+    );
   });
 
   test("keeps a live supervisor exclusive even with a stale heartbeat and releases only its own lock", async () => {
@@ -861,14 +885,7 @@ describe("multiscan", () => {
     },
   );
 
-  test("ignores repository-local Git shims while preserving credential configuration", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "ignores repository-local Git shims while preserving credential configuration",
-      )
-    )
-      return;
+  isolatedTest("skips repository shims and keeps Git credentials", async () => {
     const paths = await fixture();
     const first = await repository(paths.root, "first");
     const second = await repository(paths.root, "second");
@@ -990,14 +1007,7 @@ describe("multiscan", () => {
     }
   });
 
-  test("fetch excludes mixed-case repository variables and scopes credentials to the selected host", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "fetch excludes mixed-case repository variables and scopes credentials to the selected host",
-      )
-    )
-      return;
+  isolatedTest("fetch isolates Git variables and credentials", async () => {
     const { paths } = await repositoryFixture("isolated");
     const trace = join(paths.root, "git-events.jsonl");
 
@@ -1217,14 +1227,7 @@ describe("multiscan", () => {
   });
 });
 
-test("uses the pinned object format over conflicting Git defaults, including older SHA-1 clients", async () => {
-  if (
-    runTestInSubprocess(
-      import.meta.path,
-      "uses the pinned object format over conflicting Git defaults, including older SHA-1 clients",
-    )
-  )
-    return;
+isolatedTest("pins the Git object format over client defaults", async () => {
   for (const [format, fallback] of [
     ["sha256", "sha1"],
     ["sha1", "sha256"],

@@ -222,6 +222,9 @@ describe("scan and patch workflow", () => {
       "--candidates",
       "--allow-no-patch",
       "--max-rounds",
+      "--solver-model",
+      "--reviewer-model",
+      "--judge-model",
     ])
       expect(help.stdout).toContain(flag);
   });
@@ -270,6 +273,12 @@ describe("scan and patch workflow", () => {
     for (const [options, error] of [
       ["--mode deep", "--mode"],
       ["--candidates 1", "--mode multi-pass"],
+      ["--solver-model solve", "--solver-model requires --mode multi-pass"],
+      [
+        "--reviewer-model review",
+        "--reviewer-model requires --mode multi-pass",
+      ],
+      ["--judge-model score", "--judge-model requires --mode multi-pass"],
       ["--allow-no-patch", "--mode multi-pass"],
       ["--mode multi-pass --allow-no-patch", "--candidates"],
       ["--allow-no-patch --resume-pr branch", "--resume-pr"],
@@ -705,14 +714,19 @@ describe("scan and patch workflow", () => {
     expect(status).toBe(130);
   });
 
-  test.each([130, 143])("interrupt %i stops publication", async (status) => {
-    for (const [command, failSnapshot] of [
-      [savedPatch, false],
-      [savedPatch, true],
-      [[...savedPatch, "--full-output"], false],
-      [["patch", "--scan", "scan-1", "--format=jsonl", "--full-output"], true],
-      [["scan", "--patch", "--json"], false],
-    ] as const) {
+  test.each([
+    [130, savedPatch, false],
+    [143, savedPatch, true],
+    [143, [...savedPatch, "--full-output"], false],
+    [
+      130,
+      ["patch", "--scan", "scan-1", "--format=jsonl", "--full-output"],
+      true,
+    ],
+    [143, ["scan", "--patch", "--json"], false],
+  ] as const)(
+    "interrupt %i stops publication for %p (snapshot failure: %p)",
+    async (status, command, failSnapshot) => {
       const f = await publicationFixtures({}, ["high", "high", "high"]);
       let calls = 0;
       const args = [...command, "--create-pr"];
@@ -752,8 +766,8 @@ describe("scan and patch workflow", () => {
         expect(outcome.stderr).toContain("2 files changed");
       }
       expect(f.git("ls-remote", "origin")).toBe("");
-    }
-  });
+    },
+  );
 
   test.each([
     [0, false, 0],
@@ -1020,6 +1034,7 @@ describe("scan and patch workflow", () => {
         applied: true,
         error: { code: "PATCH_FAILED" },
       });
+      expect(fixtures.git("ls-remote", "origin")).toBe("");
       expect(fixtures.git("branch", "--show-current")).toBe("main");
     },
   );
@@ -1114,7 +1129,7 @@ describe("scan and patch workflow", () => {
         onRepositoryCommand: (command, args, cwd, options) => {
           if (command === "git")
             return runGitRepositoryCommand(command, args, cwd, options);
-          if (args[1] === "list") return "";
+          if (args[1] === "list") return "[]";
           pullRequestArguments = args;
           return url;
         },
@@ -1602,7 +1617,7 @@ describe("scan and patch workflow", () => {
               );
             }
             githubCommands.push([...args]);
-            if (args[1] === "list") return "";
+            if (args[1] === "list") return "[]";
             pullRequestArguments = args;
             return url;
           },
@@ -1911,7 +1926,7 @@ describe("scan and patch workflow", () => {
               if (cmd === "gh")
                 return args[1] === "create"
                   ? "https://github.example.test/example/repository/pull/1"
-                  : "";
+                  : "[]";
               return runGitRepositoryCommand(cmd, args, cwd, options);
             },
           },
@@ -2080,8 +2095,23 @@ describe("scan and patch workflow", () => {
     );
   });
 
+  function expectUncommittedPatch(
+    git: ReturnType<typeof repositoryGit>,
+    parent: string,
+    stderr: string,
+  ) {
+    expect(git("branch", "--show-current")).toBe("main");
+    expect(git("rev-parse", "HEAD")).toBe(parent);
+    expect(git("diff", "--name-only")).toBe("src/finding-1.ts");
+    expect(git("config", "--local", "--list")).not.toContain(
+      `branch.${branch}.`,
+    );
+    expect(stderr).not.toContain("--resume-pr");
+  }
+
   test("leaves edits for review when no origin was selected", async () => {
     const f = await publicationFixtures(initialPatchFiles);
+    const parent = f.git("rev-parse", "HEAD");
     f.git("remote", "remove", "origin");
     const result = await runWorkflow([...savedPatch, "--create-pr"], {
       ...f,
@@ -2089,8 +2119,7 @@ describe("scan and patch workflow", () => {
     });
     expect(result.exitCode, result.stderr).toBe(2);
     expect(result.stderr).toContain("requires an origin remote");
-    expect(f.git("branch", "--show-current")).toBe("main");
-    expect(f.git("diff", "--name-only")).toBe("src/finding-1.ts");
+    expectUncommittedPatch(f.git, parent, result.stderr);
   });
 
   test.each([
@@ -2129,9 +2158,10 @@ describe("scan and patch workflow", () => {
     ["other.example.test:8443", undefined],
     ["forge.example.test:9443", "team/project"],
   ] as const)(
-    "stops before lookup or push when only the push URL selects %s",
+    "stops before committing when only the push URL selects %s",
     async (host, override) => {
       const f = await publicationFixtures(initialPatchFiles);
+      const parent = f.git("rev-parse", "HEAD");
       f.git(
         "remote",
         "set-url",
@@ -2163,11 +2193,13 @@ describe("scan and patch workflow", () => {
       expect(contacts).toEqual([]);
       expect(outcome.exitCode).toBe(2);
       expect(outcome.stderr).toContain("GitHub API host");
+      expectUncommittedPatch(f.git, parent, outcome.stderr);
     },
   );
 
-  test("refuses multiple push URLs before contacting the provider", async () => {
+  test("refuses multiple push URLs before committing or contacting the provider", async () => {
     const f = await publicationFixtures(initialPatchFiles);
+    const parent = f.git("rev-parse", "HEAD");
     f.git("remote", "set-url", "--push", "origin", f.remote);
     f.git(
       "remote",
@@ -2187,6 +2219,7 @@ describe("scan and patch workflow", () => {
     });
     expect(outcome.exitCode).toBe(2);
     expect(outcome.stderr).toContain("single push URL");
+    expectUncommittedPatch(f.git, parent, outcome.stderr);
   });
 
   test("rechecks the patch destination after provider lookup and on resume", async () => {
@@ -2203,6 +2236,7 @@ describe("scan and patch workflow", () => {
         else if (args[1] === "list") {
           lookups++;
           f.git("remote", "set-url", "--push", "origin", other);
+          return "[]";
         }
         return "";
       },
@@ -2414,6 +2448,7 @@ describe("scan and patch workflow", () => {
           : { verification: "Focused checks pass." }),
       };
       const fixtures = await publicationFixtures(initialPatchFiles);
+      if (status === "no_change") fixtures.git("remote", "remove", "origin");
       let commandStarted = false;
       const outcome = await runWorkflow([...args, "--create-pr", "--json"], {
         ...fixtures,
@@ -2676,7 +2711,7 @@ describe("scan and patch workflow", () => {
             return runGitRepositoryCommand(command, args, cwd, options);
           expect(command).toBe("gh");
           published ||= args[1] === "create";
-          return published ? url : "";
+          return published ? url : "[]";
         },
       },
       {
@@ -2765,13 +2800,20 @@ describe("scan and patch workflow", () => {
             if (!args.includes("--offset"))
               return {
                 findingsPage: {
+                  scanId: "scan-1",
                   findings: [{ occurrenceId: "occ_1" }],
                   nextOffset: 1,
                 },
               };
             // Recovery removed the first row. The requested row is now at offset zero.
             recovered = true;
-            return { findingsPage: { findings: [], nextOffset: null } };
+            return {
+              findingsPage: {
+                scanId: "scan-1",
+                findings: [],
+                nextOffset: null,
+              },
+            };
           },
         },
       );
@@ -2794,7 +2836,7 @@ describe("scan and patch workflow", () => {
         return runWorkflow(args, {
           onWorkbench: ([name]): JsonObject =>
             name === "list-findings"
-              ? { findingsPage: { findings } }
+              ? { findingsPage: { scanId: "scan-1", findings } }
               : { scan },
         });
       };
@@ -2837,6 +2879,7 @@ describe("scan and patch workflow", () => {
         if (args[0] === "list-findings")
           return {
             findingsPage: {
+              scanId: "scan-1",
               findings: result.findings.findings as unknown as JsonObject[],
               nextOffset: null,
             },
@@ -2990,6 +3033,7 @@ describe("scan and patch workflow", () => {
                 : rows;
               return {
                 findingsPage: {
+                  scanId: "scan-complete",
                   findings: visible.slice(offset, offset + 2),
                   nextOffset: offset + 2 < visible.length ? offset + 2 : null,
                 },
@@ -3111,16 +3155,8 @@ describe("supplied patch integrity", () => {
       const fixture = await publicationFixtures(initialPatchFiles);
       const outcome = await runWorkflow([...publish, "--assess-patch-risk"], {
         currentDirectory: fixture.currentDirectory,
-        onCodex: withAssessment(
-          async () => {
-            await writeFile(
-              join(fixture.currentDirectory, "src", "finding-1.ts"),
-              "fixed",
-            );
-            return 0;
-          },
-          (patch) =>
-            patchRiskAssessment(summary, receipt({ ...patch, [field]: value })),
+        onCodex: withAssessment(fixture.onCodex, (patch) =>
+          patchRiskAssessment(summary, receipt({ ...patch, [field]: value })),
         ),
         onRepositoryCommand: runGitRepositoryCommand,
       });
@@ -3139,17 +3175,11 @@ test.each([
   { flags: ["--format", "yaml", "--filter-output", "filesChanged"] },
   { flags: ["--full-output"] },
 ])("formats the patch report once for %p", async ({ flags }) => {
-  const { currentDirectory } = await publicationFixtures({
-    "app.ts": "unsafe",
-  });
   const marker = "Synthetic report text";
   const outcome = await runWorkflow(
     ["patch", "text:Synthetic issue", ...flags],
     {
-      currentDirectory,
-      onRepositoryCommand: runGitRepositoryCommand,
-      onCodex: async (_args, output) => {
-        await writeFile(join(currentDirectory, "app.ts"), "fixed");
+      onCodex: (_args, output) => {
         output!.stdout.write(`${marker}\u001b`);
         return 0;
       },

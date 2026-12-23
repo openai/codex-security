@@ -17,11 +17,13 @@ test("recovers a closed GitLab merge request in the selected project after a los
   const url = "https://reviews.example.test/review/42";
   const failure = new Error("Connection closed after creation");
   const pushBranch = mock(async (_branch: string) => {});
-  let closedRequest = "";
+  let closedRequest = "[]";
   const create = mock(async () => {
     expect(pushBranch).toHaveBeenCalledWith(request.branch);
     closedRequest = JSON.stringify([
+      { state: "opened", source_project_id: null, target_project_id: 1 },
       {
+        state: "closed",
         web_url: url,
         sha: request.commit,
         source_project_id: 1,
@@ -38,7 +40,8 @@ test("recovers a closed GitLab merge request in the selected project after a los
       expect(args[args.indexOf("--source-branch") + 1]).toBe(request.branch);
       if (args[1] === "list") {
         expect(args[args.indexOf("--output") + 1]).toBe("json");
-        return args.includes("--all") ? closedRequest : "";
+        expect(args).toContain("--all");
+        return closedRequest;
       }
       expect(args.slice(0, 2)).toEqual(["mr", "create"]);
       expect(args).toContain("--draft");
@@ -55,6 +58,67 @@ test("recovers a closed GitLab merge request in the selected project after a los
   expect(pushBranch).toHaveBeenCalledTimes(1);
   expect(create).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  ["github", ""],
+  ["gitlab", " \t\r\n"],
+] as const)(
+  "stops before pushing or creating when %s returns blank lookup output",
+  async (provider, output) => {
+    const origin = `https://${provider}.com/example/project`;
+    const run = mock(async () => output);
+    const publisher = resolvePatchReviewPublisher(origin, {}, run, origin);
+    const pushBranch = mock(async () => {});
+    await expect(
+      publishPatchReview({ ...request, publisher, pushBranch }),
+    ).rejects.toThrow("Review lookup returned no output");
+    expect(pushBranch).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
+  },
+);
+
+test.each(["github", "gitlab"])(
+  "a full %s page can prove a match but cannot rule out an open review",
+  async (provider) => {
+    const github = provider === "github";
+    const origin = `https://${provider}.com/example/project`;
+    const url = "https://reviews.example.test/review/1";
+    const review = (commit: string, open: boolean) =>
+      github
+        ? {
+            isCrossRepository: false,
+            headRefOid: commit,
+            url,
+            state: open ? "OPEN" : "CLOSED",
+          }
+        : {
+            source_project_id: 1,
+            target_project_id: 1,
+            sha: commit,
+            web_url: url,
+            state: open ? "opened" : "closed",
+          };
+    const rows = Array.from({ length: 100 }, () => review("previous", false));
+    rows.push(review("different", true));
+    const publisher = resolvePatchReviewPublisher(
+      origin,
+      {},
+      async (_, args) => {
+        expect(args[1]).toBe("list");
+        const index = args.indexOf(github ? "--limit" : "--per-page");
+        const limit = index < 0 ? 30 : Number(args[index + 1]);
+        return JSON.stringify(rows.slice(0, limit));
+      },
+      origin,
+    );
+    const pushBranch = mock(async () => {});
+    const options = { ...request, publisher, pushBranch };
+    await expect(publishPatchReview(options)).rejects.toThrow("page limit");
+    rows[99] = review(request.commit, false);
+    expect(await publishPatchReview(options)).toBe(url);
+    expect(pushBranch).not.toHaveBeenCalled();
+  },
+);
 
 test("stops before pushing or creating when lookup fails", async () => {
   const failure = new Error("Service unavailable");
@@ -109,7 +173,7 @@ test.each([
       environment,
       async (executable, args) => {
         calls.push({ executable, args });
-        return "";
+        return args[1] === "list" ? "[]" : "";
       },
     );
     await publisher.findExisting(request.branch, request.commit);
@@ -176,7 +240,7 @@ test.each([
       async (command, args) => {
         expect(command).toBe("gh");
         calls.push(args);
-        return args[1] === "create" ? url : "";
+        return args[1] === "create" ? url : "[]";
       },
       origin,
     );
@@ -270,6 +334,55 @@ test.each([
 );
 
 test.each([
+  ["github", { state: "OPEN", headRefOid: "b".repeat(40) }],
+  ["github", { state: "OPEN", isCrossRepository: "false" }],
+  ["github", { isCrossRepository: false, headRefOid: "b".repeat(40) }],
+  [
+    "github",
+    {
+      state: "OPEN",
+      isCrossRepository: false,
+      headRefOid: request.commit,
+      url: "",
+    },
+  ],
+  ["github", null],
+  ["fork", { state: "OPEN", headRepository: { name: "project" } }],
+  [
+    "gitlab",
+    { state: "opened", source_project_id: "42", target_project_id: 42 },
+  ],
+  [
+    "gitlab",
+    {
+      state: "opened",
+      source_project_id: "42",
+      target_project_id: "42",
+      sha: request.commit,
+      web_url: "wrong",
+    },
+  ],
+] as const)(
+  "stops before pushing or creating when %s returns inconclusive review metadata %j",
+  async (provider, review) => {
+    const host = provider === "gitlab" ? "gitlab.com" : "github.com";
+    const pushBranch = mock(async () => {});
+    const run = mock(async () => JSON.stringify([review]));
+    const publisher = resolvePatchReviewPublisher(
+      `https://${host}/example/project`,
+      provider === "fork" ? { GH_REPO: "upstream/project" } : {},
+      run,
+      `https://${host}/upstream/project`,
+    );
+    await expect(
+      publishPatchReview({ ...request, publisher, pushBranch }),
+    ).rejects.toThrow("Incomplete review metadata");
+    expect(pushBranch).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
+  },
+);
+
+test.each([
   { GH_HOST: "forge.example.test:8443" },
   { GH_REPO: "forge.example.test:8443/team/project" },
 ])(
@@ -281,7 +394,7 @@ test.each([
       environment,
       async (_command, args) => {
         calls.push(args[args.indexOf("--repo") + 1]!);
-        return "";
+        return args[1] === "list" ? "[]" : "";
       },
       "git@mirror.example.test:team/project.git",
     );
@@ -318,6 +431,7 @@ test("publishes a fork to the selected upstream and recovers only its own review
         state: "OPEN",
       };
       return JSON.stringify([
+        { state: "CLOSED", headRepository: null, headRepositoryOwner: null },
         { ...review, url: "wrong", headRepositoryOwner: { login: "someone" } },
         ...(created ? [review] : []),
       ]);

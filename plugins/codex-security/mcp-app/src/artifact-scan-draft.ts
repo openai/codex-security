@@ -39,6 +39,7 @@ import type {
   RunArtifactWorkbench,
 } from "./artifact-context.js";
 import {
+  type WorkerFindingScope,
   artifactDestination,
   artifactSource,
   ArtifactUnavailable,
@@ -570,10 +571,6 @@ function draftResult(
   };
 }
 
-type WorkerFindingScope = Pick<
-  ArtifactContext,
-  "includePaths" | "scope" | "excludePaths" | "filePaths"
->;
 function workerFindingScope(context: WorkerFindingScope) {
   return {
     includePaths: context.includePaths ?? [context.scope || "."],
@@ -3907,10 +3904,13 @@ function buildCoverage(
   scope: ReturnType<typeof buildScope>,
   target: JsonObject,
 ) {
-  const { openQuestions } = semanticCoverage;
+  // Only the current submission can declare file receipts. Reconciled
+  // review state can contain earlier work and must not replay its declarations.
+  const { reviewedFiles: _reviewedFiles, ...coverage } = semanticCoverage;
+  const { openQuestions } = coverage;
 
   return {
-    ...semanticCoverage,
+    ...coverage,
     mode,
     inventoryStrategy: inventoryStrategy(context, scope, target),
     includePaths: scope.includePaths,
@@ -4111,15 +4111,27 @@ function requireTextArray(
   return [...value];
 }
 
-function semanticIdentifier(value: string, fallback: string): string {
+export function semanticIdentifier(
+  value: string,
+  fallback: string,
+  mode: "draft" | "recovery" = "draft",
+): string {
   const text = value.normalize("NFKD").toLowerCase();
+  const otherScript = /(?!\p{Script=Latin})\p{L}/u.test(text);
+  // Preserve existing recovery IDs for Latin text.
+  if (mode === "recovery" && !otherScript)
+    return value
+      .toLowerCase()
+      .replace(/[^a-z0-9._/-]+/gu, "-")
+      .replace(/^[._/-]+|(?<![._/-])[._/-]+$/gu, "");
+
   const identifier = text
     .replace(/[\u0300-\u036f]/gu, "")
     .replace(/[^a-z0-9._/-]+/gu, "-")
-    .replace(/^[^a-z0-9]+|-+$/gu, "");
+    .replace(/^[^a-z0-9]+|(?<!-)-+$/gu, "");
   // The ASCII slug drops letters from other scripts. Keep accents and
   // separators in the digest to distinguish words and paths.
-  if (!/(?!\p{Script=Latin})\p{L}/u.test(text)) return identifier || fallback;
+  if (!otherScript) return identifier || fallback;
   const digest = sha256Text(text.trim().replace(/\s+/gu, " "));
   return `${identifier || "finding"}-${digest.slice(0, 16)}`;
 }

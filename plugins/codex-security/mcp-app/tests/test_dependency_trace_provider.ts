@@ -12,6 +12,7 @@ import { traceResponse } from "../src/dependency-trace/response.ts";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
 import { traceDirectories, writeSources } from "./support/dependency-trace.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 
 function localProvider(root: string) {
   const provider = createProvider(root);
@@ -184,12 +185,7 @@ test("manifest fingerprints and declarations need no external tool", async (t) =
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-manifest-");
   const provider = localProvider(root);
-  const originalPath = process.env.PATH;
-  process.env.PATH = "";
-  t.after(() => {
-    if (originalPath === undefined) delete process.env.PATH;
-    else process.env.PATH = originalPath;
-  });
+  t.after(replaceEnvironment({ PATH: "" }));
   const manifest = { ...file, path: "package.json", symbol: undefined };
   await writeFile(
     join(root, manifest.path),
@@ -441,37 +437,28 @@ test(
     assert.deepEqual(flow.next, []);
   },
 );
-test("documentation cannot consume source or manifest scan slots", async (t) => {
+test("source and manifest discovery exclude matching documentation", async (t) => {
   if (!rg) return t.skip("rg required");
-  const dirs = traceDirectories(t);
-  const root = await dirs.create("trace-file-budget-");
-  await mkdir(join(root, "docs"));
-  await Promise.all(
-    Array.from({ length: 160 }, (_, i) =>
-      writeFile(join(root, "docs", `guide-${i}.md`), "image_lib decode\n"),
-    ),
-  );
-  for (const app of ["batch", "preview"]) {
-    await mkdir(join(root, app));
-    await writeFile(join(root, app, "consumer.js"), "decoder.decode(input);\n");
-    await writeFile(
-      join(root, app, "package.json"),
-      '{"dependencies":{"image_lib":"1"}}\n',
-    );
-  }
+  const root = await traceDirectories(t).create("trace-discovery-");
+  await writeSources(root, {
+    "docs/guide.md": "image_lib decode\n",
+    "batch/consumer.js": "decoder.decode(input);\n",
+    "preview/consumer.js": "decoder.decode(input);\n",
+    "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
+    "preview/package.json": '{"dependencies":{"image_lib":"1"}}\n',
+  });
   const provider = localProvider(root);
   for (const [scope, filename] of [
     [search, "consumer.js"],
     [{ ...search, symbol: undefined }, "package.json"],
   ] as const) {
     const result = await provider.run(scope, signal);
-    assert.deepEqual(result.next.map(({ path }) => path).sort(), [
-      `batch/${filename}`,
-      `preview/${filename}`,
-    ]);
+    const expected = [`batch/${filename}`, `preview/${filename}`];
     assert.equal(result.complete, true, result.reason ?? "incomplete search");
-    assert.ok(
-      result.textMatches?.every(({ source }) => !source.endsWith(".md")),
+    assert.deepEqual(result.next.map(({ path }) => path).sort(), expected);
+    assert.deepEqual(
+      result.textMatches?.map(({ source }) => source).sort(),
+      expected,
     );
   }
 });
@@ -530,28 +517,21 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
       signal,
     );
     assert.equal(result.complete, true, result.reason ?? "incomplete");
-    return [
-      ...new Set([
-        ...result.next.map((scope) => scope.path),
-        ...(result.textMatches ?? []).map((match) => match.source),
-      ]),
-    ].sort();
+    const manifest = "vendor/package.json";
+    assert.deepEqual(
+      result.textMatches?.map(({ source }) => source).sort(),
+      kind === "search" ? ["vendor/lib.py", manifest] : [manifest],
+    );
+    return result.next.map(({ kind, path }) => [kind, path]).sort();
   };
-  assert.deepEqual(await lookup(".", "search"), [
-    "vendor/lib.py",
-    "vendor/package.json",
-  ]);
-  assert.deepEqual(await lookup("vendor", "search"), [
-    "vendor/lib.py",
-    "vendor/package.json",
-  ]);
-  assert.deepEqual(await lookup("vendor", "manifests"), [
-    "vendor/package.json",
-  ]);
+  const file = ["file", "vendor/package.json"];
+  assert.deepEqual(await lookup(".", "search"), [file]);
+  assert.deepEqual(await lookup("vendor", "search"), [file]);
+  assert.deepEqual(await lookup("vendor", "manifests"), [file]);
   await git("add", "-f", "vendor/catalog-info.yaml");
   assert.deepEqual(await lookup("vendor", "manifests"), [
-    "vendor/catalog-info.yaml",
-    "vendor/package.json",
+    ["catalog", "vendor/catalog-info.yaml"],
+    file,
   ]);
 });
 
@@ -594,10 +574,6 @@ test("scoped traces return a nearby declared Backstage component and system", as
   if (!rg) return t.skip("rg required");
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-catalog-");
-  const service = join(root, "apps", "mail");
-  const sibling = join(root, "apps", "other");
-  await mkdir(service, { recursive: true });
-  await mkdir(sibling);
   const catalog = [
     "apiVersion: backstage.io/v1alpha1",
     "kind: Component",
@@ -608,23 +584,14 @@ test("scoped traces return a nearby declared Backstage component and system", as
     "  type: service",
     "  system: 'System:products/PostOffice'",
   ].join("\n");
-  await writeFile(
-    join(service, "package.json"),
-    '{"dependencies":{"image_lib":"1"}}',
-  );
-  await writeFile(
-    join(service, "another.yaml"),
-    catalog.replace("PostOffice", "Incorrect"),
-  );
-  await writeFile(
-    join(sibling, "catalog-info.yaml"),
-    catalog.replace("PostOffice", "Unrelated") + "\n# image_lib",
-  );
-  await writeFile(
-    join(root, "catalog-info.yaml"),
-    catalog.replace("PostOffice", "Outside"),
-  );
-  const descriptor = join(service, "catalog-info.yml");
+  await writeSources(root, {
+    "apps/mail/package.json": '{"dependencies":{"image_lib":"1"}}',
+    "apps/mail/another.yaml": catalog.replace("PostOffice", "Incorrect"),
+    "apps/other/catalog-info.yaml":
+      catalog.replace("PostOffice", "Unrelated") + "\n# image_lib",
+    "catalog-info.yaml": catalog.replace("PostOffice", "Outside"),
+  });
+  const descriptor = join(root, "apps", "mail", "catalog-info.yml");
   const tracer = createDependencyTracer(root);
   t.after(() => tracer.close());
   const query = async (max_hops = 1) => {
@@ -726,7 +693,6 @@ test("a replaced checkout cannot supply graph evidence, cached results, or servi
     "src/dependency-trace/session.ts",
   );
   const session = await createDependencyGraphSession(root, false, {
-    fullTraceReply: true,
     productionDiscovery: true,
   });
   t.after(session.close);

@@ -1,8 +1,8 @@
+import { dirname } from "node:path";
 import { text, filePath } from "./schemas.js";
 import { endpointScope } from "./caller-scope.js";
 import { investigationSubject } from "./package.js";
 import { Cli, type Formatter, z } from "incur";
-import type { CyberAccessProgram } from "@openai/codex-sdk";
 import {
   analyzerInputOptions,
   htmlReportFilename,
@@ -12,6 +12,7 @@ import {
 } from "./options.js";
 import type { FindingInput } from "./analyzers/repository/findings.js";
 import { readUtf8InputFile } from "../prompt-files.js";
+import { resolveInputPath } from "../runtime.js";
 import { environmentEntry } from "../auth.js";
 import { resolveConfigPath } from "../config-path.js";
 import {
@@ -60,10 +61,6 @@ export interface DependencyAgentRequest {
   outputSchemaPath?: string;
   directory: string;
   signal: AbortSignal;
-  model?: string;
-  effort?: string;
-  codex?: string[];
-  cyberAccessProgram?: CyberAccessProgram;
   stackTarget?: string;
   readOnly?: boolean;
   coordinator?: boolean;
@@ -89,6 +86,11 @@ export type InvestigationAgent = (
   request: DependencyAgentRequest,
 ) => Promise<string>;
 
+export type InvestigationOverrides = Pick<
+  z.infer<typeof checkOptions>,
+  "model" | "effort" | "codex" | "cyberAccessProgram"
+>;
+
 export interface DependencyCliContext {
   outputFilters: readonly (string | undefined)[];
   htmlReportRequested?(): boolean;
@@ -102,6 +104,7 @@ export interface DependencyCliContext {
   createAgent(
     project: ProjectConfigSource | undefined,
     checkoutOwned: boolean,
+    overrides: InvestigationOverrides,
   ): Promise<InvestigationAgent>;
 }
 
@@ -230,30 +233,28 @@ export async function runInvestigation(
       throw new CodexSecurityError(
         "This investigation requires a Git checkout.",
       );
-    const selectedConfig =
-      options.config ??
-      environmentEntry(
-        context.environment ?? process.env,
-        "CODEX_SECURITY_PROJECT_CONFIG",
-      );
-    const config =
-      selectedConfig === undefined
-        ? undefined
-        : resolveConfigPath(cwd, selectedConfig);
-    const project = config ? await readProjectConfig(config, cwd) : undefined;
-    // Check both the location the caller selected and the file it resolves to.
+    const envConfig = environmentEntry(
+      context.environment ?? process.env,
+      "CODEX_SECURITY_PROJECT_CONFIG",
+    );
+    const selected =
+      options.config ?? (envConfig?.trim() ? envConfig : undefined);
+    const path =
+      selected === undefined ? undefined : resolveInputPath(selected, cwd);
+    const project = path ? await readProjectConfig(path) : undefined;
+    // Resolving a symlink followed by .. can erase the checkout path the caller selected.
     const checkoutOwned =
+      path !== undefined &&
       project?.path !== undefined &&
-      ((await gitProtectionRoots(project.directory, signal, true)).length > 0 ||
+      ((await gitProtectionRoots(dirname(path), signal, true)).length > 0 ||
         (await gitMarkerRoot(project.path, signal, "nearest", true)) !== null);
-    const runAgent = await context.createAgent(project, checkoutOwned);
-    const settings = {
+    const runAgent = await context.createAgent(project, checkoutOwned, {
       model: options.model,
       effort: options.effort,
       codex: options.codex,
       cyberAccessProgram:
         options.cyberAccessProgram ?? project?.input.scan?.cyber_access_program,
-    };
+    });
     const destination = dependencyReportDestination(
       cwd,
       options.reportFile,
@@ -304,7 +305,6 @@ export async function runInvestigation(
           const { checkFindings } =
             await import("./analyzers/repository/findings.js");
           return checkFindings({
-            ...settings,
             directory: repository,
             sourceRoot: dir,
             nonSourcePaths: [
@@ -348,7 +348,6 @@ export async function runInvestigation(
                     evidenceSources: check?.evidence_sources,
                     onProgress,
                     signal,
-                    ...settings,
                   },
                   { runAgent },
                 ),
@@ -370,7 +369,7 @@ export async function runInvestigation(
             endpointScope: endpoints,
             repository,
             signal,
-            runAgent: (request) => runAgent({ ...request, ...settings }),
+            runAgent,
           });
           plans.push({
             name,
@@ -384,7 +383,6 @@ export async function runInvestigation(
             synthesizeVulnerabilityResult(vulnerability, {
               directory: repository,
               signal,
-              ...settings,
               runAgent,
             }),
         });
@@ -527,7 +525,7 @@ export function createValidationSessionCli(
           const subject =
             tool.name === "init"
               ? investigationSubject(
-                  args.subject!,
+                  args.subject,
                   "vulnDescription" in opts &&
                     typeof opts.vulnDescription === "string"
                     ? opts.vulnDescription

@@ -33,7 +33,7 @@ import {
   normalizeSemgrepFindings,
   readSemgrepReport,
 } from "./semgrep-findings.js";
-import { semgrepPlatformReportRepository } from "./semgrep-platform-findings.js";
+import { semgrepPlatformReportScope } from "./semgrep-platform-findings.js";
 import { normalizeTrivyFindings } from "./trivy-findings.js";
 import { readOpenGrepFindings } from "./opengrep-findings.js";
 import {
@@ -276,7 +276,7 @@ export async function readExternalFindings(
       },
       target,
     );
-    if (semgrepPlatformReportRepository(findings)) return { findings };
+    if (semgrepPlatformReportScope(findings)?.url) return { findings };
     const sourceRepositories = sarifFileRepositories(input, "Semgrep") ?? [];
     if (!sourceRepositories.length && sourceRepositoryUrl)
       sourceRepositories.push({ url: sourceRepositoryUrl });

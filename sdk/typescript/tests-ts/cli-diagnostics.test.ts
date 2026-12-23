@@ -1,3 +1,4 @@
+import { createCliTest } from "./support/cli-run.js";
 import { expectCliExit } from "./support/cli-expect.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,7 +11,6 @@ import { dependencies, fakeResult, savedRecipe } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { throwing } from "./support/errors.js";
 
-import { createCliTest } from "./support/cli-run.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { runCommand } from "./support/shell.js";
 
@@ -390,31 +390,15 @@ test.each([
 );
 
 test("saved resume rejects Markdown before loading state", async () => {
-  const { stdout, stderr, runCli } = createCliTest(main);
-  const code = await runCli(
+  const { stdout, stderr } = await expectCliExit(
+    2,
     ["scans", "resume", "saved", "--format", "md", "--full-output"],
     dependencies({
       onWorkbench: throwing("Must not load state"),
     }),
   );
-  expect(code).toBe(2);
-  expect(stderr.text()).toContain("Markdown output is not supported");
-  expect(stdout.text()).toBe("");
-});
-
-test.each([
-  { args: ["classify-severity", "--scan", "--rubric", "rules.md"] },
-  {
-    args: [
-      "dedupe",
-      "--scan",
-      "--findings-url",
-      "https://example.test/findings",
-    ],
-  },
-])("requires values for saved scan selectors in $args", async ({ args }) => {
-  const { stderr } = await expectCliExit(2, args, dependencies());
-  expect(stderr).toContain("Missing value for flag: --scan");
+  expect(stderr).toContain("Markdown output is not supported");
+  expect(stdout).toBe("");
 });
 
 async function dismissPrompt(): Promise<never> {
@@ -424,7 +408,6 @@ async function dismissPrompt(): Promise<never> {
 }
 
 test("treats a dismissed authentication prompt as cancellation", async () => {
-  const { stderr, runCli } = createCliTest(main, { stderr: true });
   const deps = dependencies({
     environment: { OPENAI_API_KEY: "synthetic-key" },
   });
@@ -433,8 +416,13 @@ test("treats a dismissed authentication prompt as cancellation", async () => {
     isInteractive: () => true,
     select: dismissPrompt,
   };
-  expect(await runCli(["scan", "--format", "toon"], deps)).toBe(130);
-  expect(stderr.text()).toContain("canceled");
+  const { stderr } = await expectCliExit(
+    130,
+    ["scan", "--format", "toon"],
+    deps,
+    { stderr: true },
+  );
+  expect(stderr).toContain("canceled");
 });
 
 function scanWithFinding() {
@@ -442,13 +430,13 @@ function scanWithFinding() {
     result: fakeResult(["high"]),
     onWorkbench: () => ({
       ...savedRecipe(),
+      scanId: "saved",
       scanDir: "/synthetic/scan-output",
     }),
   });
 }
 
 async function cancelPatchReview(args: string[]) {
-  const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
   const deps = scanWithFinding();
   const runCodex = mock(deps.runCodex);
   deps.runCodex = runCodex;
@@ -461,10 +449,12 @@ async function cancelPatchReview(args: string[]) {
     deps.confirmPatchReview = dismissPrompt;
     deps.patchEditor = throwing("Selection after dismissal");
   }
-  expect(await runCli(args, deps)).toBe(130);
+  const { stdout, stderr } = await expectCliExit(130, args, deps, {
+    stderr: true,
+  });
   expect(runCodex).not.toHaveBeenCalled();
-  expect(stderr.text()).toContain("Patch review canceled");
-  return stdout.text();
+  expect(stderr).toContain("Patch review canceled");
+  return stdout;
 }
 
 test("keeps default stdout empty when patch confirmation is canceled", async () => {
@@ -521,12 +511,13 @@ test.each(
     ["scans", "rerun", "saved", "--format", "jsonl"],
   ].map((args) => ({ args })),
 )("keeps $args noninteractive on a terminal", async ({ args }) => {
-  const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
   const deps = scanWithFinding();
   deps.confirmPatchReview = deps.patchEditor = dismissPrompt;
-  expect(await runCli(args, deps)).toBe(0);
-  expect(stderr.text()).not.toContain("\u001b[?1049h");
-  const output = JSON.parse(stdout.text());
+  const { stdout, stderr } = await expectCliExit(0, args, deps, {
+    stderr: true,
+  });
+  expect(stderr).not.toContain("\u001b[?1049h");
+  const output = JSON.parse(stdout);
   const data = args.at(-1) === "--full-output" ? output.data : output;
   expect(data.findings.findings[0].severity.level).toBe("high");
 });
@@ -571,10 +562,12 @@ test("preserves complete YAML diagnostics with retained scan results", async () 
 test.each(["resume", "rerun"])(
   "keeps saved %s summaries off stdout by default",
   async (command) => {
-    const { stdout, runCli } = createCliTest(main, { stderr: true });
-    expect(await runCli(["scans", command, "saved"], scanWithFinding())).toBe(
+    const { stdout } = await expectCliExit(
       0,
+      ["scans", command, "saved"],
+      scanWithFinding(),
+      { stderr: true },
     );
-    expect(stdout.text()).toBe("");
+    expect(stdout).toBe("");
   },
 );

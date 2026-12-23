@@ -136,8 +136,9 @@ The GitHub Actions and Azure Pipelines examples pin `CODEX_SECURITY_VERSION`
 and `codexSecurityVersion` to the proposed release. The updater changes only
 those values. Invoice Desk takes its pin from the SDK manifest at the trusted
 workflow revision. After the release PR merges, wait for npm publication before
-running these workflows. For older CLI pins, the workflows set up Python only
-when the installed plugin contains the legacy database helper.
+running these workflows. The GitHub Actions and Azure Pipelines examples
+also support older CLI pins. They set up Python only when the installed plugin
+contains the legacy database helper.
 
 The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
 package version. The tagged GitHub release supplies the publication date.

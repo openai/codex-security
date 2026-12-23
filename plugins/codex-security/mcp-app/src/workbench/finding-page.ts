@@ -10,8 +10,8 @@ import { databaseDecoder, readHistory } from "./database";
 import { findingSearch, severityOrder } from "./finding-index";
 import { findingRelations } from "./finding-relations";
 import { renderFindings } from "./finding-result";
-import { caseFold, optionalText, stripScanText } from "./scan-text";
-import { resolveScanId } from "./scan-thread";
+import { folded, optionalText, stripScanText } from "./scan-text";
+import { requireScanHistory, resolveScanId } from "./scan-thread";
 
 export type FindingPageRequest = lists.Fields<typeof lists.findings> & {
   scanId: string;
@@ -197,6 +197,7 @@ export function listFindings(path: string, request: FindingPageRequest) {
     !lists.findings.status.validate(status)
   )
     throw new Error("Invalid finding page filters or pagination.");
+  requireScanHistory(path, request.scanId);
   return readHistory(path, read, async (db) => {
     // Return indexed rows even when archived details cannot be restored.
     await backfillLegacyDetails(db, request.scanId);
@@ -226,7 +227,7 @@ export function listFindings(path: string, request: FindingPageRequest) {
       filters.push("COALESCE(t.status, 'open') = ?");
       values.push(status);
     }
-    const query = caseFold(stripScanText(request.query ?? ""));
+    const query = folded(stripScanText(request.query ?? ""));
     if (query) {
       filters.push(findingSearch(database, decoder, query));
     }

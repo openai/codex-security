@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { workerAttemptsPath } from "../workbench/worker-archives.js";
 import { asRecord } from "../record.js";
 import type { JsonObject } from "../types.js";
-import { artifactSource, type ArtifactContext } from "../artifact-io.js";
+import { artifactSource, type WorkerFindingScope } from "../artifact-io.js";
 import {
   validateRetainedCoverage,
   validateWorkerReport,
@@ -108,10 +108,7 @@ export async function validateDiscoveryArtifacts(
   artifacts: DeepScanArtifacts,
   resultPath: string,
   expectedScanId: string,
-  boundScope: Pick<
-    ArtifactContext,
-    "scope" | "includePaths" | "filePaths" | "excludePaths"
-  > = {},
+  boundScope: WorkerFindingScope = {},
   admission: "new" | "previously-accepted" = "new",
 ): Promise<ScanDraftInput> {
   const root = dirname(resultPath);

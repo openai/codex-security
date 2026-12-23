@@ -126,6 +126,8 @@ test("a transient execution failure resumes the same logical worker with its con
   assert.match(continuation, /complete:false/);
   assert.doesNotMatch(continuation, /Deterministic validation retry/);
   for (const turn of [prompt, continuation]) {
+    assert.match(turn, /top-level scanId, findings and reviewState/);
+    assert.match(turn, /Reuse saved surface and deferred task IDs/);
     assert.ok(turn.includes(JSON.stringify(feedbackPath)));
     assert.ok(turn.includes(rubric.markdown));
     assert.ok(turn.includes("severityRubric.markdown"));
@@ -693,7 +695,8 @@ async function testWaiterDetachAndCancellation() {
   const coordinator = createCoordinator(fixture, store, executor);
   coordinator.start();
   await executor.discoveryStarted.promise;
-  assert.equal(coordinator.snapshot().dispatchedCount, 2);
+  await eventually(() => executor.runningDiscovery === 2);
+  assert.equal(store.run.dispatchedCount, 2);
 
   const waiterAbort = new AbortController();
   const detached = coordinator.wait(waiterAbort.signal);
@@ -962,9 +965,7 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
     updatedAt: new Date().toISOString(),
   };
   const store = new FakeStore(run);
-  const heartbeatCoordinator = mock.fn(async () => {
-    return structuredClone(store.run);
-  });
+  const heartbeatCoordinator = mock.fn(async () => {});
   store.heartbeatCoordinator = heartbeatCoordinator;
   let reads = 0;
   store.get = async () => {
@@ -1023,7 +1024,6 @@ async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   let reads = 0;
   store.heartbeatCoordinator = async () => {
     heartbeats += 1;
-    return structuredClone(store.run);
   };
   store.get = async () => {
     reads += 1;
@@ -1182,11 +1182,12 @@ for (const point of ["progress", "failure write", "retried finish"]) {
       finishes = 0,
       reads = 0;
     const persisted = new WorkbenchDeepScanStore(
-      async ([command]: string[]) => {
+      async (command: string, fields: Record<string, unknown>) => {
         switch (command) {
           case "claim-deep-scan-coordinator":
             return { deepScan: run, coordinatorDisposition: "claimed" };
           case "update-progress":
+            assert.equal(fields.ackOnly, true);
             if (point === "failure write") throw new Error("original failure");
             throw stale;
           case "finish-deep-scan":

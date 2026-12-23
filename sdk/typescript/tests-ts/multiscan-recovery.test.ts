@@ -4,6 +4,8 @@ import type { ScanResult } from "../src/result.js";
 import * as artifactExport from "../src/artifact-export.js";
 import { zipSync } from "fflate";
 import { fileURLToPath } from "node:url";
+import { expectCliExit } from "./support/cli-expect.js";
+import { writeCompactJson } from "./support/json.js";
 import {
   access,
   appendFile,
@@ -20,7 +22,6 @@ import {
 } from "node:fs/promises";
 import type { CoverageDocument } from "../src/models.js";
 import { Database } from "bun:sqlite";
-import { createCliTest, captureCli } from "./support/cli-run.js";
 import { resolving } from "./support/promises.js";
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -28,7 +29,6 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
 import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { BATCH_COST_EXHAUSTED } from "../src/batch-cost.js";
-import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import { loadContract } from "../src/contract.js";
 import * as contracts from "../src/contract.js";
@@ -80,8 +80,8 @@ function bulkCli(
     environment: setup.environment,
   });
   return async (extra: string[] = [], expected = 0) => {
-    const cli = createCliTest(main);
-    const code = await cli.runCli(
+    const { stdout, stderr } = await expectCliExit(
+      expected,
       [
         "bulk-scan",
         paths.input,
@@ -100,9 +100,6 @@ function bulkCli(
         }),
       },
     );
-    const stderr = cli.stderr.text();
-    expect(code, stderr).toBe(expected);
-    const stdout = cli.stdout.text();
     return { stderr, summary: stdout ? JSON.parse(stdout) : undefined };
   };
 }
@@ -1337,14 +1334,11 @@ describe("multiscan", () => {
         path = join(dir, "threatmodel.md");
         const draft = join(dir, "policy-draft.json");
         const save = (content: string) =>
-          writeFile(
-            draft,
-            JSON.stringify({
-              documentType: "codex-security.policy-draft",
-              status: "threat_model_ready",
-              threatModel: { format: "markdown", content },
-            }),
-          );
+          writeCompactJson(draft, {
+            documentType: "codex-security.policy-draft",
+            status: "threat_model_ready",
+            threatModel: { format: "markdown", content },
+          });
         await mkdir(dir, { recursive: true });
         await save("# Model\n");
         await writeThreatModel(dir);
@@ -1865,41 +1859,40 @@ describe("multiscan", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
-  test.each(["rerun", "recover receipt", "recover directory"])(
-    "preserves exhausted attempt numbers on %s",
-    async (mode) => {
-      const { paths } = await repositoryFixture("repo");
-      const setup = options(paths, client(rejecting("Initial failure")), {
-        maxAttempts: 1,
-      });
-      const { resultsPath: ledger } = await runMultiscan(setup);
-      const root = join(paths.output, "artifacts", "repo");
-      const last = join(root, `attempt-${Number.MAX_SAFE_INTEGER}`);
-      if (mode === "recover directory") {
-        await mkdir(last);
-      } else {
-        const [receipt] = await results(ledger);
-        await writeFile(
-          ledger,
-          JSON.stringify({
-            ...receipt,
-            attempt: Number.MAX_SAFE_INTEGER,
-            outputDir: last,
-          }) + "\n",
-        );
-      }
-      const saved = await readFile(ledger, "utf8");
+  test("neither rerun nor recovery can reuse exhausted attempt numbers", async () => {
+    const { paths } = await repositoryFixture("repo");
+    const { resultsPath: ledger } = await runMultiscan(
+      options(paths, client(rejecting("Initial failure")), { maxAttempts: 1 }),
+    );
+    const original = await readFile(ledger);
+    const [receipt] = await results(ledger);
+    const root = join(paths.output, "artifacts", "repo");
+    const attempt = Number.MAX_SAFE_INTEGER;
+    const outputDir = join(root, "attempt-" + attempt);
+    const run = mock(completeRun);
+    const configured = options(paths, client(run));
+    const recovery = { ...configured, recoverScan: async () => undefined };
+    async function exhausted(input: MultiscanOptions) {
+      const saved = await readFile(ledger);
       const directories = await readdir(root);
-      const run = mock(completeRun);
-      const configured = options(paths, client(run), {
-        ...(mode === "rerun" ? {} : { recoverScan: async () => undefined }),
-      });
-      await expect(runMultiscan(configured)).rejects.toThrow("attempt numbers");
+      await expect(runMultiscan(input)).rejects.toThrow("attempt numbers");
       expect(run).not.toHaveBeenCalled();
-      expect(await readFile(ledger, "utf8")).toBe(saved);
+      expect(await readFile(ledger)).toEqual(saved);
       expect(await readdir(root)).toEqual(directories);
-    },
-  );
+    }
+
+    await writeFile(
+      ledger,
+      JSON.stringify({ ...receipt, attempt, outputDir }) + "\n",
+    );
+    await exhausted(configured);
+    await exhausted(recovery);
+
+    // Recovery must also count directories missing from the ledger.
+    await writeFile(ledger, original);
+    await mkdir(outputDir);
+    await exhausted(recovery);
+  });
 
   test("recovers exact receipt bytes across malformed UTF-8 and an interrupted code point", async () => {
     const { paths } = await repositoryFixture("complete");
@@ -1991,10 +1984,10 @@ describe("multiscan", () => {
       mode: "standard",
     }));
     await mkdir(paths.output);
-    await writeFile(
-      join(paths.output, "manifest.json"),
-      JSON.stringify({ version: 2, tasks }),
-    );
+    await writeCompactJson(join(paths.output, "manifest.json"), {
+      version: 2,
+      tasks,
+    });
     // Only an attempt with a representable number can be resumed.
     await mkdir(
       join(paths.output, "artifacts", "untouched", "attempt-9007199254740992"),
@@ -2296,10 +2289,12 @@ describe("multiscan", () => {
       ["--recover"],
       [paths.input, "--output-dir", paths.output, "--recover"],
     ]) {
-      const error = captureCli(main, "stderr");
-      const code = await error.run(["bulk-scan", ...args], dependencies());
-      expect(code).toBe(2);
-      expect(error.text()).toMatch(/recovery requires/i);
+      const { stderr: error } = await expectCliExit(
+        2,
+        ["bulk-scan", ...args],
+        dependencies(),
+      );
+      expect(error).toMatch(/recovery requires/i);
     }
   });
 
@@ -2565,13 +2560,10 @@ describe("multiscan", () => {
     const { paths, source } = await repositoryFixture("project");
     const report = join(paths.root, "input.sarif");
     const sarif = snykSarif();
-    const save = () => writeFile(report, JSON.stringify(sarif));
+    const save = () => writeCompactJson(report, sarif);
     await save();
     const config = join(paths.root, "scan.json");
-    await writeFile(
-      config,
-      JSON.stringify({ scan: { inputs: ["input.sarif"] } }),
-    );
+    await writeCompactJson(config, { scan: { inputs: ["input.sarif"] } });
     const run = mock(completeRun);
     const bulk = bulkCli(paths, run, ["-c", config]);
     expect((await bulk()).summary.completed).toBe(1);
@@ -2645,7 +2637,7 @@ describe("multiscan", () => {
         if (problem === "different revision")
           value.scan.target.revision = "0".repeat(40);
         else value.scan.status = problem;
-        await writeFile(manifest, JSON.stringify(value));
+        await writeCompactJson(manifest, value);
         expect(
           (await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT })).manifest
             .scan.status,
@@ -2784,10 +2776,7 @@ describe("multiscan", () => {
   async function useCustomCoverage(scanDir: string) {
     const path = join(scanDir, "coverage.json");
     const coverage = JSON.parse(await readFile(path, "utf8"));
-    await writeFile(
-      path,
-      JSON.stringify({ ...coverage, schemaVersion: "custom-test" }),
-    );
+    await writeCompactJson(path, { ...coverage, schemaVersion: "custom-test" });
     await reseal(scanDir);
   }
 
@@ -2859,12 +2848,13 @@ describe("multiscan", () => {
     },
   );
 
-  test("validates a resumed scan with the selected ZIP's schema and cleans up after success or failure", async () => {
+  test("resolves the selected ZIP only on replay and cleans up after success or failure", async () => {
     const { paths } = await repositoryFixture("custom");
-    const pluginPath = await customPlugin(paths.root, "zip");
+    const pluginPath = join(paths.root, "selected.zip");
     const { configured, scanDir, run } = await sealed(paths, {
       config: { pluginPath },
     });
+    await rename(await customPlugin(paths.root, "zip"), pluginPath);
     await useCustomCoverage(scanDir);
     await expect(
       loadContract(scanDir, { pluginRoot: PLUGIN_ROOT }),
@@ -2926,17 +2916,6 @@ describe("multiscan", () => {
       await expectCleanup(paths.output);
     },
   );
-
-  test("resolves the validation plugin only when consuming a completed receipt", async () => {
-    const { paths } = await repositoryFixture("lazy");
-    const { configured, run } = await sealed(paths, {
-      config: { pluginPath: join(paths.root, "missing.zip") },
-    });
-    await expect(runMultiscan(configured)).rejects.toThrow(
-      "Plugin path must be a directory or ZIP",
-    );
-    expect(run).toHaveBeenCalledTimes(1);
-  });
 
   test.each([
     ["absent", null, "missing", true],

@@ -1,4 +1,4 @@
-import { mkdir, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -6,9 +6,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { scanLogsJson } from "../src/cli-scan-logs-json.js";
 import { capture, dependencies, installStaleSkill } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { throwing } from "./support/errors.js";
-import { writeJsonLines } from "./support/json.js";
+import { writeRollout, writeSessionEvents } from "./support/usage-rollout.js";
 import { runCommand } from "./support/shell.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -42,10 +42,8 @@ const events = [
 
 async function fixture(archived = false, continuation = true) {
   const home = join(state, "desktop-home");
-  const sessions = join(home, archived ? "archived_sessions" : "sessions");
-  const path = join(sessions, "rollout.jsonl");
-  await mkdir(sessions, { recursive: true });
-  await writeJsonLines(path, events);
+  // The owner comes from the session header, even when the filename omits the ID.
+  const path = await writeRollout(home, "desktop", events, archived);
   const scan = {
     scanId,
     ...(continuation && { continuationThreadId: threadId }),
@@ -63,33 +61,27 @@ async function fixture(archived = false, continuation = true) {
   });
   deps.createSecurity = throwing("Reading logs must not start Codex");
   const run = async (...flags: string[]) => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(["scans", "logs", scanId, ...flags], deps),
-      cli.stderr.text(),
-    ).toBe(0);
-    expect(cli.stderr.text()).toBe("");
-    return cli.stdout.text();
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["scans", "logs", scanId, ...flags],
+      deps,
+    );
+    expect(stderr).toBe("");
+    return stdout;
   };
-  return { logs, sessions, deps, run };
+  return { logs, home, deps, run };
 }
 
 test("reads the archived Desktop owner without a continuation and excludes unrelated child logs", async () => {
   const f = await fixture(true, false);
-  await writeJsonLines(join(f.sessions, "unrelated.jsonl"), [
-    {
-      type: "session_meta",
-      payload: {
-        id: "unrelated",
-        source: { subagent: { thread_spawn: { parent_thread_id: threadId } } },
-      },
-    },
-  ]);
+  await writeSessionEvents(f.home, "unrelated", [], {
+    archived: true,
+    parent: threadId,
+  });
   expect(JSON.parse(await f.run("--json"))).toEqual(f.logs);
-  await rm(f.sessions, { recursive: true });
-  const cli = createCliTest(main);
-  expect(await cli.runCli(["scans", "logs", scanId], f.deps)).toBe(2);
-  expect(cli.stderr.text()).toContain("No saved session logs");
+  await rm(join(f.home, "archived_sessions"), { recursive: true });
+  const { stderr } = await expectCliExit(2, ["scans", "logs", scanId], f.deps);
+  expect(stderr).toContain("No saved session logs");
 });
 
 test("includes the stale installed-skills CTA in the streamed document", async () => {

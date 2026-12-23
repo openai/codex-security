@@ -249,7 +249,9 @@ test("persisted groups are idempotent and a conflicting batch leaves both pages 
   await store.insert([entries[0]!], "repository-b");
   await store.insert([entries[2]!]);
   const ids = entries.map(({ finding }) => finding.findingId);
-  const groups = await store.storeDedupeGroups([ids.slice(0, 2), ids.slice(1)]);
+  const pairs = [ids.slice(0, 2), ids.slice(1)];
+  const groups = await store.storeDedupeGroups(pairs);
+  expect(groups.map((group) => group.findingIds)).toEqual(pairs);
   expect(await store.storeDedupeGroups([ids.slice(0, 2).reverse()])).toEqual([
     groups[0]!,
   ]);
@@ -272,7 +274,7 @@ test("persisted groups are idempotent and a conflicting batch leaves both pages 
   expect((await reopened.list({ limit: 2, offset: 2 })).findings).toEqual([
     entries[2]!.finding,
   ]);
-  expect(groups).toHaveLength(2);
+  expect(await reopened.listDedupeGroups(ids[0]!)).toEqual([groups[0]!]);
   const persisted = await reopened.listDedupeGroups(ids[1]!);
   expect(persisted).toHaveLength(2);
   expect(persisted).toEqual(expect.arrayContaining(groups));

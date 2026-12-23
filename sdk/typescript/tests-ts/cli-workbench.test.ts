@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 import { describe, expect, test, mock } from "bun:test";
 import type { CodexSecurityConfig, JsonObject } from "../src/index.js";
 import { DiffTarget, type ScanOptions } from "../src/index.js";
-import { main } from "../src/cli.js";
+import { requireResumeContext } from "../src/saved-scan.js";
+import { findingPages } from "../src/api.js";
 import { normalizeTarget } from "../src/targets.js";
 import { matchScanFindings } from "../src/scan-comparison.js";
 import {
@@ -16,27 +17,19 @@ import {
 } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-} from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
 type HistoryOptions = NonNullable<Parameters<typeof dependencies>[0]>;
 async function readHistory(args: string[], options: HistoryOptions) {
-  const cli = createCliTest(main);
   const deps = dependencies(options);
   deps.createSecurity = throwing("history must not initialize Codex");
-  expect(await cli.runCli([...args, "--json"], deps), cli.stderr.text()).toBe(
-    0,
-  );
-  return JSON.parse(cli.stdout.text());
+  const cli = await expectCliExit(0, [...args, "--json"], deps);
+  return JSON.parse(cli.stdout);
 }
 
 async function historyError(args: string[], options: HistoryOptions) {
-  const cli = createCliTest(main);
-  expect(await cli.runCli(args, dependencies(options))).toBe(2);
-  return cli.stderr.text();
+  const cli = await expectCliExit(2, args, dependencies(options));
+  return cli.stderr;
 }
 
 async function replay(
@@ -58,11 +51,7 @@ async function replay(
       return saved;
     },
   });
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(["scans", verb, id, "--json"], deps),
-    cli.stderr.text(),
-  ).toBe(0);
+  await expectCliExit(0, ["scans", verb, id, "--json"], deps);
   expect(onTurn).toHaveBeenCalledTimes(1);
   const [repository, options] = onTurn.mock.lastCall!;
   return {
@@ -106,7 +95,7 @@ describe("CLI workbench", () => {
           ]);
           return {
             findingsPage: {
-              scanId: "scan-id",
+              scanId: "01234567-1234-4234-8234-123456789abc",
               findings: [],
               offset: 4,
               limit: 2,
@@ -117,7 +106,7 @@ describe("CLI workbench", () => {
       },
     );
     expect(result).toEqual({
-      scanId: "scan-id",
+      scanId: "01234567-1234-4234-8234-123456789abc",
       findings: [],
       offset: 4,
       limit: 2,
@@ -128,8 +117,116 @@ describe("CLI workbench", () => {
     ).toContain("repository argument");
   });
 
+  test("bulk resume requires the resolved ID and directory", () => {
+    const scanDir = resolve("attempt-1");
+    const scanId = "deadbeef-1234-4234-8234-123456789abc";
+    const saved = { scanId, scanDir };
+    expect(requireResumeContext(saved, "uuid:" + scanId.toUpperCase())).toEqual(
+      saved,
+    );
+    expect(requireResumeContext(saved, scanId, scanDir)).toEqual(saved);
+    expect(() => requireResumeContext(saved, "deadbeef", scanDir)).toThrow(
+      "different scan",
+    );
+    expect(() =>
+      requireResumeContext(saved, scanId, resolve("attempt-2")),
+    ).toThrow("different scan directory");
+    expect(() =>
+      requireResumeContext({ scanId, scanDir: "." }, scanId),
+    ).toThrow("invalid scan resume");
+  });
+
+  test("finding pages reject invalid envelopes, rows and cursors before rendering", async () => {
+    const scanId = "01234567-1234-4234-8234-123456789abc";
+    const replies: [JsonObject, string][] = [
+      [{ findings: [] }, "unavailable"],
+      [{ findingsPage: { findings: [] } }, "invalid scan ID"],
+      [{ findingsPage: { findings: [], scanId: "other" } }, "different scan"],
+      [{ findingsPage: { findings: [null], scanId } }, "unavailable"],
+      [
+        { findingsPage: { projectionAvailable: false, findings: [], scanId } },
+        "unavailable",
+      ],
+      [
+        { findingsPage: { offset: 0, findings: [], scanId } },
+        "invalid page offset",
+      ],
+      [
+        { findingsPage: { nextOffset: -1, findings: [], scanId } },
+        "invalid page offset",
+      ],
+      [
+        { findingsPage: { nextOffset: 4, findings: [], scanId } },
+        "invalid page offset",
+      ],
+    ];
+    for (const [reply, reason] of replies)
+      expect(
+        await historyError(
+          ["findings", "list", "--scan", scanId, "--offset", "4"],
+          { onWorkbench: () => reply },
+        ),
+      ).toContain(reason);
+  });
+
+  test("pins a resolved prefix across pages and preserves partial history rows", async () => {
+    const scanId = "deadbeef-1234-4234-8234-123456789abc";
+    const row = { title: "historical" };
+    const pages = findingPages(
+      async (args): Promise<JsonObject> => {
+        if (!args.includes("--offset"))
+          return { findingsPage: { scanId, findings: [row], nextOffset: 1 } };
+        expect(args).toEqual([
+          "list-findings",
+          "--scan-id",
+          scanId,
+          "--offset",
+          "1",
+        ]);
+        return {
+          findingsPage: { scanId: scanId.slice(0, -1) + "d", findings: [] },
+        };
+      },
+      { scanId: "DEADBEEF" },
+    );
+    expect((await pages.next()).value).toEqual([row]);
+    await expect(pages.next()).rejects.toThrow("different scan");
+  });
+
+  test.each(["resume", "rerun"])(
+    "%s rejects a different saved scan before launching",
+    async (action) => {
+      const scanId = "01234567-1234-4234-8234-123456789abc";
+      const onTurn = mock(() => {});
+      const error = await historyError(["scans", action, scanId], {
+        onWorkbench: () => ({
+          ...savedRecipe(),
+          scanDir: process.cwd(),
+          scanId: scanId.slice(0, -1) + "d",
+        }),
+        onTurn,
+      });
+      expect(error).toContain("different scan");
+      expect(onTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  test("implicit rerun treats the worktree scan ID as exact", async () => {
+    const scanId = "worktree";
+    const error = await historyError(["scans", "rerun"], {
+      onWorkbench: ([command]): JsonObject =>
+        command === "list-scans"
+          ? {
+              scans: [
+                { scanId, targetPath: process.cwd(), inCurrentWorktree: true },
+              ],
+            }
+          : { ...savedRecipe(), scanId: scanId + "-other" },
+    });
+    expect(error).toContain("different scan");
+  });
+
   test("findings list shows dismissed groups across repositories with a continuation offset", async () => {
-    const tty = captureCli(main, "stdout", true);
     const deps = dependencies({
       onWorkbench: (args) => {
         expect(args).toEqual([
@@ -154,22 +251,22 @@ describe("CLI workbench", () => {
         };
       },
     });
-    expect(
-      await tty.run(
-        [
-          "findings",
-          "list",
-          "--all-repositories",
-          "--status",
-          "closed",
-          "--limit",
-          "1",
-        ],
-        deps,
-      ),
-    ).toBe(0);
+    const { stdout: tty } = await expectCliExit(
+      0,
+      [
+        "findings",
+        "list",
+        "--all-repositories",
+        "--status",
+        "closed",
+        "--limit",
+        "1",
+      ],
+      deps,
+      { stdout: true },
+    );
     for (const text of ["closed", "/repo", "--offset 1", "occ_a"])
-      expect(tty.text()).toContain(text);
+      expect(tty).toContain(text);
   });
 
   test("findings show returns only the requested occurrence and prints its saved decision", async () => {
@@ -189,9 +286,10 @@ describe("CLI workbench", () => {
     };
     const args = ["findings", "show", "occ_a"];
     expect(await readHistory(args, deps)).toEqual({ kind: "scan", finding });
-    const tty = captureCli(main, "stdout", true);
-    expect(await tty.run(args, dependencies(deps))).toBe(0);
-    expect(tty.text()).toContain("Reviewed earlier");
+    const { stdout: tty } = await expectCliExit(0, args, dependencies(deps), {
+      stdout: true,
+    });
+    expect(tty).toContain("Reviewed earlier");
     expect(
       await historyError(["findings", "show", "different"], {
         onWorkbench: () => ({ finding }),
@@ -248,8 +346,9 @@ describe("CLI workbench", () => {
     ];
     const onWorkbench = mock((_args: readonly string[]) => pages.shift()!);
     const deps = dependencies({ currentDirectory: alias, onWorkbench });
-    const tty = captureCli(main, "stdout", true);
-    expect(await tty.run(["findings"], deps)).toBe(0);
+    const { stdout: tty } = await expectCliExit(0, ["findings"], deps, {
+      stdout: true,
+    });
     const args = [
       "list-global-findings",
       "--repository",
@@ -267,16 +366,15 @@ describe("CLI workbench", () => {
       "Second finding",
       "occ_second",
     ])
-      expect(tty.text()).toContain(value);
+      expect(tty).toContain(value);
 
     pages.push(
       { findings: [row("First")], nextOffset: 7 },
       { findings: [], projectionAvailable: false },
     );
-    const cli = createCliTest(main);
-    expect(await cli.runCli(["findings", "list", "--json"], deps)).toBe(2);
-    expect(cli.stderr.text()).toContain("findings are unavailable");
-    expect(cli.stdout.text()).toBe("");
+    const cli = await expectCliExit(2, ["findings", "list", "--json"], deps);
+    expect(cli.stderr).toContain("findings are unavailable");
+    expect(cli.stdout).toBe("");
   });
   test.each([false, true])(
     "distinguishes missing repository history from an empty finding list in the terminal (scanned=%j)",
@@ -293,14 +391,21 @@ describe("CLI workbench", () => {
           return { findings: [], nextOffset: null };
         },
       });
-      const tty = captureCli(main, "stdout", true);
-      expect(await tty.run(["findings", "list"], deps)).toBe(0);
-      expect(tty.text()).toContain(
+      const { stdout: tty } = await expectCliExit(
+        0,
+        ["findings", "list"],
+        deps,
+        { stdout: true },
+      );
+      expect(tty).toContain(
         scanned ? "0 open findings" : `No saved scan for ${repository}`,
       );
-      const json = captureCli(main, "stdout");
-      expect(await json.run(["findings", "list", "--json"], deps)).toBe(0);
-      expect(JSON.parse(json.text())).toEqual({ repository, findings: [] });
+      const { stdout: json } = await expectCliExit(
+        0,
+        ["findings", "list", "--json"],
+        deps,
+      );
+      expect(JSON.parse(json)).toEqual({ repository, findings: [] });
       expect(historyQueries).toEqual([
         ["list-scans", "--repository", repository, "--limit", "1"],
       ]);
@@ -324,9 +429,12 @@ describe("CLI workbench", () => {
             confirmedInLatestScan,
           })),
         });
-      const stderr = captureCli(main, "stderr");
-      expect(await stderr.run(["scan"], dependencies({ result }))).toBe(0);
-      expect(stderr.text()).toContain(`FINDINGS  ${expected}\n`);
+      const { stderr } = await expectCliExit(
+        0,
+        ["scan"],
+        dependencies({ result }),
+      );
+      expect(stderr).toContain(`FINDINGS  ${expected}\n`);
     },
   );
 
@@ -419,41 +527,39 @@ describe("CLI workbench", () => {
   test.each([false, true])(
     "keeps matching progress on stderr with TTY=%p",
     async (isTTY) => {
-      const { stdout, stderr, runCli } = createCliTest(main, { stderr: isTTY });
-
-      expect(
-        await runCli(
-          ["scans", "match", "before", "after", "--json"],
-          dependencies({
-            onWorkbench: (args): JsonObject =>
-              args[0] === "compare-scans"
-                ? { matchingInputs: { before: [], after: [] } }
-                : { summary: { persisting: 1 } },
-            onMatch: async (_input, options) => {
-              const progress = {
-                phase: "catalogue" as const,
-                beforeFindings: 10,
-                beforeIssues: 3,
-                afterFindings: 2,
-                page: 1,
-                pages: 2,
-              };
-              options?.onProgress?.(progress);
-              options?.onProgress?.(progress);
-              options?.onProgress?.({ ...progress, phase: "evidence" });
-              return { matches: [], uncertain: [] };
-            },
-          }),
-        ),
-      ).toBe(0);
-      expect(JSON.parse(stdout.text())).toEqual({ summary: { persisting: 1 } });
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        ["scans", "match", "before", "after", "--json"],
+        dependencies({
+          onWorkbench: (args): JsonObject =>
+            args[0] === "compare-scans"
+              ? { matchingInputs: { before: [], after: [] } }
+              : { summary: { persisting: 1 } },
+          onMatch: async (_input, options) => {
+            const progress = {
+              phase: "catalogue" as const,
+              beforeFindings: 10,
+              beforeIssues: 3,
+              afterFindings: 2,
+              page: 1,
+              pages: 2,
+            };
+            options?.onProgress?.(progress);
+            options?.onProgress?.(progress);
+            options?.onProgress?.({ ...progress, phase: "evidence" });
+            return { matches: [], uncertain: [] };
+          },
+        }),
+        { stderr: isTTY },
+      );
+      expect(JSON.parse(stdout)).toEqual({ summary: { persisting: 1 } });
       if (isTTY) {
-        expect(stderr.text().match(/Matching 2 findings/g)).toHaveLength(1);
-        expect(stderr.text()).toContain("3 known issues");
-        expect(stderr.text()).toContain("catalogue page 1/2");
-        expect(stderr.text()).toContain("selected finding evidence");
+        expect(stderr.match(/Matching 2 findings/g)).toHaveLength(1);
+        expect(stderr).toContain("3 known issues");
+        expect(stderr).toContain("catalogue page 1/2");
+        expect(stderr).toContain("selected finding evidence");
       } else {
-        expect(stderr.text()).toBe("");
+        expect(stderr).toBe("");
       }
     },
   );
@@ -476,7 +582,6 @@ describe("CLI workbench", () => {
       }
     }
     const environment = { CODEX_SECURITY_STATE_DIR: "/synthetic/state" };
-    const cli = createCliTest(main);
     const deps = dependencies({
       signals,
       environment,
@@ -494,13 +599,15 @@ describe("CLI workbench", () => {
         return { matches: [], uncertain: [] };
       },
     });
-    expect(await cli.runCli(["scans", "match", ...args, "--json"], deps)).toBe(
+    const cli = await expectCliExit(
       signal === "SIGINT" ? 130 : 143,
+      ["scans", "match", ...args, "--json"],
+      deps,
     );
     expect(calls.at(-1)).toBe(stage);
     expect(aborted?.reason).toBe(signal);
-    expect(cli.stdout.text()).toBe("");
-    expect(cli.stderr.text()).toContain("Saved comparisons are preserved");
+    expect(cli.stdout).toBe("");
+    expect(cli.stderr).toContain("Saved comparisons are preserved");
     expect(
       [...signals.listeners.values()].every(
         (listeners) => listeners.size === 0,
@@ -527,9 +634,7 @@ describe("CLI workbench", () => {
     });
     deps.now = () => now;
     deps.forceExit = force;
-    expect(
-      await runCapturedCli(main, ["scans", "match", "before", "after"], deps),
-    ).toBe(130);
+    await expectCliExit(130, ["scans", "match", "before", "after"], deps);
     expect(request?.reason).toBe("SIGINT");
     expect(force.mock.calls).toEqual([["SIGTERM"]]);
   });
@@ -736,22 +841,20 @@ describe("CLI workbench", () => {
   test.each([null, "unknown"])(
     "rejects an invalid saved severity policy: %j",
     async (failOnSeverity) => {
-      const stderr = captureCli(main, "stderr");
       const onRun = mock();
       const saved = savedRecipe();
-      expect(
-        await stderr.run(
-          ["scans", "rerun", saved.scanId],
-          dependencies({
-            onRun,
-            onWorkbench: () => ({
-              ...saved,
-              recipe: { ...saved.recipe, failOnSeverity },
-            }),
+      const { stderr } = await expectCliExit(
+        2,
+        ["scans", "rerun", saved.scanId],
+        dependencies({
+          onRun,
+          onWorkbench: () => ({
+            ...saved,
+            recipe: { ...saved.recipe, failOnSeverity },
           }),
-        ),
-      ).toBe(2);
-      expect(stderr.text()).toContain("invalid severity policy");
+        }),
+      );
+      expect(stderr).toContain("invalid severity policy");
       expect(onRun).not.toHaveBeenCalled();
     },
   );
@@ -822,13 +925,11 @@ describe("CLI workbench", () => {
 
   test("preserves home syntax for fresh scan path arguments", async () => {
     const onTurn = mock<(repository: string, options: ScanOptions) => void>();
-    expect(
-      await runCapturedCli(
-        main,
-        ["scan", "/current/repository", "--path", "~", "--path", "~/source.ts"],
-        dependencies({ onTurn }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      ["scan", "/current/repository", "--path", "~", "--path", "~/source.ts"],
+      dependencies({ onTurn }),
+    );
     expect(onTurn.mock.lastCall![1].target).toEqual(["~", "~/source.ts"]);
   });
 
