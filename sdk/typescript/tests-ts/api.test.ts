@@ -9082,14 +9082,79 @@ await import(pathToFileURL(process.argv[1]));
     }
   });
 
+  test("large projected exclusions reach the inventory through a private bound file", async () => {
+    const { repository, codexHome, scanDir } = await scanDirectories();
+    const src = join(repository, "src");
+    await mkdir(src);
+    await writeFile(join(src, "keep"), "");
+    await writeFile(join(src, "skip"), "");
+    await symlink(src, join(repository, "alias"), "junction");
+    const excludePaths = [
+      "alias/skip",
+      ...Array.from({ length: 512 }, (_, i) => `alias/${"x".repeat(130)}${i}`),
+    ];
+    let file = "";
+    const stop = new Error("Captured inventory");
+    const turn = captureCodexTurn(async function* () {
+      const env = turn.captured.codex!.env!;
+      file = JSON.parse(env["CODEX_SECURITY_EXCLUDE_PATHS"]!).file;
+      const info = await stat(file);
+      expect(info.size).toBeGreaterThan(128 * 1024);
+      if (process.platform !== "win32") expect(info.mode & 0o777).toBe(0o400);
+      const output = join(scanDir, "inventory.jsonl");
+      const run = () =>
+        execFileSync(
+          nodeCommand().command,
+          [
+            join(PLUGIN_ROOT, "mcp/helpers.mjs"),
+            "make-repo-scope-input",
+            "--repo",
+            repository,
+            "--scopes-file",
+            env["CODEX_SECURITY_TARGET_PATHS_FILE"]!,
+            "--out",
+            output,
+          ],
+          { env: { ...process.env, ...env }, stdio: "pipe" },
+        );
+      run();
+      expect(await readJsonLines(output)).toEqual([
+        expect.objectContaining({ path: "src/keep" }),
+      ]);
+      await fsPromises.chmod(file, 0o600);
+      const data = await readFile(file, "utf8");
+      await writeFile(file, data.replace("src/skip", "src/keep"));
+      expect(run).toThrow();
+      throw stop;
+    });
+    await using client = new TestClient(
+      {},
+      {
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: turn.createCodex,
+      },
+    );
+    await expect(
+      client.run(repository, { target: ["alias"], excludePaths }),
+    ).rejects.toThrow(stop);
+    expect(turn.captured.prompt).toContain(JSON.stringify(file));
+    expect(turn.captured.prompt).not.toContain("x".repeat(130));
+    expect(existsSync(file)).toBe(false);
+  });
+
   test("uses the TypeScript scope helper from a custom plugin", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const pluginRoot = join(root, "selected plugin");
+    const excludePaths = Array.from(
+      { length: 500 },
+      (_, i) => `skip-${i.toString().padStart(8, "0")}`,
+    );
     await writeFile(join(repository, "source [1].ts"), "export {};\n");
     await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
     const manifestPath = join(pluginRoot, ".codex-plugin", "plugin.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     delete manifest.codexSecurity.standardScanHandoff;
+    delete manifest.codexSecurity.scopeFileExclusions;
     await writeFile(manifestPath, JSON.stringify(manifest));
     await using client = new TestClient(
       { pluginPath: pluginRoot },
@@ -9110,6 +9175,9 @@ await import(pathToFileURL(process.argv[1]));
                 prompt,
               )?.[1];
             expect(command).toContain("--helper make-repo-scope-input");
+            expect(
+              JSON.parse(options.env!["CODEX_SECURITY_EXCLUDE_PATHS"]!),
+            ).toEqual(excludePaths);
             runPromptCommand(command!, {
               ...options.env!,
               CODEX_MCP_NODE_PATH: nodeCommand().command,
@@ -9127,8 +9195,22 @@ await import(pathToFileURL(process.argv[1]));
       },
     );
     await expect(
-      client.run(repository, { target: ["source [1].ts"] }),
+      client.run(repository, { target: ["source [1].ts"], excludePaths }),
     ).rejects.toThrow("custom scope prepared");
+    if (process.platform === "win32" || process.platform === "linux") {
+      const onScanRegistrationStart = mock();
+      await expect(
+        client.run(repository, {
+          target: ["source [1].ts"],
+          excludePaths: Array.from(
+            { length: 1024 },
+            (_, i) => `${"x".repeat(130)}${i}`,
+          ),
+          onScanRegistrationStart,
+        }),
+      ).rejects.toThrow("Update the custom plugin");
+      expect(onScanRegistrationStart).not.toHaveBeenCalled();
+    }
   });
 
   test("keeps the chaining opt-out local to each scan and its saved recipe", async () => {

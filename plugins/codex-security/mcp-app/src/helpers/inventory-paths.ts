@@ -96,11 +96,11 @@ export function gitPathResolver(
   root: string,
   ignoreCase?: Buffer,
   selected?: (prefix: string[]) => boolean,
+  key = (name: string) => name.normalize().toLowerCase(),
 ) {
   type Entry = { name: string; directory: boolean };
   const cache = new Map<string, Map<string, Entry[]>>();
   const fold = ignoreCase?.toString().trim() === "true";
-  const key = (name: string) => name.normalize().toLowerCase();
   const info = (path: string) =>
     lstatSync(fsPath(path), { bigint: true, throwIfNoEntry: false });
   return (raw: string) => {

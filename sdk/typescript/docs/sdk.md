@@ -213,6 +213,13 @@ const result = await security.run("/path/to/repository", {
 excludes all descendants, and exclusions take precedence over `target`. The default
 is no exclusions. Requested exclusions are recorded in `result.manifest.scan.scope.excludePaths`.
 
+For new local repository and path scans, that list can include the spelling on
+disk when names differ in case or Unicode normalization and identify the same
+entry. It can also include paths reached through selected links. If `alias`
+links to `src`, then `target: ["alias"]` with `excludePaths: ["alias/skip"]`
+also excludes `src/skip`. With `target: ["src"]`, the same exclusion leaves
+`src/skip` in scope. Hosted and resumed scans use their registered exclusions unchanged.
+
 | Option                                      | Use                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |

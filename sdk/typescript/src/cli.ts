@@ -14604,11 +14604,13 @@ async function executeScan(
     const repositoryPath = arguments_.validate
       ? resolveInputPath(repository, directory)
       : resolveRepositoryPath(repository, directory);
+    let repositorySpelling: string | undefined;
     if (arguments_.validate || repositoryPath.split(sep).includes("..")) {
       repository = await normalizeRepository(
         repositoryPath,
         preparationAbortController.signal,
       );
+      if (repositoryPath !== repository) repositorySpelling = repositoryPath;
     }
     const target = arguments_.target;
     const prompts = await resolveScanPrompts(
@@ -14824,6 +14826,7 @@ async function executeScan(
     );
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
+      ...(repositorySpelling && { repositorySpelling }),
       ...(arguments_.rubricPath === undefined
         ? {}
         : { rubricPath: arguments_.rubricPath }),

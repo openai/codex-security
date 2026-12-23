@@ -1,6 +1,7 @@
 import { nodeErrorCode } from "./record.js";
 import {
   foldExclusion,
+  relativeSelection,
   sameExclusionAlias,
   selectedSpelling,
 } from "./exclusion-alias.js";
@@ -709,16 +710,41 @@ export async function normalizeTarget(
     .normalized;
 }
 
+// Find candidate ancestors and descendants without comparing unrelated
+// selections and exclusions. Filesystem identity still decides each match.
+function overlapIndex(paths: readonly string[]) {
+  const exact = Map.groupBy(paths, foldExclusion);
+  const below = new Map<string, string[]>();
+  for (const path of paths) {
+    for (const parent of pathAncestors(posix.dirname(foldExclusion(path)))) {
+      if (parent === ".") break;
+      const names = below.get(parent);
+      if (names) names.push(path);
+      else below.set(parent, [path]);
+    }
+  }
+  return function* (path: string) {
+    if (path === ".") {
+      yield* paths;
+      return;
+    }
+    const key = foldExclusion(path);
+    for (const parent of pathAncestors(key)) yield* exact.get(parent) ?? [];
+    yield* below.get(key) ?? [];
+  };
+}
+
 export async function normalizeScanScope(
   repository: string,
   target: ScanTarget,
   rawExclusions: readonly string[] | undefined,
   signal?: AbortSignal,
+  repositorySpelling = repository,
 ) {
   const root = await normalizeRepository(repository, signal);
   const literal = normalizeExcludedPaths(rawExclusions);
   const supplied = literal.length
-    ? selectedSpelling(resolveRepositoryPath(repository))
+    ? selectedSpelling(resolveRepositoryPath(repositorySpelling))
     : undefined;
   const exclusions = new Set(literal);
   // A folded prefix is only a candidate. Distinct entries on case-sensitive
@@ -739,17 +765,18 @@ export async function normalizeScanScope(
   }
   // Only the requested spelling tells us which alias the user selected.
   // Preserve its exclusions when the SDK saves canonical paths for a retry.
+  let projectable: ReturnType<typeof overlapIndex> | undefined;
   function project(candidate: string, selected: string, absolute: boolean) {
-    const spelling = selectedSpelling(candidate);
-    if (!spelling) return;
-    const requested = (
-      (absolute && supplied ? relativeWithin(supplied, spelling) : undefined) ??
-      relativeWithin(root, spelling)
+    const requested = relativeSelection(
+      root,
+      absolute ? supplied : undefined,
+      candidate,
     )
       ?.split(sep)
       .join("/");
     if (!requested || requested === selected) return;
-    for (const path of literal) {
+    projectable ??= overlapIndex(literal);
+    for (const path of projectable(requested)) {
       const suffix = excludedSuffix(requested, path);
       if (suffix !== undefined) exclusions.add(posix.join(selected, suffix));
     }
@@ -766,25 +793,54 @@ export async function normalizeScanScope(
         `Path target cannot be stored in a scan manifest: ${JSON.stringify(normalized)}`,
       );
   }
+  const covered = (path: string) =>
+    path !== "." &&
+    pathAncestors(posix.dirname(path)).some((parent) => exclusions.has(parent));
   // Findings are matched against the saved names without reading the checkout.
   // Keep missing paths literal and never follow links supplied as exclusions.
   if (
+    exclusions.size &&
     !exclusions.has(".") &&
     (resolved.kind === "paths" || resolved.kind === "repository")
   ) {
     const variants = Map.groupBy(exclusions, foldExclusion);
-    for (const path of [...exclusions]) {
+    const selections = overlapIndex(resolved.paths);
+    const directories = new Map<string, Map<string, string[]>>();
+    async function directoryNames(parent: string) {
+      let names = directories.get(parent);
+      if (!names) {
+        const entries = await abortable(
+          () => readdir(parent, { encoding: "buffer" }),
+          signal,
+        );
+        names = Map.groupBy(
+          entries.filter(isUtf8).map((name) => name.toString()),
+          foldExclusion,
+        );
+        directories.set(parent, names);
+      }
+      return names;
+    }
+    function storedName(parent: string, part: string) {
+      const siblings = directories.get(parent)?.get(foldExclusion(part));
+      return siblings?.includes(part)
+        ? part
+        : siblings?.find((name) => sameExclusionAlias(parent, part, name));
+    }
+    paths: for (const path of [...exclusions]) {
+      if (covered(path)) continue;
       if (process.platform === "win32" && windowsUnsafePathComponent(path))
         continue;
       if (
         resolved.paths.length &&
-        !resolved.paths.some(
+        !selections(path).some(
           (scope) => excludedSuffix(scope, path) !== undefined,
         )
       )
         continue;
       let current = root;
-      for (const part of path.split("/")) {
+      const parts = path.split("/");
+      for (const [index, part] of parts.entries()) {
         const parent = relative(root, current).split(sep).join("/");
         if (
           parent &&
@@ -795,32 +851,81 @@ export async function normalizeScanScope(
                 name === parent || sameExclusionAlias(root, parent, name),
             )
         )
-          break;
+          continue paths;
         const child = join(current, part);
         const info = await abortable(
-          () => lstat(child).catch(nullIfMissingPath),
+          () =>
+            lstat(child).catch(async (error) => {
+              // The component may be too long for this volume. A long
+              // checkout prefix can also cause this error, so verify absence.
+              if (
+                nodeErrorCode(error) === "ENAMETOOLONG" &&
+                !(await directoryNames(current)).has(foldExclusion(part))
+              )
+                return null;
+              return nullIfMissingPath(error);
+            }),
           signal,
         );
-        if (!info || info.isSymbolicLink()) break;
+        if (!info || (info.isSymbolicLink() && index < parts.length - 1))
+          continue paths;
         current = child;
       }
-      if (current !== join(root, path) || current === root) continue;
-      const actual = await abortable(
-        () => realpath(current, { encoding: "buffer" }),
-        signal,
-      );
-      if (!isUtf8(actual)) continue;
-      const name = relativeWithin(root, actual.toString())
-        ?.split(sep)
-        .join("/");
-      if (name && foldExclusion(name) === foldExclusion(path))
-        exclusions.add(name);
+      // Missing exclusions don't require listing search-only parents. Once
+      // the walk succeeds, use stored names: realpath can echo the input case.
+      current = root;
+      for (const [index, part] of parts.entries()) {
+        try {
+          await directoryNames(current);
+        } catch (error) {
+          if (nodeErrorCode(error) !== "EACCES") throw error;
+          // Reuse a verified selection spelling under a search-only parent.
+          // Broader scopes and conflicting spellings still need the listing.
+          const prefix = parts.slice(0, index + 1).join("/");
+          let spelling: string | undefined;
+          for (const scope of selections(prefix)) {
+            const suffix = excludedSuffix(scope, prefix);
+            if (suffix === undefined) continue;
+            const name = scope.split("/")[index];
+            if (suffix || (spelling && spelling !== name)) throw error;
+            spelling = name;
+          }
+          if (!spelling) throw error;
+          current = join(current, spelling);
+          continue;
+        }
+        const stored = storedName(current, part);
+        if (!stored) continue paths;
+        current = join(current, stored);
+      }
+      exclusions.add(relative(root, current).split(sep).join("/"));
+    }
+    // Register selections with the same spelling as their exclusions. Only
+    // use directory listings already needed to resolve those exclusions.
+    if (resolved.kind === "paths" && directories.size) {
+      const paths = new Set<string>();
+      for (const path of resolved.paths) {
+        const parts = path.split("/");
+        let parent = root;
+        for (const [index, part] of parts.entries()) {
+          const stored = storedName(parent, part) ?? part;
+          parts[index] = stored;
+          parent = join(parent, stored);
+        }
+        paths.add(parts.join("/"));
+      }
+      const [first, ...rest] = paths;
+      resolved.paths = [first!, ...rest];
     }
   }
   return {
     repository: root,
     normalized: resolved,
-    excludePaths: [...exclusions],
+    // Keep all literal names. A later selection or stored spelling can
+    // cover earlier projections, which needn't inflate the worker environment.
+    excludePaths: [...exclusions].filter(
+      (path, index) => index < literal.length || !covered(path),
+    ),
   };
 }
 

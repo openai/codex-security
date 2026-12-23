@@ -1,9 +1,26 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isUtf8 } from "node:buffer";
+import { hash } from "node:crypto";
+import { relativeWithin } from "./trusted-executable.js";
+
+// cmd.exe drops inherited variables longer than 8191 characters. Stay
+// below that and the POSIX per-string limit without limiting scan scope.
+export function inlineExclusions(paths: readonly string[]) {
+  const value = JSON.stringify(paths);
+  if (Buffer.byteLength(value) < 8000) return value;
+}
+
+export function exclusionReference(file: string, contents: string) {
+  return JSON.stringify({
+    file,
+    bytes: Buffer.byteLength(contents),
+    sha256: hash("sha256", contents),
+  });
+}
 
 export const foldExclusion = (name: string) =>
-  name.normalize().toLowerCase().toUpperCase();
+  name.normalize().toLowerCase().toUpperCase().normalize();
 
 // POSIX resolves links before "..". Retain the selected alias only while its
 // parent still names the directory reached by the actual traversal.
@@ -29,6 +46,38 @@ export function selectedSpelling(
     }
   }
   return current;
+}
+
+// Resolve only the repository prefix. Canonicalizing the entire selection
+// loses links inside the checkout that carry the caller's exclusions.
+export function relativeSelection(
+  root: string,
+  supplied: string | undefined,
+  candidate: string,
+  fsPath: (path: string) => string | Buffer = (path) => path,
+) {
+  const spelling = selectedSpelling(candidate, fsPath);
+  if (!spelling) return;
+  const direct = relativeWithin(supplied ?? root, spelling);
+  if (direct !== undefined) return direct;
+  const parents = [];
+  for (let dir = dirname(spelling); dir !== dirname(dir); dir = dirname(dir))
+    parents.push(dir);
+  const canonical = Buffer.from(fsPath(root));
+  const isRoot = (dir: string) =>
+    realpathSync.native(fsPath(dir), { encoding: "buffer" }).equals(canonical);
+  // A supplied root may itself be a link inside the checkout. Prefer that
+  // prefix, then the outermost checkout prefix to retain any links below it.
+  const prefix =
+    supplied &&
+    parents.find(
+      (dir) => foldExclusion(dir) === foldExclusion(supplied) && isRoot(dir),
+    );
+  if (prefix) return relative(prefix, spelling);
+  const local = relativeWithin(root, spelling);
+  if (local !== undefined) return local;
+  const outer = parents.reverse().find(isRoot);
+  if (outer) return relative(outer, spelling);
 }
 
 // Compare siblings only under the selected spelling. An alternate link must
@@ -73,13 +122,19 @@ export function sameExclusionAlias(
         if (!readlinkSync(left, bytes).equals(readlinkSync(right, bytes)))
           return false;
       } else if (a.isFile() && a.nlink > 1n) {
-        // Independent hard links share an inode but have different names.
+        // On casefolded Linux realpath can echo both input spellings.
+        // A single matching entry proves they are not independent links.
         if (
           !realpathSync
             .native(left, bytes)
             .equals(realpathSync.native(right, bytes))
-        )
-          return false;
+        ) {
+          const folded = foldExclusion(part);
+          const entries = readdirSync(fsPath(parent), bytes).filter(
+            (name) => isUtf8(name) && foldExclusion(name.toString()) === folded,
+          );
+          if (entries.length !== 1) return false;
+        }
       }
     }
     parent = path;

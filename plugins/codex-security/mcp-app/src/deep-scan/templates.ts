@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import discoveryTemplate from "../../../references/deep-scan/discovery.md" with { type: "text" };
 import type { DeepScanRunState } from "./types.js";
+import { inlineExclusions } from "../exclusion-alias.js";
 
 export const deepRoleDigests = {
   discovery: createHash("sha256").update(discoveryTemplate).digest("hex"),
@@ -24,13 +25,17 @@ export function renderDiscoveryPrompt(
   input: DiscoveryPromptInput,
   falsePositiveFeedbackPath?: string,
 ): string {
+  const scopeFile = inlineExclusions(input.excludePaths ?? []) === undefined;
   const context = JSON.stringify(
     {
       scanId: input.scanId,
       pluginRoot: input.pluginRoot,
       targetPath: input.targetPath,
-      includePaths: input.includePaths ?? [input.scope],
-      ...(input.excludePaths?.length
+      includePaths:
+        scopeFile && input.includePaths
+          ? undefined
+          : (input.includePaths ?? [input.scope]),
+      ...(!scopeFile && input.excludePaths?.length
         ? { excludePaths: input.excludePaths }
         : {}),
       userContext: input.userContext ?? null,
