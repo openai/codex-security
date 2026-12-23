@@ -24,34 +24,30 @@ const trial = {
   heldOutRepositories: ["a"],
 };
 
-test("both orders keep workloads matched and reserve every revision of a repository", () => {
-  for (const reverse of [true, false]) {
-    const schedule = planEffortTrial(trial, () => reverse);
-    const plan: typeof schedule = JSON.parse(JSON.stringify(schedule));
-    assert.deepEqual(
-      plan.pilot.map((w) => w.pairId),
-      ["b1", "b1"],
-    );
-    assert.deepEqual(
-      plan.final.map((w) => w.pairId),
-      ["a1", "a1", "a2", "a2"],
-    );
-    for (const phase of [plan.pilot, plan.final]) {
-      for (let i = 0; i < phase.length; i += 2) {
-        const [baseline, candidate] = reverse
-          ? [phase[i + 1], phase[i]]
-          : [phase[i], phase[i + 1]];
-        assert.equal(baseline.arm, "baseline");
-        assert.equal(baseline.budgetMinutes, trial.budgetMinutes);
-        assert.equal(baseline.reasoningEffort, trial.baseline.reasoningEffort);
-        assert.deepEqual(candidate, {
-          ...baseline,
-          arm: "candidate",
-          reasoningEffort: trial.candidateEffort,
-        });
-      }
-    }
-  }
+test("a saved plan keeps each workload paired in its drawn order and repository split", () => {
+  const orders = [true, false, false];
+  const schedule = planEffortTrial(trial, () => orders.shift()!);
+  assert.equal(orders.length, 0);
+  const [a1, b1, a2] = trial.workloads;
+  const baseline = (workload: typeof work) => ({
+    ...workload,
+    ...trial.baseline,
+    budgetMinutes: trial.budgetMinutes,
+    arm: "baseline",
+  });
+  const candidate = (workload: typeof work) => ({
+    ...baseline(workload),
+    arm: "candidate",
+    reasoningEffort: trial.candidateEffort,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(schedule)), {
+    pilot: [baseline(b1), candidate(b1)],
+    final: [candidate(a1), baseline(a1), baseline(a2), candidate(a2)],
+  });
+  assert.deepEqual(planEffortTrial(trial, () => true).pilot, [
+    candidate(b1),
+    baseline(b1),
+  ]);
 });
 
 test("rejects ambiguous pairs, missing conditions and invalid repository splits", () => {
@@ -89,15 +85,4 @@ test("rejects ambiguous pairs, missing conditions and invalid repository splits"
       }),
     /must differ/,
   );
-});
-
-test("draws a fresh order for every pair", () => {
-  const orders = [true, false, false];
-  const plan = planEffortTrial(trial, () => orders.shift()!);
-  assert.equal(orders.length, 0);
-  assert.deepEqual(
-    plan.final.map((row) => row.arm),
-    ["candidate", "baseline", "baseline", "candidate"],
-  );
-  assert.equal(plan.pilot[0].arm, "baseline");
 });

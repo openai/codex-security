@@ -64,6 +64,7 @@ export function reviewInstructions(
   feedbackPath?: string,
 ): string {
   const instructions = [
+    "Submit the top-level scanId, findings and reviewState. Omit coverage, scope.includePaths, scope.excludePaths, and host-owned reviewState fields (documentType, schemaVersion, scanId, mode, inventoryStrategy, receiptRefs). Reuse saved surface and deferred task IDs. Keep finding identity evidence and omit host-assigned findingId, occurrenceId and fingerprints.",
     rubric
       ? "Grade reportable findings with severityRubric.markdown, including in delegated work. Use it only for grading; the scan workflow governs scope, validation and which findings to report."
       : "Grade reportable findings with <pluginRoot>/references/default-severity-rubric.md, including in delegated work.",

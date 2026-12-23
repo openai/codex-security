@@ -158,6 +158,7 @@ test("identify shared critical misses even when the candidate loses nothing", ()
 
 test("verified partial deliveries count once by the deadline, including new confirmations in precision", () => {
   const input = pair();
+  input.baseline.costsUsd = [{ partialUsd: 4 }];
   input.candidate = {
     completedMs: null,
     costsUsd: [0.5, null],
@@ -170,7 +171,12 @@ test("verified partial deliveries count once by the deadline, including new conf
       review("noise", 2, false),
     ],
   };
-  const { candidate } = summarizeDelivery([input], 10);
+  const { baseline, candidate } = summarizeDelivery([input], 10);
+  assert.equal(baseline.confirmed, 4);
+  assert.equal(baseline.attempts, 1);
+  assert.equal(baseline.knownCostUsd, 4);
+  assert.equal(baseline.missingCosts, 1);
+  assert.equal(baseline.costPerConfirmedUsd, null);
   assert.equal(candidate.overall.found, 1);
   assert.equal(candidate.critical.recall, 1);
   assert.equal(candidate.high.recall, 0);

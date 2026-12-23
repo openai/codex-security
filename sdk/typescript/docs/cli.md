@@ -4203,6 +4203,11 @@ on the same host. Set `GH_REPO` to the upstream repository. An unrelated
 `GH_REPO` stops publication before a push. An open review for the same source
 branch at another commit also stops publication.
 
+If GitHub or GitLab returns a full page of 100 reviews for the branch, an
+older open review may be missing. The CLI can recover a review for the exact
+commit on that page. Otherwise it stops before pushing. Check the remaining
+reviews before publishing the saved commit manually.
+
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with
 `glab auth login --hostname HOST`. `GITLAB_URI` and `GL_HOST` are fallback aliases.

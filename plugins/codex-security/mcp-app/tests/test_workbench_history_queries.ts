@@ -619,6 +619,18 @@ test("history orders UTC, compact offsets and fractional seconds without floatin
     scanStartKey("20260101T010000+010000.5"),
     scanStartKey("2025-12-31T23:59:59.500Z"),
   );
+  assert.equal(
+    scanStartKey("20260701T010000.123456700+0100"),
+    scanStartKey("2026-07-01T00:00:00.1234567Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T010000.1234567+010000.1234568"),
+    scanStartKey("2026-06-30T23:59:59.9999999Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T000000.9999999-000000.0000002"),
+    scanStartKey("2026-07-01T00:00:01.0000001Z"),
+  );
   for (const digits of ["", "123456", "000000000", "0".repeat(4999)]) {
     const earlier = "1970-01-01T00:00:00." + digits + "1z";
     const later = "1970-01-01T01:00:00." + digits + "2+01:00";
@@ -898,11 +910,18 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
 
 test("matching plans retain unavailable links without loading future or cached evidence", async (t) => {
   const { db, targets } = await history(t, "all");
-  const { matchingPlan } = await importSource(
+  const { matchingInputs, matchingPlan } = await importSource(
     "src/workbench/comparison-plan.ts",
   );
   const target = targets[0];
-  const selected = comparison.scans(db, "1 ORDER BY id", []);
+  const setStart = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
+  setStart.run("2026-01-01T00:00:00.000000001Z", ids[0]);
+  setStart.run("2026-01-01T00:00:00.000000002Z", ids[1]);
+  // Truncating this legacy start to microseconds would load its links first.
+  setStart.run("20260101T010000.000000003+0100", ids[2]);
+  const selected = comparison
+    .scans(db, "1 ORDER BY id", [])
+    .sort(comparison.scanOrder);
   const plan = (available: string[], afterScanId?: string, force = false) =>
     matchingPlan(
       db,
@@ -917,6 +936,16 @@ test("matching plans retain unavailable links without loading future or cached e
       WHERE id='occurrence-1'`);
   match(db, 0, 2);
   match(db, 1, 2);
+  assert.equal(
+    matchingInputs(
+      db,
+      comparison.selectedScan(db, ids[0]),
+      comparison.selectedScan(db, ids[1]),
+      [],
+      [],
+    ).knownFindingGroups,
+    undefined,
+  );
   const all = plan(ids);
   assert.equal(all.skippedPairs, 2);
   assert.equal(all.batches.length, 1);

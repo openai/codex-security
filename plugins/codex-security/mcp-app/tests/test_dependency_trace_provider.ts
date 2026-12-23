@@ -694,7 +694,6 @@ test("a replaced checkout cannot supply graph evidence, cached results, or servi
     "src/dependency-trace/session.ts",
   );
   const session = await createDependencyGraphSession(root, false, {
-    fullTraceReply: true,
     productionDiscovery: true,
   });
   t.after(session.close);

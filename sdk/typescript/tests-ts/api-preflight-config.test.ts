@@ -103,11 +103,15 @@ describe("CodexSecurity preflight configuration", () => {
       const home = await temporaryDirectory();
       await writeFile(
         join(home, "review.config.toml"),
-        `model_instructions_file = "instructions.md"
+        `model = "native-model"
+model_reasoning_summary = "concise"
+model_instructions_file = "instructions.md"
 model_catalog_json = "catalog.json"
 experimental_compact_prompt_file = "compact.md"
 model_verbosity = "high"
 web_search = "disabled"
+[features]
+goals = true
 [features.code_mode]
 enabled = true
 excluded_tool_namespaces = ["synthetic_tools"]
@@ -122,11 +126,16 @@ excluded_tool_namespaces = ["synthetic_tools"]
         },
         home,
       );
-      expect(scanPreflightCodexConfig(config)).toMatchObject({
+      const preflight = scanPreflightCodexConfig(config);
+      expect(preflight).not.toHaveProperty("profile");
+      expect(preflight).toMatchObject({
+        model: "native-model",
+        model_reasoning_summary: "concise",
         model_instructions_file: join(home, "instructions.md"),
         model_catalog_json: join(home, "catalog.json"),
         experimental_compact_prompt_file: join(home, "compact.md"),
         features: {
+          goals: true,
           code_mode: {
             enabled: true,
             excluded_tool_namespaces: ["synthetic_tools"],
@@ -222,6 +231,7 @@ excluded_tool_namespaces = ["synthetic_tools"]
 
   test("separates writable scans from read-only policy permissions", () => {
     const original = {
+      responses_api_metadata: { request_trace: "caller-trace" },
       approval_policy: "on-request",
       approvals_reviewer: "user",
       sandbox_mode: "workspace-write",
@@ -239,6 +249,7 @@ excluded_tool_namespaces = ["synthetic_tools"]
     const credentialHome = join(tmpdir(), "persistent-credentials");
     const before = structuredClone(original);
     expect(scanRuntimeCodexConfig(original, credentialHome)).toEqual({
+      responses_api_metadata: { request_trace: "caller-trace" },
       approval_policy: "on-request",
       approvals_reviewer: "auto_review",
       allow_login_shell: false,
@@ -301,23 +312,6 @@ excluded_tool_namespaces = ["synthetic_tools"]
       other: { model_reasoning_effort: "high" },
     });
     expect(original).toEqual(before);
-  });
-
-  test("preserves configured Responses metadata without persisting scan attribution", () => {
-    const stateDirectory = join(tmpdir(), "codex-security-persistent-state");
-    const credentialHome = join(stateDirectory, "codex-home");
-    const config = scanRuntimeCodexConfig(
-      {
-        responses_api_metadata: {
-          request_trace: "preserve-configured-metadata",
-        },
-      },
-      credentialHome,
-    );
-
-    expect(config["responses_api_metadata"]).toEqual({
-      request_trace: "preserve-configured-metadata",
-    });
   });
 
   test("writes only capability and trust metadata into the readable preflight config", async () => {
@@ -423,23 +417,6 @@ excluded_tool_namespaces = ["synthetic_tools"]
         },
       })["features"],
     ).toEqual({ shell_tool: false, unified_exec: false });
-  });
-
-  test("uses resolved native file settings without a legacy profile selector", async () => {
-    const root = await temporaryDirectory();
-    const path = join(root, "config-preflight.toml");
-    const snapshot = scanPreflightCodexConfig({
-      profile: "review",
-      model: "native-model",
-      model_reasoning_summary: "concise",
-      features: { goals: true },
-    });
-    expect(snapshot).toEqual({
-      model: "native-model",
-      model_reasoning_summary: "concise",
-      features: { goals: true },
-    });
-    await writeCodexConfig(path, snapshot);
   });
 
   test("retains all valid projects, profiles and markers beyond the old count and byte limits", () => {

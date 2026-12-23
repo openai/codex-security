@@ -77,15 +77,11 @@ function sites(section: model.Section, index: number): Entry[][] {
       scope: evidence[0] ? model.rangeLabel(evidence[0]) : "",
     });
   }
-  const findings = section.prepared?.findings;
-  if (!findings?.length)
+  const { findings } = section.prepared;
+  if (!findings.length)
     return single({
       id: "empty-" + index,
-      state: section.pending
-        ? "pending"
-        : section.blocked
-          ? "blocked"
-          : "empty",
+      state: section.incomplete?.status ?? "empty",
       name: "",
       file: section.title,
       scope: "",
@@ -253,12 +249,12 @@ function captureSummary({ observations, prepared }: model.Section) {
   return para(join([observed, ...model.counts(findings).outcomes, ...limits]));
 }
 
-function advisoryHeader(report: model.Report, section: model.Section): string {
-  const details = model.sectionAdvisories(section);
+function advisoryHeader(report: model.Report, section?: model.Section): string {
+  const details = section ? model.sectionAdvisories(section) : [];
   const summary = details.find((d) => d.summary)?.summary;
   const overview =
     details.find((d) => d.overview)?.overview ?? report.description;
-  const id = section.title;
+  const id = section?.title ?? report.title;
   const title = summary || id;
   const eyebrow = join([
     report.subjectKind === "package" ? report.title : undefined,
@@ -269,10 +265,10 @@ function advisoryHeader(report: model.Report, section: model.Section): string {
    <h1>${prose(title)}</h1>
    ${overview && overview !== title ? `<p class="overview">${prose(overview)}</p>` : ""}
    ${advisoryDetails(details)}
-   ${captureSummary(section)}
-   ${section.result ? `<section class="aggregate-result"><h2>Overall result ${status(section.result.verdict)}</h2>${para(section.result.reason)}${section.result.questions.length ? `<h3>Open questions</h3>${list(section.result.questions.map(prose))}` : ""}<p>${section.result.review.status === "approved" ? "Independently reviewed" : "Not independently reviewed"}${section.result.review.reason ? " · " + prose(section.result.review.reason) : ""}</p>${section.resultFindingIds?.length ? `<p>Supporting findings: ${section.resultFindingIds.map((id, i) => `<a href="#${esc(id)}">${i + 1}</a>`).join(", ")}</p>` : ""}</section>` : ""}
-   ${section.analyses?.length ? `<p>${section.analyses.map((a) => `${a.analyzer === "repository" ? "Repository" : "Stacks"} analyzer · ${esc(a.status)}${a.reason ? " · " + prose(a.reason) : ""}`).join("<br>")}</p>` : ""}
-   ${section.blocked ? `<p><strong>${section.pending ? "Not started" : "Investigation blocked"}</strong> · ${prose(section.blocked.reason)}</p>` : ""}
+   ${section ? captureSummary(section) : ""}
+   ${section?.result ? `<section class="aggregate-result"><h2>Overall result ${status(section.result.verdict)}</h2>${para(section.result.reason)}${section.result.questions.length ? `<h3>Open questions</h3>${list(section.result.questions.map(prose))}` : ""}<p>${section.result.review.status === "approved" ? "Independently reviewed" : "Not independently reviewed"}${section.result.review.reason ? " · " + prose(section.result.review.reason) : ""}</p>${section.resultFindingIds?.length ? `<p>Supporting findings: ${section.resultFindingIds.map((id, i) => `<a href="#${esc(id)}">${i + 1}</a>`).join(", ")}</p>` : ""}</section>` : ""}
+   ${section?.analyses.length ? `<p>${section.analyses.map((a) => `${a.analyzer === "repository" ? "Repository" : "Stacks"} analyzer · ${esc(a.status)}${a.reason ? " · " + prose(a.reason) : ""}`).join("<br>")}</p>` : ""}
+   ${section?.incomplete ? `<p><strong>${section.incomplete.heading}</strong> · ${prose(section.incomplete.reason)}</p>` : ""}
  </header>`;
 }
 
@@ -445,11 +441,10 @@ function content(section: model.Section, e: Entry) {
   }
   const f = e.finding;
   if (!f) {
-    if (section.pending) return "<h2>Investigation pending</h2>";
-    if (section.blocked) {
-      const b = section.blocked;
-      return `<h2>Investigation blocked</h2>${para(b.reason)}`;
-    }
+    if (section.incomplete)
+      return section.incomplete.status === "pending"
+        ? "<h2>Investigation pending</h2>"
+        : `<h2>Investigation blocked</h2>${para(section.incomplete.reason)}`;
     return `<h2>No findings</h2><p>${section.observations.length ? "No stacks from this capture were assessed." : "No dependency use was reviewed."}</p>`;
   }
   const path = e.path!;
@@ -500,7 +495,7 @@ function renderPreparedDependencyReport(report: model.Report): string {
     .join("");
   const hash = createHash("sha256").update(reportInteractions).digest("base64");
   const policy = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${hash}'; base-uri 'none'; form-action 'none'`;
-  const empty = `${advisoryHeader(report, { title: report.title, analyses: [], observations: [] })}${report.status === "blocked" ? `<p><strong>Investigation blocked</strong> · ${prose(report.reason ?? "No vulnerability could be assessed.")}</p>` : "<p>No vulnerabilities were recorded.</p>"}`;
+  const empty = `${advisoryHeader(report)}${report.status === "blocked" ? `<p><strong>Investigation blocked</strong> · ${prose(report.reason ?? "No vulnerability could be assessed.")}</p>` : "<p>No vulnerabilities were recorded.</p>"}`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer">

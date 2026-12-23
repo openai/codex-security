@@ -112,26 +112,28 @@ test("normalizes scoped string, array and map bins", () => {
 
 test("preserves declaration order even if targets normalize to the same path", () => {
   const files = { "bin/tool": "#!/usr/bin/env node" };
-  const aliases = { "group:tool": "bin:tool", tool: "bin/tool" };
-  for (const [before, after] of [
-    ["bin:tool", "bin/tool"],
-    [["bin:tool"], ["bin/tool"]],
-    [{ tool: "bin:tool" }, { tool: "bin/tool" }],
-    [aliases, Object.fromEntries(Object.entries(aliases).reverse())],
+  const literal = (bin: string | string[]) => ({ bin, declaration: bin });
+  const map = (...entries: string[][]) => ({
+    bin: Object.fromEntries(entries),
+    declaration: { entries },
+  });
+  const alias = ["group:tool", "bin:tool"];
+  const link = ["tool", "bin/tool"];
+  const tool = { tool: "bin/tool" };
+  for (const [before, after, expected] of [
+    [literal("bin:tool"), literal("bin/tool"), { example: "bin/tool" }],
+    [literal(["bin:tool"]), literal(["bin/tool"]), tool],
+    [map(["tool", "bin:tool"]), map(link), tool],
+    [map(alias, link), map(link, alias), tool],
   ] as const) {
-    const old = snapshot(files, { bin: before }),
-      current = snapshot(files, { bin: after });
-    assert.deepEqual(old.capabilities.bin, current.capabilities.bin);
-    const changed = compare(old, current).manifest_changes["declarations"]?.[
-      "bin"
-    ];
-    const declaration = (value: unknown) =>
-      typeof value === "object" && value && !Array.isArray(value)
-        ? { entries: Object.entries(value) }
-        : value;
-    assert.deepEqual(changed, {
-      old: declaration(before),
-      new: declaration(after),
+    const old = snapshot(files, { bin: before.bin });
+    const current = snapshot(files, { bin: after.bin });
+    assert.deepEqual(old.capabilities.bin, expected);
+    assert.deepEqual(current.capabilities.bin, expected);
+    const changes = compare(old, current).manifest_changes;
+    assert.deepEqual(changes["declarations"]?.["bin"], {
+      old: before.declaration,
+      new: after.declaration,
     });
   }
 });
@@ -190,10 +192,6 @@ test("universal Mach-O architecture tables need a complete Mach-O slice", () => 
         partial: binary.subarray(0, -1),
         truncated: binary.subarray(0, 10),
         "wrong-slice": join(binary.subarray(0, 88), zeros(32)),
-        "Example.class": join(
-          Buffer.from("cafebabe0000003d", "hex"),
-          zeros(2048),
-        ),
       };
       assert.deepEqual([...snapshot(files).native], ["tool"]);
     }
@@ -217,6 +215,10 @@ test("extensionless Node commands and native headers", () => {
       ...native,
       ...scripts,
       shell: "#!/bin/sh\n# process.env.EXAMPLE",
+      "Example.class": join(
+        Buffer.from("cafebabe0000003d", "hex"),
+        zeros(2048),
+      ),
       text: "MZ" + "\0".repeat(70),
     }),
   );
@@ -335,12 +337,8 @@ test("accepts adjacent gzip members but rejects invalid stream boundaries and tr
   flags[3] = flags[3]! | 32;
   const corrupt = Buffer.from(tail);
   corrupt[tail.length - 1] = corrupt[tail.length - 1]! ^ 1;
-  for (const invalid of [
-    join(prefix, zeros(1), tail),
-    flags,
-    tail.subarray(0, -1),
-    corrupt,
-  ])
+  assert.throws(() => read(join(tail, zeros(1), prefix)), /gzip padding/);
+  for (const invalid of [flags, tail.subarray(0, -1), corrupt])
     assert.throws(() => read(invalid));
 });
 
@@ -488,46 +486,46 @@ test("failed and oversized registry responses cancel the download", async (t) =>
   const chunk = new Uint8Array(8 * 1024 * 1024);
   let response: Response;
   t.mock.method(globalThis, "fetch", async () => response);
-  for (const [init, reason] of [
-    [{ status: 403 }, /HTTP 403/],
-    [
-      { headers: { "Content-Length": String(chunk.length * 3) } },
-      /compressed-byte limit/,
-    ],
-    [{}, /compressed-byte limit/],
-  ] as const) {
+  async function check(
+    init: ResponseInit,
+    reason: RegExp,
+    ...chunks: Uint8Array[]
+  ) {
     const cancel = t.mock.fn();
-    const body = new ReadableStream({
-      pull(controller) {
-        controller.enqueue(chunk);
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          const next = chunks.shift();
+          if (next) controller.enqueue(next);
+          else controller.close();
+        },
+        cancel,
       },
-      cancel,
-    });
+      { highWaterMark: 0 },
+    );
     response = new Response(body, init);
     await assert.rejects(download("example", "1.0.0"), reason);
     assert.equal(cancel.mock.callCount(), 1);
   }
+  const limit = /compressed-byte limit/;
+  await check({ status: 403 }, /HTTP 403/);
+  // An oversized header must be sufficient even when no body bytes arrive.
+  await check({ headers: { "Content-Length": "16777217" } }, limit);
+  await check({}, limit, chunk, chunk, Uint8Array.of(0));
 });
 
 test("fetch uses only the canonical registry URL and forbids redirects", async (t) => {
-  const visits: string[] = [];
-  t.mock.method(
-    globalThis,
-    "fetch",
-    async (url: string, options: RequestInit) => {
-      visits.push(url);
-      assert.equal(options.redirect, "error");
-      return Response.redirect("https://example.invalid/payload.tgz");
-    },
+  const request = t.mock.method(globalThis, "fetch", async () =>
+    Response.redirect("https://example.invalid/payload.tgz"),
   );
-  for (const name of [
-    "@scope/example",
-    "https://elsewhere",
-    "../escape",
-    "@scope/../../escape",
-  ])
-    await assert.rejects(download(name, "1.2.3"));
-  assert.deepEqual(visits, [
+  await assert.rejects(download("@scope/example", "1.2.3"), /HTTP 302/);
+  for (const name of ["https://elsewhere", "../escape", "@scope/../../escape"])
+    await assert.rejects(download(name, "1.2.3"), /Invalid npm package name/);
+  assert.equal(request.mock.callCount(), 1);
+  const [url, options] = request.mock.calls[0]!.arguments;
+  assert.equal(
+    url,
     "https://registry.npmjs.org/@scope/example/-/example-1.2.3.tgz",
-  ]);
+  );
+  assert.equal(options?.redirect, "error");
 });
