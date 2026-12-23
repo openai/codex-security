@@ -45,8 +45,9 @@ describe("scan history renderer", () => {
         expect(text).toContain("Usage limit");
         expect(text).toContain("2026-12-22 16:30:00.125 UTC");
         expect(text).toContain(
-          now < deadline ? "continue discovery" : "only reports saved evidence",
+          now < deadline ? "continue discovery" : "No new discovery",
         );
+        if (now >= deadline) expect(text).toContain("may still use tokens");
         expect(text).not.toContain("RUNNING");
       }
     }

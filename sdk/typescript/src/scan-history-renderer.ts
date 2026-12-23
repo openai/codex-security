@@ -191,7 +191,7 @@ export function renderScanHistory(
       .replace("T", " ")
       .replace(/(?:\.000)?Z$/u, " UTC");
     return now >= Date.parse(discoveryDeadlineAt)
-      ? `${label} passed (${utc}). Resume only reports saved evidence.`
+      ? `${label} passed (${utc}). No new discovery. Comparing saved reviews for the report may still use tokens.`
       : `${label} ${utc}. Resume before then to continue discovery.`;
   };
   const separator = `  ${accent("·")}  `;

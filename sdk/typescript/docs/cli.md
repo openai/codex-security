@@ -1169,7 +1169,8 @@ and `progress.resumeGeneration`. When available, `progress.discoveryDeadlineAt`
 gives the original deadline in UTC. After the allowance resets, ask Codex in
 the original thread to resume the scan by ID with the original checkout.
 The discovery deadline continues during the pause. After expiry, resuming
-reports the evidence already collected.
+starts no new discovery workers. Comparing saved reviews for the report
+can still use tokens.
 
 If the scan saved results, look for these files in the directory returned
 by `scans show`.
