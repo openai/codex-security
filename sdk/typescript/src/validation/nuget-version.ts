@@ -1,15 +1,35 @@
-import semverCompare from "semver/functions/compare.js";
 import semverValid from "semver/functions/valid.js";
 import { comparePythonVersions } from "./python-version.js";
 
 // One to four numbers, then SemVer prerelease labels and build metadata.
 const release = /^(\d+(?:\.\d+){0,3})(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
 
+// NuGet's VersionComparer uses Int32.TryParse. Larger labels retain their
+// spelling and sort with the other case-insensitive strings.
+function labelValue(label: string) {
+  if (/^-?\d+$/u.test(label)) {
+    const n = Number(label);
+    if (n >= -2147483648 && n <= 2147483647) return n;
+  }
+  return label;
+}
+
 function parse(version: string) {
   const [, numeric, labels = ""] = release.exec(version.trim()) ?? [];
-  // NuGet ignores the case of prerelease labels.
-  const prerelease = `0.0.0${labels.toLowerCase()}`;
-  if (numeric && semverValid(prerelease)) return { numeric, prerelease };
+  if (!numeric || !semverValid(`0.0.0${labels}`)) return;
+  return { numeric, prerelease: labels.slice(1).toLowerCase() };
+}
+
+// NuGet compares release labels as strings for equality, even when two
+// different labels (such as -0 and 0) have the same numeric order.
+export function nugetVersionMatches(version: string, listed: string) {
+  const a = parse(version);
+  const b = parse(listed);
+  if (!a || !b) return;
+  return (
+    a.prerelease === b.prerelease &&
+    comparePythonVersions(a.numeric, b.numeric) === 0
+  );
 }
 
 export function compareNugetVersions(left: string, right: string) {
@@ -17,8 +37,20 @@ export function compareNugetVersions(left: string, right: string) {
   const b = parse(right);
   if (!a || !b) return;
   // 4.7 and 4.7.0.0 are the same release, as in PEP 440.
-  return (
-    comparePythonVersions(a.numeric, b.numeric) ||
-    semverCompare(a.prerelease, b.prerelease)
-  );
+  const order = comparePythonVersions(a.numeric, b.numeric);
+  if (order) return order;
+  if (a.prerelease === b.prerelease) return 0;
+  // A stable release sorts after every prerelease.
+  if (!a.prerelease || !b.prerelease) return a.prerelease ? -1 : 1;
+  const x = a.prerelease.split(".");
+  const y = b.prerelease.split(".");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const first = labelValue(x[i]!);
+    const second = labelValue(y[i]!);
+    if (first === second) continue;
+    if (typeof first !== typeof second)
+      return typeof first === "number" ? -1 : 1;
+    return first < second ? -1 : 1;
+  }
+  return Math.sign(x.length - y.length);
 }
