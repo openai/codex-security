@@ -142,7 +142,7 @@ export function formatOutputView(
     [pageError ? "error" : "data"]: page,
     meta: {
       ...asRecord(envelope["meta"]),
-      ...((nativeWindow || start < end) && end < total && { nextOffset: end }),
+      ...(start < end && end < total && { nextOffset: end }),
     },
   });
 }

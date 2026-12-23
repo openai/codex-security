@@ -340,6 +340,9 @@ test.each(["json", "yaml"])(
       meta: { command: "scan", nextOffset: 8 },
     });
     expect(page.data).toContain(`showing tokens 4–8 of ${total}`);
+    const empty = await run("--token-offset=4", "--token-limit=0");
+    expect(empty.meta).not.toHaveProperty("nextOffset");
+    expect(empty.error).toEqual(page.error);
     if (format === "json") {
       expect(count).toMatchObject({
         ok: false,
