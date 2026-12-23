@@ -404,6 +404,20 @@ testPermissions(
     f.write("private/hidden");
     const directory = join(f.repo, "private");
     const paths = ["private/hidden", "private"];
+    f.write("src/file");
+    if (!existsSync(join(f.repo, "SRC"))) {
+      mkdirSync(join(f.repo, "SRC"));
+      const other = join(f.repo, "SRC");
+      chmodSync(other, 0);
+      try {
+        expect(
+          (await normalizeScanScope(f.repo, ["src"], ["SRC/private/file"]))
+            .excludePaths,
+        ).toEqual(["SRC/private/file"]);
+      } finally {
+        chmodSync(other, 0o700);
+      }
+    } else paths[1] = "PRIVATE";
     chmodSync(directory, 0);
     try {
       expect(

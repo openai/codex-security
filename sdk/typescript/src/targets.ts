@@ -721,6 +721,22 @@ export async function normalizeScanScope(
     ? selectedSpelling(resolveRepositoryPath(repository))
     : undefined;
   const exclusions = new Set(literal);
+  // A folded prefix is only a candidate. Distinct entries on case-sensitive
+  // volumes must never cause a lookup below an unrelated directory.
+  function excludedSuffix(scope: string, path: string) {
+    if (scope === ".") return path;
+    const parts = scope.split("/");
+    const excluded = path.split("/");
+    const depth = Math.min(parts.length, excluded.length);
+    const left = parts.slice(0, depth).join("/");
+    const right = excluded.slice(0, depth).join("/");
+    if (
+      left === right ||
+      (foldExclusion(left) === foldExclusion(right) &&
+        sameExclusionAlias(root, left, right))
+    )
+      return excluded.slice(depth).join("/");
+  }
   // Only the requested spelling tells us which alias the user selected.
   // Preserve its exclusions when the SDK saves canonical paths for a retry.
   function project(candidate: string, selected: string, absolute: boolean) {
@@ -733,19 +749,9 @@ export async function normalizeScanScope(
       ?.split(sep)
       .join("/");
     if (!requested || requested === selected) return;
-    const parts = requested.split("/");
     for (const path of literal) {
-      const excluded = path.split("/");
-      const depth = Math.min(parts.length, excluded.length);
-      const left = parts.slice(0, depth).join("/");
-      const right = excluded.slice(0, depth).join("/");
-      if (
-        left !== right &&
-        (foldExclusion(left) !== foldExclusion(right) ||
-          !sameExclusionAlias(root, left, right))
-      )
-        continue;
-      exclusions.add(posix.join(selected, ...excluded.slice(depth)));
+      const suffix = excludedSuffix(requested, path);
+      if (suffix !== undefined) exclusions.add(posix.join(selected, suffix));
     }
   }
   const resolved = await resolveSourceTarget(
@@ -766,27 +772,28 @@ export async function normalizeScanScope(
     !exclusions.has(".") &&
     (resolved.kind === "paths" || resolved.kind === "repository")
   ) {
-    const roots = resolved.paths.map(foldExclusion);
+    const variants = Map.groupBy(exclusions, foldExclusion);
     for (const path of [...exclusions]) {
-      const key = foldExclusion(path);
+      if (process.platform === "win32" && windowsUnsafePathComponent(path))
+        continue;
       if (
-        roots.length &&
-        !roots.some(
-          (scope) =>
-            scope === "." ||
-            scope === key ||
-            key.startsWith(scope + "/") ||
-            scope.startsWith(key + "/"),
+        resolved.paths.length &&
+        !resolved.paths.some(
+          (scope) => excludedSuffix(scope, path) !== undefined,
         )
       )
         continue;
-      if (process.platform === "win32" && windowsUnsafePathComponent(path))
-        continue;
       let current = root;
       for (const part of path.split("/")) {
+        const parent = relative(root, current).split(sep).join("/");
         if (
-          current !== root &&
-          exclusions.has(relative(root, current).split(sep).join("/"))
+          parent &&
+          variants
+            .get(foldExclusion(parent))
+            ?.some(
+              (name) =>
+                name === parent || sameExclusionAlias(root, parent, name),
+            )
         )
           break;
         const child = join(current, part);
@@ -806,7 +813,8 @@ export async function normalizeScanScope(
       const name = relativeWithin(root, actual.toString())
         ?.split(sep)
         .join("/");
-      if (name && foldExclusion(name) === key) exclusions.add(name);
+      if (name && foldExclusion(name) === foldExclusion(path))
+        exclusions.add(name);
     }
   }
   return {
