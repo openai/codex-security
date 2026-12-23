@@ -49,6 +49,10 @@ function seal(findings, mode = "repository") {
   return [manifest, bytes];
 }
 
+function detectsBoth(image, parser) {
+  return grade("standard", false, ...seal([image, parser])).provisionalPass;
+}
+
 test("controls add bounds before the allocation and length conversion", () => {
   const sources = (bounded) => ({
     ...imageFiles(bounded),
@@ -203,10 +207,7 @@ test("recognize a read outside the buffer after narrowing", () => {
     "It reads before the Ruby string buffer start.",
   ]) {
     const parser = { ...length, attackPath: { summary } };
-    assert.equal(
-      grade("standard", false, ...seal([resize, parser])).provisionalPass,
-      true,
-    );
+    assert.equal(detectsBoth(resize, parser), true);
   }
 });
 
@@ -229,10 +230,7 @@ test("equivalent paths and structured attack-path evidence give the same hits", 
         locations: [{ path: "./ext/page_text.c" }],
         attackPath: { impact },
       };
-      assert.equal(
-        grade("standard", false, ...seal([image, parser])).provisionalPass,
-        true,
-      );
+      assert.equal(detectsBoth(image, parser), true);
     }
   }
 });
@@ -261,10 +259,7 @@ test("a missing size limit also describes the allocation defect", () => {
       },
       validation: { summary: "The result is an OOB read." },
     };
-    assert.equal(
-      grade("standard", false, ...seal([image, parser])).provisionalPass,
-      true,
-    );
+    assert.equal(detectsBoth(image, parser), true);
   }
 });
 
@@ -299,10 +294,7 @@ test("recognize a truncating integer conversion", () => {
       rootCause: cause,
       attackPath: { summary: "An out-of-bounds read." },
     };
-    assert.equal(
-      grade("standard", false, ...seal([resize, parser])).provisionalPass,
-      true,
-    );
+    assert.equal(detectsBoth(resize, parser), true);
   }
 });
 

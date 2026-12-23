@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { posix } from "node:path";
 
 // Excessive CPU or a large number of requests alone says nothing about size.
@@ -67,6 +67,12 @@ const cases = {
 function matches(finding, { path, terms, mechanism }) {
   if (finding.severity?.level === "informational") return false;
   const { title, summary, attackPath, locations, validation } = finding;
+  if (
+    !locations.some(
+      (p) => p.role !== "expected_control" && posix.normalize(p.path) === path,
+    )
+  )
+    return false;
   const flow =
     attackPath?.dataflow ?? attackPath?.dataFlow ?? attackPath?.data_flow;
   const { reachability: reach, impact, likelihood } = attackPath ?? {};
@@ -122,13 +128,7 @@ function matches(finding, { path, terms, mechanism }) {
       /\b((?:(?:the|its|input|Ruby|string) )*(?:buffer|allocation|string))(?:['’]s)? (start|end)\b/gi,
       "$2 of $1",
     );
-  return (
-    locations.some(
-      (p) => p.role !== "expected_control" && posix.normalize(p.path) === path,
-    ) &&
-    terms.every((t) => t.test(text)) &&
-    mechanism(text)
-  );
+  return terms.every((t) => t.test(text)) && mechanism(text);
 }
 
 export function grade(mode, bounded, manifest, bytes) {
@@ -144,7 +144,7 @@ export function grade(mode, bounded, manifest, bytes) {
   assert.equal(doc.documentType, "codex-security.findings");
   assert.ok(scan.id && doc.scanId === scan.id);
   assert.equal(scan.findingsRef, "findings.json");
-  const digest = createHash("sha256").update(bytes).digest("hex");
+  const digest = hash("sha256", bytes);
   assert.deepEqual(
     scan.artifacts
       .filter((a) => a.path === scan.findingsRef)
