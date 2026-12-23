@@ -1473,7 +1473,7 @@ function findingProgress(
   function finishRepair(result: MultiPassPatchResult, files: number): void {
     const outcome =
       result.status === "accepted"
-        ? `${paint("ACCEPTED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
+        ? `${paint("APPLIED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
         : result.status === "already_fixed"
           ? paint("ALREADY FIXED", 32)
           : `${paint("NO PATCH", 33)} · ${formatItemCount(result.rounds, "round")}`;
@@ -8684,8 +8684,7 @@ export async function main(
         {
           args: { issues: ["finding.md"] },
           options: { mode: "multi-pass" },
-          description:
-            "Compare two patches and apply the best qualifying patch.",
+          description: "Apply the best reviewed patch regardless of score.",
         },
       ],
       output: jsonDocument.optional(),
@@ -13192,7 +13191,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, string>();
+  const descriptions = new Map<number, { body: string; reviewNote: string }>();
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13289,9 +13288,10 @@ async function runMultiPassPatches(
     }
     if (result.status === "failed") {
       rejected++;
-      const reason = "No candidate qualified after multi-pass review.";
+      const reason =
+        "No patch was proposed and the judge could not confirm an existing fix.";
       patches.push({ ...id, ...result, reason, files: [] });
-      stderr.write(reason + "\n");
+      progress.note(reason);
       continue;
     }
 
@@ -13313,14 +13313,11 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    descriptions.set(
-      i,
-      [
-        `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
-        candidate.output.pr_desc_md,
-        `Final score ${rating.score}/10.`,
-      ].join("\n\n"),
-    );
+    for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
+    descriptions.set(i, {
+      body: candidate.output.pr_desc_md,
+      reviewNote: `This patch received ${rating.score}/10 in its final review.\n\n${rating.feedback}`,
+    });
     patches.push({
       ...id,
       status: result.status,
@@ -13411,8 +13408,8 @@ async function runMultiPassPatches(
             const verification = await verifyFinal(directory, id, finding);
             patches[index]!["finalVerification"] = verification;
             // The original description may describe edits that no longer exist.
-            if (descriptions.has(index))
-              descriptions.set(index, verification.evidence);
+            const description = descriptions.get(index);
+            if (description) description.body = verification.evidence;
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -13451,7 +13448,9 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      [...descriptions.values()].join("\n\n---\n\n"),
+      [...descriptions.values()]
+        .map(({ body, reviewNote }) => `${body}\n\n${reviewNote}`)
+        .join("\n\n---\n\n"),
       signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
@@ -13459,7 +13458,7 @@ async function runMultiPassPatches(
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",
-      `No patch qualified for ${rejected} of ${findings.length} findings.`,
+      `No patch was available for ${rejected} of ${findings.length} findings.`,
     );
 }
 
