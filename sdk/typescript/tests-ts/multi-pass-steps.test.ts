@@ -384,3 +384,22 @@ test("a hosted reviewer exercises SW-002 and the exported patch reproduces the t
   expect(git(replay, "write-tree")).toBe(testedTree);
   execFileSync(node, args, { cwd: replay });
 });
+
+test("invalid saved permissions never reach a resumed dispatcher", async () => {
+  const { root, next } = await fixture({ candidates: 1 });
+  await next();
+  const file = join(root, "state", "run.json");
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  const request = saved.pending["solver-1"].request;
+  const workspace = request.workspace;
+  request.workspace = root;
+  await writeCompactJson(file, saved);
+  await expect(next()).rejects.toThrow(/Invalid patch workspace/);
+  request.workspace = workspace;
+  request.sandbox = "read-only";
+  for (const role of ["solver", "judge"]) {
+    request.role = role;
+    await writeCompactJson(file, saved);
+    await expect(next()).rejects.toThrow(/Invalid pending patch request/);
+  }
+});

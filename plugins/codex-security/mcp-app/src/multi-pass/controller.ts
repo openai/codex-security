@@ -179,7 +179,7 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
       status: "already_fixed",
       rounds: 1,
       report: {
-        summary: rounds[0]!.aggregator_justification!,
+        summary: rounds[0].aggregator_justification!,
         checks: reports.flatMap((r) => r.checks),
         limitations: [...new Set(reports.flatMap((r) => r.limitations))],
       },
@@ -459,7 +459,7 @@ export async function runController(
       generated,
       reviews,
       stage: stage ?? (generated ? "reviewing" : "generating"),
-      score,
+      ...(score !== undefined && { score }),
       revise: stage === "scored" && !terminal(actions[record.round - 1]),
       resumed,
     };

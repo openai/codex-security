@@ -27,7 +27,7 @@ import {
   STANDALONE_REMEDIATION_EVIDENCE,
 } from "./finding.js";
 import { patchHost } from "./patch.js";
-import { flow } from "./prompts.js";
+import { flow, reviewerRole } from "./prompts.js";
 import {
   stepWorkspaces,
   type SavedCheckout,
@@ -55,12 +55,26 @@ const submission = z.strictObject({
   finalResponse: z.string().min(1),
 });
 
-interface Request extends PatchRole {
-  requestId: string;
-  workspace: string;
-  directory: string;
-  sandbox: "workspace-write" | "read-only";
-}
+const requestFields = {
+  requestId: z.uuid(),
+  workspace: z.string(),
+  directory: z.string(),
+  prompt: z.string(),
+  outputSchema: z.record(z.string(), z.json()),
+};
+const requestSchema = z.discriminatedUnion("sandbox", [
+  z.object({
+    ...requestFields,
+    sandbox: z.literal("workspace-write"),
+    role: z.literal("solver"),
+  }),
+  z.object({
+    ...requestFields,
+    sandbox: z.literal("read-only"),
+    role: z.enum(["judge", ...reviewerRole.options]),
+  }),
+]);
+type Request = z.infer<typeof requestSchema>;
 interface Run {
   controller?: RunState;
   input: z.infer<typeof inputSchema>;
@@ -152,13 +166,14 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
       run.pending[key] = {
         correction: dispatch.correction,
         request: {
-          role,
           directory,
           outputSchema,
           workspace,
           prompt,
           requestId: randomUUID(),
-          sandbox: role === "solver" ? "workspace-write" : "read-only",
+          ...(role === "solver"
+            ? { role, sandbox: "workspace-write" }
+            : { role, sandbox: "read-only" }),
         },
       };
       throw new PendingPatchTurn();
@@ -319,7 +334,27 @@ export async function runPatchStep(
     if (run.fingerprint !== fingerprint)
       throw new Error("The saved patch inputs or runtime changed.");
     run.input = input;
-    for (const { request } of Object.values(run.pending)) {
+    for (const [key, { request }] of Object.entries(run.pending)) {
+      if (!requestSchema.validate(request))
+        throw new Error("Invalid pending patch request.");
+      const { role } = request;
+      const slot = Number(key.slice(role.length + 1));
+      const judge = role === "judge";
+      if (
+        judge
+          ? key !== "judge"
+          : !Number.isSafeInteger(slot) || slot < 1 || key !== role + "-" + slot
+      )
+        throw new Error("Invalid pending patch request.");
+      const workspace = join(
+        root,
+        judge ? "judge" : (role === "solver" ? "solver-" : "review-") + slot,
+      );
+      if (
+        request.workspace !== workspace ||
+        request.directory !== (judge ? workspace : join(workspace, "repo"))
+      )
+        throw new Error("Invalid patch workspace.");
       const entry = await lstat(request.directory).catch(nullIfMissingFile);
       if (!entry?.isDirectory()) throw new Error("Invalid patch workspace.");
     }
