@@ -1,4 +1,3 @@
-import { dirname, parse, relative } from "node:path";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 
 async function createServer() {
@@ -17,14 +16,6 @@ async function main(): Promise<void> {
       await import("./src/deep-scan/selected-targets.js");
     const { readFileSync } = await import("node:fs");
     try {
-      // The Windows launcher parks at the drive root to avoid locking the
-      // plugin. Git lookup protects cwd, so run just this short-lived check
-      // from the bundled plugin directory, like the workbench helpers.
-      if (
-        process.platform === "win32" &&
-        relative(parse(__dirname).root, process.cwd()) === ""
-      )
-        process.chdir(dirname(__dirname));
       process.stdout.write(
         checkSelectedTargets(JSON.parse(readFileSync(0, "utf8"))),
       );
