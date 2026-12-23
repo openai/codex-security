@@ -1751,8 +1751,14 @@ describe("live scan cost tracking", () => {
     const failure = new Error("budget unavailable");
     const errors: unknown[] = [];
     let reads = 0;
-    const tracker = costTracker(await codexHome(), {
+    const home = await codexHome();
+    const archive = join(home, "archived_sessions");
+    using directories = spyOn(filesystem, "readdir").mockResolvedValue([]);
+    const walks = () =>
+      directories.mock.calls.filter(([path]) => path === archive).length;
+    const tracker = costTracker(home, {
       maxCostUsd: 1,
+      onProgress: () => {},
       async readBudgetUsage() {
         if (++reads === 1) return first.promise;
         if (reads === 2) return retry.promise;
@@ -1763,10 +1769,16 @@ describe("live scan cost tracking", () => {
     jest.useFakeTimers();
     try {
       tracker.start(scanThreadId);
+      await setImmediate();
       jest.advanceTimersByTime(1000);
+      await setImmediate();
+      // Progress continues during a slow indexed read. Catching up on that
+      // read must not add another archive walk between ticks.
+      expect(walks()).toBe(2);
       first.reject(failure);
       await setImmediate();
       expect(reads).toBe(2);
+      expect(walks()).toBe(2);
       jest.advanceTimersByTime(1000);
       const final = tracker.stop();
       retry.reject(failure);

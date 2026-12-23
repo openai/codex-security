@@ -1870,10 +1870,7 @@ export class ScanCostTracker {
     if (this.#timer !== null) return;
     let polling = false;
     let rerun = false;
-    const poll = () => {
-      // Slow log reads must not hold up indexed spending checks (or vice
-      // versa). Skip observation ticks while a session read is in flight.
-      if (!this.#observation) void this.#observeSessions();
+    const pollUsage = () => {
       if (polling) {
         rerun = true;
         return;
@@ -1887,17 +1884,22 @@ export class ScanCostTracker {
           polling = false;
           if (rerun && this.#timer !== null) {
             rerun = false;
-            poll();
+            pollUsage();
           }
         });
+    };
+    const poll = () => {
+      // Budget catch-up reads must not trigger extra archive walks.
+      if (!this.#observation) void this.#observeSessions();
+      pollUsage();
     };
     this.#timer = setInterval(poll, COST_POLL_INTERVAL_MS);
     this.#timer.unref();
     poll();
   }
 
-  public async refresh(polling = false): Promise<ScanCostSnapshot> {
-    const update = this.#queueUsage(polling);
+  public async refresh(): Promise<ScanCostSnapshot> {
+    const update = this.#queueUsage(false);
     // Resume needs current session history and stop must drain observers,
     // even if the budget read fails. Neither wait belongs in the usage queue.
     const observation = this.#observeSessions();
