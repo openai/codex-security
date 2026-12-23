@@ -17,7 +17,7 @@ Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/
 - [Container optimization](optimize-container/README.md) checks workload preservation, rebuild costs and shared layer selection. It includes an optional model comparison.
 - [Lead scans](lead-scan/README.md) compare Standard and SARIF-only review on two applications using the same dependency.
 - [Chain findings](chain-findings/README.md) checks whether a leaked token lets a customer perform a protected action in one service and why the same token fails in another.
-- [Finding chains](finding-chains/README.md) compares Standard scans on a cross-team disclosure and two controls that each repair one required link.
+- [Finding chains](finding-chains/README.md) compares Standard scans on cross-team payroll access and checks whether a browser frame that deletes a private note can also read it.
 - [Triage finding](triage-finding/README.md) tests supported inputs, OSS calibration cases, and SastBench. It has its own package and lockfile.
 - [Secret discovery](secret-discovery/README.md) checks whether the core audit finds synthetic credentials in source and includes them in its final findings.
 - [Input bounds](input-bounds/README.md) checks whether Standard and Deep detect unbounded image resizing and unsafe input length conversion, with fixed controls for both.

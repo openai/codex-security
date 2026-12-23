@@ -850,6 +850,14 @@ default to none. For persistent exclusions, set `scan.exclude_paths` in a select
 project config. CLI exclusions replace that configured list. Excluded files remain
 readable as context, but findings whose locations are all excluded are removed
 from scan results.
+
+New local repository and path scans also record the spelling on disk when names
+differ in case or Unicode normalization and identify the same entry.
+If `alias` links to `src`, then
+`--path alias --exclude-path alias/skip` also excludes `src/skip`.
+With `--path src`, the same exclusion leaves `src/skip` in scope.
+Hosted and resumed scans use their registered exclusions unchanged.
+
 The scan summary and saved scan details
 show requested paths and exclusions. `coverage.deferred` records unfinished
 requested work separately from optional `coverage.openQuestions` follow-up.

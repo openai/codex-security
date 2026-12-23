@@ -24,6 +24,10 @@ import {
   decodeGitPath,
   encodeGitPath,
   gitLine,
+  gitlinkEntries,
+  gitlinkQuery,
+  hasMetadata,
+  invalidComponent,
   offlineGitEnvironment,
   scopedGitListing,
 } from "../helpers/inventory-git";
@@ -127,6 +131,27 @@ function gitRecords(
   return decodeGitPath(result.stdout).split("\0");
 }
 
+export function inGitlink(
+  git: string,
+  root: string,
+  prefix: string,
+  onDiagnostic?: (error: Error) => void,
+  env?: NodeJS.ProcessEnv,
+  ignoreCase?: Buffer,
+) {
+  const query = gitlinkQuery(
+    root,
+    prefix,
+    () =>
+      ignoreCase ??
+      checkoutGit(git, root, ["config", "--bool", "core.ignorecase"], env)
+        .stdout,
+  );
+  return !query
+    .entries(gitRecords(git, root, query.args, env, onDiagnostic))
+    .next().done;
+}
+
 // A Git directory without a revision still has index entries and ignore rules.
 // Store the listed leaves separately so traversing a path does not add unlisted
 // parent directories to the snapshot.
@@ -143,35 +168,50 @@ export function gitSelection(
     ["config", "--bool", "core.ignorecase"],
     env,
   ).stdout;
-  let repository = target;
-  if (ignoreCase.toString().trim() === "true") {
-    const root = checkoutGit(
-      git,
-      target,
-      ["rev-parse", "--show-toplevel"],
-      env,
-    );
-    if (root.status !== 0)
-      throw new Error("Could not locate Git working tree.");
-    repository = resolve(gitLine(root.stdout));
-  }
-  // A query inside a renamed directory can omit indexed files even with
-  // core.ignorecase. Use the same scoped selection as the scan inventory.
-  const prefix = inside(repository, target);
-  const { args, selected } = scopedGitListing(
+  const fold = ignoreCase.toString().trim() === "true";
+  const root = checkoutGit(git, target, ["rev-parse", "--show-toplevel"], env);
+  if (root.status !== 0) throw new Error("Could not locate Git working tree.");
+  let repository = resolve(gitLine(root.stdout));
+  if (sameFile(repository, target)) repository = target;
+  else if (hasMetadata(target))
+    throw new Error("Could not inspect the nested Git working tree.");
+  let prefix = inside(repository, target);
+  let listing = scopedGitListing(
     repository,
     target,
     prefix === "." ? "" : prefix,
     ignoreCase,
   );
-  const entries = gitRecords(git, repository, args, env, onDiagnostic);
+  // Only an enclosing gitlink suspends the parent checkout's exclusions.
+  const scoped = prefix !== "." && listing.selected(prefix) !== undefined;
+  if (
+    scoped &&
+    inGitlink(git, repository, prefix, onDiagnostic, env, ignoreCase)
+  ) {
+    // Admission walks until the first file. Snapshots and replay need all
+    // leaves and nested checkout boundaries, even after a case-only rename.
+    const entries = onDiagnostic
+      ? []
+      : [...gitlinkEntries(target), ...retained];
+    const files = pathSelection(entries, gitPathResolver(target, ignoreCase));
+    files.nested.add(".");
+    return files;
+  }
+  // Without folding, start the ordinary listing at the selected directory:
+  // its ancestors may be searchable without being readable.
+  if (scoped && !fold) {
+    repository = target;
+    prefix = ".";
+    listing = scopedGitListing(target, target, "", ignoreCase);
+  }
+  const entries = gitRecords(git, repository, listing.args, env, onDiagnostic);
   if (!entries)
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
   for (const name of retained)
     entries.push(prefix === "." ? name : prefix + "/" + name);
-  return pathSelection(entries, selected, onDiagnostic);
+  return pathSelection(entries, listing.selected, onDiagnostic);
 }
 
 function pathSelection(
@@ -184,9 +224,8 @@ function pathSelection(
   const nested = new Set<string>();
   for (const raw of paths) {
     if (!raw) continue;
-    // Git reports a directly selected gitlink as "./". Keep that marker for
-    // admission without treating the directory itself as reviewable content.
-    let parts;
+    // Git reports a directly selected gitlink as "./".
+    let parts: string[] | undefined;
     try {
       parts = raw === "./" ? [] : resolvePath(raw);
     } catch (error) {
@@ -195,11 +234,7 @@ function pathSelection(
       onDiagnostic(error);
       continue;
     }
-    if (!parts) continue;
-    if (!parts.length) {
-      if (onDiagnostic) nested.add(".");
-      continue;
-    }
+    if (!parts?.length) continue;
     const name = parts.join("/");
     names.add(name);
     // Untracked repositories end in a slash. Indexed gitlinks do not.
@@ -590,10 +625,6 @@ function trackedHash(fd: number, stable: boolean, hash?: Hash) {
   return raw.digest("hex");
 }
 
-function invalidComponent(name: string) {
-  return !name || name === "." || name === "..";
-}
-
 // Linux Git lists names in raw bytes. The snapshot uses byte order even for
 // non-ASCII names, without interpreting quoted filenames or line separators.
 export function untrackedNames(
@@ -682,42 +713,21 @@ async function appendUntracked(
 }
 
 export function checkSubmodules(git: string, root: string, pathspec: string) {
-  const records = gitRecords(git, root, [
-    "ls-files",
-    "--stage",
-    "-z",
-    "--",
+  const query = gitlinkQuery(
+    root,
     pathspec,
-  ]);
-  const invalid =
-    "Could not inspect Git submodules in the selected working tree.";
-  if (!records) throw new Error(invalid);
-  for (const record of records) {
-    if (!record.startsWith("160000 ")) continue;
-    const tab = record.indexOf("\t");
-    const id = record.split(" ")[1];
-    const parts = record.slice(tab + 1).split("/");
-    if (tab < 0 || parts.some(invalidComponent)) throw new Error(invalid);
-    let child = root;
-    if (
-      !parts.every((part) => {
-        child = join(child, part);
-        return lstatSync(fsPath(child), {
-          throwIfNoEntry: false,
-        })?.isDirectory();
-      }) ||
-      !readdirSync(fsPath(child)).length
-    )
-      continue;
+    () =>
+      checkoutGit(git, root, ["config", "--bool", "core.ignorecase"]).stdout,
+    true,
+  );
+  for (const { id, child } of query.entries(
+    gitRecords(git, root, query.args),
+  )) {
+    if (!readdirSync(fsPath(child)).length) continue;
     const name = relative(join(root, pathspec), child);
     const gitInfo = (field: string) => {
       const result = checkoutGit(git, child, ["rev-parse", field]);
-      return result.status === 0
-        ? decodeGitPath(result.stdout).replace(
-            process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-            "",
-          )
-        : null;
+      return result.status === 0 ? gitLine(result.stdout) : null;
     };
     const top = gitInfo("--show-toplevel");
     if (!top || !sameFile(top, child))

@@ -30,6 +30,7 @@ import {
   dirname,
   delimiter,
   isAbsolute,
+  join,
   parse,
   resolve,
   sep,
@@ -59,7 +60,6 @@ import {
   regular,
   sameFile,
   sourceMetadata,
-  walk,
   windows,
   gitPathResolver,
 } from "./inventory-paths.ts";
@@ -999,12 +999,23 @@ export async function ignoredTrackedPaths(repo: string, scope: string) {
   }
 }
 
+export function inventoryEntry(target: string, path: string) {
+  try {
+    if (linkedParent(target, path)) return;
+    const entry = lstat(path);
+    if (entry.isFile() || entry.isDirectory()) return entry;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+  }
+}
+
 export function scopedGitListing(
   repository: string,
   target: string,
   prefix: string,
   ignoreCase: Buffer,
-  excluded?: (path: string) => boolean,
+  excluded?: (path: string, literalOnly?: boolean) => boolean,
 ) {
   const scopeParts = prefix ? prefix.split("/") : [];
   const depth = scopeParts.length;
@@ -1017,6 +1028,11 @@ export function scopedGitListing(
   // Node replaces undecodable filename bytes in argv. Filter those paths
   // after decoding the NUL-separated listing instead.
   const scoped = depth > 0 && prefix.isWellFormed() && !unicodeCase;
+  const pathspec =
+    ignoreCase.toString().trim() === "true" &&
+    prefix.search(unicodeAliases) >= 0
+      ? ":(icase,glob)" + scopeParts.map(componentGlob).join("/") + "/**"
+      : `:(icase,literal)${prefix}`;
   const args = [
     ...(scoped ? ["--no-literal-pathspecs"] : []),
     "ls-files",
@@ -1025,35 +1041,36 @@ export function scopedGitListing(
     "--exclude-standard",
     "-z",
     "--",
-    scoped ? `:(icase,literal)${prefix}` : ".",
+    scoped ? pathspec : ".",
   ];
   const matching = new Map<string, boolean>();
   function scopedPath(parts: string[]) {
     // A case collision can occur in an ancestor of the requested directory.
     const length = Math.min(parts.length, depth);
     if (length) {
-      const indexed = append(repository, parts.slice(0, length).join(sep));
+      const indexed = parts.slice(0, length).join("/");
       if (!matching.has(indexed)) {
-        const requested = append(
-          repository,
-          scopeParts.slice(0, length).join(sep),
-        );
-        matching.set(indexed, sameFile(indexed, requested));
+        matching.set(indexed, matchesDirectory(repository, parts, scopeParts));
       }
       if (!matching.get(indexed)) return;
     }
+    // Literal exclusions need no access to the file or its parents.
     const local = parts.slice(depth);
-    if (!excluded?.(append(target, local.join(sep)))) return local;
+    if (!excluded?.(append(target, local.join(sep)), true)) return local;
   }
-  const resolvePath = gitPathResolver(
-    repository,
-    ignoreCase,
-    (parts) => scopedPath(parts) !== undefined,
-  );
+  const resolvePath = gitPathResolver(repository, ignoreCase, (parts) => {
+    const local = scopedPath(parts);
+    if (!local) return false;
+    if (!excluded || !local.length) return true;
+    const path = append(target, local.join(sep));
+    return !!inventoryEntry(target, path) && !excluded(path);
+  });
   function selected(name: string) {
     const parts = resolvePath(name);
     if (parts.length < depth || parts.some((part) => sourceMetadata.has(part)))
       return;
+    // An empty resolved path represents an excluded case collision.
+    if (!parts.length) return;
     return scopedPath(parts);
   }
   return { args, selected };
@@ -1061,7 +1078,7 @@ export function scopedGitListing(
 
 export async function directoryPaths(
   target: string,
-  excluded?: (path: string) => boolean,
+  excluded?: (path: string, literalOnly?: boolean) => boolean,
 ): Promise<string[] | undefined> {
   const root = await git(target, ["rev-parse", "--show-toplevel"]);
   if (root.status !== 0 || !root.stdout.length) return undefined;
@@ -1075,39 +1092,224 @@ export async function directoryPaths(
   inside(repository, canonical(scope));
   if (!sameFile(scope, target))
     throw new Error("Scan target must stay inside its Git working tree.");
+  const ignoreCase = (
+    await git(repository, ["config", "--bool", "core.ignorecase"])
+  ).stdout;
   const { args, selected } = scopedGitListing(
     repository,
     target,
     prefix,
-    (await git(repository, ["config", "--bool", "core.ignorecase"])).stdout,
+    ignoreCase,
     excluded,
   );
+  async function inGitlink(scope: string) {
+    const query = gitlinkQuery(repository, scope, () => ignoreCase);
+    const entries = paths(requireSuccess(await git(repository, query.args)));
+    return !query.entries(entries).next().done;
+  }
+  if (prefix && selected(prefix) !== undefined && (await inGitlink(prefix)))
+    return gitlinkPaths(target, excluded);
   const listing = paths(requireSuccess(await git(repository, args)));
   const found = new Set<string>();
   for (const name of listing) {
     const parts = selected(name);
     if (!parts?.length) continue;
     const path = append(target, parts.join(sep));
-    let metadata;
-    try {
-      if (linkedParent(target, path)) continue;
-      metadata = lstat(path);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") continue;
-      throw error;
-    }
+    // Reject linked entries before looking up any exclusion spellings.
+    const metadata = inventoryEntry(target, path);
+    if (!metadata || excluded?.(path)) continue;
     found.add(path);
     if (metadata.isDirectory()) {
-      const nestedRoot = await git(path, ["rev-parse", "--show-toplevel"]);
-      const nested =
-        nestedRoot.status === 0 && sameFile(gitLine(nestedRoot.stdout), path)
-          ? await directoryPaths(path, excluded)
-          : undefined;
-      for (const child of nested ?? walk(path, true)) found.add(child);
+      // The parent index still identifies a gitlink at a mount boundary.
+      // Children of a replaced file are already in the filtered listing.
+      const nested = hasMetadata(path)
+        ? await directoryPaths(path, excluded)
+        : (await inGitlink([prefix, ...parts].filter(Boolean).join("/")))
+          ? await gitlinkPaths(path, excluded)
+          : [];
+      if (!nested)
+        throw new Error("Could not inspect the nested Git working tree.");
+      for (const child of nested) found.add(child);
     }
   }
   return [...found];
+}
+
+// List a deinitialized gitlink like Git lists a worktree. Nested repositories
+// are directory entries so each consumer can apply their own index and ignores.
+export function* gitlinkEntries(
+  target: string,
+  excluded?: (path: string, symlink: boolean) => boolean,
+): Iterable<string> {
+  function* visit(directory: string, prefix: string): Iterable<string> {
+    for (const entry of readdirSync(fsPath(directory), {
+      encoding: "buffer",
+      withFileTypes: true,
+    })) {
+      const name = decodeGitPath(entry.name);
+      if (sourceMetadata.has(name)) continue;
+      const child = append(directory, name);
+      if (excluded?.(child, entry.isSymbolicLink())) continue;
+      const relative = prefix + name;
+      if (entry.isDirectory()) {
+        if (hasMetadata(child)) yield relative + "/";
+        else yield* visit(child, relative + "/");
+      } else if (entry.isFile() || entry.isSymbolicLink()) yield relative;
+    }
+  }
+  yield* visit(target, "");
+}
+
+async function gitlinkPaths(
+  target: string,
+  excluded?: (path: string) => boolean,
+) {
+  const found: string[] = [];
+  for (const name of gitlinkEntries(
+    target,
+    (path, symlink) => symlink || !!excluded?.(path),
+  )) {
+    const path = append(target, name.replace(/\/$/u, ""));
+    found.push(path);
+    if (name.endsWith("/")) {
+      const nested = await directoryPaths(path, excluded);
+      if (!nested)
+        throw new Error("Could not inspect the nested Git working tree.");
+      for (const child of nested) found.push(child);
+    }
+  }
+  return found;
+}
+
+// Empty .git placeholders occur in directory fixtures. A gitfile, dangling
+// marker or partial checkout, on the other hand, can hide real exclusions.
+export function hasMetadata(path: string) {
+  const marker = join(path, ".git");
+  const info = lstatSync(fsPath(marker), { throwIfNoEntry: false });
+  if (!info) return false;
+  if (!info.isDirectory()) return true;
+  return ["HEAD", "config", "objects", "index", "info"].some((name) =>
+    lstatSync(fsPath(join(marker, name)), { throwIfNoEntry: false }),
+  );
+}
+
+export function invalidComponent(name: string) {
+  return !name || name === "." || name === "..";
+}
+
+function directoryAt(root: string, parts: string[]) {
+  let path = root;
+  for (const part of parts) {
+    path = join(path, part);
+    if (!lstatSync(fsPath(path), { throwIfNoEntry: false })?.isDirectory())
+      return;
+  }
+  return path;
+}
+
+function matchesDirectory(root: string, parts: string[], scope: string[]) {
+  const depth = Math.min(scope.length, parts.length);
+  const indexed = parts.slice(0, depth);
+  // A broad listing can include inaccessible, unrelated paths. Only walk
+  // matching prefixes, and reject symlinks at every indexed component.
+  return (
+    sameFile(join(root, ...indexed), join(root, ...scope.slice(0, depth))) &&
+    !!directoryAt(root, indexed)
+  );
+}
+
+// Git folds only ASCII, and argv cannot preserve undecodable bytes.
+// NFC and case folding also map the Kelvin sign, Greek question mark
+// and Greek varia to ASCII. Verify these wider matches in the worktree.
+const unicodeAliases = /[kK;`]+/gu;
+function componentGlob(part: string) {
+  return /^[\x00-\x7f]+$/u.test(part)
+    ? part.replace(/[\\*?\[]/gu, "\\$&").replace(unicodeAliases, "*")
+    : "*";
+}
+
+export function gitlinkQuery(
+  root: string,
+  pathspec: string,
+  ignoreCase: () => Buffer,
+  descendants = false,
+) {
+  // Include enclosing gitlinks as well as descendants. A literal listing of
+  // the selected directory can miss either after a case-only rename.
+  const scope = pathspec === "." ? [] : pathspec.split("/");
+  const paths: string[] = [];
+  // Reserve half of the Windows command-line limit for the executable,
+  // checkout path and quoting. On very deep paths, query the remaining
+  // subtree once and use the same index filters below.
+  let remaining = 16_384;
+  let pattern = ":(icase,glob)";
+  for (const part of scope) {
+    const component = componentGlob(part);
+    // A literal path includes the whole subtree. A trailing glob * stays
+    // at this depth; the shared-prefix comparison discards other names.
+    remaining -= pattern.length + component.length + 2;
+    if (remaining < pattern.length + component.length + 4) break;
+    paths.push(pattern + component + (component.endsWith("*") ? "" : "*"));
+    pattern += component + "/";
+  }
+  if (descendants || paths.length < scope.length)
+    paths.push(paths.length ? pattern + "**" : ".");
+  const args = [
+    "--no-literal-pathspecs",
+    "ls-files",
+    "--stage",
+    "-z",
+    "--",
+    ...paths,
+  ];
+  function* entries(records: string[] | undefined) {
+    const invalid =
+      "Could not inspect Git submodules in the selected working tree.";
+    if (!records) throw new Error(invalid);
+    function overlaps(parts: string[]) {
+      return (
+        !scope.length ||
+        (!!parts.length && matchesDirectory(root, parts, scope))
+      );
+    }
+    let resolveIndexed: ReturnType<typeof gitPathResolver> | undefined;
+    for (const record of records) {
+      if (!record.startsWith("160000 ")) continue;
+      const tab = record.indexOf("\t");
+      const id = record.split(" ")[1];
+      const indexed = record.slice(tab + 1);
+      const components = indexed.split("/");
+      if (!descendants && components.length > scope.length) continue;
+      if (tab < 0 || components.some(invalidComponent))
+        throw new Error(invalid);
+      // Compare only the shared depth, then disambiguate case collisions
+      // using the same working-tree spelling as the scan inventory.
+      const depth = Math.min(scope.length, components.length);
+      const requested = scope.slice(0, depth).join("/");
+      const candidate = components.slice(0, depth).join("/");
+      if (
+        candidate.normalize().toLowerCase() !==
+        requested.normalize().toLowerCase()
+      )
+        continue;
+      resolveIndexed ??= gitPathResolver(root, ignoreCase(), overlaps);
+      if (depth && !overlaps(resolveIndexed(candidate))) continue;
+      const child = directoryAt(root, resolveIndexed(indexed));
+      if (!child) continue;
+      // Git may skip a damaged checkout and rediscover its parent. Only
+      // unmarked directories can use the deinitialized gitlink inventory.
+      if (!descendants) {
+        let directory = root;
+        for (const part of scope) {
+          directory = join(directory, part);
+          if (hasMetadata(directory))
+            throw new Error("Could not inspect the nested Git working tree.");
+        }
+      }
+      yield { id, child };
+    }
+  }
+  return { args, entries };
 }
 
 type Change = [path: string, status: string];

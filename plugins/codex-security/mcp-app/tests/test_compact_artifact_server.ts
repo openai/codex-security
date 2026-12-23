@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Finding } from "../src/models.ts";
@@ -978,6 +978,205 @@ test("a second server waits for an earlier Standard draft before resolving its t
   const { scan } = await readJson(scanDir, "scan-manifest.json");
   assert.notEqual(scan.complete, false);
   assert.deepEqual(scan.reviewState.deferred, []);
+});
+
+async function standardDraft(
+  t: TestContext,
+  files: Record<string, string> = {},
+) {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  for (const [file, content] of Object.entries(files))
+    await writeFile(path.join(repo, file), content);
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const claim = { scanId, handoffClaimToken };
+  return { tools, scanDir, claim, draft: { ...workerDraft([]), ...claim } };
+}
+
+test("draft input errors identify malformed fields without echoing or dropping evidence", async (t) => {
+  const { tools, scanDir, claim, draft: parent } = await standardDraft(t);
+  const draft = { ...parent, complete: true };
+  const sibling = {
+    ...finding("other", fixtureFile),
+    attackPath: null,
+    validation: null,
+  };
+  const row = finding("render", fixtureFile);
+  const steps = [
+    "The caller sets a private label.",
+    "The view renders it as HTML.",
+  ];
+  const attack = {
+    reachability: "Public handler.",
+    impact: "Script execution.",
+    likelihood: "Requires a viewer.",
+  };
+  const before = await snapshotScanDraft(scanDir);
+  const error = await tools.reject(
+    recordDraft,
+    {
+      ...draft,
+      findings: [
+        sibling,
+        {
+          ...row,
+          ruleId: row.ruleId.toUpperCase(),
+          attackPath: { ...attack, dataflow: steps },
+        },
+      ],
+    },
+    invalid,
+  );
+  assert.match(error, /findings\[1\]\.ruleId/);
+  assert.match(
+    error,
+    /summary.*every step.*findings\[1\]\.attackPath\.dataflow/,
+  );
+  assert.doesNotMatch(error, /private label|reachability|likelihood/);
+  const nested = await tools.reject(
+    recordDraft,
+    {
+      ...draft,
+      findings: [
+        {
+          ...row,
+          validation: { limitations: "Unverified" },
+          attackPath: {
+            dataflow: { summary: steps[0], transformations: steps[1] },
+          },
+        },
+      ],
+    },
+    /findings\[0\]\.validation\.limitations/,
+  );
+  assert.match(nested, /transformations/);
+  assert.match(nested, /findings\[0\]\.attackPath\.dataflow/);
+  assert.doesNotMatch(nested, /private label|renders it as HTML/);
+  assert.deepEqual(await snapshotScanDraft(scanDir), before);
+
+  const dataflow = { summary: steps.join(" ") };
+  await tools.call(recordDraft, {
+    ...draft,
+    findings: [sibling, { ...row, attackPath: { ...attack, dataflow } }],
+  });
+  await tools.call(complete, claim);
+  const { findings } = await readJson(scanDir, "findings.json");
+  assert.equal(findings.length, 2);
+  const saved = findings.find((f: Finding) => f.ruleId === row.ruleId);
+  assert.equal(saved.summary, row.summary);
+  assert.deepEqual(saved.attackPath, { ...attack, dataflow });
+});
+
+test("a grouped preview candidate keeps its distinct trigger through sealing", async (t) => {
+  const { tools, scanDir, claim, draft } = await standardDraft(t, {
+    [fixtureFile]:
+      "preview.srcdoc = decodeURIComponent(location.hash.slice(1));\n" +
+      'onmessage = e => { if (e.data === "clear") localStorage.removeItem("note"); };\n',
+  });
+  const opener = {
+    ...finding("clear", fixtureFile),
+    title: "External messages can delete notes",
+    ruleId: "origin-validation.clear",
+    taxonomy: { category: "origin-validation", cwe: ["CWE-346"] },
+    remediation: "Check the sender before deleting the note.",
+    summary:
+      "An opener retaining the window reference can send clear to delete the note.",
+    provenance: { source: "local_plugin", candidateId: "opener" },
+  };
+  const summaryExcerpt =
+    "A shared link sets the preview's srcdoc from its fragment. The frame can send clear to its parent to delete the note.";
+  const candidateId = "preview";
+  await tools.call(recordDraft, {
+    ...draft,
+    complete: false,
+    findings: [opener],
+    reviewState: {
+      ...draft.reviewState,
+      deferred: [{ candidateId, reason: "Check the shared link." }],
+    },
+  });
+  const surface = {
+    id: "preview-route",
+    candidateId,
+    label: "Shared link",
+    disposition: "rejected",
+    groupedFinding: { candidateId: "opener", summaryExcerpt },
+  };
+  const grouped = {
+    ...draft,
+    complete: false,
+    reviewState: { ...draft.reviewState, surfaces: [surface] },
+  };
+  const before = await snapshotScanDraft(scanDir);
+  const error = await tools.reject(recordDraft, grouped, /groupedFinding/);
+  assert.doesNotMatch(error, /srcdoc/);
+  assert.deepEqual(await snapshotScanDraft(scanDir), before);
+  const merged = { ...opener, summary: opener.summary + " " + summaryExcerpt };
+  await tools.call(recordDraft, { ...grouped, findings: [merged] });
+  // A later revision must still account for the previously grouped candidate.
+  await tools.reject(
+    recordDraft,
+    { ...draft, findings: [opener] },
+    /groupedFinding/,
+  );
+  // Rewording the path requires updating the excerpt on the same surface.
+  surface.groupedFinding.summaryExcerpt =
+    "The shared URL fragment supplies preview HTML that can ask the parent to delete the note.";
+  merged.summary = opener.summary + " " + surface.groupedFinding.summaryExcerpt;
+  surface.groupedFinding.candidateId = "unknown";
+  await tools.reject(
+    recordDraft,
+    { ...grouped, findings: [merged] },
+    /groupedFinding/,
+  );
+  surface.groupedFinding.candidateId = "opener";
+  await tools.call(recordDraft, { ...grouped, findings: [merged] });
+  // An additions-only final draft can rely on the checkpoint.
+  await tools.call(recordDraft, draft);
+  await tools.call(complete, claim);
+  const { findings } = await readJson(scanDir, "findings.json");
+  assert.deepEqual(
+    findings.map((row: Finding) => row.summary),
+    [merged.summary],
+  );
+});
+
+test("the final scope can explain a deferred parser lead without publishing its raw evidence", async (t) => {
+  const { tools, scanDir, claim, draft } = await standardDraft(t, {
+    "src/fixture.py":
+      'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
+    "requirements.txt": "paper-reader==1.4.0\n",
+  });
+  const candidateId = "document-marker";
+  const reason =
+    "src/fixture.py passes raw headers to paper-reader 1.4.0. Inspect the locked source to check whether a header can select a script evaluator.";
+  const candidate = { evidence: "synthetic reviewer input" };
+  await tools.call(recordDraft, {
+    ...draft,
+    complete: false,
+    reviewState: {
+      ...draft.reviewState,
+      deferred: [{ candidateId, reason, candidate }],
+    },
+  });
+  const limitation = `Follow up on ${candidateId}. ${reason}`;
+  await tools.call(recordDraft, {
+    ...draft,
+    scope: { limitations: [limitation] },
+  });
+  await tools.call(complete, claim);
+  const result = await tools.call<CompletedResult>(getCompleted, claim);
+  assert.equal(result.review.deferredCount, 1);
+  assert.deepEqual(result.findings.findings, []);
+  assert.partialDeepStrictEqual(result.manifest.scan.scope, {
+    limitations: [limitation],
+  });
+  const report = await readFile(path.join(scanDir, "report.md"), "utf8");
+  assert.ok(report.includes(limitation));
+  assert.ok(!report.includes(candidate.evidence));
 });
 
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {

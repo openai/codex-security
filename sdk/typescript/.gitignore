@@ -16,6 +16,7 @@
 /src/cli-daybreak.ts
 /src/codex-prompt.ts
 /src/deduplication/refusal.ts
+/src/exclusion-alias.ts
 /src/finding-prompt.ts
 /src/json-keys.ts
 /src/multi-pass/contracts.ts
