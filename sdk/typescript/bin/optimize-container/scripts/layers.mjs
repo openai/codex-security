@@ -182,7 +182,12 @@ export function createLayerMeter(docker, readConfig) {
     // Retry the pure cost calculation after resolving the requested IDs.
     // A short-circuited fleet cost may reveal another prefix on retry.
     for (;;) {
-      const result = price({ additional, last, warnings: [...warnings] });
+      const result = price({
+        additional,
+        last,
+        warning: (image) => measurements.get(image.Id)?.warning,
+        warnings: [...warnings],
+      });
       if (!pending?.size) return result;
       for (const image of pending.values()) {
         const history = measurements.get(image.Id);
@@ -309,8 +314,7 @@ export function fleetCosts(
 
 // These are uncompressed local bytes. The newest nonempty layer estimates
 // update cost only when a rebuild changes that layer alone.
-export async function layerCosts(
-  measureLayers,
+export function candidatePricing(
   source,
   app,
   dev,
@@ -320,8 +324,10 @@ export async function layerCosts(
 ) {
   const images = [source, app, dev, ...coInstalled];
   if (update) images.push(update.updatedSource, update.updatedApp);
-  return measureLayers(images, (meter) => {
-    const { additional, last, warnings } = meter;
+  return { images, price };
+  function price(meter) {
+    const { additional, last, warning } = meter;
+    const warnings = [...new Set(images.map(warning).filter(Boolean))];
     const incremental = additional([app], [source]);
     const pairBytes = additional([app, dev]);
     const costs = {
@@ -366,7 +372,7 @@ export async function layerCosts(
         appBytes: additional([updatedApp], [app]),
       },
     };
-  });
+  }
 }
 
 // Compare two alternatives to keeping the original, without adding storage

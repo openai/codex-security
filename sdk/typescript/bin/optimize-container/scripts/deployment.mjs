@@ -1,9 +1,47 @@
 import {
+  assessSavings,
   fleetCosts,
   refreshBytes,
   selectPair,
   scoreSavings,
 } from "./layers.mjs";
+
+// A later pair or deployment can require a config that contradicts an
+// earlier history estimate. Retry all prices against the same evidence.
+export function priceComparison(
+  measureLayers,
+  prices,
+  services,
+  byId,
+  configurations,
+) {
+  // Return the cleanup error and resource IDs without further Docker calls.
+  if (services.at(-1).cleanupFailed) return;
+  const images = configurations
+    ? byId.values()
+    : [...prices.values()].flatMap((pricing) => pricing.images);
+  return measureLayers(images, (meter) => {
+    for (const service of services) {
+      for (const candidate of service.candidates) {
+        const pricing = prices.get(candidate);
+        if (!pricing) continue;
+        candidate.layerCosts = pricing.price(meter);
+        if (candidate.compatible)
+          candidate.savings = assessSavings(service.source.bytes, candidate);
+      }
+      if (!service.error) service.selected = selectPair(service.candidates);
+    }
+    if (configurations)
+      return selectDeployment(
+        services,
+        configurations,
+        services[0].coInstalled.map((id) => byId.get(id)),
+        byId,
+        meter,
+        services[0].hosts,
+      );
+  });
+}
 
 export function selectDeployment(
   services,

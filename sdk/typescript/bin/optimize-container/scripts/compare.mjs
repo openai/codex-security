@@ -5,16 +5,10 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { pipeline } from "node:stream/promises";
-import {
-  assessSavings,
-  layerCosts,
-  createLayerMeter,
-  parseHosts,
-  selectPair,
-} from "./layers.mjs";
+import { candidatePricing, createLayerMeter, parseHosts } from "./layers.mjs";
 import { imageConfig } from "./archive.mjs";
 import { addTransferCosts } from "./transfer.mjs";
-import { selectDeployment } from "./deployment.mjs";
+import { priceComparison } from "./deployment.mjs";
 
 function requireThat(condition, message) {
   if (!condition) throw new Error(message);
@@ -741,34 +735,33 @@ async function compareDeployment(plans, configurations) {
     return report;
   }
   const services = [];
+  const prices = new Map();
   for (const plan of plans) {
-    const service = await compareImages(plan, image, measureLayers);
-    if (!configurations) return finish(service);
+    const service = await compareImages(plan, image, prices);
     services.push(service);
-    if (service.source.error || service.error) {
-      return {
-        services,
-        configurations: [],
-        selected: null,
-        error: service.source.error ?? service.error,
-        cleanupFailed: service.cleanupFailed,
-      };
-    }
+    if (service.source.error || service.error) break;
   }
-  const coInstalled = services[0].coInstalled;
-  const selection = await measureLayers(byId.values(), (measurements) =>
-    selectDeployment(
-      services,
-      configurations,
-      coInstalled.map((id) => byId.get(id)),
-      byId,
-      measurements,
-      plans[0].hosts,
-    ),
+  const last = services.at(-1);
+  const error = last.source.error ?? last.error;
+  const selection = await priceComparison(
+    measureLayers,
+    prices,
+    services,
+    byId,
+    error ? undefined : configurations,
   );
+  if (!configurations) return finish(last);
+  if (error)
+    return {
+      services,
+      configurations: [],
+      selected: null,
+      error,
+      cleanupFailed: last.cleanupFailed,
+    };
   return finish({
     services,
-    coInstalled,
+    coInstalled: services[0].coInstalled,
     selectionPolicy: services[0].selectionPolicy,
     hosts: plans[0].hosts,
     ...selection,
@@ -901,7 +894,7 @@ async function verifyUpdate(
   }
 }
 
-async function compareImages(plan, image, measureLayers) {
+async function compareImages(plan, image, prices) {
   const source = await image(plan.source);
   checkVolumes(source, plan.state);
   const coInstalled = [];
@@ -974,14 +967,16 @@ async function compareImages(plan, image, measureLayers) {
       result.dev = dev.Id;
       result.devBytes = dev.Size;
       result.savedBytes = source.Size - app.Size;
-      result.layerCosts = await layerCosts(
-        measureLayers,
-        source,
-        app,
-        dev,
-        coInstalled,
-        updatedSource ? { updatedSource, updatedApp } : undefined,
-        plan.hosts,
+      prices.set(
+        result,
+        candidatePricing(
+          source,
+          app,
+          dev,
+          coInstalled,
+          updatedSource ? { updatedSource, updatedApp } : undefined,
+          plan.hosts,
+        ),
       );
       const shell = await runOnce(
         ["--network=none", "--entrypoint=/bin/sh"],
@@ -1006,7 +1001,6 @@ async function compareImages(plan, image, measureLayers) {
           verifiedUpdates,
         );
       result.compatible = true;
-      result.savings = assessSavings(source.Size, result);
     } catch (error) {
       if (dockerClient.getStore().signal.aborted) throw error;
       result.error = error.message;
@@ -1019,6 +1013,5 @@ async function compareImages(plan, image, measureLayers) {
       }
     }
   }
-  report.selected = selectPair(report.candidates);
   return report;
 }

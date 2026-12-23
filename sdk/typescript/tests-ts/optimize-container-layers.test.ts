@@ -1,16 +1,27 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "bun:test";
-import { selectDeployment } from "../bin/optimize-container/scripts/deployment.mjs";
+import {
+  priceComparison,
+  selectDeployment,
+} from "../bin/optimize-container/scripts/deployment.mjs";
 import {
   assessSavings,
-  layerCosts,
+  candidatePricing,
   createLayerMeter,
   hasUnpricedTie,
   selectPair,
   parseHosts,
   scoreSavings,
 } from "../bin/optimize-container/scripts/layers.mjs";
+
+function layerCosts(
+  measure: ReturnType<typeof createLayerMeter>,
+  ...args: Parameters<typeof candidatePricing>
+) {
+  const { images, price } = candidatePricing(...args);
+  return measure(images, price);
+}
 
 function image(Id: string, Size: number, ...Layers: string[]) {
   return { Id, Size, RootFS: { Layers } };
@@ -681,6 +692,64 @@ test("a definitive peer cannot override contradictory verified layer sizes", asy
   ]);
   assert.deepEqual(costs, [null, null, null, 90]);
   assert.deepEqual(reads.sort(), [a.Id, b.Id].sort());
+});
+
+test("later candidate or deployment evidence invalidates an earlier selection", async () => {
+  const source = image("source", 200, "original");
+  const a = version("a");
+  const b = version("b", [false, false, false, false, true]);
+  const c = version("c", [false, false, false, false]);
+  const byId = new Map([source, a, b, c].map((img) => [img.Id, img]));
+  for (const apps of [[c, a], [a, c], [c]]) {
+    const read = createLayerMeter(
+      async (...args: string[]) => {
+        if (args.at(-1) === source.Id) return "200";
+        return args.at(-1) === c.Id ? "0\n30\n20\n10" : ambiguous();
+      },
+      async (img: typeof a) => img.config,
+    );
+    const prices = new Map(
+      apps.map((app) => [
+        { id: app.Id, dev: b.Id, compatible: true, savedBytes: 140 },
+        candidatePricing(source, app, b),
+      ]),
+    );
+    const service = {
+      source: { id: source.Id, bytes: source.Size },
+      coInstalled: [],
+      candidates: [...prices.keys()],
+      selected: null,
+    };
+    if (apps.length === 1) {
+      // Retaining A in a second service requires pricing the dev set B+A.
+      const retained = { source: { id: a.Id, bytes: a.Size }, candidates: [] };
+      const result = await priceComparison(
+        read,
+        prices,
+        [service, retained],
+        byId,
+        [[0, null]],
+      );
+      assert.equal(result.selected, null);
+    } else await priceComparison(read, prices, [service], byId);
+    assert.equal(service.selected, null);
+    for (const candidate of service.candidates)
+      assert.equal(Reflect.get(candidate, "layerCosts").pairBytes, null);
+  }
+});
+
+test("cleanup failure stops pricing for all services", async () => {
+  const failed = { cleanupFailed: true, selected: null };
+  const previous = { selected: null };
+  for (const services of [[failed], [previous, failed]]) {
+    await priceComparison(
+      () => assert.fail("Docker measurements started after cleanup failed"),
+      new Map(),
+      services,
+      new Map(),
+    );
+    assert.ok(services.every((service) => service.selected === null));
+  }
 });
 
 test("missing history or a failed export prevents further exports for that prefix", async () => {
