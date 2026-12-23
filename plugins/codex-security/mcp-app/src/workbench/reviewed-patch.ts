@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openScanReadRoot } from "../scan-read-root";
 import { decodeGitPath, encodeGitPath } from "../helpers/inventory-git";
+import { linkedParent } from "../helpers/inventory-paths";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import { portableRelativePath } from "../contract-values";
 import {
@@ -78,7 +79,7 @@ export function validateNewPatch(
   scanId: string,
   patch: Buffer,
 ) {
-  const { path } = readScan(database, scanId);
+  const { path, revision } = readScan(database, scanId);
   const git = setupTools(path, database)?.git;
   if (!git)
     throw new Error(
@@ -91,18 +92,43 @@ export function validateNewPatch(
     const rules = paths.filter((name) => basename(name) === ".gitignore");
     if (!rules.length) return null;
     const retained = new Set(paths);
-    const roots = [""];
+    // The enclosing index can hide every untracked file and nested
+    // repository in a deinitialized gitlink. Use its snapshot inventory.
+    const selection =
+      revision === "unversioned" ? gitSelection(git, path) : undefined;
+    const gitlink = selection?.nested.has(".") ? selection : undefined;
+    const roots = new Set([""]);
     for (const prefix of roots) {
-      const names = untrackedNames(git, join(path, prefix), ["."]);
+      const root = join(path, prefix);
+      const direct = prefix ? undefined : gitlink;
+      const names = direct?.names ?? untrackedNames(git, root, ["."]);
       if (!names)
         throw new Error(
           "Could not inspect files in the selected Git working tree.",
         );
       for (const name of names) {
-        const entry = prefix + name;
+        const entry = prefix + name + (direct?.nested.has(name) ? "/" : "");
         retained.add(entry);
-        if (name.endsWith("/") && rules.some((rule) => rule.startsWith(entry)))
-          roots.push(entry);
+        if (entry.endsWith("/") && rules.some((rule) => rule.startsWith(entry)))
+          roots.add(entry);
+      }
+      // An initialized submodule is indexed, so it won't appear in the
+      // untracked listing. Follow only checkouts containing a reviewed rule.
+      if (gitlink && prefix) {
+        for (const name of gitSelection(git, root).names) {
+          const entry = prefix + name + "/";
+          if (roots.has(entry) || !rules.some((rule) => rule.startsWith(entry)))
+            continue;
+          const child = join(root, name);
+          if (
+            !linkedParent(root, child) &&
+            lstatSync(fsPath(child), {
+              throwIfNoEntry: false,
+            })?.isDirectory() &&
+            gitDirectory(git, child, true)
+          )
+            roots.add(entry);
+        }
       }
     }
     return JSON.stringify([...retained]);
