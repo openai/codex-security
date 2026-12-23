@@ -22,7 +22,7 @@ import {
   savedScan,
   resultWithFindings,
 } from "./cli-fixtures.js";
-import { git as gitIn } from "./git-fixture.js";
+import { git as gitIn, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
 import { PatchScript } from "./support/multi-pass.js";
@@ -298,6 +298,96 @@ describe("patch outcomes", () => {
     const updated = f.git("hash-object", "app.ts");
     expect(() => f.git("cat-file", "-e", updated)).toThrow();
   });
+
+  test.each([
+    ["project", true],
+    ["..", true],
+    ["project", false],
+  ] as const)(
+    "does not run a clean filter from tracked Git metadata (worktree=%s, objects=%p)",
+    async (worktree, objects) => {
+      await using f = await repositoryFixture("directory");
+      initGitFixture(f.directory, {
+        "nested/HEAD": "ref: refs/heads/main\n",
+        "nested/refs/.keep": "",
+        ...(objects && { "nested/objects/.keep": "" }),
+        "nested/project/.gitattributes": "app.ts filter=fixture\n",
+        "nested/project/app.ts": "original\n",
+        "nested/config": `[core]
+repositoryformatversion = 0
+bare = false
+worktree = ${worktree}
+[filter "fixture"]
+clean = "echo ran > filter-ran; cat"
+`,
+      });
+      const checkout = f.path("../checkout");
+      f.git("clone", "--quiet", "--no-local", ".", checkout);
+      const project = join(checkout, "nested", "project");
+      let started = false;
+      const outcome = await f.patch(["issue"], {
+        currentDirectory: project,
+        onCodex: async () => {
+          started = true;
+          await writeFile(join(project, "app.ts"), "fixed\n");
+          return 0;
+        },
+      });
+      for (const root of [checkout, project])
+        await expect(readFile(join(root, "filter-ran"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      if (!objects) {
+        // A private object directory must not turn ordinary files into a
+        // repository halfway through snapshotting.
+        expect(outcome.status, outcome.stdout).toBe(0);
+        expect(outcome.result.files).toEqual(["nested/project/app.ts"]);
+      } else {
+        expect(started).toBe(false);
+        expect(outcome.status).toBe(2);
+        expect(outcome.result.error.message).toMatch(
+          /Git metadata|Git worktree root|\.git marker/u,
+        );
+      }
+    },
+  );
+
+  test.each(["main", "linked"])(
+    "patches a nested project in a %s Git worktree without changing its index",
+    async (kind) => {
+      await using f = await repositoryFixture();
+      const source = "nested/app.ts";
+      await mkdir(f.path("nested"));
+      await f.write(source, "original\n");
+      f.git("add", source);
+      f.git("commit", "-qm", "nested project");
+      let root = f.directory;
+      if (kind === "linked") {
+        root = f.path("../linked worktree");
+        f.git("worktree", "add", "--quiet", "--detach", root);
+      }
+      const index = gitIn(
+        root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+      );
+      const before = await readFile(index);
+      const project = join(root, "nested");
+      const outcome = await f.patch(["issue"], {
+        currentDirectory: project,
+        onCodex: async (_args, output) => {
+          expect(output!.directory).toBe(project);
+          await writeFile(join(project, "app.ts"), "fixed\n");
+          return 0;
+        },
+      });
+      expect(outcome.status, outcome.stdout).toBe(0);
+      expect(outcome.result.files).toEqual([source]);
+      expect(await readFile(index)).toEqual(before);
+    },
+  );
 
   test("reports actual changed files in full output", async () => {
     await using f = await repositoryFixture();

@@ -1991,6 +1991,7 @@ interface CliDependencies {
     environment?: NodeJS.ProcessEnv,
     input?: string,
   ): Promise<number>;
+  patchWorktreeRoot(repository: string): Promise<string | null>;
   runRepositoryCommand(
     command: "git" | "gh" | "glab",
     args: readonly string[],
@@ -2051,6 +2052,8 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
             ...args,
           ]
         : [...args];
+    // Never implicitly discover repository configuration in tracked files.
+    if (command === "git") argv.unshift("-c", "safe.bareRepository=explicit");
     const result = execFile(executable.executable, argv, {
       cwd: repository,
       env: childEnvironment({
@@ -2067,6 +2070,42 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     const { stdout } = await result;
     return options?.trim === false ? stdout : stdout.trim();
   };
+
+/** @internal Verify the checkout using the same Git as patch commands. */
+export async function patchWorktreeRoot(repository: string) {
+  const readGit = async (cwd: string, args: readonly string[]) => {
+    const output = await runRepositoryCommand("git", args, cwd, {
+      trim: false,
+      disableGitHooks: true,
+    });
+    return output.replace(
+      process.platform === "win32" ? /\r?\n$/u : /\n$/u,
+      "",
+    );
+  };
+  const root = await enclosingGitWorktreeRoot(repository, undefined, {
+    requireIfPresent: true,
+    readGit,
+  });
+  // core.worktree can name the real checkout even when nested discovery
+  // selects a different config. Compare metadata, resolving linked gitfiles.
+  if (root && relative(root, repository) !== "") {
+    const discovered = await readGit(repository, [
+      "rev-parse",
+      "--absolute-git-dir",
+    ]);
+    const registered = await readGit(root, [
+      "rev-parse",
+      "--resolve-git-dir",
+      join(root, ".git"),
+    ]);
+    if (relative(await realpath(discovered), await realpath(registered)) !== "")
+      throw new CodexSecurityError(
+        "Git metadata does not match the enclosing checkout's .git marker.",
+      );
+  }
+  return root;
+}
 
 /** @internal Inspect the sign-in that an interactive scan could actually select. */
 export async function hasStoredChatGPTSignIn(
@@ -2136,6 +2175,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
       environment,
       input,
     ),
+  patchWorktreeRoot,
   runRepositoryCommand,
   exportFindings: runArtifactExport,
   runWorkbench: async (
@@ -8654,8 +8694,10 @@ export async function main(
                 "--resume-pr cannot be combined with patch inputs or options.",
               );
             }
+            const repository = dependencies.currentDirectory();
+            await snapshots.bind(repository);
             const pullRequest = await resumePatchPullRequest(
-              dependencies.currentDirectory(),
+              repository,
               resumePr,
               errorOutput,
               dependencies,
@@ -8774,6 +8816,7 @@ export async function main(
               removeSignals();
             }
           }
+          await snapshots.bind(repository);
           const publication =
             options.createPr && (!selected || selected.findings.length > 0)
               ? await prepareSavedPatchPublication(repository, dependencies)
@@ -11781,6 +11824,7 @@ async function runPatchRiskAssessment(
 // Keep local snapshots readable through assessment, then discard them together.
 function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const local = { ...dependencies };
+  let binding: NodeJS.ProcessEnv | undefined;
   let directory: string | undefined;
   let metadata: string | undefined;
   let objects: string | undefined;
@@ -11795,31 +11839,39 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const alternate = (path: string) =>
     [JSON.stringify(path), inherited].filter(Boolean).join(delimiter);
   let alternates: string | undefined;
-  if (!publish) {
-    local.runRepositoryCommand = async (command, args, repository, options) => {
-      const run = dependencies.runRepositoryCommand;
-      if (command !== "git") return run(command, args, repository, options);
-      // Non-Git directories skip the private index and never need a store.
-      if (!directory && options?.environment?.["GIT_INDEX_FILE"]) {
-        alternates = alternate(await sourceObjects(repository));
-        directory = await mkdtemp(
-          join(await realpath(tmpdir()), "codex-security-patch-objects-"),
-        );
-      }
-      if (directory)
-        options = {
-          ...options,
-          environment: {
-            ...options?.environment,
+  local.runRepositoryCommand = async (command, args, repository, options) => {
+    const run = dependencies.runRepositoryCommand;
+    if (command !== "git") return run(command, args, repository, options);
+    // Non-Git directories skip the private index and never need a store.
+    const index = options?.environment?.["GIT_INDEX_FILE"];
+    if (!publish && !directory && index) {
+      alternates = alternate(await sourceObjects(repository));
+      directory = await mkdtemp(
+        join(await realpath(tmpdir()), "codex-security-patch-objects-"),
+      );
+    }
+    // A private object store can make an incomplete tracked Git directory
+    // discoverable. Pin snapshots to the verified marker, including gitfiles.
+    if (index || directory)
+      options = {
+        ...options,
+        environment: {
+          ...binding,
+          ...options?.environment,
+          ...(directory && {
             GIT_OBJECT_DIRECTORY: directory,
             GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
-          },
-        };
-      return run(command, args, repository, options);
-    };
-  }
+          }),
+        },
+      };
+    return run(command, args, repository, options);
+  };
   return {
     dependencies: local,
+    async bind(repository: string) {
+      const root = await dependencies.patchWorktreeRoot(repository);
+      if (root) binding = { GIT_DIR: join(root, ".git"), GIT_WORK_TREE: root };
+    },
     // Compare the caller's Git paths, before temporary object-store overrides.
     assessmentTarget: (repository: string) =>
       capturePatchTarget(repository, dependencies, false),
@@ -15748,9 +15800,13 @@ async function executeScan(
         : patchSelection.createPullRequest;
     const snapshots = patchSnapshots(dependencies, createPr);
     try {
+      if (selected.findings.length) await snapshots.bind(repository);
       const publication =
         createPr && selected.findings.length > 0
-          ? await prepareSavedPatchPublication(repository, dependencies)
+          ? await prepareSavedPatchPublication(
+              repository,
+              snapshots.dependencies,
+            )
           : undefined;
       const cyberAccessProgram =
         arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;

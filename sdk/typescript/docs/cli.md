@@ -3954,7 +3954,10 @@ evidence and skip findings closed in triage. See [model selection](#choose-a-pat
 #### Choose a patch mode
 
 `patch` defaults to `--mode standard`. `scan --patch` always uses standard
-mode. For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
+mode. Standard mode supports subdirectories of Git checkouts and linked
+worktrees. Before staging a snapshot, it checks that Git uses the enclosing
+checkout's `.git` metadata. It refuses paths inside Git metadata.
+For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
 checkout root or select a saved finding targeting one.
 
 ```bash
