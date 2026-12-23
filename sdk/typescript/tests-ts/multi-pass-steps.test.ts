@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { writeCompactJson } from "./support/json.js";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
@@ -13,10 +14,9 @@ import {
   PatchScript,
   patchContext,
 } from "./support/multi-pass.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch steps ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch steps ");
 
 async function fixture({
   files = { value: "base\n" },
@@ -29,22 +29,19 @@ async function fixture({
   maxRounds?: number;
   finding?: { id: string; context: string };
 } = {}) {
-  const root = await fixtures.temporaryDirectory();
+  const root = await temporaryDirectory();
   const repository = join(root, "repo");
   initGitFixture(repository, files);
   await prepare?.(repository);
   const state = join(root, "state");
   const revision = git(repository, "rev-parse", "HEAD");
   const input = join(root, "input.json");
-  await writeFile(
-    input,
-    JSON.stringify({
-      ...remediationInput({ repository, revision }),
-      mode: "multi-pass",
-      maxRounds: 1,
-      ...settings,
-    }),
-  );
+  await writeCompactJson(input, {
+    ...remediationInput({ repository, revision }),
+    mode: "multi-pass",
+    maxRounds: 1,
+    ...settings,
+  });
   async function cli(action: string, ...args: string[]) {
     const { runCli, stdout, stderr } = createCliTest(main);
     const code = await runCli(
@@ -67,14 +64,11 @@ async function fixture({
     extra?: object,
   ) {
     const result = join(root, "result.json");
-    await writeFile(
-      result,
-      JSON.stringify({
-        requestId,
-        finalResponse: JSON.stringify(answer),
-        ...extra,
-      }),
-    );
+    await writeCompactJson(result, {
+      requestId,
+      finalResponse: JSON.stringify(answer),
+      ...extra,
+    });
     return cli("submit", "--result", result);
   }
   async function dispatch() {

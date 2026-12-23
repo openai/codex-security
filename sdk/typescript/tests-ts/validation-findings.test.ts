@@ -14,10 +14,9 @@ import {
 import { checkReportSchema } from "./support/dependency-report-fixtures.js";
 import { throwing } from "./support/errors.js";
 import { readJson, writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("finding-check-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
 
 async function fixture() {
   const repo = await temporaryDirectory();
@@ -94,6 +93,12 @@ test("checks a scan export in one read-only run and attaches answers to the orig
       expect(output?.readOnly).toBe(true);
       expect(prompt).toContain(finding.title);
       expect(prompt).toContain(other.title);
+      const guidance = args.find((arg) =>
+        arg.startsWith("developer_instructions="),
+      );
+      expect(guidance).toContain("rg --no-config");
+      expect(prompt).not.toContain("git grep");
+      expect(prompt).toContain("git show <commit>:./<path>");
       output!.onExecEvent?.({
         type: "turn.completed",
         usage: { input_tokens: 80, cached_input_tokens: 60, output_tokens: 8 },

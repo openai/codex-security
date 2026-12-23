@@ -267,7 +267,8 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("stubborn");
     const checkout = join(paths.output, "checkouts", "stubborn");
     const run = mock(completeRun);
-    const configured = options(paths, client(run));
+    const progress = mock();
+    const configured = options(paths, client(run), { onProgress: progress });
     {
       using _remove = failRemoval(checkout);
       const summary = await runMultiscan(configured);
@@ -280,6 +281,12 @@ describe("multiscan", () => {
         },
       ]);
       await access(checkout);
+      expect(progress).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: "completed",
+          error: "Multiscan checkout cleanup failed: Checkout in use",
+        }),
+      );
     }
     expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
     expect(run).toHaveBeenCalledTimes(1);
@@ -452,7 +459,10 @@ describe("multiscan", () => {
     const run = mock(completeRun).mockRejectedValueOnce(
       new Error("Original scan failure"),
     );
-    const summary = await runMultiscan(options(paths, client(run)));
+    const progress = mock();
+    const summary = await runMultiscan(
+      options(paths, client(run), { onProgress: progress }),
+    );
     expect(summary).toMatchObject({ total: 2, completed: 1, failed: 1 });
     expect(run).toHaveBeenCalledTimes(2);
     const receipts = await results(summary.resultsPath);
@@ -473,6 +483,14 @@ describe("multiscan", () => {
       { id: "next", status: "completed", attempt: 1 },
     ]);
     expect(receipts[0]).not.toHaveProperty("cleanupPending");
+    expect(progress).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repository: "retry",
+        attempt: 1,
+        status: "failed",
+        error: receipts[0]!["error"],
+      }),
+    );
   });
 
   test("keeps a live supervisor exclusive even with a stale heartbeat and releases only its own lock", async () => {

@@ -296,9 +296,8 @@ import {
   matchScanFindingsInternal,
 } from "./scan-comparison.js";
 import {
-  scanProgressUpdatesFromEvent,
+  scanProgressFromEvent,
   scanPhaseSchema,
-  workerStatusFromEvent,
   type ScanProgress,
   type ScanWorkerStatus,
 } from "./worker-progress.js";
@@ -1752,17 +1751,14 @@ export class CodexSecurity {
       }
       const activeTracker = tracker;
       tracker = null;
-      const snapshot = await activeTracker.stop(turn.usage).catch((error) => {
+      const { cost } = await activeTracker.stop(turn.usage).catch((error) => {
         reportTrackingError(error);
-        return {
-          usage: turn.usage,
-          cost: estimateScanCost(model, turn.usage, pricingContext),
-        };
+        return { cost: estimateScanCost(model, turn.usage, pricingContext) };
       });
       return {
         ...outcome,
         threadId: turn.threadId,
-        cost: snapshot.cost,
+        cost,
       };
     } catch (error) {
       if (this.#closed) this.#requireOpen();
@@ -1958,7 +1954,7 @@ export class CodexSecurity {
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let accumulatedCost: ScanCost | null = null;
     let completeCost = true;
-    const stageMeasurements = new Map<string, Readonly<ScanUsageMeasurement>>();
+    const stageMeasurements: Readonly<ScanUsageMeasurement>[] = [];
     const warn = (message: string): void =>
       notifyObserver(options, "onWarning")(message);
     try {
@@ -2135,7 +2131,7 @@ export class CodexSecurity {
         stage: SecurityPolicyStage,
         prompt: string,
       ): Promise<SecurityPolicyStageResult> => {
-        const measurementId = randomUUID();
+        const stageIndex = stageMeasurements.length;
         const thread = codex.startThread({
           workingDirectory: outputDir,
           additionalDirectories: policyReadRoots,
@@ -2152,11 +2148,10 @@ export class CodexSecurity {
           scanDirectory: outputDir,
           maxCostUsd: options.maxCostUsd,
           onMeasurement: (measurement) => {
-            stageMeasurements.set(measurementId, measurement);
+            stageMeasurements[stageIndex] = measurement;
             if (this.#operationTelemetry !== null)
-              this.#operationTelemetry.measurement = combineMeasurements([
-                ...stageMeasurements.values(),
-              ]);
+              this.#operationTelemetry.measurement =
+                combineMeasurements(stageMeasurements);
           },
           onCost:
             options.onCost === undefined && options.maxCostUsd === undefined
@@ -2335,7 +2330,7 @@ export class CodexSecurity {
     const customValidation = {
       status: "pending" as "pending" | "running" | "complete",
     };
-    let completionCost: ScanCost | ReturnType<typeof measuredScanCost> = null;
+    let completionCost: ReturnType<typeof measuredScanCost> = null;
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
@@ -2710,14 +2705,16 @@ export class CodexSecurity {
         progress: ScanProgress,
         source?: ParentProgressSource,
       ): void => {
-        const liveEvent =
-          source?.reconciled === true ? undefined : source?.event;
+        const liveEvent = source?.event;
+        // Only worker counts use the last accepted parent phase.
+        const phase =
+          source?.worker && mode !== "deep" ? latestPhase : progress.phase;
         const accepted =
           liveEvent === undefined ||
           tracker.recordParentProgress(progress, liveEvent);
         const inventory =
           source?.inventory === true ||
-          (progress.phase === "discovery" &&
+          (phase === "discovery" &&
             reviewedFileCount === 0 &&
             progress.filesCompleted === 0);
         const filesTotal = inventory ? progress.filesTotal : scopeFileCount;
@@ -2757,10 +2754,10 @@ export class CodexSecurity {
         if (
           source !== undefined ||
           mode === "deep" ||
-          scanPhaseSchema.options.indexOf(progress.phase) >
+          scanPhaseSchema.options.indexOf(phase) >
             scanPhaseSchema.options.indexOf(latestPhase)
         ) {
-          latestPhase = progress.phase;
+          latestPhase = phase;
         }
         const update = {
           ...progress,
@@ -3097,6 +3094,7 @@ export class CodexSecurity {
       } = scanRegistration(registration, scanDir, stateDirectory);
       const { scanId } = launch;
       let savedBudgetStart: string | undefined;
+      let parentStartedAt: number | null | undefined;
       let timing: ScanTimeBudget | undefined;
       const now = this.#dependencies.now ?? Date.now;
       const launchBudget = (minutes: number) =>
@@ -3144,6 +3142,7 @@ export class CodexSecurity {
             `The original Codex session for scan ${scanId} is unavailable. Restore its session logs in the original Codex Security state directory before resuming.`,
           );
         }
+        parentStartedAt = savedSession.startedAt;
         if (typeof registration["sealedProducerVersion"] === "string") {
           expectation.pluginVersion = registration["sealedProducerVersion"];
         }
@@ -3221,6 +3220,7 @@ export class CodexSecurity {
         pricingContext,
         repository: repo,
         reviewDirectory,
+        parentStartedAt,
         scanDirectory: scanDir,
         activityObservations,
         workerReceipts: hosted
@@ -3262,22 +3262,7 @@ export class CodexSecurity {
         onWorkerEvent: optionalObserver(options, "onWorkerEvent"),
         onSessionEvent: optionalObserver(options, "onSessionEvent"),
         onProgress:
-          options.onProgress === undefined
-            ? undefined
-            : (progress, source) =>
-                reportProgress(
-                  {
-                    ...progress,
-                    // Only worker counts use the last accepted parent phase.
-                    phase:
-                      mode === "deep" ||
-                      (source !== undefined &&
-                        (source.reconciled !== true || !source.worker))
-                        ? progress.phase
-                        : latestPhase,
-                  },
-                  source,
-                ),
+          options.onProgress === undefined ? undefined : reportProgress,
         onCost:
           options.onCost === undefined && options.maxCostUsd === undefined
             ? undefined
@@ -4112,6 +4097,11 @@ export class CodexSecurity {
         onReconnect: options.onReconnect,
         onObserverError: options.onObserverError,
       };
+      // Worker dispatches and file progress share the latest accepted phase.
+      const trackLiveProgress =
+        trackStoppedPhase ||
+        options.onProgress !== undefined ||
+        options.onWorkerStatus !== undefined;
       let result = await runScanEvents({
         ...eventOptions,
         events,
@@ -4273,8 +4263,7 @@ export class CodexSecurity {
               "Could not verify the requested scan cost limit because scan-owned token usage is incomplete.",
             );
           }
-          completionCost =
-            measuredScanCost(snapshot.measurement) ?? snapshot.cost;
+          completionCost = measuredScanCost(snapshot.measurement);
           let preparation: JsonObject;
           try {
             preparation = await workbench(
@@ -4306,12 +4295,9 @@ export class CodexSecurity {
         onScanStarted: options.onScanStarted,
         onTrustedAccessStatus: options.onTrustedAccessStatus,
         onActivity: options.onActivity,
-        onProgressItem:
-          options.onProgress === undefined
-            ? undefined
-            : (event) => tracker.recordParentItem(event),
-        onProgress: reportProgress,
-        onWorkerStatus: reportWorkerStatus,
+        onProgressItem: (event) => tracker.recordParentItem(event),
+        onProgress: trackLiveProgress ? reportProgress : undefined,
+        onWorkerStatus: trackLiveProgress ? reportWorkerStatus : undefined,
         onWarning: options.onWarning,
       });
       if (hosted) await snapshotHostedSources(scanDir, result.manifest);
@@ -4551,9 +4537,7 @@ export class CodexSecurity {
               "--scan-id",
               activeScan.id,
               "--cost-json",
-              JSON.stringify(
-                measuredScanCost(snapshot.measurement) ?? verifiedCost,
-              ),
+              JSON.stringify(measuredScanCost(snapshot.measurement)),
               `--message=${failure.message}`,
             ],
           );
@@ -4662,19 +4646,16 @@ export class CodexSecurity {
           }).catch(() => undefined);
         }
         try {
-          const measured =
-            measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
-            snapshot?.cost;
           await stopRegisteredScan(
             workbench,
             activeScan,
             options,
             failureStatus === "canceled",
             priorTurnFailure ?? failure,
-            measured ??
+            measuredScanCost(snapshot?.measurement ?? latestMeasurement) ??
               (failure instanceof ScanCostLimitExceededError
                 ? failure.cost
-                : snapshot?.cost),
+                : undefined),
             observedPhase,
           );
           activeScan = null;
@@ -6478,18 +6459,21 @@ export async function runScanEvents(
           : scanActivitiesFromEvent(event, options.expectation.repository);
         reportActivities(options, activities);
         options.onProgressItem?.(event);
-        for (const progress of scanProgressUpdatesFromEvent(event)) {
-          notifyObserver(
-            {
-              onProgress: (update) => options.onProgress?.(update, { event }),
-              onObserverError: options.onObserverError,
-            },
-            "onProgress",
-          )(progress);
-        }
-        const workerStatus = workerStatusFromEvent(event);
-        if (workerStatus !== null) {
-          notifyObserver(options, "onWorkerStatus")(workerStatus);
+        const { onProgress } = options;
+        if (onProgress || options.onWorkerStatus) {
+          const { updates, workerStatus } = scanProgressFromEvent(event);
+          if (onProgress && updates.length) {
+            const report = notifyObserver(
+              {
+                onProgress: (update) => onProgress(update, { event }),
+                onObserverError: options.onObserverError,
+              },
+              "onProgress",
+            );
+            for (const progress of updates) report(progress);
+          }
+          if (workerStatus !== null)
+            notifyObserver(options, "onWorkerStatus")(workerStatus);
         }
         if (event.type === "thread.started") {
           const id = event["thread_id"];

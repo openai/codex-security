@@ -29,10 +29,9 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch test ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch test ");
 type TestDependencies = ReturnType<typeof dependencies>;
 type Run = TestDependencies["runCodex"];
 
@@ -42,7 +41,7 @@ const parallel = [finding, "--candidates", "2"];
 const checkExisting = [finding, "--candidates", "1", "--allow-no-patch"];
 
 async function fixture({ automaticModel = false } = {}) {
-  const root = await fixtures.temporaryDirectory();
+  const root = await temporaryDirectory();
   const repository = join(root, "source");
   const environment = {
     ...exportEnvironment(),
@@ -910,7 +909,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     if (command === "git")
       return runRepositoryCommand(command, args, cwd, options);
     expect(command).toBe("gh");
-    if (args[1] === "list") return "";
+    if (args[1] === "list") return "[]";
     expect(args.slice(0, 3)).toEqual(["pr", "create", "--draft"]);
     drafts.push(args);
     return url;
@@ -1272,19 +1271,38 @@ test.each([
   },
 );
 
-test("automatic solver model selection stays local to one turn", async () => {
-  const f = await fixture({ automaticModel: true });
-  const { exitCode, stderr } = await f.cli([finding], {
-    async runCodex(args, output) {
-      const session = output!.appServer!;
-      if (session.patchSchema!["title"] === "SolverReport")
-        session.onAutomaticPatchModel!("solver-model", "fixture");
-      else expect(args).not.toContain('model="solver-model"');
-      return f.codex(args, output);
-    },
-  });
-  expect(exitCode, stderr).toBe(0);
-});
+test.each([
+  [[], "gpt-6-sol", "gpt-6-sol", "gpt-6-sol"],
+  [["--model=shared", "--reviewer-model=review"], "shared", "review", "shared"],
+  [
+    ["--solver-model=solve", "--reviewer-model=review", "--judge-model=score"],
+    "solve",
+    "review",
+    "score",
+  ],
+] as const)(
+  "multi-pass selects the expected model for each role with %j",
+  async (flags, solver, reviewer, judge) => {
+    const f = await fixture({ automaticModel: true });
+    const expected = {
+      solver,
+      completeness: reviewer,
+      behavior: reviewer,
+      maintainability: reviewer,
+      judge,
+    };
+    const { exitCode, stderr } = await f.cli([finding, ...flags], {
+      async runCodex(args, output) {
+        const { patchRole, onAutomaticPatchModel } = output!.appServer!;
+        expect(args).toContain(`model="${expected[patchRole!]}"`);
+        expect(onAutomaticPatchModel).toBeUndefined();
+        return f.codex(args, output);
+      },
+    });
+    expect(exitCode, stderr).toBe(0);
+    expect(f.turns).toHaveLength(5);
+  },
+);
 
 test("one local finding reviews three HEAD candidates without scanning the working tree", async () => {
   const f = await fixture();
@@ -1362,7 +1380,7 @@ function runPatch(f: Awaited<ReturnType<typeof fixture>>, publish: boolean) {
   return f.cli([finding, "--create-pr"], {
     async runRepositoryCommand(cmd, args, cwd, options) {
       if (cmd === "gh")
-        return args[1] === "list" ? "" : "https://example.test/review/1";
+        return args[1] === "list" ? "[]" : "https://example.test/review/1";
       return runRepositoryCommand(cmd, args, cwd, options);
     },
   });
@@ -1540,7 +1558,7 @@ test("multi-pass preserves a leading U+FEFF in the first new path", async () => 
 
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
-  const outside = await fixtures.temporaryDirectory();
+  const outside = await temporaryDirectory();
   const ignore = join(repository, ".gitignore");
   await writeFile(ignore, "generated\n");
   git(repository, "add", ".gitignore");
@@ -1690,7 +1708,7 @@ test.each(["commit", "before push"] as const)(
       if (cmd !== "git") {
         if (stage === "before push" && args[1] === "list")
           f.signals.emit("SIGINT");
-        return args[1] === "list" ? "" : "https://example.test/review/1";
+        return args[1] === "list" ? "[]" : "https://example.test/review/1";
       }
       if (args[0] === "push") pushes++;
       const result = await runRepositoryCommand(cmd, args, cwd, options);
@@ -1795,7 +1813,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
         },
         async runRepositoryCommand(cmd, args, cwd, opts) {
           if (cmd === "git") return runRepositoryCommand(cmd, args, cwd, opts);
-          if (args[1] === "list") return "";
+          if (args[1] === "list") return "[]";
           draft = args.join("\n");
           return "https://example.test/review/1";
         },

@@ -1,6 +1,5 @@
-import { main } from "../src/cli.js";
 import { dependencies as cliDependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { copyCompletedScan } from "./plugin-root.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { resolving } from "./support/promises.js";
@@ -165,31 +164,28 @@ describe("read-only publication preflight", () => {
           return client;
         },
       });
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        [
-          "publish",
-          "check",
-          "scan",
-          "--to",
-          "linear",
-          "--linear-team",
-          OPTIONS.teamId,
-          "--linear-project",
-          OPTIONS.projectId,
-          "--linear-api-key",
-          key,
-          "--linear-assignee",
-          assignee,
-          "--json",
-        ],
-        deps,
-      ),
-      stderr.text(),
-    ).toBe(0);
-    const result = JSON.parse(stdout.text());
-    expect(stderr.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      [
+        "publish",
+        "check",
+        "scan",
+        "--to",
+        "linear",
+        "--linear-team",
+        OPTIONS.teamId,
+        "--linear-project",
+        OPTIONS.projectId,
+        "--linear-api-key",
+        key,
+        "--linear-assignee",
+        assignee,
+        "--json",
+      ],
+      deps,
+    );
+    const result = JSON.parse(stdout);
+    expect(stderr).toBe("");
     expect(result.destination).toEqual({
       type: "linear",
       teamId: OPTIONS.teamId,

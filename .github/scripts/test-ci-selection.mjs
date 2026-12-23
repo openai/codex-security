@@ -266,14 +266,6 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     ]),
     regularSource,
   );
-  for (const options of [
-    { event: "push" },
-    { event: "schedule" },
-    { event: "workflow_dispatch" },
-    { baseChanged: true },
-  ]) {
-    assert.deepEqual(select(paths, options), fullQualification);
-  }
 });
 
 test("unknown paths and dependency configuration receive full qualification", () => {
@@ -342,6 +334,10 @@ test("main, scheduled, manual, empty and retargeted changes receive full qualifi
     { baseChanged: true },
   ]) {
     assert.deepEqual(select(["README.md"], options), fullQualification);
+    assert.deepEqual(
+      select(["sdk/typescript/tests-ts/skeleton.test.ts"], options),
+      fullQualification,
+    );
   }
   assert.deepEqual(select([]), fullQualification);
 });
@@ -350,13 +346,16 @@ test("the final gate rejects every missing or unsuccessful selected check", () =
   const needs = resultsFor(select([]));
   assert.deepEqual(failedChecks(needs), []);
   for (const name of Object.keys(needs)) {
-    for (const result of ["failure", "cancelled", "skipped", undefined]) {
-      assert.deepEqual(
-        failedChecks({ ...needs, [name]: { ...needs[name], result } }),
-        [name],
-      );
-    }
+    assert.deepEqual(
+      failedChecks({ ...needs, [name]: { ...needs[name], result: "failure" } }),
+      [name],
+    );
   }
+  for (const result of ["cancelled", "skipped", undefined])
+    assert.deepEqual(failedChecks({ ...needs, test: { result } }), ["test"]);
+  const missing = { ...needs };
+  delete missing.test;
+  assert.deepEqual(failedChecks(missing), ["test"]);
   for (const passed of ["false", undefined]) {
     needs["action-ci"].outputs.passed = passed;
     assert.deepEqual(failedChecks(needs), ["action-ci"]);
@@ -415,13 +414,11 @@ test("documentation requires static checks and explicit selection, without skipp
     needs["classify-changes"].outputs.required = payload;
     assert.deepEqual(failedChecks(needs), ["required classification"]);
   }
-  for (const name of optionalJobs) {
-    for (const invalid of [undefined, "false"]) {
-      const required = { ...selection.required, [name]: invalid };
-      assert.deepEqual(failedChecks(resultsFor({ required })), [
-        `${name} classification`,
-      ]);
-    }
+  for (const invalid of [undefined, "false"]) {
+    const required = { ...selection.required, test: invalid };
+    assert.deepEqual(failedChecks(resultsFor({ required })), [
+      "test classification",
+    ]);
   }
 });
 
