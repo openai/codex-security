@@ -180,12 +180,17 @@ test("read-only progress polls tolerate missing file receipts and phase history"
   const read = () => native(state, "get-scan-progress", { scanId });
   const before = read();
   const db = openDatabase();
-  db.exec(
-    "DROP TABLE standard_reviewed_files; DELETE FROM schema_migrations WHERE version = 78",
-  );
-  assert.deepEqual(read(), before);
+  db.prepare(
+    "INSERT INTO standard_reviewed_files(scan_id, relative_path, content_sha256, closed_at) VALUES(?,?,?,?)",
+  ).run(scanId, "file.ts", "a".repeat(64), before.scan.progress.updatedAt);
+  const withReceipt = read();
+  assert.equal(withReceipt.scan.progress.coverage.filesReviewed, 1);
   db.exec(
     "ALTER TABLE scan_progress DROP COLUMN last_observed_phase_json; DELETE FROM schema_migrations WHERE version = 93",
+  );
+  assert.deepEqual(read(), withReceipt);
+  db.exec(
+    "DROP TABLE standard_reviewed_files; DELETE FROM schema_migrations WHERE version = 78",
   );
   assert.deepEqual(read(), before);
   assert.equal(

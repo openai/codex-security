@@ -48,11 +48,20 @@ function current(database: DatabaseSync, id: string) {
   return row;
 }
 
-const progressSnapshot = (
-  fileCount: string,
-  observedPhase: string,
-) => `SELECT p.scan_id, p.scope_file_count, p.updated_at AS progress_updated_at,
-       coalesce(run.updated_at, '') AS review_updated_at,
+export function scanProgressResult(database: DatabaseSync, scanId: string) {
+  // Read-only polling cannot migrate a database owned by an older host.
+  const fileCount = tableColumns(database, "standard_reviewed_files").size
+    ? reviewedFileCount
+    : "0";
+  const observedPhase = tableColumns(database, "scan_progress").has(
+    "last_observed_phase_json",
+  )
+    ? "p.last_observed_phase_json"
+    : "NULL";
+  const row = database
+    .prepare(
+      `
+SELECT coalesce(run.updated_at, '') AS review_updated_at,
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),
@@ -93,21 +102,9 @@ const progressSnapshot = (
        ) AS progress_json
 FROM scans JOIN scan_progress AS p ON p.scan_id = scans.id
 LEFT JOIN deep_scan_runs AS run ON scans.mode = 'deep' AND run.scan_id = scans.id
-WHERE scans.id = ?`;
-
-export function scanProgressResult(database: DatabaseSync, scanId: string) {
-  // Read-only polling cannot migrate a database owned by an older host.
-  const receipts = tableColumns(database, "standard_reviewed_files");
-  const select = database.prepare(
-    progressSnapshot(
-      receipts.size ? reviewedFileCount : "0",
-      tableColumns(database, "scan_progress").has("last_observed_phase_json")
-        ? "p.last_observed_phase_json"
-        : "NULL",
-    ),
-  );
-  select.setReadBigInts(true);
-  const row = select.get(scanId);
+WHERE scans.id = ?`,
+    )
+    .get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
   return {
     reviewUpdatedAt: String(row.review_updated_at),
