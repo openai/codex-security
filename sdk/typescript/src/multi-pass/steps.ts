@@ -20,7 +20,7 @@ import {
   requireCleanSubmodules,
 } from "../targets.js";
 import { VERSION } from "../version.js";
-import { ratingSchema, type Backend, type RunState } from "./contracts.js";
+import type { Backend, RunState } from "./contracts.js";
 import { PendingPatchTurn, runController } from "./controller.js";
 import {
   standaloneRemediationText,
@@ -47,7 +47,6 @@ const inputSchema = HostedRemediationInputSchema.omit({
   operation: z.literal("patch"),
   mode: z.literal("multi-pass"),
   candidates: z.int().positive().optional(),
-  minScore: ratingSchema.shape.score.optional(),
   maxRounds: z.int().positive().default(flow.maxRounds),
 });
 const submission = z.strictObject({
@@ -205,7 +204,6 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
         checkpoint: run,
         fingerprint: run.fingerprint,
         candidates,
-        minScore: input.minScore,
         maxRounds,
         signal: source.signal,
       },
@@ -348,9 +346,7 @@ export async function runPatchStep(
         evidence,
         trees: run.trees,
         ...(completed.status === "failed" && {
-          reason:
-            completed.rating?.feedback ??
-            evidence.at(-1)?.aggregator_justification,
+          reason: evidence.at(-1)?.aggregator_justification,
         }),
         executions: run.executions,
         revision: input.revision,

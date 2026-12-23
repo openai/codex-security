@@ -776,15 +776,6 @@ const MULTI_PASS_OPTIONS = commandOptions({
   allowNoPatch: optInFlag(
     "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
   ),
-  minScore: z
-    .number()
-    .min(0)
-    .max(10)
-    .optional()
-    .meta({ default: 0 })
-    .describe(
-      "Minimum final score to apply a patch (0–10, default 0). Use 7 to require a fix the judge considers plausible.",
-    ),
   maxRounds: positiveInteger
     .optional()
     .meta({ default: 3 })
@@ -1481,7 +1472,7 @@ function findingProgress(
   function finishRepair(result: MultiPassPatchResult, files: number): void {
     const outcome =
       result.status === "accepted"
-        ? `${paint("ACCEPTED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
+        ? `${paint("APPLIED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
         : result.status === "already_fixed"
           ? paint("ALREADY FIXED", 32)
           : `${paint("NO PATCH", 33)} · ${formatItemCount(result.rounds, "round")}`;
@@ -8686,7 +8677,7 @@ export async function main(
               );
           } else {
             const key = MULTI_PASS_OPTIONS.keyof().options.find(
-              (key) => options[key] !== undefined && options[key] !== false,
+              (key) => options[key],
             );
             if (key)
               throw new CodexSecurityError(
@@ -9680,7 +9671,6 @@ export async function main(
         (command === "publish" ||
           commandPath === "import sonar" ||
           positiveOption === "--scan" ||
-          positiveOption === "--min-score" ||
           EXECUTION_FLAGS.has(positiveOption))
       ) {
         if (negated && !isBoolean)
@@ -9692,9 +9682,6 @@ export async function main(
               : isBoolean
                 ? String(!negated)
                 : argv[index + 1];
-          // Incur otherwise converts an empty numeric option to zero.
-          if (positiveOption === "--min-score" && supplied?.trim() === "")
-            return "Missing value for flag: --min-score";
           const previous = scalarValues.get(positiveOption);
           if (previous !== undefined && previous !== supplied)
             return `Conflicting values for ${positiveOption}.`;
@@ -13021,8 +13008,6 @@ async function runMultiPassPatches(
 
   const { applyMultiPassWinner, runMultiPassWorker, withFinalPatch } =
     await import("./multi-pass/patch.js");
-  const { flow } = await import("./multi-pass/prompts.js");
-  const minScore = options.minScore ?? 0;
   const { digest, runTurn, verifyFinal } = await prepareMultiPassRuntime(
     options,
     repository,
@@ -13087,7 +13072,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, { body: string; reviewNote?: string }>();
+  const descriptions = new Map<number, { body: string; reviewNote: string }>();
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13126,7 +13111,6 @@ async function runMultiPassPatches(
           submodules,
           candidates,
           allowNoPatch: options.allowNoPatch,
-          minScore,
           maxRounds,
           snapshotObjects: snapshots.directory,
           autocrlf,
@@ -13185,11 +13169,9 @@ async function runMultiPassPatches(
     }
     if (result.status === "failed") {
       rejected++;
-      const { rating, ...failure } = result;
-      const reason = rating
-        ? `The best patch scored ${rating.score}/10, below the minimum of ${minScore}/10. ${rating.feedback}`
-        : "No candidate qualified after multi-pass review.";
-      patches.push({ ...id, ...failure, ...rating, reason, files: [] });
+      const reason =
+        "No patch was proposed and the judge could not confirm an existing fix.";
+      patches.push({ ...id, ...result, reason, files: [] });
       progress.note(reason);
       continue;
     }
@@ -13212,17 +13194,11 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    const reviewNote =
-      rating.score < flow.acceptThreshold
-        ? `This patch received ${rating.score}/10 in its final review. ${rating.feedback}`
-        : undefined;
-    const body = [
-      `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
-      candidate.output.pr_desc_md,
-    ];
-    if (reviewNote) progress.note(reviewNote);
-    else body.push(`Final score ${rating.score}/10.`);
-    descriptions.set(i, { body: body.join("\n\n"), reviewNote });
+    progress.note(rating.feedback);
+    descriptions.set(i, {
+      body: candidate.output.pr_desc_md,
+      reviewNote: `This patch received ${rating.score}/10 in its final review. ${rating.feedback}`,
+    });
     patches.push({
       ...id,
       status: result.status,
@@ -13354,9 +13330,7 @@ async function runMultiPassPatches(
       local,
       patchRisk,
       [...descriptions.values()]
-        .map(({ body, reviewNote }) =>
-          reviewNote ? `${body}\n\n${reviewNote}` : body,
-        )
+        .map(({ body, reviewNote }) => `${body}\n\n${reviewNote}`)
         .join("\n\n---\n\n"),
       signal,
     );
@@ -13365,7 +13339,7 @@ async function runMultiPassPatches(
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",
-      `No patch qualified for ${rejected} of ${findings.length} findings.`,
+      `No patch was available for ${rejected} of ${findings.length} findings.`,
     );
 }
 

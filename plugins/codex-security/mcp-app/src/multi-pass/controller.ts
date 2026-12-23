@@ -53,7 +53,6 @@ interface RunInput {
   fingerprint: string;
   candidates?: number;
   allowNoPatch?: boolean;
-  minScore?: number;
   maxRounds: number;
   signal: AbortSignal;
 }
@@ -173,6 +172,17 @@ function terminal(action: Action | undefined) {
   return action === "reassess" || action === "select";
 }
 
+// A parallel round can have ratings even when the judge selected no patch.
+function bestProposal(record: Round) {
+  return record.attempts.reduce((a, b) => {
+    if (!a.rating) return b;
+    if (!b.rating) return a;
+    if (a.rating.score !== b.rating.score)
+      return a.rating.score > b.rating.score ? a : b;
+    return a.candidate!.patch_id! < b.candidate!.patch_id! ? a : b;
+  });
+}
+
 function bestResult(rounds: Round[]): MultiPassPatchResult {
   if (rounds[0] && alreadyFixed(rounds[0])) {
     const reports = fixedReports(rounds[0]);
@@ -188,14 +198,7 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
   }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
-    // A parallel round can have ratings even when the judge selected no patch.
-    const proposal = record.attempts.reduce((a, b) => {
-      if (!a.rating) return b;
-      if (!b.rating) return a;
-      if (a.rating.score !== b.rating.score)
-        return a.rating.score > b.rating.score ? a : b;
-      return a.candidate!.patch_id! < b.candidate!.patch_id! ? a : b;
-    });
+    const proposal = bestProposal(record);
     const rating = record.reassessment ?? proposal.rating;
     if (
       !rating ||
@@ -216,16 +219,6 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
     };
   }
   return best;
-}
-
-// Checkpoints use the round threshold so changing --min-score can reuse the reviews.
-function withMinimum(
-  result: MultiPassPatchResult,
-  minScore = 0,
-): MultiPassPatchResult {
-  return result.status === "accepted" && result.rating.score < minScore
-    ? { status: "failed", rounds: result.rounds, rating: result.rating }
-    : result;
 }
 
 function retain(state: RunState, result: MultiPassPatchResult) {
@@ -380,12 +373,11 @@ function verifyCheckpoint(
       throw invalid;
   }
   // Running checkpoints retain the initial winner until reassessment finishes.
-  const best = bestResult(
+  const result = bestResult(
     status === "running"
       ? rounds.map((r) => ({ ...r, reassessment: undefined }))
       : rounds,
   );
-  const result = withMinimum(best, flow.acceptThreshold);
   const accepted = result.status === "accepted" ? result : undefined;
   if (
     (status !== "running" && result.status !== status) ||
@@ -395,7 +387,7 @@ function verifyCheckpoint(
     throw new CodexSecurityError(
       "Accepted output differs from the reviewed candidate.",
     );
-  return status === "running" ? undefined : withMinimum(best, input.minScore);
+  return status === "running" ? undefined : result;
 }
 
 /** One caller holds the checkpoint lock until all workers and writes have drained. */
@@ -459,17 +451,10 @@ export async function runController(
       if (attempt.candidate) generated++;
       for (const role of reviewers) if (attempt.reviews[role]) reviews[role]++;
     }
-    let score =
-      record.reassessment?.score ?? proposalFor(record)?.rating?.score;
-    if (record.aggregator_container_calls) {
-      // A parallel round with no qualifying candidate has no aggregate.
-      if (attempts.length)
-        score ??= record.attempts.reduce(
-          (best, attempt) => Math.max(best, attempt.rating?.score ?? 0),
-          0,
-        );
+    const score =
+      record.reassessment?.score ?? bestProposal(record).rating?.score;
+    if (record.aggregator_container_calls)
       stage ??= record.reassessment ? "reassessed" : "scored";
-    }
     const event: MultiPassProgress = {
       round: record.round,
       maxRounds,
@@ -600,7 +585,7 @@ export async function runController(
     recordDecision(record, await judge(record, history, false));
     actions[record.round - 1] = actionFor(record);
     progress(record);
-    retain(state, withMinimum(bestResult(state.rounds), flow.acceptThreshold));
+    retain(state, bestResult(state.rounds));
     await save();
   }
 
@@ -641,12 +626,11 @@ export async function runController(
       }
     }
     signal.throwIfAborted();
-    const best = bestResult(rounds);
-    const result = withMinimum(best, flow.acceptThreshold);
+    const result = bestResult(rounds);
     retain(state, result);
     state.status = result.status;
     await save();
-    return withMinimum(best, input.minScore);
+    return result;
   } catch (error) {
     if (error instanceof PendingPatchTurn) throw error;
     state.error = errorMessage(error);

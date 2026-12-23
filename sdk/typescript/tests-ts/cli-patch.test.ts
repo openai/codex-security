@@ -212,7 +212,6 @@ describe("scan and patch workflow", () => {
       mode: { enum: ["standard", "multi-pass"], default: "standard" },
       candidates: { type: "integer" },
       allowNoPatch: { type: "boolean", default: false },
-      minScore: { type: "number", minimum: 0, maximum: 10, default: 0 },
       maxRounds: { type: "integer", default: 3 },
     });
     expect((await schema("patch")).candidates).not.toHaveProperty("default");
@@ -222,7 +221,6 @@ describe("scan and patch workflow", () => {
       "--mode",
       "--candidates",
       "--allow-no-patch",
-      "--min-score",
       "--max-rounds",
       "--solver-model",
       "--reviewer-model",
@@ -282,11 +280,6 @@ describe("scan and patch workflow", () => {
       ],
       ["--judge-model score", "--judge-model requires --mode multi-pass"],
       ["--allow-no-patch", "--mode multi-pass"],
-      ["--min-score 0", "--mode multi-pass"],
-      ["--mode multi-pass --min-score -1", "--min-score"],
-      ["--mode multi-pass --min-score 11", "--min-score"],
-      ["--mode multi-pass --min-score=", "--min-score"],
-      ["--mode multi-pass --min-score invalid", "--min-score"],
       ["--mode multi-pass --allow-no-patch", "--candidates"],
       ["--allow-no-patch --resume-pr branch", "--resume-pr"],
       ["--mode standard --max-rounds 2", "--mode multi-pass"],

@@ -27,7 +27,6 @@ async function fixture({
   files?: Record<string, string>;
   candidates?: number;
   maxRounds?: number;
-  minScore?: number;
   finding?: { id: string; context: string };
 } = {}) {
   const root = await temporaryDirectory();
@@ -258,31 +257,20 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("minScore 7 withholds a rejected patch and exports evidence", async () => {
-  const { cli, judge, submit, repository } = await fixture({ minScore: 7 });
-  const { request, decision } = await judge(5);
+test("finalize exports the reviewed patch even at 0/10", async () => {
+  const { cli, judge, submit, repository } = await fixture();
+  const { request, decision } = await judge(0);
   expect(await submit(request, decision)).toMatchObject({ status: "ready" });
   expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
   const outcome = await cli("finalize");
   expect(outcome).toMatchObject({
-    status: "failed",
-    reason: "Reviewed the diff.",
-    rating: { score: 5 },
+    status: "accepted",
+    rating: { score: 0, feedback: "Reviewed the diff." },
   });
-  expect(outcome).not.toHaveProperty("candidate");
-  expect(outcome.evidence[0].attempts[0].rating.score).toBe(5);
+  expect(outcome.evidence[0].selected_patch_id).toBeNull();
+  expect(outcome.candidate.output.patch).toContain("+fix 1");
+  expect(await cli("finalize")).toEqual(outcome);
   expect(git(repository, "status", "--porcelain")).toBe("");
-});
-
-test("finalize returns even a zero-score patch by default", async () => {
-  const { cli, judge, submit } = await fixture();
-  const { request, decision } = await judge(0);
-  await submit(request, decision);
-  const result = await cli("finalize");
-  expect(result.status).toBe("accepted");
-  expect(result.rating.score).toBe(0);
-  expect(result.evidence[0].selected_patch_id).toBeNull();
-  expect(result.candidate.output.patch).toContain("+fix 1");
 });
 
 const node = Bun.which("node")!;

@@ -41,7 +41,6 @@ export interface MultiPassPatchInput {
   onCheckpoint?: (path: string) => void;
   candidates?: number;
   allowNoPatch?: boolean;
-  minScore?: number;
   maxRounds?: number;
   signal: AbortSignal;
 }
@@ -387,7 +386,6 @@ export async function runMultiPassWorker(
         fingerprint,
         candidates,
         allowNoPatch,
-        minScore: input.minScore,
         maxRounds,
         signal,
         onProgress: input.onProgress,

@@ -40,11 +40,10 @@ After judging, add the round's finalized patches, reviews, ratings and selection
 
 ## Return the result
 
-Choose the highest-scoring patch across all rounds, including rejected patches. Use reassessed scores when available. Break ties by earlier round, then lowest patch ID. If no patch was reviewed, explain why and stop.
+Choose the highest-scoring patch across all rounds, even if none qualified. Use reassessed scores when available. Break ties by earlier round, then lowest patch ID. If no patch was reviewed, explain why and stop.
 
-By default (`--min-score 0`), return the best reviewed patch regardless of score. Apply any requested minimum (0–10) only to the final score. The judge considers 7/10 the lowest score for a plausible fix. Use `--min-score 7` if the user asks to withhold patches with substantial defects or uncertainty.
+Replay the diff on a fresh copy of the base. If the Git tree ID differs from the reviewed tree ID, report the mismatch and stop.
 
-- **Below the minimum**, return only the score and the judge's feedback.
-- **At or above the minimum**, replay the diff on a fresh copy of the base. If the Git tree ID differs from the reviewed tree ID, report the mismatch and stop. Return the unapplied diff, PR description, score, evidence and remaining risks. For scores below 7/10, include the judge's explanation in both the response and the PR description.
+Return the unapplied diff, PR description and evidence. Include the score out of 10 in both the response and PR description. Use the [rubric](../../multi-pass/prompt/scoring/latest.txt) and judge’s feedback to explain the score and any remaining risk in one sentence.
 
 Get separate authorization to apply, publish or close a finding.

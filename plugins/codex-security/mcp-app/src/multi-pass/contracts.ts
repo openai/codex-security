@@ -160,7 +160,7 @@ export interface Backend {
 }
 
 export type MultiPassPatchResult =
-  | { status: "failed"; rounds: number; rating?: z.infer<typeof ratingSchema> }
+  | { status: "failed"; rounds: number }
   | { status: "already_fixed"; rounds: 1; report: z.infer<typeof report> }
   | {
       status: "accepted";

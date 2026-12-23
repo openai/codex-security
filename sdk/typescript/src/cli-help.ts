@@ -63,7 +63,6 @@ const FLAGS_BY_VALUE_LABEL = {
   "file.sarif": "leads",
   dir: "dependency-source",
   count: "dependency-workers lead-workers token-limit token-offset",
-  score: "min-score",
   "fail|warn": "on-lead-resolution-failure",
   ref: "diff head base",
   model: "model",

@@ -231,7 +231,7 @@ test("a TTY shows partial review progress before judgment and restores the curso
           expect(partial.match(/✓ \w+ review · 2\/2/gu)).toHaveLength(2);
           expect(partial.match(/· \w+ review · 1\/2/gu)).toHaveLength(1);
           expect(text).toContain("6/6 reviews complete");
-          expect(text).not.toContain("ACCEPTED");
+          expect(text).not.toContain("APPLIED");
           now = 84_000;
           for (const tick of timers.values()) tick();
           expect(io.stderr.text()).toEndWith("[01:24] Judging patch");
@@ -243,13 +243,13 @@ test("a TTY shows partial review progress before judgment and restores the curso
   );
   expect(exitCode, stderr).toBe(0);
   expect(stderr).toContain(
-    "[01:24] ACCEPTED · 9/10 · Round 1 of 1 · 1 file changed",
+    "[01:24] APPLIED · 9/10 · Round 1 of 1 · 1 file changed",
   );
   expect(stderr).not.toMatch(/\u001B\[[\d;]+m/u);
   expect(stderr).toContain("\u001B[?25h");
   expect(timers.size).toBe(0);
 
-  const report = stripVTControlCharacters(stderr).split("ACCEPTED").at(-1)!;
+  const report = stripVTControlCharacters(stderr).split("APPLIED").at(-1)!;
   expect(report).toContain("\n\nSummary\n  Changed value");
   expect(report).not.toContain("pr_description.md");
   expect(report).toContain(
@@ -257,7 +257,7 @@ test("a TTY shows partial review progress before judgment and restores the curso
   );
   const { feedback, justification, summary } = result.patches[0];
   expect(summary).toContain("pr_description.md");
-  expect(report).not.toContain(feedback);
+  expect(report).toContain(feedback);
   expect(report).not.toContain(justification);
   expect((await f.state()).rounds[0]).toMatchObject({
     attempts: expect.arrayContaining([
@@ -269,23 +269,19 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
-test("the default publishes the best reassessed patch withheld by --min-score 7", async () => {
+test("publishes the best reassessed patch even when all final scores fall below 7", async () => {
   const f = await fixture();
   f.script.scores = [8, 5, 4, 5, 6];
   f.remote();
-  const { exitCode, result, stderr } = await f.cli([
-    ...serial,
-    "--create-pr",
-    "--min-score",
-    "7",
-  ]);
-  expect(exitCode, stderr).toBe(1);
-  expect(result).toMatchObject({
-    ok: false,
-    mode: "multi-pass",
-    applied: false,
-    files: [],
-    patches: [{ status: "failed", rounds: 3, score: 6, files: [] }],
+  const { exitCode, result, stderr } = await runPatch(f, true);
+  expect(exitCode, stderr).toBe(0);
+  expect(result.pullRequest.url).toBe("https://example.test/review/1");
+  expect(result.patches[0]).toMatchObject({
+    status: "accepted",
+    rounds: 3,
+    acceptedRound: 2,
+    score: 6,
+    feedback: "Reviewed the diff.",
   });
   expect(f.turns).toHaveLength(17);
   expect(
@@ -293,28 +289,10 @@ test("the default publishes the best reassessed patch withheld by --min-score 7"
       (match) => Number(match[1]),
     ),
   ).toEqual([1, 2, 3, 1, 2]);
-  expect(stderr).toContain("NO PATCH · 3 rounds · 0 files changed");
-  expect(stderr).not.toMatch(/ACCEPTED|\u001B|\r/u);
-  expect(result.patches[0].feedback).toBe("Reviewed the diff.");
-  expect(stderr).toContain("6/10, below the minimum of 7/10");
-  expect(git(f.repository, "ls-remote", "origin")).toBe("");
-  const saved = await f.state();
-  expect(saved.accepted_patch_id).toBeNull();
-  expect(git(f.repository, "status", "--porcelain")).toBe("");
-  const strict = await f.cli([...serial, "--min-score=6.5"]);
-  expect(strict.exitCode).toBe(1);
-  expect(strict.stderr).toContain("below the minimum of 6.5/10");
-
-  const retry = await runPatch(f, true);
-  expect(retry.exitCode, retry.stderr).toBe(0);
-  expect(retry.result.pullRequest.url).toBe("https://example.test/review/1");
-  expect(retry.result.patches[0]).toMatchObject({ acceptedRound: 2, score: 6 });
-  expect(retry.stderr).toContain(
-    "6/10 in its final review. Reviewed the diff.",
-  );
+  expect(stderr).toContain("APPLIED · 6/10 · Round 2 of 3");
+  expect(stderr).toContain(result.patches[0].feedback);
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 2\n");
-  expect(f.turns).toHaveLength(17);
-  expect(await f.state()).toEqual(saved);
+  expect((await f.state()).accepted_round).toBe(2);
 });
 
 test("explicit default round limit resumes at the judge after a missing candidate inspection", async () => {
@@ -760,18 +738,16 @@ test.each(["already_fixed", "review", "application"] as const)(
   },
 );
 
-test("an existing fix cannot hide another finding's rejection", async () => {
+test("a finding with no proposed patch still needs a confirmed existing fix", async () => {
   const f = await fixture();
-  f.script.scores = [6];
   const { exitCode, result } = await f.cli(
-    [...checkExisting, "Other path", "--max-rounds", "1", "--min-score=7"],
+    [...checkExisting, "Other path", "--max-rounds", "1"],
     {
       async runCodex(args, output) {
-        if (
-          output!.appServer!.patchSchema!["title"] === "SolverReport" &&
-          output!.appServer!.prompt.includes(finding)
-        )
+        if (output!.appServer!.patchSchema!["title"] === "SolverReport")
           return reportFixed(output!);
+        f.script.confirmExistingFix =
+          output!.appServer!.prompt.includes(finding);
         return f.codex(args, output);
       },
     },
@@ -909,13 +885,13 @@ test("a disjoint patch can invalidate an earlier fix via a shared guard", async 
   expect(result.applied).toBe(true);
 });
 
-test("a saved batch publishes only its accepted winner and reports the rejection and existing fix", async () => {
+test("a saved batch publishes the reviewed patch and reports unconfirmed and confirmed fixes", async () => {
   const f = await fixture();
   const root = f.repository;
   f.remote();
   await writeFile(join(root, "unrelated.ts"), "staged separately\n");
   git(root, "add", "unrelated.ts");
-  f.script.scores = [6, 5];
+  f.script.scores = [6];
   const url = "https://example.test/review/1";
   const drafts: (readonly string[])[] = [];
   const publish: TestDependencies["runRepositoryCommand"] = async (
@@ -937,8 +913,6 @@ test("a saved batch publishes only its accepted winner and reports the rejection
       "--scan",
       "example",
       "--allow-no-patch",
-      "--min-score",
-      "6",
       "--candidates",
       "1",
       "--max-rounds",
@@ -951,9 +925,12 @@ test("a saved batch publishes only its accepted winner and reports the rejection
       async runCodex(args, output) {
         if (
           output!.appServer!.patchSchema?.["title"] === "SolverReport" &&
-          output!.appServer!.prompt.includes("Sealed evidence 2")
-        )
+          !output!.appServer!.prompt.includes("Sealed evidence 0")
+        ) {
+          f.script.confirmExistingFix =
+            output!.appServer!.prompt.includes("Sealed evidence 2");
           return reportFixed(output!);
+        }
         if (output!.command === "verify-fix") {
           const session = output!.appServer!;
           expect(existsSync(join(session.directory, "unrelated.ts"))).toBe(
@@ -985,7 +962,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     },
   );
   expect(exitCode, stderr).toBe(1);
-  expect(f.turns).toHaveLength(15);
+  expect(f.turns).toHaveLength(12);
   expect(f.turns[0]).toContain("Sealed evidence 0");
   expect(result).toMatchObject({
     ok: false,
@@ -993,7 +970,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     applied: true,
     patches: [
       { status: "accepted", occurrenceId: "occ_0", score: 6 },
-      { status: "failed", occurrenceId: "occ_1", score: 5 },
+      { status: "failed", occurrenceId: "occ_1" },
       { status: "already_fixed", occurrenceId: "occ_2", files: [] },
     ],
     patchRisk: { report: expect.stringContaining("Human review recommended.") },
@@ -1023,7 +1000,7 @@ test("the earlier winner is applied at its reassessed score", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
   const { result, exitCode, stderr } = await f.cli(
-    [...serial, "--max-rounds", "2", "--min-score=7"],
+    [...serial, "--max-rounds", "2"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
     createCliTest(main, { stderr: true }),
   );
@@ -1036,7 +1013,7 @@ test("the earlier winner is applied at its reassessed score", async () => {
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
   expect(stderr).toContain("8/10   Revise");
   expect(stderr).toMatch(/Round 1\/2.*7\/10.*Selected/u);
-  expect(stderr).toContain("ACCEPTED · 7/10 · Round 1 of 2");
+  expect(stderr).toContain("APPLIED · 7/10 · Round 1 of 2");
   expect(f.turns).toHaveLength(11);
 });
 
@@ -2034,16 +2011,16 @@ test.each([true, false])(
         return reportFixed(output!);
       return f.codex(args, output);
     };
-    const run = () =>
-      f.cli([...parallel, "--allow-no-patch", "--min-score=7"], { runCodex });
+    const run = () => f.cli([...parallel, "--allow-no-patch"], { runCodex });
     const first = await run();
-    expect(first.exitCode, first.stderr).toBe(confirmed ? 0 : 1);
+    expect(first.exitCode, first.stderr).toBe(0);
     expect(first.result.patches[0]).toMatchObject(
       confirmed
         ? { status: "already_fixed", rounds: 1 }
-        : { status: "failed", rounds: 3 },
+        : { status: "accepted", rounds: 3, acceptedRound: 1, score: 6 },
     );
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
+    if (!confirmed) await writeFile(join(f.repository, "value"), "base\n");
     expect((await run()).result).toEqual(first.result);
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
   },
