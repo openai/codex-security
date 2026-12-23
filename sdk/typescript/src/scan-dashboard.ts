@@ -184,7 +184,10 @@ export class ScanDashboard {
     TimedScanActivity,
     { width: number; icon: string | undefined; lines: DashboardActivityLine[] }
   >();
-  readonly #details: (ScanSessionEvent & { recordedAt: number })[] = [];
+  readonly #details: (ScanSessionEvent & {
+    recordedAt: number;
+    row: number;
+  })[] = [];
   #detailsCache: {
     width: number;
     source: "all" | "main" | number;
@@ -710,27 +713,46 @@ export class ScanDashboard {
       typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
     const entry = {
       ...session,
+      row: 0,
       recordedAt: Number.isNaN(recordedAt)
         ? this.#options.clock.now()
         : recordedAt,
     };
     const detailRows = () => this.#activityLines(this.#width()).length;
-    const previousRows =
-      this.#view === "details" && this.#scrollOffset !== 0
-        ? detailRows()
-        : undefined;
-    const index = this.#details.findLastIndex(
-      (event) => event.recordedAt <= entry.recordedAt,
-    );
-    this.#details.splice(index + 1, 0, entry);
-    if (index + 1 < (this.#detailsCache?.count ?? 0)) {
-      this.#detailsCache = null;
+    const offset = this.#scrollOffset;
+    const previousRows = this.#view === "details" && offset ? detailRows() : 0;
+    let firstRow = 0;
+    if (previousRows) {
+      const { footer, details } = this.#usageLayout();
+      firstRow = Math.max(
+        0,
+        previousRows +
+          details.length -
+          this.#activityRows(footer.length) -
+          offset,
+      );
     }
-    if (previousRows !== undefined) {
+    const index =
+      this.#details.findLastIndex(
+        (event) => event.recordedAt <= entry.recordedAt,
+      ) + 1;
+    const anchor =
+      firstRow < previousRows && index < this.#details.length
+        ? this.#details.findLast((detail) => detail.row <= firstRow)
+        : undefined;
+    const oldStart = anchor?.row ?? 0;
+    this.#details.splice(index, 0, entry);
+    if (index < (this.#detailsCache?.count ?? 0)) this.#detailsCache = null;
+    // Usage readings follow every event. If they fill the viewport, its
+    // distance from the end is already correct.
+    if (firstRow < previousRows) {
       const change = detailRows() - previousRows;
-      // Formatting an event can switch the view or return it to live.
-      if (this.#view === "details" && this.#scrollOffset !== 0)
-        this.#scrollOffset += Math.max(0, change);
+      // Reformatting updates the same event's row, even across wrapped lines.
+      // A view or scroll change made during formatting takes precedence.
+      if (this.#view === "details" && this.#scrollOffset === offset) {
+        const moved = (anchor?.row ?? 0) - oldStart;
+        this.#scrollOffset = Math.max(0, offset + change - moved);
+      }
     }
     if (this.#view === "details") this.#scheduleRefresh();
   }
@@ -1198,8 +1220,9 @@ export class ScanDashboard {
         };
       }
       while (cache.count < this.#details.length) {
-        const { threadId, worker, event, recordedAt } =
-          this.#details[cache.count++]!;
+        const detail = this.#details[cache.count++]!;
+        detail.row = cache.lines.length;
+        const { threadId, worker, event, recordedAt } = detail;
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }

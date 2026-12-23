@@ -10,11 +10,8 @@ import {
 import { MAX_GRAPH_RESPONSE_BYTES } from "../src/dependency-trace/graph.ts";
 import type { TraceEvidence } from "../src/dependency-trace/types.ts";
 import { importSource } from "./import-module.ts";
-import {
-  trace,
-  traceDirectories,
-  writeSources,
-} from "./support/dependency-trace.ts";
+import { trace, writeSources } from "./support/dependency-trace.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const traceTool = "trace-code";
 const query = "query-graph";
@@ -28,7 +25,7 @@ type Session = Awaited<ReturnType<typeof open>>;
 type Trace = ReturnType<typeof traceResponse>;
 
 async function fixture(t: TestContext, files: Record<string, string> = {}) {
-  const checkout = await traceDirectories(t).create("trace-checkout-");
+  const checkout = await testDirectories(t).create("trace-checkout-");
   await writeSources(checkout, files);
   const session = async (
     catalog: boolean,
@@ -90,13 +87,12 @@ test(
       await writeSources(checkout, {
         [path]: "import image_lib\nsave(data)\n",
       });
-    const full = { fullTraceReply: true };
     for (const path of ["../outside", ".", checkout, "D:/outside"])
       await assert.rejects(
         session(false, { excludedSourcePaths: [path] }),
         /safe scan-relative POSIX path/u,
       );
-    const normal = await session(false, full);
+    const normal = await session(false);
     assert.deepEqual(hits(await run(normal, saveRequest)), files.sort());
     const exact = (s: Session, path: string) =>
       run(s, {
@@ -106,7 +102,6 @@ test(
         paths: undefined,
       });
     const production = await session(false, {
-      ...full,
       productionDiscovery: true,
     });
     const initial = await run(production, saveRequest);
@@ -126,7 +121,6 @@ test(
     );
 
     const scoped = await session(false, {
-      ...full,
       excludedSourcePaths: ["examples"],
     });
     assert.deepEqual(hits(await exact(scoped, "examples/demo.py")), [
@@ -166,7 +160,7 @@ test(
       }
       await writeFile(join(checkout, path), calls.join("\n") + "\n");
     }
-    const host = await session(true, { fullTraceReply: true });
+    const host = await session(true);
     const raw = await run(host, saveRequest);
     assert.equal(raw.coverage.complete, true);
     assert.deepEqual(raw.coverage.source_batches, {
@@ -190,26 +184,25 @@ test(
     assert.deepEqual(raw.ruleExecutions![0].config, {
       rules: saveRequest.rules,
     });
-    const model = boundTraceResponse(raw);
+    const traceToolDefinition = host.tools.find(
+      (tool) => tool.name === traceTool,
+    );
+    const model = traceToolDefinition!.bound!(raw);
     assert(!JSON.stringify(model).includes('"patterns"'));
-    const standalone = await session(true);
-    assert.equal((await standalone.call(query, {})).code_paths_found, 0);
-    for (const reply of [model, await run(standalone, saveRequest)]) {
-      assert.equal(reply.coverage.complete, true);
-      assert(reply.trace.length < 180);
-      assert(Buffer.byteLength(JSON.stringify(reply)) <= 32 * 1024);
-    }
-    for (const instance of [host, standalone]) {
-      const graph = await instance.call(query, {});
-      assert.equal(graph.code_paths_found, 180);
-      assert.equal(graph.service_resolution.pending, 0);
-      assert(Array.isArray(graph.ruleExecutions));
-      assert.deepEqual(
-        graph.ruleExecutions[0].ruleIds,
-        saveRequest.rules.map((rule) => rule.id),
-      );
-      assert.equal(graph.ruleExecutions[0].config, undefined);
-    }
+    assert.equal(model.coverage.complete, true);
+    assert(model.trace.length < 180);
+    assert(Buffer.byteLength(JSON.stringify(model)) <= 32 * 1024);
+    const other = await session(true);
+    assert.equal((await other.call(query, {})).code_paths_found, 0);
+    const graph = await host.call(query, {});
+    assert.equal(graph.code_paths_found, 180);
+    assert.equal(graph.service_resolution.pending, 0);
+    assert(Array.isArray(graph.ruleExecutions));
+    assert.deepEqual(
+      graph.ruleExecutions[0].ruleIds,
+      saveRequest.rules.map((rule) => rule.id),
+    );
+    assert.equal(graph.ruleExecutions[0].config, undefined);
   },
 );
 
@@ -281,9 +274,12 @@ test("dependency graph sessions preserve source evidence with no service catalog
   const session = await create(false);
   assert.deepEqual(session.tools.map((tool) => tool.name).sort(), [
     query,
-    resolve,
     traceTool,
   ]);
+  assert.equal(
+    typeof session.tools.find((tool) => tool.name === traceTool)?.bound,
+    "function",
+  );
   const emptyQueue = {
     catalog_configured: false,
     pending: 0,
@@ -357,8 +353,15 @@ test("dependency graph sessions preserve source evidence with no service catalog
     complete: true,
     service_resolution: emptyQueue,
   });
+  const noCatalog = await session.call(resolve, {
+    paths: ["src/main.js"],
+    project: "src",
+  });
+  assert.deepEqual(noCatalog.service_resolution, emptyQueue);
   for (const arguments_ of [
     { project: "../outside" },
+    { project: "." },
+    { paths: ["../outside"], project: "src" },
     {
       paths: ["src/main.js"],
       observations: [{ service: "reader", source: "catalog:reader" }],
@@ -395,7 +398,7 @@ test("dependency graph sessions preserve source evidence with no service catalog
   ]) {
     await assert.rejects(run(session, args));
   }
-  const outside = await traceDirectories(t).create("dependency-trace-outside-");
+  const outside = await testDirectories(t).create("dependency-trace-outside-");
   await writeFile(join(outside, "manifest.txt"), "example\n");
   await symlink(outside, join(checkout, "linked"), "junction");
   const denied = await run(session, {
@@ -434,6 +437,67 @@ test("only the host may ingest sampled stacks and their queries stay within its 
   );
 });
 
+test("reopening a journal restores pending file lookups with their project", async (t) => {
+  const { session: create } = await fixture(t);
+  const project = " app";
+  const path = project + "/package.json";
+  const answers = [
+    { path, services: [] },
+    { path, project: "other", services: [], complete: true },
+  ];
+  const session = await create(true);
+  const request = { paths: [path], project };
+  await session.call(resolve, request);
+  for (const answer of answers) {
+    const result = session.recordCatalogResolution(answer);
+    assert.deepEqual(result.service_resolution.paths, [path]);
+  }
+
+  const entries = [request, ...answers.map((answer) => ({ answer }))];
+  const reopened = await create(true, {
+    journal(apply, next) {
+      for (const entry of entries.splice(0)) apply(entry);
+      if (next) return apply(next);
+    },
+  });
+  const lookup = await reopened.call(query, { node: path });
+  assert.equal(lookup.service_lookup, "pending");
+  const matched = reopened.recordCatalogResolution({
+    path,
+    project,
+    services: [],
+  });
+  assert.deepEqual(matched.service_resolution.paths, []);
+  assert.equal(matched.service_resolution.checked, 1);
+});
+
+test("invalid answers cannot create service questions during ingestion or replay", async (t) => {
+  const { session: create } = await fixture(t);
+  const answer = {
+    path: "src/main.js",
+    directory: "src",
+    services: [{ name: "worker" }],
+  };
+  const invalid = { path: "src/main.js", status: "unresolved", services: [] };
+  const entries = [{ answer }, { answer: invalid }];
+  const session = await create(true, {
+    journal(apply, next) {
+      const entry = next ?? entries.shift();
+      if (entry) return apply(entry);
+    },
+  });
+  await assert.rejects(session.call(query, {}), /directory/u);
+  await assert.rejects(session.call(query, {}), /Invalid catalog answer/u);
+  assert.throws(() => session.recordCatalogResolution(answer), /directory/u);
+  assert.throws(
+    () => session.recordCatalogResolution(invalid),
+    /Invalid catalog answer/u,
+  );
+  const summary = await session.call(query, {});
+  assert.equal(summary.service_resolution.revision, 0);
+  assert.equal(summary.services_found, 0);
+});
+
 test("only host catalog results settle requested service lookups", async (t) => {
   const { session: create, checkout } = await fixture(t, {
     "package.json": '{"description":"example"}',
@@ -446,10 +510,20 @@ test("only host catalog results settle requested service lookups", async (t) => 
     { source: "package.json", text: "example", lines: [] },
   ]);
   assert.equal(raw.service_resolution.pending, 0);
-  await session.call(resolve, { paths: ["package.json"] });
-  assert.equal(
-    (await session.call(query, { node: "package.json" })).service_lookup,
-    "pending",
+  await writeFile(
+    join(checkout, "package.json"),
+    '{"dependencies":{"example":"1.0.0"}}',
+  );
+  await session.call(traceTool, {
+    ...search,
+    files: ["package.json"],
+    max_hops: 0,
+  });
+  const traced = await session.call(query, { node: "package.json" });
+  assert.equal(traced.service_lookup, "pending");
+  assert.deepEqual(
+    (traced.evidence as { relation: string }[]).map((row) => row.relation),
+    ["depends_on"],
   );
   await mkdir(join(checkout, "discovery"));
   await writeFile(
@@ -465,17 +539,16 @@ test("only host catalog results settle requested service lookups", async (t) => 
   assert.equal(source.service_resolution.pending, 1);
   assert.deepEqual(source.service_resolution.paths, ["package.json"]);
   assert.equal((source.trace as Trace["trace"])[0]?.relation, "depends_on");
-  const reason = "No catalog record for this manifest.";
   session.recordCatalogResolution({
     path: "package.json",
-    status: "unresolved",
-    reason,
+    services: [],
+    complete: false,
   });
   const unresolved = await session.call(query, { node: "package.json" });
   assert.equal(unresolved.service_lookup, "unresolved");
-  assert.deepEqual(unresolved.evidence, []);
+  assert.deepEqual(unresolved.evidence, traced.evidence);
   assert.deepEqual(unresolved.service_lookup_detail, {
-    reason,
+    reason: "Catalog coverage is incomplete.",
     source: "configured service catalog",
   });
   const args = {
@@ -497,17 +570,10 @@ test("only host catalog results settle requested service lookups", async (t) => 
     services: [],
     source: "catalog:lookup/empty",
   };
-  // A file-only miss cannot settle a pending question about a specific project.
-  const pending = session.recordCatalogResolution(lookup);
-  assert.deepEqual(
-    pending.service_resolution.paths,
-    queued.service_resolution.paths,
-  );
   const row = { receiptId: "catalog-page", textBlock: 0, record: ["rows", 0] };
   const main = {
     path: "src/main.js",
     project: ".",
-    directory: "src",
     services: [
       {
         name: "portal",
@@ -523,7 +589,11 @@ test("only host catalog results settle requested service lookups", async (t) => 
     ],
   };
   const empty = { ...lookup, project: "." };
-  session.recordCatalogResolution({ ...main, complete: false });
+  session.recordCatalogResolution({
+    ...main,
+    path: "src/./main.js",
+    complete: false,
+  });
   session.recordCatalogResolution({ ...empty, complete: false });
   const missing = await session.call(query, { node: empty.path });
   assert.equal(missing.service_lookup, "unresolved");
@@ -542,6 +612,9 @@ test("only host catalog results settle requested service lookups", async (t) => 
       ["uses", "catalog:service/preview", undefined],
     ],
   );
+  // A file-only miss cannot settle a pending question about a specific project.
+  const pending = session.recordCatalogResolution(lookup);
+  assert.deepEqual(pending.service_resolution.paths, [lookup.path]);
   session.recordCatalogResolution({ ...main, complete: true });
   const resolved = session.recordCatalogResolution(empty);
   assert.equal(resolved.services_found, 2);

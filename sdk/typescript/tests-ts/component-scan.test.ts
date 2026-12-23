@@ -66,7 +66,7 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import {
   buildNodeModule,
@@ -76,8 +76,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("component-scan-");
+const temporaryDirectory = useTestDirectory(afterEach, "component-scan-");
 const components: ComponentPlan["components"] = [
   { name: "API", paths: ["apps/api"] },
   { name: "Web", paths: ["apps/web"] },
@@ -85,8 +84,6 @@ const components: ComponentPlan["components"] = [
 ];
 const noMatches: ScanComparisonResult = { matches: [], uncertain: [] };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
-
-afterEach(cleanup);
 
 const repositoryFiles = [
   "package.json",
@@ -1105,11 +1102,20 @@ test.each([
             filesCompleted: 2,
             filesTotal: 2,
           });
-          if (presentation !== "unpriced") options.onCost?.(progressCost);
-          options.onUsage?.({
+          const cost = presentation === "unpriced" ? null : progressCost;
+          const usage = {
             ...measurement.usage,
             cache_write_input_tokens_reported: true,
+          };
+          options.onMeasurement?.({
+            ...measurement,
+            coverage: "complete",
+            missingThreadCount: 0,
+            cost,
+            usage,
           });
+          options.onUsage?.(usage);
+          if (cost) options.onCost?.(cost);
           options.onUsageObservation?.({
             tokensUpdatedAt: "2026-01-01T07:08:09Z",
             accountRateLimits: [],
@@ -1126,7 +1132,9 @@ test.each([
     expect(stderr.includes("\u001b[?1049h")).toBe(presentation === "dashboard");
     const priced = costFlags.length > 0 && presentation !== "unpriced";
     expect(stderr.includes("$0.00123")).toBe(priced);
-    if (!priced) expect(stderr).not.toMatch(/\bCOST\b|\bCost:/u);
+    if (presentation === "unpriced")
+      expect(stderr).toContain("apps/api | Cost: unavailable");
+    if (!costFlags.length) expect(stderr).not.toMatch(/\bCOST\b|\bCost:/u);
     if (presentation === "dashboard") {
       expect(stderr).toContain("3 done, 2 active");
       expect(stderr).toContain("validating findings");

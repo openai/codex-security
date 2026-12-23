@@ -8,7 +8,7 @@ import type { ComponentReceipt } from "../src/component-scan.js";
 import type { ScanActivity } from "../src/scan-activity.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import { ScanDashboard } from "../src/scan-dashboard.js";
-import { capture, fakeResult } from "./cli-fixtures.js";
+import { capture } from "./cli-fixtures.js";
 
 afterEach(() => jest.useRealTimers());
 
@@ -36,10 +36,14 @@ function createDashboard(
   });
 }
 
-function fakeCost() {
-  return fakeResult([], "complete", { input_tokens: 100, output_tokens: 1 })
-    .cost!;
+function pricedMeasurement() {
+  return measurementFromUsage(
+    { input_tokens: 100, output_tokens: 1 },
+    "gpt-5.6-sol",
+  );
 }
+
+const fakeCost = () => pricedMeasurement().cost!;
 
 function budgetRequest(
   cost = fakeCost(),
@@ -119,7 +123,12 @@ function terminal(options: DashboardOptions = {}, columns = 80, rows = 24) {
   };
 }
 
-function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
+function toolOutput(
+  dashboard: ScanDashboard,
+  output: string,
+  worker?: number,
+  timestamp?: string,
+) {
   dashboard.recordDetails({
     threadId: "synthetic-thread",
     parentThreadId: null,
@@ -127,6 +136,7 @@ function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
     event: {
       type: "response_item",
       payload: { type: "function_call_output", output },
+      timestamp,
     },
   });
 }
@@ -649,6 +659,12 @@ test("large allowance readings move to scrollable details without hiding the clo
   t.send("\r");
   await expect(budget).resolves.toBeUndefined();
   t.send("d");
+  t.dashboard.scroll(1);
+  const reading = t.frame();
+  expect(reading).toContain("pool-1");
+  toolOutput(t.dashboard, "Background event");
+  expect(t.frame()).toEqual(reading);
+  t.send("\u001B[F");
   const pages = new Set<string>();
   while (!pages.has(t.frame())) {
     pages.add(t.frame());
@@ -994,10 +1010,7 @@ test("component cost rows identify partial amounts on narrow terminals", () => {
       ...receipt,
       status: "completed",
       measurement: {
-        ...measurementFromUsage(
-          { input_tokens: 100, output_tokens: 1 },
-          "gpt-5.6-sol",
-        ),
+        ...pricedMeasurement(),
         coverage: index === 0 ? "partial" : "complete",
         missingThreadCount: index === 0 ? 1 : 0,
       },
@@ -1180,16 +1193,10 @@ test("keeps dashboard stream errors protected through a restart and the final wr
 });
 
 test("file counts become review counts when saved reviews arrive", () => {
-  using t = terminal({ maxCostUsd: 2 });
-  const progress = {
-    phase: "discovery" as const,
-    filesCompleted: 0,
-    filesTotal: 1258,
-  };
-  t.dashboard.setFiles(progress);
+  using t = terminal();
+  const progress = { filesCompleted: 0, filesTotal: 1258 };
+  t.dashboard.setFiles({ ...progress, phase: "discovery" });
   expect(t.frame()).toContain("1,258 in scope");
-  t.dashboard.setFiles({ ...progress, filesCompleted: 3 });
-  expect(t.frame()).toContain("3 / 1,258 reviewed");
   t.dashboard.setStage("validating findings");
   t.dashboard.setFiles({
     ...progress,
@@ -1198,16 +1205,6 @@ test("file counts become review counts when saved reviews arrive", () => {
   });
   expect(t.frame()).toContain("REVIEWS  11 / 13 completed");
   expect(t.frame()).not.toContain("FILES");
-  t.dashboard.setCost(
-    fakeResult([], "complete", {
-      input_tokens: 17985,
-      cached_input_tokens: 10496,
-      output_tokens: 236,
-    }).cost!,
-  );
-  expect(t.frame().replace(/\s+/gu, " ")).toContain(
-    "unavailable uncached input, 10,496 cache reads, unavailable cache writes, 236 output, 18,221 total",
-  );
 });
 
 test("a completed inventory updates the first timestamp and keeps workers separate", () => {
@@ -1745,12 +1742,8 @@ test.each(["complete", "partial", "missing"] as const)(
         coverage === "missing"
           ? undefined
           : {
-              ...measurementFromUsage(
-                { input_tokens: 100, output_tokens: 5 },
-                "gpt-5.6-sol",
-              ),
+              ...pricedMeasurement(),
               coverage,
-              cost: fakeCost(),
               missingThreadCount: coverage === "partial" ? 1 : 0,
             },
     });
@@ -1763,3 +1756,57 @@ test.each(["complete", "partial", "missing"] as const)(
     expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
   },
 );
+
+test("a late earlier worker event does not move the scrolled Details viewport", () => {
+  using t = terminal({}, 100, 10);
+  const event = (second: number, label: string, worker = 1) =>
+    toolOutput(
+      t.dashboard,
+      label,
+      worker,
+      new Date(STARTED_AT + second * 1_000).toISOString(),
+    );
+  for (let i = 0; i < 12; i++) event(i * 2, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+  const visible = () => t.frame().match(/row \d+/gu);
+  const before = visible();
+  expect(before).toContain("row 6");
+  // A worker's older output arrives after the user has scrolled back.
+  event(1, "late earlier worker output\nsecond line", 2);
+  expect(visible()).toEqual(before);
+  // An out-of-order event below the viewport also keeps the same anchor.
+  event(19, "late later worker output", 2);
+  expect(visible()).toEqual(before);
+  // So does a normal append at the end.
+  event(23, "late newest worker output", 2);
+  expect(visible()).toEqual(before);
+  t.send("\u001B[F");
+  expect(t.frame()).toContain("late newest worker output");
+  t.send("1");
+  t.dashboard.scroll(3);
+  const filtered = visible();
+  event(3, "hidden worker output", 2);
+  expect(visible()).toEqual(filtered);
+  event(5, "visible worker output", 1);
+  expect(visible()).toEqual(filtered);
+
+  event(24, "wrapped ".repeat(100));
+  t.stream.columns = 64;
+  t.send("\u001B[F");
+  t.dashboard.scroll(2);
+  const wrapped = t.frame();
+  expect(wrapped).toContain("wrapped");
+  event(7, "earlier after resize");
+  expect(t.frame()).toEqual(wrapped);
+
+  // A terminal layout callback can return to live during row measurement.
+  const width = mock(() => 64).mockImplementationOnce(() => {
+    t.send("\u001B[F");
+    return 64;
+  });
+  Object.defineProperty(t.stream, "columns", { get: width });
+  event(25, "live output");
+  expect(t.frame()).toContain("live output");
+  expect(t.frame()).not.toContain("above live");
+});

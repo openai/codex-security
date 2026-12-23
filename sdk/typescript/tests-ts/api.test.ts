@@ -106,10 +106,11 @@ import {
   completedCodex,
   failedEvents,
   preparedRuntime,
+  runtimePreparer,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
-import { useTestDirectory } from "./support/temporary-directories.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   buildNodeModule,
   runTestInSubprocess,
@@ -197,7 +198,14 @@ function writeWorkerSession(codexHome: string, id = "worker-thread") {
 }
 
 const EXAMPLE = join(PLUGIN_ROOT, "examples", "legacy-completed-scan");
-const temporaryDirectory = useTestDirectory(afterEach);
+const {
+  cleanup,
+  temporaryDirectory,
+  repositoryDirectories,
+  runtimeDirectories,
+  scanDirectories,
+} = createApiTestFixtures();
+afterEach(cleanup);
 
 function localClient(
   config: ConstructorParameters<typeof TestClient>[0] = {},
@@ -208,27 +216,6 @@ function localClient(
     client: new TestClient(config, { environment, prepareRuntime }),
     prepareRuntime,
   };
-}
-
-async function repositoryDirectories() {
-  const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  await mkdir(repository);
-  return { root, repository };
-}
-
-async function runtimeDirectories() {
-  const { root, repository } = await repositoryDirectories();
-  const codexHome = join(root, "codex-home");
-  await mkdir(codexHome, { mode: 0o700 });
-  return { root, repository, codexHome };
-}
-
-async function scanDirectories() {
-  const directories = await runtimeDirectories();
-  const scanDir = join(directories.root, "scan");
-  await mkdir(scanDir, { mode: 0o700 });
-  return { ...directories, scanDir };
 }
 
 function mockVulnerableDependency(repository: string) {
@@ -315,16 +302,6 @@ function nodeCodex(script: string): {
     command: nodeCommand(),
     environment: { NODE_OPTIONS: `--import=${pathToFileURL(script).href}` },
   };
-}
-
-function runtimePreparer(
-  codexHome: string,
-  overrides: () => Partial<ReturnType<typeof preparedRuntime>>,
-) {
-  return async () => ({
-    ...preparedRuntime(codexHome),
-    ...overrides(),
-  });
 }
 
 const unauthenticatedRuntime = (
@@ -722,7 +699,9 @@ describe("CodexSecurity orchestration", () => {
       {},
       { CODEX_SECURITY_STATE_DIR: state },
     ).client;
-    await expect(client.preflight(repository)).resolves.toMatchObject({
+    const preview = await client.preflight(repository);
+    expect(preview).not.toHaveProperty("maxTimeMinutes");
+    expect(preview).toMatchObject({
       outputDir: null,
       stateDirectory: state,
     });
@@ -1173,15 +1152,17 @@ describe("CodexSecurity orchestration", () => {
     );
   });
 
-  test.each(["legacy", "current"] as const)(
+  test.each(["legacy", "pre-capabilities", "current"] as const)(
     "uses the %s plugin's advertised Standard handoff",
     async (revision) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       const pluginRoot = await copyCredentialTestPlugin(root);
-      if (revision === "legacy") {
+      if (revision !== "current") {
         const manifestPath = join(pluginRoot, ".codex-plugin", "plugin.json");
         const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-        delete manifest.codexSecurity.standardScanHandoff;
+        if (revision === "legacy")
+          delete manifest.codexSecurity.standardScanHandoff;
+        else delete manifest.codexSecurity;
         await writeFile(manifestPath, JSON.stringify(manifest));
         // A backported reference alone does not change the plugin's handoff.
         const references = join(pluginRoot, "skills/security-scan/references");
@@ -1191,20 +1172,28 @@ describe("CodexSecurity orchestration", () => {
           "Fixture reference.",
         );
       }
-      await using client = TestClient.withDependencies({
-        ...scanRuntimeDependencies(codexHome, scanDir),
-        prepareRuntime: async () => {
-          const runtime = preparedRuntime(codexHome);
-          runtime.plugin.pluginRoot = runtime.plugin.installedRoot = pluginRoot;
-          return runtime;
+      await using client = new TestClient(
+        revision === "pre-capabilities"
+          ? { codexOverrides: { environment: { enabled: false } } }
+          : {},
+        {
+          ...scanRuntimeDependencies(codexHome, scanDir),
+          prepareRuntime: async () => {
+            const runtime = preparedRuntime(codexHome);
+            runtime.plugin.pluginRoot = runtime.plugin.installedRoot =
+              pluginRoot;
+            if (revision === "pre-capabilities")
+              delete runtime.deepScanConfigPath;
+            return runtime;
+          },
+          createCodex: codexFactory(async (prompt: string) => {
+            expect(prompt.includes("/references/scan-results.md")).toBe(
+              revision === "current",
+            );
+            throw new Error("Standard handoff captured");
+          }),
         },
-        createCodex: codexFactory(async (prompt: string) => {
-          expect(prompt.includes("/references/scan-results.md")).toBe(
-            revision === "current",
-          );
-          throw new Error("Standard handoff captured");
-        }),
-      });
+      );
       await expect(client.run(repository)).rejects.toThrow(
         "Standard handoff captured",
       );
@@ -2243,11 +2232,8 @@ await import(pathToFileURL(process.argv[1]));
   );
 
   test("reports the real scan failure when scan cleanup also fails", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    await mkdir(join(repository, "src"), { recursive: true });
-    await mkdir(codexHome);
+    const { root, repository, codexHome } = await runtimeDirectories();
+    await mkdir(join(repository, "src"));
     let failedCleanupPath: string | undefined;
     const warnings = mock((_warning: string) => {});
     await using client = TestClient.withDependencies({
@@ -7192,16 +7178,6 @@ await import(pathToFileURL(process.argv[1]));
 
   const prices = [
     {
-      model: "gpt-6.2-sol",
-      provider: "openai",
-      range: { min: 0.0000462, max: 0.0000854 },
-    },
-    {
-      model: "gpt-6-cyber",
-      provider: "openai",
-      range: { min: 0.000464, max: 0.000858 },
-    },
-    {
       model: "gpt-6-astra",
       provider: "openai",
       range: { min: 0.000232, max: 0.000429 },
@@ -7541,8 +7517,14 @@ await import(pathToFileURL(process.argv[1]));
     },
   );
 
+  const daybreakRefusal =
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+  const streamRefusal = `stream disconnected before completion: ChatGPT: ${daybreakRefusal} (cyber_policy)`;
   test.each([
     ["turn.failed", "Scan failed", 2],
+    ["turn.failed", daybreakRefusal, 1],
+    ["error", streamRefusal, 1],
+    ["error", `Command failed: ${streamRefusal}`, 2],
     ["error", "This request has been flagged for possible biological risk.", 1],
     ["turn.failed", refusal, 1],
     ["error", `Error running remote compact task: ${refusal}`, 1],
@@ -8520,40 +8502,60 @@ await import(pathToFileURL(process.argv[1]));
     },
   );
 
-  test("rejects custom Deep plugins without isolated worker configuration", async () => {
-    const { root, repository } = await repositoryDirectories();
-    const pluginRoot = join(root, "custom-plugin");
-    await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
-    const mcpPath = join(pluginRoot, ".mcp.json");
-    const mcpConfiguration = JSON.parse(await readFile(mcpPath, "utf8"));
-    const server = mcpConfiguration.mcpServers["codex-security"];
-    server.env_vars = server.env_vars.filter(
-      (name: string) => name !== "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-    );
-    await writeFile(mcpPath, JSON.stringify(mcpConfiguration));
-    const createCodex = mock(throwing("Codex should not start"));
-    await using client = new TestClient(
-      { pluginPath: pluginRoot },
-      {
-        environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-        createCodex,
-      },
-    );
-    await expect(client.run(repository, { mode: "deep" })).rejects.toThrow(
-      "Update the custom plugin or use the bundled plugin",
-    );
-    expect(createCodex).not.toHaveBeenCalled();
-  });
+  test.each([
+    ["missing direct engine", "run"],
+    ["old worker snapshot", "run"],
+    ["missing isolated config", "run"],
+    ["missing isolated config", "resume"],
+  ] as const)(
+    "rejects custom Deep plugins with %s before %s",
+    async (issue, action) => {
+      const { root, repository, scanDir } = await scanDirectories();
+      const pluginRoot = await copyCredentialTestPlugin(root);
+      if (issue === "missing isolated config") {
+        const path = join(pluginRoot, ".mcp.json");
+        const descriptor = JSON.parse(await readFile(path, "utf8"));
+        const server = descriptor.mcpServers["codex-security"];
+        server.env_vars = server.env_vars.filter(
+          (name: string) => name !== "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
+        );
+        await writeFile(path, JSON.stringify(descriptor));
+      } else {
+        const path = join(pluginRoot, ".codex-plugin", "plugin.json");
+        const manifest = JSON.parse(await readFile(path, "utf8"));
+        if (issue === "missing direct engine")
+          delete manifest.codexSecurity.directDeepScanEngine;
+        else manifest.codexSecurity.workerProviderSnapshot = 3;
+        await writeFile(path, JSON.stringify(manifest));
+      }
+      const createCodex = mock(throwing("Codex should not start"));
+      const runWorkbench = mock(
+        rejecting("Scan registration or resume should not start"),
+      );
+      await using client = new TestClient(
+        { pluginPath: pluginRoot },
+        {
+          environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
+          createCodex,
+          runWorkbench,
+        },
+      );
+      await expect(
+        client.run(repository, {
+          mode: "deep",
+          outputDir: scanDir,
+          ...(action === "resume" ? { resumeScanId: "saved-scan" } : {}),
+        }),
+      ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
+      expect(createCodex).not.toHaveBeenCalled();
+      expect(runWorkbench).not.toHaveBeenCalled();
+    },
+  );
 
   test("rejects a shell-visible plugin root inside CODEX_HOME", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
+    const { repository, codexHome, scanDir } = await scanDirectories();
     const pluginRoot = join(codexHome, "plugins", "cache", "codex-security");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
     await mkdir(pluginRoot, { recursive: true });
-    await mkdir(scanDir, { mode: 0o700 });
     const createCodex = mock(throwing("Codex should not start"));
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),

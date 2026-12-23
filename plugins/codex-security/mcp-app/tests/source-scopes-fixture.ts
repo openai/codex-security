@@ -25,7 +25,7 @@ import {
   type WorkbenchFields,
 } from "../src/workbench-arguments.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import {
   applyMigrations,

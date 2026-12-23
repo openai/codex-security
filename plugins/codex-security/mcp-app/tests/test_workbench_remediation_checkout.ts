@@ -12,10 +12,12 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,
@@ -684,6 +686,18 @@ test("reversal preserves only pre-existing parents of added files", async (t) =>
   await attempt.check();
   await writeFile(join(lib, "extra"), "drift");
   await attempt.rejectDrift();
+});
+
+test("reverse verification accepts a linked temporary directory", async (t) => {
+  const { db, scanId, targetPath } = await createDeepScan(t);
+  // macOS reports TMPDIR below /var, a link to /private/var.
+  const alias = join(targetPath, "..", "linked-tmp");
+  await symlink(tmpdir(), alias, "junction");
+  t.after(replaceEnvironment({ TMPDIR: alias, TEMP: alias }));
+  assert.equal(tmpdir(), alias);
+  const attempt = await review(db, scanId, addedFile("added"));
+  await writeFile(join(targetPath, "added"), "new\n");
+  await attempt.check();
 });
 
 linuxTest(

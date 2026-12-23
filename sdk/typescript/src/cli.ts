@@ -22,9 +22,12 @@ import {
   daybreakAccountType,
   preferredPatchModel,
 } from "./cli-daybreak.js";
-import type {
+import {
+  continueDependencyInvestigation,
+  createDependencyCoordinatorSession,
   DependencyCoordinatorRecovery,
-  DependencyCoordinatorEvents,
+  recoveredDependencyTurn,
+  type DependencyCoordinatorEvents,
 } from "./validation/analyzers/repository/coordinator.js";
 import {
   createLegacyCheckCli,
@@ -32,6 +35,7 @@ import {
   runInvestigation,
   type DependencyAgentRequest,
   type DependencyCliContext,
+  type InvestigationOverrides,
 } from "./validation/cli.js";
 import {
   createDependencyEvidenceCapture,
@@ -50,6 +54,7 @@ import {
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import {
   isNonEmptyString,
+  isSafeNonNegativeInteger,
   notify,
   parseJson,
   unwrapJsonFence,
@@ -1667,6 +1672,22 @@ interface ScanOutcome {
   error?: string;
 }
 
+interface ScanOutput {
+  exitCode: number;
+  data: unknown;
+  error?: { code: string; message: string };
+  format: Formatter.Format;
+}
+
+function scanEnvelope({ data, error, format }: ScanOutput, meta: unknown) {
+  // A completed scan can exit 1 on a severity policy without an error.
+  if (!error) return { ok: true, data, meta };
+  // Preserve the field order of each public format.
+  return isJsonFormat(format)
+    ? { ok: false, data, meta, error }
+    : { ok: false, error, data, meta };
+}
+
 const jsonDocument = z.record(z.string(), z.unknown());
 const scanArtifactFields = {
   manifest: jsonDocument,
@@ -2777,15 +2798,8 @@ async function runCodexSkillProcess(
         await rm(emptyHome, { recursive: true, force: true });
       }
     }
-    const recovery: DependencyCoordinatorRecovery | undefined = output
-      ?.appServer?.linkedEvidence
-      ? {
-          sent: false,
-          terminalError: false,
-          pendingWrites: new Set(),
-          parents: new Map(),
-          usage: new Map(),
-        }
+    const recovery = output?.appServer?.linkedEvidence
+      ? new DependencyCoordinatorRecovery()
       : undefined;
     for (let attempt = 0; ; attempt++) {
       output?.signal?.throwIfAborted();
@@ -2869,7 +2883,7 @@ async function runCodexSkillProcess(
           });
         }
         const captured = Promise.race([
-          output === undefined || invocation.stdout === null
+          output === undefined || !invocation.stdout
             ? forwarded?.then(() => undefined)
             : readSkillCommandOutput(
                 invocation.stdout,
@@ -3283,6 +3297,7 @@ export async function main(
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
   let renderedOutput: string | undefined;
   let structuredError = false;
+  let scanOutput: ScanOutput | undefined;
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
@@ -3300,6 +3315,17 @@ export async function main(
   const outputPaths = () => Filter.parse(frameworkFlags.filters.at(-1) ?? "");
   // Batch handlers can return useful results after a failure. Keep Incur's
   // field selection and add the original outcome and totals for JSON callers.
+  function batchFailurePaths(result: object) {
+    const paths = outputPaths();
+    for (const [key, value] of Object.entries(result)) {
+      if (
+        typeof value === "number" ||
+        ["counts", "status", "error", "indeterminate"].includes(key)
+      )
+        paths.push([{ key }]);
+    }
+    return paths;
+  }
   function recordBatchFailure(
     format: string,
     code: string,
@@ -3309,15 +3335,7 @@ export async function main(
     if (includeFailureResults(format))
       failedResultOutput = { format, code, message };
     if (!frameworkFlags.filters.length || !isJsonFormat(format)) return;
-    const paths = outputPaths();
-    for (const [key, value] of Object.entries(result)) {
-      if (
-        typeof value === "number" ||
-        ["counts", "status", "error", "indeterminate"].includes(key)
-      )
-        paths.push([{ key }]);
-    }
-    const selected = Filter.apply(result, paths);
+    const selected = Filter.apply(result, batchFailurePaths(result));
     if (isJsonObject(selected)) failureData = selected;
   }
   function recordValidationFailure(format: string) {
@@ -3348,13 +3366,28 @@ export async function main(
   ): Record<string, unknown> | undefined => {
     exitCode = outcome.exitCode;
     const { error: message, data } = outcome;
-    if (message === undefined) return data;
+    const { scanFormat, filters } = frameworkFlags;
     if (data !== undefined) {
-      if (includeFailureResults(format))
-        failedResultOutput = { format, code, message };
-      return data;
+      const keepTotals =
+        batchScan &&
+        message !== undefined &&
+        !!jsonFormat &&
+        filters.length > 0;
+      const outputFormat = keepTotals ? jsonFormat : scanFormat;
+      if (!outputFormat) return data;
+      // Incur can't return data and an error together. Give it no scan data
+      // to format, and use only its command metadata (including notices).
+      const paths = keepTotals ? batchFailurePaths(data) : outputPaths();
+      scanOutput = {
+        exitCode: outcome.exitCode,
+        data: Filter.apply(data, paths),
+        error: message === undefined ? undefined : { code, message },
+        format: outputFormat,
+      };
+      return;
     }
-    if (isJsonFormat(format)) {
+    if (message === undefined) return;
+    if (isJsonFormat(scanFormat ?? format)) {
       if (!fullOutput) {
         const failure = { status: "failed", code, message };
         if (frameworkFlags.filters.length) failureData = failure;
@@ -3388,7 +3421,7 @@ export async function main(
         args,
         errorOutput,
         dependencies,
-        format !== "json" && format !== "jsonl",
+        !isJsonFormat(frameworkFlags.scanFormat ?? format),
         includeFailureResults(format),
       ),
     );
@@ -7225,10 +7258,9 @@ export async function main(
         "Choose exactly one of --component, --components-file, or --auto.",
       ),
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
-        const measuredComponents = new Set<string>();
         const stopDashboard = (): void => {
           try {
             dashboard?.stop();
@@ -7351,14 +7383,6 @@ export async function main(
             onScanEvent:
               dashboard === null
                 ? (event) => {
-                    // Measurements precede legacy totals, which omit incomplete readings.
-                    if (event.type === "measurement")
-                      measuredComponents.add(event.componentId);
-                    else if (
-                      (event.type === "usage" || event.type === "cost") &&
-                      measuredComponents.has(event.componentId)
-                    )
-                      return;
                     const componentName = diagnosticValue(
                       componentNames.get(event.componentId) ??
                         event.componentId,
@@ -7451,27 +7475,38 @@ export async function main(
               `Run this plan: ${diagnosticValue(nextCommand)}\n`,
             );
             if (nextCommandNote) errorOutput.write(`${nextCommandNote}\n`);
-            return {
-              ...result,
-              nextCommand,
-              ...(nextCommandNote && { nextCommandNote }),
-            };
+            return finishScan(
+              {
+                exitCode: 0,
+                data: {
+                  ...result,
+                  nextCommand,
+                  ...(nextCommandNote && { nextCommandNote }),
+                },
+              },
+              format,
+              incurError,
+            );
           }
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed || result.deduplication?.status === "failed"
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Component scan or finding matching failed.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Component scan or finding matching failed."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           stopDashboard();
           failCommand(error, interruptedExitCode(signal));
@@ -7548,7 +7583,7 @@ export async function main(
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -7782,21 +7817,25 @@ export async function main(
             errorOutput.write(
               `${CLI_NAME}: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed > 0 || result.deferred
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Bulk scan has failed or deferred repositories.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Bulk scan has failed or deferred repositories."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           exitCode =
             interruptedExitCode(signal) ??
@@ -9358,13 +9397,14 @@ export async function main(
       },
       recordsInput: dependencies.recordsInput ?? process.stdin,
       withSignal,
-      async createAgent(project, checkoutOwned) {
+      async createAgent(project, checkoutOwned, overrides) {
         if (project?.input.exploitability !== undefined)
           writeOptionalDiagnostic(
             errorOutput,
             "Warning: The exploitability project setting is deprecated. Rename it to validation.\n",
           );
         const launch = {
+          overrides,
           settings: await investigationSettings(
             project,
             dependencies.environment,
@@ -9757,8 +9797,16 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
+  const batchScan =
+    commandPath === "bulk-scan" || commandPath === "scan-components";
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
+    scanResult:
+      !inspection &&
+      (scanCommand ||
+        commandPath === "scans resume" ||
+        commandPath === "scans rerun" ||
+        batchScan),
     dependencyReport,
     report:
       !inspection &&
@@ -9768,6 +9816,7 @@ export async function main(
         "scan import",
         "scans list",
         "scans show",
+        "scans logs",
         "scans match",
         "scans compare",
         "findings list",
@@ -9995,6 +10044,22 @@ export async function main(
       if (exitCode === 0) exitCode = 2;
     } else {
       if (exitCode !== 0 && !envelopeFormat) return exitCode;
+      // Restore Incur's native diagnostic window if argument parsing failed
+      // before a scan result could supply its own data.
+      if (
+        frameworkFlags.scanFormat &&
+        !jsonFormat &&
+        frameworkFlags.tokenView
+      ) {
+        const diagnostic = asRecord(parseJson(() => frameworkOutput));
+        if (diagnostic?.["ok"] === false)
+          frameworkOutput = formatOutputView(
+            diagnostic,
+            frameworkFlags.scanFormat,
+            true,
+            frameworkFlags.tokenView,
+          );
+      }
       const envelope = jsonFormat
         ? parseJson(() => frameworkOutput)
         : undefined;
@@ -10053,11 +10118,27 @@ export async function main(
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
+    scanOutput === undefined &&
     failureData === undefined &&
     deferredVerificationDiagnostic === undefined
   )
     return exitCode;
   try {
+    if (scanOutput) {
+      const response = fullOutput
+        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+        : { data: scanOutput.data };
+      await writeCliOutput(
+        output,
+        formatOutputView(
+          response,
+          scanOutput.format,
+          fullOutput,
+          frameworkFlags.tokenView,
+        ),
+      );
+      return scanOutput.exitCode;
+    }
     // Incur can add a stale-skills CTA after the logs handler returns.
     const logOutput =
       streamedLogs === undefined
@@ -10277,9 +10358,15 @@ function parseFrameworkArguments(
   argv: readonly string[],
   {
     scan,
+    scanResult,
     dependencyReport,
     report,
-  }: { scan: boolean; dependencyReport: boolean; report: boolean },
+  }: {
+    scan: boolean;
+    scanResult: boolean;
+    dependencyReport: boolean;
+    report: boolean;
+  },
 ) {
   if (scan) {
     for (const flag of OUTPUT_SWITCHES) {
@@ -10386,12 +10473,20 @@ function parseFrameworkArguments(
   const reportFormat: Formatter.Format | undefined = report
     ? (jsonFormat ?? (format === "md" || format === "yaml" ? format : "toon"))
     : undefined;
-  if (!jsonFormat && reportFormat && transformFlag)
+  // Full scans use JSON to carry metadata only. Keep the requested format
+  // for progress, diagnostics and the final structured result.
+  const scanFormat: Formatter.Format | undefined =
+    scanResult && fullOutput && format !== "md"
+      ? (jsonFormat ?? (format === "yaml" ? "yaml" : "toon"))
+      : undefined;
+  if (!jsonFormat && scanFormat) args.push("--json");
+  else if (!jsonFormat && reportFormat && transformFlag)
     args.push("--json", "--full-output");
   else if (!jsonFormat) args.push(...tokenArguments);
   return {
     args,
     formats,
+    scanFormat,
     reportFormat,
     htmlReport,
     jsonFormat,
@@ -12462,6 +12557,7 @@ async function investigationSettings(
 }
 
 type InvestigationLaunch = {
+  overrides: InvestigationOverrides;
   settings: Awaited<ReturnType<typeof investigationSettings>>;
   command: "validate" | "exploitability";
   project?: ProjectConfigSource;
@@ -12501,11 +12597,11 @@ async function executeDependencyAgent(
   launch: InvestigationLaunch,
   toolsUrl?: string,
 ): Promise<string> {
-  const { command, project, auth } = launch;
+  const { command, project, auth, overrides: options } = launch;
   const explicit = parseCodexOverrideValues(
-    request.codex ?? [],
-    request.model,
-    request.effort,
+    options.codex,
+    options.model,
+    options.effort,
   );
   // The independent reviewer checks a prepared evidence packet at low effort.
   if (request.coordinator === false) explicit["model_reasoning_effort"] = "low";
@@ -12519,22 +12615,20 @@ async function executeDependencyAgent(
     "analytics",
   ];
   // The original investigator CLI accepts the native multi-agent-v2 capacity spelling.
-  let capacity: JsonValue | undefined;
-  const features = explicit["features"];
+  const capacityKey = "max_concurrent_threads_per_session";
+  const table = (value: JsonValue | undefined): JsonObject =>
+    isJsonObject(value) ? value : {};
+  const features = table(explicit["features"]);
+  const native = table(features["multi_agent_v2"]);
+  let override: JsonValue | undefined;
   if (
     request.coordinator !== undefined &&
-    isJsonObject(features) &&
-    Object.keys(features).length === 1
+    Object.keys(features).length === 1 &&
+    Object.keys(native).length === 1 &&
+    Object.hasOwn(native, capacityKey)
   ) {
-    const native = features["multi_agent_v2"];
-    if (
-      isJsonObject(native) &&
-      Object.keys(native).length === 1 &&
-      Object.hasOwn(native, "max_concurrent_threads_per_session")
-    ) {
-      capacity = native["max_concurrent_threads_per_session"];
-      delete explicit["features"];
-    }
+    override = native[capacityKey];
+    delete explicit["features"];
   }
   for (const key of Object.keys(explicit)) {
     if (!modelSettings.includes(key))
@@ -12544,29 +12638,18 @@ async function executeDependencyAgent(
   }
   const { projectCodex, home, profile, selected, file, checkoutSettings } =
     launch.settings;
-  const agents = profile["agents"];
-  const nativeFeatures = profile["features"];
-  const multiAgent = isJsonObject(nativeFeatures)
-    ? nativeFeatures["multi_agent_v2"]
-    : undefined;
-  const configuredCapacity =
-    (isJsonObject(multiAgent)
-      ? multiAgent["max_concurrent_threads_per_session"]
-      : undefined) ??
-    (isJsonObject(agents)
-      ? agents["max_concurrent_threads_per_session"]
-      : undefined);
-  if (request.coordinator) {
-    capacity ??= configuredCapacity ?? 16;
-    if (
-      typeof capacity !== "number" ||
-      !Number.isSafeInteger(capacity) ||
-      capacity < 1
-    )
-      throw new ConfigurationError(
-        "Investigator capacity must be a positive integer.",
-      );
-  }
+  const agents = table(profile["agents"]);
+  const nativeFeatures = table(profile["features"]);
+  const multiAgent = table(nativeFeatures["multi_agent_v2"]);
+  const capacity =
+    override ?? multiAgent[capacityKey] ?? agents[capacityKey] ?? 16;
+  if (
+    request.coordinator &&
+    (!isSafeNonNegativeInteger(capacity) || capacity < 1)
+  )
+    throw new ConfigurationError(
+      "Investigator capacity must be a positive integer.",
+    );
   const configured = Object.fromEntries(
     Object.entries(profile).filter(([key]) => modelSettings.includes(key)),
   );
@@ -12585,7 +12668,7 @@ async function executeDependencyAgent(
     typeof overrides["model_provider"] === "string"
       ? overrides["model_provider"]
       : undefined;
-  if (request.cyberAccessProgram && provider && provider !== "openai")
+  if (options.cyberAccessProgram && provider && provider !== "openai")
     throw new ConfigurationError(
       "Cyber access programs require the OpenAI model provider.",
     );
@@ -12652,11 +12735,11 @@ async function executeDependencyAgent(
   const linkedEvidence: DependencyCoordinatorEvents | undefined =
     request.coordinator
       ? {
-          async item(event, read, invocation) {
+          async item(event, invocation) {
             const origin = captureEvidence?.(event);
             if (!origin) return;
             onEvidence?.(origin);
-            await linked?.(origin, read, invocation);
+            await linked?.(origin, invocation);
           },
           usage: request.onUsage,
           startup(name, status, error) {
@@ -12693,7 +12776,7 @@ async function executeDependencyAgent(
   // belong in the private Codex home, never in a child process argument.
   const { model_providers: definitions, ...publicSettings } = overrides;
   const accessFeatures = configuredDaybreakFeatures(nativeFeatures);
-  if (request.cyberAccessProgram)
+  if (options.cyberAccessProgram)
     accessFeatures["api_key_cyber_access_programs"] ??= true;
   const selectedDefinition =
     provider &&
@@ -12734,9 +12817,8 @@ async function executeDependencyAgent(
     },
     ...(request.coordinator && {
       agents: {
-        max_concurrent_threads_per_session: capacity ?? 16,
+        [capacityKey]: capacity,
         default_subagent_reasoning_effort:
-          isJsonObject(agents) &&
           typeof agents["default_subagent_reasoning_effort"] === "string"
             ? agents["default_subagent_reasoning_effort"]
             : model.reasoningEffort,
@@ -12753,8 +12835,8 @@ async function executeDependencyAgent(
         ? ["app-server", "--stdio"]
         : [
             "exec",
-            ...(request.cyberAccessProgram
-              ? ["--cyber-access-program", request.cyberAccessProgram]
+            ...(options.cyberAccessProgram
+              ? ["--cyber-access-program", options.cyberAccessProgram]
               : []),
             "--ignore-user-config",
             "--ephemeral",
@@ -12781,7 +12863,7 @@ async function executeDependencyAgent(
       command,
       directory: request.directory,
       autoValidationModel:
-        !linkedEvidence && !request.cyberAccessProgram
+        !linkedEvidence && !options.cyberAccessProgram
           ? model.model
           : undefined,
       signal: request.signal,
@@ -12804,7 +12886,7 @@ async function executeDependencyAgent(
           threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
           linkedEvidence,
           onCoordinatorAnswer: request.onCoordinatorAnswer,
-          cyberAccessProgram: request.cyberAccessProgram ?? "auto",
+          cyberAccessProgram: options.cyberAccessProgram ?? "auto",
           onAccessWarning: (message) =>
             writeOptionalDiagnostic(stderr, message + "\n"),
         },
@@ -13802,9 +13884,7 @@ export async function readSkillCommandOutput(
   const resumeId = recovery?.threadId;
   const patchSchema = appServer?.patchSchema;
   const coordinator = appServer?.linkedEvidence
-    ? (
-        await import("./validation/analyzers/repository/coordinator.js")
-      ).createDependencyCoordinatorSession(
+    ? createDependencyCoordinatorSession(
         appServer.linkedEvidence,
         send,
         recovery,
@@ -14148,8 +14228,6 @@ export async function readSkillCommandOutput(
             continue;
           }
           if (resumeId && recovery) {
-            const { recoveredDependencyTurn, continueDependencyInvestigation } =
-              await import("./validation/analyzers/repository/coordinator.js");
             const saved = recoveredDependencyTurn(result.thread, recovery);
             if (saved.kind === "completed") {
               completed = true;
@@ -14527,8 +14605,6 @@ async function executeScan(
   let deepProgress: DeepScanProgress | null = null;
   let deepConsolidating = false;
   let runningCost: Readonly<ScanCost> | null = null;
-  let costUpdateCount = 0;
-  let usageUpdateCount = 0;
   let runningUsage: Readonly<ScanTokenUsage> | null = null;
   let latestMeasurement: Readonly<ScanUsageMeasurement> | null = null;
   let usageFreshness: string | null = null;
@@ -14818,7 +14894,15 @@ async function executeScan(
       dashboard.setStage(stage);
       dashboard.note(message);
     };
-    const totalsUpdateCount = () => usageUpdateCount + costUpdateCount;
+    let usageRevision = 0;
+    // The tracker queues observation, measurement, usage and cost in order.
+    // Let the last update that needs a redraw render the poll.
+    const refreshUsage = async (usage?: Readonly<ScanTokenUsage>) => {
+      const revision = ++usageRevision;
+      await Promise.resolve();
+      if (revision === usageRevision)
+        refreshProgress(usage && `Tokens: ${formatTokenUsage(usage)}.`);
+    };
     if (arguments_.mock) {
       errorOutput.write(
         `${CLI_NAME}: Mock scan. Synthetic findings only. No analysis or LLM calls.\n`,
@@ -14876,7 +14960,7 @@ async function executeScan(
           failure_category: event.failureCategory,
           usage_coverage: event.measurement?.coverage,
         }),
-      onMeasurement: async (measurement) => {
+      onMeasurement: (measurement) => {
         const previous = latestMeasurement?.coverage ?? null;
         latestMeasurement = measurement;
         runningUsage = measurement.usage;
@@ -14892,6 +14976,7 @@ async function executeScan(
         if (dashboard !== null) {
           dashboard.setMeasurement(measurement);
         } else if (measurement.coverage !== "complete") {
+          usageRevision += 1;
           refreshProgress(
             previous === measurement.coverage
               ? undefined
@@ -14900,39 +14985,23 @@ async function executeScan(
                 : "Usage is unavailable.",
           );
         } else if (previous !== null && previous !== "complete") {
-          // A recovered coverage label can change without a legacy totals update.
-          const count = totalsUpdateCount();
-          await Promise.resolve();
-          if (count === totalsUpdateCount()) refreshProgress();
+          return refreshUsage();
         }
       },
-      onUsageObservation: async (observation) => {
+      onUsageObservation: (observation) => {
         if (dashboard !== null)
           return dashboard.setUsageObservation(observation);
         usageFreshness = formatUsageFreshness(observation);
         accountLimits = formatAccountLimits(observation);
-        const priorUsage = runningUsage;
-        const priorCost = runningCost;
-        // Usage and cost callbacks render the same poll. Refresh here for a receipt alone.
-        await Promise.resolve();
-        if (runningUsage === priorUsage && runningCost === priorCost)
-          refreshProgress();
+        return refreshUsage();
       },
-      onUsage: async (usage) => {
-        usageUpdateCount += 1;
+      onUsage: (usage) => {
         runningUsage = usage;
-        if (dashboard !== null) {
-          dashboard.setUsage(usage);
-          return;
-        }
-        const priorCostUpdateCount = costUpdateCount;
-        // The tracker queues usage before cost; let the paired cost update render once.
-        await Promise.resolve();
-        if (costUpdateCount !== priorCostUpdateCount) return;
-        refreshProgress(`Tokens: ${formatTokenUsage(usage)}.`);
+        if (dashboard !== null) return dashboard.setUsage(usage);
+        return refreshUsage(usage);
       },
       onCost: (cost, limit = maxCostUsd) => {
-        costUpdateCount += 1;
+        usageRevision += 1;
         if (limit !== maxCostUsd && limit !== undefined) {
           dashboard?.note(`Total cost limit increased to ${formatUsd(limit)}.`);
         }
@@ -15584,14 +15653,15 @@ async function executeScan(
           costLimitNote:
             "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
             (effectivePreflight.mode === "deep"
-              ? ` A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run ${CLI_NAME} scans show SCAN_ID.`
-              : ""),
+              ? " A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run"
+              : " A Standard scan stopped before its first checkpoint may leave no report. After a checkpoint, report.md and findings.json may contain partial results. Run") +
+            ` ${CLI_NAME} scans show SCAN_ID with the ID from the failure summary.`,
         }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
             effectivePreflight.mode === "deep"
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
-              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
+              : "The Standard scan time budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
         scanPromptFile: arguments_.scanPromptFile,
         validationPromptFile: arguments_.validationPromptFile,
@@ -16380,12 +16450,6 @@ function componentScanEventLine(
         : "")
     );
   }
-  if (event.type === "usage") {
-    const tokens = formatTokenUsage(event.value);
-    return tokens === null
-      ? null
-      : `${CLI_NAME}: ${componentName} | Tokens: ${tokens}\n`;
-  }
   if (event.type === "usage-observation") {
     const details = [
       formatUsageFreshness(event.value) ?? USAGE_TIME_UNAVAILABLE,
@@ -16393,8 +16457,7 @@ function componentScanEventLine(
     ].filter((detail) => detail !== null);
     return `${CLI_NAME}: ${componentName} | ${diagnosticValue(details.join(" | "))}\n`;
   }
-  if (event.type !== "cost" || !showCost) return null;
-  return `${CLI_NAME}: ${componentName} | Cost: ${formatScanCost(event.value)}\n`;
+  return null;
 }
 
 function protectedRootErrorMessage(

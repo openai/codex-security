@@ -28,10 +28,12 @@ import {
   completedTurn,
   failedEvents,
   preparedRuntime,
-  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { useTestDirectory } from "./support/temporary-directories.js";
+import {
+  useTestDirectory,
+  prepareScanDirectories,
+} from "./support/temporary-directories.js";
 import {
   completedMessage,
   writeSessionEvents,

@@ -869,7 +869,11 @@ Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 With a cost limit, `scan --dry-run` reports `maxCostUsd` and a `costLimitNote`
 explaining how usage is measured and why in-flight requests can exceed
-the limit. For Deep Scan it also shows where to check for deferred work.
+the limit. A Standard scan stopped before its first checkpoint may leave
+no report. After a checkpoint, `report.md` and `findings.json` may contain
+partial results. Run `codex-security scans show SCAN_ID` with the ID from
+the failure summary to inspect the saved scan. For Deep Scan the preview
+shows where to check for deferred work.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
@@ -2051,6 +2055,40 @@ to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
 `DT` (`0x40`, `FILE_DELETE_CHILD`) grants deletion even of protected children.
 Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
 rights on credential paths to trusted accounts.
+
+#### Rescan a checkout with unverified history
+
+If the workbench says a checkout “no longer matches its recorded security
+scan history,” first verify that the path contains the repository you intend
+to scan. On macOS, remounting a volume can change its device number. When
+older scans lack a verified repository identity and volume UUID, the path
+and inode alone cannot establish that this is the original checkout.
+
+Leave the old database and scan directories in place. To inspect the original
+findings from a trusted, intact scan directory, use its path. The CLI checks
+the saved artifacts and prints the findings without opening the history
+database.
+
+```sh
+codex-security export /path/to/old-scan --export-format json --output -
+```
+
+This requires a supported sealed scan. It cannot establish ownership by the
+current checkout or show later triage decisions. Looking up a scan by ID can
+upgrade the database and refresh reports at their saved paths.
+
+To start a separate CLI history, choose a new private directory outside the
+old state directory, the checkout, and any enclosing repository. From the
+repository root, run the following with an unused directory name.
+
+```sh
+mkdir -m 700 "$HOME/codex-security-fresh" &&
+  CODEX_SECURITY_STATE_DIR="$HOME/codex-security-fresh" codex-security scan .
+```
+
+Use the same setting for subsequent scans and history commands. You may
+need to sign in again. The new history does not inherit the old findings
+or triage decisions. This shell command leaves Desktop's settings unchanged.
 
 ### Progress and cost
 
@@ -3280,6 +3318,11 @@ The per-scan view shows individual occurrences, including those outside the
 `scans show` preview. Read the saved decision directly with
 `findings show OCCURRENCE_ID --json` in `finding.triage.note`.
 
+In an interactive terminal, `findings show OCCURRENCE_ID` previews the saved
+validation method, outcome, evidence and limitations for that occurrence.
+The preview can omit or shorten details. Check the scan's `report.md` when
+available. A confirmed finding can be based on source review alone.
+
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
 use the explanation while it applies. In `scans show SCAN_ID --json`, each
@@ -4202,6 +4245,11 @@ repository, configure `origin` to fetch from the upstream and push to the fork
 on the same host. Set `GH_REPO` to the upstream repository. An unrelated
 `GH_REPO` stops publication before a push. An open review for the same source
 branch at another commit also stops publication.
+
+If GitHub or GitLab returns a full page of 100 reviews for the branch, an
+older open review may be missing. The CLI can recover a review for the exact
+commit on that page. Otherwise it stops before pushing. Check the remaining
+reviews before publishing the saved commit manually.
 
 The `origin` push URL selects GitLab.com, including SSH and subgroup projects.
 For self-hosted GitLab, set `GITLAB_HOST` to that host and authenticate with

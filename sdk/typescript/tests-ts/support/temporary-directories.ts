@@ -2,7 +2,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import {
   createTemporaryDirectories,
   temporaryDirectory as createPluginTemporaryDirectory,
@@ -24,6 +24,26 @@ export async function removeTemporaryDirectory(path: string): Promise<void> {
 
 export { createTemporaryDirectories };
 
+async function prepareRepositoryDirectories(root: string) {
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  return { root, repository };
+}
+
+async function prepareRuntimeDirectories(root: string) {
+  const { repository } = await prepareRepositoryDirectories(root);
+  const codexHome = join(root, "codex-home");
+  await mkdir(codexHome, { mode: 0o700 });
+  return { root, repository, codexHome };
+}
+
+export async function prepareScanDirectories(root: string) {
+  const directories = await prepareRuntimeDirectories(root);
+  const scanDir = join(directories.root, "scan");
+  await mkdir(scanDir, { mode: 0o700 });
+  return { ...directories, scanDir };
+}
+
 export function createApiTestFixtures(
   prefix = "codex-security-api-",
   canonicalize = true,
@@ -32,12 +52,20 @@ export function createApiTestFixtures(
     canonicalize,
     removeTemporaryDirectory,
   );
+  function temporaryDirectory(directoryPrefix = prefix): Promise<string> {
+    return temporaryDirectories.create(directoryPrefix);
+  }
+
   return {
     temporaryDirectories,
     cleanup: temporaryDirectories.cleanup,
-    temporaryDirectory(directoryPrefix = prefix): Promise<string> {
-      return temporaryDirectories.create(directoryPrefix);
-    },
+    temporaryDirectory,
+    repositoryDirectories: async () =>
+      prepareRepositoryDirectories(await temporaryDirectory()),
+    runtimeDirectories: async () =>
+      prepareRuntimeDirectories(await temporaryDirectory()),
+    scanDirectories: async () =>
+      prepareScanDirectories(await temporaryDirectory()),
   };
 }
 

@@ -8,7 +8,6 @@ import { DEFAULT_CODEX_CONFIG, scanModelConfiguration } from "../src/config.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
-import { captureCli } from "./support/cli-run.js";
 
 async function help(args: readonly string[], columns?: number) {
   const stdout = capture(true);
@@ -463,9 +462,8 @@ describe("CLI help", () => {
     ["mcp", "doctr", "doctor"],
     ["skills", "lsit", "list"],
   ])("preserves suggested verbs for %s %s", async (group, typo, verb) => {
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run([group, typo], dependencies())).toBe(2);
-    expect(stderr.text()).toContain(`Did you mean '${verb}'?`);
+    const { stderr } = await expectCliExit(2, [group, typo], dependencies());
+    expect(stderr).toContain(`Did you mean '${verb}'?`);
   });
 
   test("manifest typos keep the suggested integration verb and argument error", async () => {
@@ -547,9 +545,12 @@ describe("CLI help", () => {
   ])("%s cannot consume %s and dispatch a write", async (flag, next) => {
     await using temp = await scopedTemporaryDirectory("cli-missing-global-");
     const deps = dependencies({ currentDirectory: temp.path });
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run([flag, next, "init", "new.yaml"], deps)).toBe(2);
-    expect(stderr.text()).toContain(`Missing value for flag: ${flag}`);
+    const { stderr } = await expectCliExit(
+      2,
+      [flag, next, "init", "new.yaml"],
+      deps,
+    );
+    expect(stderr).toContain(`Missing value for flag: ${flag}`);
     expect(await readdir(temp.path)).toEqual([]);
   });
 
@@ -634,17 +635,48 @@ describe("CLI help", () => {
     }
   });
 
-  test("completes scan import and its input format option from the command registry", async () => {
+  test("Bash completes commands and formats at the cursor without running them", async () => {
     const previousShell = process.env["COMPLETE"];
     const previousIndex = process.env["_COMPLETE_INDEX"];
     try {
       process.env["COMPLETE"] = "bash";
-      process.env["_COMPLETE_INDEX"] = "2";
-      expect((await help(["--", "cs", "scan", "im"])).trim()).toBe("import");
-      process.env["_COMPLETE_INDEX"] = "3";
-      expect(
-        (await help(["--", "cs", "scan", "import", "--input-f"])).trim(),
-      ).toBe("--input-format");
+      for (const [words, candidate, index] of [
+        ["cs expl", ""],
+        ["cs --unknown = sk", "", 3],
+        ["cs info --format=ya", "--format=yaml"],
+        ["cs info --format = ya", "yaml", 4],
+        ["cs logout --format j", ""],
+        ["cs login --format=js", ""],
+        ["cs scan --mode", "standard\vdeep", 3],
+        ["cs scan --mode =", "standard\vdeep", 3],
+        ["cs --filter-output = login scan --mode = d", "deep"],
+        ["cs scan im", "import"],
+        ["cs scan import --input-f", "--input-format"],
+        ["cs scan --format=m", ""],
+        ["cs scan --schema --format m", "md"],
+        ["cs scan --format m -- --schema", "", 3],
+        ["cs scans rerun --format m", ""],
+        ["cs scans --format m resume", "", 3],
+        ["cs scan -- --format=j", ""],
+        ["cs --format m scan .", "", 2],
+        ["cs --token-limit = 50 scan --format m", ""],
+        ["cs --token-limit = 50 validate --format h", "html"],
+        ["cs --format = h --token-limit = 50 validate", "html", 3],
+        ["cs --format h validate", "html", 2],
+        ["cs validate --format h --scan saved", "", 3],
+        ["cs validate --format h -- --scan", "html", 3],
+        ["cs validate --scan saved --format ht", ""],
+        ["cs validate --format js", "json\vjsonl"],
+        ["cs validate --scan saved --format js", "json\vjsonl"],
+        ["cs exploitability check --format ht", ""],
+        ["cs validate session init --format=h", ""],
+        ["cs validate --filter-output check session init --format h", ""],
+        ["cs validate session finalize --format=h", "--format=html"],
+      ] as const) {
+        if (index === undefined) delete process.env["_COMPLETE_INDEX"];
+        else process.env["_COMPLETE_INDEX"] = String(index);
+        expect(await help(["--", ...words.split(" ")]), words).toBe(candidate);
+      }
     } finally {
       if (previousShell === undefined) delete process.env["COMPLETE"];
       else process.env["COMPLETE"] = previousShell;

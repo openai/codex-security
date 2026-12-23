@@ -176,6 +176,25 @@ test(
     assert.equal(filtered[0].duplicateName, true);
     assert.equal(filtered[0].latestScan?.scanId, last);
 
+    // Swap composed and decomposed text on both sides of each search.
+    const name = "Café " + "설정".normalize("NFD");
+    const query = "CAFÉ".normalize("NFD") + " 설정";
+    db.prepare(
+      "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='c' AND sort_order=0",
+    ).run(`src/${name}.py`);
+    assert.deepEqual(
+      (await compareFindings({ query })).map((row) => row.occurrenceId),
+      ["c"],
+    );
+    db.prepare(
+      "UPDATE security_targets SET display_name=? WHERE current_path=?",
+    ).run(name, targetPath);
+    assert.deepEqual(
+      (await compareRepositories({ query })).map(
+        (row) => row.latestScan?.scanId,
+      ),
+      [last],
+    );
     assert.deepEqual(await compareFindings({ query: "\u1c89" }), []);
     assert.deepEqual(await compareRepositories({ query: "\u1c89" }), []);
     db.prepare("UPDATE scans SET repository_generation=NULL WHERE id=?").run(
