@@ -1205,6 +1205,12 @@ describe("scan and patch workflow", () => {
           expect(childArgs).toContain('model="synthetic-bedrock-model"');
           expect(childArgs).toContain('model_provider="amazon-bedrock"');
           expect(childArgs).toContain("analytics.enabled=false");
+          expect(output?.requestContext?.attribution).not.toHaveProperty(
+            "caller",
+          );
+          expect(output?.requestContext?.attribution).toMatchObject({
+            codex_security_provider: "amazon-bedrock",
+          });
           expect(requestMetadata(childArgs)).toMatchObject({
             "team.tag": "selected",
             caller: "preserved",

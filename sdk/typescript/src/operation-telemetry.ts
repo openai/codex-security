@@ -252,7 +252,7 @@ export class OperationTelemetry {
     }
   }
 
-  describe(metadata: Readonly<Record<string, unknown>>): void {
+  describe(metadata: Readonly<Record<string, string>>): void {
     // Keep observer events as valid as their JSON copies when the host
     // leaves provider selection to native configuration.
     const pluginVersion = metadata["codex_security_plugin_version"];

@@ -1848,7 +1848,7 @@ interface SkillCommandOutput {
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
   readonly telemetryMode?: OperationTelemetryEvent["mode"];
-  readonly requestMetadata?: Readonly<JsonObject>;
+  readonly requestContext?: ReturnType<typeof codexSecurityRequestContext>;
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly appServer?: SkillAppServer & { readonly directory: string };
@@ -2257,7 +2257,8 @@ export async function runCodexSkillCommand(
         },
       });
       await journal.start();
-      if (output.requestMetadata) journal.describe(output.requestMetadata);
+      if (output.requestContext)
+        journal.describe(output.requestContext.attribution);
       args = [
         ...args,
         ...Object.entries({
@@ -2679,7 +2680,7 @@ async function runCodexSkillProcess(
           config: {
             model_provider: "openai",
             analytics: config["analytics"] ?? null,
-            responses_api_metadata: output.requestMetadata ?? {},
+            responses_api_metadata: output.requestContext?.metadata ?? {},
             daybreak: config["daybreak"] ?? null,
             features,
             model_catalog_json: catalog,
@@ -12680,7 +12681,7 @@ async function executeDependencyAgent(
     Object.hasOwn(definitions, provider)
       ? definitions[provider]
       : undefined;
-  const { metadata } = codexSecurityRequestContext(publicSettings, {
+  const requestContext = codexSecurityRequestContext(publicSettings, {
     surface: "cli",
     command,
     providerResolved: provider !== undefined || !linkedEvidence,
@@ -12688,7 +12689,7 @@ async function executeDependencyAgent(
   const settings: JsonObject = {
     ...publicSettings,
     developer_instructions: investigationSkill("Search the checkout"),
-    responses_api_metadata: metadata,
+    responses_api_metadata: requestContext.metadata,
     model: model.model,
     model_reasoning_effort: request.coordinator
       ? "high"
@@ -12773,7 +12774,7 @@ async function executeDependencyAgent(
             model_providers: { [provider]: selectedDefinition },
           }),
       },
-      requestMetadata: metadata,
+      requestContext,
       investigationServers: servers,
       ...(linkedEvidence && {
         appServer: {
@@ -13595,7 +13596,7 @@ async function runSkill(
         autoValidationModel: validate ? model : undefined,
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
         telemetryMode: patchMode,
-        requestMetadata: requestContext.metadata,
+        requestContext,
         signal: options.signal,
         auth: options.auth ?? "auto",
         directory,
