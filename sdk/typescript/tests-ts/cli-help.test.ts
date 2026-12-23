@@ -33,6 +33,17 @@ async function help(args: readonly string[], columns?: number) {
   return stdout.text();
 }
 
+type HelpSection = { properties?: Record<string, { description?: string }> };
+
+async function manifestCommands(...args: string[]) {
+  const commands: {
+    name: string;
+    schema?: { args?: HelpSection; options?: HelpSection };
+    examples?: { command: string }[];
+  }[] = JSON.parse(await help(args)).commands;
+  return commands;
+}
+
 function option(helpText: string, flag: string): string {
   const row = new RegExp(`^  (?:-\\w, )?${flag}(?: .*)?(?:\\n {3,}.*)*$`, "mu");
   return (helpText.match(row)?.[0] ?? "").replace(/\s+/gu, " ");
@@ -40,15 +51,7 @@ function option(helpText: string, flag: string): string {
 
 describe("CLI help", () => {
   test("documents public arguments and options in both the manifest and command help", async () => {
-    type Properties = Record<string, { description?: string }>;
-    const manifest = await help(["--llms-full", "--json"]);
-    const commands: {
-      name: string;
-      schema: {
-        args?: { properties?: Properties };
-        options?: { properties?: Properties };
-      };
-    }[] = JSON.parse(manifest).commands;
+    const commands = await manifestCommands("--llms-full", "--json");
     expect(commands.map((c) => c.name)).toContain("scan");
     const label = (name: string) =>
       name.replace(/[A-Z]/gu, (letter) => "-" + letter.toLowerCase());
@@ -627,21 +630,14 @@ describe("CLI help", () => {
 
   test("exposes the scan and its import child in both manifests", async () => {
     for (const flag of ["--llms", "--llms-full"]) {
-      const manifest = JSON.parse(await help([flag, "--format", "json"]));
-      const names = manifest.commands.map(({ name }: { name: string }) => name);
-      expect(names.filter((name: string) => name === "scan")).toHaveLength(1);
-      expect(
-        names.filter((name: string) => name === "scan import"),
-      ).toHaveLength(1);
+      const commands = await manifestCommands(flag, "--format", "json");
+      for (const name of ["scan", "scan import"])
+        expect(commands.filter((entry) => entry.name === name)).toHaveLength(1);
     }
   });
 
   test("publishes runnable examples with the same flags in help and the full manifest", async () => {
-    const manifest = JSON.parse(
-      await help(["--llms-full", "--format", "json"]),
-    ) as {
-      commands: { name: string; examples?: { command: string }[] }[];
-    };
+    const commands = await manifestCommands("--llms-full", "--format", "json");
     for (const [name, flags] of [
       ["scan", ["--path src --path tests"]],
       ["scan-components", ["--auto --plan-only", "--output-dir"]],
@@ -651,7 +647,7 @@ describe("CLI help", () => {
       ],
       ["publish scan", ["--dry-run"]],
     ] as const) {
-      const example = manifest.commands
+      const example = commands
         .find((command) => command.name === name)
         ?.examples?.find(({ command }) =>
           flags.every((flag) => command.includes(flag)),
