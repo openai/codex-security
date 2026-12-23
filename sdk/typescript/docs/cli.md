@@ -4042,7 +4042,9 @@ Temporary environment variables do not grant additional write access.
 On Windows, the patch can write only in its workspace and configured
 writable directories. If a tool needs writable temporary storage, create
 a dedicated directory and include its absolute path in
-`sandbox_workspace_write.writable_roots` in a trusted Codex configuration.
+`sandbox_workspace_write.writable_roots` in your Codex user configuration.
+Even a trusted repository cannot add writable roots or enable shared
+`/tmp` writes in its project configuration.
 Set `TEMP` and `TMP` on Windows or `TMPDIR` on Unix to that directory.
 Managed policies can restrict additional grants.
 

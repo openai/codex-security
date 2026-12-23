@@ -2508,7 +2508,7 @@ async function patchInstallCheck(
   ];
   const installed = (await Promise.all(paths.map(patchToolPaths))).flat();
   checkPatchRoot(checkout, installed);
-  return async (policy: JsonObject) => {
+  return async (policy: JsonObject, config: JsonObject) => {
     if (policy["type"] !== "workspaceWrite")
       throw new SandboxUnavailableError(
         "Standard patching requires a workspace-write sandbox. Check the Codex sandbox settings and retry.",
@@ -2537,8 +2537,24 @@ async function patchInstallCheck(
       }
       return path;
     }
-    for (const root of z.array(z.string()).parse(policy["writableRoots"] ?? []))
-      writableRoots.add(await grantPath(root));
+    // thread/start reads config again. It may narrow the grants whose
+    // origins we checked in config/read, but must not expand them.
+    const workspace = asRecord(config["sandbox_workspace_write"]);
+    const rootsSchema = z.array(z.string());
+    const approved = new Set(
+      rootsSchema.parse(workspace?.["writable_roots"] ?? []),
+    );
+    const requested = rootsSchema.parse(policy["writableRoots"] ?? []);
+    if (
+      requested.some((root) => root !== directory && !approved.has(root)) ||
+      (!windows &&
+        workspace?.["exclude_slash_tmp"] === true &&
+        policy["excludeSlashTmp"] !== true)
+    )
+      throw new ConfigurationError(
+        "Codex returned additional patch write grants after configuration was checked. Review sandbox_workspace_write in your Codex settings and retry.",
+      );
+    for (const root of requested) writableRoots.add(await grantPath(root));
     const slashTmp =
       !windows && policy["excludeSlashTmp"] !== true
         ? await grantPath("/tmp")
@@ -13970,6 +13986,49 @@ async function runSkill(
   }
 }
 
+function trustedSkillOrigin(value: unknown): boolean {
+  const origin = asRecord(value);
+  const source = asRecord(origin?.["name"])?.["type"];
+  return (
+    typeof origin?.["version"] === "string" &&
+    typeof source === "string" &&
+    [
+      "sessionFlags",
+      "user",
+      "system",
+      "mdm",
+      "enterpriseManaged",
+      "packagedDefaults",
+      "legacyManagedConfigTomlFromFile",
+      "legacyManagedConfigTomlFromMdm",
+    ].includes(source)
+  );
+}
+
+// Even a Codex-trusted project cannot authorize writes outside the patch
+// workspace. Codex records an origin for each array element.
+function trustedPatchGrants(config: JsonObject, origins: unknown): boolean {
+  const workspace = asRecord(config["sandbox_workspace_write"]);
+  const sources = asRecord(origins);
+  const roots = workspace?.["writable_roots"] ?? [];
+  const slashTmp = sources?.["sandbox_workspace_write.exclude_slash_tmp"];
+  if (
+    process.platform !== "win32" &&
+    workspace?.["exclude_slash_tmp"] === false &&
+    slashTmp !== undefined &&
+    !trustedSkillOrigin(slashTmp)
+  )
+    return false;
+  return (
+    Array.isArray(roots) &&
+    roots.every((_, i) =>
+      trustedSkillOrigin(
+        sources?.[`sandbox_workspace_write.writable_roots.${i}`],
+      ),
+    )
+  );
+}
+
 // Validate effective routes before account or catalog requests, even when
 // a project disables Daybreak.
 function trustedSkillCatalog(config: JsonObject, origins: unknown): boolean {
@@ -13986,22 +14045,7 @@ function trustedSkillCatalog(config: JsonObject, origins: unknown): boolean {
       (key === "chatgpt_base_url" && url === "https://chatgpt.com/backend-api/")
     )
       return true;
-    const origin = asRecord(asRecord(origins)?.[key]);
-    const source = asRecord(origin?.["name"])?.["type"];
-    return (
-      typeof origin?.["version"] === "string" &&
-      typeof source === "string" &&
-      [
-        "sessionFlags",
-        "user",
-        "system",
-        "mdm",
-        "enterpriseManaged",
-        "packagedDefaults",
-        "legacyManagedConfigTomlFromFile",
-        "legacyManagedConfigTomlFromMdm",
-      ].includes(source)
-    );
+    return trustedSkillOrigin(asRecord(origins)?.[key]);
   });
 }
 
@@ -14046,7 +14090,10 @@ export async function readSkillCommandOutput(
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
-    readonly checkPatchInstall?: (policy: JsonObject) => Promise<JsonObject>;
+    readonly checkPatchInstall?: (
+      policy: JsonObject,
+      config: JsonObject,
+    ) => Promise<JsonObject>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
@@ -14244,6 +14291,16 @@ export async function readSkillCommandOutput(
       const hasConfig = isConfigTable(settings);
       config = hasConfig ? settings : {};
       layers = result?.["layers"];
+      if (
+        appServer.checkPatchInstall &&
+        !externalSandbox &&
+        !trustedPatchGrants(config, result?.["origins"])
+      ) {
+        const message =
+          "Standard patching requires operator-configured write grants. Remove repository sandbox_workspace_write grants and configure any required directories in your Codex user settings.";
+        callbackFailure = { cause: new ConfigurationError(message) };
+        return fail(message);
+      }
       if (checkCatalog) {
         if (!hasConfig || !trustedSkillCatalog(config, result?.["origins"]))
           return fail(
@@ -14452,7 +14509,10 @@ export async function readSkillCommandOutput(
                   throw new ConfigurationError(
                     "Standard patching cannot preserve this active permission profile. The patch requires Codex's built-in workspace-write policy.",
                   );
-                turnSandbox = await appServer.checkPatchInstall(sandboxPolicy);
+                turnSandbox = await appServer.checkPatchInstall(
+                  sandboxPolicy,
+                  config,
+                );
               } catch (error) {
                 sandboxUnavailable = error instanceof SandboxUnavailableError;
                 if (!sandboxUnavailable)

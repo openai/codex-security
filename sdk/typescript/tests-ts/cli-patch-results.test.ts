@@ -133,11 +133,27 @@ function patchBatch(directory: string, count = 2) {
   return { result, onWorkbench: () => savedScan(result, "scan-1", directory) };
 }
 
+const userOrigin = { name: { type: "user" }, version: "fixture" };
+const projectOrigin = { name: { type: "project" }, version: "fixture" };
+
+function workspaceGrants(roots: string[]) {
+  return {
+    config: { sandbox_workspace_write: { writable_roots: roots } },
+    origins: Object.fromEntries(
+      roots.map((_, i) => [
+        `sandbox_workspace_write.writable_roots.${i}`,
+        userOrigin,
+      ]),
+    ),
+  };
+}
+
 async function sandboxPatch(
   flags: string[],
   response?: unknown,
-  policy?: unknown,
-  shell?: Record<string, unknown>,
+  policy?: Record<string, unknown> & { writableRoots?: string[] },
+  configuration: Record<string, unknown> | undefined = policy?.writableRoots &&
+    workspaceGrants(policy.writableRoots),
   inherited?: NodeJS.ProcessEnv,
 ) {
   await using fixture = await repositoryFixture();
@@ -157,11 +173,7 @@ async function sandboxPatch(
           SYNTHETIC_PATCH_FILE: fixture.path("app.ts"),
           SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
           SYNTHETIC_PATCH_POLICY: JSON.stringify(policy),
-          SYNTHETIC_CONFIG_RESPONSE:
-            shell &&
-            JSON.stringify({
-              config: { shell_environment_policy: shell },
-            }),
+          SYNTHETIC_CONFIG_RESPONSE: JSON.stringify(configuration),
         },
         undefined,
         proxyInvocation,
@@ -385,6 +397,86 @@ describe("patch outcomes", () => {
     },
   );
 
+  test.each(["user", "project", null] as const)(
+    "checks each configured workspace grant (second origin %p)",
+    async (origin) => {
+      await using temp = await scopedTemporaryDirectory("patch-origin-");
+      const writableRoots = [
+        join(temp.path, "first"),
+        join(temp.path, "second"),
+      ];
+      for (const root of writableRoots) await mkdir(root);
+      const configuration = workspaceGrants(writableRoots);
+      const second = "sandbox_workspace_write.writable_roots.1";
+      if (origin === "project") configuration.origins[second] = projectOrigin;
+      if (!origin) delete configuration.origins[second];
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite", excludeSlashTmp: true, writableRoots },
+        configuration,
+      );
+      if (origin === "user") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(
+          result.request("turn/start").sandboxPolicy.writableRoots,
+        ).toEqual(writableRoots);
+      } else {
+        expect(result.status, result.stderr).toBe(2);
+        expect(result.threads).toBe(0);
+        expect(result.request("command/exec")).toBeUndefined();
+        expect(result.request("turn/start")).toBeUndefined();
+        expect(result.source).toBe("original\n");
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "does not let a project enable shared temporary writes",
+    async () => {
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite", excludeSlashTmp: false },
+        {
+          config: { sandbox_workspace_write: { exclude_slash_tmp: false } },
+          origins: {
+            "sandbox_workspace_write.exclude_slash_tmp": projectOrigin,
+          },
+        },
+      );
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.threads).toBe(0);
+      expect(result.request("command/exec")).toBeUndefined();
+      expect(result.request("turn/start")).toBeUndefined();
+    },
+  );
+
+  test.each(process.platform === "win32" ? ["root"] : ["root", "/tmp"])(
+    "declines a thread adding a %s grant after config/read",
+    async (grant) => {
+      await using temp = await scopedTemporaryDirectory("patch-policy-change-");
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        {
+          type: "workspaceWrite",
+          excludeSlashTmp: grant !== "/tmp",
+          writableRoots: grant === "root" ? [temp.path] : [],
+        },
+        {
+          config: { sandbox_workspace_write: { exclude_slash_tmp: true } },
+          origins: { "sandbox_workspace_write.exclude_slash_tmp": userOrigin },
+        },
+      );
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.threads).toBe(1);
+      expect(result.request("command/exec")).toBeUndefined();
+      expect(result.request("turn/start")).toBeUndefined();
+      expect(result.source).toBe("original\n");
+    },
+  );
+
   test("accepts a differently cased direct path on case-insensitive volumes", async () => {
     await using temp = await scopedTemporaryDirectory("patch-case-");
     const actual = join(temp.path, "scratch");
@@ -443,7 +535,13 @@ describe("patch outcomes", () => {
       [],
       undefined,
       { type: "workspaceWrite", excludeSlashTmp: true },
-      { set: { TMPDIR: override, TEMP: override, TMP: override } },
+      {
+        config: {
+          shell_environment_policy: {
+            set: { TMPDIR: override, TEMP: override, TMP: override },
+          },
+        },
+      },
       { TMPDIR: shared, TEMP: shared, TMP: shared },
     );
     expect(result.request("turn/start").sandboxPolicy).toMatchObject({
@@ -525,6 +623,10 @@ describe("patch outcomes", () => {
             {
               ...environment,
               SYNTHETIC_PROVIDER_LOG: fixture.path("../requests.jsonl"),
+              SYNTHETIC_CONFIG_RESPONSE:
+                failure === "installation"
+                  ? JSON.stringify(workspaceGrants([dirname(process.execPath)]))
+                  : undefined,
               SYNTHETIC_PATCH_POLICY: JSON.stringify(
                 failure === "installation"
                   ? {
