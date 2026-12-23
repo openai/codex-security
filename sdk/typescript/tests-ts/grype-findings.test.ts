@@ -451,7 +451,8 @@ function python(
   files = pythonFiles,
 ) {
   const locations = files.map((f) => file(dir + "/" + f));
-  return { name, version, type: "python", locations };
+  const purl = `pkg:pypi/${name}@${version}`;
+  return { name, version, type: "python", purl, locations };
 }
 
 function wheel(version: string, root = "") {
@@ -576,12 +577,14 @@ test("versions outside the package's own file or metadata directory keep the ful
     id({ ...nuget(v), locations: [{ path: `Example.Parser.${v}${ext}` }] });
   for (const ext of [".2.nupkg", "-rc.nupkg", ".dll"])
     expect(pkg("1.0", ext)).not.toBe(pkg("1.1", ext));
-  const older = python("jinja2", "2.11.3", "Jinja2-2.11.3.dist-info");
+  const older = python("Jinja2", "2.11.3", "Jinja2-2.11.3.dist-info");
   const fewer = pythonFiles.slice(0, 2);
   const newer = python("jinja2", "3.1.4", "jinja2-3.1.4.dist-info", fewer);
   const both = normalizeGrypeFindings(report(match(older), match(newer)));
   expect(both.findings).toHaveLength(1);
-  expect(both.findings[0]!.evidence.locations).toHaveLength(5);
+  const { locations, packages } = both.findings[0]!.evidence;
+  expect(locations).toHaveLength(5);
+  expect(packages!.map(({ name }) => name)).toEqual(["Jinja2", "jinja2"]);
   const single = ["METADATA"];
   const egg = (v: string) =>
     id(python("flask-cors", v, `Flask_Cors-${v}-py3.8.egg-info`, single));

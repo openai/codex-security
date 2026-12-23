@@ -18,6 +18,7 @@ import {
   strings,
   text,
 } from "./scanner-import.js";
+import { pythonName, pythonNameSeparator } from "./validation/package.js";
 
 export const grypeReportFormat = "grype-scan/v1";
 
@@ -97,7 +98,8 @@ function parseMatch(value: unknown, source: Source) {
   const artifact = record(match["artifact"], "Grype artifact");
   const { pkg, members, locations, arch } = parseArtifact(artifact, source);
   const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
-  const identity = [pkg.ecosystem, advisory, pkg.name, members];
+  const name = pkg.ecosystem === "pypi" ? pythonName(pkg.name) : pkg.name;
+  const identity = [pkg.ecosystem, advisory, name, members];
   if (arch) identity.push(arch);
   const aliases = new Set([advisory]);
   const related = match["relatedVulnerabilities"] ?? [];
@@ -234,13 +236,9 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   };
 }
 
-function packageKey(value: string) {
-  return value.toLowerCase().replace(/[-_.]+/gu, "-");
-}
-
 // Ignore version changes in the package's own filename or Python metadata directory.
 function installationKey(artifactName: string, version: string | null) {
-  const name = packageKey(artifactName);
+  const name = pythonName(artifactName);
   const separators = name.split("-").length - 1;
   const marker = "-" + version;
   return (path: string) => {
@@ -260,10 +258,10 @@ function installationKey(artifactName: string, version: string | null) {
     ] as const) {
       const part = parts[index] ?? "";
       // Skip separators inside the package name and check just one version boundary.
-      const [boundary] = part.matchAll(/[-_.]+/gu).drop(separators);
+      const [boundary] = part.matchAll(pythonNameSeparator).drop(separators);
       if (!boundary || !part.startsWith(marker, boundary.index)) continue;
       const prefix = part.slice(0, boundary.index);
-      if (packageKey(prefix) !== name) continue;
+      if (pythonName(prefix) !== name) continue;
       const end = part.slice(boundary.index + marker.length);
       if (!tail.test(end)) continue;
       // A versioned installation remains distinct from a literal x.jar.
