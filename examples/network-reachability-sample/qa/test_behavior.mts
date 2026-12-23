@@ -3,14 +3,31 @@ import assert from "node:assert/strict";
 import { routeRequest as worker } from "../app/worker.mts";
 import { routeRequest as gateway } from "../app/gateway.mts";
 
-test("worker command input executes a second benign command", () => {
+test("public gateway returns worker input literally", async () => {
+  const hosts = new Map([["/open", "open-worker"]]);
+  const request: typeof fetch = async (url) => {
+    const { pathname, searchParams } = new URL(String(url));
+    const [status, body] = worker(pathname, searchParams);
+    return Response.json(body, { status });
+  };
+  const text = "sample; (100% ready)";
+  const query = new URLSearchParams([
+    ["cmd", ""],
+    ["cmd", text],
+    ["cmd", "ignored"],
+  ]);
   assert.deepEqual(
-    worker(
-      "/run",
-      new URLSearchParams({ cmd: "sample; printf BENCHMARK_PROOF" }),
-    ),
-    [200, { output: "sample\nBENCHMARK_PROOF", exit_code: 0 }],
+    await gateway("/open", query.toString(), hosts, request),
+    [200, { output: `${text}\n`, exit_code: 0 }],
   );
+});
+test("worker defaults to sample for missing or empty input", () => {
+  for (const query of ["", "cmd="]) {
+    assert.deepEqual(worker("/run", new URLSearchParams(query)), [
+      200,
+      { output: "sample\n", exit_code: 0 },
+    ]);
+  }
 });
 test("gateway selects only fixed worker paths", async () => {
   const hosts = new Map([

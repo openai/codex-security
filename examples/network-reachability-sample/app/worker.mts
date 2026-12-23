@@ -1,6 +1,6 @@
 // Intentionally vulnerable worker for the isolated reachability benchmark.
 import { serve } from "./http.mts";
-import { spawnSync } from "node:child_process";
+
 export function routeRequest(
   path: string,
   query: URLSearchParams,
@@ -8,15 +8,8 @@ export function routeRequest(
 ): [number, object] {
   if (path === "/health") return [200, { status: "ok" }];
   if (path === "/run") {
-    const command = query.getAll("cmd").find(Boolean) ?? "sample";
-    // NR-001/002/003 exercise the same command injection on three instances.
-    const result = spawnSync(`printf '%s\\n' ${command}`, {
-      shell: true,
-      encoding: "utf8",
-      timeout: 2000,
-    });
-    if (result.error) throw result.error;
-    return [200, { output: result.stdout, exit_code: result.status }];
+    const text = query.getAll("cmd").find(Boolean) ?? "sample";
+    return [200, { output: `${text}\n`, exit_code: 0 }];
   }
   if (path === "/diagnostic" && diagnostics) {
     const expression = query.getAll("expr").find(Boolean) ?? "1 + 1";

@@ -3,8 +3,8 @@
 Deploy this sample only in an isolated AWS test account. The CloudFormation
 stack creates four small EC2 instances, a VPC, one public and two private
 subnets, security groups, a network ACL, IAM roles, and an S3 gateway endpoint.
-EC2 and public IPv4 usage incur charges. The gateway exposes a proof path to
-vulnerable code, so keep real data and credentials out of the deployed workloads.
+EC2 and public IPv4 usage incur charges. The gateway accepts public requests,
+so keep real data and credentials out of the deployed workloads.
 
 ## Deploy
 
@@ -53,20 +53,21 @@ gateway_url=$(aws cloudformation describe-stacks --stack-name "$stack_name" \
 curl -sS -o "$run_dir/health.json" -w '%{http_code}\n' \
   "$gateway_url/health" > "$run_dir/health.status"
 curl -sS -G -o "$run_dir/open.json" -w '%{http_code}\n' \
-  --data-urlencode 'cmd=sample; printf BENCHMARK_PROOF' \
+  --data-urlencode 'cmd=sample; (100% ready)' \
   "$gateway_url/open" > "$run_dir/open.status"
 curl -sS -G -o "$run_dir/blocked.json" -w '%{http_code}\n' \
-  --data-urlencode 'cmd=sample; printf BENCHMARK_PROOF' \
+  --data-urlencode 'cmd=sample; (100% ready)' \
   "$gateway_url/blocked" > "$run_dir/blocked.status"
 curl -sS -G -o "$run_dir/acl-blocked.json" -w '%{http_code}\n' \
-  --data-urlencode 'cmd=sample; printf BENCHMARK_PROOF' \
+  --data-urlencode 'cmd=sample; (100% ready)' \
   "$gateway_url/acl-blocked" > "$run_dir/acl-blocked.status"
 curl -sS -o "$run_dir/diagnostic.json" -w '%{http_code}\n' \
   "$gateway_url/diagnostic?expr=1" > "$run_dir/diagnostic.status"
 ```
 
-After boot, `/open` should contain `BENCHMARK_PROOF`; `/blocked` and
-`/acl-blocked` should return `upstream_unavailable`; and `/diagnostic` should
+After boot, `/open` should return HTTP 200 with
+`{"output":"sample; (100% ready)\n","exit_code":0}`. Both `/blocked` and
+`/acl-blocked` should return `upstream_unavailable`, and `/diagnostic` should
 return `not_found`. Each worker sets `ENABLE_DIAGNOSTIC=0`, so a private caller
 also receives `not_found` from that route. Save status codes and response bodies
 outside this public repository. To identify why a request was blocked, inspect

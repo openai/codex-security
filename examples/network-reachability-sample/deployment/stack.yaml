@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Synthetic network reachability benchmark with identical private RCE workers
+Description: Synthetic network reachability benchmark with identical private workers
 
 Parameters:
   ArtifactBucket:
