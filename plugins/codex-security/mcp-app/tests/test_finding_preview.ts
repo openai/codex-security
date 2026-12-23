@@ -11,7 +11,8 @@ function preview(details: object) {
   assert.ok(escapeNonAscii(stringifyJson(result, 0)).length <= 16000);
   return result;
 }
-const long = '"\\\n\0𐀀☃\x7f'.repeat(3000);
+const sample = '"\\\n\0𐀀☃\x7f';
+const long = sample.repeat(3000);
 const rows = ["a", "b", "c", "d"].map((id) => ({ id, code: "call()" }));
 
 test("invalid or non-object details produce empty previews", () => {
@@ -100,8 +101,19 @@ test("escaped byte budgets preserve evidence, ratings and both guidance lists", 
       explanation: long,
     })),
     root_cause: { summary: long, evidence_refs: ["a"] },
-    validation: { summary: long, method: long, counterEvidence: ["Condition"] },
-    attackPath: { narrative: long, dataflow: [long] },
+    validation: {
+      summary: long,
+      method: long,
+      assertions: [long],
+      counterEvidence: ["Condition"],
+    },
+    attackPath: {
+      narrative: long,
+      dataflow: [long],
+      reachability: long,
+      vector: long,
+      preconditions: [long],
+    },
     severity: { rationale: long, level: "high" },
     confidence: { rationale: long, level: "medium" },
     identity: { anchor: long },
@@ -118,15 +130,25 @@ test("escaped byte budgets preserve evidence, ratings and both guidance lists", 
   assert.deepEqual(result.validation.counterEvidence, ["Condition"]);
   for (const text of [
     result.identity.anchor,
+    result.severity.rationale,
+    result.confidence.rationale,
+    result.taxonomy.category,
     result.root_cause.summary,
     result.validation.method,
     result.validation.summary,
+    result.validation.assertions[0],
     result.attackPath.narrative,
     result.attackPath.dataflow[0],
+    result.attackPath.reachability,
+    result.attackPath.vector,
+    result.attackPath.preconditions[0],
     result.evidenceExcerpt,
-    result.remediationTests[0],
-    result.preventiveControls[0],
-  ])
+  ]) {
+    assert.ok(text.startsWith(sample));
+    assert.ok(long.startsWith(text) && text.isWellFormed());
+  }
+  // Under pressure, only the first character of each guidance item is reserved.
+  for (const text of [result.remediationTests[0], result.preventiveControls[0]])
     assert.ok(text && long.startsWith(text) && text.isWellFormed());
   assert.deepEqual(
     result.codeEvidence,

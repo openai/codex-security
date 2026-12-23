@@ -32,6 +32,12 @@ function assertFlag(args: readonly string[], flag: string, ...values: string[]) 
   assert.deepEqual(args.flatMap((arg, index) => arg === flag ? [args[index + 1]] : []), values, flag);
 }
 
+function assertThresholdFailure(result: {logs: string; summary: string}) {
+  assert.match(result.logs, /^::error::.*Findings meet .*threshold/m);
+  assert.match(result.summary, /Findings meet .*threshold/);
+  assert.match(result.summary, /Findings policy.*failed/);
+}
+
 function assertProvider(args: readonly string[], provider: string, auth: string, dryRun = false) {
   assert.equal(args.includes('--dry-run'), dryRun);
   assertFlag(args, '--provider', provider);
@@ -191,8 +197,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.ok(result.args.includes('--model=openai.synthetic-model'));
   assert.ok(result.args.includes('--effort=medium'));
   assert.ok(!result.args.includes('--max-cost'));
-  assert.match(result.logs, /^::error::.*Findings meet .*threshold/m);
-  assert.match(result.summary, /Findings policy.*failed/);
+  assertThresholdFailure(result);
   assert.match(result.summary, /high and above/);
   const annotation = /^::warning ([^\r\n]+)::([^\r\n]+)$/m.exec(result.logs);
   assert.ok(annotation?.[1] && annotation[2], 'PR findings must emit a GitHub warning annotation even when the severity policy fails');
@@ -714,7 +719,7 @@ test('missing SARIF does not mask a findings threshold failure', async (t) => {
   assert.equal(result.exitCode, 1); assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['policy-status'], 'failed'); assert.equal(result.outputs['report-status'], 'partial');
   assert.equal(result.outputs['sarif-upload-ready'], 'false'); assert.equal(result.outputs['high-count'], '1');
-  assert.match(result.logs, /^::error::.*Findings meet .*threshold/m);
+  assertThresholdFailure(result);
 });
 
 async function artifactHarness(t: TestContext, accept: boolean, serverUrl?: string) {

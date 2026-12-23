@@ -83,7 +83,7 @@ test('branch evidence remains inspectable with route context, control reach and 
  assert.match(trace,/data-evidence="main-proof"/);
  assert.match(trace,/data-route-branch="0" data-path-state="unreached"/);
  assert.match(trace,/b → c/);
- assert.match(trace,/Not reached.*Before step 1: Call/);
+ assert.match(trace,/Not reached[^<]*Before step 1: Call/);
  assert.match(trace,/data-evidence="branch-proof"/);
  assert.doesNotMatch(trace,/data-evidence="other-proof"/);
  assert.match(r.map,/data-edge="ab" data-path-state="stopped"/);
@@ -103,6 +103,7 @@ test('branch evidence remains inspectable with route context, control reach and 
  r.select({source:'two'});
  trace=r.trace;
  assert.match(trace,/data-route-branch="0" data-path-state="active"/);
+ assert.match(trace,/Active[^<]*Before step 1: Call/);
  assert.match(trace,/data-evidence="branch-proof"/);
  assert.match(r.map,/data-edge="auth" data-path-state="active"/);
  r.select({route:'other'});
@@ -136,7 +137,7 @@ test('branch evidence reports occurrence reach independently of shared edge high
   {edges:['reply','write'],evidence:['decision']}];
  r.render();
  assert.match(r.trace,/data-route-branch="1" data-path-state="partial"/);
- assert.match(r.trace,/1 of 2 connections/);
+ assert.match(r.trace,/Partially reached[^<]*1 of 2 connections/);
  assert.match(r.map,/data-edge="reply" data-path-state="active"/);
  assert.match(r.map,/data-edge="write" data-path-state="unreached"/);
 });
