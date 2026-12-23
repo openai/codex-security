@@ -4037,11 +4037,14 @@ remain available as diffs.
 
 With `--json`, each entry in `patches` reports one outcome.
 
-- `accepted` applies the patch and permits risk assessment and publication.
+- `accepted` applies the best reviewed patch regardless of score and permits
+  risk assessment and publication. See the [scoring rubric](../../../plugins/codex-security/multi-pass/prompt/scoring/latest.txt)
+  to interpret `score` and `feedback`.
 - `already_fixed` gives the judge’s explanation and solver checks without a
   score or edits. If every finding is already fixed, the CLI exits 0 with
   `applied: false` and skips assessment and publication.
-- `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
+- `failed` means no solver proposed a patch and the judge could not confirm
+  an existing fix. The CLI continues and exits nonzero.
 
 Each entry lists that step’s files. The total counts net changes. After
 the last accepted patch, the CLI rechecks each earlier `accepted` and
