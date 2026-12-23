@@ -50,29 +50,6 @@ const offTarget = [
   "win32-arm64",
   "win32-x64",
 ];
-// Record the reviewed ripgrep source from each Codex native archive.
-const ripgrep = new Map<string, string>();
-for (const version of [
-  "0.164.0",
-  "0.165.0",
-  "0.166.0",
-  "0.167.0",
-  "0.167.1",
-  "0.167.2",
-  "0.170.0",
-  "0.171.0",
-  "0.172.0",
-])
-  ripgrep.set(
-    version + "-linux-x64",
-    "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
-  );
-for (const version of ["0.174.0", "0.175.0", "0.177.4", "0.178.0", "0.179.0"])
-  ripgrep.set(
-    version + "-linux-x64",
-    "669cb4c755db20b26c3af3d923c042ae224c7496",
-  );
-
 const extras = [
   [
     "entrypoint.sh",
@@ -159,11 +136,24 @@ function selectScannerPayload(app: string) {
 export async function writeAttributions(root: string, wanted: Packages) {
   const app = join(root, INSTALL);
   const licenseDir = join(root, LICENSE_DIR);
-  const codexVersion = wanted["node_modules/@openai/codex-linux-x64"]!.version;
-  const rg = ripgrep.get(codexVersion);
+  const sources: Record<string, { source: string; ripgrep?: string }> =
+    readJson(join(here, "native-sources.json"));
+  function pin(name: string) {
+    const pkg = wanted["node_modules/" + name]!;
+    const spec = (pkg.name ?? name) + "@" + pkg.version;
+    const value = sources[spec];
+    assert(
+      value?.source,
+      "Review the native source and notices for " +
+        spec +
+        " in payload/native-sources.json",
+    );
+    return value;
+  }
+  const { source: codexSource, ripgrep: rg } = pin("@openai/codex-linux-x64");
   assert(
-    rg,
-    "Review the bundled ripgrep source and notice for Codex " + codexVersion,
+    rg && /^[a-f0-9]{40}$/.test(rg),
+    "Review the bundled ripgrep source and notice for " + codexSource,
   );
   const notices: Record<string, { source: string; sha256: string }> = readJson(
     join(here, "notices/sources.json"),
@@ -186,22 +176,6 @@ export async function writeAttributions(root: string, wanted: Packages) {
   const scannerSource =
     "https://github.com/openai/codex-security/tree/" +
     (process.env["SCANNER_SHA"] || "f2de46bd277e7e055d4588a728c998acabc00f3e");
-  const sources: Record<string, string> = readJson(
-    join(here, "native-sources.json"),
-  );
-  function source(name: string) {
-    const pkg = wanted["node_modules/" + name]!;
-    const spec = (pkg.name ?? name) + "@" + pkg.version;
-    const value = sources[spec];
-    assert(
-      value,
-      "Review the native source and notices for " +
-        spec +
-        " in payload/native-sources.json",
-    );
-    return value;
-  }
-  const codexSource = source("@openai/codex-linux-x64");
   const native: Record<string, string> = {
     [VENDOR + "/bin/codex"]: codexSource + "/codex-rs/cli",
     [VENDOR + "/bin/codex-code-mode-host"]:
@@ -219,7 +193,7 @@ export async function writeAttributions(root: string, wanted: Packages) {
       ...offTarget.map((p) => SCANNER + "/_bundled_plugin/mcp/native/" + p),
     );
   }
-  native[CANVAS] = source("@napi-rs/canvas-linux-x64-gnu");
+  native[CANVAS] = pin("@napi-rs/canvas-linux-x64-gnu").source;
   const records = [];
   for (const [path, source] of Object.entries(native)) {
     const digest = createHash("sha256");
