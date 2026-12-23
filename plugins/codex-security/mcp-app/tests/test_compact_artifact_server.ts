@@ -1145,6 +1145,49 @@ test("a grouped preview candidate keeps its distinct trigger through sealing", a
   );
 });
 
+test("the final scope can explain a deferred parser lead without publishing its raw evidence", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  await writeFile(
+    path.join(repo, "src/fixture.py"),
+    'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
+  );
+  await writeFile(path.join(repo, "requirements.txt"), "paper-reader==1.4.0\n");
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const claim = { scanId, handoffClaimToken };
+  const draft = { ...workerDraft([]), ...claim };
+  const candidateId = "document-marker";
+  const reason =
+    "src/fixture.py passes raw headers to paper-reader 1.4.0. Inspect the locked source to check whether a header can select a script evaluator.";
+  const candidate = { evidence: "synthetic reviewer input" };
+  await tools.call(recordDraft, {
+    ...draft,
+    complete: false,
+    reviewState: {
+      ...draft.reviewState,
+      deferred: [{ candidateId, reason, candidate }],
+    },
+  });
+  const limitation = `Follow up on ${candidateId}. ${reason}`;
+  await tools.call(recordDraft, {
+    ...draft,
+    scope: { limitations: [limitation] },
+  });
+  await tools.call(complete, claim);
+  const result = await tools.call<CompletedResult>(getCompleted, claim);
+  assert.equal(result.review.deferredCount, 1);
+  assert.deepEqual(result.findings.findings, []);
+  assert.partialDeepStrictEqual(result.manifest.scan.scope, {
+    limitations: [limitation],
+  });
+  const report = await readFile(path.join(scanDir, "report.md"), "utf8");
+  assert.ok(report.includes(limitation));
+  assert.ok(!report.includes(candidate.evidence));
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();

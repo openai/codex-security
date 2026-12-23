@@ -30,7 +30,7 @@ The generated `report.md` counts informational findings and omits their details.
 
 ## Review State And Pending Work
 
-Keep unfinished requested work and essential in-scope proof gaps in `reviewState.deferred`. Retain optional follow-up in `reviewState.openQuestions`. These notes are checkpoint bookkeeping, not measured file coverage, and do not change the scan execution outcome.
+Keep unfinished requested work and essential in-scope proof gaps in `reviewState.deferred`. Standard reports can show only the count of deferred items. On the final submission, summarize each material gap that remains open in `scope.limitations`. Include the candidate ID, relevant location, missing evidence and next check. For a parser, name the selector and locked version if known. Keep raw reviewer payloads and sensitive values out of the summary. If the check needs access outside the authorized inputs, state that prerequisite. Retain optional follow-up in `reviewState.openQuestions`. These notes are checkpoint bookkeeping, not measured file coverage, and do not change the scan execution outcome.
 
 Standard and diff drafts use `{ surfaces, explicitExclusions, deferred }`. Give surfaces meaningful labels and schema-defined dispositions, preserving saved surface IDs in updates. Retain reasons and evidence for rejected, not-applicable, and follow-up work. Open questions may be strings or `{ question, followUpPrompt? }` objects. An open question does not prevent the configured review from finishing.
 
