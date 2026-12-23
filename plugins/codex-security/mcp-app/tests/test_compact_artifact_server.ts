@@ -1030,14 +1030,25 @@ test("draft input errors identify malformed fields without echoing or dropping e
     /summary.*every step.*findings\[1\]\.attackPath\.dataflow/,
   );
   assert.doesNotMatch(error, /private label|reachability|likelihood/);
-  await tools.reject(
+  const nested = await tools.reject(
     recordDraft,
     {
       ...draft,
-      findings: [{ ...row, validation: { limitations: "Unverified" } }],
+      findings: [
+        {
+          ...row,
+          validation: { limitations: "Unverified" },
+          attackPath: {
+            dataflow: { summary: steps[0], transformations: steps[1] },
+          },
+        },
+      ],
     },
     /findings\[0\]\.validation\.limitations/,
   );
+  assert.match(nested, /transformations/);
+  assert.match(nested, /findings\[0\]\.attackPath\.dataflow/);
+  assert.doesNotMatch(nested, /private label|renders it as HTML/);
   assert.deepEqual(await snapshotScanDraft(scanDir), before);
 
   const dataflow = { summary: steps.join(" ") };

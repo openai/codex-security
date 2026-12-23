@@ -30,10 +30,16 @@ export function findingDetailSchemas(
       }),
     ],
     {
-      error: (issue) =>
-        Array.isArray(issue.input)
-          ? "Use text or {summary: text} retaining every step in order. Correct only invalid fields"
-          : undefined,
+      error: (issue) => {
+        if (Array.isArray(issue.input))
+          return "Use text or {summary: text} retaining every step in order. Correct only invalid fields";
+        // MCP omits union branches. For an object, keep the field errors
+        // from the structured branch so the caller can preserve valid steps.
+        if (issue.input && typeof issue.input === "object")
+          return issue.errors[1]
+            ?.map(({ path, message }) => `${path.join(".")}: ${message}`)
+            .join("\n");
+      },
     },
   );
 
