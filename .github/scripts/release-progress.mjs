@@ -50,21 +50,23 @@ function status(value) {
   );
 }
 
+function blockingJob(jobs) {
+  return (
+    jobs.find((job) =>
+      ["failure", "cancelled", "timed_out", "action_required"].includes(
+        job.conclusion,
+      ),
+    ) ??
+    jobs.find((job) => job.status !== "completed") ??
+    jobs.find((job) => !["skipped", "success"].includes(job.conclusion))
+  );
+}
+
 function jobStatus(jobs, run) {
-  const failed = jobs.find((job) =>
-    ["failure", "cancelled", "timed_out", "action_required"].includes(
-      job.conclusion,
-    ),
-  );
-  if (failed) return status(failed);
-  if (jobs.length === 0)
+  if (!jobs.length)
     return run?.status === "completed" ? "Not reached" : "Not started";
-  const unfinished = jobs.find((job) => job.status !== "completed");
-  if (unfinished) return status(unfinished);
-  const other = jobs.find(
-    (job) => job.conclusion !== "skipped" && job.conclusion !== "success",
-  );
-  if (other) return status(other);
+  const blocker = blockingJob(jobs);
+  if (blocker) return status(blocker);
   return jobs.some((job) => job.conclusion === "success")
     ? "Passed"
     : "Skipped";
@@ -76,10 +78,8 @@ function actionStatus(jobs, run) {
       job.name === "verify matching Action" ||
       job.name === "independently rebuild matching Action",
   );
-  if (prerequisites.length) {
-    const checks = jobStatus(prerequisites, run);
-    if (checks !== "Passed" && checks !== "Skipped") return checks;
-  }
+  const blocker = blockingJob(prerequisites);
+  if (blocker) return status(blocker);
   const publisher = jobs.find((job) => job.name === "publish matching Action");
   if (publisher) return status(publisher);
   const verifier = jobs.find((job) => job.name === "verify matching Action");

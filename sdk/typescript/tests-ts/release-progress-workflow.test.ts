@@ -72,38 +72,23 @@ function completed(name: string, conclusion: string | null = "success") {
   return { name, status: "completed", conclusion };
 }
 
-test("release verification reports a failed packaged macOS check when publication is skipped", () => {
-  const release = workflow("node-release");
-  const jobName = release.jobs["macos-review-items"]!.name!;
-  const progress = renderProgress(
-    { "node-release": { status: "completed", conclusion: "failure" } },
-    {
-      "node-release": [
-        completed("verify"),
-        completed(jobName, "failure"),
-        completed("Publish npm and container images", "skipped"),
-      ],
-    },
-    false,
-  );
-  expect(progress).toContain("| Release verification | Failed |");
-});
-
 test("verification requires at least one success and no unverified jobs", () => {
   const packaged = workflow("node-release").jobs["macos-review-items"]!.name!;
-  for (const [conclusion, expected] of [
-    ["success", "Passed"],
-    ["skipped", "Skipped"],
-    ["neutral", "Neutral"],
-    ["stale", "Stale"],
-    [null, "Not recorded"],
+  for (const [verify, conclusion, expected] of [
+    ["skipped", "success", "Passed"],
+    ["skipped", "skipped", "Skipped"],
+    ["success", "failure", "Failed"],
+    ["success", "neutral", "Neutral"],
+    ["success", "stale", "Stale"],
+    ["success", null, "Not recorded"],
   ] as const) {
     const body = renderProgress(
       { "node-release": { status: "completed", conclusion: "success" } },
       {
         "node-release": [
-          completed("verify", "skipped"),
+          completed("verify", verify),
           completed(packaged, conclusion),
+          completed("Publish npm and container images", "skipped"),
         ],
       },
       false,
