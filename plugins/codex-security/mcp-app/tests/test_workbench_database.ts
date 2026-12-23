@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
-const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
@@ -21,6 +20,7 @@ import workbenchMigrations from "../../shared/workbench-migrations.json" with { 
 import type * as Database from "../src/workbench/database.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const { openWorkbenchDatabase, databaseInfo } = (await importSource(
   "src/workbench/database.ts",
   {
