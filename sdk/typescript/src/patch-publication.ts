@@ -64,31 +64,43 @@ export function resolvePatchReviewPublisher(
         ));
   if (gitlab) return createGitLabPatchPublisher({ project: remote, run });
   const push = githubRepository(remote);
+  // --repo overrides gh's host selection, even during the pre-push lookup.
+  const ghHost = environment["GH_HOST"]?.toLowerCase();
+  if (ghHost && ghHost !== push.host)
+    throw new Error("The GitHub API host for origin must match GH_HOST.");
   const override = environment["GH_REPO"]?.toLowerCase();
   const matches = (repo: GitHubRepository) =>
     override === repo.qualified.toLowerCase() ||
     override === repo.project.toLowerCase();
-  if (!override || matches(push)) {
-    // gh authenticates during lookup. A push URL alone cannot select its API host.
+  let upstream: GitHubRepository | undefined;
+  if (override && !matches(push)) {
+    // An explicit upstream must match the fetch URL on the push host.
+    upstream = fetchRemote ? githubRepository(fetchRemote) : undefined;
+    if (!upstream || upstream.host !== push.host || !matches(upstream))
+      throw new Error(
+        "GH_REPO conflicts with the origin push and fetch destinations.",
+      );
+  }
+  const review = upstream ?? push;
+  if (!ghHost && override !== review.qualified.toLowerCase()) {
     if (
-      environment["GH_HOST"]?.toLowerCase() !== push.host &&
-      override !== push.qualified.toLowerCase() &&
+      !upstream &&
       (!fetchRemote || githubRepository(fetchRemote).host !== push.host)
     )
       throw new Error(
         "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
       );
-    return createGitHubPatchPublisher(run, push.qualified);
+    // Unlike a saved login, an enterprise environment token is not host-bound.
+    if (
+      review.host !== "github.com" &&
+      (environment["GH_ENTERPRISE_TOKEN"] ||
+        environment["GITHUB_ENTERPRISE_TOKEN"])
+    )
+      throw new Error(
+        "Set GH_HOST or a host-qualified GH_REPO to select the GitHub API host for an enterprise token.",
+      );
   }
-
-  // An explicit upstream must match the selected fetch URL. A changed gh
-  // default or an unrelated GH_REPO must never redirect the review.
-  const upstream = fetchRemote && githubRepository(fetchRemote);
-  if (upstream && upstream.host === push.host && matches(upstream))
-    return createGitHubPatchPublisher(run, upstream.qualified, push);
-  throw new Error(
-    "GH_REPO conflicts with the origin push and fetch destinations.",
-  );
+  return createGitHubPatchPublisher(run, review.qualified, upstream && push);
 }
 
 type GitHubRepository = ReturnType<typeof githubRepository>;

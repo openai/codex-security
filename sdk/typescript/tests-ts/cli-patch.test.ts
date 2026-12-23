@@ -2155,11 +2155,12 @@ describe("scan and patch workflow", () => {
   });
 
   test.each([
-    ["other.example.test:8443", undefined],
-    ["forge.example.test:9443", "team/project"],
+    ["push-only host", "other.example.test:8443", undefined, undefined],
+    ["push-only port", "forge.example.test:9443", "team/project", undefined],
+    ["single origin", undefined, undefined, "trusted.example.test:8443"],
   ] as const)(
-    "stops before committing when only the push URL selects %s",
-    async (host, override) => {
+    "rejects an unauthorized API host before committing (%s)",
+    async (_, pushHost, override, ghHost) => {
       const f = await publicationFixtures(initialPatchFiles);
       const parent = f.git("rev-parse", "HEAD");
       f.git(
@@ -2168,13 +2169,14 @@ describe("scan and patch workflow", () => {
         "origin",
         "https://forge.example.test:8443/team/project.git",
       );
-      f.git(
-        "remote",
-        "set-url",
-        "--push",
-        "origin",
-        `https://${host}/team/project.git`,
-      );
+      if (pushHost)
+        f.git(
+          "remote",
+          "set-url",
+          "--push",
+          "origin",
+          `https://${pushHost}/team/project.git`,
+        );
       const contacts: string[] = [];
       const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
         ...f,
@@ -2182,6 +2184,7 @@ describe("scan and patch workflow", () => {
           ...f.environment,
           GH_ENTERPRISE_TOKEN: "synthetic",
           GH_REPO: override,
+          GH_HOST: ghHost,
         },
         onRepositoryCommand: (cmd, args, cwd, options) => {
           if (cmd === "git" && args[0] !== "push")
@@ -2192,7 +2195,7 @@ describe("scan and patch workflow", () => {
       });
       expect(contacts).toEqual([]);
       expect(outcome.exitCode).toBe(2);
-      expect(outcome.stderr).toContain("GitHub API host");
+      expect(outcome.stderr).toContain(ghHost ? "GH_HOST" : "origin fetch URL");
       expectUncommittedPatch(f.git, parent, outcome.stderr);
     },
   );
