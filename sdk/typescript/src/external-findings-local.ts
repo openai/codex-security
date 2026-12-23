@@ -1145,13 +1145,21 @@ export async function prepareLocalImport(
   const references = [...readerSources, ...parsedSources];
   if (needsCheckout(provider)) {
     const local = checkoutReaders[provider];
-    const source = await local.checkout(
+    const checkoutArguments = [
       current,
       options.sourceRepositoryUrl,
       references,
       context.repository,
       dependencies.signal,
-    );
+    ] as const;
+    // Only Apiiro checks the source key. CrowdStrike's sixth parameter is its Cloud prefix.
+    const source =
+      provider === "apiiro"
+        ? await checkoutReaders.apiiro.checkout(
+            ...checkoutArguments,
+            options.sourceKey,
+          )
+        : await checkoutReaders[provider].checkout(...checkoutArguments);
     const bound = source
       ? await bindScannerCheckout(
           source,

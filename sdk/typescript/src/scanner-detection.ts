@@ -151,6 +151,12 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
         (text(row["appId"]) || text(row["leadId"]) || text(row["displayId"]))
       )
         candidates.add("tenzai");
+      if (
+        text(row["id"]) &&
+        text(row["riskCategory"]) &&
+        text(row["apiiroRiskUrl"])
+      )
+        candidates.add("apiiro");
       if (isArmorCodeFinding(row)) candidates.add("armorcode");
     }
   }

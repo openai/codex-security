@@ -21,6 +21,11 @@ import {
   tenzaiReportFormat,
   tenzaiSourceRepository,
 } from "./tenzai-findings.js";
+import {
+  readApiiroFindings,
+  apiiroReportFormat,
+  apiiroSourceRepository,
+} from "./apiiro-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -74,6 +79,19 @@ export const LOCAL_ONLY_PROVIDERS = {
     read: (path: string, url = "") => readTenzaiFindings(path, url),
     checkout: tenzaiSourceRepository,
   },
+  apiiro: {
+    name: "Apiiro",
+    format: apiiroReportFormat,
+    read: (path: string, url = "") => readApiiroFindings(path, url),
+    checkout: (
+      input: ExternalFindings,
+      declared: string | undefined,
+      references: readonly ExternalSourceRepository[],
+      _repository: string,
+      _signal: AbortSignal | undefined,
+      sourceKey: string,
+    ) => apiiroSourceRepository(input, declared, references, sourceKey),
+  },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
 
@@ -103,6 +121,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
+  apiiro: "apiiro",
   modelscan: "modelscan",
 } as const satisfies Record<string, LocalFindingProvider>;
 

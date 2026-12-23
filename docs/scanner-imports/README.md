@@ -25,6 +25,7 @@ CLI. The guides cover local and Cloud imports unless the table says otherwise.
 | Guide                                                       | `--provider`  | Supported input                                                                 |
 | ----------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------- |
 | [Amazon Inspector](inspector.md)                            | `inspector`   | Inspector2 `ListFindings` JSON for one Code Security repository                 |
+| [Apiiro](apiiro.md)                                         | `apiiro`      | SAST, OSS or secrets risk pages for one repository (local only)                 |
 | [ArmorCode](armorcode.md)                                   | `armorcode`   | Findings API JSON for one repository (local verified, Cloud unverified)         |
 | [AWS Continuum](continuum.md)                               | `continuum`   | Code issues with linked evidence, or saved findings and patches                 |
 | [Black Duck SCA](blackduck.md)                              | `blackduck`   | BOM-6 vulnerable components for one project version                             |
