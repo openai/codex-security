@@ -45,6 +45,7 @@ function status(value) {
       pending: "Queued",
       requested: "Queued",
       in_progress: "Running",
+      completed: "Not recorded",
     }[current] ?? current
   );
 }
@@ -63,7 +64,7 @@ function jobStatus(jobs, run) {
   const other = jobs.find(
     (job) => job.conclusion !== "skipped" && job.conclusion !== "success",
   );
-  if (other) return other.conclusion ? status(other) : "Not recorded";
+  if (other) return status(other);
   return jobs.some((job) => job.conclusion === "success")
     ? "Passed"
     : "Skipped";
@@ -75,12 +76,10 @@ function actionStatus(jobs, run) {
       job.name === "verify matching Action" ||
       job.name === "independently rebuild matching Action",
   );
-  const blocker =
-    prerequisites.find(
-      (job) =>
-        job.conclusion && !["success", "skipped"].includes(job.conclusion),
-    ) ?? prerequisites.find((job) => job.status !== "completed");
-  if (blocker) return status(blocker);
+  if (prerequisites.length) {
+    const checks = jobStatus(prerequisites, run);
+    if (checks !== "Passed" && checks !== "Skipped") return checks;
+  }
   const publisher = jobs.find((job) => job.name === "publish matching Action");
   if (publisher) return status(publisher);
   const verifier = jobs.find((job) => job.name === "verify matching Action");

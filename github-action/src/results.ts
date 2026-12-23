@@ -45,12 +45,11 @@ export interface ScanResults {
   sarifUploadReady: boolean;
 }
 
-const names = ['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif'] as const;
-export type ReportName = (typeof names)[number];
-const REPORT_FILES: ReadonlySet<string> = new Set(names);
+const REPORT_FILES = new Set(['scan-manifest.json', 'findings.json', 'coverage.json', 'exports/results.sarif'] as const);
+export type ReportName = Parameters<typeof REPORT_FILES.has>[0];
 
 /** Access only owned report files after the scanner exits; never follow links. */
-async function processReportFile(root: string, name: string, adapt?: (bytes: Buffer) => Buffer | undefined): Promise<Buffer> {
+async function processReportFile(root: string, name: ReportName, adapt?: (bytes: Buffer) => Buffer | undefined): Promise<Buffer> {
   if (!REPORT_FILES.has(name)) throw new Error('Unsupported report filename.');
   const absoluteRoot = resolve(root);
   if (await realpath(absoluteRoot) !== absoluteRoot) throw new Error('Report root must be canonical and cannot contain symlinks.');
@@ -93,7 +92,7 @@ async function processReportFile(root: string, name: string, adapt?: (bytes: Buf
   } finally { await file.close(); }
 }
 
-export function readReportFile(root: string, name: string) {
+export function readReportFile(root: string, name: ReportName) {
   return processReportFile(root, name);
 }
 

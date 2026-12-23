@@ -68,7 +68,7 @@ function identify(
   return { output: output.join(""), calls };
 }
 
-function completed(name: string, conclusion = "success") {
+function completed(name: string, conclusion: string | null = "success") {
   return { name, status: "completed", conclusion };
 }
 
@@ -103,7 +103,7 @@ test("verification requires at least one success and no unverified jobs", () => 
       {
         "node-release": [
           completed("verify", "skipped"),
-          { ...completed(packaged), conclusion },
+          completed(packaged, conclusion),
         ],
       },
       false,
@@ -145,6 +145,8 @@ test("connects the coordinator's job names to their release stages", () => {
     "Final release status",
   ])
     expect(body).toContain(`| ${row} | Passed |`);
+  finished.push(completed(jobs["action-rebuild"]!.name!, null));
+  expect(render()).toContain("| GitHub Action | Not recorded |");
 });
 
 test("main CI completions report independently of cutting a release", () => {
