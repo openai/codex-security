@@ -9759,6 +9759,7 @@ export async function main(
         "scan import",
         "scans list",
         "scans show",
+        "scans logs",
         "scans match",
         "scans compare",
         "findings list",
