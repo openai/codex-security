@@ -2662,7 +2662,6 @@ export class CodexSecurity {
             authentication.credentialType === "api_key")) &&
         (this.#dependencies.canRunDirectDeepScan?.() ??
           !process.versions["bun"]);
-      const capabilities = await pluginCapabilities(shellPluginRoot);
       // Hosted executors transfer a fixed set of files and receive exclusions
       // inline. Older local helpers also require the JSON array.
       const excludePaths = options.excludePaths ?? [];
@@ -2670,6 +2669,12 @@ export class CodexSecurity {
         ? JSON.stringify(excludePaths)
         : inlineExclusions(excludePaths);
       const largeExclusions = exclusionInput === undefined;
+      const capabilities =
+        skillName === "security-scan"
+          ? await pluginCapabilities(shellPluginRoot)
+          : largeExclusions
+            ? await pluginCapabilities(shellPluginRoot).catch(() => undefined)
+            : undefined;
       if (largeExclusions && capabilities?.["scopeFileExclusions"] !== 1) {
         exclusionInput = JSON.stringify(excludePaths);
         // cmd.exe silently drops oversized variables. Linux with 4 KiB pages
