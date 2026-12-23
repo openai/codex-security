@@ -1001,7 +1001,7 @@ export async function ignoredTrackedPaths(repo: string, scope: string) {
   }
 }
 
-function inventoryEntry(target: string, path: string) {
+export function inventoryEntry(target: string, path: string) {
   try {
     if (linkedParent(target, path)) return;
     const entry = lstat(path);

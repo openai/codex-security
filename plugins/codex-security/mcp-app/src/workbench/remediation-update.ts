@@ -178,7 +178,7 @@ export async function prepareWorker(
     throw new Error(
       "The remediation base revision changed. Regenerate the patch before applying it.",
     );
-  const check: PatchCheck = {};
+  const check: PatchCheck = { digestOnly: action === "verify" };
   let replay = current.replay_paths_json;
   if (action === "generate" || action === "verify") {
     const generate = action === "generate";
@@ -189,7 +189,7 @@ export async function prepareWorker(
         scanId,
         patch.path,
         patch.digest,
-        generate ? check : undefined,
+        check,
       ));
     if (
       !(await remediationCheckoutSnapshot(

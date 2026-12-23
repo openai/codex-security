@@ -1037,7 +1037,8 @@ test("hosted receipts preserve the session and hash MCP checkpoints as written",
 });
 
 test("hosted exclusions are normalized, sealed, and checked before dispatch", async () => {
-  const input = await fixture(["service-a/generated.ts"]);
+  // A case-insensitive checkout must not expand the host's frozen scope.
+  const input = await fixture(["service-a/Generated.ts"]);
   const executor = draftExecutor((request) => {
     expect(request.scope.excludePaths).toEqual([
       "missing",

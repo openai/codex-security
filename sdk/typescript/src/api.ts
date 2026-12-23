@@ -6025,16 +6025,19 @@ export class CodexSecurity {
     }
     const requestedTarget = options.target ?? "repository";
     validatedGitEnvironment(this.#dependencies.environment);
+    // Hosted scans already have a frozen scope shared by the executor and manifest.
+    const hosted = this.#dependencies.hostedScan?.context.scope;
     const {
       repository: repo,
       normalized,
-      excludePaths,
+      excludePaths: localExclusions,
     } = await normalizeScanScope(
       repository,
       requestedTarget,
-      options.excludePaths,
+      hosted ? undefined : options.excludePaths,
       signal,
     );
+    const excludePaths = hosted?.excludePaths ?? localExclusions;
     throwIfAborted(signal);
     const mode = options.mode ?? DEFAULT_SCAN_MODE;
     validateMode(normalized, mode);

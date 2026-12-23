@@ -306,6 +306,37 @@ test("SDK freezes the actual spelling of excluded descendants without merging di
   if (!same) expect(excludePaths).not.toContain("src/skip");
 });
 
+test("ignored tracked files are skipped after a parent becomes a junction", () => {
+  const f = fixture();
+  f.write(".gitignore", "src/ignored/\n");
+  f.write("src/keep.ts");
+  f.write("src/ignored/file.ts");
+  git(f.repo, "add", "--force", "src/ignored/file.ts");
+  expect(f.files("src")).toEqual(["src/ignored/file.ts", "src/keep.ts"]);
+  const parent = join(f.repo, "src", "ignored");
+  const outside = join(f.root, "outside");
+  renameSync(parent, outside);
+  symlinkSync(outside, parent, "junction");
+  expect(f.files("src")).toEqual(["src/keep.ts"]);
+});
+
+testPosix(
+  "projecting exclusions never probes a collapsed link/.. target",
+  async () => {
+    const f = fixture();
+    f.write("src/sub/file");
+    f.write("src/keep");
+    symlinkSync("src/sub", join(f.repo, "alias"));
+    symlinkSync("keep", join(f.repo, "keep"));
+    const { normalized } = await normalizeScanScope(
+      f.repo,
+      ["alias/../keep"],
+      ["unrelated"],
+    );
+    expect(normalized.paths).toEqual(["src/keep"]);
+  },
+);
+
 test("scoped exclusions skip linked Git entries before comparing aliases", () => {
   const f = fixture();
   f.write("src/visible.ts");

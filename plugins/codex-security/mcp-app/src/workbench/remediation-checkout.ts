@@ -1,17 +1,22 @@
-import { hash } from "node:crypto";
-import { copyFileSync, mkdtempSync, readSync, rmSync } from "node:fs";
+import { createHash, hash } from "node:crypto";
+import { copyFileSync, mkdtempSync, read, rmSync } from "node:fs";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutFailure, savedVolume } from "./scan-target";
-import { openScanReadRoot, requireScanParents } from "../scan-read-root";
+import {
+  openScanReadRoot,
+  requireScanParents,
+  sameVersion,
+  type ScanFile,
+} from "../scan-read-root";
 import { verifyCompletionFiles } from "./completion-parent";
 import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   directoryContentDigest,
-  fileHash,
   gitSelection,
   worktreeContentDigest,
 } from "./checkout-digest";
@@ -242,7 +247,50 @@ export async function remediationCheckoutSnapshot(
   return snapshot;
 }
 
-export type PatchCheck = { verify?: () => void };
+const readChunk = promisify(read);
+
+async function verifiedPatch(
+  file: ScanFile,
+  digest: string,
+  digestOnly = false,
+) {
+  const version = file.stat();
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const verify = async (output?: Buffer) => {
+    const sha = createHash("sha256");
+    let position = 0;
+    for (;;) {
+      const { bytesRead } = await readChunk(file.descriptor, {
+        buffer,
+        position,
+      });
+      if (!bytesRead) break;
+      if (BigInt(position + bytesRead) > version.size)
+        throw new Error(patchMismatch);
+      const chunk = buffer.subarray(0, bytesRead);
+      sha.update(chunk);
+      output?.set(chunk, position);
+      position += bytesRead;
+    }
+    if (
+      BigInt(position) !== version.size ||
+      !sameVersion(version, file.stat()) ||
+      "sha256:" + sha.digest("hex") !== digest
+    )
+      throw new Error(patchMismatch);
+  };
+  // Reject large replacements before allocating. Only replay and
+  // generation need a second pass over the same descriptor.
+  await verify();
+  let bytes;
+  if (!digestOnly) {
+    bytes = Buffer.allocUnsafe(Number(version.size));
+    await verify(bytes);
+  }
+  return { version, bytes };
+}
+
+export type PatchCheck = { digestOnly?: boolean; verify?: () => void };
 
 export async function requireMatchingPatchDigest(
   database: DatabaseSync,
@@ -261,51 +309,38 @@ export async function requireMatchingPatchDigest(
       "Scan directory must be an existing canonical non-symlink directory.",
     );
   const reader = openScanReadRoot(directory, true);
-  let actual;
-  let bytes;
+  let file: ScanFile | null = null;
   try {
     const uid = process.geteuid?.();
     const identity = reader.verify();
     if (uid !== undefined && identity.uid !== BigInt(uid))
       throw new Error("Scan directory must be owned by the current user.");
     if (uid !== undefined) requireScanParents(directory, uid);
+    let path: string;
     try {
-      const path = portableRelativePath(relative, "Patch path");
-      if (check) {
-        const file = reader.openFile(path);
-        if (!file) throw new Error("The reviewed patch file was not found.");
-        try {
-          // Reject a large replacement before allocating, then reread only the
-          // verified extent from the same descriptor. Hash the bytes we use.
-          const version = file.stat();
-          if (!file.matchesSha256(version, digest))
-            throw new Error(patchMismatch);
-          bytes = Buffer.allocUnsafe(Number(version.size));
-          for (let offset = 0; offset < bytes.length;) {
-            const count = readSync(file.descriptor, bytes, {
-              offset,
-              position: offset,
-            });
-            if (!count) throw new Error(patchMismatch);
-            offset += count;
-          }
-          const versions = new Map([[path, version]]);
-          check.verify = () =>
-            verifyCompletionFiles(directory, identity, versions);
-        } finally {
-          file.close();
-        }
-        actual = hash("sha256", bytes, "buffer");
-      } else actual = (await fileHash(reader, path)).digest;
-      reader.verify();
+      path = portableRelativePath(relative, "Patch path");
+      file = reader.openFile(path);
     } catch (cause) {
       if (check) throw cause;
       throw new Error(patchError);
     }
+    if (!file)
+      throw new Error(
+        check ? "The reviewed patch file was not found." : patchError,
+      );
+    const { version, bytes } = await verifiedPatch(
+      file,
+      digest,
+      !check || check.digestOnly,
+    );
+    if (check) {
+      const versions = new Map([[path, version]]);
+      check.verify = () => verifyCompletionFiles(directory, identity, versions);
+    }
+    reader.verify();
+    return bytes;
   } finally {
+    file?.close();
     reader.close();
   }
-  if ("sha256:" + actual.toString("hex") !== digest)
-    throw new Error(patchMismatch);
-  return bytes;
 }

@@ -52,6 +52,7 @@ import {
   directoryPaths,
   encodeGitPath,
   ignoredTrackedPaths,
+  inventoryEntry,
   runRipgrep,
 } from "./inventory-git";
 import { PREVIEW_BYTES, renderTextPreview, sampleFile } from "./source-preview";
@@ -367,7 +368,8 @@ export async function generateInventory(
       const prefix =
         requested === "." || requested.startsWith("./") ? "./" : "";
       for (const path of await ignoredTrackedPaths(repo, resolvedScope))
-        if (regular(append(repo, path))) record(prefix + path, absolute);
+        if (inventoryEntry(repo, append(repo, path))?.isFile())
+          record(prefix + path, absolute);
     }
   } else if (diff) {
     if (

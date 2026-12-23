@@ -724,14 +724,17 @@ export async function normalizeScanScope(
       ?.split(sep)
       .join("/");
     if (!requested || requested === selected) return;
-    // Confirm a linked repository or collapsed link/.. still selects this target.
-    const path = join(root, requested);
-    if (path !== candidate) {
-      const actual = await abortable(
-        () => realpath(path, { encoding: "buffer" }).catch(nullIfMissingPath),
-        signal,
-      );
-      if (!actual?.equals(Buffer.from(resolve(root, selected)))) return;
+    // POSIX resolves links before .., so never probe a different, collapsed path.
+    if (candidate !== resolve(candidate)) {
+      let parent = "/";
+      for (const part of candidate.split("/")) {
+        if (
+          part === ".." &&
+          (await abortable(() => lstat(parent), signal)).isSymbolicLink()
+        )
+          return;
+        parent = join(parent, part);
+      }
     }
     const parts = requested.split("/");
     for (const path of literal) {
