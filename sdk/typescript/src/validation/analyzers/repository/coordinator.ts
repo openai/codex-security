@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { ResourceInvocation } from "../../linked-resources.js";
 import type { JsonObject } from "../../../config.js";
 import { errorMessage } from "../../../errors.js";
 import { isRecord } from "../../../record.js";
@@ -11,8 +12,7 @@ import {
 export interface DependencyCoordinatorEvents {
   item(
     event: Readonly<Record<string, unknown>>,
-    read: (server: string, uri: string) => Promise<unknown>,
-    invocation: { threadId: string; callId: string },
+    invocation: ResourceInvocation,
   ): Promise<void>;
   usage?(value: ScanTokenUsage): void;
   startup?(
@@ -31,15 +31,15 @@ export interface DependencyCoordinatorEvents {
 type UsageSnapshot = ScanTokenUsage & { maxWrites?: number };
 
 /** Checkpoint for one replacement native process. The CLI-owned MCP session stays alive. */
-export interface DependencyCoordinatorRecovery {
+export class DependencyCoordinatorRecovery {
   threadId?: string;
   turnId?: string;
-  sent: boolean;
-  terminalError: boolean;
+  sent = false;
+  terminalError = false;
   pendingCorrection?: { afterTurn: string; prompt: string };
-  parents: Map<string, string>;
-  pendingWrites: Set<string>;
-  usage: Map<string, UsageSnapshot>;
+  readonly parents = new Map<string, string>();
+  readonly pendingWrites = new Set<string>();
+  readonly usage = new Map<string, UsageSnapshot>();
 }
 
 function mayChangeState(item: Record<string, unknown>) {
@@ -191,9 +191,9 @@ function isStaleUsage(value: ScanTokenUsage, previous: ScanTokenUsage) {
 export function createDependencyCoordinatorSession(
   events: DependencyCoordinatorEvents,
   send: (request: JsonObject) => void,
-  recovery?: DependencyCoordinatorRecovery,
+  recovery = new DependencyCoordinatorRecovery(),
 ) {
-  const parents = recovery?.parents ?? new Map<string, string>();
+  const { parents, usage } = recovery;
   let root: string | undefined;
   let closed = false;
   let finishedTurn: string | undefined;
@@ -206,7 +206,6 @@ export function createDependencyCoordinatorSession(
     }
   >();
   const work = new Set<Promise<void>>();
-  const usage = recovery?.usage ?? new Map<string, UsageSnapshot>();
   let failure: unknown;
 
   function owns(id: string) {
@@ -353,8 +352,8 @@ export function createDependencyCoordinatorSession(
       const threadId = params["threadId"];
       if (typeof threadId !== "string" || !owns(threadId)) return false;
       const item = params["item"];
-      if (recovery && method === "error") recovery.terminalError = true;
-      if (recovery && isRecord(item) && typeof item["id"] === "string") {
+      if (method === "error") recovery.terminalError = true;
+      if (isRecord(item) && typeof item["id"] === "string") {
         const key = JSON.stringify([threadId, item["id"]]);
         if (method === "item/started" && mayChangeState(item))
           recovery.pendingWrites.add(key);
@@ -379,17 +378,17 @@ export function createDependencyCoordinatorSession(
         ) {
           const callId = item["id"];
           const task = events
-            .item(
-              event,
-              (server, uri) =>
+            .item(event, {
+              threadId,
+              callId,
+              read: (server, uri) =>
                 readResource({
                   threadId,
                   originCallId: callId,
                   server,
                   uri,
                 }),
-              { threadId, callId },
-            )
+            })
             .catch((error: unknown) => {
               failure ??= error;
             })
@@ -416,29 +415,26 @@ export function createDependencyCoordinatorSession(
           if (previous && isStaleUsage(value, previous)) return false;
           let snapshot: UsageSnapshot = value;
           // Emit new usage before the host builds the completed turn report.
-          if (recovery) {
-            const input = value.input_tokens - (previous?.input_tokens ?? 0);
-            const reads =
-              value.cached_input_tokens - (previous?.cached_input_tokens ?? 0);
-            const priorWrites =
-              previous?.maxWrites ?? previous?.cache_write_input_tokens ?? 0;
-            const missing = value.cache_write_input_tokens_reported === false;
-            if (missing) {
-              // Missing snapshots can add at most one write per new input token
-              // that wasn't a cache read. Retain this bound across reconnects.
-              snapshot = {
-                ...value,
-                // A replay below the last measured count is stale even after a gap.
-                cache_write_input_tokens:
-                  previous?.cache_write_input_tokens ?? 0,
-                maxWrites: priorWrites + (input - reads),
-              };
-            }
-            const delta = previous
-              ? subtractTokenUsage(value, previous, priorWrites)
-              : value;
-            if (delta && delta.total_tokens > 0) events.usage?.(delta);
+          const input = value.input_tokens - (previous?.input_tokens ?? 0);
+          const reads =
+            value.cached_input_tokens - (previous?.cached_input_tokens ?? 0);
+          const priorWrites =
+            previous?.maxWrites ?? previous?.cache_write_input_tokens ?? 0;
+          const missing = value.cache_write_input_tokens_reported === false;
+          if (missing) {
+            // Missing snapshots can add at most one write per new input token
+            // that wasn't a cache read. Retain this bound across reconnects.
+            snapshot = {
+              ...value,
+              // A replay below the last measured count is stale even after a gap.
+              cache_write_input_tokens: previous?.cache_write_input_tokens ?? 0,
+              maxWrites: priorWrites + (input - reads),
+            };
           }
+          const delta = previous
+            ? subtractTokenUsage(value, previous, priorWrites)
+            : value;
+          if (delta && delta.total_tokens > 0) events.usage?.(delta);
           usage.set(threadId, snapshot);
         }
       }
@@ -451,10 +447,6 @@ export function createDependencyCoordinatorSession(
     close() {
       closed = true;
       for (const pending of requests.values()) pending.reject();
-      if (!recovery) {
-        for (const value of usage.values()) events.usage?.(value);
-        usage.clear();
-      }
     },
   };
 }

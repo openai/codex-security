@@ -21,13 +21,7 @@ const reviewSchema = z.strictObject({
 
 export type SynthesisOptions = Pick<
   DependencyAgentRequest,
-  | "directory"
-  | "signal"
-  | "model"
-  | "effort"
-  | "codex"
-  | "cyberAccessProgram"
-  | "onUsage"
+  "directory" | "signal" | "onUsage"
 > & { runAgent(request: DependencyAgentRequest): Promise<string> };
 
 // Aggregate the reviewed findings. Drafts, excerpts and raw tool results stay

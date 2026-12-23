@@ -315,33 +315,21 @@ test("duplicate arms cannot silently bias results", () => {
 });
 
 test("delivery counts failed attempts even when completed pairs favor treatment", () => {
-  const baseline = { expectedCount: 5, foundCount: 4, recall: 0.8 };
-  const usage = {
-    input_tokens: 80,
-    cached_input_tokens: 40,
-    output_tokens: 20,
-  };
+  const both = { foundCount: 2, recall: 1 };
   const { arms, paired } = summarizeRuns([
-    { ...completed(1, "baseline", baseline), usage },
-    { ...completed(2, "baseline", baseline), usage },
-    {
-      ...completed(1, "time-aware", {
-        expectedCount: 5,
-        foundCount: 5,
-        recall: 1,
-      }),
-      usage,
-    },
+    completed(1, "baseline", { foundCount: 1, recall: 0.5 }),
+    completed(2, "baseline", both),
+    completed(1, "time-aware", both),
     {
       ...attempt(2, "time-aware"),
       status: "failed",
-      expectedCount: 5,
+      expectedCount: 2,
       error: "scan failed",
-      usage: { ...usage, input_tokens: 140 },
+      usage: { input_tokens: 140, cached_input_tokens: 40, output_tokens: 20 },
     },
   ]);
   assert.equal(paired.completedPairs, 1);
-  assert.equal(paired.meanDelta.recall, 1 - 0.8);
+  assert.equal(paired.meanDelta.recall, 0.5);
   const clean = {
     needsAdjudication: 0,
     safeControlFindings: 0,
@@ -351,17 +339,17 @@ test("delivery counts failed attempts even when completed pairs favor treatment"
   };
   assert.deepEqual(arms.baseline.delivery, {
     reportQuality: { ...clean, reports: 2 },
-    foundCount: 8,
-    expectedCount: 10,
-    recall: 0.8,
-    tokensPerFound: 25,
+    foundCount: 3,
+    expectedCount: 4,
+    recall: 0.75,
+    tokensPerFound: 80,
   });
   assert.deepEqual(arms["time-aware"].delivery, {
     reportQuality: { ...clean, reports: 1 },
-    foundCount: 5,
-    expectedCount: 10,
+    foundCount: 2,
+    expectedCount: 4,
     recall: 0.5,
-    tokensPerFound: 52,
+    tokensPerFound: 140,
   });
 });
 

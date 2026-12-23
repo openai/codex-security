@@ -5,11 +5,11 @@ import { runComparison } from "./experiment.mts";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 
-async function trial(reasoningEffort: string, budgetMinutes = 5) {
+async function trial(reasoningEffort: string) {
   const experiment = {
     model: "example",
-    pairs: 2,
-    budgetMinutes,
+    pairs: 3,
+    budgetMinutes: 5,
     reasoningEffort,
     source: { file: "original" },
     evaluator: { grade: "a" },
@@ -33,66 +33,66 @@ async function trial(reasoningEffort: string, budgetMinutes = 5) {
   return { experiment, runs };
 }
 
-test("pair within the same time allowance, retaining failures and planned gaps", async () => {
-  const control = await trial("xhigh");
-  const candidate = await trial("high");
-  candidate.runs.reverse();
-  candidate.runs.shift();
-  control.runs.pop();
-  const rows = pairEffortRuns(control, candidate);
+const control = await trial("xhigh");
+const candidate = await trial("high");
+
+test("pair by allowance, retaining failed and one-sided results", () => {
+  const [failed, timed, , baseline] = candidate.runs;
+  const rows = pairEffortRuns(
+    { ...control, runs: control.runs.slice(0, 3) },
+    { ...candidate, runs: [baseline, timed, failed] },
+  );
   assert.deepEqual(
     rows.map(({ pair, variant, control, candidate }) => [
       pair,
       variant,
-      control?.status,
-      candidate?.status,
+      control && control.status,
+      candidate && candidate.status,
     ]),
     [
       [1, "baseline", "completed", "failed"],
       [1, "time-aware", "completed", "completed"],
-      [2, "baseline", undefined, undefined],
-      [2, "time-aware", "completed", "completed"],
+      [2, "baseline", null, "completed"],
+      [2, "time-aware", "completed", null],
+      [3, "baseline", null, null],
+      [3, "time-aware", null, null],
     ],
   );
   assert.deepEqual(rows[0].candidate?.usage, { input_tokens: 10 });
-  assert.equal(rows[2].control, null);
-  assert.equal(rows[2].candidate, null);
 });
 
-test("require the same fixture, runtime and allowance across efforts", async () => {
-  const control = await trial("xhigh");
-  const candidate = await trial("high");
-  const changed = await trial("high", 10);
+test("require the same fixture, runtime and allowance across efforts", () => {
   assert.throws(() => pairEffortRuns(control, control), /Only reasoningEffort/);
-  assert.throws(() => pairEffortRuns(control, changed), /Only reasoningEffort/);
-  candidate.experiment.source.file = "modified";
-  assert.throws(
-    () => pairEffortRuns(control, candidate),
-    /Only reasoningEffort/,
-  );
-  candidate.experiment.source.file = "original";
-  candidate.experiment.codexExecutable.files[0].sha256 = "another";
-  assert.throws(
-    () => pairEffortRuns(control, candidate),
-    /Only reasoningEffort/,
-  );
+  for (const change of [
+    { budgetMinutes: 10 },
+    { source: { file: "modified" } },
+    { codexExecutable: { files: [{ path: "codex", sha256: "another" }] } },
+  ]) {
+    const experiment = { ...candidate.experiment, ...change };
+    assert.throws(
+      () => pairEffortRuns(control, { experiment, runs: [] }),
+      /Only reasoningEffort/,
+    );
+  }
 });
 
-test("reject duplicate attempts and records from a different experiment", async () => {
-  const control = await trial("xhigh");
-  const candidate = await trial("high");
-  candidate.runs.push(candidate.runs[0]);
-  assert.throws(() => pairEffortRuns(control, candidate), /Duplicate/);
-  candidate.runs.pop();
+test("reject duplicate attempts and records from a different experiment", () => {
+  const [first] = candidate.runs;
+  assert.throws(
+    () => pairEffortRuns(control, { ...candidate, runs: [first, first] }),
+    /Duplicate/,
+  );
   for (const change of [
-    { pair: 3 },
+    { pair: 4 },
     { status: undefined },
     { status: "pending" },
     { reasoningEffort: "xhigh" },
     { advisoryBudgetMinutes: 5 },
   ]) {
-    const copy = structuredClone(candidate);
-    Object.assign(copy.runs[0], change);
-    assert.throws(() => pairEffortRuns(control, copy), /does not match/);
+    const runs = [Object.assign({ ...first }, change)];
+    assert.throws(
+      () => pairEffortRuns(control, { ...candidate, runs }),
+      /does not match/,
+    );
   }
 });
