@@ -248,6 +248,14 @@ test.each([
     { GH_HOST: "FORGE.example.test:443", GH_ENTERPRISE_TOKEN: "synthetic" },
   ],
   [
+    "https://forge.example.test/team/project.git",
+    "forge.example.test",
+    {
+      GH_REPO: "FORGE.example.test:443/team/project",
+      GH_ENTERPRISE_TOKEN: "synthetic",
+    },
+  ],
+  [
     "https://tenant.ghe.com/team/project.git",
     "tenant.ghe.com",
     { GH_TOKEN: "synthetic-cloud", GH_ENTERPRISE_TOKEN: "synthetic-server" },

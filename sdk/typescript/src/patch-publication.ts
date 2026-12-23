@@ -58,12 +58,10 @@ export function resolvePatchReviewPublisher(
       "gh removes www. from the GitHub API host. Select the intended host without www. in origin.",
     );
   // --repo overrides gh's host selection, even during the pre-push lookup.
-  const ghHost = environment["GH_HOST"]
-    ?.toLowerCase()
-    .replace(/^([^:]+|\[[^\]]+\]):443$/u, "$1");
+  const ghHost = normalizeGitHubSelection(environment["GH_HOST"]);
   if (ghHost && ghHost !== push.host && ghHost !== push.transportHost)
     throw new Error("The GitHub API host for origin must match GH_HOST.");
-  const override = environment["GH_REPO"]?.toLowerCase();
+  const override = normalizeGitHubSelection(environment["GH_REPO"]);
   // Saved overrides may name ssh.github.com when the remote uses that alias.
   const qualified = (repo: GitHubRepository) =>
     override === repo.qualified.toLowerCase() ||
@@ -103,6 +101,13 @@ export function resolvePatchReviewPublisher(
 
 type GitHubRepository = ReturnType<typeof githubRepository>;
 const githubProject = /^[\w-]+\/[\w.-]+$/u;
+
+// URL.host omits the default HTTPS port. Match it for HOST and HOST/OWNER/REPO.
+function normalizeGitHubSelection(value: string | undefined) {
+  return value
+    ?.toLowerCase()
+    .replace(/^([^:/]+|\[[^\]]+\]):443(?=$|\/[^/]+\/[^/]+$)/u, "$1");
+}
 
 function githubRepository(remote: string) {
   const parsed = parseGitRemote(remote);
