@@ -52,8 +52,8 @@ export function runWorkflowScript(
       "-c",
       `codex-security() {
   printf '%s\\0' "$@" > "${argumentsPath}"
-  printf '%s\\n' "$MOCK_STDOUT"
-  printf '%s' "$MOCK_STDERR" >&2
+  printf '{"mock":true}\\n'
+  printf '%s' "\${MOCK_STDERR:-}" >&2
   return "$MOCK_EXIT_CODE"
 }
 ${script}`,
@@ -66,8 +66,6 @@ ${script}`,
         SYSTEMROOT: process.env["SYSTEMROOT"],
         BEDROCK_MODEL_ID: "example.model",
         MOCK_EXIT_CODE: "0",
-        MOCK_STDOUT: '{"mock":true}',
-        MOCK_STDERR: "",
         ...env,
       },
     },
