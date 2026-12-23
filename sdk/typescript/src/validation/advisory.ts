@@ -14,7 +14,10 @@ import {
   pythonRangeMatches,
   pythonVersionMatches,
 } from "./python-version.js";
+import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions } from "./maven-version.js";
+import { compareNugetVersions } from "./nuget-version.js";
+import { compareRubyVersions } from "./ruby-version.js";
 import { dependencyRecordHash } from "./record-hash.js";
 import { evidenceJsonValue } from "./evidence.js";
 import { findingGroupRoots } from "../finding-catalogue.js";
@@ -626,6 +629,13 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
+// These ecosystems use the same comparison for ranges and listed releases.
+const releaseOrder = new Map([
+  ["NuGet", compareNugetVersions],
+  ["Packagist", compareComposerVersions],
+  ["RubyGems", compareRubyVersions],
+]);
+
 // OSV events may arrive in any order. The latest transition reached by this
 // release decides its status. Limits apply to the entire timeline.
 function inRange(
@@ -640,6 +650,7 @@ function inRange(
     if (ecosystem === "PyPI") return comparePythonVersions(left, right);
     if (["npm", "Go", "crates.io"].includes(ecosystem))
       return compareVersions("semver", left, right);
+    return releaseOrder.get(ecosystem)?.(left, right);
   }
   if (compare(version, version) === undefined) return;
   const later = (current: string | undefined, next: string) =>
@@ -731,8 +742,11 @@ export function affectedByOsvEntry(
   const matches = (entry.versions ?? []).map((listed) => {
     if (ecosystem === "Go" || ecosystem === "npm")
       return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
-    if (ecosystem !== "PyPI") return false;
-    return pythonVersionMatches(version, listed);
+    if (ecosystem === "PyPI") return pythonVersionMatches(version, listed);
+    const compare = releaseOrder.get(ecosystem);
+    if (!compare) return false;
+    const order = compare(version, listed);
+    return order === undefined ? undefined : order === 0;
   });
   const ranges = entry.ranges ?? [];
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI

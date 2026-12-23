@@ -86,19 +86,26 @@ export function waitForBusyDatabase(error: unknown, attempt: number) {
   return setTimeout(50 * 2 ** attempt);
 }
 
+export type DatabaseOptions = { deferred?: boolean; emptyIfMissing?: boolean };
+// Lookups can repair existing history but must not create a new profile.
+export const historyLookup = { deferred: true, emptyIfMissing: true } as const;
+
 export async function openWorkbenchDatabase(
   databasePath: string,
-  { deferred = false }: { deferred?: boolean } = {},
+  { deferred = false, emptyIfMissing }: DatabaseOptions = {},
 ): Promise<DatabaseSync> {
   try {
     const { DatabaseSync } = requireSqlite();
-    const filename = sqliteFilename(databasePath);
-    createStateDirectory(dirname(databasePath));
+    const empty =
+      emptyIfMissing && !lstatSync(databasePath, { throwIfNoEntry: false });
+    const filename = empty ? ":memory:" : sqliteFilename(databasePath);
+    if (!empty) createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
       const database = new DatabaseSync(filename);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
+        if (empty) return database;
         database.exec("PRAGMA journal_mode = WAL");
         chmodSync(databasePath, 0o600);
         return database;
@@ -117,7 +124,7 @@ export async function openWorkbenchDatabase(
 // Await the entire action, including deferred file work, before closing.
 export async function withWorkbenchDatabase<T>(
   path: string,
-  options: { deferred?: boolean },
+  options: DatabaseOptions,
   action: (db: DatabaseSync) => T,
 ) {
   const db = await openWorkbenchDatabase(path, options);

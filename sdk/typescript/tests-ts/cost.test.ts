@@ -114,6 +114,29 @@ test.each(["index", "receipt"])(
   },
 );
 
+test.each([false, true])(
+  "receipts past the safe integer range leave the total unmeasured (index=%p)",
+  async (indexed) => {
+    const usage = basicUsage(100, 10);
+    const tracker = costTracker(await codexHome(), {
+      model: "synthetic-unpriced-model",
+      readBudgetUsage: indexed
+        ? async () => ({ usage: tokenUsage(usage), complete: true })
+        : undefined,
+    });
+    tracker.start("standard");
+    tracker.recordUsage(basicUsage(Number.MAX_SAFE_INTEGER, 0), "standard");
+    tracker.recordUsage(basicUsage(2, 0), "leads");
+    tracker.recordUsage(basicUsage(3, 0), "validation");
+    const { measurement } = await tracker.stop();
+    expect(measurement).toMatchObject(
+      indexed
+        ? { usage, coverage: "partial", warnings: ["usage_scope_incomplete"] }
+        : { usage: null, coverage: "unavailable", threadCount: 3 },
+    );
+  },
+);
+
 test("a partial owned subtotal includes spending absent from local session logs", async () => {
   const home = await codexHome();
   const observed: Array<[number, boolean]> = [];
@@ -1404,6 +1427,45 @@ describe("live scan cost tracking", () => {
       expect(snapshot.cost).not.toHaveProperty("cacheWriteInputTokensReported");
     },
   );
+
+  test("an overflowed rollout total retains the measured thread scope on stop", async () => {
+    const home = await codexHome();
+    const maximum = basicUsage(Number.MAX_SAFE_INTEGER, 0);
+    await writeSession(home, scanThreadId, maximum);
+    await writeScanWorker(home, "worker", basicUsage(1, 0));
+    const { measurement } = await startCostTracker(home).stop();
+    expect(measurement).toMatchObject({
+      usage: null,
+      threadCount: 2,
+      coverageScope: ["thread:scan-thread", "thread:worker"],
+    });
+  });
+
+  test("leaves a thread unmeasured when its responses pass the safe integer range", async () => {
+    const home = await codexHome();
+    const rollout = await writeSession(home, scanThreadId, basicUsage(100, 10));
+    const responses = [Number.MAX_SAFE_INTEGER, 2, 3].map((input, index) =>
+      nativeUsageRecord(
+        scanThreadId,
+        `response-${index}`,
+        basicUsage(input, 0),
+      ),
+    );
+    const stale = basicUsage(101, 20);
+    await appendRecords(rollout, [...responses, legacyUsageRecord(stale)]);
+    const { measurement } = await startCostTracker(home).stop();
+    expect(measurement).toMatchObject({
+      usage: null,
+      coverage: "unavailable",
+      missingThreadCount: 1,
+    });
+    const fallback = await startCostTracker(home).stop(stale);
+    expect(fallback.measurement).toMatchObject({
+      usage: stale,
+      coverage: "partial",
+      missingThreadCount: 1,
+    });
+  });
 
   test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {
     const home = await codexHome();
