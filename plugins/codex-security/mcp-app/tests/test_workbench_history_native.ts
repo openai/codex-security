@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
@@ -290,9 +290,19 @@ if (process.platform === "win32")
     const { repository, path, start, git } = checkout(t, "source.txt");
     await start(repository, "registered");
 
-    // Stage the launcher on the user profile drive, as the CLI does. The
-    // source checkout of the plugin can be on a different drive in CI.
-    const plugin = resolve(repository, "..", "staged plugin");
+    // A launcher on another drive would pass even with the root lookup bug.
+    const drive = parse(git).root.toLowerCase();
+    const staging = [dirname(repository), process.env.USERPROFILE].find(
+      (path) =>
+        path && parse(realpathSync.native(path)).root.toLowerCase() === drive,
+    );
+    if (!staging) return t.skip("Set TEMP to a directory on the Git drive");
+    const plugin = mkdtempSync(
+      join(realpathSync.native(staging), "staged plugin-"),
+    );
+    t.after(() =>
+      rmSync(plugin, { recursive: true, force: true, maxRetries: 10 }),
+    );
     const launcher = "launch_codex_security_mcp.cmd";
     const scripts = join(plugin, "scripts");
     mkdirSync(scripts, { recursive: true });
@@ -307,11 +317,12 @@ if (process.platform === "win32")
     const check = (targetPath: string, selectedGit?: string) =>
       execFileSync(
         process.env.ComSpec!,
-        ["/d", "/c", launcher, "--check-deep-scan-target"],
+        ["/d", "/c", `.\\${launcher}`, "--check-deep-scan-target"],
         {
           cwd: scripts,
           env: {
             ...process.env,
+            PATH: dirname(git),
             CODEX_MCP_NODE_PATH: process.execPath,
             CODEX_SECURITY_GIT: selectedGit,
           },
