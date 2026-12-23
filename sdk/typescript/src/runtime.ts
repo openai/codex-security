@@ -2550,7 +2550,7 @@ export function resolveCodexCommand(
 
 export async function codexExecutableReadPaths(
   command: string,
-): Promise<string[]> {
+): Promise<[executable: string] | [launcher: string, native: string]> {
   const executable = await realpath(command);
   const packageJson = resolve(dirname(executable), "..", "package.json");
   try {

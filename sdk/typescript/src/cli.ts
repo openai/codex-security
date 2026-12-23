@@ -2103,21 +2103,25 @@ export async function hasStoredChatGPTSignIn(
   return isChatGPTLogin(ambient);
 }
 
+function standardPatchDirectory(server: SkillCommandOutput["appServer"]) {
+  return server?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation &&
+    server.patchRole === undefined
+    ? server.directory
+    : undefined;
+}
+
 // Resolve once per CLI invocation, before the first write-enabled patch.
 // Later findings and verification must not repeat package or symlink discovery.
 export function nativeSkillRunner(): CliDependencies["runCodex"] {
   let pinned: CodexCommand | undefined;
   return async (args, output, environment, input) => {
     let command = pinned ?? resolveCodexCommand(environment);
-    if (
-      !pinned &&
-      output?.appServer?.threadSource ===
-        CODEX_SECURITY_THREAD_SOURCES.remediation &&
-      !output.appServer.patchRole
-    ) {
-      // For the npm launcher, the last path is its resolved native binary.
-      const paths = await codexExecutableReadPaths(command.command);
-      pinned = command = { ...command, command: paths.at(-1)! };
+    if (!pinned && standardPatchDirectory(output?.appServer) !== undefined) {
+      const [bin, native = bin] = await codexExecutableReadPaths(
+        command.command,
+      );
+      pinned ??= { ...command, command: native };
+      command = pinned;
     }
     return runCodexSkillCommand(args, output, command, environment, input);
   };
@@ -2448,11 +2452,11 @@ async function runCodexSkillProcess(
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
     let checkPatchAccount = false;
+    const patchDirectory = standardPatchDirectory(output?.appServer);
     const checkPatchInstall =
-      output?.appServer?.threadSource ===
-        CODEX_SECURITY_THREAD_SOURCES.remediation && !output.appServer.patchRole
-        ? await patchInstallCheck(command.command, output.appServer.directory)
-        : undefined;
+      patchDirectory === undefined
+        ? undefined
+        : await patchInstallCheck(command.command, patchDirectory);
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const directory = await realpath(
