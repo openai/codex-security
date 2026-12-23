@@ -4,7 +4,7 @@ import { symlink } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { bundledMcpServerUrl, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,

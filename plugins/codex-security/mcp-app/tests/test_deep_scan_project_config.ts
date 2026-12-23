@@ -8,6 +8,7 @@ import { test } from "node:test";
 import * as z from "zod/v4";
 import { asRecord, isRecord } from "../src/record.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import {
   installedPlugin,
@@ -101,7 +102,7 @@ await test("unsupported settings and contradictory time aliases fail before laun
         /Unsupported.*codex, scan.knowledge_base/,
       ],
     ] as const) {
-      await writeFile(path, JSON.stringify(input));
+      await writeJson(path, input);
       await assert.rejects(readDeepScanProjectConfig(path, root), message);
     }
   } finally {
@@ -340,10 +341,7 @@ await test("built MCP setup previews and saves the selected project before scan 
 
     const validationPath = join(root, "validation.json");
     const writeSelection = () =>
-      writeFile(
-        validationPath,
-        JSON.stringify({ scan: { mode: "standard", validation } }),
-      );
+      writeJson(validationPath, { scan: { mode: "standard", validation } });
     const standard = {
       targetPath,
       scope: ".",
@@ -353,27 +351,20 @@ await test("built MCP setup previews and saves the selected project before scan 
     const configPath = (scanId: string) =>
       join(root, "state", "validation-providers", scanId + ".json");
     const assertBound = async (scanId: string) =>
-      assert.deepEqual(
-        JSON.parse(await readFile(configPath(scanId), "utf8")),
-        validation,
-      );
+      assert.deepEqual(await readJson(configPath(scanId)), validation);
 
-    await writeFile(
-      validationPath,
-      JSON.stringify({ scan: { validation, max_time_minutes: 30 } }),
-    );
+    await writeJson(validationPath, {
+      scan: { validation, max_time_minutes: 30 },
+    });
     await reject(
       "inspect_codex_security_setup",
       standard,
       /scan.max_time_minutes/,
     );
     // Manual providers alone never authorize automatic submission.
-    await writeFile(
-      validationPath,
-      JSON.stringify({
-        scan: { validation: { continuum: validation.continuum, tenzai } },
-      }),
-    );
+    await writeJson(validationPath, {
+      scan: { validation: { continuum: validation.continuum, tenzai } },
+    });
     const manual = await inspect(standard);
     assert.equal(manual.validationProvider, undefined);
     await writeSelection();
@@ -404,10 +395,9 @@ await test("built MCP setup previews and saves the selected project before scan 
     const args = { targetPath, projectConfigPath: validationPath };
     const promptTool = "start_codex_security_prompt_only_scan";
     await reject(tool, args, /ENOENT.*validation\.json/);
-    await writeFile(
-      validationPath,
-      JSON.stringify({ scan: { validation, exclude_paths: ["fixture.py"] } }),
-    );
+    await writeJson(validationPath, {
+      scan: { validation, exclude_paths: ["fixture.py"] },
+    });
     await reject(promptTool, standard, /scan.exclude_paths/);
     for (const [name, input] of [
       [tool, args],
@@ -429,20 +419,17 @@ await test("built MCP setup previews and saves the selected project before scan 
     }
 
     const optInPath = join(root, "share.json");
-    await writeFile(
-      optInPath,
-      JSON.stringify({
-        scan: {
-          validation: {
-            provider: "continuum",
-            continuum: {
-              ...validation.continuum,
-              include_local_validation: true,
-            },
+    await writeJson(optInPath, {
+      scan: {
+        validation: {
+          provider: "continuum",
+          continuum: {
+            ...validation.continuum,
+            include_local_validation: true,
           },
         },
-      }),
-    );
+      },
+    });
     await writeSelection();
     const target = { targetPath, userContext: "check rejoin sharing" };
     const optedIn = await call(tool, {
