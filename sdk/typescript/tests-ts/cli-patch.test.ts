@@ -2155,11 +2155,12 @@ describe("scan and patch workflow", () => {
   });
 
   test.each([
-    ["other.example.test:8443", undefined],
-    ["forge.example.test:9443", "team/project"],
+    ["push-only host", "other.example.test:8443", undefined, undefined],
+    ["push-only port", "forge.example.test:9443", "team/project", undefined],
+    ["single origin", undefined, undefined, "trusted.example.test:8443"],
   ] as const)(
-    "stops before committing when only the push URL selects %s",
-    async (host, override) => {
+    "rejects an unauthorized API host before committing (%s)",
+    async (_, pushHost, override, ghHost) => {
       const f = await publicationFixtures(initialPatchFiles);
       const parent = f.git("rev-parse", "HEAD");
       f.git(
@@ -2168,13 +2169,14 @@ describe("scan and patch workflow", () => {
         "origin",
         "https://forge.example.test:8443/team/project.git",
       );
-      f.git(
-        "remote",
-        "set-url",
-        "--push",
-        "origin",
-        `https://${host}/team/project.git`,
-      );
+      if (pushHost)
+        f.git(
+          "remote",
+          "set-url",
+          "--push",
+          "origin",
+          `https://${pushHost}/team/project.git`,
+        );
       const contacts: string[] = [];
       const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
         ...f,
@@ -2182,6 +2184,7 @@ describe("scan and patch workflow", () => {
           ...f.environment,
           GH_ENTERPRISE_TOKEN: "synthetic",
           GH_REPO: override,
+          GH_HOST: ghHost,
         },
         onRepositoryCommand: (cmd, args, cwd, options) => {
           if (cmd === "git" && args[0] !== "push")
@@ -2192,7 +2195,7 @@ describe("scan and patch workflow", () => {
       });
       expect(contacts).toEqual([]);
       expect(outcome.exitCode).toBe(2);
-      expect(outcome.stderr).toContain("GitHub API host");
+      expect(outcome.stderr).toContain(ghHost ? "GH_HOST" : "origin fetch URL");
       expectUncommittedPatch(f.git, parent, outcome.stderr);
     },
   );
@@ -2222,51 +2225,73 @@ describe("scan and patch workflow", () => {
     expectUncommittedPatch(f.git, parent, outcome.stderr);
   });
 
-  test("rechecks the patch destination after provider lookup and on resume", async () => {
-    const f = await publicationFixtures(initialPatchFiles);
-    const other = join(dirname(f.remote), "other.git");
-    let lookups = 0;
-    let pushes = 0;
-    const fixtures: Parameters<typeof dependencies>[0] = {
-      ...f,
-      onRepositoryCommand: (cmd, args, cwd, options) => {
-        if (cmd === "git" && args[0] !== "push")
-          return runGitRepositoryCommand(cmd, args, cwd, options);
-        if (cmd === "git") pushes++;
-        else if (args[1] === "list") {
-          lookups++;
-          f.git("remote", "set-url", "--push", "origin", other);
-          return "[]";
-        }
-        return "";
-      },
-    };
-    const first = await runWorkflow([...savedPatch, "--create-pr"], fixtures);
-    expect(first.exitCode, first.stderr).toBe(2);
-    expect(first.stderr).toContain("publication destination changed");
-    expect(first.stderr).toContain(`--resume-pr ${branch}`);
-    const digest = f.git(
-      "config",
-      "--local",
-      "--get",
-      `branch.${branch}.codexSecurityPatchTarget`,
-    );
-    expect(digest).toMatch(/^[0-9a-f]{64}$/);
-    const retry = await runWorkflow(resume, fixtures);
-    expect(retry.exitCode, retry.stderr).toBe(2);
-    expect(retry.stderr).toContain("changed since the patch commit was saved");
-    f.git("remote", "set-url", "--push", "origin", f.remote);
-    const redirected = await runWorkflow(resume, {
-      ...fixtures,
-      environment: { GH_REPO: "example/other" },
-    });
-    expect(redirected.exitCode, redirected.stderr).toBe(2);
-    expect(redirected.stderr).toContain(
-      "changed since the patch commit was saved",
-    );
-    expect(lookups).toBe(1);
-    expect(pushes).toBe(0);
-  });
+  test.each([undefined, ""])(
+    "rechecks the patch destination after lookup and on resume (initial GH_HOST=%p)",
+    async (GH_HOST) => {
+      const f = await publicationFixtures(initialPatchFiles);
+      const origin = "https://forge.example.test/team/project.git";
+      f.git("remote", "set-url", "origin", origin);
+      const url = "https://forge.example.test/team/project/pull/1";
+      let lookups = 0;
+      let pushes = 0;
+      const fixtures: Parameters<typeof dependencies>[0] = {
+        ...f,
+        environment: { ...f.environment, GH_HOST },
+        onRepositoryCommand: (cmd, args, cwd, options) => {
+          if (cmd === "git" && args[0] !== "push")
+            return runGitRepositoryCommand(cmd, args, cwd, options);
+          if (cmd === "git") pushes++;
+          else if (args[1] === "list") {
+            if (++lookups === 1)
+              f.git("remote", "set-url", "--push", "origin", f.remote);
+            return "[]";
+          }
+          return cmd === "gh" ? url : "";
+        },
+      };
+      const first = await runWorkflow([...savedPatch, "--create-pr"], fixtures);
+      expect(first.exitCode, first.stderr).toBe(2);
+      expect(first.stderr).toContain("publication destination changed");
+      expect(first.stderr).toContain(`--resume-pr ${branch}`);
+      const digest = f.git(
+        "config",
+        "--local",
+        "--get",
+        `branch.${branch}.codexSecurityPatchTarget`,
+      );
+      expect(digest).toMatch(/^[0-9a-f]{64}$/);
+      const environment = {
+        ...f.environment,
+        GH_ENTERPRISE_TOKEN: "synthetic",
+        GH_HOST: "forge.example.test",
+      };
+      async function expectRejectedRetry(
+        overrides: NodeJS.ProcessEnv = {},
+        reason = "changed since the patch commit was saved",
+      ) {
+        const retry = await runWorkflow(resume, {
+          ...fixtures,
+          environment: { ...environment, ...overrides },
+        });
+        expect(retry.exitCode, retry.stderr).toBe(2);
+        expect(retry.stderr).toContain(reason);
+        expect(lookups).toBe(1);
+        expect(pushes).toBe(0);
+      }
+      await expectRejectedRetry();
+      f.git("remote", "set-url", "--push", "origin", origin);
+      await expectRejectedRetry({ GH_REPO: "team/project" });
+      await expectRejectedRetry({ GH_HOST: "other.example.test" }, "GH_HOST");
+
+      const confirmed = await runWorkflow(resume, { ...fixtures, environment });
+      expect(confirmed.exitCode, confirmed.stderr).toBe(0);
+      expect(JSON.parse(confirmed.stdout)).toEqual({
+        pullRequest: { branch, url },
+      });
+      expect(lookups).toBe(2);
+      expect(pushes).toBe(1);
+    },
+  );
 
   test.each(["--assess-patch-risk", "--create-pr"])(
     "stops %s if patching selects a different worktree at the same commit",

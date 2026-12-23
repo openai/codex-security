@@ -222,7 +222,44 @@ test.each([
     "forge.example.test",
     {},
   ],
-  ["ssh://git@ssh.github.com:443/team/project.git", "github.com", {}],
+  [
+    "ssh://git@ssh.github.com:443/team/project.git",
+    "github.com",
+    { GH_ENTERPRISE_TOKEN: "synthetic" },
+  ],
+  [
+    "ssh://git@ssh.github.com/team/project.git",
+    "github.com",
+    { GH_HOST: "github.com" },
+  ],
+  [
+    "git@ssh.github.com:team/project.git",
+    "github.com",
+    { GH_HOST: "github.com" },
+  ],
+  [
+    "git@ssh.github.com:team/project.git",
+    "github.com",
+    { GH_HOST: "ssh.github.com", GH_REPO: "ssh.github.com/team/project" },
+  ],
+  [
+    "https://forge.example.test:443/team/project.git",
+    "forge.example.test",
+    { GH_HOST: "FORGE.example.test:443", GH_ENTERPRISE_TOKEN: "synthetic" },
+  ],
+  [
+    "https://forge.example.test/team/project.git",
+    "forge.example.test",
+    {
+      GH_REPO: "FORGE.example.test:443/team/project",
+      GH_ENTERPRISE_TOKEN: "synthetic",
+    },
+  ],
+  [
+    "https://tenant.ghe.com/team/project.git",
+    "tenant.ghe.com",
+    { GH_TOKEN: "synthetic-cloud", GH_ENTERPRISE_TOKEN: "synthetic-server" },
+  ],
   ["ssh://git@gitlab.example.test/team/project.git", "gitlab.example.test", {}],
   [
     "ssh://git@gitlab.example.test/team/project.git",
@@ -383,7 +420,71 @@ test.each([
 );
 
 test.each([
-  { GH_HOST: "forge.example.test:8443" },
+  "team/project",
+  "forge.example.test:8443/team/project",
+  "upstream/project",
+  "forge.example.test:8443/upstream/project",
+])("GH_REPO=%s cannot override the API port in GH_HOST", (GH_REPO) => {
+  expect(() =>
+    resolvePatchReviewPublisher(
+      "https://forge.example.test:8443/team/project.git",
+      { GH_HOST: "forge.example.test", GH_REPO },
+      async () => "",
+      "https://forge.example.test:8443/upstream/project.git",
+    ),
+  ).toThrow("GH_HOST");
+});
+
+test.each([
+  { GH_ENTERPRISE_TOKEN: "synthetic" },
+  { GITHUB_ENTERPRISE_TOKEN: "synthetic", GH_REPO: "upstream/project" },
+])("requires an explicit Enterprise API host with %j", (environment) => {
+  expect(() =>
+    resolvePatchReviewPublisher(
+      "git@forge.example.test:team/project.git",
+      environment,
+      async () => "",
+      "https://forge.example.test/upstream/project.git",
+    ),
+  ).toThrow("leave GH_REPO unchanged");
+});
+
+test.each([
+  { GH_HOST: "ssh.github.com" },
+  { GH_REPO: "ssh.github.com/team/project" },
+])("rejects an SSH alias override when origin does not use it (%j)", (env) => {
+  const origin = "https://github.com/team/project.git";
+  expect(() =>
+    resolvePatchReviewPublisher(origin, env, async () => "", origin),
+  ).toThrow();
+});
+
+test("rejects an API host that gh would rewrite", () => {
+  expect(() =>
+    resolvePatchReviewPublisher(
+      "https://www.forge.example.test/team/project.git",
+      {
+        GH_HOST: "www.forge.example.test:443",
+        GH_ENTERPRISE_TOKEN: "synthetic",
+      },
+      async () => "",
+      "https://mirror.example.test/team/project.git",
+    ),
+  ).toThrow("www.");
+});
+
+test.each([":443", "forge.example.test:8443:443"])(
+  "rejects malformed GH_HOST=%s",
+  (GH_HOST) => {
+    const origin = "https://forge.example.test:8443/team/project.git";
+    expect(() =>
+      resolvePatchReviewPublisher(origin, { GH_HOST }, async () => "", origin),
+    ).toThrow("GH_HOST");
+  },
+);
+
+test.each([
+  { GH_HOST: "FORGE.example.test:8443" },
   { GH_REPO: "forge.example.test:8443/team/project" },
 ])(
   "allows an explicitly selected Enterprise host with %j",
@@ -391,7 +492,7 @@ test.each([
     const calls: string[] = [];
     const publisher = resolvePatchReviewPublisher(
       "https://forge.example.test:8443/team/project.git",
-      environment,
+      { ...environment, GH_ENTERPRISE_TOKEN: "synthetic" },
       async (_command, args) => {
         calls.push(args[args.indexOf("--repo") + 1]!);
         return args[1] === "list" ? "[]" : "";
@@ -413,7 +514,10 @@ test("publishes a fork to the selected upstream and recovers only its own review
   let created = false;
   const publisher = resolvePatchReviewPublisher(
     "git@example.test:contributor/project.git",
-    { GH_REPO: "upstream/project" },
+    {
+      GH_REPO: "example.test/upstream/project",
+      GITHUB_ENTERPRISE_TOKEN: "synthetic",
+    },
     async (_, args) => {
       calls.push(args);
       if (args[1] === "create") {

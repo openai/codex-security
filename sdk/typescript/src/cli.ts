@@ -254,6 +254,7 @@ import {
   type ExternalFindings,
 } from "./external-findings.js";
 import {
+  isGitLabRemote,
   publishPatchReview,
   resolvePatchReviewPublisher,
   type RunPatchReviewCommand,
@@ -11154,7 +11155,7 @@ async function capturePatchTarget(
 ) {
   const git = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository, { trim: false });
-  const read = async () => {
+  const read = async (receipt?: string) => {
     const { environment } = dependencies;
     // A no-op patch needs no remote, even with --create-pr.
     const hasOrigin =
@@ -11176,27 +11177,41 @@ async function capturePatchTarget(
       hasOrigin && git(["remote", "get-url", "--push", "--all", "origin"]),
     ]);
     // Keep credentials out of the receipt. Preserve the order of push URLs.
-    const digest = sha256Text(
-      JSON.stringify([
-        checkout,
-        origin,
-        destinations,
-        publish && [
-          environment["GH_REPO"],
-          environment["GH_HOST"],
-          environment["GITLAB_HOST"],
-          environment["GITLAB_URI"],
-          environment["GL_HOST"],
-        ],
-      ]),
-    );
+    const targetDigest = (ghHost?: string) =>
+      sha256Text(
+        JSON.stringify([
+          checkout,
+          origin,
+          destinations,
+          publish && [
+            environment["GH_REPO"],
+            ghHost,
+            environment["GITLAB_HOST"],
+            environment["GITLAB_URI"],
+            environment["GL_HOST"],
+          ],
+        ]),
+      );
+    const ghHost = environment["GH_HOST"];
+    const digest = targetDigest(ghHost);
+    // A retry may add GH_HOST to confirm the saved GitHub destination.
+    // The publisher verifies that host, and every operation checks the full digest.
+    if (
+      receipt &&
+      receipt !== digest &&
+      !(
+        ghHost &&
+        (receipt === targetDigest() || receipt === targetDigest("")) &&
+        destinations &&
+        !isGitLabRemote(destinations.replace(/\r?\n$/u, ""), environment)
+      )
+    )
+      throw new CodexSecurityError(
+        "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
+      );
     return { digest, directory, origin, destinations };
   };
-  const initial = await read();
-  if (saved && saved !== initial.digest)
-    throw new CodexSecurityError(
-      "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
-    );
+  const initial = await read(saved);
   return {
     digest: initial.digest,
     publisher(run: RunPatchReviewCommand) {
