@@ -1548,24 +1548,50 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 const usageLimit = "You’ve hit your usage limit. Try again later.";
 const policy = "The input was rejected by the content policy.";
 
-test("canceling after a quota stop aborts pending refusal checks", async () => {
-  const { fixture, store } = await coordinatorFixture({ workers: 1 });
-  const lookup = Promise.withResolvers<AbortSignal>();
-  const coordinator = startCoordinator(fixture, store, {
-    async run(request) {
-      const quota = codexWorkerTurnError(usageLimit);
-      request.onNonRetryableError?.(quota);
-      lookup.resolve(request.refusalSignal!);
-      await once(request.refusalSignal!, "abort");
-      throw quota;
-    },
+for (const status of ["canceled", "failed", "replaced"] as const)
+  test(`a ${status} coordinator stops pending refusal checks after quota`, async () => {
+    const { fixture, store } = await coordinatorFixture({ workers: 1 });
+    store.run.coordinatorGeneration = 2;
+    const lookup = Promise.withResolvers<AbortSignal>();
+    const coordinator = startCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          const quota = codexWorkerTurnError(usageLimit);
+          request.onNonRetryableError?.(quota);
+          lookup.resolve(request.refusalSignal!);
+          await once(request.refusalSignal!, "abort");
+          throw quota;
+        },
+      },
+      {
+        run: store.run,
+        threadId: "owner",
+        observeReplacement: async (next, signal) => {
+          signal.throwIfAborted();
+          return { ...next, status: "succeeded" };
+        },
+      },
+    );
+    const signal = await lookup.promise;
+    assert.equal(signal.aborted, false);
+    if (status === "canceled") coordinator.cancel("stop");
+    if (status === "failed") {
+      store.run.status = status;
+      store.run.error = "stop";
+      coordinator.failExternallyPersisted("stop");
+    }
+    if (status === "replaced") {
+      store.run.coordinatorGeneration++;
+      await coordinator.renewHeartbeat();
+    }
+    assert.equal(signal.aborted, true);
+    const terminal = await coordinator.settled();
+    assert.equal(terminal.status, status === "replaced" ? "succeeded" : status);
+    if (status === "failed") assert.equal(terminal.error, "stop");
+    assert.deepEqual(store.failureMessages, []);
   });
-  const signal = await lookup.promise;
-  assert.equal(signal.aborted, false);
-  coordinator.cancel("stop");
-  assert.equal(signal.reason, "stop");
-  assert.equal((await coordinator.settled()).status, "canceled");
-});
 
 for (const source of [
   "callback",

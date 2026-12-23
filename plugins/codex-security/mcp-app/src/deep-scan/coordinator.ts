@@ -118,6 +118,7 @@ export class DeepScanCoordinator {
     this.abortController.signal,
     this.discoveryDeadline.signal,
   ]);
+  private readonly refusalStop = new AbortController();
   private readonly observationAbortController = new AbortController();
   private readonly clock: DeepScanClock;
   private readonly log: DeepScanLogger;
@@ -151,14 +152,6 @@ export class DeepScanCoordinator {
       }
     };
     this.artifacts = createDeepScanArtifacts(this.state.scanDir);
-    // A plugin quota pause waits for native refusal checks on failed turns.
-    // Explicit cancellation and the discovery deadline still bound those checks.
-    const refusalStop = new AbortController();
-    this.abortController.signal.addEventListener("abort", () => {
-      const { reason } = this.abortController.signal;
-      if (!shouldPauseForUsageLimit(this.state, reason))
-        refusalStop.abort(reason);
-    });
     this.discoveryWorkers = new DeepScanWorkerRunner({
       run: this.state,
       store: options.store,
@@ -169,13 +162,12 @@ export class DeepScanCoordinator {
       random: options.random ?? Math.random,
       log: this.log,
       retryDelaysMs: options.retryDelaysMs ?? RETRY_DELAYS_MS,
-      onNonRetryableError: (error) => this.abortController.abort(error),
+      onNonRetryableError: (error) => this.stopWorkers(error),
       signal: this.discoverySignal,
       scanSignal: this.abortController.signal,
       refusalSignal: AbortSignal.any([
-        refusalStop.signal,
+        this.refusalStop.signal,
         this.discoveryDeadline.signal,
-        this.observationAbortController.signal,
       ]),
     });
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
@@ -231,6 +223,14 @@ export class DeepScanCoordinator {
     }
   }
 
+  private stopWorkers(reason: unknown) {
+    this.abortController.abort(reason);
+    // Quota waits for native refusal checks. A later terminal stop must
+    // reach them even when the worker signal has already aborted.
+    // Do not attribute a sibling's denial to the worker whose probe stopped.
+    if (!shouldPauseForUsageLimit(this.state, reason)) this.refusalStop.abort();
+  }
+
   private markCanceled() {
     this.state = { ...this.state, status: "canceled" };
     if (this.state.resumeAvailable) {
@@ -248,7 +248,7 @@ export class DeepScanCoordinator {
       scanId: this.state.scanId,
       reason,
     });
-    this.abortController.abort(reason);
+    this.stopWorkers(reason);
     this.observationAbortController.abort(reason);
     // The cancel operation returns promptly. Terminal waiters remain attached
     // until worker cleanup and stopped-result publication settle.
@@ -366,7 +366,7 @@ export class DeepScanCoordinator {
       scanId: this.state.scanId,
       reason,
     });
-    this.abortController.abort(reason);
+    this.stopWorkers(reason);
     // The caller already persisted this failure. Keep that stable state while
     // run() waits for workers instead of rewriting it as cancellation.
   }
@@ -452,7 +452,7 @@ export class DeepScanCoordinator {
       if (!this.setupComplete && !this.state.error) {
         this.logFailure("setup_failed", error);
       }
-      this.abortController.abort(errorMessage(error));
+      this.stopWorkers(errorMessage(error));
       if (this.canceled || this.externallyFailed) return;
       unconfirmedPause = await this.persistFailure(error);
       if (this.canceled || this.externallyFailed) return;
@@ -645,7 +645,7 @@ export class DeepScanCoordinator {
     const refusal = await this.options.executor.readParentRefusal?.();
     if (!refusal || this.terminal || this.abortController.signal.aborted)
       return;
-    this.abortController.abort(new DeepScanNonRetryableError(refusal));
+    this.stopWorkers(new DeepScanNonRetryableError(refusal));
   }
 
   private async renewHeartbeat(): Promise<void> {
@@ -700,7 +700,7 @@ export class DeepScanCoordinator {
     this.state = current;
     clearTimeout(this.heartbeatTimeout);
     this.heartbeatTimeout = undefined;
-    this.abortController.abort("deep_scan_coordinator_lease_lost");
+    this.stopWorkers("deep_scan_coordinator_lease_lost");
     if (
       !this.canceled &&
       current.status === "running" &&
@@ -1079,7 +1079,7 @@ export class DeepScanCoordinator {
           previousFindings,
         );
       } catch (error) {
-        this.abortController.abort(error);
+        if (!this.abortController.signal.aborted) this.stopWorkers(error);
         throw error;
       }
     });
