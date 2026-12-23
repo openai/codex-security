@@ -2052,6 +2052,40 @@ to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
 Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
 rights on credential paths to trusted accounts.
 
+#### Rescan a checkout with unverified history
+
+If the workbench says a checkout “no longer matches its recorded security
+scan history,” first verify that the path contains the repository you intend
+to scan. On macOS, remounting a volume can change its device number. When
+older scans lack a verified repository identity and volume UUID, the path
+and inode alone cannot establish that this is the original checkout.
+
+Leave the old database and scan directories in place. To inspect the original
+findings from a trusted, intact scan directory, use its path. The CLI checks
+the saved artifacts and prints the findings without opening the history
+database.
+
+```sh
+codex-security export /path/to/old-scan --export-format json --output -
+```
+
+This requires a supported sealed scan. It cannot establish ownership by the
+current checkout or show later triage decisions. Looking up a scan by ID can
+upgrade the database and refresh reports at their saved paths.
+
+To start a separate CLI history, choose a new private directory outside the
+old state directory, the checkout, and any enclosing repository. From the
+repository root, run the following with an unused directory name.
+
+```sh
+mkdir -m 700 "$HOME/codex-security-fresh" &&
+  CODEX_SECURITY_STATE_DIR="$HOME/codex-security-fresh" codex-security scan .
+```
+
+Use the same setting for subsequent scans and history commands. You may
+need to sign in again. The new history does not inherit the old findings
+or triage decisions. This shell command leaves Desktop's settings unchanged.
+
 ### Progress and cost
 
 Interactive scans show full-screen progress. The dashboard title uses the resolved
