@@ -999,12 +999,23 @@ export async function ignoredTrackedPaths(repo: string, scope: string) {
   }
 }
 
+export function inventoryEntry(target: string, path: string) {
+  try {
+    if (linkedParent(target, path)) return;
+    const entry = lstat(path);
+    if (entry.isFile() || entry.isDirectory()) return entry;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+  }
+}
+
 export function scopedGitListing(
   repository: string,
   target: string,
   prefix: string,
   ignoreCase: Buffer,
-  excluded?: (path: string) => boolean,
+  excluded?: (path: string, literalOnly?: boolean) => boolean,
 ) {
   const scopeParts = prefix ? prefix.split("/") : [];
   const depth = scopeParts.length;
@@ -1043,14 +1054,17 @@ export function scopedGitListing(
       }
       if (!matching.get(indexed)) return;
     }
+    // Literal exclusions need no access to the file or its parents.
     const local = parts.slice(depth);
-    if (!excluded?.(append(target, local.join(sep)))) return local;
+    if (!excluded?.(append(target, local.join(sep)), true)) return local;
   }
-  const resolvePath = gitPathResolver(
-    repository,
-    ignoreCase,
-    (parts) => scopedPath(parts) !== undefined,
-  );
+  const resolvePath = gitPathResolver(repository, ignoreCase, (parts) => {
+    const local = scopedPath(parts);
+    if (!local) return false;
+    if (!excluded || !local.length) return true;
+    const path = append(target, local.join(sep));
+    return !!inventoryEntry(target, path) && !excluded(path);
+  });
   function selected(name: string) {
     const parts = resolvePath(name);
     if (parts.length < depth || parts.some((part) => sourceMetadata.has(part)))
@@ -1064,7 +1078,7 @@ export function scopedGitListing(
 
 export async function directoryPaths(
   target: string,
-  excluded?: (path: string) => boolean,
+  excluded?: (path: string, literalOnly?: boolean) => boolean,
 ): Promise<string[] | undefined> {
   const root = await git(target, ["rev-parse", "--show-toplevel"]);
   if (root.status !== 0 || !root.stdout.length) return undefined;
@@ -1101,15 +1115,9 @@ export async function directoryPaths(
     const parts = selected(name);
     if (!parts?.length) continue;
     const path = append(target, parts.join(sep));
-    let metadata;
-    try {
-      if (linkedParent(target, path)) continue;
-      metadata = lstat(path);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") continue;
-      throw error;
-    }
+    // Reject linked entries before looking up any exclusion spellings.
+    const metadata = inventoryEntry(target, path);
+    if (!metadata || excluded?.(path)) continue;
     found.add(path);
     if (metadata.isDirectory()) {
       // The parent index still identifies a gitlink at a mount boundary.

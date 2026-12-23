@@ -61,11 +61,18 @@ export function* ancestors(path: string): Iterable<string> {
     if (dirname(current) === current) return;
   }
 }
+// Missing spellings can be distinct on a case-sensitive volume. Other lookup
+// failures cannot establish that a requested exclusion is safe to ignore.
+export function sameExistingFile(left: string, right: string): boolean {
+  const options = { bigint: true, throwIfNoEntry: false } as const;
+  const a = statSync(fsPath(left), options);
+  const b = statSync(fsPath(right), options);
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
+}
+
 export function sameFile(left: string, right: string): boolean {
   try {
-    const a = statSync(fsPath(left), { bigint: true }),
-      b = statSync(fsPath(right), { bigint: true });
-    return a.dev === b.dev && a.ino === b.ino;
+    return sameExistingFile(left, right);
   } catch {
     return false;
   }
@@ -89,11 +96,11 @@ export function gitPathResolver(
   root: string,
   ignoreCase?: Buffer,
   selected?: (prefix: string[]) => boolean,
+  key = (name: string) => name.normalize().toLowerCase(),
 ) {
   type Entry = { name: string; directory: boolean };
   const cache = new Map<string, Map<string, Entry[]>>();
   const fold = ignoreCase?.toString().trim() === "true";
-  const key = (name: string) => name.normalize().toLowerCase();
   const info = (path: string) =>
     lstatSync(fsPath(path), { bigint: true, throwIfNoEntry: false });
   return (raw: string) => {

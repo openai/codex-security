@@ -1,16 +1,22 @@
-import { hash } from "node:crypto";
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash, hash } from "node:crypto";
+import { copyFileSync, mkdtempSync, read, rmSync } from "node:fs";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
-import { join, posix, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutFailure, savedVolume } from "./scan-target";
-import { openScanReadRoot, requireScanParents } from "../scan-read-root";
+import {
+  openScanReadRoot,
+  requireScanParents,
+  sameVersion,
+  type ScanFile,
+} from "../scan-read-root";
+import { verifyCompletionFiles } from "./completion-parent";
 import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   directoryContentDigest,
-  fileHash,
   gitSelection,
   worktreeContentDigest,
 } from "./checkout-digest";
@@ -20,6 +26,7 @@ import { scanCheckoutScope, setupTools } from "./repository-scope";
 const changed =
   "Repository HEAD changed. Regenerate the remediation patch against the current checkout.";
 const patchError = "Patch path must identify a scan-local regular file.";
+const patchMismatch = "Patch digest does not match the scan-local patch file.";
 
 export function readScan(database: DatabaseSync, scanId: string) {
   const query = database.prepare(`
@@ -240,47 +247,99 @@ export async function remediationCheckoutSnapshot(
   return snapshot;
 }
 
+const readChunk = promisify(read);
+
+async function verifiedPatch(
+  file: ScanFile,
+  digest: string,
+  digestOnly = false,
+) {
+  const version = file.stat();
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const verify = async (output?: Buffer) => {
+    const sha = createHash("sha256");
+    let position = 0;
+    for (;;) {
+      const { bytesRead } = await readChunk(file.descriptor, {
+        buffer,
+        position,
+      });
+      if (!bytesRead) break;
+      if (BigInt(position + bytesRead) > version.size)
+        throw new Error(patchMismatch);
+      const chunk = buffer.subarray(0, bytesRead);
+      sha.update(chunk);
+      output?.set(chunk, position);
+      position += bytesRead;
+    }
+    if (
+      BigInt(position) !== version.size ||
+      !sameVersion(version, file.stat()) ||
+      "sha256:" + sha.digest("hex") !== digest
+    )
+      throw new Error(patchMismatch);
+  };
+  // Verify a large file before allocating according to its reported size.
+  // Smaller patches can be collected and verified in a single pass.
+  if (!digestOnly && version.size > buffer.length) await verify();
+  const bytes = digestOnly
+    ? undefined
+    : Buffer.allocUnsafe(Number(version.size));
+  await verify(bytes);
+  return { version, bytes };
+}
+
+export type PatchCheck = { digestOnly?: boolean; verify?: () => void };
+
 export async function requireMatchingPatchDigest(
   database: DatabaseSync,
   scanId: string,
   relative: string | null,
   digest: string | null,
+  check?: PatchCheck,
 ) {
   if (relative === null || digest === null)
     throw new Error(
       "Generated remediation states require a scan-local patch path and digest.",
     );
-  if (relative.startsWith("/") || relative.split("/").includes(".."))
-    throw new Error(patchError);
   const { directory } = readScan(database, scanId);
-  let reader;
-  try {
-    if (resolvedPathText(directory) !== resolve(directory)) throw new Error();
-    reader = openScanReadRoot(directory, true);
-  } catch {
+  if (resolvedPathText(directory) !== resolve(directory))
     throw new Error(
       "Scan directory must be an existing canonical non-symlink directory.",
     );
-  }
-  let actual;
+  const reader = openScanReadRoot(directory, true);
+  let file: ScanFile | null = null;
   try {
     const uid = process.geteuid?.();
-    if (uid !== undefined && reader.verify().uid !== BigInt(uid))
+    const identity = reader.verify();
+    if (uid !== undefined && identity.uid !== BigInt(uid))
       throw new Error("Scan directory must be owned by the current user.");
     if (uid !== undefined) requireScanParents(directory, uid);
+    let path: string;
     try {
-      const path = portableRelativePath(
-        posix.normalize(relative),
-        "Patch path",
-      );
-      actual = (await fileHash(reader, path)).digest;
-      reader.verify();
-    } catch {
+      path = portableRelativePath(relative, "Patch path");
+      file = reader.openFile(path);
+    } catch (cause) {
+      if (check) throw cause;
       throw new Error(patchError);
     }
+    if (!file)
+      throw new Error(
+        check ? "The reviewed patch file was not found." : patchError,
+      );
+    const { version, bytes } = await verifiedPatch(
+      file,
+      digest,
+      !check || check.digestOnly,
+    );
+    if (check) {
+      const versions = new Map([[path, version]]);
+      check.verify = () => verifyCompletionFiles(directory, identity, versions);
+    }
+    reader.verify();
+    return bytes;
   } finally {
+    file?.close();
     reader.close();
   }
-  if ("sha256:" + actual.toString("hex") !== digest)
-    throw new Error("Patch digest does not match the scan-local patch file.");
 }

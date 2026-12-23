@@ -5,6 +5,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -16,11 +17,13 @@ import {
 } from "node:fs";
 import { delimiter, dirname, join, parse, relative, sep } from "node:path";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { nodeCommand } from "./support/shell.js";
+import { gitText, nodeCommand } from "./support/shell.js";
 import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
+import { normalizeScanScope } from "../src/targets.js";
+import { TestClient } from "./support/api-client.js";
 
 const inventory = "generate-in-scope-files";
 const scoped = "make-repo-scope-input";
@@ -216,6 +219,472 @@ test.each([
     expect(f.rows().map(({ path }) => path)).toEqual([...expected]);
   },
 );
+
+test("folder exclusions follow case aliases only when they select the same directory", () => {
+  const f = fixture();
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["alias/skip"]';
+  f.write("src/skip/file");
+  f.write("src/skip-other/file");
+  f.write(".gitignore", "tracked\n");
+  git(f.repo, "add", "-f", f.write("src/skip/tracked"));
+  const alternate = join(f.repo, "ALIAS");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  if (!existsSync(alternate)) {
+    f.write("Alias/skip/file");
+    symlinkSync(join(f.repo, "src"), alternate, "junction");
+    expect(f.files("Alias")).toEqual(["Alias/skip/file"]);
+  }
+  expect(f.files("ALIAS")).toEqual(["ALIAS/skip-other/file"]);
+  expect(f.files(alternate)).toEqual(["src/skip-other/file"]);
+});
+
+test("SDK path scans preserve exclusions only through selected aliases", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  f.write("src/keep");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  const alternate = join(f.repo, "ALIAS");
+  if (!existsSync(alternate)) {
+    symlinkSync(join(f.repo, "src"), alternate, "junction");
+    f.write("Alias/skip/file");
+    expect(await scan("Alias", "alias/skip")).toEqual(["Alias/skip/file"]);
+  }
+  async function scan(path: string, exclusion: string) {
+    const { normalized, excludePaths } = await normalizeScanScope(
+      f.repo,
+      [path],
+      [exclusion],
+    );
+    f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+      JSON.stringify(excludePaths);
+    return f.paths(...normalized.paths);
+  }
+  expect(await scan("ALIAS", "alias/skip")).toEqual(["src/keep"]);
+  expect(await scan("alias/skip/..", "alias/skip")).toEqual(["src/keep"]);
+  if (!windows) {
+    symlinkSync("skip", join(f.repo, "src/link"));
+    expect(
+      (await normalizeScanScope(f.repo, ["alias/link/.."], ["alias/skip"]))
+        .excludePaths,
+    ).toContain("src/skip");
+  }
+  expect(await scan("ALIAS", "alias")).toEqual([]);
+  expect(await scan("ALIAS/skip/file", "alias/skip")).toEqual([]);
+  expect(await scan("src", "alias/skip")).toEqual([
+    "src/keep",
+    "src/skip/file",
+  ]);
+});
+
+test("SDK preflight preserves an absolute alias under a linked repository", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  f.write("src/keep");
+  const linked = join(f.root, "linked repo");
+  symlinkSync(f.repo, linked, "junction");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  await using client = TestClient.withDependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: join(f.root, "state") },
+  });
+  const { target, excludePaths } = await client.preflight(linked, {
+    target: [join(linked, "alias")],
+    excludePaths: ["alias/skip"],
+  });
+  expect(target.paths).toEqual(["src"]);
+  expect(excludePaths).toContain("src/skip");
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+    JSON.stringify(excludePaths);
+  expect(f.paths(...target.paths)).toEqual(["src/keep"]);
+});
+
+test("absolute targets preserve exclusions through an alternate repository spelling", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  f.write("src/keep");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  const root = join(f.root, "REPOSITORY");
+  if (!existsSync(root)) symlinkSync(f.repo, root, "junction");
+  const target = join(root, "alias");
+  const exclusions = ["alias/skip"];
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+    JSON.stringify(exclusions);
+  expect(f.files(target)).toEqual(["src/keep"]);
+  const scope = await normalizeScanScope(f.repo, [target], exclusions);
+  expect(scope.excludePaths).toContain("src/skip");
+});
+
+test("SDK freezes the actual spelling of excluded descendants without merging distinct names", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  const same = existsSync(join(f.repo, "src/SKIP"));
+  if (!same) f.write("src/SKIP/other");
+  const { excludePaths } = await normalizeScanScope(
+    f.repo,
+    [same ? "ALIAS" : "alias"],
+    ["alias/SKIP", "alias/Missing"],
+  );
+  expect(excludePaths).toContain("src/Missing");
+  expect(excludePaths).toContain(same ? "src/skip" : "src/SKIP");
+  if (!same) expect(excludePaths).not.toContain("src/skip");
+});
+
+test("SDK saves the same stored spelling for overlapping selections and exclusions", async () => {
+  const f = fixture();
+  const stored = "Generated/Source.ts";
+  const requested = "generated/source.ts";
+  linkSync(f.write(stored), join(f.repo, "other.ts"));
+  const same = existsSync(join(f.repo, requested));
+  const { excludePaths } = await normalizeScanScope(f.repo, "repository", [
+    requested,
+  ]);
+  expect(excludePaths).toEqual(same ? [requested, stored] : [requested]);
+  const selected = same ? "GENERATED" : "Generated";
+  const scope = await normalizeScanScope(f.repo, [selected], [requested]);
+  expect(scope.normalized.paths).toEqual(["Generated"]);
+  f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = JSON.stringify(
+    scope.excludePaths,
+  );
+  expect(f.paths(...scope.normalized.paths)).toEqual(same ? [] : [stored]);
+});
+
+test("exclusions preserve Unicode composition after case conversion", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  const name = "ΐ";
+  const upper = name.toUpperCase();
+  for (const alias of [name, upper]) {
+    const path = join(f.repo, alias);
+    if (!existsSync(path)) symlinkSync(join(f.repo, "src"), path, "junction");
+  }
+  const scope = await normalizeScanScope(f.repo, [upper], [name + "/skip"]);
+  expect(scope.excludePaths).toContain("src/skip");
+});
+
+test("SDK keeps missing exclusions longer than a filesystem name limit", async () => {
+  const f = fixture();
+  f.write("src/keep.ts");
+  const excludePaths = ["src/" + "a".repeat(260)];
+  const scope = await normalizeScanScope(f.repo, ["src"], excludePaths);
+  expect(scope.excludePaths).toEqual(excludePaths);
+});
+
+test("SDK projects overlapping ancestors and descendants, skipping sibling prefixes", async () => {
+  const f = fixture();
+  f.write("src/app/main.ts");
+  f.write("src/private/file.ts");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  const exclusions = [
+    "alias/app/z",
+    "alias/app/a",
+    "alias/apps",
+    "alias/private",
+  ];
+  const scope = await normalizeScanScope(
+    f.repo,
+    ["alias/app", "alias/private/file.ts"],
+    exclusions,
+  );
+  expect(scope.excludePaths).toEqual([
+    ...exclusions,
+    "src/app/z",
+    "src/app/a",
+    "src/private/file.ts",
+  ]);
+});
+
+test("SDK omits projected descendants covered by an excluded parent in either target order", async () => {
+  const f = fixture();
+  f.write("src/a.ts");
+  f.write("src/b.ts");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  const targets = ["alias", "alias/a.ts", "alias/b.ts"];
+  for (const paths of [targets, targets.toReversed()]) {
+    const { excludePaths } = await normalizeScanScope(f.repo, paths, [
+      "alias",
+      "src/a.ts",
+    ]);
+    expect(excludePaths).toEqual(["alias", "src/a.ts", "src"]);
+  }
+});
+
+test("SDK records the name of an excluded link without following it", async () => {
+  const f = fixture();
+  symlinkSync(f.root, join(f.repo, "Generated"), "junction");
+  const { excludePaths } = await normalizeScanScope(f.repo, "repository", [
+    "generated",
+  ]);
+  expect(excludePaths).toEqual(
+    existsSync(join(f.repo, "generated"))
+      ? ["generated", "Generated"]
+      : ["generated"],
+  );
+});
+
+test("literal exclusions skip unreadable tracked descendants before lookup", () => {
+  const f = fixture();
+  f.write("src/skip/file.ts");
+  f.write("src/visible.ts");
+  git(f.repo, "add", ".");
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["src/skip"]';
+  const env = f.preload(`
+const fs = require("node:fs");
+for (const [method, blocked] of [["lstatSync", "file.ts"], ["readdirSync", "skip"]]) {
+  const original = fs[method];
+  fs[method] = (path, ...args) => {
+    if (require("node:path").basename(String(path)) === blocked)
+      throw Object.assign(new Error("EACCES: excluded " + blocked), { code: "EACCES" });
+    return original(path, ...args);
+  };
+}
+`);
+  for (const ignoreCase of ["false", "true"]) {
+    git(f.repo, "config", "core.ignorecase", ignoreCase);
+    expect(f.rows(scoped, f.scopeArgs("src"), env)).toEqual([
+      { path: "src/visible.ts" },
+    ]);
+  }
+});
+
+test("targets retain their spelling under a repository self-link", async () => {
+  const f = fixture();
+  f.write("src/skip/file");
+  const link = join(f.repo, "link");
+  symlinkSync(f.repo, link, "junction");
+  const scope = await normalizeScanScope(link, ["link/src"], ["link/src/skip"]);
+  expect(scope.excludePaths).toContain("src/skip");
+  symlinkSync(join(f.repo, "src"), join(f.repo, "alias"), "junction");
+  const alternate = join(f.repo, "LINK");
+  if (!existsSync(alternate)) symlinkSync(f.repo, alternate, "junction");
+  const absolute = await normalizeScanScope(
+    link,
+    [join(alternate, "alias")],
+    ["alias/skip"],
+  );
+  expect(absolute.excludePaths).toContain("src/skip");
+});
+
+test("resumed inventories exclude ignored tracked files by their current spelling", () => {
+  const f = fixture();
+  f.write(".gitignore", "*.py\n");
+  f.write("src/keep.ts");
+  const indexed = f.write("src/generated.py");
+  git(f.repo, "add", "--force", indexed);
+  git(f.repo, "config", "core.ignorecase", "false");
+  renameSync(indexed, join(f.repo, "src/Generated.py"));
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["src/Generated.py"]';
+  expect(f.files("src")).toEqual(["src/keep.ts"]);
+  f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+  expect(f.files("src")).toEqual(["src/keep.ts"]);
+  const alias = join(f.repo, "alias");
+  symlinkSync(join(f.repo, "src"), alias, "junction");
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["alias/Generated.py"]';
+  expect(f.files(alias)).toEqual(["src/keep.ts"]);
+});
+
+test("frozen exclusions do not combine index and checkout Unicode spellings", () => {
+  const f = fixture();
+  f.write(".gitignore", "*.ts\n");
+  const indexed = f.write("SRC/ſcan.ts");
+  git(f.repo, "add", "--force", indexed);
+  renameSync(indexed, join(f.repo, "SRC/scan.ts"));
+  renameSync(dirname(indexed), join(f.repo, "src"));
+  f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["src/ſcan.ts"]';
+  expect(f.files()).toEqual(
+    existsSync(indexed) ? ["./.gitignore", "./src/scan.ts"] : ["./.gitignore"],
+  );
+});
+
+test("an ignored index spelling cannot reintroduce checkout metadata", () => {
+  const f = fixture();
+  f.write(".gitignore", "metadata\n");
+  git(f.repo, "add", "--force", f.write(".SVN/metadata"));
+  renameSync(join(f.repo, ".SVN"), join(f.repo, ".svn"));
+  expect(f.files()).toEqual(["./.gitignore"]);
+});
+
+test("ignored tracked files are skipped after a parent becomes a junction", () => {
+  const f = fixture();
+  f.write(".gitignore", "src/ignored/\n");
+  f.write("src/keep.ts");
+  f.write("src/ignored/file.ts");
+  git(f.repo, "add", "--force", "src/ignored/file.ts");
+  expect(f.files("src")).toEqual(["src/ignored/file.ts", "src/keep.ts"]);
+  const parent = join(f.repo, "src", "ignored");
+  const outside = join(f.root, "outside");
+  renameSync(parent, outside);
+  symlinkSync(outside, parent, "junction");
+  expect(f.files("src")).toEqual(["src/keep.ts"]);
+});
+
+testPosix(
+  "projecting exclusions never probes a collapsed link/.. target",
+  async () => {
+    const f = fixture();
+    f.write("src/sub/file");
+    f.write("src/keep");
+    symlinkSync("src/sub", join(f.repo, "alias"));
+    symlinkSync("keep", join(f.repo, "keep"));
+    const { normalized } = await normalizeScanScope(
+      f.repo,
+      ["alias/../keep"],
+      ["unrelated"],
+    );
+    expect(normalized.paths).toEqual(["src/keep"]);
+    f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["unrelated"]';
+    expect(f.files("alias/../keep")).toHaveLength(1);
+    const repoLink = join(f.root, "repo-link");
+    symlinkSync(join(f.repo, "src"), repoLink);
+    const absolute = join(f.repo, "alias");
+    const scope = await normalizeScanScope(
+      repoLink + "/..",
+      [absolute],
+      ["alias/file"],
+    );
+    expect(scope.excludePaths).toContain("src/sub/file");
+  },
+);
+
+test("alias matching cannot inspect siblings outside the repository", async () => {
+  const f = fixture();
+  f.write("src/file");
+  const outside = join(f.root, "outside");
+  mkdirSync(outside);
+  symlinkSync(outside, join(f.repo, "out"), "junction");
+  symlinkSync(join(f.repo, "src"), join(outside, "back"), "junction");
+  await expect(
+    normalizeScanScope(f.repo, ["out/back"], ["out/BACK"]),
+  ).rejects.toThrow("outside the repository");
+});
+
+test("hosted inventories keep the literal names in the sealed scope", () => {
+  const f = fixture();
+  f.write("src/Generated.ts");
+  f.write("src/skip/file");
+  f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+    '["src/generated.ts","src/skip"]';
+  expect(f.files("src")).toEqual(["src/Generated.ts"]);
+  expect(f.paths("src")).toEqual(["src/Generated.ts"]);
+});
+
+testPermissions(
+  "an excluded parent covers inaccessible descendants",
+  async () => {
+    const f = fixture();
+    const hidden = "private/locked/hidden";
+    f.write(hidden);
+    const directory = join(f.repo, "private/locked");
+    const paths = [hidden, "private"];
+    f.write("src/file");
+    if (!existsSync(join(f.repo, "SRC"))) {
+      mkdirSync(join(f.repo, "SRC"));
+      const other = join(f.repo, "SRC");
+      chmodSync(other, 0);
+      try {
+        expect(
+          (await normalizeScanScope(f.repo, ["src"], ["SRC/private/file"]))
+            .excludePaths,
+        ).toEqual(["SRC/private/file"]);
+      } finally {
+        chmodSync(other, 0o700);
+      }
+    } else paths[1] = "PRIVATE";
+    // The excluded parent must be resolvable even when its contents are not.
+    chmodSync(directory, 0);
+    try {
+      await expect(
+        normalizeScanScope(f.repo, "repository", [hidden]),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      const { excludePaths } = await normalizeScanScope(
+        f.repo,
+        "repository",
+        paths,
+      );
+      expect(excludePaths).toEqual(expect.arrayContaining(paths));
+    } finally {
+      chmodSync(directory, 0o700);
+    }
+  },
+);
+
+test("scoped exclusions skip linked Git entries before comparing aliases", () => {
+  const f = fixture();
+  f.write("src/visible.ts");
+  f.write("src/nested/file.ts");
+  f.write("src/leaf");
+  git(f.repo, "add", ".");
+  for (const name of ["nested", "leaf"]) {
+    const path = join(f.repo, "src", name);
+    rmSync(path, { recursive: true });
+    symlinkSync(path, path, "junction");
+  }
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+    '["src/NESTED","src/LEAF"]';
+  expect(f.paths("src")).toEqual(["src/visible.ts"]);
+});
+
+// Both names uppercase to SS-I in JavaScript. The dotless i keeps them
+// distinct on case-insensitive APFS, and the sharp s does so on NTFS.
+test("exclusion aliases do not collapse distinct hard links", () => {
+  const f = fixture();
+  linkSync(f.write("ss-i.ts"), join(f.repo, "ß-ı.ts"));
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["ss-i.ts"]';
+  expect(f.paths("ß-ı.ts")).toEqual(["ß-ı.ts"]);
+  expect(f.files()).toEqual(["./ß-ı.ts"]);
+});
+
+test("exclusion checks do not descend through an alternate junction", () => {
+  const f = fixture();
+  f.write("ss-i/file.ts");
+  const alternate = join(f.repo, "ß-ı");
+  symlinkSync(alternate, alternate, "junction");
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["ß-ı/file.ts"]';
+  expect(f.paths("ss-i")).toEqual(["ss-i/file.ts"]);
+});
+
+test("a denied exclusion lookup preserves the previous inventory", () => {
+  const f = fixture();
+  f.write("skip/a");
+  f.write("skip/b");
+  const alternate = join(f.repo, "SKIP");
+  if (!existsSync(alternate))
+    symlinkSync(join(f.repo, "skip"), alternate, "junction");
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["SKIP"]';
+  writeFileSync(f.out, "previous\n");
+  const env = f.preload(`
+const fs = require("node:fs");
+const stat = fs.lstatSync;
+fs.lstatSync = (path, ...args) => {
+  if (require("node:path").basename(String(path)) === "SKIP")
+    throw Object.assign(new Error("EACCES: exclusion lookup denied"), { code: "EACCES" });
+  return stat(path, ...args);
+};
+`);
+  const result = f.run(inventory, ["--scope", "."], env);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain("EACCES");
+  expect(f.read()).toBe("previous\n");
+});
+
+test("revision exclusions treat only forward slashes as Git path separators", () => {
+  const f = fixture();
+  git(f.repo, "commit", "--allow-empty", "-qm", "Empty head");
+  // Deleted paths can have names that Windows cannot check out.
+  const blob = git(f.repo, "hash-object", "-w", "--stdin");
+  const base = gitText(["mktree", "-z"], {
+    cwd: f.repo,
+    input: ["C:notes.txt", "skip\\literal.md"]
+      .map((name) => `100644 blob ${blob}\t${name}\0`)
+      .join(""),
+  }).trim();
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["."]';
+  f.diff(base, "revisions", {});
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["skip"]';
+  f.diff(base, "revisions", { "C:notes.txt": "", "skip\\literal.md": "" });
+});
 
 test("selected revisions provide the inventory and previews on Git without NUL batch input", () => {
   const f = fixture();
@@ -1131,6 +1600,37 @@ testPermissions(
       expect(result.status).toBe(2);
       expect(result.stderr).toMatch(/EACCES|permission denied/iu);
       expect(f.read()).toBe("previous\n");
+    } finally {
+      chmodSync(directory, 0o700);
+    }
+  },
+);
+
+testPermissions(
+  "inventories ignored tracked files in search-only directories",
+  () => {
+    const f = fixture();
+    f.write(".gitignore", "ignored/\n");
+    git(f.repo, "add", "--force", f.write("ignored/source.ts"));
+    const directory = join(f.repo, "ignored");
+    const alias = join(f.repo, "alias");
+    symlinkSync(f.repo, alias, "dir");
+    chmodSync(directory, 0o111);
+    try {
+      expect(f.files()).toContain("./ignored/source.ts");
+      f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+        '["ignored/other.ts"]';
+      expect(f.files()).toContain("./ignored/source.ts");
+      expect(f.files(alias)).toContain("./ignored/source.ts");
+      f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["IGNORED"]';
+      expect(f.files().includes("./ignored/source.ts")).toBe(
+        !existsSync(join(f.repo, "IGNORED")),
+      );
+      f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+      expect(f.files(alias)).toContain("./ignored/source.ts");
+      f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+        '["alias/ignored/source.ts"]';
+      expect(f.files(alias)).not.toContain("./ignored/source.ts");
     } finally {
       chmodSync(directory, 0o700);
     }
