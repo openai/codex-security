@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { apiSurface, finding } from "./scan-draft-fixture.ts";
-import { readJson, writeJson } from "./support/json.ts";
+import { readJson, snapshotScanDraft, writeJson } from "./support/json.ts";
 import {
   createDeepScan,
   createWorkbenchFixture,
@@ -429,13 +429,48 @@ async function budgetFixture(t: TestContext) {
   return { ...fixture, costJson, ledger };
 }
 
-for (const retry of ["fail-scan", "complete-scan"]) {
+// Change an output just after staging the checkpoint, before the publisher
+// can replace the draft. Leave the original inputs in place for recovery.
+async function interruptBudgetPublication(
+  fixture: Awaited<ReturnType<typeof budgetFixture>>,
+  message?: string,
+) {
+  const { db, state, scanId, scanDir, costJson } = fixture;
+  const original = await snapshotScanDraft(scanDir);
+  const head = join(scanDir, "checkpoint-head.json");
+  await writeFile(head + ".next", "{}");
+  db.function("install_head", () => {
+    renameSync(head + ".next", head);
+    return null;
+  });
+  db.exec(
+    "CREATE TEMP TRIGGER interrupt_budget AFTER UPDATE OF finalized_review_json ON scans WHEN NEW.status='running' BEGIN SELECT install_head(); END",
+  );
+  const finish = () =>
+    completionCommand(db, state, "complete-budget-exhausted-scan", {
+      scanId,
+      costJson,
+      message,
+    });
+  await assert.rejects(finish(), /changed/i);
+  db.exec("DROP TRIGGER interrupt_budget");
+  assert.deepEqual(await snapshotScanDraft(scanDir), original);
+  await assert.rejects(finish(), /checkpoint-head.json changed/);
+  await unlink(head);
+}
+
+for (const [retry, stage] of [
+  ["fail-scan", "unsealed"],
+  ["complete-scan", "unsealed"],
+  ["fail-scan", "sealed"],
+  ["complete-scan", "sealed"],
+] as const) {
   test(
-    `${retry} recovers a sealed budget stop with its partial findings and original failure`,
+    `${retry} recovers ${stage} partial findings and the original budget failure`,
     linux,
     async (t) => {
-      const { command, db, scanId, scanDir, costJson, ledger } =
-        await budgetFixture(t);
+      const fixture = await budgetFixture(t);
+      const { command, db, scanId, scanDir, costJson, ledger } = fixture;
       const saved = finding("saved", "fixture.py");
       const message = "The scan exceeded its spending limit.";
       const manifest = join(scanDir, "scan-manifest.json");
@@ -450,21 +485,29 @@ for (const retry of ["fail-scan", "complete-scan"]) {
       });
       await writeJson(findings, { findings: [saved] });
 
-      // Leave the sealed files on disk but roll back the index and terminal status.
-      db.exec(`CREATE TRIGGER interrupt_commit BEFORE UPDATE OF status ON scans
-        WHEN NEW.status = 'failed' BEGIN SELECT RAISE(ABORT, 'interrupted commit'); END`);
-      await assert.rejects(
-        command("complete-budget-exhausted-scan", {
-          scanId,
-          costJson,
-          message,
-        }),
-        /interrupted commit/,
-      );
-      db.exec("DROP TRIGGER interrupt_commit");
-      const seal = await readFile(manifest);
-      const sealedFindings = await readFile(findings);
-      assert.equal(JSON.parse(seal.toString()).scan.status, "failed");
+      if (stage === "unsealed") {
+        await interruptBudgetPublication(fixture, message);
+      } else {
+        // Leave the sealed files on disk but roll back the index and terminal status.
+        db.exec(`CREATE TRIGGER interrupt_commit BEFORE UPDATE OF status ON scans
+          WHEN NEW.status = 'failed' BEGIN SELECT RAISE(ABORT, 'interrupted commit'); END`);
+        await assert.rejects(
+          command("complete-budget-exhausted-scan", {
+            scanId,
+            costJson,
+            message,
+          }),
+          /interrupted commit/,
+        );
+        db.exec("DROP TRIGGER interrupt_commit");
+        assert.equal(
+          (await readJson(scanDir, "scan-manifest.json")).scan.status,
+          "failed",
+        );
+      }
+      const outputs = () =>
+        Promise.all([readFile(manifest), readFile(findings)]);
+      const seal = stage === "sealed" ? await outputs() : undefined;
       const row = db.prepare(
         "SELECT status, failure_message FROM scans WHERE id=?",
       );
@@ -482,6 +525,10 @@ for (const retry of ["fail-scan", "complete-scan"]) {
         }),
       };
       const failure = { ...later, message: "A later failure" };
+      await assert.rejects(
+        command("fail-scan", { ...failure, claimToken: randomUUID() }),
+        /owned by another continuation/,
+      );
       const { scan } = await command(
         retry,
         retry === "fail-scan" ? failure : later,
@@ -490,6 +537,14 @@ for (const retry of ["fail-scan", "complete-scan"]) {
       assert.equal(scan.cost.estimatedUsd, JSON.parse(costJson).estimatedUsd);
       assert.equal(scan.findings.length, 1);
       assert.equal(scan.findings[0].title, saved.title);
+      assert.equal(scan.failureMessage, message);
+      const published = await outputs();
+      if (seal) assert.deepEqual(published, seal);
+      assert.equal(JSON.parse(published[0].toString()).scan.status, "failed");
+      assert.partialDeepStrictEqual(
+        JSON.parse(published[1].toString()).findings,
+        [saved],
+      );
       assert.deepEqual((await command("fail-scan", failure)).scan, scan);
       assert.deepEqual(
         (await command("complete-budget-exhausted-scan", { scanId, costJson }))
@@ -497,8 +552,7 @@ for (const retry of ["fail-scan", "complete-scan"]) {
         scan,
       );
       assert.equal(row.get(scanId)!.failure_message, message);
-      assert.deepEqual(await readFile(manifest), seal);
-      assert.deepEqual(await readFile(findings), sealedFindings);
+      assert.deepEqual(await outputs(), published);
     },
   );
 }
@@ -507,8 +561,8 @@ test(
   "budget exhaustion binds terminal discovery and refuses out-of-scope ledger locations",
   linux,
   async (t) => {
-    const { command, state, scanId, scanDir, db, costJson, ledger } =
-      await budgetFixture(t);
+    const fixture = await budgetFixture(t);
+    const { command, state, scanId, scanDir, db, costJson, ledger } = fixture;
     const record = (path: string) =>
       JSON.stringify({
         candidate_id: "test",
@@ -570,18 +624,8 @@ test(
       await unlink(file);
     }
     db.exec("DROP TRIGGER late_draft");
-    // Force an interruption immediately after committing the stop receipt,
-    // before any mutable output has been installed.
-    file = join(scanDir, "checkpoint-head.json");
-    await writeFile(file + ".next", "{}");
-    db.exec(
-      "CREATE TEMP TRIGGER interrupt_budget AFTER UPDATE OF finalized_review_json ON scans WHEN NEW.status='running' BEGIN SELECT install_file(); END",
-    );
-    await assert.rejects(native(), /changed/i);
-    db.exec("DROP TRIGGER interrupt_budget");
+    await interruptBudgetPublication(fixture);
     assert.ok(!(await readdir(scanDir)).includes("findings.json"));
-    await assert.rejects(native(), /checkpoint-head.json changed/);
-    await unlink(file);
     const completed = await command("fail-scan", {
       scanId,
       message: "later failure",
