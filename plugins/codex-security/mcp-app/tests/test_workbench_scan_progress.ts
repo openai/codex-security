@@ -173,7 +173,7 @@ test("progress-only never returns scan context when combined with other get-scan
   );
 });
 
-test("read-only progress polls tolerate missing file receipts and phase history", async (t) => {
+test("read-only progress polls tolerate missing receipts, phase history and pause metadata", async (t) => {
   const { state, registerStandard, openDatabase } =
     await createWorkbenchFixture(t);
   const { scanId } = await registerStandard("legacy");
@@ -193,9 +193,13 @@ test("read-only progress polls tolerate missing file receipts and phase history"
     "DROP TABLE standard_reviewed_files; DELETE FROM schema_migrations WHERE version = 78",
   );
   assert.deepEqual(read(), before);
+  db.exec(
+    "ALTER TABLE scans DROP COLUMN source_scopes_json; DELETE FROM schema_migrations WHERE version = 50",
+  );
+  assert.deepEqual(read(), before);
   assert.equal(
     db
-      .prepare("SELECT 1 FROM schema_migrations WHERE version IN (78, 93)")
+      .prepare("SELECT 1 FROM schema_migrations WHERE version IN (50, 78, 93)")
       .get(),
     undefined,
   );

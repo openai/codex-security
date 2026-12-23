@@ -55,6 +55,9 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
   const fileCount = tableColumns(database, "standard_reviewed_files").size
     ? reviewedFileCount
     : "0";
+  const pause = tableColumns(database, "scans").has("source_scopes_json")
+    ? pauseDetails
+    : "NULL";
   const observedPhase = tableColumns(database, "scan_progress").has(
     "last_observed_phase_json",
   )
@@ -64,7 +67,7 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
     .prepare(
       `
 SELECT coalesce(run.updated_at, '') AS review_updated_at,
-       ${pauseDetails} AS pause,
+       ${pause} AS pause,
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),
