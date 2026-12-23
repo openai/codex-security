@@ -53,12 +53,13 @@ export function addScanCosts(
 export function combineMeasurements(
   values: readonly Readonly<ScanUsageMeasurement>[],
 ): ScanUsageMeasurement {
-  let usage: ScanTokenUsage | null = null;
+  let usage: ScanTokenUsage | null | undefined;
   let cost: ScanCost | null = null;
   let unpriced = false;
   for (const stage of values) {
     if (stage.usage === null) continue;
     usage = addTokenUsage(usage, stage.usage);
+    if (usage === null) break;
     // Repricing the combined tokens would treat known inputs in every stage
     // as possible cache writes if just one stage lacked write counts.
     if (stage.cost === null) unpriced = true;
@@ -68,11 +69,11 @@ export function combineMeasurements(
     ...new Set(values.flatMap((value) => value.warnings ?? [])),
   ].sort();
   return {
-    usage,
-    cost: unpriced ? null : cost,
+    usage: usage ?? null,
+    cost: unpriced || !usage ? null : cost,
     ...(warnings.length ? { warnings } : {}),
     coverage:
-      usage === null
+      usage == null
         ? "unavailable"
         : values.every((value) => value.coverage === "complete")
           ? "complete"
