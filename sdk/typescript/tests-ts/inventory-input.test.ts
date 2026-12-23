@@ -373,6 +373,45 @@ testPosix(
     expect(normalized.paths).toEqual(["src/keep"]);
     f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["unrelated"]';
     expect(f.files("alias/../keep")).toHaveLength(1);
+    const repoLink = join(f.root, "repo-link");
+    symlinkSync(join(f.repo, "src"), repoLink);
+    const absolute = join(f.repo, "alias");
+    const scope = await normalizeScanScope(
+      repoLink + "/..",
+      [absolute],
+      ["alias/file"],
+    );
+    expect(scope.excludePaths).toContain("src/sub/file");
+  },
+);
+
+test("alias matching cannot inspect siblings outside the repository", async () => {
+  const f = fixture();
+  f.write("src/file");
+  const outside = join(f.root, "outside");
+  mkdirSync(outside);
+  symlinkSync(outside, join(f.repo, "out"), "junction");
+  symlinkSync(join(f.repo, "src"), join(outside, "back"), "junction");
+  await expect(
+    normalizeScanScope(f.repo, ["out/back"], ["out/BACK"]),
+  ).rejects.toThrow("outside the repository");
+});
+
+testPermissions(
+  "an excluded parent covers inaccessible descendants",
+  async () => {
+    const f = fixture();
+    f.write("private/hidden");
+    const directory = join(f.repo, "private");
+    const paths = ["private/hidden", "private"];
+    chmodSync(directory, 0);
+    try {
+      expect(
+        (await normalizeScanScope(f.repo, "repository", paths)).excludePaths,
+      ).toEqual(paths);
+    } finally {
+      chmodSync(directory, 0o700);
+    }
   },
 );
 

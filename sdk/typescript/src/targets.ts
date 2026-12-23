@@ -716,8 +716,10 @@ export async function normalizeScanScope(
   signal?: AbortSignal,
 ) {
   const root = await normalizeRepository(repository, signal);
-  const supplied = resolveRepositoryPath(repository);
   const literal = normalizeExcludedPaths(rawExclusions);
+  const supplied = literal.length
+    ? selectedSpelling(resolveRepositoryPath(repository))
+    : undefined;
   const exclusions = new Set(literal);
   // Only the requested spelling tells us which alias the user selected.
   // Preserve its exclusions when the SDK saves canonical paths for a retry.
@@ -725,7 +727,7 @@ export async function normalizeScanScope(
     const spelling = selectedSpelling(candidate);
     if (!spelling) return;
     const requested = (
-      (absolute ? relativeWithin(supplied, spelling) : undefined) ??
+      (absolute && supplied ? relativeWithin(supplied, spelling) : undefined) ??
       relativeWithin(root, spelling)
     )
       ?.split(sep)
@@ -760,7 +762,10 @@ export async function normalizeScanScope(
   }
   // Findings are matched against the saved names without reading the checkout.
   // Keep missing paths literal and never follow links supplied as exclusions.
-  if (resolved.kind === "paths" || resolved.kind === "repository") {
+  if (
+    !exclusions.has(".") &&
+    (resolved.kind === "paths" || resolved.kind === "repository")
+  ) {
     const roots = resolved.paths.map(foldExclusion);
     for (const path of [...exclusions]) {
       const key = foldExclusion(path);
@@ -779,6 +784,11 @@ export async function normalizeScanScope(
         continue;
       let current = root;
       for (const part of path.split("/")) {
+        if (
+          current !== root &&
+          exclusions.has(relative(root, current).split(sep).join("/"))
+        )
+          break;
         const child = join(current, part);
         const info = await abortable(
           () => lstat(child).catch(nullIfMissingPath),

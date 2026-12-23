@@ -323,9 +323,11 @@ export async function generateInventory(
             : repo + sep + expanded,
         fsPath,
       );
+      const supplied =
+        isAbsolute(expanded) && selectedSpelling(repoPath, fsPath);
       const alias =
-        spelling && isAbsolute(expanded) && isWithin(repoPath, spelling)
-          ? resolve(repo, relative(repoPath, spelling))
+        spelling && supplied && isWithin(supplied, spelling)
+          ? resolve(repo, relative(supplied, spelling))
           : spelling;
       if (
         alias &&

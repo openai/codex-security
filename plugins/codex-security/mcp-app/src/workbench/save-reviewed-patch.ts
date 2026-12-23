@@ -164,7 +164,16 @@ export async function prepareReviewedPatch(
       const temp = join(parent, randomUUID() + ".tmp");
       const fd = openSync(temp, "wx", 0o600);
       try {
-        staging = { path: temp, info: fstatSync(fd, { bigint: true }) };
+        // On Windows the handle can report a narrower volume serial than the path.
+        const opened = fstatSync(fd, { bigint: true });
+        const info = lstatSync(temp, { bigint: true });
+        if (
+          !info.isFile() ||
+          info.ino !== opened.ino ||
+          (process.platform !== "win32" && info.dev !== opened.dev)
+        )
+          throw new Error("Staged patch changed.");
+        staging = { path: temp, info };
         writeFileSync(fd, bytes);
         fsyncSync(fd);
       } finally {

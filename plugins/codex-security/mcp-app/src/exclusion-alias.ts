@@ -1,5 +1,5 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isUtf8 } from "node:buffer";
 
 export const foldExclusion = (name: string) =>
@@ -15,7 +15,7 @@ export function selectedSpelling(
     return resolve(absolute);
   const canonical = (path: string) =>
     realpathSync.native(fsPath(path), { encoding: "buffer" });
-  let current = "/";
+  let current = isAbsolute(absolute) ? "/" : process.cwd();
   for (const part of absolute.split("/")) {
     if (part !== "..") {
       current = join(current, part);
@@ -48,6 +48,21 @@ export function sameExclusionAlias(
   for (const [index, part] of parts.entries()) {
     const path = join(parent, part);
     if (part !== other[index]) {
+      // A selected link may leave the repository and another link lead back.
+      // Its siblings are only in scope when their actual parent is inside.
+      if (parent !== root) {
+        const directory = realpathSync.native(fsPath(parent), bytes);
+        const prefix = Buffer.from(
+          fsPath(root.endsWith(sep) ? root : root + sep),
+        );
+        if (
+          !directory.equals(Buffer.from(fsPath(root))) &&
+          !directory.subarray(0, prefix.length).equals(prefix)
+        )
+          throw new Error(
+            "Cannot compare exclusion aliases outside the repository.",
+          );
+      }
       const left = fsPath(path);
       const right = fsPath(join(parent, other[index]!));
       const a = lstatSync(left, options);
