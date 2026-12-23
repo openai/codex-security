@@ -156,22 +156,16 @@ export async function withRegularInputFile<T>(
   if (!selected.isFile()) {
     throw new CodexSecurityError("Input files must be regular files.");
   }
-  const canonical = join(
-    await realpath(await resolveParentTraversal(dirname(path))),
-    basename(path),
-  );
-  const resolveRoot = async (root: string) =>
-    realpath(await resolveParentTraversal(root));
-  let roots: DocumentRootSource;
-  if (typeof repository === "string") {
-    const directory = await resolveRoot(repository);
-    roots = () => inputFileRoots(directory);
-  } else {
-    roots = Array.isArray(repository)
-      ? await Promise.all(repository.map(resolveRoot))
-      : repository;
-  }
-  await checkDocumentPath(path, canonical, roots);
+  const resolveDirectory = async (path: string) =>
+    realpath(await resolveParentTraversal(path));
+  const canonical = join(await resolveDirectory(dirname(path)), basename(path));
+  // Directly selected files need no checkout or directory-link discovery.
+  await checkDocumentPath(path, canonical, async () => {
+    if (typeof repository === "string")
+      return inputFileRoots(await resolveDirectory(repository));
+    if (typeof repository === "function") return repository();
+    return repository && Promise.all(repository.map(resolveDirectory));
+  });
   return withCheckedFile(
     canonical,
     selected,
