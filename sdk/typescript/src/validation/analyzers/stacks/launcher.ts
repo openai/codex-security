@@ -102,7 +102,6 @@ export async function prepareStackAnalyzer(options: {
       const directory = join(scratch, "work");
       const reviewDirectory = join(scratch, "review");
       await mkdir(directory, { mode: 0o700 });
-      await mkdir(reviewDirectory, { mode: 0o700 });
       const reportFile = join(reviewDirectory, "draft.json");
       const state = join(directory, "run.sqlite");
       const session = { command, state, repo: repository };
@@ -139,6 +138,7 @@ export async function prepareStackAnalyzer(options: {
         signal.throwIfAborted();
         // Review and finalize one stable copy. Keep SQLite sidecars separate
         // from the investigator's working directory on every attempt.
+        await mkdir(reviewDirectory, { mode: 0o700 });
         const snapshot = join(reviewDirectory, `run-${attempt}.sqlite`);
         // Session commands close their connections. Don't silently discard
         // uncommitted changes or a WAL that still needs checkpointing.
@@ -244,6 +244,8 @@ export async function prepareStackAnalyzer(options: {
                 )
                 .join("\n"),
           );
+        // Keep only the working state and requested corrections between turns.
+        await rm(reviewDirectory, { recursive: true });
         emit("stage", options.subject, { stage: "review_follow_up" });
       }
     } finally {

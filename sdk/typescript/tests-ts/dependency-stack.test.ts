@@ -1,6 +1,7 @@
 import { progressEvents } from "./support/dependency-cli-fixture.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, mock, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -568,6 +569,7 @@ for (const mode of [
       .mockResolvedValueOnce(Response.json(advisory))
       .mockResolvedValue(Response.json(advisory));
     let originalState: string | undefined;
+    let snapshot: string | undefined;
     let reviews = 0;
     let investigations = 0;
     const deps = dependencies({
@@ -613,11 +615,15 @@ for (const mode of [
         expect(session.repo).toBe(repo);
         originalState ??= state;
         if (out?.readOnly) {
+          snapshot = state;
           expect(state).not.toBe(originalState);
           if (mode === "hypothesis")
             // Finalization must use the independently reviewed snapshot.
             await writeFile(originalState!, "changed after draft");
-        } else expect(state).toBe(originalState);
+        } else {
+          expect(state).toBe(originalState);
+          if (snapshot) expect(existsSync(snapshot)).toBe(false);
+        }
         const db = new DependencyAttemptStore(state, { create: false });
         try {
           expect(db.get("investigation", "final")).toBeUndefined();
