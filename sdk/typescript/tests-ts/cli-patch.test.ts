@@ -650,20 +650,17 @@ describe("scan and patch workflow", () => {
 
   test("stops patch progress on interruption or an agent error", async () => {
     for (const status of [130, "error"] as const) {
-      const result = resultWithFindings(["high", "high", "high"]);
+      const f = await publicationFixtures({}, ["high", "high", "high"]);
       let calls = 0;
       const setInterval = mock(() => ({}) as NodeJS.Timeout);
       const clearInterval = mock();
       const outcome = await runWorkflow(
         [...savedPatch, "--full-output"],
         {
-          result,
-          onWorkbench: () => savedScan(result),
-          onCodex: (_args, output) => {
-            if (++calls === 1) {
-              completePatch(output);
-              return 0;
-            }
+          ...f,
+          onRepositoryCommand: runGitRepositoryCommand,
+          onCodex: (...args) => {
+            if (++calls === 1) return f.onCodex(...args);
             if (status === "error") throw new Error("Agent failed");
             return status;
           },
@@ -768,8 +765,11 @@ describe("scan and patch workflow", () => {
         expect(result.error.code).toBe("PATCH_FAILED");
       }
       const data = full ? result.data : result;
-      expect(data.patches).toMatchObject([{ status: "verified" }]);
+      expect(data.patches).toMatchObject([
+        { status: failSnapshot ? "failed" : "verified" },
+      ]);
       if (failSnapshot) {
+        expect(data.patches[0]).not.toHaveProperty("verification");
         expect(data.scanId).toBe("scan-1");
         expect(data.repository).toBe(f.currentDirectory);
         expect(

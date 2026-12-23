@@ -12413,6 +12413,18 @@ async function runFindingPatches(
   const localInputs = { present: false };
   const snapshot = () =>
     snapshotPatchTree(repository, dependencies, undefined, localInputs);
+  async function collectChanges(base: PatchBase) {
+    await target?.check();
+    return publication && typeof base === "string"
+      ? { before: base, after: await snapshot() }
+      : localChanges(base);
+  }
+  type Changes = Awaited<ReturnType<typeof collectChanges>>;
+  async function touchedPaths(changes: Changes) {
+    return changes instanceof Set
+      ? changes
+      : publication!.diff(changes.before, changes.after);
+  }
   const verifier = publication && (await loadPublicationVerifier(publication));
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
@@ -12427,9 +12439,9 @@ async function runFindingPatches(
     progress.startPatch(finding, patches.length);
     const patchErrors = progress.errorStream();
     let workerFailure: string | undefined;
-    let status: number;
-    let changes: Set<string> | { before: string; after: string } | undefined;
-    let base: PatchBase;
+    let status: number | undefined;
+    let changes: Changes | undefined;
+    let base: PatchBase | undefined;
     try {
       base =
         publication && !reviewed.length
@@ -12457,22 +12469,31 @@ async function runFindingPatches(
         },
       );
       if (isInterruptedExit(status)) return status;
-      await target?.check();
-      if (publication && typeof base === "string") {
-        changes = { before: base, after: await snapshot() };
-      } else {
-        changes = await localChanges(base);
-      }
+      changes = await collectChanges(base);
     } finally {
-      if (changes === undefined)
-        for (const { patch, overlap } of reviewed)
-          if (overlap && patch.status === "verified")
+      progress.stop();
+      if (changes === undefined && reviewed.length) {
+        // An interrupted worker may have changed or restored a verified
+        // file. Compare once, without retrying a failed snapshot or masking
+        // the original exit. Unknown changes invalidate all earlier proofs.
+        const touched =
+          base !== undefined &&
+          (status === undefined || isInterruptedExit(status))
+            ? await collectChanges(base)
+                .then(touchedPaths)
+                .catch(() => undefined)
+            : undefined;
+        for (const { patch, paths, overlap } of reviewed)
+          if (
+            patch.status === "verified" &&
+            (overlap || !touched || !paths.isDisjointFrom(touched))
+          )
             invalidatePatch(
               patch,
-              "The batch stopped before overlapping edits could be rechecked.",
+              "The batch stopped before the earlier fix could be rechecked.",
               stderr,
             );
-      progress.stop();
+      }
     }
 
     const changed =
@@ -12541,10 +12562,7 @@ async function runFindingPatches(
       }
     }
     if (reviewed.length && changed) {
-      const touched =
-        changes instanceof Set
-          ? changes
-          : await publication!.diff(changes.before, changes.after);
+      const touched = await touchedPaths(changes);
       for (const earlier of reviewed) {
         const overlap = earlier.paths.intersection(touched);
         if (!overlap.size) continue;

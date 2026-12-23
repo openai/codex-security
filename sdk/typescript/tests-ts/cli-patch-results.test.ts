@@ -12,6 +12,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
+import { ConfigurationError } from "../src/errors.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
 import {
   codexExecutableReadPaths,
@@ -602,6 +603,45 @@ describe("patch outcomes", () => {
     },
   );
 
+  test.each([
+    [130, "app.ts"],
+    [143, "app.ts"],
+    [2, "app.ts"],
+    [130, "other.ts"],
+  ] as const)(
+    "checks edits in the unfinished turn (status %i, file %s)",
+    async (status, file) => {
+      await using fixture = await repositoryFixture();
+      let turn = 0;
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        ...patchBatch(fixture.directory),
+        onCodex: async (_args, output) => {
+          if (++turn === 1) {
+            await fixture.write("app.ts", "fixed\n");
+            completePatch(output, { files: ["app.ts"] });
+            return 0;
+          }
+          await fixture.write(file, "original\n");
+          if (status === 2) throw new ConfigurationError("Worker stopped");
+          return status;
+        },
+      });
+      expect(outcome.status).toBe(status);
+      if (status === 2)
+        expect(outcome.result.error.message).toContain("Worker stopped");
+      const [earlier] = outcome.result.patches;
+      if (file === "app.ts") {
+        expect(earlier.status).toBe("failed");
+        expect(earlier).not.toHaveProperty("verification");
+        expect(outcome.result.files).toEqual([]);
+      } else {
+        expect(earlier.status).toBe("verified");
+        expect(earlier).toHaveProperty("verification");
+        expect(outcome.result.files).toEqual(["app.ts", "other.ts"]);
+      }
+    },
+  );
+
   test.each(["sandbox", "installation", "comparison"])(
     "preserves earlier edits and diagnostics after %s failure",
     async (failure) => {
@@ -644,7 +684,7 @@ describe("patch outcomes", () => {
       expect(outcome.status).toBe(2);
       expect(outcome.result.patches).toMatchObject([
         { status: "failed" },
-        { status: "verified" },
+        { status: failure === "comparison" ? "failed" : "verified" },
       ]);
       expect(outcome.result.patches[0]).not.toHaveProperty("verification");
       expect(outcome.result.error.code).toBe(
