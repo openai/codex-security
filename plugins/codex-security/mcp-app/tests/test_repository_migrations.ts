@@ -14,7 +14,7 @@ import {
 
 const temporary = testDirectories(test);
 
-test("repairing an unscanned target uses ambient Git only with a recorded checkout boundary", async (t) => {
+test("history repair requires a recorded checkout and can find Git from the filesystem root", async (t) => {
   const repo = await temporary.create("unscanned-workspace-");
   execFileSync("git", ["init", "-q", repo]);
   t.after(replaceEnvironment({ CODEX_SECURITY_GIT: undefined }));
@@ -43,6 +43,13 @@ test("repairing an unscanned target uses ambient Git only with a recorded checko
     DROP INDEX scans_by_target;
     UPDATE security_targets SET git_checkout_root = current_path;
   `);
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  // A second Git on another drive would mask a rejected launch root.
+  const tools = repositoryTools(new Set([repo]), false);
+  assert.ok(tools, "history repair requires a native Git executable");
+  t.after(replaceEnvironment({ PATH: dirname(tools.git) }));
+  process.chdir(parse(tools.git).root);
   applyMigrations(database);
   assert.ok(
     database
@@ -56,38 +63,6 @@ test("repairing an unscanned target uses ambient Git only with a recorded checko
   applyMigrations(database);
   assert.deepEqual(bound.get(), repaired);
   assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-});
-
-test("history repair started from the filesystem root still uses the installed Git", async (t) => {
-  const repo = await temporary.create("root-launch-");
-  execFileSync("git", ["init", "-q", repo]);
-  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: undefined }));
-  const database = open(t);
-  database
-    .prepare(
-      `INSERT INTO security_targets
-    (id,current_path,display_name,created_at,updated_at,git_checkout_root)
-    VALUES (?,?,'repo','created','updated',?)`,
-    )
-    .run(stableTargetId(repo), repo, repo);
-  database
-    .prepare(
-      "INSERT INTO workspaces (id,target_path,created_at,updated_at) VALUES ('ws',?,'created','updated')",
-    )
-    .run(repo);
-  const cwd = process.cwd();
-  t.after(() => process.chdir(cwd));
-  // A second Git on another drive would mask a rejected launch root.
-  const tools = repositoryTools(new Set([repo]), false);
-  assert.ok(tools, "history repair requires a native Git executable");
-  t.after(replaceEnvironment({ PATH: dirname(tools.git) }));
-  process.chdir(parse(tools.git).root);
-  database.exec("DROP INDEX scans_by_target");
-  applyMigrations(database);
-  const { identity } = database
-    .prepare("SELECT repository_identity AS identity FROM security_targets")
-    .get()!;
-  assert.equal(typeof identity, "string");
 });
 
 test("historical scan paths preserve parent components and rejected workspaces remain unbound", (t) => {

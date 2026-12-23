@@ -58,8 +58,7 @@ export function* checkoutBoundaries(path: string, strict = true) {
 
 // A genuine filesystem root also contains the installed tools. Leave it
 // unprotected only if we can confirm that it has no checkout marker.
-export function launchBoundary() {
-  const cwd = process.cwd();
+export function launchBoundary(cwd = process.cwd()) {
   // A network share can expose a checkout below its .git marker.
   if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
   try {

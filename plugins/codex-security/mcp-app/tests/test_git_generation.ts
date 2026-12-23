@@ -27,19 +27,15 @@ const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
 
 test("a Windows share root stays protected even without a visible .git", (t) => {
   const share = "\\\\server\\share\\";
-  t.mock.method(process, "cwd", () => share);
   t.mock.method(fs.realpathSync, "native", () => share);
   t.mock.method(fs, "lstatSync", () => undefined);
   syncBuiltinMocks(t);
-  assert.deepEqual(launchBoundary(), [share]);
+  assert.deepEqual(launchBoundary(share), [share]);
 });
 
 for (const marker of ["file", "directory", "EACCES", "EIO"]) {
   test(`a launch root stays protected when .git lookup returns ${marker}`, (t) => {
-    const cwd = process.cwd();
-    t.after(() => process.chdir(cwd));
-    process.chdir(parse(fs.realpathSync.native(cwd)).root);
-    const root = process.cwd();
+    const root = parse(fs.realpathSync.native(process.cwd())).root;
     const lstat = fs.lstatSync;
     t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
       if (String(args[0]) !== join(root, ".git")) return lstat(...args);
@@ -48,7 +44,7 @@ for (const marker of ["file", "directory", "EACCES", "EIO"]) {
       throw Object.assign(new Error(marker), { code: marker });
     });
     syncBuiltinMocks(t);
-    assert.deepEqual(launchBoundary(), [root]);
+    assert.deepEqual(launchBoundary(root), [root]);
   });
 }
 
