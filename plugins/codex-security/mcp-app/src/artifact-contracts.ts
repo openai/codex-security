@@ -317,6 +317,12 @@ const surface = z.looseObject({
     .optional(),
   riskArea: nonEmptyText.optional(),
   notes: nonEmptyText.optional(),
+  groupedFinding: z
+    .strictObject({ candidateId, summaryExcerpt: nonEmptyText })
+    .describe(
+      "Standard parent only. When rejecting a separate report as a duplicate, put its candidateId on the surface. Link to the retained finding's candidateId and quote this path's trigger and effect from its summary.",
+    )
+    .optional(),
 });
 
 const reviewState = z.looseObject({

@@ -38,6 +38,8 @@ Preserve each saved deferred `id` or `candidateId`, use each deferred ID only on
 
 The workbench assigns IDs to new surfaces and derives a finding's `identity` when omitted. Review notes do not measure file coverage; do not add reviewed-surface tables or file-coverage claims to the report. Omit host-owned target/scope metadata, `reviewState.inventoryStrategy`, `reviewState.receiptRefs`, and each active finding's `findingId`, `occurrenceId` and `fingerprints` from semantic drafts. SDK-authored canonical files follow `scan-contract.md` and the SDK's supplied metadata.
 
+A Standard parent can link a validated path to a grouped finding. Set the duplicate surface’s `disposition` to `rejected` and its `candidateId` to the duplicate ID. Set `groupedFinding.candidateId` to the surviving finding's `provenance.candidateId` and `groupedFinding.summaryExcerpt` to the exact text in its summary that explains the duplicate's trigger and effect. The draft writer checks the reference after combining checkpoints. It cannot judge whether the excerpt proves the path. If the summary changes, update the surface by ID with the new excerpt. If the evidence changes, replace the disposition with a reason or reopen the lead. For file handoffs and workers, compare each grouped path to the actual summary yourself.
+
 For compact diff candidates, map recorded outcomes in this order:
 
 1. Validation `reportable` and attack-path `reportable`: finding, with its distinct instance and all relevant locations.

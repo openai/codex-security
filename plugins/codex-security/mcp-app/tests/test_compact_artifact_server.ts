@@ -1064,6 +1064,87 @@ test("draft input errors identify malformed fields without echoing or dropping e
   assert.deepEqual(saved.attackPath, { ...attack, dataflow });
 });
 
+test("a grouped preview candidate keeps its distinct trigger through sealing", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  await writeFile(
+    path.join(repo, fixtureFile),
+    "preview.srcdoc = decodeURIComponent(location.hash.slice(1));\n" +
+      'onmessage = e => { if (e.data === "clear") localStorage.removeItem("note"); };\n',
+  );
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const draft = { ...workerDraft([]), scanId, handoffClaimToken };
+  const opener = {
+    ...finding("clear", fixtureFile),
+    title: "External messages can delete notes",
+    ruleId: "origin-validation.clear",
+    taxonomy: { category: "origin-validation", cwe: ["CWE-346"] },
+    remediation: "Check the sender before deleting the note.",
+    summary:
+      "An opener retaining the window reference can send clear to delete the note.",
+    provenance: { source: "local_plugin", candidateId: "opener" },
+  };
+  const summaryExcerpt =
+    "A shared link sets the preview's srcdoc from its fragment. The frame can send clear to its parent to delete the note.";
+  const candidateId = "preview";
+  await tools.call(recordDraft, {
+    ...draft,
+    complete: false,
+    findings: [opener],
+    reviewState: {
+      ...draft.reviewState,
+      deferred: [{ candidateId, reason: "Check the shared link." }],
+    },
+  });
+  const surface = {
+    id: "preview-route",
+    candidateId,
+    label: "Shared link",
+    disposition: "rejected",
+    groupedFinding: { candidateId: "opener", summaryExcerpt },
+  };
+  const grouped = {
+    ...draft,
+    complete: false,
+    reviewState: { ...draft.reviewState, surfaces: [surface] },
+  };
+  const before = await snapshotScanDraft(scanDir);
+  const error = await tools.reject(recordDraft, grouped, /groupedFinding/);
+  assert.doesNotMatch(error, /srcdoc/);
+  assert.deepEqual(await snapshotScanDraft(scanDir), before);
+  const merged = { ...opener, summary: opener.summary + " " + summaryExcerpt };
+  await tools.call(recordDraft, { ...grouped, findings: [merged] });
+  // A later revision must still account for the previously grouped candidate.
+  await tools.reject(
+    recordDraft,
+    { ...draft, findings: [opener] },
+    /groupedFinding/,
+  );
+  // Rewording the path requires updating the excerpt on the same surface.
+  surface.groupedFinding.summaryExcerpt =
+    "The shared URL fragment supplies preview HTML that can ask the parent to delete the note.";
+  merged.summary = opener.summary + " " + surface.groupedFinding.summaryExcerpt;
+  surface.groupedFinding.candidateId = "unknown";
+  await tools.reject(
+    recordDraft,
+    { ...grouped, findings: [merged] },
+    /groupedFinding/,
+  );
+  surface.groupedFinding.candidateId = "opener";
+  await tools.call(recordDraft, { ...grouped, findings: [merged] });
+  // An additions-only final draft can rely on the checkpoint.
+  await tools.call(recordDraft, draft);
+  await tools.call(complete, { scanId, handoffClaimToken });
+  const { findings } = await readJson(scanDir, "findings.json");
+  assert.deepEqual(
+    findings.map((row: Finding) => row.summary),
+    [merged.summary],
+  );
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();

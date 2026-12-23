@@ -607,6 +607,20 @@
         },
         "notes": {
           "$ref": "codex-security://schemas/definitions/artifact-common.schema.json#/$defs/nonEmptyText"
+        },
+        "groupedFinding": {
+          "type": "object",
+          "properties": {
+            "candidateId": {
+              "$ref": "codex-security://schemas/definitions/artifact-common.schema.json#/$defs/candidateId"
+            },
+            "summaryExcerpt": {
+              "$ref": "codex-security://schemas/definitions/artifact-common.schema.json#/$defs/nonEmptyText"
+            }
+          },
+          "required": ["candidateId", "summaryExcerpt"],
+          "additionalProperties": false,
+          "description": "Standard parent only. When rejecting a separate report as a duplicate, put its candidateId on the surface. Link to the retained finding's candidateId and quote this path's trigger and effect from its summary."
         }
       },
       "required": ["label", "disposition"],
