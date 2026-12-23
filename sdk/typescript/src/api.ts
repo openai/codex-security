@@ -519,17 +519,21 @@ export interface ScanOptions extends ScanSettings, ScanObservers {
   signal?: AbortSignal;
 }
 
+// Separate signatures keep synchronous callbacks that return an incidental value
+// (for example, Array.push) assignable while exposing async results to callers.
+type UsageObserver<T> = ((value: T) => void) | ((value: T) => Promise<void>);
+
 // Only best-effort observers are dispatched via notifyObserver.
 interface ScanObservers {
   onCost?: (cost: Readonly<ScanCost>, maxCostUsd?: number) => void;
   /** Observed token and cost subtotals, with usage-collection completeness. */
-  onMeasurement?: (measurement: Readonly<ScanUsageMeasurement>) => void;
+  onMeasurement?: UsageObserver<Readonly<ScanUsageMeasurement>>;
   /** Content-free local operation receipts. Hosts own remote export and acknowledgement. */
   onTelemetry?: (event: Readonly<OperationTelemetryEvent>) => void;
   /** Observed tokens, including models without a price estimate. */
-  onUsage?: (usage: Readonly<ScanTokenUsage>) => void;
+  onUsage?: UsageObserver<Readonly<ScanTokenUsage>>;
   /** When the latest token total was measured, plus account limits observed in this scan's sessions. */
-  onUsageObservation?: (observation: ScanUsageObservation) => void;
+  onUsageObservation?: UsageObserver<ScanUsageObservation>;
   onOutputArchived?: (archiveDir: string) => void;
   onOutputDirReady?: (scanDir: string) => void;
   /**
@@ -7424,7 +7428,7 @@ function notifyObserver<Name extends ScanObserverName>(
 ) {
   type Arguments = Parameters<NonNullable<(typeof options)[Name]>>;
   const observer = options[observerName] as
-    ((...args: Arguments) => void) | undefined;
+    ((...args: Arguments) => void | Promise<void>) | undefined;
   const onObserverError = options.onObserverError;
   // The scan retains these values for later decisions, reports and results.
   const snapshot =

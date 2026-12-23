@@ -70,7 +70,12 @@ test("only policy failures from completed parent turns stop a scan", () => {
 });
 
 test(function testNativeTurnFailureClassification() {
+  const daybreakRefusal =
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+  const streamRefusal = `stream disconnected before completion: ChatGPT: ${daybreakRefusal} (cyber_policy)`;
   for (const message of [
+    daybreakRefusal,
+    streamRefusal,
     "Request blocked by cyberPolicy.",
     "Request blocked by a safety policy violation.",
     "This content was flagged for possible biological risk.",
@@ -111,6 +116,8 @@ test(function testNativeTurnFailureClassification() {
     assert.equal(error.message, message);
   }
   for (const message of [
+    `Command failed: ${daybreakRefusal}`,
+    `Command failed: ${streamRefusal}`,
     "Command failed: Request blocked by cyberPolicy.",
     "Error running remote compact task: Command failed: Request blocked by cyberPolicy.",
     "Request blocked by cyberPolicy. See the fixture.",
