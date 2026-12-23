@@ -117,11 +117,12 @@ export function cancelActiveWorkers(
   db: DatabaseSync,
   scanId: string,
   now: string,
+  reason: "canceled" | "coordinator_shutdown" = "canceled",
 ) {
   db.prepare(
-    `UPDATE deep_scan_workers SET status='canceled', completed_at=?, updated_at=?
+    `UPDATE deep_scan_workers SET status='canceled', stop_reason=?, completed_at=?, updated_at=?
     WHERE scan_id=? AND status IN ('queued','running')`,
-  ).run(now, now, scanId);
+  ).run(reason, now, now, scanId);
 }
 
 function recover(
@@ -132,12 +133,17 @@ function recover(
   now: string,
 ) {
   const restore = inspect(dir, (root) => ledgerRecovery(root, db, scanId, dir));
-  const stopped = `(status='canceled' AND (error_message LIKE 'coordinator_shutdown:%'
-    OR (?=1 AND error_message IS NULL)))`;
+  cancelActiveWorkers(db, scanId, now, "coordinator_shutdown");
+  // Older workers only recorded a diagnosis. GLOB treats the underscore
+  // literally. Generation 1 could also stop a worker without a message.
+  const stopped = `(status='canceled' AND recovered_at IS NULL AND (
+    stop_reason='coordinator_shutdown' OR (stop_reason IS NULL AND (
+      error_message GLOB 'coordinator_shutdown:*' OR (?=1 AND error_message IS NULL)
+    ))))`;
   const interrupted = db
     .prepare(
       `SELECT COUNT(*) AS count FROM deep_scan_workers
-    WHERE scan_id=? AND kind='discovery' AND (status IN ('queued','running') OR ${stopped})`,
+    WHERE scan_id=? AND kind='discovery' AND ${stopped}`,
     )
     .get(scanId, Number(legacy))!.count;
   db.prepare(
@@ -145,13 +151,20 @@ function recover(
     WHERE scan_id=? AND merge_state='merging' AND id IN (
       SELECT discovery_worker_id FROM deep_scan_dedup_inputs i
       JOIN deep_scan_workers r ON r.id=i.dedup_worker_id
-      WHERE r.scan_id=? AND kind='dedup' AND (status IN ('queued','running','failed') OR ${stopped}))`,
+      WHERE r.scan_id=? AND kind='dedup' AND (status='failed' OR ${stopped}))`,
   ).run(now, scanId, scanId, Number(legacy));
-  cancelActiveWorkers(db, scanId, now);
   db.prepare(
-    `UPDATE deep_scan_workers SET error_message='coordinator_shutdown_recovered: replacement attempt required',
+    `UPDATE deep_scan_workers SET stop_reason='coordinator_shutdown', recovered_at=?, error_message=COALESCE(error_message, ?),
     updated_at=? WHERE scan_id=? AND ${stopped}`,
-  ).run(now, scanId, Number(legacy));
+  ).run(
+    now,
+    legacy
+      ? "coordinator_shutdown_recovered: replacement attempt required"
+      : null,
+    now,
+    scanId,
+    Number(legacy),
+  );
   db.prepare(
     `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-?,
     phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
