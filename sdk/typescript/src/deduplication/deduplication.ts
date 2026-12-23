@@ -9,6 +9,7 @@ import {
   pairKey,
   screeningPairSlot,
   type DeduplicationReviewer,
+  type GroupingDecision,
   type ScreeningResult,
 } from "./deduplication-reviewer.js";
 
@@ -249,7 +250,11 @@ export class FindingDeduplicator<
     );
     const pairs = new Map<
       string,
-      { ids: [string, string]; approvalsNeeded: number }
+      {
+        ids: [string, string];
+        screeningApprovalsNeeded: number;
+        verdict: GroupingDecision["decision"] | undefined;
+      }
     >();
     const ready: Job[] = [];
     const pending: Job[] = [];
@@ -266,10 +271,13 @@ export class FindingDeduplicator<
           neighbor.findingId,
         ];
         const key = pairKey(ids);
-        // Reserve one approval for the final pair review.
-        const pair = pairs.get(key) ?? { ids, approvalsNeeded: 1 };
+        const pair = pairs.get(key) ?? {
+          ids,
+          screeningApprovalsNeeded: 0,
+          verdict: undefined,
+        };
         pair.ids = ids;
-        pair.approvalsNeeded++;
+        pair.screeningApprovalsNeeded++;
         pairs.set(key, pair);
         return pair;
       });
@@ -289,14 +297,14 @@ export class FindingDeduplicator<
           // DISTINCT decision leaves its nomination outstanding.
           const { decision } = screening.decisions[screeningPairSlot(index)]!;
           if (decision !== "SAME") continue;
-          pair.approvalsNeeded--;
-          if (pair.approvalsNeeded !== 1) continue;
+          pair.screeningApprovalsNeeded--;
+          if (pair.screeningApprovalsNeeded !== 0) continue;
           ready.push(async () => {
             try {
               const result = await this.reviewer.reviewPair(
                 pair.ids.map((id) => findings.get(id)!),
               );
-              if (result.decision === "SAME") pair.approvalsNeeded--;
+              pair.verdict = result.decision;
             } catch (error) {
               recordRefusal(error, pair.ids);
             }
@@ -311,7 +319,7 @@ export class FindingDeduplicator<
     const rejected: [string, string][] = [];
     for (const pair of pairs.values()) {
       this.signal?.throwIfAborted();
-      if (pair.approvalsNeeded === 0) supported.push(pair.ids);
+      if (pair.verdict === "SAME") supported.push(pair.ids);
       else rejected.push(pair.ids);
     }
 
