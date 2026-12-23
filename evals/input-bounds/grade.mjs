@@ -27,7 +27,7 @@ const oversized = new RegExp(
 );
 
 const rate =
-  /\b(?:rates?|frequenc(?:y|ies)|throughput)\b|(?:\bper |\/)(?:\d+[ -]*)?(?:s|secs?|seconds?|mins?|minutes?|hours?|days?)\b/i;
+  /\b(?:rates?|frequenc(?:y|ies)|throughput)\b|(?:\bper[ -]|\/)(?:\d+[ -]*)?(?:s|secs?|seconds?|mins?|minutes?|hours?|days?)\b/i;
 const narrowing =
   /\bnarrow(?:ing|ed|s)?\b|\blength truncation\b|\btruncat\w* (?:the |Ruby |string |input )*(?:length|RSTRING_LEN(?:\(source\))?) to (?:an? |signed )*int\b/i;
 const cast =
@@ -116,7 +116,12 @@ function matches(finding, { path, terms, mechanism }) {
     .replace(/`/g, "")
     .replace(/\*/g, " ")
     .replace(/\$(width|height)\b/g, "$1")
-    .replace(/\s+/g, " ");
+    .replace(/\s+/g, " ")
+    // "Before the buffer's end" does not mean "before the buffer".
+    .replace(
+      /\b((?:(?:the|its|input|Ruby|string) )*(?:buffer|allocation|string))(?:['’]s)? (start|end)\b/gi,
+      "$2 of $1",
+    );
   return (
     locations.some(
       (p) => p.role !== "expected_control" && posix.normalize(p.path) === path,

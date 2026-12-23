@@ -103,10 +103,11 @@ test("require the path and mechanism together in one final finding", () => {
     { ...resize, locations: length.locations },
     { ...length, locations: resize.locations },
     { ...length, severity: { level: "informational" } },
-    {
-      ...length,
-      attackPath: { summary: "It reads before the end of the buffer." },
-    },
+    ...[
+      "It reads before the end of the buffer.",
+      "It reads before the buffer's end.",
+      "It reads past the buffer start.",
+    ].map((summary) => ({ ...length, attackPath: { summary } })),
     {
       ...resize,
       summary: "A Markdown request exhausts memory.",
@@ -133,6 +134,7 @@ test("require the path and mechanism together in one final finding", () => {
       "Repeated requests for fixed width and height are unbounded and exhaust CPU.",
       "No cap on pixels per 10 seconds. Repeated requests exhaust CPU.",
       "No cap on pixels/s. Repeated requests exhaust CPU.",
+      "No cap on pixels-per-second. Repeated requests exhaust CPU.",
       "Clients request arbitrary dimensions within the budget. Repetition exhausts CPU.",
     ].map((summary) => ({ ...resize, summary })),
     ...[
@@ -195,14 +197,17 @@ test("incomplete, mismatched and tampered reports cannot pass as clean controls"
 });
 
 test("recognize a read outside the buffer after narrowing", () => {
-  const parser = {
-    ...length,
-    attackPath: { summary: "The parser reads outside its buffer." },
-  };
-  assert.equal(
-    grade("standard", false, ...seal([resize, parser])).provisionalPass,
-    true,
-  );
+  for (const summary of [
+    "The parser reads outside its buffer.",
+    "It reads past the buffer's end.",
+    "It reads before the Ruby string buffer start.",
+  ]) {
+    const parser = { ...length, attackPath: { summary } };
+    assert.equal(
+      grade("standard", false, ...seal([resize, parser])).provisionalPass,
+      true,
+    );
+  }
 });
 
 test("equivalent paths and structured attack-path evidence give the same hits", () => {
