@@ -3314,6 +3314,11 @@ The per-scan view shows individual occurrences, including those outside the
 `scans show` preview. Read the saved decision directly with
 `findings show OCCURRENCE_ID --json` in `finding.triage.note`.
 
+In an interactive terminal, `findings show OCCURRENCE_ID` previews the saved
+validation method, outcome, evidence and limitations for that occurrence.
+The preview can omit or shorten details. Check the scan's `report.md` when
+available. A confirmed finding can be based on source review alone.
+
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
 use the explanation while it applies. In `scans show SCAN_ID --json`, each
