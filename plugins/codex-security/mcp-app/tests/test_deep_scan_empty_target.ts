@@ -780,8 +780,14 @@ for (const layout of ["single", "untracked", "gitlink"]) {
       else await rm(path);
     }
     if (layout === "gitlink") {
-      await rm(join(source, "cache.ignored"));
       await rename(metadata, join(targetPath, ".git", "nested-backup"));
+      // A partially removed checkout can still carry local ignore rules.
+      await mkdir(join(metadata, "info"), { recursive: true });
+      await writeFile(join(metadata, "info", "exclude"), "*.ignored\n");
+      for (const scope of scopes)
+        assert.throws(() => check(targetPath, [scope]), /git/iu);
+      await rm(metadata, { recursive: true });
+      await rm(join(source, "cache.ignored"));
       for (const scope of scopes)
         assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
 

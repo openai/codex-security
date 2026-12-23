@@ -1182,7 +1182,7 @@ export function hasMetadata(path: string) {
   const info = lstatSync(fsPath(marker), { throwIfNoEntry: false });
   if (!info) return false;
   if (!info.isDirectory()) return true;
-  return ["HEAD", "config", "objects"].some((name) =>
+  return ["HEAD", "config", "objects", "index", "info"].some((name) =>
     lstatSync(fsPath(join(marker, name)), { throwIfNoEntry: false }),
   );
 }
