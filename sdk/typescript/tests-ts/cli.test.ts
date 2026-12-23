@@ -3942,6 +3942,9 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
+    expect(plan.costLimitNote).toMatch(/first checkpoint.*no report/u);
+    expect(plan.costLimitNote).toMatch(/report\.md.*findings\.json.*partial/u);
+    expect(plan.costLimitNote).toContain("codex-security scans show SCAN_ID");
     expect(plan.costLimitNote).not.toContain("deferredCount");
   });
 

@@ -15550,7 +15550,7 @@ async function executeScan(
             "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
             (effectivePreflight.mode === "deep"
               ? ` A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run ${CLI_NAME} scans show SCAN_ID.`
-              : ""),
+              : ` A Standard scan stopped before its first checkpoint may leave no report. After a checkpoint, report.md and findings.json may contain partial results. Run ${CLI_NAME} scans show SCAN_ID to see what was saved.`),
         }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
