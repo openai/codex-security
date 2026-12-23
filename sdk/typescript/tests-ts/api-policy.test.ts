@@ -22,6 +22,7 @@ import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { scanRuntimeCodexConfig } from "../src/api.js";
 import {
+  CodexSecurity,
   CodexSecurityError,
   InvalidTargetError,
   OutputDirectoryNotEmptyError,
@@ -34,7 +35,6 @@ import {
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
 import { completedTurn } from "./support/api-events.js";
-import { InternalSecurity } from "./support/internal-security.js";
 import { createPolicyClient, policyEvents } from "./support/policy-client.js";
 import * as runtime from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -88,9 +88,12 @@ function policyFilesystem(f: PolicyFixture) {
 
 async function rejectPolicyState(repository: string, stateDir: string) {
   const observed: OperationTelemetryEvent[] = [];
-  await using client = new InternalSecurity(
+  await using client = new CodexSecurity(
     {},
-    { environment: { CODEX_SECURITY_STATE_DIR: stateDir } },
+    {
+      createCodex: throwing("Unexpected run"),
+      environment: { CODEX_SECURITY_STATE_DIR: stateDir },
+    },
   );
   await expect(client.preflightPolicy(repository)).rejects.toMatchObject({
     pathKind: "state",
@@ -609,9 +612,10 @@ describe("CodexSecurity policy API", () => {
     await expect(f.generate({ path, outputDir: inside })).rejects.toThrow(
       "outside the protected scan root",
     );
-    await using stateInside = new InternalSecurity(
+    await using stateInside = new CodexSecurity(
       {},
       {
+        createCodex: throwing("Unexpected run"),
         environment: { CODEX_SECURITY_STATE_DIR: join(f.repository, "state") },
       },
     );
@@ -1352,14 +1356,15 @@ describe("CodexSecurity policy API", () => {
   });
 
   test("rejects Codex override aliases before policy runtime setup", async () => {
-    for (const codexOverrides of [
+    const cases: import("../src/config.js").JsonObject[] = [
       { "features.plugins": true },
       { features: { '"apps"': true } },
       {
         profile: "selected",
         profiles: { selected: { "features.apps": true } },
       },
-    ]) {
+    ];
+    for (const codexOverrides of cases) {
       await using f = await setup({
         config: { codexOverrides },
       });

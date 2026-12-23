@@ -814,14 +814,12 @@ describe("CodexSecurity orchestration", () => {
     ).client;
     for (const operation of ["preflight", "run"] as const) {
       await expect(
-        client[operation](repository, {
-          auth: "unsupported",
-        } as unknown as ScanOptions),
+        // @ts-expect-error Unsupported authentication must also fail at runtime.
+        client[operation](repository, { auth: "unsupported" }),
       ).rejects.toThrow("Scan authentication mode");
       await expect(
-        client[operation](repository, {
-          cyberAccessProgram: "unknown",
-        } as unknown as ScanOptions),
+        // @ts-expect-error Unknown programs must also fail at runtime.
+        client[operation](repository, { cyberAccessProgram: "unknown" }),
       ).rejects.toThrow("cyberAccessProgram must be");
     }
   });
