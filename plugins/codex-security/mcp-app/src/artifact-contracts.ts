@@ -240,8 +240,9 @@ const finding = z.looseObject({
     .optional(),
   root_cause: z.never().optional(),
   remediation: nonEmptyText,
-  validation: z.union([details.findingValidation, z.null()]).optional(),
-  attackPath: z.union([details.findingAttackPath, z.null()]).optional(),
+  // Keep nested issue paths visible to MCP, which only renders top-level issues.
+  validation: details.findingValidation.nullable().optional(),
+  attackPath: details.findingAttackPath.nullable().optional(),
   remediationTests: textList.optional(),
   preventiveControls: textList.optional(),
   provenance: z.looseObject({

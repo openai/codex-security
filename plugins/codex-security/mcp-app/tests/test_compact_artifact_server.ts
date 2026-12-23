@@ -980,6 +980,79 @@ test("a second server waits for an earlier Standard draft before resolving its t
   assert.deepEqual(scan.reviewState.deferred, []);
 });
 
+test("draft input errors identify malformed fields without echoing or dropping evidence", async (t) => {
+  const { repo, connect } = await artifactFixture(t);
+  const tools = await connect();
+  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+    "start_codex_security_standard_scan",
+    { targetPath: repo },
+  );
+  const sibling = {
+    ...finding("other", fixtureFile),
+    attackPath: null,
+    validation: null,
+  };
+  const row = finding("render", fixtureFile);
+  const steps = [
+    "The caller sets a private label.",
+    "The view renders it as HTML.",
+  ];
+  const attack = {
+    reachability: "Public handler.",
+    impact: "Script execution.",
+    likelihood: "Requires a viewer.",
+  };
+  const draft = {
+    ...workerDraft([]),
+    scanId,
+    handoffClaimToken,
+    complete: true,
+  };
+  const before = await snapshotScanDraft(scanDir);
+  const error = await tools.reject(
+    recordDraft,
+    {
+      ...draft,
+      findings: [
+        sibling,
+        {
+          ...row,
+          ruleId: row.ruleId.toUpperCase(),
+          attackPath: { ...attack, dataflow: steps },
+        },
+      ],
+    },
+    invalid,
+  );
+  assert.match(error, /findings\[1\]\.ruleId/);
+  assert.match(
+    error,
+    /summary.*every step.*findings\[1\]\.attackPath\.dataflow/,
+  );
+  assert.doesNotMatch(error, /private label|reachability|likelihood/);
+  await tools.reject(
+    recordDraft,
+    {
+      ...draft,
+      findings: [{ ...row, validation: { limitations: "Unverified" } }],
+    },
+    /findings\[0\]\.validation\.limitations/,
+  );
+  assert.deepEqual(await snapshotScanDraft(scanDir), before);
+
+  const dataflow = { summary: steps.join(" ") };
+  await tools.call(recordDraft, {
+    ...draft,
+    findings: [sibling, { ...row, attackPath: { ...attack, dataflow } }],
+  });
+  await tools.call(complete, { scanId, handoffClaimToken });
+  const { findings } = await readJson(scanDir, "findings.json");
+  assert.equal(findings.length, 2);
+  const saved = findings.find((f: Finding) => f.ruleId === row.ruleId);
+  assert.equal(saved.summary, row.summary);
+  assert.deepEqual(saved.attackPath, { ...attack, dataflow });
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();

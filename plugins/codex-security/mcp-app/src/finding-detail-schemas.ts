@@ -16,18 +16,26 @@ export function findingDetailSchemas(
     }),
   ]);
 
-  const textOrSummary = z.union([
-    text,
-    z.looseObject({
-      summary: text.optional(),
-      source: text.optional(),
-      sink: text.optional(),
-      outcome: text.optional(),
-      transformations: textList.optional(),
-      evidenceRefs: textList.optional(),
-      evidence_refs: z.never().optional(),
-    }),
-  ]);
+  const textOrSummary = z.union(
+    [
+      text,
+      z.looseObject({
+        summary: text.optional(),
+        source: text.optional(),
+        sink: text.optional(),
+        outcome: text.optional(),
+        transformations: textList.optional(),
+        evidenceRefs: textList.optional(),
+        evidence_refs: z.never().optional(),
+      }),
+    ],
+    {
+      error: (issue) =>
+        Array.isArray(issue.input)
+          ? "Use text or {summary: text} retaining every step in order. Correct only invalid fields"
+          : undefined,
+    },
+  );
 
   const findingReachability = z.union([
     text,
