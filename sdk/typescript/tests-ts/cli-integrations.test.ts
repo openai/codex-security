@@ -435,6 +435,58 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect(await readFile(external, "utf8")).toBe("{}");
   });
 
+  test.skipIf(process.platform !== "linux")(
+    "project registration rejects a non-UTF-8 filename without changing either file",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-file-");
+      const { project, run } = await isolatedCli(temp.path);
+      const dir = join(project, ".cursor");
+      await mkdir(dir);
+      const name = Buffer.from([0xff]);
+      const raw = Buffer.concat([Buffer.from(dir + "/"), name]);
+      const sibling = join(dir, "\ufffd");
+      const original = '{"mcpServers":{}}';
+      await writeFile(raw, original);
+      await writeFile(sibling, "{}");
+      await symlink(name, join(dir, "mcp.json"));
+
+      const result = await run(
+        "mcp",
+        "add",
+        "--scope",
+        "project",
+        "--agent",
+        "cursor",
+      );
+      expect(await readFile(sibling, "utf8")).toBe("{}");
+      expect(await readFile(raw, "utf8")).toBe(original);
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("UTF-8");
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "project registration checks linked directories before creating a missing file",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("cli-mcp-dir-");
+      const { project, run } = await isolatedCli(temp.path);
+      const name = Buffer.from([0xff]);
+      const raw = Buffer.concat([Buffer.from(project + "/"), name]);
+      await mkdir(raw);
+      await symlink(name, join(project, ".cursor"));
+
+      const result = await run(
+        "mcp",
+        "add",
+        "--scope=project",
+        "--agent=cursor",
+      );
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("UTF-8");
+      expect(await readdir(raw)).toEqual([]);
+    },
+  );
+
   test.each([
     ["amp", '{"label":"café"}', "UTF-8"],
     ["amp", '{"label":1,"lab\\u0065l":2}', "Duplicate JSON key"],
@@ -602,16 +654,17 @@ command = "other"
   });
 });
 
-test("registration combines project edits through a directory alias", async () => {
+test("registration combines project edits through valid UTF-8 directory aliases", async () => {
   await using tmp = await scopedTemporaryDirectory("cli-mcp-alias-");
   const { project, run } = await isolatedCli(tmp.path);
-  const dir = join(project, ".cursor");
+  const dir = join(project, "\ufffd");
   await mkdir(dir);
-  await symlink(
-    dir,
-    join(project, ".vscode"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
+  for (const name of [".cursor", ".vscode"])
+    await symlink(
+      dir,
+      join(project, name),
+      process.platform === "win32" ? "junction" : "dir",
+    );
   const path = join(dir, "mcp.json");
   await writeFile(path, "{}");
   const result = await run(
