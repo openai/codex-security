@@ -60,6 +60,8 @@ You can also pass captured GitHub code scanning alerts and Continuum findings, i
 
 ### Pass text or files
 
+Select external finding, context and output schema files directly. Even when you run `cs validate` from a subdirectory, a directory link in an enclosing checkout cannot supply a file from outside that checkout.
+
 Use an existing local path or a file URL such as `file:///home/reviewer/finding.md` or `file:///C:/reviews/finding.md`. In Node, use `pathToFileURL(absolutePath).href` to encode spaces and special characters. For file URLs, absolute paths and paths starting with `~/`, `./` or `../`, a missing file stops the command before the model runs. When reading finding inputs, `validate`, `patch` and `verify-fix` also reject missing `.json` files, even without a path prefix. Use `text:finding.json` to pass the name as literal text.
 
 Prefix literal text with `text:` to prevent file or CVE lookup. For example, `cs validate text:CVE-2019-10744` treats the ID as a claim. Use `text:/path is exposed` for path-shaped prose and `text:text:example` for a claim that starts with `text:`.
