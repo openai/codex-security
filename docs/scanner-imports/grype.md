@@ -25,9 +25,11 @@ Counts and one-based exclusion positions refer to `matches`. The importer skips
 suppressed entries in `ignoredMatches`.
 
 Matches share a finding by advisory, ecosystem, package, architecture and
-location, including archive members. Identity ignores the installed version in
-the package's own filename or `.dist-info` or `.egg-info` directory. The most
-severe match supplies the summary. The originals are in `source_data.match`
+location, including archive members. The importer recognizes the package's
+own version in `name-version` filenames, `name.version` NuGet archives and
+Python `.dist-info` or `.egg-info` directories. Other filename conventions
+can create a separate finding on upgrade. The most severe match supplies
+the summary. The originals are in `source_data.match`
 and `source_data.additional_matches`.
 
 Directory locations list files under the scan root for every version, including
