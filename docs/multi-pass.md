@@ -32,10 +32,6 @@ The judge selects a patch within a round at **7/10** or higher. A score of
   Later rounds refine the selected patch or restart from the base after
   rejection. There’s no final reassessment.
 
-The highest final score wins across all rounds. Ties favor the earlier round,
-then the lowest patch ID. Even below 7/10, the CLI applies the winner and
-explains its score in the terminal and any draft PR or merge request.
-
 Add `--allow-no-patch` to a parallel run to let first-round solvers report
 an existing fix. Each report needs an empty diff, an explanation and results
 from a successful command. The judge checks the base even if all solvers
