@@ -158,11 +158,13 @@ test("counts and pages the log payload before enveloping it", async () => {
   );
 });
 
-test("formats empty session and event lists", () => {
-  const logs = { scanId, threadId, sessions: [], events: [] };
-  const chunks = [...scanLogsJson(logs)];
+test("escapes streamed metadata even with empty session and event lists", () => {
+  const logs = { scanId, threadId: "worker\u009b", sessions: [], events: [] };
+  const cta = { description: "update\u009b" };
+  const chunks = [...scanLogsJson(logs, cta)];
   expect(Buffer.concat(chunks).toString()).toBe(
-    JSON.stringify(logs, null, 2) + "\n",
+    JSON.stringify({ ...logs, cta }, null, 2).replaceAll("\u009b", "\\u009b") +
+      "\n",
   );
 });
 
