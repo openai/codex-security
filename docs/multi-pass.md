@@ -1,11 +1,14 @@
 # Multi-pass patching
 
-Run these commands from the root of a clean Git checkout. They apply the
-highest-scoring reviewed patch. Add `--require-passing-score` to apply it
-only if its final score is at least 7/10.
+Run these commands from the root of a clean Git checkout. The CLI enforces
+a **strict default minimum of 7/10**. If the best reviewed patch scores
+lower, the CLI reports the score and feedback without applying or publishing
+it. For custom workflows, lower the minimum with `--min-score 6` or use
+`--min-score 0` to accept the best reviewed patch at any score.
 
 ```bash
 cs patch finding.md --mode multi-pass
+cs patch finding.md --mode multi-pass --min-score 6
 cs patch finding.md --mode multi-pass --candidates 2 --allow-no-patch
 ```
 
@@ -26,6 +29,7 @@ Keep them outside the submodule or omit `--create-pr` for a local patch.
 Three read-only reviewers check completeness, behavior and maintainability.
 The judge selects a patch within a round at **7/10** or higher. A score of
 **9/10** or higher ends the search early. The default limit is three rounds.
+`--min-score` only affects the final decision after any reassessment.
 
 - **Serial** (default) refines one patch even after rejection. After multiple
   rounds the judge reassesses earlier patches.
@@ -58,9 +62,10 @@ materials the coordinator provides for that role. Reviewers get one patch
 each. The judge compares all candidates and reviews. Later solvers get
 completed round results without agent transcripts.
 
-You get the reviewed diff, PR description, score and remaining risks. Ask
-the skill to “require a passing score” to withhold the diff below 7/10.
-The skill leaves your checkout unchanged and has no automatic checkpoint or resume.
+The skill uses the same 7/10 minimum. To lower it, ask “Return the best
+patch if it scores at least 6/10.” You get the reviewed diff, PR description,
+score and remaining risks. The skill leaves your checkout unchanged and has
+no automatic checkpoint or resume.
 
 ## Review and resume
 

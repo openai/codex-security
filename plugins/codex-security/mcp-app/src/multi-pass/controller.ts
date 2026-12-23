@@ -54,7 +54,7 @@ interface RunInput {
   fingerprint: string;
   candidates?: number;
   allowNoPatch?: boolean;
-  requirePassingScore?: boolean;
+  minScore?: number;
   maxRounds: number;
   signal: AbortSignal;
 }
@@ -182,7 +182,7 @@ function terminal(action: Action | undefined) {
 
 function bestResult(
   rounds: Round[],
-  phase: "running" | "final",
+  minScore = flow.acceptThreshold,
 ): MultiPassPatchResult {
   if (rounds[0] && alreadyFixed(rounds[0])) {
     const reports = fixedReports(rounds[0]);
@@ -198,15 +198,13 @@ function bestResult(
   }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
-    // The threshold controls refinement. At the end, even a round where
-    // the judge selected nothing can supply the best reviewed patch.
-    const id =
-      record.selected_patch_id ??
-      (phase === "final" && bestPatchId(roundRatings(record)));
-    if (!id) continue;
-    const proposal = record.attempts.find((a) => a.candidate?.patch_id === id);
-    const rating =
-      (phase === "final" && record.reassessment) || proposal?.rating;
+    let proposal = proposalFor(record);
+    // A rejected parallel round still has individually reviewed patches.
+    if (!proposal && record.aggregator_container_calls) {
+      const id = bestPatchId(roundRatings(record));
+      proposal = record.attempts.find((a) => a.candidate?.patch_id === id);
+    }
+    const rating = record.reassessment ?? proposal?.rating;
     if (
       !rating ||
       (best.status === "accepted" && best.rating.score >= rating.score)
@@ -225,6 +223,8 @@ function bestResult(
         record.reassessment_justification ?? record.aggregator_justification!,
     };
   }
+  if (best.status === "accepted" && best.rating.score < minScore)
+    return { status: "failed", rounds: rounds.length, rating: best.rating };
   return best;
 }
 
@@ -378,7 +378,11 @@ function verifyCheckpoint(
       throw invalid;
   }
   // Running checkpoints retain the initial winner until reassessment finishes.
-  const result = bestResult(rounds, status === "running" ? "running" : "final");
+  const result = bestResult(
+    status === "running"
+      ? rounds.map((r) => ({ ...r, reassessment: undefined }))
+      : rounds,
+  );
   const accepted = result.status === "accepted" ? result : undefined;
   if (
     (status !== "running" && result.status !== status) ||
@@ -477,15 +481,12 @@ export async function runController(
     notify(() => onProgress(event));
   }
 
-  // Keep the review reusable when the caller changes the score requirement.
+  // Checkpoints keep the default review decision. A different delivery
+  // minimum can reuse the same reviews without changing round selection.
   function deliver(result: MultiPassPatchResult): MultiPassPatchResult {
-    if (
-      input.requirePassingScore &&
-      result.status === "accepted" &&
-      result.rating.score < flow.acceptThreshold
-    )
-      return { status: "failed", rounds: result.rounds, rating: result.rating };
-    return result;
+    return input.minScore === undefined
+      ? result
+      : bestResult(state.rounds, input.minScore);
   }
 
   const completed = verifyCheckpoint(state, input, used, actions);
@@ -604,7 +605,7 @@ export async function runController(
     recordDecision(record, await judge(record, history, false));
     actions[record.round - 1] = actionFor(record);
     progress(record);
-    retain(state, bestResult(state.rounds, "running"));
+    retain(state, bestResult(state.rounds));
     await save();
   }
 
@@ -645,7 +646,7 @@ export async function runController(
       }
     }
     signal.throwIfAborted();
-    const result = bestResult(rounds, "final");
+    const result = bestResult(rounds);
     retain(state, result);
     state.status = result.status;
     await save();

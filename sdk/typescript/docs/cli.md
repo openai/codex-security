@@ -3966,11 +3966,14 @@ These flags customize `--mode multi-pass` (serial by default).
 - `--candidates N` selects parallel routing with N initial solvers, even for `1`.
 - `--allow-no-patch` enables judge-confirmed existing fixes. Requires
   `--candidates` and defaults off.
-- `--require-passing-score` withholds a patch if its final score is below
-  7/10. By default, the CLI applies the best reviewed patch at any score.
+- `--min-score N` sets the minimum final score for application and publication
+  (0–10). The **strict default is 7/10**. For custom workflows, lower it with
+  `--min-score 6` or use `--min-score 0` to accept any reviewed score.
+  This leaves scoring, refinement and early stopping unchanged.
 - `--max-rounds N` limits rounds per finding (default `3`).
 
-Counts must be positive integers. Larger values increase model usage.
+`--candidates` and `--max-rounds` take positive integers. Larger values
+increase model usage. The minimum score can be fractional, such as 6.5.
 Validation and sandbox flags require standard mode.
 
 For one multi-pass finding without `--create-pr`, start with a clean checkout
@@ -4002,8 +4005,8 @@ With `--json`, each entry in `patches` reports one outcome.
 - `already_fixed` gives the judge’s explanation and solver checks without a
   score or edits. If every finding is already fixed, the CLI exits 0 with
   `applied: false` and skips assessment and publication.
-- `failed` leaves the finding unpatched. If `--require-passing-score` withheld
-  a patch, the result includes its `score` and `feedback`. The CLI continues
+- `failed` leaves the finding unpatched. If the best patch scored below the
+  minimum, the result includes its `score` and `feedback`. The CLI continues
   and exits nonzero.
 
 Each entry lists that step’s files. The total counts net changes. After

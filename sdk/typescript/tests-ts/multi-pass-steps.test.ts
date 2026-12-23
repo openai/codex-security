@@ -27,7 +27,7 @@ async function fixture({
   files?: Record<string, string>;
   candidates?: number;
   maxRounds?: number;
-  requirePassingScore?: boolean;
+  minScore?: number;
   finding?: { id: string; context: string };
 } = {}) {
   const root = await temporaryDirectory();
@@ -258,8 +258,8 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("finalize exports a below-threshold diff with its score and review evidence", async () => {
-  const { cli, judge, submit, repository } = await fixture();
+test("a lower minScore exports a reviewed diff without changing round selection", async () => {
+  const { cli, judge, submit, repository } = await fixture({ minScore: 5 });
   const { request, decision } = await judge(5);
   expect(await submit(request, decision)).toMatchObject({ status: "ready" });
   expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
@@ -276,8 +276,8 @@ test("finalize exports a below-threshold diff with its score and review evidence
   expect(git(repository, "status", "--porcelain")).toBe("");
 });
 
-test("requiring a passing score exports feedback without the diff", async () => {
-  const { cli, judge, submit } = await fixture({ requirePassingScore: true });
+test("the default minimum exports feedback without a below-threshold diff", async () => {
+  const { cli, judge, submit } = await fixture();
   const { request, decision } = await judge(6);
   await submit(request, decision);
   const result = await cli("finalize");

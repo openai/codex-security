@@ -42,6 +42,6 @@ After judging, add the round's finalized patches, reviews, ratings and selection
 
 Unless the judge confirmed an existing fix, choose the highest-scoring reviewed patch across all rounds. Use reassessed scores when available. Break ties by earlier round, then lowest patch ID. If no patch was reviewed, report the blockers.
 
-If the user asks to require a passing score (`--require-passing-score`) and the winner’s final score is below `accept_thresh`, report the score and the judge’s feedback without the diff or PR description and stop. Otherwise, proceed even below `accept_thresh`.
+Enforce a strict minimum of 7/10 (`accept_thresh`) by default. For custom workflows, honor the user’s requested minimum from 0 to 10, such as “return patches scoring at least 6/10” or `--min-score 6`. Apply it only to the winner’s final score. If the score is below the minimum, report the score and the judge’s feedback without the diff or PR description and stop.
 
 Replay the winning diff on a fresh copy of the base. Return the unapplied diff, PR description, score, evidence and remaining risks only if the Git tree ID matches the reviewed tree. Report any mismatch. Below `accept_thresh`, use the judge’s feedback to briefly explain the score and remaining trade-offs in the response and PR description. Get separate authorization to apply, publish or close a finding.

@@ -269,17 +269,30 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
-test("the score requirement controls application and publication on replay", async () => {
+test("lowering the default minimum reuses the best reassessed patch", async () => {
   const f = await fixture();
   f.remote();
   f.script.scores = [8, 5, 4, 5, 6];
-  const { exitCode, result, stderr } = await f.cli(serial);
-  expect(exitCode, stderr).toBe(0);
+  const { exitCode, result, stderr } = await f.cli([
+    ...serial,
+    "--assess-patch-risk",
+    "--create-pr",
+  ]);
+  expect(exitCode, stderr).toBe(1);
   expect(result).toMatchObject({
+    ok: false,
     mode: "multi-pass",
-    applied: true,
-    files: ["value"],
-    patches: [{ status: "accepted", rounds: 3, acceptedRound: 2, score: 6 }],
+    applied: false,
+    files: [],
+    patches: [
+      {
+        status: "failed",
+        rounds: 3,
+        score: 6,
+        feedback: "Reviewed the diff.",
+        files: [],
+      },
+    ],
   });
   expect(f.turns).toHaveLength(17);
   expect(
@@ -287,34 +300,30 @@ test("the score requirement controls application and publication on replay", asy
       (match) => Number(match[1]),
     ),
   ).toEqual([1, 2, 3, 1, 2]);
-  expect(stderr).toContain("ACCEPTED · 6/10 · Round 2 of 3 · 1 file changed");
-  expect(stderr).toContain("6/10 in its final review. Reviewed the diff.");
-  expect(stderr).not.toMatch(/\u001B|\r/u);
+  expect(stderr).toContain("NO PATCH · 3 rounds · 0 files changed");
+  expect(stderr).not.toMatch(/ACCEPTED|\u001B|\r/u);
+  expect(stderr).toContain("6/10, below the minimum of 7/10");
+  expect(result.pullRequest).toBeUndefined();
+  expect(git(f.repository, "ls-remote", "origin")).toBe("");
   const saved = await f.state();
-  expect(saved.accepted_patch_id).toBe(
-    saved.rounds[1].attempts[0].candidate.patch_id,
+  expect(saved.accepted_patch_id).toBeNull();
+  expect(git(f.repository, "status", "--porcelain")).toBe("");
+  const retry = await f.cli([...serial, "--min-score", "6"]);
+  expect(retry.exitCode, retry.stderr).toBe(0);
+  expect(retry.result.patches[0]).toMatchObject({
+    status: "accepted",
+    acceptedRound: 2,
+    score: 6,
+  });
+  expect(retry.stderr).toContain(
+    "6/10 in its final review. Reviewed the diff.",
   );
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 2\n");
   await writeFile(join(f.repository, "value"), "base\n");
-  const withheld = await f.cli([
-    ...serial,
-    "--require-passing-score",
-    "--assess-patch-risk",
-    "--create-pr",
-  ]);
-  expect(withheld.exitCode).toBe(1);
-  expect(withheld.result).toMatchObject({
-    applied: false,
-    patches: [{ status: "failed", score: 6, feedback: "Reviewed the diff." }],
-  });
-  expect(withheld.stderr).toContain("6/10");
-  expect(withheld.stderr).toContain("Reviewed the diff.");
-  expect(withheld.result.pullRequest).toBeUndefined();
-  expect(git(f.repository, "ls-remote", "origin")).toBe("");
+  const strict = await f.cli([...serial, "--min-score=6.5"]);
+  expect(strict.exitCode).toBe(1);
+  expect(strict.stderr).toContain("below the minimum of 6.5/10");
   expect(git(f.repository, "status", "--porcelain")).toBe("");
-  const retry = await f.cli(serial);
-  expect(retry.exitCode).toBe(exitCode);
-  expect(retry.result).toEqual(result);
   expect(f.turns).toHaveLength(17);
   expect(await f.state()).toEqual(saved);
 });
@@ -909,13 +918,13 @@ test("a disjoint patch can invalidate an earlier fix via a shared guard", async 
   expect(result.applied).toBe(true);
 });
 
-test("a saved batch keeps the score explanation through final verification and publication retry", async () => {
+test("a saved batch publishes only its accepted winner and reports the rejection and existing fix", async () => {
   const f = await fixture();
   const root = f.repository;
   f.remote();
   await writeFile(join(root, "unrelated.ts"), "staged separately\n");
   git(root, "add", "unrelated.ts");
-  f.script.scores = [6];
+  f.script.scores = [6, 5];
   const url = "https://example.test/review/1";
   const drafts: (readonly string[])[] = [];
   const publish: TestDependencies["runRepositoryCommand"] = async (
@@ -937,6 +946,8 @@ test("a saved batch keeps the score explanation through final verification and p
       "--scan",
       "example",
       "--allow-no-patch",
+      "--min-score",
+      "6",
       "--candidates",
       "1",
       "--max-rounds",
@@ -949,12 +960,9 @@ test("a saved batch keeps the score explanation through final verification and p
       async runCodex(args, output) {
         if (
           output!.appServer!.patchSchema?.["title"] === "SolverReport" &&
-          !output!.appServer!.prompt.includes("Sealed evidence 0")
-        ) {
-          f.script.confirmExistingFix =
-            output!.appServer!.prompt.includes("Sealed evidence 2");
+          output!.appServer!.prompt.includes("Sealed evidence 2")
+        )
           return reportFixed(output!);
-        }
         if (output!.command === "verify-fix") {
           const session = output!.appServer!;
           expect(existsSync(join(session.directory, "unrelated.ts"))).toBe(
@@ -986,7 +994,7 @@ test("a saved batch keeps the score explanation through final verification and p
     },
   );
   expect(exitCode, stderr).toBe(1);
-  expect(f.turns).toHaveLength(12);
+  expect(f.turns).toHaveLength(15);
   expect(f.turns[0]).toContain("Sealed evidence 0");
   expect(result).toMatchObject({
     ok: false,
@@ -994,7 +1002,7 @@ test("a saved batch keeps the score explanation through final verification and p
     applied: true,
     patches: [
       { status: "accepted", occurrenceId: "occ_0", score: 6 },
-      { status: "failed", occurrenceId: "occ_1" },
+      { status: "failed", occurrenceId: "occ_1", score: 5 },
       { status: "already_fixed", occurrenceId: "occ_2", files: [] },
     ],
     patchRisk: { report: expect.stringContaining("Human review recommended.") },
@@ -1005,9 +1013,9 @@ test("a saved batch keeps the score explanation through final verification and p
   expect(git(root, "show", "--format=", "--name-only", "HEAD")).toBe("value");
   const request = drafts[0]!.join(" ");
   expect(request).toContain("Checked final occ_0");
-  expect(request).toContain("6/10 in its final review. Reviewed the diff.");
   expect(request).not.toContain("Checked final occ_2");
   expect(request).not.toContain(fixedReport.summary);
+  expect(request).toContain("6/10 in its final review. Reviewed the diff.");
   expect(request).not.toContain("verified");
   const retry = () =>
     f.cli(["--resume-pr", result.pullRequest.branch], {
@@ -1020,11 +1028,11 @@ test("a saved batch keeps the score explanation through final verification and p
   expect(drafts).toHaveLength(2);
 });
 
-test("a reassessed 7/10 meets the passing score requirement", async () => {
+test("a reassessed 7/10 meets the default minimum", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
   const { result, exitCode, stderr } = await f.cli(
-    [...serial, "--max-rounds", "2", "--require-passing-score"],
+    [...serial, "--max-rounds", "2"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
     createCliTest(main, { stderr: true }),
   );
@@ -2037,14 +2045,13 @@ test.each([true, false])(
     };
     const run = () => f.cli([...parallel, "--allow-no-patch"], { runCodex });
     const first = await run();
-    expect(first.exitCode, first.stderr).toBe(0);
+    expect(first.exitCode, first.stderr).toBe(confirmed ? 0 : 1);
     expect(first.result.patches[0]).toMatchObject(
       confirmed
         ? { status: "already_fixed", rounds: 1 }
-        : { status: "accepted", rounds: 3, acceptedRound: 1, score: 6 },
+        : { status: "failed", rounds: 3 },
     );
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
-    if (!confirmed) await writeFile(join(f.repository, "value"), "base\n");
     expect((await run()).result).toEqual(first.result);
     expect(f.turns).toHaveLength(confirmed ? 6 : 16);
   },

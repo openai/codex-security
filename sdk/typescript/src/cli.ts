@@ -776,9 +776,15 @@ const MULTI_PASS_OPTIONS = commandOptions({
   allowNoPatch: optInFlag(
     "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
   ),
-  requirePassingScore: optInFlag(
-    "Apply a multi-pass patch only if its final score is at least 7/10 (default: false).",
-  ),
+  minScore: z
+    .number()
+    .min(0)
+    .max(10)
+    .optional()
+    .meta({ default: 7 })
+    .describe(
+      "Minimum final score for a multi-pass patch (0–10). The strict default is 7/10. Lower it for custom workflows or use 0 to accept any reviewed score.",
+    ),
   maxRounds: positiveInteger
     .optional()
     .meta({ default: 3 })
@@ -8610,7 +8616,7 @@ export async function main(
           .optional()
           .meta({ default: "standard" })
           .describe(
-            "Choose standard or multi-pass patching (default: standard). Multi-pass applies the highest-scoring reviewed patch even below 7/10. A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
+            "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
         ...MULTI_PASS_OPTIONS.shape,
         verificationMode: VERIFICATION_MODE_OPTION,
@@ -8647,7 +8653,7 @@ export async function main(
           args: { issues: ["finding.md"] },
           options: { mode: "multi-pass" },
           description:
-            "Review and refine a patch, then apply the best version.",
+            "Review and refine a patch, then apply the best qualifying version.",
         },
       ],
       output: jsonDocument.optional(),
@@ -8691,7 +8697,7 @@ export async function main(
               );
           } else {
             const key = MULTI_PASS_OPTIONS.keyof().options.find(
-              (key) => options[key],
+              (key) => options[key] !== undefined && options[key] !== false,
             );
             if (key)
               throw new CodexSecurityError(
@@ -9685,6 +9691,7 @@ export async function main(
         (command === "publish" ||
           commandPath === "import sonar" ||
           positiveOption === "--scan" ||
+          positiveOption === "--min-score" ||
           EXECUTION_FLAGS.has(positiveOption))
       ) {
         if (negated && !isBoolean)
@@ -9696,6 +9703,9 @@ export async function main(
               : isBoolean
                 ? String(!negated)
                 : argv[index + 1];
+          // Incur otherwise converts an empty numeric option to zero.
+          if (positiveOption === "--min-score" && supplied?.trim() === "")
+            return "Missing value for flag: --min-score";
           const previous = scalarValues.get(positiveOption);
           if (previous !== undefined && previous !== supplied)
             return `Conflicting values for ${positiveOption}.`;
@@ -13126,7 +13136,7 @@ async function runMultiPassPatches(
           submodules,
           candidates,
           allowNoPatch: options.allowNoPatch,
-          requirePassingScore: options.requirePassingScore,
+          minScore: options.minScore,
           maxRounds,
           snapshotObjects: snapshots.directory,
           autocrlf,
@@ -13187,7 +13197,7 @@ async function runMultiPassPatches(
       rejected++;
       const { rating, ...failure } = result;
       const reason = rating
-        ? `The best patch scored ${rating.score}/10. A passing score of ${flow.acceptThreshold}/10 was required. ${rating.feedback}`
+        ? `The best patch scored ${rating.score}/10, below the minimum of ${options.minScore ?? flow.acceptThreshold}/10. ${rating.feedback}`
         : "No patch was proposed and the judge could not confirm an existing fix.";
       patches.push({ ...id, ...failure, ...rating, reason, files: [] });
       stderr.write(safePatchReport(reason) + "\n");
