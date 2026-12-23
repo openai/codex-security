@@ -18,6 +18,7 @@ import {
 import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
+import { inputFileRoots } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 import { decodeUtf8Input } from "./utf8.js";
 import type { ScanPromptSettings } from "./scan-settings.js";
@@ -159,18 +160,18 @@ export async function withRegularInputFile<T>(
     await realpath(await resolveParentTraversal(dirname(path))),
     basename(path),
   );
-  const roots = typeof repository === "string" ? [repository] : repository;
-  await checkDocumentPath(
-    path,
-    canonical,
-    Array.isArray(roots)
-      ? await Promise.all(
-          roots.map(async (root: string) =>
-            realpath(await resolveParentTraversal(root)),
-          ),
-        )
-      : roots,
-  );
+  const resolveRoot = async (root: string) =>
+    realpath(await resolveParentTraversal(root));
+  let roots: DocumentRootSource;
+  if (typeof repository === "string") {
+    const directory = await resolveRoot(repository);
+    roots = () => inputFileRoots(directory);
+  } else {
+    roots = Array.isArray(repository)
+      ? await Promise.all(repository.map(resolveRoot))
+      : repository;
+  }
+  await checkDocumentPath(path, canonical, roots);
   return withCheckedFile(
     canonical,
     selected,

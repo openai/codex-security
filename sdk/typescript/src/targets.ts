@@ -1257,7 +1257,7 @@ export async function gitOutput(
 
 export function unavailableGitMarkerPath(
   error: unknown,
-  search: "nearest" | "outermost",
+  search: "nearest" | "outermost" | "all",
 ): boolean {
   const code = nodeErrorCode(error);
   return (
@@ -1289,6 +1289,17 @@ const nativeSourcePaths: GitMarkerPaths = {
   encode: (path) => path,
   resolve: realpath,
 };
+
+/** A link can belong to the selected directory or any enclosing checkout. */
+export async function inputFileRoots(directory: string): Promise<string[]> {
+  const enclosing = await walkGitMarkers(
+    dirname(directory),
+    undefined,
+    "all",
+    nativeSourcePaths,
+  );
+  return [directory, ...enclosing];
+}
 
 export async function gitMarkerRoot(
   repository: string,
@@ -1348,7 +1359,7 @@ export async function gitProtectionRoots(
 async function walkGitMarkers(
   path: string,
   signal: AbortSignal | undefined,
-  search: "nearest" | "outermost",
+  search: "nearest" | "outermost" | "all",
   paths: GitMarkerPaths,
   skipEmptyAncestor = false,
 ): Promise<string[]> {
@@ -1372,7 +1383,9 @@ async function walkGitMarkers(
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
   }
-  return paths === nativeSourcePaths ? roots.slice(-1) : roots;
+  return search === "outermost" && paths === nativeSourcePaths
+    ? roots.slice(-1)
+    : roots;
 }
 
 function isolatedGitEnvironment(

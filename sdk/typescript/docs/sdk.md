@@ -233,7 +233,9 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
 | `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
 
-Save scan, validation, and post-scan prompt files as UTF-8.
+Save scan, validation, and post-scan prompt files as UTF-8. Select external
+files directly. Even when scanning a subdirectory, a directory link in an
+enclosing checkout cannot supply a prompt file from outside that checkout.
 
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
