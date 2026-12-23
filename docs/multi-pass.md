@@ -3,8 +3,9 @@
 Run these commands from the root of a clean Git checkout. The CLI enforces
 a **strict 7/10 minimum** by default. If the best patch scores 6/10, the CLI
 reports the score and the judge's feedback without applying or publishing
-the patch. If your workflow allows 6/10, rerun with `--min-score 6` to
-reuse the saved review.
+the patch. You can tune `--min-score` to match your workflow. With
+`--min-score 0`, the CLI applies the best reviewed patch for each finding
+regardless of its score.
 
 ```bash
 cs patch finding.md --mode multi-pass
@@ -30,7 +31,6 @@ Three read-only reviewers check completeness, behavior and maintainability.
 The judge selects a patch for the round if it scores at least **7/10**.
 A score of **9/10** or higher ends the search early. The default limit is
 three rounds. The CLI checks `--min-score` only after the last review.
-Use `--min-score 0` to accept the best reviewed patch at any score.
 
 - **Serial** (default) refines one patch even after rejection. After multiple
   rounds the judge reassesses earlier patches.
