@@ -27,6 +27,7 @@ async function fixture({
   files?: Record<string, string>;
   candidates?: number;
   maxRounds?: number;
+  requirePassingScore?: boolean;
   finding?: { id: string; context: string };
 } = {}) {
   const root = await temporaryDirectory();
@@ -273,6 +274,18 @@ test("finalize exports a below-threshold diff with its score and review evidence
   expect(outcome.evidence[0].selected_patch_id).toBeNull();
   expect(outcome.evidence[0].attempts[0].rating.score).toBe(5);
   expect(git(repository, "status", "--porcelain")).toBe("");
+});
+
+test("requiring a passing score exports feedback without the diff", async () => {
+  const { cli, judge, submit } = await fixture({ requirePassingScore: true });
+  const { request, decision } = await judge(6);
+  await submit(request, decision);
+  const result = await cli("finalize");
+  expect(result).toMatchObject({
+    status: "failed",
+    rating: { score: 6, feedback: "Reviewed the diff." },
+  });
+  expect(result).not.toHaveProperty("candidate");
 });
 
 const node = Bun.which("node")!;

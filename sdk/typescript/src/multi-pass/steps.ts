@@ -47,6 +47,7 @@ const inputSchema = HostedRemediationInputSchema.omit({
   operation: z.literal("patch"),
   mode: z.literal("multi-pass"),
   candidates: z.int().positive().optional(),
+  requirePassingScore: z.boolean().optional(),
   maxRounds: z.int().positive().default(flow.maxRounds),
 });
 const submission = z.strictObject({
@@ -204,6 +205,7 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
         checkpoint: run,
         fingerprint: run.fingerprint,
         candidates,
+        requirePassingScore: input.requirePassingScore,
         maxRounds,
         signal: source.signal,
       },
@@ -346,7 +348,9 @@ export async function runPatchStep(
         evidence,
         trees: run.trees,
         ...(completed.status === "failed" && {
-          reason: evidence.at(-1)?.aggregator_justification,
+          reason:
+            completed.rating?.feedback ??
+            evidence.at(-1)?.aggregator_justification,
         }),
         executions: run.executions,
         revision: input.revision,

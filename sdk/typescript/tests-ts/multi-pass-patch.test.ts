@@ -269,8 +269,9 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
-test("serial repair applies the best reassessed patch and explains its score below the threshold", async () => {
+test("the score requirement controls application and publication on replay", async () => {
   const f = await fixture();
+  f.remote();
   f.script.scores = [8, 5, 4, 5, 6];
   const { exitCode, result, stderr } = await f.cli(serial);
   expect(exitCode, stderr).toBe(0);
@@ -295,6 +296,22 @@ test("serial repair applies the best reassessed patch and explains its score bel
   );
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 2\n");
   await writeFile(join(f.repository, "value"), "base\n");
+  const withheld = await f.cli([
+    ...serial,
+    "--require-passing-score",
+    "--assess-patch-risk",
+    "--create-pr",
+  ]);
+  expect(withheld.exitCode).toBe(1);
+  expect(withheld.result).toMatchObject({
+    applied: false,
+    patches: [{ status: "failed", score: 6, feedback: "Reviewed the diff." }],
+  });
+  expect(withheld.stderr).toContain("6/10");
+  expect(withheld.stderr).toContain("Reviewed the diff.");
+  expect(withheld.result.pullRequest).toBeUndefined();
+  expect(git(f.repository, "ls-remote", "origin")).toBe("");
+  expect(git(f.repository, "status", "--porcelain")).toBe("");
   const retry = await f.cli(serial);
   expect(retry.exitCode).toBe(exitCode);
   expect(retry.result).toEqual(result);
@@ -1003,11 +1020,11 @@ test("a saved batch keeps the score explanation through final verification and p
   expect(drafts).toHaveLength(2);
 });
 
-test("the earlier winner is applied at its reassessed score", async () => {
+test("a reassessed 7/10 meets the passing score requirement", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
   const { result, exitCode, stderr } = await f.cli(
-    [...serial, "--max-rounds", "2"],
+    [...serial, "--max-rounds", "2", "--require-passing-score"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
     createCliTest(main, { stderr: true }),
   );

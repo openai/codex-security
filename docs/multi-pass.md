@@ -1,7 +1,8 @@
 # Multi-pass patching
 
 Run these commands from the root of a clean Git checkout. They apply the
-highest-scoring reviewed patch.
+highest-scoring reviewed patch. Add `--require-passing-score` to apply it
+only if its final score is at least 7/10.
 
 ```bash
 cs patch finding.md --mode multi-pass
@@ -57,8 +58,9 @@ materials the coordinator provides for that role. Reviewers get one patch
 each. The judge compares all candidates and reviews. Later solvers get
 completed round results without agent transcripts.
 
-You get the reviewed diff, PR description, score and remaining risks. The skill
-leaves your checkout unchanged and has no automatic checkpoint or resume.
+You get the reviewed diff, PR description, score and remaining risks. Ask
+the skill to “require a passing score” to withhold the diff below 7/10.
+The skill leaves your checkout unchanged and has no automatic checkpoint or resume.
 
 ## Review and resume
 

@@ -54,6 +54,7 @@ interface RunInput {
   fingerprint: string;
   candidates?: number;
   allowNoPatch?: boolean;
+  requirePassingScore?: boolean;
   maxRounds: number;
   signal: AbortSignal;
 }
@@ -476,9 +477,20 @@ export async function runController(
     notify(() => onProgress(event));
   }
 
+  // Keep the review reusable when the caller changes the score requirement.
+  function deliver(result: MultiPassPatchResult): MultiPassPatchResult {
+    if (
+      input.requirePassingScore &&
+      result.status === "accepted" &&
+      result.rating.score < flow.acceptThreshold
+    )
+      return { status: "failed", rounds: result.rounds, rating: result.rating };
+    return result;
+  }
+
   const completed = verifyCheckpoint(state, input, used, actions);
   for (const record of state.rounds) progress(record, undefined, true);
-  if (completed) return completed;
+  if (completed) return deliver(completed);
 
   // Serialize writes so a slow reviewer cannot replace a newer checkpoint.
   let writing = Promise.resolve();
@@ -637,7 +649,7 @@ export async function runController(
     retain(state, result);
     state.status = result.status;
     await save();
-    return result;
+    return deliver(result);
   } catch (error) {
     if (error instanceof PendingPatchTurn) throw error;
     state.error = errorMessage(error);

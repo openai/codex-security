@@ -776,6 +776,9 @@ const MULTI_PASS_OPTIONS = commandOptions({
   allowNoPatch: optInFlag(
     "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
   ),
+  requirePassingScore: optInFlag(
+    "Apply a multi-pass patch only if its final score is at least 7/10 (default: false).",
+  ),
   maxRounds: positiveInteger
     .optional()
     .meta({ default: 3 })
@@ -13123,6 +13126,7 @@ async function runMultiPassPatches(
           submodules,
           candidates,
           allowNoPatch: options.allowNoPatch,
+          requirePassingScore: options.requirePassingScore,
           maxRounds,
           snapshotObjects: snapshots.directory,
           autocrlf,
@@ -13181,10 +13185,12 @@ async function runMultiPassPatches(
     }
     if (result.status === "failed") {
       rejected++;
-      const reason =
-        "No patch was proposed and the judge could not confirm an existing fix.";
-      patches.push({ ...id, ...result, reason, files: [] });
-      stderr.write(reason + "\n");
+      const { rating, ...failure } = result;
+      const reason = rating
+        ? `The best patch scored ${rating.score}/10. A passing score of ${flow.acceptThreshold}/10 was required. ${rating.feedback}`
+        : "No patch was proposed and the judge could not confirm an existing fix.";
+      patches.push({ ...id, ...failure, ...rating, reason, files: [] });
+      stderr.write(safePatchReport(reason) + "\n");
       continue;
     }
 
@@ -13360,7 +13366,7 @@ async function runMultiPassPatches(
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",
-      `No patch or confirmed existing fix for ${rejected} of ${findings.length} findings.`,
+      `No patch applied or existing fix confirmed for ${rejected} of ${findings.length} findings.`,
     );
 }
 
