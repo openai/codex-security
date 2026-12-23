@@ -66,8 +66,7 @@ function docxBody(
   return zipSync({ "word/document.xml": bytes });
 }
 
-function pdfContent(operators: string, form: string): Uint8Array {
-  const stream = `BT /F1 12 Tf 72 720 Td ${operators} ET`;
+function pdfContent(stream: string, form: string): Uint8Array {
   const font = "/Font << /F1 4 0 R >>";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
@@ -307,7 +306,7 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   const path = await document(
     "architecture.pdf",
     pdfContent(
-      "(Policy ) Tj /F1 14 Tf (guide) Tj /F1 12 Tf 0 -14 Td (Require) Tj ET q 1 0 0 1 117.348 706 cm /Word Do Q BT",
+      "BT /F1 12 Tf 72 720 Td (Policy ) Tj /F1 14 Tf (guide) Tj /F1 12 Tf 0 -14 Td (Require) Tj ET q 1 0 0 1 117.348 706 cm /Word Do Q",
       "BT /F1 12 Tf (authentication) Tj ET",
     ),
   );
