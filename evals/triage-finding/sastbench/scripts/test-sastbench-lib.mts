@@ -59,7 +59,7 @@ const pair = {
   labelCounts: { true_positive: 1, false_positive: 1 },
 };
 
-test("the loader rejects a wrong corpus size, label balance or analyzed revision", () => {
+test("the loader requires the expected corpus size and label balance", () => {
   assert.deepEqual(validateDataset([positive, negative], pair), pair);
   assert.throws(
     () => validateDataset([positive, negative]),
@@ -69,42 +69,20 @@ test("the loader rejects a wrong corpus size, label balance or analyzed revision
     () => validateDataset([positive, positive], pair),
     /true_positive count mismatch/,
   );
-  assert.throws(
-    () =>
-      validateDataset(
-        [positive, { ...negative, ground_truth: "unknown" }],
-        pair,
-      ),
-    /unsupported ground_truth/,
-  );
-  assert.throws(
-    () =>
-      validateDataset(
-        [positive, { ...negative, commit_hash: "2".repeat(40) }],
-        pair,
-      ),
-    /commit_context\.commit/,
-  );
 });
 
-test("rejects malformed sampling and ticket fields before generating prompts", () => {
-  const noRepo = {
-    ...analyzer,
-    commit_context: { commit: negative.commit_hash },
-  };
-  assert.throws(
-    () =>
-      validateDataset([positive, { ...negative, to_analyzer: noRepo }], pair),
-    /repo/,
-  );
-  assert.throws(
-    () =>
-      validateDataset(
-        [positive, { ...negative, metadata: { languages: "JavaScript" } }],
-        pair,
-      ),
-    /languages/,
-  );
+test("rejects malformed SastBench records before generating prompts", () => {
+  for (const [changes, message] of [
+    [{ ground_truth: "unknown" }, /unsupported ground_truth/],
+    [{ commit_hash: "2".repeat(40) }, /commit_context\.commit/],
+    [{ to_analyzer: { ...analyzer, commit_context: { commit: sha } } }, /repo/],
+    [{ metadata: { languages: "JavaScript" } }, /languages/],
+  ] as const) {
+    assert.throws(
+      () => validateDataset([positive, { ...negative, ...changes }], pair),
+      message,
+    );
+  }
 });
 
 test("sparse scanner fields retain file-level and zero-width anchors in the generated prompt", () => {
@@ -244,27 +222,15 @@ test("v1 collation preserves the established cohort across punctuation and case"
     "example/Z",
     "example/z",
   ];
-  const collationDataset = Array.from(
-    { length: 48 },
-    (_, index): SastBenchRecord => ({
-      ...positive,
-      repo_name: collationRepositories[index % collationRepositories.length],
-      ground_truth: index < 24 ? "true_positive" : "false_positive",
-      metadata: {
-        cwe_id: "CWE-79",
-        languages: ["JavaScript"],
-      },
-      to_analyzer: {
-        ...positive.to_analyzer,
-        locations: [
-          {
-            ...positive.to_analyzer.locations[0],
-            file: `src/file-${index}.js`,
-          },
-        ],
-      },
-    }),
-  );
+  const collationDataset = Array.from({ length: 48 }, (_, index) => ({
+    ...(index < 24 ? positive : negative),
+    repo_name: collationRepositories[index % collationRepositories.length],
+    metadata: { cwe_id: "CWE-79", languages: ["JavaScript"] },
+    to_analyzer: {
+      ...analyzer,
+      locations: [{ ...analyzer.locations[0], file: `src/file-${index}.js` }],
+    },
+  }));
   assert.deepEqual(
     selectRepresentativeSample(collationDataset, {
       profile: "test-v1-collation",
