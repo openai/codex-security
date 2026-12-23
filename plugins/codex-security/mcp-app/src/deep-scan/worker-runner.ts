@@ -38,6 +38,7 @@ import type {
   DeepScanRunState,
   DeepScanStore,
   DeepScanWorkerMutation,
+  DraftSubmissionFailure,
   PersistedDeepScanWorker,
   WorkerAttribution,
 } from "./types.js";
@@ -257,7 +258,7 @@ export class DeepScanWorkerRunner {
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
-      let retryKind: "transport" | "validation" | "rejected" = "transport";
+      let retryKind: DraftSubmissionFailure | "validation" = "transport";
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
         ...worker,
