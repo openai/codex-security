@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { asciiJson } from "../src/helpers/json.ts";
+import { escapeNonAscii, stringifyJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
 
 const { boundedFindingDetails } = await importSource(
   "src/workbench/finding-preview.ts",
 );
-const preview = (v: unknown) => boundedFindingDetails(JSON.stringify(v));
+function preview(details: object) {
+  const result = boundedFindingDetails(stringifyJson(details, 0));
+  assert.ok(escapeNonAscii(stringifyJson(result, 0)).length <= 16000);
+  return result;
+}
 const long = '"\\\n\0𐀀☃\x7f'.repeat(3000);
 const rows = ["a", "b", "c", "d"].map((id) => ({ id, code: "call()" }));
 
@@ -89,10 +93,15 @@ test("escaped byte budgets preserve evidence, ratings and both guidance lists", 
   const code = "𐀀".repeat(124);
   const result = preview({
     writeup: { reportPath: "report.md", extra: long },
-    codeEvidence: rows.map(({ id }) => ({ id, code: code + "𐀀", label: long })),
+    codeEvidence: rows.map(({ id }) => ({
+      id,
+      path: "src.ts",
+      code: code + "𐀀",
+      explanation: long,
+    })),
     root_cause: { summary: long, evidence_refs: ["a"] },
     validation: { summary: long, method: long, counterEvidence: ["Condition"] },
-    attackPath: { summary: long, dataflow: [long] },
+    attackPath: { narrative: long, dataflow: [long] },
     severity: { rationale: long, level: "high" },
     confidence: { rationale: long, level: "medium" },
     identity: { anchor: long },
@@ -101,7 +110,6 @@ test("escaped byte budgets preserve evidence, ratings and both guidance lists", 
     preventiveControls: [long],
     evidenceExcerpt: long,
   });
-  assert.ok(asciiJson(result).length <= 16000);
   assert.deepEqual(result.writeup, { reportPath: "report.md" });
   assert.equal(result.severity.level, "high");
   assert.equal(result.confidence.level, "medium");
@@ -112,6 +120,8 @@ test("escaped byte budgets preserve evidence, ratings and both guidance lists", 
     result.identity.anchor,
     result.root_cause.summary,
     result.validation.method,
+    result.validation.summary,
+    result.attackPath.narrative,
     result.attackPath.dataflow[0],
     result.evidenceExcerpt,
     result.remediationTests[0],
@@ -120,6 +130,114 @@ test("escaped byte budgets preserve evidence, ratings and both guidance lists", 
     assert.ok(text && long.startsWith(text) && text.isWellFormed());
   assert.deepEqual(
     result.codeEvidence,
-    rows.map(({ id }) => ({ id, code })),
+    rows.map(({ id }) => ({ id, path: "src.ts", code })),
   );
+});
+
+test("legacy snake-case evidence and assessments survive projection", () => {
+  const code_evidence = [rows[0]];
+  assert.deepEqual(
+    preview({
+      attackPath: { likelihood: "medium", impact: "exposes secrets" },
+      code_evidence,
+    }),
+    {
+      attackPath: {
+        likelihood: { level: "medium" },
+        impact: { rationale: "exposes secrets" },
+      },
+      code_evidence,
+    },
+  );
+});
+
+const diagnostics = {
+  rootCause: { summary: "root" },
+  validation: { summary: "validation" },
+  attackPath: { narrative: "attack" },
+  codeEvidence: [
+    {
+      id: "evidence",
+      label: "evidence",
+      path: "example.ts",
+      startLine: 1n,
+      code: "x",
+      explanation: "evidence",
+    },
+  ],
+  evidence: "legacy",
+  evidenceExcerpt: "excerpt",
+};
+const metadata = {
+  writeup: { reportPath: "findings/example/example.md" },
+  provenance: { source: "scan" },
+  severity: { level: "high", rationale: "verified" },
+  status: "open",
+  taxonomy: { category: "injection", cwe: ["CWE-79"] },
+};
+
+test("long guidance lists share space without displacing diagnostics", () => {
+  const small = {
+    remediationTests: Array.from({ length: 40 }, (_, i) => "test-" + i),
+    preventiveControls: Array.from({ length: 40 }, (_, i) => "control-" + i),
+  };
+  assert.deepEqual(preview(small), small);
+  for (const [remediationTests, preventiveControls] of [
+    [["test"], Array(20).fill("x".repeat(900))],
+    [Array(4000).fill("x"), ["preserve"]],
+    [Array(2000).fill("😀"), Array(2000).fill("🛡")],
+    [Array(4000).fill("x"), []],
+    [[], Array(4000).fill("control")],
+  ]) {
+    const lists = { remediationTests, preventiveControls };
+    const result = preview({ ...diagnostics, ...metadata, ...lists });
+    assert.partialDeepStrictEqual(result, { ...diagnostics, ...metadata });
+    for (const [key, items] of Object.entries(lists)) {
+      const kept = result[key];
+      assert.ok(Array.isArray(kept) && kept.length <= items.length);
+      assert.equal(kept[0], items[0]);
+      for (const [i, value] of kept.entries())
+        assert.ok(value && items[i].startsWith(value), key);
+      if (
+        items.length &&
+        (!remediationTests.length || !preventiveControls.length)
+      )
+        assert.ok(kept.length > 20);
+    }
+  }
+});
+
+test("oversized first entries and rating rationales leave room for diagnostics", () => {
+  const crowded = preview({
+    ...diagnostics,
+    remediationTests: ["x".repeat(7800)],
+    preventiveControls: ["y".repeat(7930)],
+  });
+  assert.partialDeepStrictEqual(crowded, diagnostics);
+  assert.match(crowded.remediationTests[0], /^x+$/);
+  assert.match(crowded.preventiveControls[0], /^y+$/);
+  const guidance = {
+    remediationTests: ["verify"],
+    preventiveControls: ["prevent"],
+  };
+  for (const key of ["severity", "confidence"]) {
+    const result = preview({
+      ...diagnostics,
+      ...metadata,
+      ...guidance,
+      [key]: { level: "high", rationale: long },
+    });
+    assert.partialDeepStrictEqual(result, {
+      ...diagnostics,
+      ...guidance,
+      writeup: metadata.writeup,
+      [key]: { level: "high" },
+    });
+  }
+  const summary = "r".repeat(178);
+  const nested = preview({
+    remediationTests: Array(3937).fill("x"),
+    rootCause: { summary, detail: { x: { y: "z" } } },
+  });
+  assert.equal(nested.rootCause.summary, summary);
 });
