@@ -7,7 +7,12 @@ import {
   addTransferCosts,
   measureTransfer,
 } from "../bin/optimize-container/scripts/transfer.mjs";
-import { archive, tarRecord } from "./package-tar-fixtures.js";
+import {
+  archive,
+  octal,
+  paxExtension,
+  tarRecord,
+} from "./package-tar-fixtures.js";
 
 function layer(contents: string) {
   const data = Buffer.from(contents);
@@ -25,7 +30,7 @@ function image(Id: string, ...layers: ReturnType<typeof layer>[]) {
   return { Id, RootFS: { Layers: layers.map((layer) => layer.digest) } };
 }
 
-function save(data: Buffer) {
+function save(data: Buffer, failure?: Error) {
   const calls: string[][] = [];
   let killed = false;
   const child = {
@@ -46,7 +51,9 @@ function save(data: Buffer) {
     ) {
       assert.equal(input, undefined);
       calls.push(args);
-      return { stdout: await read(child, stream()) };
+      const stdout = await read(child, stream());
+      if (failure) throw failure;
+      return { stdout };
     },
   };
 }
@@ -120,6 +127,38 @@ test("gzip transfer reuses identical content across parents and services", async
     appIncrementalBytes: other.bytes,
     updateBytes: base.bytes,
   });
+});
+
+test("a PAX layer size applies only to the next entry, including when skipped", async () => {
+  // Go's tar writer uses a zero size field with a PAX override for large layers.
+  const contents = "\0".repeat(1024);
+  const blob = layer(contents);
+  const config = layer('{"history":[]}');
+  const docker = save(
+    archive(
+      paxExtension({ size: String(contents.length), comment: "é\n9 size=0" }),
+      tarRecord(Buffer.from(contents), {
+        name: blob.name,
+        sizeField: octal(0, 12),
+      }),
+      config.record,
+    ),
+  );
+  const img = image(config.digest, blob);
+  assert.equal(
+    (await imageConfig(docker.invoke, img)).toString(),
+    '{"history":[]}',
+  );
+  assert.ok(
+    (await measureTransfer([img], docker.invoke)).additional([img]) > 0,
+  );
+});
+
+test("Docker save errors take precedence over an incomplete archive", async () => {
+  const failure = new Error("Docker image failed (1): no space left on device");
+  const docker = save(Buffer.alloc(0), failure);
+  await assert.rejects(imageConfig(docker.invoke, image("app")), failure);
+  assert.equal(docker.killed(), false);
 });
 
 test("fleet transfer prices retained blobs and leaves absent rebuilds unknown", async () => {

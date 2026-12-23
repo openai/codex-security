@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 function sum(sizes) {
   return sizes.reduce((total, bytes) => total + bytes, 0);
@@ -87,7 +88,7 @@ function prefixSizes(image, history, n) {
 
 // Reusable chains are nested prefixes of this image. Only the longest
 // prefix counts, even if several installed images contain the same layers.
-function sharedBytes(image, installed, group, measurements, pending) {
+function sharedBytes(image, installed, group, measurements, needed) {
   const layers = image.RootFS?.Layers;
   if (!layers?.length) return null;
   let longest = 0;
@@ -110,17 +111,17 @@ function sharedBytes(image, installed, group, measurements, pending) {
     const sizes = prefixSizes(match, measurements.get(match.Id), longest);
     if (sizes) common = common ? common.intersection(sizes) : sizes;
   }
-  if (common?.size > 1 && pending) {
+  if (common?.size > 1 && needed) {
     // Every matching image needs a verified configuration. Don't export
     // any of them if a required history or earlier export failed.
     if (matches.some((match) => measurements.get(match.Id).warning))
       return null;
     const exact = matches.map((match) => {
       const { layers } = measurements.get(match.Id);
-      if (!layers) pending.set(match.Id, match);
+      if (!layers) needed.add(match);
       return layers;
     });
-    if (exact.some((sizes) => !sizes)) return null;
+    if (exact.some((sizes) => !sizes)) return undefined;
     const shared = exact[0].slice(0, longest);
     if (!exact.every((sizes) => shared.every((size, i) => sizes[i] === size)))
       return null;
@@ -154,17 +155,23 @@ export function createLayerMeter(docker, readConfig) {
     function additional(requested, installed = []) {
       const present = [...installed];
       const group = [...installed, ...requested];
+      const needed = pending && new Set();
       let total = 0;
       for (const image of requested) {
         if (present.some((other) => other.Id === image.Id)) continue;
         const shared = present.length
-          ? sharedBytes(image, present, group, measurements, pending)
+          ? sharedBytes(image, present, group, measurements, needed)
           : 0;
-        if (shared === null) total = null;
-        else if (total !== null) total += image.Size - shared;
+        // Undefined awaits configuration. Null makes this entire cost
+        // unknown, so discard any exports needed only by this cost.
+        if (shared === null) return null;
+        if (shared !== undefined) total += image.Size - shared;
         present.push(image);
       }
-      return Number.isSafeInteger(total) ? total : null;
+      if (!Number.isSafeInteger(total)) return null;
+      if (!needed?.size) return total;
+      for (const image of needed) pending.set(image.Id, image);
+      return null;
     }
     const last = (image) => measurements.get(image.Id)?.last ?? null;
     // Retry the pure cost calculation after resolving the requested IDs.
@@ -183,6 +190,8 @@ export function createLayerMeter(docker, readConfig) {
         } catch (error) {
           history.warning = image.Id + ": " + error.message;
           warnings.add(history.warning);
+          // Reprice before exporting any peers this failure made unnecessary.
+          break;
         }
       }
       pending.clear();
@@ -235,6 +244,10 @@ function withUpdate(bytes, update) {
   return Number.isSafeInteger(bytes + update) ? bytes + update : null;
 }
 
+function hostTargets(app, dev) {
+  return { app, dev, shared: [...app, ...dev] };
+}
+
 // Price each kind of host independently. Peers remain installed everywhere.
 // A shared host retains dev during the app update. Only migration assumes
 // that the original images are still cached alongside their replacements.
@@ -243,7 +256,7 @@ export function fleetCosts(
   meter,
   { coInstalled, sources, apps, devs, updatedSources, updatedApps },
 ) {
-  const targets = { app: apps, dev: devs, shared: [...apps, ...devs] };
+  const targets = hostTargets(apps, devs);
   function total(price) {
     let bytes = 0;
     for (const [role, count] of Object.entries(hosts)) {
@@ -259,7 +272,10 @@ export function fleetCosts(
   const install = (cached) =>
     total((role) => additional(targets[role], cached));
   const original = additional(sources, coInstalled);
-  const refresh = refreshBytes(meter, sources, updatedSources, retained);
+  const refresh =
+    hosts.app || hosts.shared
+      ? refreshBytes(meter, sources, updatedSources, retained)
+      : 0;
   const sourceBytes = total(() => original);
   const sourceUpdateBytes = total((role) => (role === "dev" ? 0 : refresh));
   const bytes = install(coInstalled);
@@ -424,9 +440,73 @@ export function scoreSavings(
   };
 }
 
+export function selectPair(candidates) {
+  return bestPair(candidates, () => Infinity);
+}
+
+// Conservatively check missing tie-break costs. Keep the selected option's
+// worst-case rank and use lower bounds for independent challenger costs.
+export function hasUnpricedTie(candidates, selected, services = []) {
+  if (!selected) return false;
+  const cached = new Set([
+    ...services.map(({ source }) => source.id),
+    ...(services[0]?.coInstalled ?? []),
+  ]);
+  function targets(pair, cost) {
+    const images = pair.indexes
+      ? pair.indexes.map((index, i) => {
+          const { source, candidates } = services[i];
+          return index === null
+            ? { id: source.id, dev: source.id, devBytes: source.bytes }
+            : candidates[index];
+        })
+      : [pair];
+    const dev = images.map((image) => image.dev);
+    if (cost === "dev")
+      return {
+        key: new Set(dev),
+        minimum: images.reduce(
+          (max, img) => Math.max(max, img.devBytes ?? 0),
+          0,
+        ),
+      };
+    // Hosts start with the same cache. Count each distinct set of images
+    // to install regardless of which roles request it.
+    const hosts = pair.layerCosts.fleet?.hosts ?? { app: 1 };
+    const roles = hostTargets(
+      images.map((image) => image.id),
+      dev,
+    );
+    const counts = new Map();
+    for (const [role, count] of Object.entries(hosts)) {
+      if (!count) continue;
+      const ids = new Set(roles[role]).difference(cached);
+      const key = JSON.stringify([...ids].sort());
+      counts.set(key, (counts.get(key) ?? 0) + count);
+    }
+    return { key: counts, minimum: 0 };
+  }
+  const unpriced = {
+    migration:
+      migrationBytes(selected) == null && targets(selected, "migration"),
+    dev: selected.devBytes == null && targets(selected, "dev"),
+  };
+  function optimistic(pair, cost) {
+    const { key, minimum } = targets(pair, cost);
+    return isDeepStrictEqual(key, unpriced[cost]?.key) ? Infinity : minimum;
+  }
+  return bestPair(candidates, optimistic) !== selected;
+}
+
+function migrationBytes({ layerCosts }) {
+  return layerCosts.fleet
+    ? layerCosts.fleet.migrationBytes
+    : layerCosts.appIncrementalBytes;
+}
+
 // Compare against the best eligible minimum once. Pairwise tolerance can
 // drift across a chain of near ties and make the outcome order-dependent.
-export function selectPair(candidates) {
+function bestPair(candidates, missingCost) {
   let options = candidates.filter(
     (pair) => pair.compatible && !pair.savings.blockers.length,
   );
@@ -440,17 +520,15 @@ export function selectPair(candidates) {
       (pair) => pair.savings.minimumSavedBytes >= best - 1024,
     );
   }
-  function rank({ savings, layerCosts, bytes, devBytes }) {
+  function rank(pair) {
+    const { savings, layerCosts, bytes, devBytes } = pair;
     const { fleet } = layerCosts;
-    const migration = fleet
-      ? fleet.migrationBytes
-      : layerCosts.appIncrementalBytes;
     return [
       fleet ? fleet.afterOneUpdateSavedBytes : savings.afterOneUpdateSavedBytes,
       fleet ? fleet.savedBytes : savings.pairSavedBytes,
-      -(migration ?? Infinity),
+      -(migrationBytes(pair) ?? missingCost(pair, "migration")),
       -bytes,
-      -(devBytes ?? Infinity),
+      -(devBytes ?? missingCost(pair, "dev")),
     ];
   }
   return options.reduce((current, candidate) => {

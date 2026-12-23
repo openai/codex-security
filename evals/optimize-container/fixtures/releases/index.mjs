@@ -76,6 +76,8 @@ export async function run(ctx) {
     ],
     (name, plan) => ctx.compare(name, plan),
   );
+  for (const { name, error } of result.releases)
+    if (error) throw new Error(name + ": " + error);
   for (const { name, sourceUpdateBytes, options } of result.releases) {
     assert.deepEqual(
       options.map((pair) => pair.updateBytes),

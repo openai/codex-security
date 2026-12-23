@@ -12,6 +12,7 @@ import {
   withDocker,
 } from "../../sdk/typescript/bin/optimize-container/scripts/compare.mjs";
 import { buildImage } from "../../sdk/typescript/bin/optimize-container/demo/run.mjs";
+import { formatSecurityPolicyText as display } from "../../sdk/typescript/dist/security-policy.js";
 import { runPlan } from "./run-plan.mjs";
 
 const repo = resolve(import.meta.dirname, "../..");
@@ -90,7 +91,7 @@ for (const name of cases) {
     summary[name] = { pass: true, result };
   } catch (error) {
     summary[name] = { pass: false, error: error.message };
-    console.error(name, error);
+    console.error(name, display(error.stack ?? error.message, true));
     process.exitCode = 1;
   }
   summary[name].elapsedMs = Date.now() - start;

@@ -6,6 +6,7 @@ import {
   assessSavings,
   layerCosts,
   createLayerMeter,
+  hasUnpricedTie,
   selectPair,
   parseHosts,
   scoreSavings,
@@ -197,6 +198,99 @@ test("break ties with the other saving, cached migration cost, then image sizes 
   assert.equal(selectPair([first, pair(75, 90, 25, 5)]).bytes, 75);
   assert.equal(selectPair([first, { ...first, devBytes: 75 }]).devBytes, 75);
   assert.equal(selectPair([first, { ...first }]), first);
+});
+
+test("missing tie-break costs matter only when a challenger could win", () => {
+  const known = pair(80, 90, 20, 10);
+  const missing = pair(80, 90, 20, null);
+  const dev = { ...known, devBytes: null };
+  const uncertain = (...options: object[]) =>
+    hasUnpricedTie(options, selectPair(options));
+  assert.equal(uncertain(known, missing), true);
+  assert.equal(uncertain(known, dev), true);
+  assert.equal(uncertain(missing), false);
+  assert.equal(uncertain(pair(80, 90, 19), missing), false);
+  assert.equal(uncertain(pair(80, 90, 20, 5), dev), false);
+  // A zero-byte migration already wins a tie on plan order.
+  assert.equal(uncertain(pair(80, 90, 20, 0), missing), false);
+  const fleet = (migrationBytes: number | null) => ({
+    ...known,
+    layerCosts: {
+      ...known.layerCosts,
+      fleet: { savedBytes: 5, afterOneUpdateSavedBytes: 5, migrationBytes },
+    },
+  });
+  assert.equal(uncertain(fleet(10), fleet(null)), true);
+});
+
+test("identical migration targets stay tied on each active host role", () => {
+  const first = { ...pair(80, 90, 20, null), id: "app", dev: "dev" };
+  const second = { ...first, dev: "other", devBytes: 78 };
+  const uncertain = (other: typeof first, hosts?: object) => {
+    const fleet = hosts && {
+      hosts,
+      migrationBytes: null,
+      savedBytes: 5,
+      afterOneUpdateSavedBytes: 5,
+    };
+    const options = [first, other].map((p) => ({
+      ...p,
+      layerCosts: { ...p.layerCosts, fleet },
+    }));
+    return hasUnpricedTie(options, selectPair(options));
+  };
+  assert.equal(uncertain(second), false);
+  assert.equal(uncertain(second, { app: 1 }), false);
+  assert.equal(uncertain(second, { app: 1, dev: 1 }), true);
+  assert.equal(uncertain({ ...first, id: "other" }, { dev: 1 }), false);
+  const swapped = { ...first, id: first.dev, dev: first.id };
+  assert.equal(uncertain(swapped, { shared: 1 }), false);
+  assert.equal(uncertain(swapped, { shared: 1, app: 1 }), true);
+  assert.equal(uncertain(swapped, { app: 2, dev: 2, shared: 1 }), false);
+  assert.equal(uncertain(swapped, { app: 1, dev: 2 }), true);
+});
+
+test("configuration ties compare image sets including retained originals", () => {
+  const services = [
+    { source: { id: "a" }, candidates: [{ id: "b", dev: "b" }] },
+    { source: { id: "b" }, candidates: [{ id: "a", dev: "a" }] },
+    { source: { id: "c" }, candidates: [{ id: "app", dev: "dev" }] },
+  ];
+  const retained = {
+    ...pair(80, 90, 20, null),
+    indexes: [null, null, 0],
+    devBytes: null,
+  };
+  const swapped = { ...retained, indexes: [0, 0, 0] };
+  const options = [retained, swapped];
+  assert.equal(hasUnpricedTie(options, retained, services), false);
+  // Both originals remain cached even when only one is requested.
+  services[0]!.candidates[0]!.id = "a";
+  assert.equal(hasUnpricedTie(options, retained, services), false);
+  services[0]!.candidates[0]!.dev = "other";
+  assert.equal(hasUnpricedTie(options, retained, services), true);
+});
+
+test("a missing joint dev footprint cannot undercut its largest inspected image", () => {
+  const same = { id: "app", dev: "dev", devBytes: 60 };
+  const services = [
+    { source: { id: "original" }, candidates: [same] },
+    {
+      source: { id: "app", bytes: 80 },
+      candidates: [same, { ...same, dev: "big", devBytes: 100 }],
+    },
+  ];
+  const known = { ...pair(80, 90, 20), indexes: [0, 0], devBytes: 60 };
+  const missing = { ...known, indexes: [0, 1], devBytes: null };
+  const retained = { ...missing, indexes: [0, null] };
+  assert.equal(
+    hasUnpricedTie([missing, retained, known], known, services),
+    false,
+  );
+  services[1]!.candidates[1]!.devBytes = 40;
+  // The other service still needs 60 bytes. Only plan order can now flip.
+  assert.equal(hasUnpricedTie([known, missing], known, services), false);
+  assert.equal(hasUnpricedTie([missing, known], known, services), true);
 });
 
 test("a cached toolchain changes the winner without double-counting nested prefixes", async () => {
@@ -496,6 +590,29 @@ test("verified config distinguishes metadata from empty layers for pairs, update
   assert.deepEqual(reads.sort(), [old.Id, next.Id].sort());
 });
 
+test("dev-only hosts skip refresh exports while standalone update costs remain available", async () => {
+  const old = image("old", 60, "old", "lib", "payload", "dir");
+  const next = version("next");
+  const peer = version("peer");
+  const reads: string[] = [];
+  const meter = createLayerMeter(ambiguous, async (img: typeof peer) => {
+    reads.push(img.Id);
+    return img.config;
+  });
+  const update = { updatedSource: next, updatedApp: next };
+  const price = (hosts: object) =>
+    layerCosts(meter, old, old, old, [peer], update, parseHosts(hosts));
+  const dev = await price({ dev: 1 });
+  assert.equal(dev.fleet.sourceUpdateBytes, 0);
+  assert.equal(dev.fleet.updateBytes, 0);
+  assert.equal(dev.update.sourceBytes, 60);
+  assert.equal(dev.update.appBytes, 60);
+  assert.deepEqual(reads, []);
+  const shared = await price({ shared: 1 });
+  assert.equal(shared.fleet.sourceUpdateBytes, 30);
+  assert.deepEqual(reads.sort(), [next.Id, peer.Id].sort());
+});
+
 test("definitive histories and unrelated chains never cause a configuration export", async () => {
   const old = version("v1");
   const next = version("v2");
@@ -542,7 +659,7 @@ test("failed or inconsistent configuration evidence cannot supply a missing pric
   }
 });
 
-test("missing history or a cached export failure prevents further exports for that prefix", async () => {
+test("missing history or a failed export prevents further exports for that prefix", async () => {
   const old = version("v1");
   const next = version("v2");
   const reads: string[] = [];
@@ -567,7 +684,41 @@ test("missing history or a cached export failure prevents further exports for th
   const retry = await layerCosts(meter, later, later, next);
   assert.equal(retry.pairBytes, null);
   assert.match(retry.warnings.join(" "), /export failed/);
-  assert.ok(!reads.includes(later.Id));
+  assert.deepEqual(reads, [next.Id]);
+});
+
+test("an unknown total skips otherwise recoverable exports in either image order", async () => {
+  const app = image("app", 60, "runtime", "lib", "app", "dir");
+  const missing = image("missing", 60, "runtime", "lib", "peer", "dir");
+  const dev = version("dev");
+  const peer = version("peer");
+  const peers = [missing, peer];
+  const images = [app, dev, ...peers];
+  const reads: string[] = [];
+  const read = createLayerMeter(
+    async (...args: string[]) => {
+      if (args.at(-1) === missing.Id) throw new Error("history unavailable");
+      return ambiguous();
+    },
+    async (img: typeof dev) => {
+      reads.push(img.Id);
+      return img.config;
+    },
+  );
+  const totals = await read(images, ({ additional }) => [
+    additional([app, dev], peers),
+    additional([dev, app], peers),
+  ]);
+  assert.deepEqual(totals, [null, null]);
+  assert.deepEqual(reads, []);
+
+  // The same exports still serve a separate, recoverable cost.
+  const costs = await read(images, ({ additional }) => [
+    additional([dev], peers),
+    additional([dev, app], peers),
+  ]);
+  assert.deepEqual(costs, [30, null]);
+  assert.deepEqual(reads.sort(), [dev.Id, peer.Id].sort());
 });
 
 test("separate services can first encounter ambiguity in the combined deployment", async () => {

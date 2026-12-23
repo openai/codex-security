@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  symlink,
+  writeFile,
+  rm,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -256,6 +264,38 @@ test("unknown costs and unverified rebuilds cannot establish a stable result", a
   }
 });
 
+test("an unavailable candidate cannot establish a release decision", async () => {
+  const missing = measuredReport();
+  missing.selected = null;
+  missing.candidates[0] = {
+    compatible: false,
+    incomplete: true,
+    error: "No such image",
+  };
+  const result = await compareReleases(releases(), (name) =>
+    name === "dependency" ? missing : measuredReport(),
+  );
+  assert.equal(result.status, "inconclusive");
+  assert.equal(result.releases[1].options[0].error, "No such image");
+});
+
+test("a missing migration price cannot establish a changed winner", async () => {
+  const result = await compareReleases(releases(), (name) => {
+    const report = measuredReport();
+    const [first] = report.candidates;
+    const second = structuredClone(first);
+    second.id = "other";
+    report.candidates.push(second);
+    first.layerCosts.appIncrementalBytes = name === "program" ? 30 : null;
+    second.layerCosts.appIncrementalBytes = 60;
+    report.selected = name === "program" ? first : second;
+    return report;
+  });
+  assert.equal(result.status, "inconclusive");
+  assert.equal(result.releases[0].error, undefined);
+  assert.match(result.releases[1].error, /Missing costs/);
+});
+
 test("a joint deployment compares top-level configurations and fleet costs", async () => {
   const entries = releases().map(({ name, plan }) => ({
     name,
@@ -270,7 +310,7 @@ test("a joint deployment compares top-level configurations and fleet costs", asy
     compatible: true,
     indexes: [0],
     savedBytes: 20,
-    savings: {},
+    savings: { blockers: [] },
     layerCosts: { fleet },
     updateBytes: 24,
   };
@@ -294,6 +334,17 @@ test("a joint deployment compares top-level configurations and fleet costs", asy
   assert.equal(result.releases[0].selected, 1);
   assert.deepEqual(result.releases[0].options[1].fleet, fleet);
   assert.equal(result.releases[1].options[1].updateBytes, 24);
+  const unavailable = await compareReleases(entries, () => {
+    const failed = report();
+    failed.services[0].candidates[0] = {
+      compatible: false,
+      incomplete: true,
+    };
+    failed.configurations[1] = { indexes: [0], compatible: false };
+    failed.selected = null;
+    return failed;
+  });
+  assert.equal(unavailable.status, "inconclusive");
   option.savedBytes = null;
   const unknown = await compareReleases(entries, () => ({
     ...report(),
@@ -304,3 +355,171 @@ test("a joint deployment compares top-level configurations and fleet costs", asy
   entries[0].plan.configurations.reverse();
   await assert.rejects(compareReleases(entries, measuredReport), /may differ/);
 });
+
+test(
+  "the release CLI preserves Docker context, setup failures and cancellation",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "optimizer-lookup-"));
+    t.after(() => rm(root, { force: true, recursive: true }));
+    const dirs = ["checkout", "first", "second", "alias", "trusted"].map(
+      (dir) => join(root, dir),
+    );
+    const [checkout, first, second, alias, trusted] = dirs;
+    for (const dir of dirs) {
+      await mkdir(dir);
+      if (dir !== trusted)
+        await writeFile(join(dir, "docker"), "#!/bin/sh\nexit 1\n", {
+          mode: 0o755,
+        });
+    }
+    // Only the crashed candidate and the failed assertion reject a build.
+    await writeFile(
+      join(trusted, "docker"),
+      `#!/bin/sh
+[ -d "$DOCKER_CONFIG" ] || exit 1
+case "$1" in
+  image) printf '[{"Id":"%s","Os":"linux","Size":1,"Config":{"User":"1:1"}}]' "$3" ;;
+  container)
+    case "$4" in
+      '{{json .HostConfig}}') echo '{}' ;;
+      '{{.State.Running}}') echo true ;;
+      *) case "$5" in
+           crash|oom-observer) echo 'exited 137 true' ;;
+           failed-probe) echo 'exited 1 false' ;;
+           invalid|healthy) echo 'running 0 false' ;;
+           *) echo 'exited 0 false' ;;
+         esac ;;
+    esac ;;
+  volume) echo state ;;
+  create)
+    if [ -n "$CANCEL" ]; then kill -TERM "$CANCEL"; fi
+    case "$*" in
+      *container:crash*) echo "namespace unavailable" >&2; exit 1 ;;
+      *--pid*container:healthy*) echo oom-observer ;;
+      *--pid*) echo observer ;;
+      *container:invalid*) echo failed-probe ;;
+      *--entrypoint=/bin/sh*sha256:0*) echo "out of space" >&2; exit 1 ;;
+      *--entrypoint=/bin/sh*) echo observer ;;
+      *sha256:a*) echo crash ;;
+      *sha256:b*) echo invalid ;;
+      *sha256:c*) : > seed; echo owned ;;
+      *sha256:d*) echo healthy ;;
+      *--mount*sha256:0*)
+        if [ -f seed ]; then /bin/rm seed; echo crash; else echo owned; fi ;;
+      *) echo owned ;;
+    esac ;;
+  start)
+    if [ "$3" = failed-probe ]; then echo "check failed" >&2; exit 1; fi
+    if [ "$3" = oom-observer ]; then exit 137; fi
+    if [ "$3" = observer ]; then
+      echo 'Uid: 1 1 1 1
+Gid: 1 1 1 1
+CapEff: 0000000000000000
+CapBnd: 0000000000000000'
+    else echo '{"stateRead":true,"stateWrite":true}'; fi ;;
+  logs) echo "service crashed" ;;
+  rm)
+    if [ -n "$FAIL_CLEANUP" ]; then printf '\\033[2Jcannot remove' >&2; exit 1; fi
+    if [ -n "$CANCEL" ]; then echo "$3" >> removed; fi ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    await mkdir(join(checkout, ".git"));
+    const cwd = join(checkout, "nested");
+    await mkdir(join(cwd, "config"), { recursive: true });
+    const apps = [..."0abcd"].map((hex) => "sha256:" + hex.repeat(64));
+    const [id] = apps;
+    const workload = { probe: id, checks: ["stateRead", "stateWrite"] };
+    for (const [i, dir] of [first, second].entries()) {
+      const update = "sha256:" + String(i + 1).repeat(64);
+      await writeFile(
+        join(dir, "plan"),
+        JSON.stringify({
+          ...workload,
+          state: ["/state"],
+          source: id,
+          updatedSource: update,
+          updateValidation: workload,
+          candidates: apps.map((app) => ({
+            app,
+            dev: app,
+            updatedApp: update,
+          })),
+        }),
+      );
+    }
+    const script = join(root, "releases.mjs");
+    await symlink(join(import.meta.dirname, "releases.mjs"), script);
+    const inputs = [join(first, "plan"), join(alias, "plan\x1b[2J")];
+    await symlink(join(second, "plan"), inputs[1]);
+    const options = {
+      cwd,
+      env: { PATH: dirs.join(":"), DOCKER_CONFIG: "./config" },
+      encoding: "utf8",
+    };
+    const out = join(root, "output");
+    const child = spawnSync(
+      process.execPath,
+      [script, out, ...inputs],
+      options,
+    );
+    assert.equal(child.status, 1, child.stderr);
+    assert.doesNotMatch(child.stdout, /\x1b/);
+    const result = JSON.parse(
+      await readFile(join(out, "summary.json"), "utf8"),
+    );
+    assert.equal(result.status, "inconclusive");
+    for (const release of result.releases)
+      assert.match(release.options[0].error, /out of space/);
+    const { candidates } = JSON.parse(
+      await readFile(join(out, "1-report.json"), "utf8"),
+    );
+    assert.equal(candidates[0].incomplete, true);
+    assert.equal(candidates[1].incomplete, undefined);
+    assert.match(candidates[1].error, /namespace unavailable/);
+    assert.equal(candidates[1].deployments[0].startupLogs, "service crashed");
+    assert.equal(candidates[2].incomplete, undefined);
+    assert.match(candidates[2].error, /check failed/);
+    assert.equal(candidates[3].incomplete, true);
+    assert.match(candidates[3].error, /Original image seed failed/);
+    assert.equal(candidates[4].incomplete, true);
+    assert.match(candidates[4].error, /137/);
+
+    const cleanup = join(root, "cleanup");
+    const failed = spawnSync(process.execPath, [script, cleanup, ...inputs], {
+      ...options,
+      env: { ...options.env, FAIL_CLEANUP: "1" },
+    });
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.doesNotMatch(failed.stdout, /\x1b/);
+    const partial = JSON.parse(
+      await readFile(join(cleanup, "summary.json"), "utf8"),
+    );
+    assert.equal(partial.status, "inconclusive");
+    assert.equal(partial.releases.length, 1);
+    assert.match(partial.releases[0].error, /\x1b\[2Jcannot remove/);
+
+    // Signal only the runner while the child CLI is acquiring a resource.
+    const cancel = join(root, "cancel");
+    const interrupted = spawnSync(
+      "/bin/sh",
+      [
+        "-c",
+        'export CANCEL=$$; exec "$@"',
+        "sh",
+        process.execPath,
+        script,
+        cancel,
+        ...inputs,
+      ],
+      options,
+    );
+    assert.match(interrupted.stderr, /Container evaluation interrupted/);
+    assert.equal(await readFile(join(cwd, "removed"), "utf8"), "owned\n");
+    await assert.rejects(readFile(join(cancel, "2-plan.json")), {
+      code: "ENOENT",
+    });
+  },
+);

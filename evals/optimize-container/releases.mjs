@@ -1,11 +1,12 @@
 // Benchmark independent updates from one frozen deployment. Keep the CLI's
 // verdict for each release, without assuming a production release frequency.
 import assert from "node:assert/strict";
-import { mkdir, realpath, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readPlan } from "../../sdk/typescript/bin/optimize-container/run.mjs";
+import { resolveDocker } from "../../sdk/typescript/bin/optimize-container/scripts/compare.mjs";
+import { hasUnpricedTie } from "../../sdk/typescript/bin/optimize-container/scripts/layers.mjs";
 import { runPlan } from "./run-plan.mjs";
 
 function baseline(plan) {
@@ -61,6 +62,13 @@ function summarize(name, report) {
       ? null
       : options.findIndex((pair) => isDeepStrictEqual(pair, report.selected));
   assert.notEqual(selected, -1, "Selected option missing from CLI report");
+  const incomplete = options.some((pair) =>
+    pair.indexes
+      ? pair.indexes.some(
+          (index, i) => services[i].candidates[index]?.incomplete,
+        )
+      : pair.incomplete,
+  );
   // Never count a missing price as evidence that keeping the original wins.
   const unknown = options.some((pair) => {
     if (!pair.compatible) return false;
@@ -75,7 +83,11 @@ function summarize(name, report) {
   return {
     name,
     selected,
-    error: unknown ? "Missing costs for a compatible option" : undefined,
+    error: incomplete
+      ? "Incomplete candidate evaluation"
+      : unknown || hasUnpricedTie(options, options[selected], services)
+        ? "Missing costs for a compatible option"
+        : undefined,
     sourceUpdateBytes: report.configurations
       ? report.sourceUpdateBytes
       : options.find((p) => p.layerCosts?.update)?.layerCosts.update
@@ -103,8 +115,11 @@ export async function compareReleases(entries, compare) {
     sources.add(key);
   }
   const releases = [];
-  for (const [index, { name, plan }] of entries.entries())
-    releases.push(summarize(name, await compare(name, plan, index)));
+  for (const [index, { name, plan }] of entries.entries()) {
+    const report = await compare(name, plan, index);
+    releases.push(summarize(name, report));
+    if (report.cleanupFailed) break;
+  }
 
   const choices = new Set(releases.map(({ selected }) => selected));
   const status = releases.some((release) => release.error)
@@ -115,7 +130,7 @@ export async function compareReleases(entries, compare) {
   return { status, releases };
 }
 
-async function main(output, ...paths) {
+async function main(display, output, ...paths) {
   assert(
     output && paths.length >= 2,
     "Usage: node evals/optimize-container/releases.mjs NEW_DIRECTORY PLAN PLAN [...]",
@@ -126,12 +141,12 @@ async function main(output, ...paths) {
   }));
   const dir = resolve(output);
   await mkdir(dir, { mode: 0o700 });
-  // The CLI excludes its cwd and plan directory from Docker executable
-  // lookup. Keep the original input directory protected alongside the snapshot.
-  const inputs = await Promise.all(paths.map((path) => realpath(path)));
+  // Preserve relative Docker settings and exclude every original plan from
+  // executable lookup. The child CLI also protects its snapshot directory.
+  const { environment } = await resolveDocker(paths);
   const summary = await compareReleases(entries, (name, plan, i) => {
-    console.log(i + 1, name);
-    return runPlan(dir, String(i + 1), plan, dirname(inputs[i]));
+    console.log(i + 1, display(name));
+    return runPlan(dir, String(i + 1), plan, environment);
   });
   await writeFile(
     join(dir, "summary.json"),
@@ -140,12 +155,20 @@ async function main(output, ...paths) {
   for (const [i, { name, selected, error }] of summary.releases.entries())
     console.log(
       i + 1,
-      name,
-      error ?? (selected === null ? "keep original" : "option " + selected),
+      display(name),
+      display(
+        error ?? (selected === null ? "keep original" : "option " + selected),
+      ),
     );
   console.log(summary.status);
   if (summary.status === "inconclusive") process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  await main(...process.argv.slice(2));
+if (import.meta.main) {
+  const { formatSecurityPolicyText: display } =
+    await import("../../sdk/typescript/dist/security-policy.js");
+  await main(display, ...process.argv.slice(2)).catch((error) => {
+    console.error(display(error.message));
+    process.exitCode = 1;
+  });
+}

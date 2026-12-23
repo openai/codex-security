@@ -22,13 +22,13 @@ function requireThat(condition, message) {
 
 const dockerClient = new AsyncLocalStorage();
 
-export async function withDocker(planPath, action) {
+export async function resolveDocker(planPaths) {
   const { gitProtectionRoots } = await import("../../../dist/targets.js");
   const { resolveTrustedExecutable } =
     await import("../../../dist/trusted-executable.js");
   const cwd = process.cwd();
   const roots = [cwd, ...(await gitProtectionRoots(cwd))];
-  if (planPath) {
+  for (const planPath of planPaths) {
     roots.push(
       dirname(resolve(planPath)),
       dirname(realpathSync.native(planPath)),
@@ -52,6 +52,11 @@ export async function withDocker(planPath, action) {
   );
   requireThat(client, "Docker is unavailable on a trusted PATH");
   client.executable = realpathSync(client.executable);
+  return client;
+}
+
+export async function withDocker(planPath, action) {
+  const client = await resolveDocker(planPath ? [planPath] : []);
   const controller = new AbortController();
   client.signal = controller.signal;
   const interrupt = () =>
@@ -85,6 +90,8 @@ async function readOutput(child, stream) {
 export async function docker(...args) {
   return (await invokeDocker(args)).stdout.trim();
 }
+
+class IncompleteTrial extends Error {}
 
 async function invokeDocker(args, input, readStdout = readOutput) {
   const { executable, environment, signal } = dockerClient.getStore();
@@ -120,7 +127,7 @@ async function invokeDocker(args, input, readStdout = readOutput) {
     );
   } catch (error) {
     if (!removing) signal.throwIfAborted();
-    throw error;
+    throw new IncompleteTrial(error.message, { cause: error });
   }
 }
 
@@ -194,9 +201,19 @@ export function runOnce(options, command, input) {
     const { stdout } = await invokeDocker(
       ["start", "-a", ...interactive, id],
       input,
-    );
+    ).catch(async (error) => {
+      // An attached start can return the helper's own exit code. Only a
+      // completed check can reject a candidate. OOM leaves it untested.
+      const status = await inspectContainer(id).catch(() => "");
+      if (/^exited [1-9]\d* false$/.test(status))
+        throw new Error(error.message, { cause: error });
+      throw error;
+    });
+    const status = await inspectContainer(id);
+    if (!/^exited \d+ false$/.test(status))
+      throw new IncompleteTrial("Helper container did not complete: " + status);
     requireThat(
-      (await inspectContainer(id)) === "exited 0 false",
+      status === "exited 0 false",
       "Container did not exit successfully",
     );
     return stdout.trim();
@@ -431,8 +448,24 @@ async function exercise(plan, result, reference, identity, seedFrom) {
                 mounts,
               );
             } catch (error) {
-              if (plan.mode === "service" && !(error instanceof CleanupError))
-                await recordExit(run).catch(() => {});
+              if (error instanceof CleanupError) throw error;
+              const service = plan.mode === "service";
+              if (service) await recordExit(run).catch(() => {});
+              if (seed && image === plan.source)
+                throw new IncompleteTrial(
+                  "Original image seed failed: " + error.message,
+                  { cause: error },
+                );
+              // An exited service during observation is itself a failed
+              // check, even if Docker couldn't attach to its namespace.
+              if (
+                service &&
+                run.runtime &&
+                !run.after &&
+                run.status &&
+                error instanceof IncompleteTrial
+              )
+                throw new Error(error.message, { cause: error });
               throw error;
             }
           },
@@ -718,6 +751,7 @@ async function compareDeployment(plans, configurations) {
         configurations: [],
         selected: null,
         error: service.source.error ?? service.error,
+        cleanupFailed: service.cleanupFailed,
       };
     }
   }
@@ -906,6 +940,7 @@ async function compareImages(plan, image, measureLayers) {
   } catch (error) {
     if (dockerClient.getStore().signal.aborted) throw error;
     report.source.error = error.message;
+    if (error instanceof CleanupError) report.cleanupFailed = true;
     return report;
   }
   for (const pair of plan.candidates) {
@@ -967,8 +1002,10 @@ async function compareImages(plan, image, measureLayers) {
     } catch (error) {
       if (dockerClient.getStore().signal.aborted) throw error;
       result.error = error.message;
+      if (error instanceof IncompleteTrial) result.incomplete = true;
       if (error instanceof CleanupError) {
         report.error = error.message;
+        report.cleanupFailed = true;
         report.selected = null;
         return report;
       }

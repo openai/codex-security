@@ -4,11 +4,11 @@ Start with the Docker checks. They test the optimizer that ships with the CLI an
 
 ## Quick checks
 
-Use Node.js 22 or later. From the repository root with SDK dependencies installed, run the grading contracts and build the CLI.
+Use a [supported Node.js version](../../sdk/typescript/package.json). From the repository root with SDK dependencies installed, build the CLI and run the grading contracts.
 
 ```sh
-node --test evals/optimize-container/test-eval.mjs
 pnpm --dir sdk/typescript run build
+node --test evals/optimize-container/test-eval.mjs
 ```
 
 Review the fixtures before running them. Use a disposable Linux Docker daemon, BuildKit and a private directory outside the checkout. Point Docker at the intended Unix socket. The example assumes the system socket belongs to this executor. Do not run on a production machine. The builds may download pinned base images. Workloads run without network access.
@@ -65,7 +65,11 @@ node evals/optimize-container/releases.mjs "$out/comparison" edit.json runtime.j
 2. Rebuild from that baseline independently for each change. Only `updatedSource`, each `updatedApp` and `updateValidation` may vary. Each plan needs a distinct set of rebuilt source IDs. Use a release check that would fail against the old version. An application health check alone can pass on the wrong release.
 3. Read `summary.json` alongside the numbered plan snapshots and CLI reports. The file numbers start at one. Each `selected` is the zero-based position in `options`, matching the original candidate or configuration order. A valid `null` means keep the original. For multiple services, inspect the configuration's `indexes` even if a service has a different winner in isolation.
 
-A `stable` result means all tested releases made the same decision. A `changed` result means at least one decision differed. Both exit successfully. A failed reference or missing required prices gives `inconclusive` and exit status 1. Even with fleet costs, the CLI needs standalone production image savings (`savedBytes`) for each compatible option. Invalid input or a CLI execution failure stops the benchmark. Check errors, blockers and the original reports before adopting a winner. The reports may contain raw service diagnostics.
+A `stable` result means all tested releases made the same decision. A `changed` result means at least one decision differed. Both exit successfully. A failed reference, an incomplete trial, or missing required prices gives `inconclusive` and exit status 1. The CLI marks a candidate `incomplete` when Docker cannot run a check, a probe or observer runs out of memory, or the original image cannot seed the state for an upgrade. A confirmed early exit of the candidate service or a failed probe assertion disqualifies the candidate.
+
+Even with fleet costs, the CLI needs standalone production image savings (`savedBytes`) for each compatible option. To check ties, the benchmark ranks challengers again using zero for unknown migration costs and the largest individual dev image for an unknown dev footprint. Identical target sets with the same host counts keep equal costs. Otherwise it treats missing costs independently and keeps the CLI winner's missing costs ranked last. If the winner changes under these assumptions, the result is inconclusive. This conservative check may leave a tie unresolved even when more detailed layer data would settle it.
+
+If Docker cleanup fails (`cleanupFailed`), the benchmark saves a partial, inconclusive summary and stops. Check the daemon for leftover resources before retrying. Invalid input or a CLI execution failure also stops the benchmark. Check errors, blockers and the original reports before adopting a winner. The reports may contain raw service diagnostics.
 
 Each plan runs the real CLI, including baseline checks. Budget for those repeated tests. Compare `updateBytes` for an app or deployment, and `fleet.updateBytes` when using host counts. Optional gzip estimates are separate. These runs model alternative next releases with the previous version cached. They do not simulate consecutive upgrades, apply release weights or change CLI ranking.
 
