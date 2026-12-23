@@ -8,6 +8,10 @@ import { readJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
+const {
+  completionScan,
+}: typeof import("../src/workbench/completion-binding.ts") =
+  await importPluginSource("src/workbench/completion-binding.ts");
 const { scanFiles } = (await importPluginSource(
   "src/workbench/scan-files.ts",
 )) as typeof import("../src/workbench/scan-files.ts");
@@ -20,9 +24,7 @@ test(
       await createRepositoryHistory(t);
     const scanId = await start(targetPath, "2026-06-01T00:00:00Z");
     const db = openDatabase();
-    const statement = db.prepare("SELECT * FROM scans WHERE id=?");
-    statement.setReadBigInts(true);
-    const saved = () => statement.get(scanId)!;
+    const saved = () => completionScan(db, scanId);
     const row = saved();
     const dir = String(row.scan_dir);
     const native = () => scanFiles(db, saved(), true)?.();

@@ -26,7 +26,56 @@ import {
 import { manifestBound } from "./scan-manifest";
 import { selectRow } from "./sqlite-rows";
 
-export type CompletionScan = Record<string, SQLOutputValue>;
+// History and completion read different projections of the same scan.
+// Keep the keys tied to the SELECT and treat migrated values as nullable.
+export const scanFields = [
+  "id",
+  "workspace_id",
+  "status",
+  "started_at",
+  "completed_at",
+  "canceled_at",
+  "mode",
+  "scope",
+  "include_dependencies",
+  "diff_target_kind",
+  "diff_base_revision",
+  "diff_head_revision",
+  "diff_content_digest",
+  "recipe_json",
+  "target_id",
+  "target_path",
+  "target_snapshot_digest",
+  "target_device",
+  "target_inode",
+  "target_volume_uuid",
+  "target_revision",
+  "repository_generation",
+  "scan_dir",
+  "handoff_claim_token",
+  "handoff_status",
+  "cost_json",
+  "completion_warnings_json",
+  "seal_manifest_digest",
+  "failure_message",
+  "finalized_review_json",
+  "retained_source_digests_json",
+  "retained_checkpoint_heads_json",
+] as const;
+const completionFields = [
+  "launch_kind",
+  "source_scopes_json",
+  "instruction_digest",
+] as const;
+type CompletionFields = Record<
+  (typeof completionFields)[number],
+  SQLOutputValue
+>;
+export type CompletionScan = Record<
+  (typeof scanFields)[number],
+  SQLOutputValue
+> &
+  Partial<CompletionFields> & { worker_digests?: SQLOutputValue };
 
 export function expectedCoverageMode(scan: CompletionScan) {
   if (scan.mode === "diff") {
@@ -53,7 +102,7 @@ export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = scanRecipe(scan);
   if (recipe?.mock === true) return { includePaths: ["mock"] };
   if (scan.mode === "diff") {
-    const paths = registeredDiffPaths(scan.source_scopes_json);
+    const paths = registeredDiffPaths(scan.source_scopes_json ?? null);
     if (paths === null)
       throw new Error(
         "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
@@ -270,24 +319,14 @@ export function publishedManifestDigest(
   return "sha256:" + hash("sha256", published);
 }
 
-const fields = selectRow(`
-  id workspace_id status started_at completed_at canceled_at mode launch_kind scope include_dependencies
-  diff_target_kind diff_base_revision diff_head_revision diff_content_digest recipe_json
-  target_id target_path target_snapshot_digest target_device target_inode target_volume_uuid target_revision
-  repository_generation scan_dir source_scopes_json handoff_claim_token handoff_status
-  cost_json completion_warnings_json seal_manifest_digest failure_message finalized_review_json
-  retained_source_digests_json retained_checkpoint_heads_json instruction_digest
-`);
+const fields = selectRow([...scanFields, ...completionFields].join(" "));
 
-export function completionScan(
-  database: DatabaseSync,
-  id: string,
-): CompletionScan {
+export function completionScan(database: DatabaseSync, id: string) {
   const row = database
     .prepare(`SELECT ${fields} FROM scans WHERE id=?`)
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
-  const scan = parseJson(String(row.data)) as CompletionScan;
+  const scan = parseJson(String(row.data)) as CompletionScan & CompletionFields;
   if (scan.mode === "deep" && scan.instruction_digest)
     scan.worker_digests = workerDigests(database, id);
   return scan;
