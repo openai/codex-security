@@ -17,7 +17,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,

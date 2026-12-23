@@ -14,7 +14,7 @@ import {
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -505,6 +505,28 @@ test(
         ?.repository_identity,
       "replacement",
     );
+  },
+);
+
+test(
+  "a filesystem-root launch directory does not hide the installed Git",
+  linux,
+  async (t) => {
+    const { root } = await checkout(t);
+    const { record, list, scope } = registration(t);
+    const cwd = process.cwd();
+    t.after(() => process.chdir(cwd));
+    process.chdir("/");
+    record(root, "first");
+    for (const configured of [gitPath, undefined]) {
+      const restore = replaceEnvironment({ CODEX_SECURITY_GIT: configured });
+      try {
+        assert.equal(scope(root)?.checkout?.root, root);
+        assert.deepEqual(list(root), ["first"]);
+      } finally {
+        restore();
+      }
+    }
   },
 );
 

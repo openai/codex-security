@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { jsonLines, readJsonLines } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 import {
   candidateValidation as validation,
@@ -22,8 +22,7 @@ const { listCodexSecurityCandidates } = await importSource(
   "src/artifact-discovery.ts",
 );
 const scanId = "11111111-1111-4111-8111-111111111111";
-const directories = createTemporaryDirectories(true);
-after(() => directories.cleanup());
+const directories = testDirectories(test);
 
 async function fixture(rows: unknown[]) {
   const root = await directories.create("candidate-ledger-");

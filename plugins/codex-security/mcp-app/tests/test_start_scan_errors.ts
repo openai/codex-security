@@ -31,14 +31,9 @@ test("scan startup failures reach the MCP caller", async (t) => {
       `import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
-const {args,payload} = JSON.parse(readFileSync(0,"utf8"));
-if(payload){
+const {payload} = JSON.parse(readFileSync(0,"utf8"));
 assert.equal(process.argv[2],"start-scan");
 assert.equal(payload.scanRoot,resolve("scans"));
-} else {
-assert.equal(args[0],"start-scan");
-assert.equal(args[args.indexOf("--scan-root")+1],resolve("scans"));
-}
 ${beforeExit}
 process.exitCode = 23;
 `,
