@@ -465,20 +465,21 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     },
   );
 
-  test.skipIf(process.platform !== "linux")(
-    "project registration checks linked directories before creating a missing file",
-    async () => {
+  test.skipIf(process.platform !== "linux").each(["project", "user"])(
+    "%s registration checks linked directories before creating a missing file",
+    async (scope) => {
       await using temp = await scopedTemporaryDirectory("cli-mcp-dir-");
-      const { project, run } = await isolatedCli(temp.path);
+      const { project, home, run } = await isolatedCli(temp.path);
+      const root = scope === "project" ? project : home;
       const name = Buffer.from([0xff]);
-      const raw = Buffer.concat([Buffer.from(project + "/"), name]);
+      const raw = Buffer.concat([Buffer.from(root + "/"), name]);
       await mkdir(raw);
-      await symlink(name, join(project, ".cursor"));
+      await symlink(name, join(root, ".cursor"));
 
       const result = await run(
         "mcp",
         "add",
-        "--scope=project",
+        `--scope=${scope}`,
         "--agent=cursor",
       );
       expect(result.status, result.stderr).toBe(2);
