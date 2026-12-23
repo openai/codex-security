@@ -7,10 +7,7 @@ import {
   verifiedAdmissions,
   type WorkbenchPoll,
 } from "./saved-continuum-assessment.js";
-import {
-  continuumObservations,
-  type ContinuumObservation,
-} from "./continuum-validation-evidence.js";
+import { continuumObservations } from "./continuum-validation-evidence.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
   providerAssessment,
@@ -29,19 +26,6 @@ export { continuumAssessmentVersion } from "./validation-assessment-store.js";
 export { savedValidationAssessments } from "./saved-validation-assessments.js";
 export { withPublicationLock } from "./publication-state.js";
 export type { ValidationProviderConfiguration };
-
-// While membership is uncertain, keep the disputed evidence in private retry
-// state. Previously saved full assessments also have these fields.
-type Dispute = {
-  record: ValidationItemRecord;
-  reconfirmAfter?: number;
-  siblingOnly?: boolean;
-};
-type PluginRetry = ValidationProviderAssessment &
-  ContinuumObservation & {
-    occurrenceId?: string;
-    disputes?: Record<string, Dispute>;
-  };
 
 // Keep disputed evidence, but refresh issue metadata and the reason for deferral.
 function deferAssessment(
@@ -222,6 +206,8 @@ function reconcileRetry(
   if (Object.keys(disputes).length) update.disputes = disputes;
 }
 
+// While membership is uncertain, keep the disputed evidence in private retry
+// state. Previously saved full assessments also have these fields.
 const dispute = z.object({
   record: providerAssessment.shape.record.unwrap(),
   reconfirmAfter: z.number().optional(),
@@ -237,6 +223,9 @@ const retryEntries = z.array(
   }),
 );
 const pollEntries = z.record(z.string(), workbenchPoll);
+
+type Dispute = z.input<typeof dispute>;
+type PluginRetry = z.input<typeof retryEntries>[number];
 
 export async function assessPluginFindings(
   configuration: ValidationProviderConfiguration,
