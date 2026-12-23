@@ -1799,4 +1799,14 @@ test("a late earlier worker event does not move the scrolled Details viewport", 
   expect(wrapped).toContain("wrapped");
   event(7, "earlier after resize");
   expect(t.frame()).toEqual(wrapped);
+
+  // A terminal layout callback can return to live during row measurement.
+  const width = mock(() => 64).mockImplementationOnce(() => {
+    t.send("\u001B[F");
+    return 64;
+  });
+  Object.defineProperty(t.stream, "columns", { get: width });
+  event(25, "live output");
+  expect(t.frame()).toContain("live output");
+  expect(t.frame()).not.toContain("above live");
 });

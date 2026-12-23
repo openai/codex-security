@@ -719,17 +719,10 @@ export class ScanDashboard {
         : recordedAt,
     };
     const detailRows = () => this.#activityLines(this.#width()).length;
-    const previousRows =
-      this.#view === "details" && this.#scrollOffset !== 0
-        ? detailRows()
-        : undefined;
-    const index = this.#details.findLastIndex(
-      (event) => event.recordedAt <= entry.recordedAt,
-    );
     const offset = this.#scrollOffset;
-    let anchor;
+    const previousRows = this.#view === "details" && offset ? detailRows() : 0;
     let firstRow = 0;
-    if (previousRows !== undefined) {
+    if (previousRows) {
       const { footer, details } = this.#usageLayout();
       firstRow = Math.max(
         0,
@@ -738,15 +731,21 @@ export class ScanDashboard {
           this.#activityRows(footer.length) -
           offset,
       );
-      if (firstRow < previousRows && index + 1 < this.#details.length)
-        anchor = this.#details.findLast((detail) => detail.row <= firstRow);
     }
+    const index =
+      this.#details.findLastIndex(
+        (event) => event.recordedAt <= entry.recordedAt,
+      ) + 1;
+    const anchor =
+      firstRow < previousRows && index < this.#details.length
+        ? this.#details.findLast((detail) => detail.row <= firstRow)
+        : undefined;
     const oldStart = anchor?.row ?? 0;
-    this.#details.splice(index + 1, 0, entry);
-    if (index + 1 < (this.#detailsCache?.count ?? 0)) this.#detailsCache = null;
+    this.#details.splice(index, 0, entry);
+    if (index < (this.#detailsCache?.count ?? 0)) this.#detailsCache = null;
     // Usage readings follow every event. If they fill the viewport, its
     // distance from the end is already correct.
-    if (previousRows !== undefined && firstRow < previousRows) {
+    if (firstRow < previousRows) {
       const change = detailRows() - previousRows;
       // Reformatting updates the same event's row, even across wrapped lines.
       // A view or scroll change made during formatting takes precedence.
