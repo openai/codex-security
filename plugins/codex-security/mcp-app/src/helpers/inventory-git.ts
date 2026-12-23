@@ -1187,6 +1187,10 @@ export function hasMetadata(path: string) {
   );
 }
 
+export function invalidComponent(name: string) {
+  return !name || name === "." || name === "..";
+}
+
 function directoryAt(root: string, parts: string[]) {
   let path = root;
   for (const part of parts) {
@@ -1270,10 +1274,7 @@ export function gitlinkQuery(
       const indexed = record.slice(tab + 1);
       const components = indexed.split("/");
       if (!descendants && components.length > scope.length) continue;
-      if (
-        tab < 0 ||
-        components.some((part) => !part || part === "." || part === "..")
-      )
+      if (tab < 0 || components.some(invalidComponent))
         throw new Error(invalid);
       // Compare only the shared depth, then disambiguate case collisions
       // using the same working-tree spelling as the scan inventory.

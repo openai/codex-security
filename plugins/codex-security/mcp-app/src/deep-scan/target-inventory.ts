@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { relative, sep } from "node:path";
 import { fsPath } from "../helpers/helper-files.js";
 import { ancestors, inside, sameFile } from "../helpers/inventory-paths.js";
-import { decodeGitPath, hasMetadata } from "../helpers/inventory-git.js";
+import { gitLine, hasMetadata } from "../helpers/inventory-git.js";
 import {
   checkoutGit,
   gitSelection,
@@ -55,12 +55,7 @@ export function inventoryFor(
   };
   const result = git && probe(path, ["rev-parse", "--show-toplevel"]);
   const root =
-    result && result.status === 0
-      ? decodeGitPath(result.stdout).replace(
-          process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-          "",
-        )
-      : undefined;
+    result && result.status === 0 ? gitLine(result.stdout) : undefined;
   if (
     !root &&
     git &&

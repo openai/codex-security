@@ -27,6 +27,7 @@ import {
   gitlinkEntries,
   gitlinkQuery,
   hasMetadata,
+  invalidComponent,
   offlineGitEnvironment,
   scopedGitListing,
 } from "../helpers/inventory-git";
@@ -624,10 +625,6 @@ function trackedHash(fd: number, stable: boolean, hash?: Hash) {
   return raw.digest("hex");
 }
 
-function invalidComponent(name: string) {
-  return !name || name === "." || name === "..";
-}
-
 // Linux Git lists names in raw bytes. The snapshot uses byte order even for
 // non-ASCII names, without interpreting quoted filenames or line separators.
 export function untrackedNames(
@@ -730,12 +727,7 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
     const name = relative(join(root, pathspec), child);
     const gitInfo = (field: string) => {
       const result = checkoutGit(git, child, ["rev-parse", field]);
-      return result.status === 0
-        ? decodeGitPath(result.stdout).replace(
-            process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-            "",
-          )
-        : null;
+      return result.status === 0 ? gitLine(result.stdout) : null;
     };
     const top = gitInfo("--show-toplevel");
     if (!top || !sameFile(top, child))
