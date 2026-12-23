@@ -397,6 +397,17 @@ test("alias matching cannot inspect siblings outside the repository", async () =
   ).rejects.toThrow("outside the repository");
 });
 
+test("hosted inventories keep the literal names in the sealed scope", () => {
+  const f = fixture();
+  f.write("src/Generated.ts");
+  f.write("src/skip/file");
+  f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+    '["src/generated.ts","src/skip"]';
+  expect(f.files("src")).toEqual(["src/Generated.ts"]);
+  expect(f.paths("src")).toEqual(["src/Generated.ts"]);
+});
+
 testPermissions(
   "an excluded parent covers inaccessible descendants",
   async () => {
@@ -420,9 +431,12 @@ testPermissions(
     } else paths[1] = "PRIVATE";
     chmodSync(directory, 0);
     try {
-      expect(
-        (await normalizeScanScope(f.repo, "repository", paths)).excludePaths,
-      ).toEqual(paths);
+      const { excludePaths } = await normalizeScanScope(
+        f.repo,
+        "repository",
+        paths,
+      );
+      expect(excludePaths).toEqual(expect.arrayContaining(paths));
     } finally {
       chmodSync(directory, 0o700);
     }

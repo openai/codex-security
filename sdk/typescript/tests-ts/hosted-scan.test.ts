@@ -1040,6 +1040,9 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
   // A case-insensitive checkout must not expand the host's frozen scope.
   const input = await fixture(["service-a/Generated.ts"]);
   const executor = draftExecutor((request) => {
+    expect(
+      request.runtime.environment["CODEX_SECURITY_LITERAL_EXCLUSIONS"],
+    ).toBe("1");
     expect(request.scope.excludePaths).toEqual([
       "missing",
       "service-a/generated.ts",

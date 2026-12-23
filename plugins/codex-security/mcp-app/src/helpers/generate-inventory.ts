@@ -87,10 +87,14 @@ export interface InventoryOptions {
 function exclusionMatcher(repo: string, exclusions: readonly string[]) {
   if (!exclusions.length) return;
   const matches = new Map(exclusions.map((scope) => [scope, true]));
-  const variants = Map.groupBy(exclusions, foldExclusion);
+  // Hosted inventories must use the same literal paths as their sealed scope.
+  const variants =
+    environmentValue("CODEX_SECURITY_LITERAL_EXCLUSIONS") === "1"
+      ? undefined
+      : Map.groupBy(exclusions, foldExclusion);
   return (path: string, literalOnly = false) => {
     for (const name of ancestors(path.replace(/^\.\/|\/$/gu, ""))) {
-      if (!literalOnly && !matches.has(name)) {
+      if (variants && !literalOnly && !matches.has(name)) {
         const scopes = variants.get(foldExclusion(name));
         if (!scopes) continue;
         matches.set(

@@ -3648,6 +3648,7 @@ export class CodexSecurity {
         CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(
           options.excludePaths ?? [],
         ),
+        CODEX_SECURITY_LITERAL_EXCLUSIONS: hosted ? "1" : undefined,
         ...definedEnvironment({
           CODEX_SECURITY_KNOWLEDGE_BASE: knowledgeBase?.path,
           CODEX_SECURITY_CONFIG_PATH: runtime.configPath,
