@@ -20,7 +20,7 @@ import {
   importSource,
 } from "./import-module.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,

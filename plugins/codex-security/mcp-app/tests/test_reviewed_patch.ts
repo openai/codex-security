@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { validatePatchBytes } = await importSource(
   "src/workbench/reviewed-patch.ts",
@@ -14,8 +14,7 @@ const { activeClaim } = await importSource(
 );
 
 async function fixture(t: TestContext, format = "sha1") {
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = testDirectories(t);
   const root = await dirs.create("patch-");
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
   git("init", "-q", "--object-format=" + format);

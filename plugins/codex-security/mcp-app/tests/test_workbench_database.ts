@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
 const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
@@ -7,7 +8,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import {
   applyMigrations,
@@ -16,7 +17,7 @@ import {
   openRaw,
 } from "./workbench-database-fixture.ts";
 import { upgradeFile } from "./support/upgrade.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
@@ -38,8 +39,7 @@ const historicalRepositoryMigrations: readonly Migrations.Migration[] =
       "utf8",
     ),
   );
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function memory(t: TestContext, version?: number) {
   const database = openRaw(t);
@@ -1544,12 +1544,7 @@ test("Node repository migration-label collisions roll back without changing stor
 });
 
 test("database-info upgrades a linked repository's stored43 history without losing scan visibility", async (t) => {
-  const prior = process.env.CODEX_SECURITY_GIT;
-  process.env.CODEX_SECURITY_GIT = "/usr/bin/git";
-  t.after(() => {
-    if (prior === undefined) delete process.env.CODEX_SECURITY_GIT;
-    else process.env.CODEX_SECURITY_GIT = prior;
-  });
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: "/usr/bin/git" }));
   const directory = await temporary.create("workbench-linked-upgrade-");
   const databasePath = join(directory, "workbench.sqlite3");
   const repository = join(directory, "repository");

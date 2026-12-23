@@ -4,6 +4,7 @@ import fs from "node:fs";
 import childProcess from "node:child_process";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveEnvironment } from "./support/environment.ts";
 import {
   createSourceSampler,
   PREVIEW_READ_BYTES,
@@ -206,7 +207,7 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const names = ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"];
-    const saved = names.map((name) => [name, process.env[name]] as const);
+    const restore = saveEnvironment(names);
     try {
       for (const name of names) process.env[name] = "/fixture/libraries";
       const argument = "raw-\udcff";
@@ -226,10 +227,7 @@ test(
           assert.equal(process.env[name], "/fixture/libraries");
       }
     } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+      restore();
     }
   },
 );
