@@ -157,55 +157,14 @@ and check the options in your pinned CLI's `scan --help`.
 Set `provider: amazon-bedrock` and supply the exact Bedrock model ID your AWS
 identity can invoke. No OpenAI API key or Codex login is needed.
 
-This workflow uses GitHub OIDC to assume an AWS role and passes the temporary
-credentials only to the scan step. Configure repository variables `AWS_REGION`,
+Copy the [Bedrock workflow](examples/bedrock.yml) into `.github/workflows`.
+It uses GitHub OIDC to assume an AWS role and passes the temporary credentials
+only to the scan step. Configure repository variables `AWS_REGION`,
 `AWS_ROLE_ARN`, and `BEDROCK_MODEL_ID`. The role needs permission to invoke that
 model, and its OIDC trust policy must restrict access to your repository and
 approved branches or environments. See
 [AWS credentials configuration](https://github.com/aws-actions/configure-aws-credentials#oidc-configuration-details)
 for the role and identity-provider setup.
-
-```yaml
-name: Codex Security Bedrock
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  security:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Assume the Bedrock role
-        id: aws
-        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c # v6.2.4
-        with:
-          aws-region: ${{ vars.AWS_REGION }}
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          role-duration-seconds: 3600
-          output-env-credentials: false
-          output-credentials: true
-      - name: Scan with Bedrock
-        id: security
-        uses: openai/codex-security@REPLACE_WITH_REVIEWED_COMMIT
-        with:
-          provider: amazon-bedrock
-          model: ${{ vars.BEDROCK_MODEL_ID }}
-          effort: high
-        env:
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
-```
 
 Follow the [quick start](#quick-start) to pin the Action. By default, the job
 reports Bedrock findings in its summary. You can also configure a severity
