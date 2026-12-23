@@ -281,8 +281,14 @@ test(
   },
 );
 
-for (const [stop, error, expectedDispatches] of [
+for (const [stop, error, expectedDispatches, priorError] of [
   ["shutdown", "host disconnected", 0],
+  [
+    "shutdown",
+    "coordinator_shutdown: cli_interrupted",
+    0,
+    "retryable worker failure",
+  ],
   ["ordinary", "coordinator_shutdown: user cancellation", 1],
   ["legacy", "coordinator_shutdown: cli_interrupted", 0],
   ["legacy", "coordinator shutdown: cli_interrupted", 1],
@@ -298,7 +304,11 @@ for (const [stop, error, expectedDispatches] of [
       const store = new WorkbenchDeepScanStore(native);
       const { run } = await fixture.beginAndClaim(store, { threadId });
       const worker = await createWorkerFixture(run, "discovery", "discovery");
-      await store.updateWorker({ ...worker, status: "running" });
+      await store.updateWorker({
+        ...worker,
+        status: "running",
+        error: priorError,
+      });
       await store.updateWorker({
         ...worker,
         status: "canceled",
@@ -316,7 +326,7 @@ for (const [stop, error, expectedDispatches] of [
         );
         assert.equal(coordinatorDisposition, "adopted");
         assert.equal(deepScan.dispatchedCount, expectedDispatches);
-        assert.equal(deepScan.workers[0].error, error);
+        assert.equal(deepScan.workers[0].error, priorError ?? error);
       }
     },
   );

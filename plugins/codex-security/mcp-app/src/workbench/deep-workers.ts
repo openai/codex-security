@@ -138,7 +138,10 @@ export function upsertWorker(
     coordinatorShutdown,
     replaceableFailureKind,
   } = args;
-  const error = optionalText(args.errorMessage);
+  // Shutdown may interrupt a retry. Its marker is only a fallback diagnosis.
+  const error =
+    (coordinatorShutdown ? existing?.error : null) ??
+    optionalText(args.errorMessage);
   if (terminalFailure && (status !== "failed" || !error))
     throw new Error(
       "A terminal worker failure requires failed status and an error message.",
