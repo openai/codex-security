@@ -255,6 +255,7 @@ const distModules = [
   "publish",
   "result",
   "record",
+  "record-review",
   "remediation",
   "request-metadata",
   "retry-windows-rename",

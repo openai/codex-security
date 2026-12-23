@@ -84,11 +84,9 @@ const GIT_REPOSITORY_ENVIRONMENT = new Set([
 
 export type DiffTargetKind = "refs" | "working_tree";
 
-export interface DiffTargetOptions {
-  kind: DiffTargetKind;
-  base: string;
-  head?: string;
-}
+export type DiffTargetOptions =
+  | { kind: "refs"; base: string; head: string }
+  | { kind: "working_tree"; base: string; head?: never };
 
 /** Git changes selected for a scan. */
 export class DiffTarget {
@@ -125,7 +123,7 @@ export class DiffTarget {
   }
 }
 
-function requireValidDiffTarget(target: DiffTargetOptions): void {
+function requireValidDiffTarget(target: DiffTarget): void {
   if (target.kind !== "refs" && target.kind !== "working_tree") {
     throw new InvalidTargetError(
       `Unsupported diff target kind: ${String(target.kind)}`,

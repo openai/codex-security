@@ -184,15 +184,15 @@ export type ValidationInput = Finding | Record<string, unknown> | string;
 export interface ValidationProvider {
   readonly name: string;
   readonly version: string;
-  validate(
+  validate: (
     finding: ValidationInput,
     context: ValidationProviderContext,
-  ): Promise<ValidationProviderAssessment>;
+  ) => Promise<ValidationProviderAssessment>;
   /** Submit a complete validation scope before waiting for any result. */
-  validateBatch?(
+  validateBatch?: (
     findings: readonly ValidationInput[],
     context: ValidationProviderContext,
-  ): Promise<ValidationProviderAssessment[]>;
+  ) => Promise<ValidationProviderAssessment[]>;
 }
 
 export type ValidationProviderConfiguration = {

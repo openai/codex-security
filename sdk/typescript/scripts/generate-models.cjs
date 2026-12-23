@@ -31,9 +31,30 @@ async function generate() {
   const models = await Promise.all(
     documents.map(async ([filename, name]) => {
       // json-schema-to-typescript drops object fields when allOf uses contains or if/then.
-      const input = modelSchema(
-        JSON.parse(readFileSync(join(schemas, filename), "utf8")),
-      );
+      const schema = JSON.parse(readFileSync(join(schemas, filename), "utf8"));
+      const input = modelSchema(schema);
+      if (name === "ScanManifest") {
+        const fields = input.properties.scan.properties;
+        const { target } = fields;
+        const rules = schema.properties.scan.properties.target.allOf;
+        // Each sealed kind must be covered by exactly one identity requirement.
+        require("node:assert/strict").deepEqual(
+          rules
+            .flatMap((rule) => {
+              const kind = rule.if.properties.kind;
+              return kind.enum ?? kind.const;
+            })
+            .sort(),
+          [...target.properties.kind.enum].sort(),
+        );
+        fields.target = {
+          oneOf: rules.map((rule) => ({
+            ...target,
+            properties: { ...target.properties, kind: rule.if.properties.kind },
+            required: [...target.required, ...rule.then.required],
+          })),
+        };
+      }
       input.title = name;
       return compile(input, name, {
         bannerComment: "",

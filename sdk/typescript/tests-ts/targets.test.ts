@@ -860,20 +860,18 @@ describe("scan target normalization", () => {
   });
 
   test("rejects invalid public DiffTarget states", () => {
-    expect(
-      () =>
-        new DiffTarget({
-          kind: "typo" as "refs",
-          base: "HEAD",
-        }),
-    ).toThrow(InvalidTargetError);
-    expect(() => new DiffTarget({ kind: "refs", base: "HEAD" })).toThrow(
-      "head ref",
+    const base = "HEAD";
+    const head = "HEAD";
+    // @ts-expect-error Invalid kind
+    expect(() => new DiffTarget({ kind: "typo", base, head })).toThrow(
+      InvalidTargetError,
     );
-    expect(
-      () =>
-        new DiffTarget({ kind: "working_tree", base: "HEAD", head: "HEAD" }),
-    ).toThrow("cannot specify a head");
+    // @ts-expect-error Missing head
+    expect(() => new DiffTarget({ kind: "refs", base })).toThrow("head ref");
+    // @ts-expect-error Working trees have no head
+    expect(() => new DiffTarget({ kind: "working_tree", base, head })).toThrow(
+      "cannot specify a head",
+    );
   });
 
   test("keeps DiffTarget immutable and revalidates forged states", async () => {

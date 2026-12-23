@@ -6,6 +6,11 @@ import { parse } from "smol-toml";
 import {
   type AttackPathDataflow,
   type AttackPathReachability,
+  type DeduplicationReviewRequest,
+  type DeduplicationReviewRunner,
+  type RemediationExecutionRequest,
+  type RemediationExecutor,
+  type ValidationProvider,
   CodexSecurity,
 } from "../src/index.js";
 import { bashCommand, runCommand } from "./support/shell.js";
@@ -21,6 +26,20 @@ describe("TypeScript package skeleton", () => {
   >();
   expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
     string | undefined
+  >();
+
+  type Handler<T> = (input: T) => never;
+  type PatchOnly = Extract<RemediationExecutionRequest, { operation: "patch" }>;
+  expectTypeOf<Handler<PatchOnly>>().not.toExtend<RemediationExecutor["run"]>();
+  expectTypeOf<Handler<string>>().not.toExtend<
+    ValidationProvider["validate"]
+  >();
+  expectTypeOf<Handler<string[]>>().not.toExtend<
+    NonNullable<ValidationProvider["validateBatch"]>
+  >();
+  type Screening = DeduplicationReviewRequest & { stage: "screening" };
+  expectTypeOf<Handler<Screening>>().not.toExtend<
+    DeduplicationReviewRunner["run"]
   >();
 
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
