@@ -155,23 +155,37 @@ export function gitSelection(
       throw new Error("Could not locate Git working tree.");
     repository = resolve(gitLine(root.stdout));
   }
-  // A query inside a renamed directory can omit indexed files even with
-  // core.ignorecase. Use the same scoped selection as the scan inventory.
-  const prefix = inside(repository, target);
-  const { args, selected } = scopedGitListing(
-    repository,
-    target,
-    prefix === "." ? "" : prefix,
-    ignoreCase,
-  );
-  const entries = gitRecords(git, repository, args, env, onDiagnostic);
-  if (!entries)
-    throw new Error(
-      "Could not inspect files in the selected Git working tree.",
+  function list(root: string, prefix: string) {
+    const { args, selected } = scopedGitListing(
+      root,
+      target,
+      prefix === "." ? "" : prefix,
+      ignoreCase,
     );
-  for (const name of retained)
-    entries.push(prefix === "." ? name : prefix + "/" + name);
-  return pathSelection(entries, selected, onDiagnostic);
+    const entries = gitRecords(git, root, args, env, onDiagnostic);
+    if (!entries)
+      throw new Error(
+        "Could not inspect files in the selected Git working tree.",
+      );
+    for (const name of retained)
+      entries.push(prefix === "." ? name : prefix + "/" + name);
+    return { files: pathSelection(entries, selected, onDiagnostic), selected };
+  }
+
+  // Query from the root first so a case-only rename cannot hide indexed files.
+  const prefix = inside(repository, target);
+  const { files, selected } = list(repository, prefix);
+  // The outer index hides children of a deinitialized gitlink. When it
+  // supplies no names, ask Git in the selected directory for admission.
+  // Resolve the prefix first so an alias cannot hide a metadata component.
+  if (
+    onDiagnostic &&
+    prefix !== "." &&
+    !files.names.size &&
+    selected(prefix) !== undefined
+  )
+    return list(target, ".").files;
+  return files;
 }
 
 function pathSelection(
@@ -197,7 +211,7 @@ function pathSelection(
     }
     if (!parts) continue;
     if (!parts.length) {
-      if (onDiagnostic) nested.add(".");
+      if (onDiagnostic && raw === "./") nested.add(".");
       continue;
     }
     const name = parts.join("/");

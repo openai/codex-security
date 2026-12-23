@@ -503,7 +503,15 @@ test("metadata is ignored during discovery but explicit files remain eligible", 
   assert.throws(() => check(targetPath), /target is empty/iu);
   check(targetPath, [file]);
   git(targetPath, "init", "-q");
+  git(targetPath, "config", "core.ignorecase", "true");
   assert.throws(() => check(targetPath), /target is empty/iu);
+  assert.throws(() => check(targetPath, ["nested/.svn"]), /target is empty/iu);
+  if (existsSync(join(targetPath, "nested/.SVN")))
+    assert.throws(
+      () => check(targetPath, ["nested/.SVN"]),
+      /target is empty/iu,
+    );
+  check(targetPath, [file]);
 });
 
 test("a directory replacing an indexed file retains the checkout ignore rules", async () => {
@@ -519,10 +527,24 @@ test("a directory replacing an indexed file retains the checkout ignore rules", 
   await mkdir(file);
   await writeFile(join(targetPath, ".git", "info", "exclude"), "*.ignored\n");
   await writeFile(join(file, "cache.ignored"), "");
-  for (const scope of [".", "item"])
-    assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+  for (const ignoreCase of ["false", "true"]) {
+    git(targetPath, "config", "core.ignorecase", ignoreCase);
+    for (const scope of [".", "item"])
+      assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+  }
   await writeFile(join(file, "source.ts"), "");
   check(targetPath);
+  check(targetPath, ["item"]);
+  assert.throws(
+    () =>
+      checkSelectedTargets({
+        targetPath,
+        includePaths: ["item"],
+        filePaths: [],
+        excludePaths: ["item/source.ts"],
+      }),
+    /target is empty/iu,
+  );
 });
 
 for (const layout of ["single", "untracked", "gitlink"]) {
@@ -587,7 +609,10 @@ for (const layout of ["single", "untracked", "gitlink"]) {
       // Git lists the deinitialized gitlink itself as "./" when selected
       // directly. Its ordinary files must count at every scope.
       await writeFile(join(source, "file.ts"), "");
-      for (const scope of scopes) check(targetPath, [scope]);
+      for (const ignoreCase of ["false", "true"]) {
+        git(targetPath, "config", "core.ignorecase", ignoreCase);
+        for (const scope of scopes) check(targetPath, [scope]);
+      }
       check(checkout);
       assert.throws(
         () =>
