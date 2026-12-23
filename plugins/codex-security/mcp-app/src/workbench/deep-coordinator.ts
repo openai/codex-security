@@ -138,33 +138,26 @@ function recover(
   // literally. Generation 1 could also stop a worker without a message.
   const stopped = `(status='canceled' AND recovered_at IS NULL AND (
     stop_reason='coordinator_shutdown' OR (stop_reason IS NULL AND (
-      error_message GLOB 'coordinator_shutdown:*' OR (?=1 AND error_message IS NULL)
+      error_message GLOB 'coordinator_shutdown:*' OR (:legacy AND error_message IS NULL)
     ))))`;
-  const interrupted = db
-    .prepare(
-      `SELECT COUNT(*) AS count FROM deep_scan_workers
-    WHERE scan_id=? AND kind='discovery' AND ${stopped}`,
-    )
-    .get(scanId, Number(legacy))!.count;
+  const params = { now, scanId, legacy: Number(legacy) };
   db.prepare(
-    `UPDATE deep_scan_workers SET merge_state='buffered', updated_at=?
-    WHERE scan_id=? AND merge_state='merging' AND id IN (
+    `UPDATE deep_scan_workers SET merge_state='buffered', updated_at=:now
+    WHERE scan_id=:scanId AND merge_state='merging' AND id IN (
       SELECT discovery_worker_id FROM deep_scan_dedup_inputs i
       JOIN deep_scan_workers r ON r.id=i.dedup_worker_id
-      WHERE r.scan_id=? AND kind='dedup' AND (status='failed' OR ${stopped}))`,
-  ).run(now, scanId, scanId, Number(legacy));
-  db.prepare(
-    `UPDATE deep_scan_workers SET stop_reason='coordinator_shutdown', recovered_at=?, error_message=COALESCE(error_message, ?),
-    updated_at=? WHERE scan_id=? AND ${stopped}`,
-  ).run(
-    now,
-    legacy
-      ? "coordinator_shutdown_recovered: replacement attempt required"
-      : null,
-    now,
-    scanId,
-    Number(legacy),
-  );
+      WHERE r.scan_id=:scanId AND kind='dedup' AND (status='failed' OR ${stopped}))`,
+  ).run(params);
+  // Refund only discovery attempts marked recovered by this update.
+  const interrupted = db
+    .prepare(
+      `UPDATE deep_scan_workers SET stop_reason='coordinator_shutdown', recovered_at=:now,
+      updated_at=:now, error_message=COALESCE(error_message,
+        CASE WHEN :legacy THEN 'coordinator_shutdown_recovered: replacement attempt required' END)
+      WHERE scan_id=:scanId AND ${stopped} RETURNING kind`,
+    )
+    .all(params)
+    .filter((worker) => worker.kind === "discovery").length;
   db.prepare(
     `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-?,
     phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
