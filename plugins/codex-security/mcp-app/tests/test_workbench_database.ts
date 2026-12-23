@@ -995,7 +995,11 @@ test("recorded additive migrations restore missing columns and configured error 
   database.exec(`INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
     workers, subagents, stop_after_no_new, max_discovery_runs, created_at, updated_at)
     VALUES ('scan', 1, 'v1', 'running', 'discovery', 1, 0, 7, 10, 'created', 'updated')`);
-  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61])
+  database.exec(`INSERT INTO deep_scan_workers (id, scan_id, kind, status,
+    prompt_path, artifact_dir, error_message, created_at, updated_at)
+    VALUES ('worker', 'scan', 'discovery', 'canceled', 'prompt', 'dir',
+      'coordinator_shutdown: cli_interrupted', 'created', 'updated')`);
+  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61, 94])
     database
       .prepare("INSERT INTO schema_migrations VALUES (?, ?, 'original')")
       .run(
@@ -1016,6 +1020,11 @@ test("recorded additive migrations restore missing columns and configured error 
       .some((column) => column.name === "rubric_binding_json"),
   );
   assertRow(database, "workspaces", { deep_scan_config_json: null });
+  assertRow(database, "deep_scan_workers", {
+    error_message: "coordinator_shutdown: cli_interrupted",
+    stop_reason: null,
+    recovered_at: null,
+  });
   assertRow(database, "deep_scan_runs", {
     service_tier: null,
     terminal_reviewed_surface_count: null,
