@@ -10,6 +10,7 @@ import {
 import { contractJson, parseContractJson } from "../contract-json";
 import { deriveFindingIdentity, safeRelativePath } from "../contract-values";
 import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
+import { findingUpdateSchema } from "../finding-update-schema";
 import { hasFindingLocations } from "../finding-scope";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
@@ -78,7 +79,7 @@ type Entry = {
   cursor: number;
   finding_id: string;
   candidate_id: string | null;
-  kind: "reviewed" | "updated" | "withdrawn" | "finalized";
+  kind: z.infer<typeof findingUpdateSchema>["kind"];
   preview_json: string;
   fields_json: string;
   changed_json: string | null;
@@ -347,6 +348,13 @@ export function recordSealedFindingUpdates(
   );
 }
 
+const previewSchema = findingUpdateSchema.omit({
+  cursor: true,
+  findingId: true,
+  kind: true,
+  changedFields: true,
+});
+
 function update(
   row: Pick<
     Entry,
@@ -357,9 +365,13 @@ function update(
     cursor: row.cursor,
     findingId: row.finding_id,
     kind: row.kind,
-    ...JSON.parse(row.preview_json),
+    ...previewSchema.parse(JSON.parse(row.preview_json)),
     ...(row.changed_json
-      ? { changedFields: JSON.parse(row.changed_json) }
+      ? {
+          changedFields: findingUpdateSchema.shape.changedFields
+            .unwrap()
+            .parse(JSON.parse(row.changed_json)),
+        }
       : {}),
   };
 }
