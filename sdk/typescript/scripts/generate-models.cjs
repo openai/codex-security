@@ -1,3 +1,4 @@
+const { deepStrictEqual } = require("node:assert");
 const { readFileSync, writeFileSync, existsSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { compile } = require("json-schema-to-typescript");
@@ -22,6 +23,20 @@ function modelSchema(value, root = value) {
   );
 }
 
+function targetSchema({ allOf, ...target }) {
+  const oneOf = allOf.map((rule) => ({
+    ...target,
+    properties: { ...target.properties, kind: rule.if.properties.kind },
+    required: [...target.required, ...rule.then.required],
+  }));
+  // Each sealed kind must be covered by exactly one identity requirement.
+  const kinds = oneOf.flatMap(
+    ({ properties: { kind } }) => kind.enum ?? kind.const,
+  );
+  deepStrictEqual(kinds.sort(), [...target.properties.kind.enum].sort());
+  return { oneOf };
+}
+
 async function generate() {
   const documents = [
     ["scan-manifest.schema.json", "ScanManifest"],
@@ -32,29 +47,11 @@ async function generate() {
     documents.map(async ([filename, name]) => {
       // json-schema-to-typescript drops object fields when allOf uses contains or if/then.
       const schema = JSON.parse(readFileSync(join(schemas, filename), "utf8"));
-      const input = modelSchema(schema);
       if (name === "ScanManifest") {
-        const fields = input.properties.scan.properties;
-        const { target } = fields;
-        const rules = schema.properties.scan.properties.target.allOf;
-        // Each sealed kind must be covered by exactly one identity requirement.
-        require("node:assert/strict").deepEqual(
-          rules
-            .flatMap((rule) => {
-              const kind = rule.if.properties.kind;
-              return kind.enum ?? kind.const;
-            })
-            .sort(),
-          [...target.properties.kind.enum].sort(),
-        );
-        fields.target = {
-          oneOf: rules.map((rule) => ({
-            ...target,
-            properties: { ...target.properties, kind: rule.if.properties.kind },
-            required: [...target.required, ...rule.then.required],
-          })),
-        };
+        const fields = schema.properties.scan.properties;
+        fields.target = targetSchema(fields.target);
       }
+      const input = modelSchema(schema);
       input.title = name;
       return compile(input, name, {
         bannerComment: "",
