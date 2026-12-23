@@ -1,5 +1,6 @@
+import { createRequire } from "node:module";
 import { Filter, Formatter } from "incur";
-import { estimateTokenCount, sliceByTokens } from "tokenx";
+import * as tokenx from "tokenx";
 import { asRecord } from "./record.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 
@@ -64,10 +65,10 @@ export interface TokenView {
 }
 
 /** Take a window of the formatted data, keeping failure details and pagination
- * metadata outside the window. Full envelopes arrive as JSON in every format.
+ * metadata outside the window. Accept structured results before serialization.
  */
 export function formatOutputView(
-  response: string,
+  response: string | Record<string, unknown>,
   format: Formatter.Format | undefined,
   fullOutput: boolean,
   view?: TokenView,
@@ -75,7 +76,11 @@ export function formatOutputView(
 ): string {
   const json = format === "json" || format === "jsonl";
   const envelope =
-    fullOutput || !json ? asRecord(JSON.parse(response)) : undefined;
+    typeof response !== "string"
+      ? response
+      : fullOutput || !json
+        ? asRecord(JSON.parse(response))
+        : undefined;
   const failed = envelope?.["ok"] === false;
   const serialize = (data: unknown) => {
     const formatted = Formatter.format(data, format);
@@ -90,11 +95,28 @@ export function formatOutputView(
   if (cta && !fullOutput && !view?.count)
     data = { ...(asRecord(data) ?? { data }), cta };
   const complete = () =>
-    json ? response : serialize(fullOutput ? envelope : data);
-  if (!view || (failed && data == null && (json || !view.count)))
+    json && typeof response === "string"
+      ? response
+      : serialize(fullOutput ? envelope : data);
+  const nativeWindow = !json && !report;
+  if (
+    !view ||
+    (!nativeWindow && failed && data == null && (json || !view.count))
+  )
     return complete();
-  const text = (envelope ? serialize(data) : response).replace(/\n$/u, "");
-  const total = estimateTokenCount(text);
+  // Native scan windows use Incur's tokenizer (which can differ from the
+  // SDK's) and include the formatter's trailing newline in the token count.
+  const tokens: Pick<typeof tokenx, "estimateTokenCount" | "sliceByTokens"> =
+    nativeWindow
+      ? createRequire(import.meta.resolve("incur"))("tokenx")
+      : tokenx;
+  // Before dispatch, Incur pages argument errors themselves. Once a scan
+  // returns data, even an empty selection must leave the error untouched.
+  const pageError = nativeWindow && failed && !Object.hasOwn(envelope, "data");
+  const text = nativeWindow
+    ? Formatter.format(pageError ? envelope["error"] : data, format)
+    : (envelope ? serialize(data) : complete()).replace(/\n$/u, "");
+  const total = tokens.estimateTokenCount(text);
   if (view.count) {
     if (!failed || !json) return `${total}\n`;
     const { data: _data, ...failure } = envelope;
@@ -103,15 +125,21 @@ export function formatOutputView(
       meta: { ...asRecord(failure["meta"]), tokenCount: total },
     });
   }
-  const start = Math.min(view.offset ?? 0, total);
-  const end = Math.min(start + (view.limit ?? total), total);
-  if (start === 0 && end === total) return complete();
-  const page = `${sliceByTokens(text, start, end)}\n[truncated: showing tokens ${start}–${end} of ${total}]`;
+  const offset = view.offset ?? 0;
+  const stop = view.limit === undefined ? total : offset + view.limit;
+  const start = Math.min(offset, total);
+  const end = Math.min(stop, total);
+  if ((nativeWindow ? offset : start) === 0 && end === total) return complete();
+  // Incur includes trailing whitespace when the requested end exceeds total.
+  const excerpt = nativeWindow
+    ? tokens.sliceByTokens(text, offset, stop)
+    : tokens.sliceByTokens(text, start, end);
+  const page = `${excerpt}\n[truncated: showing tokens ${start}–${end} of ${total}]`;
   if (!fullOutput || !envelope)
     return (json ? JSON.stringify(page) : page) + "\n";
   return serialize({
     ...envelope,
-    data: page,
+    [pageError ? "error" : "data"]: page,
     meta: {
       ...asRecord(envelope["meta"]),
       ...(start < end && end < total && { nextOffset: end }),

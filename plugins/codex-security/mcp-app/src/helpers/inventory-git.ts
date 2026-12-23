@@ -41,6 +41,10 @@ import {
   encodePosixPath,
   resolvePosixPath,
 } from "./posix-path.ts";
+import {
+  decodePath as decodeGitPath,
+  encodePath as encodeGitPath,
+} from "./filesystem-path.ts";
 import { decodeUtf8 } from "./utf8.ts";
 import {
   ancestors,
@@ -955,13 +959,7 @@ export async function git(repo: string, args: string[]): Promise<ToolResult> {
   return unavailableGit;
 }
 
-export function decodeGitPath(data: Buffer): string {
-  return windows ? data.toString() : decodePosixBytes(data);
-}
-
-export function encodeGitPath(value: string): Buffer {
-  return windows ? Buffer.from(value) : encodePosixPath(value);
-}
+export { decodeGitPath, encodeGitPath };
 
 export function gitLine(data: Buffer): string {
   return decodeGitPath(data).replace(windows ? /\r?\n$/u : /\n$/u, "");
