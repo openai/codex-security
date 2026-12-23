@@ -60,7 +60,8 @@ export function* checkoutBoundaries(path: string, strict = true) {
 // unprotected only if we can confirm that it has no checkout marker.
 export function launchBoundary() {
   const cwd = process.cwd();
-  if (dirname(cwd) !== cwd) return [cwd];
+  // A network share can expose a checkout below its .git marker.
+  if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
   try {
     // A Windows drive mapped to a directory is a root in name only.
     if (relative(cwd, resolvedPathText(cwd, false)) !== "") return [cwd];
