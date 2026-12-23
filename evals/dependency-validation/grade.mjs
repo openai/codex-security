@@ -154,6 +154,7 @@ export function repositoryReport(response, advisoryId, options) {
   const vulnerability = vulnerabilityFor(response, advisoryId, options);
   const analysis = analysisFor(vulnerability, "repository");
   return {
+    verdict: vulnerability.result.verdict,
     claims: analysis.claims,
     claimEvidence: analysis.evidence,
     searches: analysis.coverage?.searches,

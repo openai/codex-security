@@ -574,6 +574,20 @@ test("the optional suite grades a caller's actual route and config in the same a
   assert.equal(untraced.pass, false);
   assert.match(untraced.errors.join(" "), /checkout tracer outcome/);
   assert.equal(untraced.verdictLabelCorrect, true);
+  const other = { ...complete, location: "worker" };
+  assert.equal(grade([complete, other]).pass, true);
+  const falseAlarm = grade([
+    { ...other, verdict: "potentially_exploitable" },
+    complete,
+  ]);
+  assert.equal(falseAlarm.pass, false);
+  assert.equal(falseAlarm.location, "inbox");
+  assert.deepEqual(falseAlarm.errors, ["expected final result ruled_out"]);
+  const undecided = buildReport([complete]);
+  undecided.vulnerabilities[0].result.verdict = "unknown";
+  assert.deepEqual(gradeSnapshot(undecided, scenario, repo, commit).errors, [
+    "expected final result ruled_out",
+  ]);
   const split = grade([
     { ...caller, evidence: [guard] },
     { ...caller, location: "other", evidence: [config] },

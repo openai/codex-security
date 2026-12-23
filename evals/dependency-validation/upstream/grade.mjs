@@ -198,6 +198,10 @@ export function gradeSnapshot(
       "missing reason or location",
     );
     check(use.verdict === expected.verdict, "expected " + expected.verdict);
+    check(
+      report.verdict === expected.verdict,
+      "expected final result " + expected.verdict,
+    );
     check(allowedVersions.includes(use.version), "wrong selected version");
     check(Boolean(use.place), "missing structured use scope");
     for (const [name, groups] of [
