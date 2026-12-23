@@ -110,6 +110,9 @@ try {
         threadId,
         requestPath: requests.at(-1).path,
         resumed: workerArgs.includes("resume"),
+        writableRoots: config.sandbox_workspace_write?.writable_roots ?? [],
+        filesystem:
+          config.permissions?.[config.default_permissions]?.filesystem,
         tools: (requests.at(-1).body.tools ?? []).map((tool) => tool.name),
         program: requests.at(-1).body.access_programs?.cyber,
         workspaceUrl: config.chatgpt_base_url,

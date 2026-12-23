@@ -2,6 +2,7 @@ import {
   chmod,
   mkdir,
   readFile,
+  realpath,
   symlink,
   rm,
   utimes,
@@ -128,7 +129,8 @@ async function sandboxPatch(
   flags: string[],
   response?: unknown,
   policy?: unknown,
-  shell?: Record<string, string>,
+  shell?: Record<string, unknown>,
+  inherited?: NodeJS.ProcessEnv,
 ) {
   await using fixture = await repositoryFixture();
   const log = fixture.path("../requests.jsonl");
@@ -145,6 +147,7 @@ async function sandboxPatch(
         { command: process.execPath },
         {
           ...environment,
+          ...inherited,
           SYNTHETIC_PROVIDER_LOG: log,
           SYNTHETIC_PATCH_FILE: fixture.path("app.ts"),
           SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
@@ -152,7 +155,7 @@ async function sandboxPatch(
           SYNTHETIC_CONFIG_RESPONSE:
             shell &&
             JSON.stringify({
-              config: { shell_environment_policy: { set: shell } },
+              config: { shell_environment_policy: shell },
             }),
         },
       ),
@@ -282,6 +285,64 @@ describe("patch outcomes", () => {
     },
   );
 
+  test("pins checked temporary roots for both preflight and the patch turn", async () => {
+    await using temp = await scopedTemporaryDirectory("patch-roots-");
+    const extra = join(temp.path, "extra");
+    const shell = join(temp.path, "shell");
+    const alias = join(temp.path, "alias");
+    await mkdir(extra);
+    await mkdir(shell);
+    await symlink(shell, alias, "junction");
+    const windows = process.platform === "win32";
+    const result = await sandboxPatch(
+      [],
+      undefined,
+      { type: "workspaceWrite", networkAccess: true, writableRoots: [extra] },
+      { set: { [windows ? "TEMP" : "TMPDIR"]: alias } },
+      { [windows ? "TEMP" : "TMPDIR"]: temp.path },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const policy = result.request("command/exec").sandboxPolicy;
+    expect(policy).toMatchObject({
+      type: "workspaceWrite",
+      networkAccess: true,
+      excludeSlashTmp: true,
+      excludeTmpdirEnvVar: true,
+    });
+    expect(policy.writableRoots).toContain(extra);
+    expect(policy.writableRoots).toContain(shell);
+    expect(policy.writableRoots).not.toContain(alias);
+    expect(policy.writableRoots).not.toContain(temp.path);
+    if (!windows)
+      expect(policy.writableRoots).toContain(await realpath("/tmp"));
+    expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
+  });
+
+  test.each([
+    [{ inherit: "core" }, false, true],
+    [{ inherit: "none" }, false, false],
+    [{ exclude: ["t?*"] }, false, false],
+    [{ exclude: ["t?*"], include_only: ["T*"] }, true, true],
+    [{ include_only: ["PATH"] }, true, false],
+  ] as const)(
+    "respects temporary environment filters %o (set: %p)",
+    async (filters, set, granted) => {
+      await using temp = await scopedTemporaryDirectory("patch-env-");
+      const path = {
+        [process.platform === "win32" ? "TEMP" : "TMPDIR"]: temp.path,
+      };
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite", excludeSlashTmp: true },
+        { ...filters, ...(set && { set: path }) },
+        path,
+      );
+      const policy = result.request("turn/start").sandboxPolicy;
+      expect(policy.writableRoots.includes(temp.path)).toBe(granted);
+    },
+  );
+
   test.each([false, true])(
     "honors the shell temporary root when enabled (excluded: %p)",
     async (excludeTmpdirEnvVar) => {
@@ -290,11 +351,32 @@ describe("patch outcomes", () => {
         [],
         undefined,
         { type: "workspaceWrite", excludeSlashTmp: true, excludeTmpdirEnvVar },
-        { [key]: dirname(process.execPath) },
+        { set: { [key]: dirname(process.execPath) } },
       );
       expect(Boolean(result.request("turn/start"))).toBe(excludeTmpdirEnvVar);
-      if (!excludeTmpdirEnvVar)
+      if (excludeTmpdirEnvVar)
+        expect(
+          result.request("turn/start").sandboxPolicy.writableRoots,
+        ).toEqual([]);
+      else
         expect(result.result.error.message).toContain("outside the checkout");
+    },
+  );
+
+  test.skipIf(process.platform !== "win32")(
+    "does not grant TMPDIR or relative Windows temporary paths",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("patch-win-temp-");
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite" },
+        { set: { TMP: "\\root-relative" } },
+        { TEMP: "relative", TMPDIR: temp.path },
+      );
+      expect(result.request("turn/start").sandboxPolicy.writableRoots).toEqual(
+        [],
+      );
     },
   );
 
@@ -305,7 +387,7 @@ describe("patch outcomes", () => {
         [],
         undefined,
         { type: "workspaceWrite" },
-        { TMPDIR },
+        { set: { TMPDIR } },
       );
       expect(result.status).toBe(2);
       expect(result.result.error.message).toContain("absolute TMPDIR");

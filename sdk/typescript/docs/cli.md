@@ -4020,11 +4020,21 @@ applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 Run standard patches (including `scan --patch`) from a Codex Security
 installation outside the checkout, for example a global npm installation.
 Keep Codex and the CLI runtime outside any other worker-writable roots,
-including temporary directories when enabled. On Unix, writable `TMPDIR`
-values must be absolute, including any shell environment overrides.
-The CLI checks the installation before each patch turn. Keep writable
-paths and their links stable throughout the turn. Check mount aliases
-and temporary directories set in Codex's `.env` separately.
+including temporary directories when enabled. Use independent copies of
+installed files if the checkout shares dependencies through hardlinks.
+The CLI loads the requested publication verifier and patch-risk helpers
+before the first patch turn, but a write through a hardlink still changes
+the installation on disk.
+
+Before each turn, the CLI checks the writable directories and passes the
+same explicit grants to sandbox preflight and the patch worker. A temporary
+directory set only in `CODEX_HOME/.env` gets no additional write access.
+To use a custom temporary directory, set it in the environment that launches
+the CLI or in Codex's shell environment policy. The variable must survive
+the shell's environment filters. Use an absolute `TMPDIR` on Unix or a
+fully qualified `TEMP` or `TMP` on Windows. Keep paths and links stable and
+check mount aliases separately.
+
 On Unix, if a `CODEX_CLI_PATH`
 symlink changes a custom script's name or directory, select a direct Codex
 executable or launcher. The script interpreter cannot preserve that alias.

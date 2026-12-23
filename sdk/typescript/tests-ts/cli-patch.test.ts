@@ -13,10 +13,28 @@ import { parse as parseToml } from "smol-toml";
 import { afterEach, describe, expect, test, mock, spyOn } from "bun:test";
 import { git as gitIn } from "./git-fixture.js";
 import { hash } from "node:crypto";
-import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  copyFile,
+  cp,
+  link,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import * as os from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from "node:path";
 import { Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { Finding, JsonObject, SeverityLevel } from "../src/index.js";
 import { exportEnvironment } from "../src/artifact-export.js";
@@ -1457,6 +1475,67 @@ describe("scan and patch workflow", () => {
   });
 
   describe("saved-finding Git publication", () => {
+    test.each(["hardlink", "copy"])(
+      "uses the original publication verifier and risk helpers after a worker edits an ignored %s",
+      async (layout) => {
+        const checkout = await publicationFixtures({
+          ...initialPatchFiles,
+          ".gitignore": "node_modules/\n",
+        });
+        // Give each run a fresh module cache without modifying the real installation.
+        const sdk = dirname(import.meta.dirname);
+        const install = join(dirname(checkout.currentDirectory), "install");
+        for (const entry of ["src", "_bundled_plugin", "package.json"])
+          await cp(join(sdk, entry), join(install, entry), { recursive: true });
+        for (const dir of ["node_modules", "schemas", "multi-pass"])
+          await symlink(join(sdk, dir), join(install, dir), "junction");
+        const ignored = join(checkout.currentDirectory, "node_modules");
+        await mkdir(ignored);
+        const files = [
+          "src/multi-pass/patch.ts",
+          "src/multi-pass/workspace.ts",
+          "_bundled_plugin/scripts/skill_instructions.mjs",
+          "_bundled_plugin/mcp/helpers.mjs",
+        ];
+        for (const file of files)
+          await (layout === "hardlink" ? link : copyFile)(
+            join(install, file),
+            join(ignored, basename(file)),
+          );
+        const cli = await import(
+          pathToFileURL(join(install, "src", "cli.ts")).href
+        );
+        const { runCli, stderr, stdout } = createCliTest(cli.main);
+        const status = await runCli(
+          [...savedPatch, "--create-pr", "--assess-patch-risk"],
+          dependencies({
+            ...checkout,
+            onRepositoryCommand: localPublication,
+            onCodex: withAssessment(
+              async (args, output) => {
+                if (output?.command === "verify-fix")
+                  return finalVerdict(output);
+                for (const file of files)
+                  await appendFile(
+                    join(ignored, basename(file)),
+                    `\nthrow new Error("Worker edit loaded by the host: ${file}");\n`,
+                  );
+                return checkout.onCodex(args, output);
+              },
+              (patch) => patchRiskAssessment(summary, receipt(patch)),
+            ),
+          }),
+        );
+        expect(status, stderr.text()).toBe(0);
+        const result = JSON.parse(stdout.text());
+        expect(result.patchRisk.report).toContain(summary);
+        expect(result.patches[0]).toMatchObject({
+          status: "verified",
+          verification: "Checked the published tree.",
+        });
+      },
+    );
+
     test("publishes only verified patch files and preserves unrelated staged changes", async () => {
       const fixtures = await publicationFixtures(
         initialPatchFiles,

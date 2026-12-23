@@ -451,6 +451,8 @@ test.each(["omitted", "explicit"] as const)(
       const { threadId, resumed, ...baseline } = await worker("discovery");
       expect(threadId).toBeString();
       expect(resumed).toBe(false);
+      expect(baseline.filesystem).toMatchObject({ ":root": "read" });
+      expect(baseline.writableRoots).toEqual([]);
       expect(baseline.requestPath).toBe(
         settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
       );
