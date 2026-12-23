@@ -472,7 +472,7 @@ async function investigateIssue(
       if (record.server === investigationServer) return;
       recordServerSearch(dependencyLookupSearch(record));
     };
-    let usage: ScanTokenUsage | null = null;
+    let usage: ScanTokenUsage | null | undefined;
     const run = (
       { prompt, packet }: ReturnType<typeof dependencyAgentPrompt>,
       onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"],
@@ -649,7 +649,10 @@ async function investigateIssue(
                   ),
                 ],
               },
-              audit: { advisoryDetails: issue.advisories, usage },
+              audit: {
+                advisoryDetails: issue.advisories,
+                usage: usage ?? null,
+              },
             },
             findings,
           ),

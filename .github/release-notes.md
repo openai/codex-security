@@ -25,6 +25,7 @@
 - render component costs from recorded measurements ([#4224](https://github.com/openai/codex-security/pull/4224))
 - avoid creating the database for comparisons and imported findings on a fresh profile ([#4252](https://github.com/openai/codex-security/pull/4252))
 - compare NuGet, RubyGems and Packagist releases with advisory ranges ([#4247](https://github.com/openai/codex-security/pull/4247))
+- stop reporting combined token totals past the safe integer range ([#4240](https://github.com/openai/codex-security/pull/4240))
 
 </details>
 
