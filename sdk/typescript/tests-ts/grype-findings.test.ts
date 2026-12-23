@@ -480,7 +480,16 @@ function binary(version: string, root = "") {
   return { name: "tool", version, type: "binary", locations: [file(path)] };
 }
 
+function nuget(version: string, root = "") {
+  const name = "Example.Parser";
+  const path = `${root}/dist/${name}.${version}.nupkg`;
+  const fullPath = path + "!/lib/net8.0/Example.Parser.dll";
+  const locations = [{ ...file(path), fullPath }];
+  return { name, version, type: "dotnet", locations };
+}
+
 const upgrades = [
+  [nuget, "1.0.0", "1.0.1"],
   [binary, "1.0.0", "1.0.1"],
   [installedJar, "2.9.7", "2.9.10"],
   [memberJar, "4.1.42.Final", "4.1.86.Final"],
@@ -563,6 +572,10 @@ test("versions outside the package's own file or metadata directory keep the ful
     [jar("x-1.0/lib/x.jar", "1.0"), jar("x-2.0/lib/x.jar", "2.0")],
   ])
     expect(a).not.toBe(b);
+  const pkg = (v: string, ext: string) =>
+    id({ ...nuget(v), locations: [{ path: `Example.Parser.${v}${ext}` }] });
+  for (const ext of [".2.nupkg", "-rc.nupkg", ".dll"])
+    expect(pkg("1.0", ext)).not.toBe(pkg("1.1", ext));
   const older = python("jinja2", "2.11.3", "Jinja2-2.11.3.dist-info");
   const fewer = pythonFiles.slice(0, 2);
   const newer = python("jinja2", "3.1.4", "jinja2-3.1.4.dist-info", fewer);

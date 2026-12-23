@@ -246,6 +246,13 @@ function installationKey(artifactName: string, version: string | null) {
   return (path: string) => {
     if (path.includes("\0")) throw new Error("Grype paths cannot contain NUL.");
     if (!version) return path;
+    // NuGet archives use <id>.<version> with a case-insensitive package ID.
+    const nuget = /\.(?:symbols\.nupkg|s?nupkg)$/iu.exec(path);
+    if (nuget) {
+      const stem = path.slice(path.lastIndexOf("/") + 1, nuget.index);
+      if (stem.toLowerCase() === (artifactName + "." + version).toLowerCase())
+        return path.slice(0, nuget.index - version.length) + "\0" + nuget[0];
+    }
     const parts = path.split("/");
     for (const [index, tail] of [
       [parts.length - 1, /^(?:$|-|\.\D)/u],
