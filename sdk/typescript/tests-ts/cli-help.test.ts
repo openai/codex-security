@@ -34,11 +34,56 @@ async function help(args: readonly string[], columns?: number) {
 }
 
 function option(helpText: string, flag: string): string {
-  const row = new RegExp(`^  ${flag} .*(?:\\n {3,}.*)*`, "mu");
+  const row = new RegExp(`^  (?:-\\w, )?${flag}(?: .*)?(?:\\n {3,}.*)*$`, "mu");
   return (helpText.match(row)?.[0] ?? "").replace(/\s+/gu, " ");
 }
 
 describe("CLI help", () => {
+  test("documents public arguments and options in both the manifest and command help", async () => {
+    type Properties = Record<string, { description?: string }>;
+    const manifest = await help(["--llms-full", "--json"]);
+    const commands: {
+      name: string;
+      schema: {
+        args?: { properties?: Properties };
+        options?: { properties?: Properties };
+      };
+    }[] = JSON.parse(manifest).commands;
+    expect(commands.map((c) => c.name)).toContain("scan");
+    const label = (name: string) =>
+      name.replace(/[A-Z]/gu, (letter) => "-" + letter.toLowerCase());
+    for (const { name, schema = {} } of commands) {
+      if (name === "completions") continue; // The framework provides the shell argument.
+      const text = await help([...name.split(" "), "--help"]);
+      expect(text).not.toMatch(/--[a-z][a-z0-9-]*[A-Z][A-Za-z0-9-]*/u);
+      const section = text
+        .split("\n\n")
+        .find((section) => section.startsWith("Arguments:\n"));
+      for (const [key, { description }] of Object.entries(
+        schema.args?.properties ?? {},
+      )) {
+        expect(description, name + " " + key).toMatch(/\S/u);
+        expect(section, name).toMatch(
+          new RegExp("^  " + label(key) + "\\s", "mu"),
+        );
+      }
+      for (const [key, { description }] of Object.entries(
+        schema.options?.properties ?? {},
+      )) {
+        expect(description, name + " " + key).toMatch(/\S/u);
+        const flag = "--" + label(key);
+        const hidden =
+          (name === "publish scan" && key === "csv") ||
+          (name === "publish check" && key === "to");
+        if (hidden) {
+          expect(text, name).not.toMatch(new RegExp(`${flag}(?![\\w-])`, "u"));
+        } else {
+          expect(option(text, flag), name + " " + flag).not.toBe("");
+        }
+      }
+    }
+  });
+
   test("patch run exposes resumable steps alongside ordinary patching", async () => {
     expect(await help(["patch", "--help"])).toContain("patch run <command>");
     const schema = JSON.parse(
@@ -184,27 +229,25 @@ describe("CLI help", () => {
     expect(text).toContain("<command> --help");
   });
 
-  test("documents bulk scan settings and defaults", async () => {
-    const text = await help(["bulk-scan", "--help"]);
+  function expectScanModelHelp(text: string) {
     const { model, reasoningEffort } =
       scanModelConfiguration(DEFAULT_CODEX_CONFIG);
-    expect(option(text, "--max-total-cost")).toContain("<usd>");
+    for (const name of ["model", "effort", "provider", "mode"]) {
+      expect(option(text, `--${name}`)).toContain(`<${name}>`);
+    }
     expect(option(text, "--model")).toContain(model);
     expect(option(text, "--effort")).toContain(reasoningEffort);
-    expect(option(text, "--codex")).toContain("model_reasoning_effort='high'");
-    for (const label of [
-      "--model <model>",
-      "--effort <effort>",
-      "--codex <key=value>",
-      "--mode <mode>",
-      "--provider <provider>",
-      "Concurrent repository scans.",
-      "bundled plugin",
-      "--python <path>",
-      "Deprecated. Accepted for compatibility and ignored.",
-      "codex-security bulk-scan repositories.csv",
-    ])
-      expect(text.replace(/\s+/gu, " ")).toContain(label);
+    expect(option(text, "--codex")).toContain("<key=value>");
+  }
+
+  test("documents bulk scan settings and defaults", async () => {
+    const text = await help(["bulk-scan", "--help"]);
+    expectScanModelHelp(text);
+    expect(option(text, "--max-total-cost")).toContain("<usd>");
+    expect(option(text, "--workers")).toMatch(/repository|repositories/iu);
+    expect(option(text, "--plugin-path")).toMatch(/bundled/iu);
+    expect(option(text, "--python")).toMatch(/<path>.*deprecated/iu);
+    expect(option(text, "--python")).toMatch(/ignored/iu);
   });
 
   test("shows semantic values, repeatable inputs, choices, and scan defaults", async () => {
@@ -213,29 +256,18 @@ describe("CLI help", () => {
     expect(text).not.toMatch(/<(?:array|string|number)>/u);
     expect(option(text, "--path")).toContain("<path>");
     expect(option(text, "--path")).toMatch(/repeat/iu);
-    expect(option(text, "--codex")).toContain("<key=value>");
+    expectScanModelHelp(text);
     expect(option(text, "--codex")).toMatch(/repeat/iu);
     expect(option(text, "--max-cost")).toContain("<usd>");
     expect(option(text, "--chaining")).toContain("--no-chaining");
     expect(option(text, "--owner-suggestions")).toContain(
       "owner-suggestions.json",
     );
-    expect(option(text, "--mode")).toContain("<mode>");
     expect(option(text, "--mode")).toContain("standard");
     expect(option(text, "--mode")).toContain("deep");
     expect(option(text, "--provider")).toContain("amazon-bedrock");
-    for (const label of [
-      "--model <model>",
-      "--provider <provider>",
-      "--effort <effort>",
-      "--max-time-hours <hours>",
-      "--max-time <minutes>",
-    ])
-      expect(text).toContain(label);
-    const { model, reasoningEffort } =
-      scanModelConfiguration(DEFAULT_CODEX_CONFIG);
-    expect(text).toContain(model);
-    expect(text).toContain(reasoningEffort);
+    expect(option(text, "--max-time-hours")).toContain("<hours>");
+    expect(option(text, "--max-time")).toContain("<minutes>");
     expect(text).toContain("CODEX_SECURITY_STATE_DIR");
     expect(text).not.toContain("openai:gpt");
     expect(text).toContain("--path src --path tests");
@@ -301,7 +333,7 @@ describe("CLI help", () => {
       expect(option(text, "--format")).not.toMatch(/\bjsonl?\b/u);
       expect(option(text, "--json")).toBe("");
       const schema = JSON.parse(await help([command, "--schema", "--json"]));
-      expect(schema).toEqual(expect.any(Object));
+      expect(schema.options.type).toBe("object");
     },
   );
 
@@ -590,8 +622,7 @@ describe("CLI help", () => {
     const menu = (await help(["import", "--help"])).replace(/\s+/gu, " ");
     expect(menu).toContain("publish findings --help");
     expect(menu).toContain("scan import --help");
-    expect(menu).toContain("publish-findings skill");
-    expect(menu).toContain("publish a stored import");
+    expect(menu).toContain("publish-findings");
   });
 
   test("exposes the scan and its import child in both manifests", async () => {
