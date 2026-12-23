@@ -489,7 +489,18 @@ test.each([
   ["NuGet", "4.7.0.0", "4.7", false],
   ["NuGet", "6.0.0-Preview.2", "6.0.0-preview.10", true],
   ["NuGet", "6.0.0-rc.1", "6.0.0", true],
+  ["NuGet", "1.2.3-rc.9007199254740992", "1.2.3-rc.9007199254740993", true],
+  ["NuGet", "1.2.3-rc.10000000000", "1.2.3-rc.9999999999", true],
+  ["NuGet", "1.2.3-rc.2147483647", "1.2.3-rc.10000000000", true],
+  ["NuGet", "1.2.3-rc.2147483648", "1.2.3-rc.10000000000", false],
+  ["NuGet", "1.2.3-RC", "1.2.3-rc.1", true],
+  ["NuGet", "1.2.3-rc.-0", "1.2.3-rc.0", false],
   ["NuGet", "6.0.0+build.5", "6.0.0", false],
+  ["NuGet", "1.2.3.2147483647", "1.2.4", true],
+  ["NuGet", "1.2.3.2147483648", "1.2.4", undefined],
+  ["NuGet", "1.2.3-rc." + "9".repeat(256), "1.2.3", true],
+  ["NuGet", "1.2.3-rc.01", "1.2.4", undefined],
+  ["NuGet", "1.2.3+build..5", "1.2.4", undefined],
   ["NuGet", "1.0.0.0.1", "2.0", undefined],
   ["NuGet", "1.0-\u212a", "2.0", undefined],
   ["RubyGems", "2.2.6.1", "2.2.6.2", true],
@@ -523,6 +534,7 @@ test.each([
 test.each([
   ["NuGet", "4.7.0.0", "4.7"],
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
+  ["RubyGems", "1.16.2-rc1-wasm32-wasi", "1.16.2-rc1"],
   ["Packagist", "v7.4.4", "7.4.4"],
 ] as const)(
   "%s recognizes equivalent listed releases",
@@ -532,6 +544,48 @@ test.each([
     expect(check("unknown", alias)).toBe(true);
     expect(check("0.1")).toBe(false);
     expect(check("unknown")).toBeUndefined();
+  },
+);
+
+test("NuGet release lists distinguish adjacent oversized prerelease labels", () => {
+  const entry = { versions: ["1.2.3-rc.9007199254740993"] };
+  expect(affectedByOsvEntry("NuGet", "1.2.3-RC.9007199254740992", entry)).toBe(
+    false,
+  );
+  expect(affectedByOsvEntry("NuGet", "1.2.3-RC.9007199254740993", entry)).toBe(
+    true,
+  );
+});
+
+test("NuGet release lists require the same spelling even when labels sort equally", () => {
+  const entry = { versions: ["1.2.3-rc.-0"] };
+  expect(affectedByOsvEntry("NuGet", "1.2.3-rc.0", entry)).toBe(false);
+  expect(affectedByOsvEntry("NuGet", "1.2.3.0-RC.-0+build", entry)).toBe(true);
+});
+
+test.each([
+  "wasi",
+  "wasm32-wasi",
+  "wasm64-wasi",
+  "sparc-solaris-2.8",
+  "amd64-openbsd-7.6",
+  "powerpc-aix-7",
+  "x86_64-cygwin",
+  "i386-netbsdelf",
+  "solaris2.8",
+  "openbsd7.6",
+  "aix",
+  "cygwin",
+  "netbsdelf",
+])(
+  "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
+  (platform) => {
+    const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
+    const affected = (v: string) =>
+      affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
+    expect(affected("1.2.3")).toBe(true);
+    expect(affected("1.2.4-rc1")).toBe(true);
+    expect(affected("1.2.4")).toBe(false);
   },
 );
 
