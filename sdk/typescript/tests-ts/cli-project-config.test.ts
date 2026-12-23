@@ -1610,10 +1610,16 @@ test("reports a fractional standard time limit only when provided", async () => 
   expect(plan).not.toHaveProperty("maxTimeMinutes");
   expect(plan).not.toHaveProperty("timeLimitNote");
   expect(plan).not.toHaveProperty("cyberAccessProgram");
-  expect(await dryRun(input, ["--max-time", "2.5"])).toMatchObject({
+  expect(
+    await dryRun(input, ["--max-time", "2.5", "--max-cost", "5"]),
+  ).toMatchObject({
     mode: "standard",
     maxTimeMinutes: 2.5,
-    timeLimitNote: expect.stringMatching(/advisory.*investigations/i),
+    maxCostUsd: 5,
+    timeLimitNote: expect.stringMatching(/time.*advisory.*investigations/i),
+    costLimitNote: expect.stringMatching(
+      /scans show SCAN_ID.*failure summary/i,
+    ),
   });
 });
 
