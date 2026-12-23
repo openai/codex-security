@@ -8,8 +8,8 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { profileConfigOverrides } from "../../scripts/codex_profile.mjs";
+import { executor } from "./support/deep-scan-executor-module.ts";
 import { importSource } from "./import-module.ts";
-import { workerPermissionProfile } from "./support/deep-scan-executor-module.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
 const {
@@ -93,7 +93,7 @@ test(
       },
     });
     assert.ok(sandbox.literalFilesystemDenies?.includes(state));
-    const profile = workerPermissionProfile(sandbox, usage);
+    const profile = executor.workerPermissionProfile(sandbox, usage);
     const profiles = { control, [workerId]: profile };
 
     const received = { tcp: 0, udp: [] as string[] };

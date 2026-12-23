@@ -183,7 +183,6 @@ export async function testExecutorExecutablePinning() {
         PATH: tools,
         CODEX_HOME: root,
         CODEX_CLI_PATH: selected,
-        FAKE_CODEX_MARKER: markerPath,
         CODEX_SECURITY_CONFIG_PATH: config,
         CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
       });
@@ -394,7 +393,6 @@ export async function testExecutorExecutablePinning() {
   ) {
     const restore = replaceEnvironment({
       CODEX_CLI_PATH: undefined,
-      FAKE_CODEX_MARKER: undefined,
     });
     try {
       const fixture = await fakeCodexFixture();

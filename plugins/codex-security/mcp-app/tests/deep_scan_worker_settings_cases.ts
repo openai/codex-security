@@ -11,7 +11,7 @@ import {
   fakeCodexFixture,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
-import { replaceEnvironment, restoreEnv } from "./support/environment.ts";
+import { replaceEnvironment, setEnv } from "./support/environment.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
@@ -155,11 +155,8 @@ export async function testWorkerCyberAccessSettings() {
   try {
     for (const c of cases) {
       await saveProgram(c.parentProgram);
-      restoreEnv("CODEX_SECURITY_CONFIG_PATH", c.config && configPath);
-      restoreEnv(
-        "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-        c.snapshot && deepPath,
-      );
+      setEnv("CODEX_SECURITY_CONFIG_PATH", c.config && configPath);
+      setEnv("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", c.snapshot && deepPath);
       if (c.config) await writeFile(configPath, stringify(c.config));
       if (c.snapshot)
         await writeFile(deepPath, stringify({ worker_runtime: c.snapshot }));

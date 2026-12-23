@@ -1,10 +1,9 @@
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { test, TestContext } from "node:test";
 
-export function testDirectories(context: {
-  after(cleanup: () => Promise<void>): void;
-}) {
+export function testDirectories(context: TestContext | typeof test) {
   const directories = createTemporaryDirectories(true);
   context.after(directories.cleanup);
   return directories;

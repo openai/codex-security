@@ -10,7 +10,6 @@ export const executor: typeof import("../../src/deep-scan/executor.js") =
 export const {
   CodexSdkWorkerExecutor,
   resolveCodexPath,
-  workerPermissionProfile,
   snapshotWorkerEnvironment,
   appendItemDiagnostic,
   bindCodexExecutable,

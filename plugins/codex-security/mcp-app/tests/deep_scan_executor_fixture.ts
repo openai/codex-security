@@ -42,7 +42,6 @@ export function captureWorkerLaunches(
     const environment: NodeJS.ProcessEnv = {
       ...options.env,
       FAKE_CODEX_MARKER: markerPath,
-      FAKE_CODEX_PREFLIGHT_MARKER: markerPath,
     };
     if (permissionProfile)
       environment.FAKE_CODEX_PREFLIGHT_PROFILE = JSON.stringify(

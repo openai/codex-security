@@ -1,4 +1,4 @@
-import { restoreEnv } from "./support/environment.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -234,9 +234,11 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
       'process.stdout.write(files.join("\\0")+"\\0");\n',
     { mode: 0o755 },
   );
-  const originalPath = process.env.PATH;
-  process.env.PATH = [root, tools, linked, originalPath].join(delimiter);
-  t.after(() => restoreEnv("PATH", originalPath));
+  t.after(
+    replaceEnvironment({
+      PATH: [root, tools, linked, process.env.PATH].join(delimiter),
+    }),
+  );
   const provider = localProvider(root);
   t.after(provider.close);
   const result = await provider.run(
@@ -270,12 +272,9 @@ test(
       `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(output)});\n`,
       { mode: 0o755 },
     );
-    const originalPath = process.env.PATH;
-    process.env.PATH = [tools, originalPath].join(delimiter);
-    t.after(() => {
-      if (originalPath === undefined) delete process.env.PATH;
-      else process.env.PATH = originalPath;
-    });
+    t.after(
+      replaceEnvironment({ PATH: [tools, process.env.PATH].join(delimiter) }),
+    );
     const provider = localProvider(root);
     t.after(provider.close);
     const result = await provider.run(
@@ -329,8 +328,7 @@ if (mode==='abort' && stdin) {
 `,
     { mode: 0o755 },
   );
-  process.env.PATH = tools + delimiter + originalPath;
-  t.after(() => restoreEnv("PATH", originalPath));
+  t.after(replaceEnvironment({ PATH: [tools, originalPath].join(delimiter) }));
   const identities = await Promise.all(
     [...files, ...nonmatches].map((file) => stat(join(root, file))),
   );
