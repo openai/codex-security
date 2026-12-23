@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -461,5 +462,72 @@ test(
     renameSync(join(repo, ".git/objects"), join(repo, ".git/old-objects"));
     mkdirSync(join(repo, ".git/objects"));
     assert.equal(scope(linked), undefined);
+  },
+);
+
+test(
+  "Git beside the loaded plugin is trusted only for scans started there",
+  posix,
+  async (t) => {
+    // Homebrew installs Git and npm's global packages in its prefix, which is
+    // a Git checkout. The Deep Scan engine starts in the loaded plugin.
+    const prefix = await temporary.create("homebrew-");
+    git("init", "-q", prefix);
+    const plugin = join(prefix, "lib/node_modules/plugin");
+    mkdirSync(join(plugin, "mcp"), { recursive: true });
+    mkdirSync(join(prefix, "Cellar/git/1/bin"), { recursive: true });
+    symlinkSync("/usr/bin/git", join(prefix, "Cellar/git/1/bin/git"));
+    mkdirSync(join(prefix, "bin"));
+    symlinkSync("../Cellar/git/1/bin/git", join(prefix, "bin/git"));
+    const app = await importModule({
+      define: { __dirname: JSON.stringify(join(plugin, "mcp")) },
+      stdin: {
+        contents: `
+        export { applyMigrations } from "./migrations";
+        export { stableTargetId } from "./repository-migrations";
+        export { setupTools } from "./repository-scope";`,
+        resolveDir: resolve(import.meta.dirname, "../src/workbench"),
+      },
+    });
+    const brewGit = join(prefix, "bin/git");
+    t.after(replaceEnvironment({ CODEX_SECURITY_GIT: brewGit }));
+    const cwd = process.cwd();
+    t.after(() => process.chdir(cwd));
+    const repo = await temporary.create("repo-");
+    git("init", "-q", repo);
+    const refused = /outside the protected repository/;
+
+    process.chdir(plugin);
+    assert.equal(app.setupTools(repo).git, brewGit);
+    for (const target of [prefix, join(prefix, "lib")])
+      assert.throws(() => app.setupTools(target), refused);
+    const database = open(t);
+    database
+      .prepare(
+        `INSERT INTO security_targets
+      (id,current_path,display_name,created_at,updated_at,git_checkout_root)
+      VALUES (?,?,'repo','created','updated',?)`,
+      )
+      .run(app.stableTargetId(repo), repo, repo);
+    database
+      .prepare(
+        "INSERT INTO workspaces (id,target_path,created_at,updated_at) VALUES ('ws',?,'created','updated')",
+      )
+      .run(repo);
+    database.exec("DROP INDEX scans_by_target");
+    app.applyMigrations(database);
+    const { identity } = database
+      .prepare("SELECT repository_identity AS identity FROM security_targets")
+      .get()!;
+    assert.equal(typeof identity, "string");
+
+    // The SDK also selects Git for scans started anywhere else.
+    process.chdir(prefix);
+    assert.throws(() => app.setupTools(repo), refused);
+    process.chdir(plugin);
+    mkdirSync(join(plugin, "bin"));
+    symlinkSync("/usr/bin/git", join(plugin, "bin/git"));
+    process.env.CODEX_SECURITY_GIT = join(plugin, "bin/git");
+    assert.throws(() => app.setupTools(repo), refused);
   },
 );

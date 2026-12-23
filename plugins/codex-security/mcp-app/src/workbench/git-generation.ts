@@ -29,6 +29,8 @@ import { resolvedPathText } from "../helpers/helper-files.ts";
 import { ancestors, exists, sameFile } from "../helpers/inventory-paths.ts";
 import { decodePosixBytes } from "../helpers/posix-path.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
+import { isWithin } from "../trusted-executable.ts";
+import { loadedPluginRoot } from "./loaded-plugin.ts";
 
 function canonical(path: string): string {
   return decodeUtf8(realpathSync.native(path, { encoding: "buffer" }));
@@ -59,11 +61,22 @@ export function* checkoutBoundaries(path: string, strict = true) {
 // Host tools must not come from the launch directory. A filesystem root also
 // contains the installed tools, so exclude it only when it is a checkout.
 export function launchBoundary() {
+  if (pluginLaunch().length) return [];
   const cwd = process.cwd();
   // A Windows drive mapped to a directory is a root in name only.
   const root =
     dirname(cwd) === cwd && relative(cwd, resolvedPathText(cwd, false)) === "";
   return root && !exists(join(cwd, ".git")) ? [] : [cwd];
+}
+
+// The Deep Scan engine starts in the loaded plugin. Homebrew installs it with
+// Git in the /opt/homebrew checkout, so exclude only the plugin itself there.
+export function pluginLaunch(): string[] {
+  const plugin = loadedPluginRoot();
+  if (plugin === undefined) return [];
+  const spellings = [...new Set([plugin, resolvedPathText(plugin, false)])];
+  const cwd = resolvedPathText(process.cwd(), false);
+  return spellings.some((root) => isWithin(root, cwd)) ? spellings : [];
 }
 
 // Treat every recorded and live checkout as untrusted, including the path

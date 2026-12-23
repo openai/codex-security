@@ -11,6 +11,7 @@ import {
   filesystemId,
   gitGeneration,
   launchBoundary,
+  pluginLaunch,
   repositoryTools,
   sameDevice,
 } from "./git-generation";
@@ -115,7 +116,7 @@ function historyTools(
     }
   }
   const paths = new Set([...launchBoundary(), requested]);
-  const roots = new Set(savedRoots);
+  const roots = new Set([...savedRoots, ...pluginLaunch()]);
   // Explicit Git may still be used when historical boundaries are missing.
   // Never trust a tool inside a known checkout, even on a cached lookup
   // originally prepared for a different target.
