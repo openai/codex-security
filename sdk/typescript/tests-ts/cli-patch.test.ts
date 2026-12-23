@@ -2265,28 +2265,23 @@ describe("scan and patch workflow", () => {
         GH_ENTERPRISE_TOKEN: "synthetic",
         GH_HOST: "forge.example.test",
       };
-      const retry = await runWorkflow(resume, { ...fixtures, environment });
-      expect(retry.exitCode, retry.stderr).toBe(2);
-      expect(retry.stderr).toContain(
-        "changed since the patch commit was saved",
-      );
+      async function expectRejectedRetry(
+        overrides: NodeJS.ProcessEnv = {},
+        reason = "changed since the patch commit was saved",
+      ) {
+        const retry = await runWorkflow(resume, {
+          ...fixtures,
+          environment: { ...environment, ...overrides },
+        });
+        expect(retry.exitCode, retry.stderr).toBe(2);
+        expect(retry.stderr).toContain(reason);
+        expect(lookups).toBe(1);
+        expect(pushes).toBe(0);
+      }
+      await expectRejectedRetry();
       f.git("remote", "set-url", "--push", "origin", origin);
-      const redirected = await runWorkflow(resume, {
-        ...fixtures,
-        environment: { ...environment, GH_REPO: "team/project" },
-      });
-      expect(redirected.exitCode, redirected.stderr).toBe(2);
-      expect(redirected.stderr).toContain(
-        "changed since the patch commit was saved",
-      );
-      const wrongHost = await runWorkflow(resume, {
-        ...fixtures,
-        environment: { ...environment, GH_HOST: "other.example.test" },
-      });
-      expect(wrongHost.exitCode, wrongHost.stderr).toBe(2);
-      expect(wrongHost.stderr).toContain("GH_HOST");
-      expect(lookups).toBe(1);
-      expect(pushes).toBe(0);
+      await expectRejectedRetry({ GH_REPO: "team/project" });
+      await expectRejectedRetry({ GH_HOST: "other.example.test" }, "GH_HOST");
 
       const confirmed = await runWorkflow(resume, { ...fixtures, environment });
       expect(confirmed.exitCode, confirmed.stderr).toBe(0);
