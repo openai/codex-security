@@ -32,6 +32,8 @@ describe("scan history renderer", () => {
       assertions: ["Destination changed"],
       evidenceRefs: ["sink"],
       evidence_refs: ["sink", "source"],
+      evidenceRef: "source",
+      evidence_ref: "guard",
       evidence: [
         "\x1b[31mObserved\x1b[0m the same result on both test runs",
         "Exit code 1",
@@ -41,7 +43,7 @@ describe("scan history renderer", () => {
     expect(output).toContain("Reproduced");
     expect(output).toContain("Ran the saved test");
     expect(output).toContain("Destination changed");
-    expect(output).toContain("sink · source");
+    expect(output).toContain("sink · source · guard");
     expect(output).not.toContain("sink · sink");
     expect(output.replace(/\s+/g, " ")).toContain(
       "Observed the same result on both test runs",
@@ -63,11 +65,15 @@ describe("scan history renderer", () => {
     const blocked = showFinding({
       status: "blocked",
       conclusion: "Needs a runtime check",
+      rationale: "No local runner",
+      detail: "Remote access disabled",
       evidence: "Runner unavailable",
     });
     expect(blocked).toContain("Unavailable in preview");
     expect(blocked).toContain("blocked");
     expect(blocked).toContain("Needs a runtime check");
+    expect(blocked).toContain("No local runner");
+    expect(blocked).toContain("Remote access disabled");
     expect(blocked).toContain("Runner unavailable");
     expect(blocked).toContain("report.md");
   });

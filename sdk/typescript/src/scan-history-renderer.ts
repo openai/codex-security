@@ -422,29 +422,37 @@ export function renderScanHistory(
       if (value) wrap(clean(value), 15, `  ${strong(label.padEnd(11))}  `);
 
     const validation = asRecord(entry["validation"]);
-    const refs = [validation?.["evidenceRefs"], validation?.["evidence_refs"]];
     lines.push("", `  ${strong("VALIDATION PREVIEW")}`);
-    for (const [label, value] of [
-      ["METHOD", validation?.["method"]],
-      ["STATUS", validation?.["status"]],
-      ["DISPOSITION", validation?.["disposition"]],
-      ["RESULT", validation?.["result"]],
-      ["CONCLUSION", validation?.["conclusion"]],
-      ["SUMMARY", validation?.["summary"]],
-      ["ASSERTIONS", validation?.["assertions"]],
-      ["EVIDENCE", validation?.["evidence"]],
-      ["EVIDENCE REFS", [...new Set(refs.flat())]],
-      ["COUNTEREVIDENCE", validation?.["counterEvidence"]],
-      ["LIMITATIONS", validation?.["limitations"]],
-    ] as const) {
-      const items = (Array.isArray(value) ? value : [value])
+    for (const field of [
+      "method",
+      "status",
+      "disposition",
+      "result",
+      "conclusion",
+      "summary",
+      "rationale",
+      "detail",
+      "assertions",
+      "evidence",
+      "evidenceRefs",
+      "counterEvidence",
+      "limitations",
+    ]) {
+      const refs = field === "evidenceRefs";
+      const label = refs ? "EVIDENCE REFS" : field.toUpperCase();
+      const keys = refs
+        ? [field, "evidence_refs", "evidenceRef", "evidence_ref"]
+        : [field];
+      const items = keys
+        .flatMap((key) => validation?.[key])
         .filter((item) => typeof item === "string")
         .map((item) => clean(item).trim())
         .filter(Boolean);
-      if (label === "METHOD" && !items.length)
+      if (field === "method" && !items.length)
         items.push("Unavailable in preview");
-      if (items.length)
-        wrap(items.join(" · "), 19, `  ${strong(label.padEnd(15))}  `);
+      const values = refs ? [...new Set(items)] : items;
+      if (values.length)
+        wrap(values.join(" · "), 19, `  ${strong(label.padEnd(15))}  `);
     }
     wrap("Details may be shortened or omitted. See report.md if available.", 2);
   } else if (command === "findings") {
