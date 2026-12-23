@@ -7517,8 +7517,14 @@ await import(pathToFileURL(process.argv[1]));
     },
   );
 
+  const daybreakRefusal =
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+  const streamRefusal = `stream disconnected before completion: ChatGPT: ${daybreakRefusal} (cyber_policy)`;
   test.each([
     ["turn.failed", "Scan failed", 2],
+    ["turn.failed", daybreakRefusal, 1],
+    ["error", streamRefusal, 1],
+    ["error", `Command failed: ${streamRefusal}`, 2],
     ["error", "This request has been flagged for possible biological risk.", 1],
     ["turn.failed", refusal, 1],
     ["error", `Error running remote compact task: ${refusal}`, 1],
