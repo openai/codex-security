@@ -904,17 +904,13 @@ async function verifyUpdate(
 async function compareImages(plan, image, measureLayers) {
   const source = await image(plan.source);
   checkVolumes(source, plan.state);
-  const updatedSource = plan.updatedSource && (await image(plan.updatedSource));
-  if (updatedSource) samePlatform(source, updatedSource);
-  for (const workload of [plan, ...plan.validation, plan.updateValidation])
-    if (workload) await inspect(workload.probe);
   const coInstalled = [];
   for (const id of new Set(plan.coInstalled)) coInstalled.push(await image(id));
   const report = {
     mode: plan.mode,
     ...describeWorkload(plan),
-    source: { ...describe(source), update: updatedSource?.Id },
-    updateMode: updatedSource ? "measured" : "estimated",
+    source: { ...describe(source), update: plan.updatedSource },
+    updateMode: plan.updatedSource ? "measured" : "estimated",
     state: plan.state,
     coInstalled: coInstalled.map((image) => image.Id),
     candidates: [],
@@ -925,10 +921,22 @@ async function compareImages(plan, image, measureLayers) {
     selected: null,
     vulnerabilities: "not scanned",
   };
-  let reference, updateReference;
+  let reference, updateReference, updatedSource;
   const passed = new Map();
   const verifiedUpdates = new Map();
   try {
+    // A missing rebuild or probe invalidates this release's reference.
+    // Report it so independent releases can still run.
+    if (plan.updatedSource) {
+      updatedSource = await image(plan.updatedSource);
+      samePlatform(source, updatedSource);
+    }
+    const probes = new Set([
+      plan.probe,
+      ...plan.validation.map((v) => v.probe),
+    ]);
+    if (plan.updateValidation) probes.add(plan.updateValidation.probe);
+    for (const id of probes) await inspect(id);
     reference = await runWorkloads(plan, report.source);
     if (updatedSource)
       updateReference = await verifyUpdate(

@@ -379,7 +379,9 @@ test(
       `#!/bin/sh
 [ -d "$DOCKER_CONFIG" ] || exit 1
 case "$1" in
-  image) printf '[{"Id":"%s","Os":"linux","Size":1,"Config":{"User":"1:1"}}]' "$3" ;;
+  image)
+    if [ "$3" = "$MISSING_IMAGE" ]; then echo "missing rebuild" >&2; exit 1; fi
+    printf '[{"Id":"%s","Os":"linux","Size":1,"Config":{"User":"1:1"}}]' "$3" ;;
   container)
     case "$4" in
       '{{json .HostConfig}}') echo '{}' ;;
@@ -460,21 +462,20 @@ esac
       encoding: "utf8",
     };
     const out = join(root, "output");
-    const child = spawnSync(
-      process.execPath,
-      [script, out, ...inputs],
-      options,
-    );
+    const child = spawnSync(process.execPath, [script, out, ...inputs], {
+      ...options,
+      env: { ...options.env, MISSING_IMAGE: "sha256:" + "1".repeat(64) },
+    });
     assert.equal(child.status, 1, child.stderr);
     assert.doesNotMatch(child.stdout, /\x1b/);
     const result = JSON.parse(
       await readFile(join(out, "summary.json"), "utf8"),
     );
     assert.equal(result.status, "inconclusive");
-    for (const release of result.releases)
-      assert.match(release.options[0].error, /out of space/);
+    assert.match(result.releases[0].error, /missing rebuild/);
+    assert.match(result.releases[1].options[0].error, /out of space/);
     const { candidates } = JSON.parse(
-      await readFile(join(out, "1-report.json"), "utf8"),
+      await readFile(join(out, "2-report.json"), "utf8"),
     );
     assert.equal(candidates[0].incomplete, true);
     assert.equal(candidates[1].incomplete, undefined);
