@@ -6,14 +6,10 @@ import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createCliTest } from "./support/cli-run.js";
-import {
-  answer,
-  progressEvents,
-  promptPacket,
-} from "./support/dependency-cli-fixture.js";
+import { answer, promptPacket } from "./support/dependency-cli-fixture.js";
 import { checkReportSchema } from "./support/dependency-report-fixtures.js";
 import { throwing } from "./support/errors.js";
-import { readJson, writeJson } from "./support/json.js";
+import { readJson, readJsonLines, writeJson } from "./support/json.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
@@ -134,7 +130,7 @@ test("checks a scan export in one read-only run and attaches answers to the orig
   expect(await Bun.file(schemaFile).exists()).toBe(false);
   const json = JSON.parse(result.stdout);
   expect(await readJson(report)).toEqual(json);
-  const events = await progressEvents(progress);
+  const events = await readJsonLines(progress);
   expect(events.find((event) => event.type === "report_ready")).toMatchObject({
     path: report,
     verdicts: { unknown: 1, potentially_exploitable: 1 },
