@@ -159,10 +159,11 @@ export async function withRegularInputFile<T>(
   const resolveDirectory = async (path: string) =>
     realpath(await resolveParentTraversal(path));
   const canonical = join(await resolveDirectory(dirname(path)), basename(path));
-  // Directly selected files need no checkout or directory-link discovery.
+  // A saved checkout must still exist even when the file is selected directly.
+  if (typeof repository === "string")
+    repository = await resolveDirectory(repository);
   await checkDocumentPath(path, canonical, async () => {
-    if (typeof repository === "string")
-      return inputFileRoots(await resolveDirectory(repository));
+    if (typeof repository === "string") return inputFileRoots(repository);
     if (typeof repository === "function") return repository();
     return repository && Promise.all(repository.map(resolveDirectory));
   });
