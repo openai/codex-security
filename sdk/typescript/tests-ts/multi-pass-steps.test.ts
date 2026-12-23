@@ -257,17 +257,20 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("a rejected patch exports evidence without a winner", async () => {
+test("finalize exports a below-threshold diff with its score and review evidence", async () => {
   const { cli, judge, submit, repository } = await fixture();
   const { request, decision } = await judge(5);
   expect(await submit(request, decision)).toMatchObject({ status: "ready" });
   expect(await cli("next")).toMatchObject({ status: "ready", requests: [] });
   const outcome = await cli("finalize");
   expect(outcome).toMatchObject({
-    status: "failed",
-    reason: decision.justification,
+    status: "accepted",
+    rating: { score: 5, feedback: "Reviewed the diff." },
+    justification: decision.justification,
+    candidate: { output: { patch: expect.stringContaining("+fix 1") } },
   });
-  expect(outcome).not.toHaveProperty("candidate");
+  expect(outcome.trees[outcome.candidate.patch_id]).toBeDefined();
+  expect(outcome.evidence[0].selected_patch_id).toBeNull();
   expect(outcome.evidence[0].attempts[0].rating.score).toBe(5);
   expect(git(repository, "status", "--porcelain")).toBe("");
 });

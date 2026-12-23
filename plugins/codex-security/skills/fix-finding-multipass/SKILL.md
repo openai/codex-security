@@ -40,4 +40,6 @@ After judging, add the round's finalized patches, reviews, ratings and selection
 
 ## Return the result
 
-Choose the highest qualifying score across rounds, preferring the earlier round on ties. If none qualifies, report the blockers. Replay the winning diff on a fresh copy of the base. Return the unapplied diff, PR description, score, evidence and remaining risks only if the Git tree ID matches the reviewed tree. Report any mismatch. Get separate authorization to apply, publish or close a finding.
+Unless the judge confirmed an existing fix, choose the highest-scoring reviewed patch across all rounds, even below `accept_thresh`. Use reassessed scores when available. Break ties by earlier round, then lowest patch ID. If no patch was reviewed, report the blockers.
+
+Replay the winning diff on a fresh copy of the base. Return the unapplied diff, PR description, score, evidence and remaining risks only if the Git tree ID matches the reviewed tree. Report any mismatch. Below `accept_thresh`, use the judge’s feedback to briefly explain the score and remaining trade-offs in the response and PR description. Get separate authorization to apply, publish or close a finding.

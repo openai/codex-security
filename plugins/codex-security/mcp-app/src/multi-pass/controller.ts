@@ -3,6 +3,7 @@ import { CodexSecurityError, errorMessage } from "../errors.js";
 import { notify, openCheckpoint, type Checkpoint } from "./host.js";
 import {
   alreadyFixedSchema,
+  bestPatchId,
   candidateSchema,
   reviewSchema,
   reviewedAttempt,
@@ -104,6 +105,12 @@ function patchProposals(record: Round) {
   return record.attempts.filter((p) => !p.already_fixed);
 }
 
+function roundRatings(record: Round) {
+  return Object.fromEntries(
+    patchProposals(record).map((p) => [p.candidate!.patch_id!, p.rating!]),
+  );
+}
+
 function fixedReports(record: Round) {
   return record.attempts.flatMap((p) => p.already_fixed ?? []);
 }
@@ -172,7 +179,10 @@ function terminal(action: Action | undefined) {
   return action === "reassess" || action === "select";
 }
 
-function bestResult(rounds: Round[]): MultiPassPatchResult {
+function bestResult(
+  rounds: Round[],
+  phase: "running" | "final",
+): MultiPassPatchResult {
   if (rounds[0] && alreadyFixed(rounds[0])) {
     const reports = fixedReports(rounds[0]);
     return {
@@ -187,11 +197,17 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
   }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
-    const proposal = proposalFor(record);
-    const rating = record.reassessment ?? proposal?.rating;
+    // The threshold controls refinement. At the end, even a round where
+    // the judge selected nothing can supply the best reviewed patch.
+    const id =
+      record.selected_patch_id ??
+      (phase === "final" && bestPatchId(roundRatings(record)));
+    if (!id) continue;
+    const proposal = record.attempts.find((a) => a.candidate?.patch_id === id);
+    const rating =
+      (phase === "final" && record.reassessment) || proposal?.rating;
     if (
       !rating ||
-      rating.score < flow.acceptThreshold ||
       (best.status === "accepted" && best.rating.score >= rating.score)
     )
       continue;
@@ -336,9 +352,7 @@ function verifyCheckpoint(
     const attempts = reviewed(r);
     validateDecision(
       {
-        ratings: Object.fromEntries(
-          patchProposals(r).map((p) => [p.candidate!.patch_id!, p.rating]),
-        ),
+        ratings: roundRatings(r),
         selected_patch_id: r.selected_patch_id ?? null,
         justification: r.aggregator_justification,
         verifiedCalls: r.aggregator_container_calls,
@@ -363,11 +377,7 @@ function verifyCheckpoint(
       throw invalid;
   }
   // Running checkpoints retain the initial winner until reassessment finishes.
-  const result = bestResult(
-    status === "running"
-      ? rounds.map((r) => ({ ...r, reassessment: undefined }))
-      : rounds,
-  );
+  const result = bestResult(rounds, status === "running" ? "running" : "final");
   const accepted = result.status === "accepted" ? result : undefined;
   if (
     (status !== "running" && result.status !== status) ||
@@ -582,7 +592,7 @@ export async function runController(
     recordDecision(record, await judge(record, history, false));
     actions[record.round - 1] = actionFor(record);
     progress(record);
-    retain(state, bestResult(state.rounds));
+    retain(state, bestResult(state.rounds, "running"));
     await save();
   }
 
@@ -623,7 +633,7 @@ export async function runController(
       }
     }
     signal.throwIfAborted();
-    const result = bestResult(rounds);
+    const result = bestResult(rounds, "final");
     retain(state, result);
     state.status = result.status;
     await save();

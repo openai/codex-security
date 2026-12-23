@@ -1,7 +1,7 @@
 # Multi-pass patching
 
 Run these commands from the root of a clean Git checkout. They apply the
-best qualifying patch.
+highest-scoring reviewed patch.
 
 ```bash
 cs patch finding.md --mode multi-pass
@@ -23,14 +23,18 @@ nested submodules. Extra files, even ignored ones, can affect the review.
 Keep them outside the submodule or omit `--create-pr` for a local patch.
 
 Three read-only reviewers check completeness, behavior and maintainability.
-The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
-the search early. The default limit is three rounds per finding.
+The judge selects a patch within a round at **7/10** or higher. A score of
+**9/10** or higher ends the search early. The default limit is three rounds.
 
 - **Serial** (default) refines one patch even after rejection. After multiple
   rounds the judge reassesses earlier patches.
 - **Parallel** (`--candidates N`, even `1`) starts N independent solvers.
   Later rounds refine the selected patch or restart from the base after
   rejection. There’s no final reassessment.
+
+The highest final score wins across all rounds. Ties favor the earlier round,
+then the lowest patch ID. Even below 7/10, the CLI applies the winner and
+explains its score in the terminal and any draft PR or merge request.
 
 Add `--allow-no-patch` to a parallel run to let first-round solvers report
 an existing fix. Each report needs an empty diff, an explanation and results
@@ -57,7 +61,7 @@ materials the coordinator provides for that role. Reviewers get one patch
 each. The judge compares all candidates and reviews. Later solvers get
 completed round results without agent transcripts.
 
-You get the reviewed diff, PR description and remaining risks. The skill
+You get the reviewed diff, PR description, score and remaining risks. The skill
 leaves your checkout unchanged and has no automatic checkpoint or resume.
 
 ## Review and resume

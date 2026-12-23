@@ -1488,7 +1488,11 @@ function findingProgress(
     );
   }
 
-  function reportRepair(summary: string, limitations: string[]): void {
+  function reportRepair(
+    summary: string,
+    limitations: string[],
+    reviewNote?: string,
+  ): void {
     const width = Math.min(stream.columns ?? 80, 88);
     // The solver's scratch checkout has already been removed.
     const text = safePatchReport(summary)
@@ -1500,6 +1504,12 @@ function findingProgress(
     const lines: string[] = [];
     if (text)
       lines.push("", paint("Summary", 1), ...wrapActivity("  ", text, width));
+    if (reviewNote)
+      lines.push(
+        "",
+        paint("Review", 1),
+        ...wrapActivity("  ", reviewNote, width),
+      );
     const notes = limitations.flatMap((note) =>
       wrapActivity("  • ", note.trim(), width),
     );
@@ -8597,7 +8607,7 @@ export async function main(
           .optional()
           .meta({ default: "standard" })
           .describe(
-            "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
+            "Choose standard or multi-pass patching (default: standard). Multi-pass applies the highest-scoring reviewed patch even below 7/10. A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
         ...MULTI_PASS_OPTIONS.shape,
         verificationMode: VERIFICATION_MODE_OPTION,
@@ -8634,7 +8644,7 @@ export async function main(
           args: { issues: ["finding.md"] },
           options: { mode: "multi-pass" },
           description:
-            "Compare two patches and apply the best qualifying patch.",
+            "Review and refine a patch, then apply the best version.",
         },
       ],
       output: jsonDocument.optional(),
@@ -13009,6 +13019,7 @@ async function runMultiPassPatches(
 
   const { applyMultiPassWinner, runMultiPassWorker, withFinalPatch } =
     await import("./multi-pass/patch.js");
+  const { flow } = await import("./multi-pass/prompts.js");
   const { digest, runTurn, verifyFinal } = await prepareMultiPassRuntime(
     options,
     repository,
@@ -13073,7 +13084,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, string>();
+  const descriptions = new Map<number, { body: string; reviewNote?: string }>();
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13170,7 +13181,8 @@ async function runMultiPassPatches(
     }
     if (result.status === "failed") {
       rejected++;
-      const reason = "No candidate qualified after multi-pass review.";
+      const reason =
+        "No patch was proposed and the judge could not confirm an existing fix.";
       patches.push({ ...id, ...result, reason, files: [] });
       stderr.write(reason + "\n");
       continue;
@@ -13194,14 +13206,18 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    descriptions.set(
-      i,
-      [
-        `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
+    const reviewNote =
+      rating.score < flow.acceptThreshold
+        ? `This patch received ${rating.score}/10 in its final review. ${rating.feedback}`
+        : undefined;
+    descriptions.set(i, {
+      body: [
+        `Multi-pass review selected round ${accepted_round} of ${rounds}.`,
         candidate.output.pr_desc_md,
-        `Final score ${rating.score}/10.`,
+        ...(reviewNote ? [] : [`Final score ${rating.score}/10.`]),
       ].join("\n\n"),
-    );
+      reviewNote,
+    });
     patches.push({
       ...id,
       status: result.status,
@@ -13214,7 +13230,7 @@ async function runMultiPassPatches(
     });
     Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
-    notify(() => progress.reportRepair(summary, limitations));
+    notify(() => progress.reportRepair(summary, limitations, reviewNote));
 
     if (publication) {
       const recorded = await publication.record(["."], before, after);
@@ -13292,8 +13308,8 @@ async function runMultiPassPatches(
             const verification = await verifyFinal(directory, id, finding);
             patches[index]!["finalVerification"] = verification;
             // The original description may describe edits that no longer exist.
-            if (descriptions.has(index))
-              descriptions.set(index, verification.evidence);
+            const description = descriptions.get(index);
+            if (description) description.body = verification.evidence;
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -13332,7 +13348,11 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      [...descriptions.values()].join("\n\n---\n\n"),
+      [...descriptions.values()]
+        .map(({ body, reviewNote }) =>
+          reviewNote ? `${body}\n\n${reviewNote}` : body,
+        )
+        .join("\n\n---\n\n"),
       signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
@@ -13340,7 +13360,7 @@ async function runMultiPassPatches(
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",
-      `No patch qualified for ${rejected} of ${findings.length} findings.`,
+      `No patch or confirmed existing fix for ${rejected} of ${findings.length} findings.`,
     );
 }
 

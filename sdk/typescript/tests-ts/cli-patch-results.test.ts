@@ -219,7 +219,6 @@ describe("patch outcomes", () => {
     ["standard", 0],
     ["multi-pass", 0],
     ["standard", 2], // No edit.
-    ["multi-pass", 1], // Judge rejected the edit.
   ] as const)(
     "%s preserves local work and reports the applied diff (exit %i)",
     async (mode, status) => {
@@ -237,7 +236,7 @@ describe("patch outcomes", () => {
       const args = ["issue", "--mode", mode];
       if (mode === "multi-pass") {
         args.push("--candidates", "1", "--max-rounds", "1");
-        script.scores = [applied ? 9 : 6];
+        script.scores = [6];
       }
       const outcome = await f.patch(args, {
         onCodex: async (childArgs, output) => {
