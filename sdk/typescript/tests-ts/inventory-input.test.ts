@@ -412,9 +412,10 @@ testPermissions(
   "an excluded parent covers inaccessible descendants",
   async () => {
     const f = fixture();
-    f.write("private/hidden");
-    const directory = join(f.repo, "private");
-    const paths = ["private/hidden", "private"];
+    const hidden = "private/locked/hidden";
+    f.write(hidden);
+    const directory = join(f.repo, "private/locked");
+    const paths = [hidden, "private"];
     f.write("src/file");
     if (!existsSync(join(f.repo, "SRC"))) {
       mkdirSync(join(f.repo, "SRC"));
@@ -429,8 +430,12 @@ testPermissions(
         chmodSync(other, 0o700);
       }
     } else paths[1] = "PRIVATE";
+    // The excluded parent must be resolvable even when its contents are not.
     chmodSync(directory, 0);
     try {
+      await expect(
+        normalizeScanScope(f.repo, "repository", [hidden]),
+      ).rejects.toMatchObject({ code: "EACCES" });
       const { excludePaths } = await normalizeScanScope(
         f.repo,
         "repository",
@@ -459,21 +464,23 @@ test("scoped exclusions skip linked Git entries before comparing aliases", () =>
   expect(f.paths("src")).toEqual(["src/visible.ts"]);
 });
 
+// Both names uppercase to SS-I in JavaScript. The dotless i keeps them
+// distinct on case-insensitive APFS, and the sharp s does so on NTFS.
 test("exclusion aliases do not collapse distinct hard links", () => {
   const f = fixture();
-  linkSync(f.write("ss.ts"), join(f.repo, "ß.ts"));
-  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["ss.ts"]';
-  expect(f.paths("ß.ts")).toEqual(["ß.ts"]);
-  expect(f.files()).toEqual(["./ß.ts"]);
+  linkSync(f.write("ss-i.ts"), join(f.repo, "ß-ı.ts"));
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["ss-i.ts"]';
+  expect(f.paths("ß-ı.ts")).toEqual(["ß-ı.ts"]);
+  expect(f.files()).toEqual(["./ß-ı.ts"]);
 });
 
 test("exclusion checks do not descend through an alternate junction", () => {
   const f = fixture();
-  f.write("ss/file.ts");
-  const alternate = join(f.repo, "ß");
+  f.write("ss-i/file.ts");
+  const alternate = join(f.repo, "ß-ı");
   symlinkSync(alternate, alternate, "junction");
-  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["ß/file.ts"]';
-  expect(f.paths("ss")).toEqual(["ss/file.ts"]);
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["ß-ı/file.ts"]';
+  expect(f.paths("ss-i")).toEqual(["ss-i/file.ts"]);
 });
 
 test("a denied exclusion lookup preserves the previous inventory", () => {
