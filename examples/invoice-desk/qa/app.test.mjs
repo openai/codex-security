@@ -312,7 +312,7 @@ test(
     assert.deepEqual(await health.json(), { status: "ok" });
     const login = await fetch(`${origin}/login`);
     assert.equal(login.status, 200);
-    assert.ok((await login.text()).includes("Invoice Desk"));
+    assert.ok((await login.text()).includes('data-action="/api/login"'));
   },
 );
 
@@ -324,13 +324,13 @@ test("static assets and ordinary pages are served", async (t) => {
   for (const path of ["/styles.css", "/client.js"])
     assert.equal((await request(path)).status, 200);
   const alex = await login("alex");
-  for (const [path, title] of [
-    ["/", "Invoices"],
-    ["/imports", "Imports"],
-    ["/integrations", "Connections"],
-    ["/profile", "My account"],
+  for (const [path, target] of [
+    ["/", 'href="/invoices/inv-north-1"'],
+    ["/imports", 'data-action="/api/imports"'],
+    ["/integrations", 'href="/api/support-report"'],
+    ["/profile", 'data-action="/api/profile"'],
   ]) {
-    assert.ok((await alex.get(path)).includes(`<title>${title}`), path);
+    assert.ok((await alex.get(path)).includes(target), path);
   }
 });
 
