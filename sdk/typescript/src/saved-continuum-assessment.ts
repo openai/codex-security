@@ -76,7 +76,7 @@ const retryItem = z
   })
   .nullable()
   .catch(null);
-const workbenchPoll = z.object({
+export const workbenchPoll = z.object({
   requestedAt: z.number().optional(),
   changedAt: z.number().optional(),
   ...memberScope,

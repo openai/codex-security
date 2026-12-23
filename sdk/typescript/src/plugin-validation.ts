@@ -1,6 +1,8 @@
+import { z } from "zod";
 import { compareTimestamps } from "./timestamps.js";
 import { validationSummary } from "./validation-provider-report.js";
 import {
+  workbenchPoll,
   evidenceTime,
   verifiedAdmissions,
   type WorkbenchPoll,
@@ -11,6 +13,7 @@ import {
 } from "./continuum-validation-evidence.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
+  providerAssessment,
   supplementalValidationStatus,
   retryableAssessment,
   assessBatch,
@@ -36,6 +39,7 @@ type Dispute = {
 };
 type PluginRetry = ValidationProviderAssessment &
   ContinuumObservation & {
+    occurrenceId?: string;
     disputes?: Record<string, Dispute>;
   };
 
@@ -218,15 +222,59 @@ function reconcileRetry(
   if (Object.keys(disputes).length) update.disputes = disputes;
 }
 
+const dispute = z.object({
+  record: providerAssessment.shape.record.unwrap(),
+  reconfirmAfter: z.number().optional(),
+  siblingOnly: workbenchPoll.shape.siblingOnly,
+});
+const retryEntries = z.array(
+  providerAssessment.extend({
+    occurrenceId: z.string().optional(),
+    issueChanged: z.boolean().optional(),
+    siblingOnly: workbenchPoll.shape.siblingOnly,
+    siblingArtifacts: workbenchPoll.shape.siblingArtifacts,
+    disputes: z.record(z.string(), dispute).optional(),
+  }),
+);
+const pollEntries = z.record(z.string(), workbenchPoll);
+
 export async function assessPluginFindings(
   configuration: ValidationProviderConfiguration,
   findings: Record<string, unknown>[],
   context: ValidationProviderContext,
   resolveProvider = validationProviderFromConfiguration,
-  previous: PluginRetry[] = [],
+  previous: unknown = [],
   legacyRecords: readonly unknown[] = [],
-  previousPolls: Record<string, WorkbenchPoll> = {},
+  previousPolls: unknown = {},
 ) {
+  // Validate in place to retain provider extensions and unmodified reports.
+  if (!retryEntries.validate(previous) || !pollEntries.validate(previousPolls))
+    throw new Error("Invalid saved validation retry data.");
+  if (
+    (previous.length > 0 && previous.length !== findings.length) ||
+    previous.some((entry, index) => {
+      const { occurrenceId, record, disputes } = entry;
+      const id = findings[index]?.["occurrenceId"];
+      return (
+        (occurrenceId !== undefined && occurrenceId !== id) ||
+        (record && record.itemId !== id) ||
+        // Legacy transport failures have no ID and will be polled again.
+        (!record &&
+          occurrenceId === undefined &&
+          !retryableAssessment(entry)) ||
+        Object.entries(disputes ?? {}).some(
+          ([issue, { record: disputed }]) =>
+            disputed.itemId !== id ||
+            disputed.issueArn !== issue ||
+            disputed.findingArn !== record?.findingArn ||
+            disputed.submittedAt !== record?.submittedAt,
+        )
+      );
+    })
+  )
+    throw new Error(
+      "Saved validation retries do not match the sealed findings.",
+    );
   const provider = resolveProvider(configuration);
   // Each assessment corresponds to the same position in the sealed findings.
   const pending = findings.filter(
@@ -237,7 +285,7 @@ export async function assessPluginFindings(
   let next = 0;
   const pins = verifiedAdmissions(legacyRecords, configuration);
   const polls = new Map(Object.entries(previousPolls));
-  const assessments = findings.map((finding, index) => {
+  const assessments = findings.map<PluginRetry>((finding, index) => {
     const saved = previous[index];
     if (saved && !retryableAssessment(saved)) return saved;
     const update: PluginRetry = { ...updates[next++]! };
@@ -314,6 +362,8 @@ export async function assessPluginFindings(
         }
       }
     }
+    if (!update.record && typeof finding["occurrenceId"] === "string")
+      update.occurrenceId = finding["occurrenceId"];
     return update;
   });
   const summary = validationSummary(assessments);

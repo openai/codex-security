@@ -16,6 +16,7 @@ import { installedPlugin, viaCli } from "./support/commands.ts";
 import { finding as draftFinding } from "./scan-draft-fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { asRecord } from "../src/record.ts";
 import type * as Host from "../src/validation-provider.js";
 
 const plugin = join(import.meta.dirname, "../..");
@@ -45,6 +46,14 @@ const configuration = {
   provider: "continuum",
   continuum: { environment_id: "example" },
 };
+
+type Resolver = NonNullable<Parameters<typeof validateCompletedScan>[1]>;
+
+function findingId(value: unknown) {
+  const id = asRecord(value)?.occurrenceId;
+  assert(typeof id === "string");
+  return id;
+}
 
 async function validationRoot(t: TestContext) {
   const root = await temporaryDirectory("plugin-validation-");
@@ -126,6 +135,9 @@ test("packaged and source-only runtimes read the same assessment version and hom
     await bindValidationProviderConfiguration("selected", configuration, true);
     const { scan } = await sealedScan(home, home, "selected", 0);
     await validateCompletedScan(scan, () => ({
+      async validate() {
+        throw new Error("Unexpected assessment.");
+      },
       name: "fixture",
       version: "1",
     }));
@@ -217,11 +229,11 @@ test("outdated findings and their unfinished siblings refresh only on explicit c
   assert.doesNotMatch(validationCompletionText(read), /Legacy regrade/);
   assert.equal(await readFile(path + ".result", "utf8"), old);
   const calls: string[] = [];
-  const resolveProvider = () => ({
+  const resolveProvider: Resolver = () => ({
     name: "continuum",
     version: "1",
-    async validate(finding: { occurrenceId: string }) {
-      calls.push(finding.occurrenceId);
+    async validate(finding: unknown) {
+      calls.push(findingId(finding));
       return {
         disposition: "reportable",
         report: "Current assessment",
@@ -256,11 +268,11 @@ test("explicit completion retries pending assessments and preserves terminal res
   );
   await bindValidationProviderConfiguration(scan.scanId, configuration, true);
   const calls: string[] = [];
-  const resolveProvider = () => ({
+  const resolveProvider: Resolver = () => ({
     name: "continuum",
     version: "1",
     async validate(finding: unknown, context: { repositoryPath: string }) {
-      const id = (finding as { occurrenceId: string }).occurrenceId;
+      const id = findingId(finding);
       const failed = id === ids[1];
       const retry = calls.includes(id);
       calls.push(id);
@@ -321,6 +333,43 @@ test("explicit completion retries pending assessments and preserves terminal res
   const saved = await readJson(String(result?.recordsPath));
   assert.equal(saved.items.length, 1);
   assert.equal(saved.items[0].reasons[0].reason, "Detailed synthetic context.");
+  // A reordered retry must never reuse another occurrence's terminal result.
+  const path = join(
+    root,
+    "state",
+    "validation-providers",
+    scan.scanId + ".json.result",
+  );
+  const original = await readJson(path);
+  const [terminal, pending] = original.retry;
+  assert.equal(pending.occurrenceId, ids[1]);
+  const dispute = {
+    record: { ...terminal.record, issueArn: "issue", findingArn: "other" },
+  };
+  for (const retry of [
+    [{ ...terminal, disputes: { issue: dispute } }, pending],
+    [pending, terminal],
+    [{ ...terminal, record: undefined }, pending],
+    [terminal, { ...pending, occurrenceId: ids[0] }],
+    [
+      { ...terminal, disputes: { other: { record: terminal.record } } },
+      pending,
+    ],
+    [
+      terminal,
+      { ...pending, disputes: { severity: { record: terminal.record } } },
+    ],
+  ]) {
+    await writeJson(path, { ...original, retry });
+    const before = await readFile(path, "utf8");
+    assert.equal(
+      (await validateCompletedScan(scan, resolveProvider))?.status,
+      "failed",
+    );
+    assert.deepEqual(calls, ids);
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+  await writeJson(path, original);
   // Rejoining cannot replace the selected provider.
   await bindValidationProviderConfiguration(
     scan.scanId,
@@ -458,7 +507,8 @@ test("compact completion attributes reachability and verdicts to issues", async 
   const result = await validateCompletedScan(scan, () => ({
     name: "fake",
     version: "1",
-    async validate({ occurrenceId }: { occurrenceId: string }) {
+    async validate(finding: unknown) {
+      const occurrenceId = findingId(finding);
       const [reachable] = cases[ids.indexOf(occurrenceId)];
       return {
         disposition: "reportable" as const,

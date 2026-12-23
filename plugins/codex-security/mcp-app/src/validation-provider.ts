@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
@@ -126,29 +127,33 @@ export async function bindValidationProviderConfiguration(
   await replaceArtifactText(path, JSON.stringify(configuration));
 }
 
-interface SavedValidation {
-  schemaVersion?: number;
-  attemptId?: string;
-  configuration: ValidationProviderConfiguration;
-  repositoryPath: string;
-  records: { items: JsonObject[] };
-  result: JsonObject & { report: string };
-  retry?: unknown[] | null;
-  polls?: JsonObject;
-}
+// Older entries may omit fields. The SDK owns the opaque retry and poll shapes.
+const savedValidation = z.object({
+  schemaVersion: z.number().optional(),
+  attemptId: z.string().optional(),
+  configuration: z.unknown(),
+  repositoryPath: z.string(),
+  records: z.object({ items: z.array(z.unknown()) }),
+  result: z.looseObject({ report: z.string() }),
+  retry: z.array(z.unknown()).nullish(),
+  polls: z.unknown().optional(),
+});
+type SavedValidation = z.input<typeof savedValidation>;
 
 async function readSavedValidation(
   path: string,
   configuration: ValidationProviderConfiguration,
   repositoryPath: string,
 ): Promise<SavedValidation | undefined> {
-  let saved: SavedValidation;
+  let saved: unknown;
   try {
     saved = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
   }
+  if (!savedValidation.validate(saved))
+    throw new Error("Invalid saved validation result.");
   if (
     JSON.stringify(saved.configuration) !== JSON.stringify(configuration) ||
     saved.repositoryPath !== repositoryPath
@@ -300,7 +305,7 @@ async function completedScanValidation(
             records,
             retry,
             polls,
-          } = await assessPluginFindings(
+          } = (await assessPluginFindings(
             configuration,
             findings,
             {
@@ -310,12 +315,17 @@ async function completedScanValidation(
               resolveHostPaths: protectedHostPathResolver,
             },
             resolveProvider,
-            saved?.retry,
+            saved?.retry ?? undefined,
             saved?.result.status === "outdated"
               ? saved.records.items
               : undefined,
             saved?.polls,
-          );
+          )) satisfies {
+            providerName: string;
+            status: "complete" | "incomplete";
+            summary: string;
+            records: { items: readonly { itemId: string }[] };
+          };
           const result = {
             status,
             provider: providerName,
