@@ -75,6 +75,7 @@ export interface DeepScanWorkerRunnerOptions {
   signal: AbortSignal;
   /** Stops the whole scan, independently of the discovery deadline. */
   scanSignal: AbortSignal;
+  refusalSignal: AbortSignal;
   onNonRetryableError: (error: Error) => void;
 }
 
@@ -375,6 +376,7 @@ export class DeepScanWorkerRunner {
           workingDirectory: artifactDir,
           subagents: run.config.subagents,
           signal,
+          refusalSignal: this.options.refusalSignal,
           onNonRetryableError,
           resumeThreadId: resumableThreadId,
           continuationPrompt:

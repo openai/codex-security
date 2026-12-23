@@ -2945,26 +2945,30 @@ async function testWorkerTerminalEvents() {
       await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(stream));
       onNonRetryableError.mock.resetCalls();
       const abort = new AbortController();
-      const proto = childProcess.ChildProcess.prototype;
-      const kill = proto.kill;
+      const stat = fs.stat;
       function onThreadStarted() {
         if (turn !== cyber) return;
-        // Stop for quota during app-server cleanup, after thread/turns/list
-        // confirmed the worker's otherwise unrecognizable policy refusal.
-        proto.kill = function (signal) {
-          if (this.spawnargs.includes("app-server")) abort.abort(sibling);
-          return kill.call(this, signal);
-        };
+        // Stop for quota during executable verification after turn.failed.
+        // Only thread/turns/list identifies this native refusal.
+        fs.stat = ((...args: Parameters<typeof stat>) => {
+          abort.abort(sibling);
+          return stat(...args);
+        }) as typeof stat;
       }
       const signal = abort.signal;
-      const hooks = { signal, onThreadStarted, onNonRetryableError };
+      const hooks = {
+        signal,
+        refusalSignal: turn === cyber ? new AbortController().signal : signal,
+        onThreadStarted,
+        onNonRetryableError,
+      };
       try {
         const attempt = runWorker(prompt, output, { ...hooks, resumeThreadId });
         const name = permanent ? "DeepScanNonRetryableError" : "Error";
         await assert.rejects(attempt, { name, message });
         if (turn === cyber) assert.equal(signal.reason, sibling);
       } finally {
-        proto.kill = kill;
+        fs.stat = stat;
       }
       if (message === allowance)
         sibling = onNonRetryableError.mock.calls[0]!.arguments[0];

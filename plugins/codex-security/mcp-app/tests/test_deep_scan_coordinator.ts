@@ -1548,6 +1548,25 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 const usageLimit = "You’ve hit your usage limit. Try again later.";
 const policy = "The input was rejected by the content policy.";
 
+test("canceling after a quota stop aborts pending refusal checks", async () => {
+  const { fixture, store } = await coordinatorFixture({ workers: 1 });
+  const lookup = Promise.withResolvers<AbortSignal>();
+  const coordinator = startCoordinator(fixture, store, {
+    async run(request) {
+      const quota = codexWorkerTurnError(usageLimit);
+      request.onNonRetryableError?.(quota);
+      lookup.resolve(request.refusalSignal!);
+      await once(request.refusalSignal!, "abort");
+      throw quota;
+    },
+  });
+  const signal = await lookup.promise;
+  assert.equal(signal.aborted, false);
+  coordinator.cancel("stop");
+  assert.equal(signal.reason, "stop");
+  assert.equal((await coordinator.settled()).status, "canceled");
+});
+
 for (const source of [
   "callback",
   "exception",

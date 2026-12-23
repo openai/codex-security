@@ -634,12 +634,13 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               const { message } = event.error;
               let error = codexWorkerTurnError(message);
               if (!(error instanceof DeepScanNonRetryableError) && thread.id) {
-                await verifyBoundCodexExecutable(executable, controller.signal);
-                const refused = await workerTurnWasRefused(launch, thread.id, {
-                  turnId,
-                  startedAt,
-                  message,
-                }).catch(() => false);
+                const signal = discovery?.refusalSignal ?? controller.signal;
+                await verifyBoundCodexExecutable(executable, signal);
+                const refused = await workerTurnWasRefused(
+                  { ...launch, signal },
+                  thread.id,
+                  { turnId, startedAt, message },
+                ).catch(() => false);
                 // A confirmed refusal can arrive during a sibling's quota stop.
                 if (
                   !refused ||

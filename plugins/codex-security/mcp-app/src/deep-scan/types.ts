@@ -63,6 +63,7 @@ export interface CodexWorkerRequest extends WorkerTelemetryOptions {
   workingDirectory: string;
   subagents: number;
   signal: AbortSignal;
+  refusalSignal?: AbortSignal;
   resumeThreadId?: string;
   continuationPrompt?: string;
   artifactContext?: CodexWorkerArtifactContext;

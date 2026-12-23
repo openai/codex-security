@@ -151,6 +151,14 @@ export class DeepScanCoordinator {
       }
     };
     this.artifacts = createDeepScanArtifacts(this.state.scanDir);
+    // A plugin quota pause waits for native refusal checks on failed turns.
+    // Explicit cancellation and the discovery deadline still bound those checks.
+    const refusalStop = new AbortController();
+    this.abortController.signal.addEventListener("abort", () => {
+      const { reason } = this.abortController.signal;
+      if (!shouldPauseForUsageLimit(this.state, reason))
+        refusalStop.abort(reason);
+    });
     this.discoveryWorkers = new DeepScanWorkerRunner({
       run: this.state,
       store: options.store,
@@ -164,6 +172,11 @@ export class DeepScanCoordinator {
       onNonRetryableError: (error) => this.abortController.abort(error),
       signal: this.discoverySignal,
       scanSignal: this.abortController.signal,
+      refusalSignal: AbortSignal.any([
+        refusalStop.signal,
+        this.discoveryDeadline.signal,
+        this.observationAbortController.signal,
+      ]),
     });
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
