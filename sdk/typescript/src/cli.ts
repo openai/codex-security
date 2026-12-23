@@ -783,7 +783,7 @@ const MULTI_PASS_OPTIONS = commandOptions({
     .optional()
     .meta({ default: 7 })
     .describe(
-      "Minimum final score for a multi-pass patch (0–10). The strict default is 7/10. Lower it for custom workflows or use 0 to accept any reviewed score.",
+      "Minimum score to apply a multi-pass patch (0–10). The strict default is 7/10. Use 0 to accept any reviewed score.",
     ),
   maxRounds: positiveInteger
     .optional()

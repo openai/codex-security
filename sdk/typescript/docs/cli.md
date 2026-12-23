@@ -3966,15 +3966,14 @@ These flags customize `--mode multi-pass` (serial by default).
 - `--candidates N` selects parallel routing with N initial solvers, even for `1`.
 - `--allow-no-patch` enables judge-confirmed existing fixes. Requires
   `--candidates` and defaults off.
-- `--min-score N` sets the minimum final score for application and publication
-  (0–10). The **strict default is 7/10**. For custom workflows, lower it with
-  `--min-score 6` or use `--min-score 0` to accept any reviewed score.
-  This leaves scoring, refinement and early stopping unchanged.
+- `--min-score N` sets the minimum final score to apply or publish a patch
+  (0–10, including decimals). The **strict default is 7/10**. For custom
+  workflows, use `--min-score 6` to accept 6/10 or higher, or `--min-score 0`
+  to accept any reviewed score. Review rounds and early stopping stay the same.
 - `--max-rounds N` limits rounds per finding (default `3`).
 
 `--candidates` and `--max-rounds` take positive integers. Larger values
-increase model usage. The minimum score can be fractional, such as 6.5.
-Validation and sandbox flags require standard mode.
+increase model usage. Validation and sandbox flags require standard mode.
 
 For one multi-pass finding without `--create-pr`, start with a clean checkout
 and leave it unchanged during the run. The CLI pins `HEAD` and skips

@@ -16,4 +16,4 @@ Rate every submitted patch: apply the exact 6/10 rule above where it holds, and 
 
 Use selection_rule in the execution context to decide whether a score qualifies for this round. Select the highest-scoring qualifying patch and break ties by lowest hex ID. When no patch qualifies, return JSON null for selected_patch_id. Preserve ratings and feedback for every unselected patch.
 
-Even if no patch qualifies, the highest-scoring patch can be delivered. In each patch's feedback, briefly explain the score, remaining trade-offs and any needed checks or revisions for the maintainer reviewing the diff. Keep comparisons to other patches in justification.
+The maintainer may receive a patch that scored below 7/10. In feedback, briefly explain why each patch received its score and what still needs fixing or testing. Keep comparisons between patches in justification.

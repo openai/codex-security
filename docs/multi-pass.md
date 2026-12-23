@@ -1,10 +1,10 @@
 # Multi-pass patching
 
 Run these commands from the root of a clean Git checkout. The CLI enforces
-a **strict default minimum of 7/10**. If the best reviewed patch scores
-lower, the CLI reports the score and feedback without applying or publishing
-it. For custom workflows, lower the minimum with `--min-score 6` or use
-`--min-score 0` to accept the best reviewed patch at any score.
+a **strict 7/10 minimum** by default. If the best patch scores 6/10, the CLI
+reports the score and the judge's feedback without applying or publishing
+the patch. If your workflow allows 6/10, rerun with `--min-score 6` to
+reuse the saved review.
 
 ```bash
 cs patch finding.md --mode multi-pass
@@ -27,9 +27,10 @@ nested submodules. Extra files, even ignored ones, can affect the review.
 Keep them outside the submodule or omit `--create-pr` for a local patch.
 
 Three read-only reviewers check completeness, behavior and maintainability.
-The judge selects a patch within a round at **7/10** or higher. A score of
-**9/10** or higher ends the search early. The default limit is three rounds.
-`--min-score` only affects the final decision after any reassessment.
+The judge selects a patch for the round if it scores at least **7/10**.
+A score of **9/10** or higher ends the search early. The default limit is
+three rounds. The CLI checks `--min-score` only after the last review.
+Use `--min-score 0` to accept the best reviewed patch at any score.
 
 - **Serial** (default) refines one patch even after rejection. After multiple
   rounds the judge reassesses earlier patches.
@@ -62,10 +63,11 @@ materials the coordinator provides for that role. Reviewers get one patch
 each. The judge compares all candidates and reviews. Later solvers get
 completed round results without agent transcripts.
 
-The skill uses the same 7/10 minimum. To lower it, ask “Return the best
-patch if it scores at least 6/10.” You get the reviewed diff, PR description,
-score and remaining risks. The skill leaves your checkout unchanged and has
-no automatic checkpoint or resume.
+The skill also requires 7/10 by default. To lower the minimum, ask “Return
+the best patch if it scores at least 6/10.” If the patch qualifies, you get
+the diff, PR description, score and remaining risks. Otherwise, you get the
+score and the judge's feedback. The skill leaves your checkout unchanged
+and has no automatic checkpoint or resume.
 
 ## Review and resume
 
