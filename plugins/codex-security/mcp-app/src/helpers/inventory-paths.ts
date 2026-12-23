@@ -120,6 +120,9 @@ export function gitPathResolver(
     for (const [index, part] of parts.entries()) {
       let entries = cache.get(parent);
       if (!entries) {
+        // A distinct case variant can be outside the selected scope.
+        // Reject it before trying to read an unrelated directory.
+        if (index && selected && !selected(parts.slice(0, index))) return [];
         const children = readdirSync(fsPath(parent), {
           encoding: "buffer",
           withFileTypes: true,

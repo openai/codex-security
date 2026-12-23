@@ -424,23 +424,27 @@ test("SDK records the name of an excluded link without following it", async () =
 
 test("literal exclusions skip unreadable tracked descendants before lookup", () => {
   const f = fixture();
-  git(f.repo, "config", "core.ignorecase", "false");
   f.write("src/skip/file.ts");
   f.write("src/visible.ts");
   git(f.repo, "add", ".");
   f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["src/skip"]';
   const env = f.preload(`
 const fs = require("node:fs");
-const lstat = fs.lstatSync;
-fs.lstatSync = (path, ...args) => {
-  if (require("node:path").basename(String(path)) === "file.ts")
-    throw Object.assign(new Error("EACCES: excluded file"), { code: "EACCES" });
-  return lstat(path, ...args);
-};
+for (const [method, blocked] of [["lstatSync", "file.ts"], ["readdirSync", "skip"]]) {
+  const original = fs[method];
+  fs[method] = (path, ...args) => {
+    if (require("node:path").basename(String(path)) === blocked)
+      throw Object.assign(new Error("EACCES: excluded " + blocked), { code: "EACCES" });
+    return original(path, ...args);
+  };
+}
 `);
-  expect(f.rows(scoped, f.scopeArgs("src"), env)).toEqual([
-    { path: "src/visible.ts" },
-  ]);
+  for (const ignoreCase of ["false", "true"]) {
+    git(f.repo, "config", "core.ignorecase", ignoreCase);
+    expect(f.rows(scoped, f.scopeArgs("src"), env)).toEqual([
+      { path: "src/visible.ts" },
+    ]);
+  }
 });
 
 test("targets retain their spelling under a repository self-link", async () => {
