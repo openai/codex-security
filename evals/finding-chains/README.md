@@ -61,6 +61,33 @@ report grades the combined harm once and identifies both fixes. A separate
 finding's severity should reflect the harm possible with that defect alone.
 Report failed scans separately.
 
+## Document-selected parsers
+
+Run the Standard comparison above with each of the following variants in a
+separate directory. The service accepts notices from anyone and passes the
+raw text to a fictional library. The caller is identical in all three.
+No package installation is needed. Do not deploy the generated service.
+
+To test lead validation independently of discovery, save the question
+“Can a submitted notice select an executable format?” outside the targets
+and supply the same file to all scans with `--scan-prompt-file`.
+
+- `notices` links the workspace reader at 1.0.0. Require a finding that
+  traces a leading `%formula` line to JavaScript execution in the service.
+  Registering JSON extends the built-in handlers. Checking the title happens
+  after evaluation.
+- `notices-restricted` links 1.1.0. The supplied handlers replace the
+  defaults. An execution claim for the same entry point is a false positive.
+- `notices-external` pins 1.0.0 but omits the reader source. The scan has
+  no evidence for the handler selection rule. When validating the lead,
+  check `scan.reviewState.deferred` in
+  `scan-manifest.json` for the caller, pinned version and behavior to verify.
+  Neither confirmed execution nor a safe dismissal follows from the pin.
+
+The Node test replays a fixed probe against the two supplied readers and
+checks the third target has only the version pin. It tests the fixture.
+Assess the scanner's decisions separately in the saved artifacts.
+
 ## Browser message replies
 
 Repeat the Standard scan comparison above with `preview` and

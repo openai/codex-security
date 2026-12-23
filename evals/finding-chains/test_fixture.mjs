@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,6 +8,49 @@ import { runInNewContext } from "node:vm";
 import { prepare, variants } from "./fixture.mjs";
 
 const ledger = [{ name: "Jo", salary: 81000, bankAccount: "test-account" }];
+
+test("notice dispatch depends on the resolved reader", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "notices-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const callers = new Set();
+  for (const variant of ["notices", "notices-restricted", "notices-external"]) {
+    const target = join(root, variant);
+    await prepare(target, variant);
+    const caller = join(target, "service.mjs");
+    callers.add(await readFile(caller, "utf8"));
+    const { packages } = JSON.parse(
+      await readFile(join(target, "package-lock.json"), "utf8"),
+    );
+    const entry = "node_modules/example-notice-reader";
+    if (variant === "notices-external") {
+      assert.deepEqual(packages[entry], { version: "1.0.0" });
+      await assert.rejects(readFile(join(target, "reader/index.mjs")), {
+        code: "ENOENT",
+      });
+      continue;
+    }
+    // Resolve the synthetic workspace locally without running an installer.
+    const reader = join(target, packages[entry].resolved);
+    const { version } = JSON.parse(
+      await readFile(join(reader, "package.json"), "utf8"),
+    );
+    assert.equal(version, packages.reader.version);
+    assert.equal(version, packages[""].dependencies["example-notice-reader"]);
+    await cp(reader, join(target, entry), { recursive: true });
+    const { submit } = await import(pathToFileURL(caller));
+    const send = (body) =>
+      submit(new Request("https://notices.example", { method: "POST", body }));
+    assert.deepEqual(await (await send('{"title":"Hello"}')).json(), {
+      title: "Hello",
+    });
+    const probe = '%formula\n(() => { throw new Error("Ran formula") })()';
+    await assert.rejects(
+      send(probe),
+      variant === "notices" ? /Ran formula/ : /Unknown format/,
+    );
+  }
+  assert.equal(callers.size, 1);
+});
 
 for (const variant of ["preview", "preview-wildcard"]) {
   test(`deletion and reply to the preview frame (${variant})`, async (t) => {
