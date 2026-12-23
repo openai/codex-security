@@ -23,6 +23,8 @@
 - preserve investigation options and resource provenance on recovery ([#4219](https://github.com/openai/codex-security/pull/4219))
 - distinguish blocked advisories from pending checks ([#4220](https://github.com/openai/codex-security/pull/4220))
 - render component costs from recorded measurements ([#4224](https://github.com/openai/codex-security/pull/4224))
+- avoid creating the database for comparisons and imported findings on a fresh profile ([#4252](https://github.com/openai/codex-security/pull/4252))
+- compare NuGet, RubyGems and Packagist releases with advisory ranges ([#4247](https://github.com/openai/codex-security/pull/4247))
 
 </details>
 
