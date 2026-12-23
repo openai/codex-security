@@ -357,3 +357,29 @@ test("completion accepts trusted local files and refuses redirected directories"
   assert.ok(!scanLocalRegularFile(alias, artifact, true));
   assert.ok(!scanLocalRegularFile(dir, "../scan/findings.json", true));
 });
+
+test("Git in the checkout that holds the working directory can inspect another repository", (t) => {
+  const { repository } = checkout(t);
+  const git = process.env.CODEX_SECURITY_GIT!;
+  // Homebrew's /opt/homebrew is a Git checkout that holds Git and npm's
+  // global packages, where the Deep Scan engine starts.
+  const prefix = resolve(repository, "../homebrew");
+  const plugin = join(prefix, "lib", "node_modules", "plugin");
+  mkdirSync(join(prefix, ".git"), { recursive: true });
+  mkdirSync(plugin, { recursive: true });
+  const bin = resolve(git, "..");
+  const link = process.platform === "win32" ? "junction" : "dir";
+  symlinkSync(bin, join(prefix, "bin"), link);
+  process.env.CODEX_SECURITY_GIT = join(
+    prefix,
+    "bin",
+    git.slice(bin.length + 1),
+  );
+  const cwd = process.cwd();
+  process.chdir(plugin);
+  try {
+    assert.equal(setupTools(repository).git, git);
+  } finally {
+    process.chdir(cwd);
+  }
+});

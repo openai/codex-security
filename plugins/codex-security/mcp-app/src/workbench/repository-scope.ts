@@ -113,12 +113,16 @@ function historyTools(
       if (target.root === null) savedRoots.add(target.path);
     }
   }
-  const paths = new Set([process.cwd(), requested]);
+  const paths = new Set([requested]);
   const roots = new Set(savedRoots);
   // Explicit Git may still be used when historical boundaries are missing.
   // Never trust a tool inside a known checkout, even on a cached lookup
   // originally prepared for a different target.
   if (configured === undefined) {
+    // Only a PATH search also excludes the working directory's checkout. The
+    // Deep Scan engine runs from the plugin, and Homebrew installs both the
+    // plugin and Git inside its /opt/homebrew checkout.
+    paths.add(process.cwd());
     for (const root of savedRoots) paths.add(root);
     for (const target of targets) paths.add(target.path);
   } else {
