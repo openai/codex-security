@@ -510,7 +510,7 @@ The CLI pins a Git commit and creates one investigation scope per package in the
 
 For npm, the investigator can follow the requesting project’s installed path in a v2 or v3 lockfile. For Python, it can cite a literal, unconditional version pin in a requirements file. Both are build inputs. A deployment needs a separate observation that connects the running package to its source revision. Imports and OpenGrep call locations identify candidates for review.
 
-The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. A `null` result is inconclusive. These tools compare supplied versions. The investigation must establish which version ran.
+The investigator and reviewer can use `compare-versions` to order two versions, `version-in-range` to test a range, and `is-version-affected` to check a version against the frozen advisory. The last one knows the release order of npm, PyPI, Maven, Go, crates.io, NuGet, RubyGems and Packagist. A `null` result is inconclusive. These tools compare supplied versions. The investigation must establish which version ran.
 
 With `--analyzer-input stacks=PATH`, the stack analyzer also assesses captured calls against the advisory. A matching frame name identifies a lead. Ruling out an affected version requires evidence identifying the copy that supplied the frame. The host exports a draft for independent review. The investigator can correct an assessment in the same state before the host finalizes it. Queries with no matching frames contribute to search coverage.
 

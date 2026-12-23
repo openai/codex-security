@@ -343,20 +343,24 @@ function sectionBody(section: model.Section, heading: string) {
         "Evidence",
       ),
     );
+  const { incomplete } = section;
   const blocked =
-    section.blocked &&
-    (section.pending ? "**Not started**" : "**Investigation blocked**") +
-      " — " +
-      prose(section.blocked.reason);
+    incomplete &&
+    blocks(
+      `**${incomplete.heading}** — ${prose(incomplete.reason)}`,
+      ...section.analyses
+        .flatMap(model.blockMetadata)
+        .map(([label, value]) => `${label}: ${prose(value)}`),
+    );
   if (
-    section.pending ||
-    (section.blocked &&
-      !section.prepared?.findings.length &&
-      !section.observations.length &&
-      !section.analyses.some((a) => a.coverage))
+    incomplete &&
+    (incomplete.status === "pending" ||
+      (!section.prepared.findings.length &&
+        !section.observations.length &&
+        !section.analyses.some((a) => a.coverage)))
   )
     return blocked;
-  const { findings, dismissed } = section.prepared!;
+  const { findings, dismissed } = section.prepared;
   const { observations, analyses } = section;
   const { reviewed, unresolved, outcomes } = model.counts(findings);
   const { observed, limits: notes } = model.captureCounts(observations);
@@ -507,7 +511,7 @@ export function summarizeDependencyReport(report: model.Report): string {
     );
   for (const section of report.sections) {
     if (section.title !== report.title) lines.push("", section.title);
-    if (section.pending) {
+    if (section.incomplete?.status === "pending") {
       lines.push(
         "Not investigated · Investigation stopped before this vulnerability.",
       );
@@ -520,9 +524,9 @@ export function summarizeDependencyReport(report: model.Report): string {
         join(["  Evidence source", source, completeness + stage, ...details]),
       );
     }
-    if (section.blocked) {
-      lines.push("Investigation blocked · " + section.blocked.reason);
-      if (!section.prepared?.findings.length) {
+    if (section.incomplete) {
+      lines.push("Investigation blocked · " + section.incomplete.reason);
+      if (!section.prepared.findings.length) {
         appendSummaryGaps(lines, section.analyses);
         continue;
       }
@@ -541,7 +545,7 @@ export function summarizeDependencyReport(report: model.Report): string {
       );
       continue;
     }
-    const findings = section.prepared!.findings;
+    const findings = section.prepared.findings;
     const { reviewed, unresolved, outcomes } = model.counts(findings);
     lines.push(join([reviewed, ...outcomes, unresolved]));
     if (section.observations.length) {

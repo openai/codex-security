@@ -5,7 +5,11 @@ import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { checkoutFailure, savedVolume } from "./scan-target";
-import { openScanReadRoot, requireScanParents } from "../scan-read-root";
+import {
+  type FileVersions,
+  openScanReadRoot,
+  requireScanParents,
+} from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
@@ -245,7 +249,7 @@ export async function requireMatchingPatchDigest(
   scanId: string,
   relative: string | null,
   digest: string | null,
-  retainBytes = false,
+  versions?: FileVersions,
 ) {
   if (relative === null || digest === null)
     throw new Error(
@@ -266,15 +270,20 @@ export async function requireMatchingPatchDigest(
     if (uid !== undefined) requireScanParents(directory, uid);
     try {
       const path = portableRelativePath(relative, "Patch path");
-      if (retainBytes) {
+      if (versions) {
         const file = reader.openFile(path);
         if (!file) throw new Error("The reviewed patch file was not found.");
-        bytes = await file.readAndClose();
+        try {
+          versions.set(path, file.stat());
+          bytes = await file.readBytes();
+        } finally {
+          file.close();
+        }
         actual = hash("sha256", bytes, "buffer");
       } else actual = (await fileHash(reader, path)).digest;
       reader.verify();
     } catch (cause) {
-      if (retainBytes) throw cause;
+      if (versions) throw cause;
       throw new Error(patchError);
     }
   } finally {

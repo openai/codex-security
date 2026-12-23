@@ -1129,7 +1129,7 @@ describe("scan and patch workflow", () => {
         onRepositoryCommand: (command, args, cwd, options) => {
           if (command === "git")
             return runGitRepositoryCommand(command, args, cwd, options);
-          if (args[1] === "list") return "";
+          if (args[1] === "list") return "[]";
           pullRequestArguments = args;
           return url;
         },
@@ -1617,7 +1617,7 @@ describe("scan and patch workflow", () => {
               );
             }
             githubCommands.push([...args]);
-            if (args[1] === "list") return "";
+            if (args[1] === "list") return "[]";
             pullRequestArguments = args;
             return url;
           },
@@ -1926,7 +1926,7 @@ describe("scan and patch workflow", () => {
               if (cmd === "gh")
                 return args[1] === "create"
                   ? "https://github.example.test/example/repository/pull/1"
-                  : "";
+                  : "[]";
               return runGitRepositoryCommand(cmd, args, cwd, options);
             },
           },
@@ -2236,6 +2236,7 @@ describe("scan and patch workflow", () => {
         else if (args[1] === "list") {
           lookups++;
           f.git("remote", "set-url", "--push", "origin", other);
+          return "[]";
         }
         return "";
       },
@@ -2710,7 +2711,7 @@ describe("scan and patch workflow", () => {
             return runGitRepositoryCommand(command, args, cwd, options);
           expect(command).toBe("gh");
           published ||= args[1] === "create";
-          return published ? url : "";
+          return published ? url : "[]";
         },
       },
       {

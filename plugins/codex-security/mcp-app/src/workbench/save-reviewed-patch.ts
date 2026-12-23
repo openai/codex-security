@@ -28,9 +28,11 @@ const directoryFlags =
 const manifest = "scan-manifest.json";
 const manifestChanged = "The sealed scan manifest changed after completion.";
 
-function same(a: BigIntStats, b: BigIntStats) {
-  return a.dev === b.dev && a.ino === b.ino;
+function same(a: BigIntStats, b?: BigIntStats) {
+  return a.dev === b?.dev && a.ino === b.ino;
 }
+const unchanged = (path: string, info: BigIntStats) =>
+  same(info, lstatSync(path, { bigint: true, throwIfNoEntry: false }));
 function privateDirectory(info: BigIntStats) {
   if (
     !info.isDirectory() ||
@@ -95,10 +97,15 @@ export async function prepareReviewedPatch(
   const fds: number[] = [];
   const folders = new Map<string, BigIntStats>();
   let reader: Reader | undefined;
-  let staging: string | undefined;
+  let staging: { path: string; info: BigIntStats } | undefined;
+  function intact() {
+    for (const [path, info] of folders)
+      if (!unchanged(path, info)) return false;
+    return !staging || unchanged(staging.path, staging.info);
+  }
   function close() {
     try {
-      if (staging) unlinkSync(staging);
+      if (staging && intact()) unlinkSync(staging.path);
     } finally {
       for (const fd of fds) closeSync(fd);
       reader?.close();
@@ -154,8 +161,8 @@ export async function prepareReviewedPatch(
     if (!existing && !lstatSync(destination, { throwIfNoEntry: false })) {
       const temp = join(parent, randomUUID() + ".tmp");
       const fd = openSync(temp, "wx", 0o600);
-      staging = temp;
       try {
+        staging = { path: temp, info: fstatSync(fd, { bigint: true }) };
         writeFileSync(fd, bytes);
         fsyncSync(fd);
       } finally {
@@ -166,9 +173,7 @@ export async function prepareReviewedPatch(
       const current = patchBinding(database, scanId);
       if (current.directory !== directory || current.digest !== digest)
         throw new Error(manifestChanged);
-      for (const [child, info] of folders)
-        if (!same(info, lstatSync(child, { bigint: true })))
-          throw new Error("Patch directory changed.");
+      if (!intact()) throw new Error("Patch directory changed.");
       verifyName(root, manifest, seal, manifestChanged);
     };
     return {
@@ -179,12 +184,12 @@ export async function prepareReviewedPatch(
           if (staging) {
             // A concurrent winner may already have published exactly these bytes.
             try {
-              linkSync(staging, destination);
+              linkSync(staging.path, destination);
             } catch (error) {
               if ((error as NodeJS.ErrnoException).code !== "EEXIST")
                 throw error;
             }
-            unlinkSync(staging);
+            unlinkSync(staging.path);
             staging = undefined;
           }
           const saved = root.openFile(path);

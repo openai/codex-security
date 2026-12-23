@@ -293,12 +293,14 @@ export function formatUsd(value: number): string {
   }).format(value);
 }
 
+/** Start from undefined. Null means the total passed the safe integer range. */
 export function addTokenUsage(
-  previous: ScanTokenUsage | null,
+  previous: ScanTokenUsage | null | undefined,
   next: ScanTokenUsage,
-): ScanTokenUsage {
-  if (previous === null) return next;
-  return {
+): ScanTokenUsage | null {
+  if (previous === undefined) return next;
+  if (previous === null) return null;
+  return tokenUsage({
     input_tokens: previous.input_tokens + next.input_tokens,
     cached_input_tokens:
       previous.cached_input_tokens + next.cached_input_tokens,
@@ -311,6 +313,5 @@ export function addTokenUsage(
     output_tokens: previous.output_tokens + next.output_tokens,
     reasoning_output_tokens:
       previous.reasoning_output_tokens + next.reasoning_output_tokens,
-    total_tokens: previous.total_tokens + next.total_tokens,
-  };
+  });
 }

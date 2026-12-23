@@ -8,7 +8,7 @@ import { decodedRows } from "./sqlite-rows";
 import { repositoryScopeReader } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseDecoder, readHistory, requireSqliteText } from "./database";
-import { caseFold, folderName, stripScanText } from "./scan-text";
+import { caseFold, folded, folderName, stripScanText } from "./scan-text";
 import {
   registerScanTime,
   scanSummary,
@@ -95,12 +95,12 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
     filters.push("scans.status = ? AND scans.canceled_at IS NULL");
     values.push(request.status);
   }
-  const query = caseFold(stripScanText(request.query ?? ""));
+  const query = folded(stripScanText(request.query ?? ""));
   if (query) {
     database.function("scan_matches", { deterministic: true }, (value) =>
       Number(
         value !== null &&
-          caseFold(decoder.decode(value as Uint8Array)).includes(query),
+          folded(decoder.decode(value as Uint8Array)).includes(query),
       ),
     );
     const matches = [

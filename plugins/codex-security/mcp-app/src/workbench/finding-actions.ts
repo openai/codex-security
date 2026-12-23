@@ -238,6 +238,7 @@ export async function findingAction(
         "actionToken" in request
           ? { ...context, actionToken: request.actionToken }
           : context;
+      worker?.verifyPatch();
       database.exec("COMMIT");
       active = false;
       return result;

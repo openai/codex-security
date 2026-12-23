@@ -387,7 +387,6 @@ jobs:
           if [ -n "$WINDOWS_TEST_ROOT" ]; then
             export TEMP="$WINDOWS_TEST_ROOT" TMP="$WINDOWS_TEST_ROOT" TMPDIR="$WINDOWS_TEST_ROOT"
           fi
-          node --experimental-strip-types --test --test-name-pattern="^failed remediation retries" plugins/codex-security/mcp-app/tests/test_remediation_publication.ts
           mkdir -p reports
           node --experimental-strip-types --test \
             --test-reporter=./.github/scripts/require_native_report.mjs --test-reporter-destination=stdout \

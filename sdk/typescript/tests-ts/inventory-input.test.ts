@@ -16,11 +16,12 @@ import {
 } from "node:fs";
 import { delimiter, dirname, join, parse, relative, sep } from "node:path";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { nodeCommand } from "./support/shell.js";
+import { gitText, nodeCommand } from "./support/shell.js";
 import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
+import { normalizeExcludedPaths, normalizeTarget } from "../src/targets.js";
 
 const inventory = "generate-in-scope-files";
 const scoped = "make-repo-scope-input";
@@ -217,9 +218,11 @@ test.each([
   },
 );
 
-test("folder exclusions follow case aliases only when they select the same directory", () => {
+test("folder exclusions follow case aliases only when they select the same directory", async () => {
   const f = fixture();
-  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["alias/skip"]';
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = JSON.stringify(
+    normalizeExcludedPaths(["alias/skip"]),
+  );
   f.write("src/skip/file");
   f.write("src/skip-other/file");
   f.write(".gitignore", "tracked\n");
@@ -233,6 +236,49 @@ test("folder exclusions follow case aliases only when they select the same direc
   }
   expect(f.files("ALIAS")).toEqual(["ALIAS/skip-other/file"]);
   expect(f.files(alternate)).toEqual(["src/skip-other/file"]);
+  const target = await normalizeTarget(f.repo, ["ALIAS"]);
+  expect(f.paths(...target.paths)).toEqual(["src/skip-other/file"]);
+});
+
+test("a denied exclusion lookup preserves the previous inventory", () => {
+  const f = fixture();
+  f.write("skip/a");
+  f.write("skip/b");
+  const alternate = join(f.repo, "SKIP");
+  if (!existsSync(alternate))
+    symlinkSync(join(f.repo, "skip"), alternate, "junction");
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["SKIP"]';
+  writeFileSync(f.out, "previous\n");
+  const env = f.preload(`
+const fs = require("node:fs");
+const stat = fs.statSync;
+fs.statSync = (path, ...args) => {
+  if (require("node:path").basename(String(path)) === "SKIP")
+    throw Object.assign(new Error("EACCES: exclusion lookup denied"), { code: "EACCES" });
+  return stat(path, ...args);
+};
+`);
+  const result = f.run(inventory, ["--scope", "."], env);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain("EACCES");
+  expect(f.read()).toBe("previous\n");
+});
+
+test("revision exclusions treat only forward slashes as Git path separators", () => {
+  const f = fixture();
+  git(f.repo, "commit", "--allow-empty", "-qm", "Empty head");
+  // Deleted paths can have names that Windows cannot check out.
+  const blob = git(f.repo, "hash-object", "-w", "--stdin");
+  const base = gitText(["mktree", "-z"], {
+    cwd: f.repo,
+    input: ["C:notes.txt", "skip\\literal.md"]
+      .map((name) => `100644 blob ${blob}\t${name}\0`)
+      .join(""),
+  }).trim();
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["."]';
+  f.diff(base, "revisions", {});
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] = '["skip"]';
+  f.diff(base, "revisions", { "C:notes.txt": "", "skip\\literal.md": "" });
 });
 
 test("selected revisions provide the inventory and previews on Git without NUL batch input", () => {

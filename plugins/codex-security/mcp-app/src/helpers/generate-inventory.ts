@@ -19,6 +19,7 @@ import {
 } from "node:path";
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
+import { findingPathMatcher } from "../finding-scope";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { asciiJson, compareCodePoints } from "./json";
 import {
@@ -37,6 +38,7 @@ import {
   lstat,
   regular,
   rejectStreams,
+  sameExistingFile,
   sameFile,
   stat,
   walk,
@@ -75,21 +77,20 @@ export interface InventoryOptions {
   excludePaths?: readonly string[];
 }
 
-function exclusionMatcher(exclusions: readonly string[], repo?: string) {
+function exclusionMatcher(repo: string, exclusions: readonly string[]) {
   if (!exclusions.length) return;
   const matches = new Map(exclusions.map((scope) => [scope, true]));
   const fold = (name: string) => name.normalize().toLowerCase().toUpperCase();
   const variants = Map.groupBy(exclusions, fold);
   return (path: string) => {
     for (const name of ancestors(path.replace(/^\.\/|\/$/gu, ""))) {
-      // Only the live checkout can confirm whether two spellings are aliases.
-      if (repo && !matches.has(name)) {
+      if (!matches.has(name)) {
         const scopes = variants.get(fold(name));
         if (!scopes) continue;
         const target = append(repo, name);
         matches.set(
           name,
-          scopes.some((scope) => sameFile(target, append(repo, scope))),
+          scopes.some((scope) => sameExistingFile(target, append(repo, scope))),
         );
       }
       if (matches.get(name)) return true;
@@ -285,7 +286,6 @@ export async function generateInventory(
   const diff =
     command === "make-diff-rank-input" ||
     (inventory && options.base !== undefined);
-  const excluded = exclusionMatcher(exclusions, diff ? undefined : repo);
   const scope = options.scope ?? ".";
   const resolveInventoryScope = () => {
     if (!scope || scope.includes("\0"))
@@ -302,6 +302,7 @@ export async function generateInventory(
     }
   };
   if (inventory && !diff) {
+    const excluded = exclusionMatcher(repo, exclusions);
     const absolute = resolveInventoryScope();
     const resolvedScope = inside(repo, absolute);
     const expanded = expandHome(scope, home);
@@ -316,7 +317,7 @@ export async function generateInventory(
       excluded &&
       alias !== absolute &&
       isWithin(repo, alias) &&
-      sameFile(alias, absolute)
+      sameExistingFile(alias, absolute)
     )
       roots.push(alias);
     if (isSourceMetadata(resolvedScope)) {
@@ -390,7 +391,14 @@ export async function generateInventory(
         throw error;
       },
     );
-    const selectedChanges = changes.filter(([path]) => !excluded?.(path));
+    // Git names are frozen slash-separated keys, even on Windows.
+    const included = findingPathMatcher({
+      includePaths: ["."],
+      excludePaths: exclusions,
+    });
+    const selectedChanges = included
+      ? changes.filter(([path]) => included(path))
+      : changes;
     const refs = selectedChanges.filter(
       ([, status]) => mode === "revisions" || status === "D",
     );
@@ -446,6 +454,21 @@ export async function generateInventory(
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));
+    // The SDK writes canonical targets to the scopes file. Project exclusions
+    // under an alias of a selected directory onto that same directory only.
+    const names = new Set(exclusions);
+    const targets = new Set(resolved);
+    for (const scope of exclusions) {
+      for (const prefix of ancestors(dirname(scope))) {
+        if (prefix === ".") break;
+        const dir = canonical(append(repo, prefix), false);
+        if (targets.has(dir)) {
+          names.add(inside(repo, append(dir, scope.slice(prefix.length + 1))));
+          break;
+        }
+      }
+    }
+    const excluded = exclusionMatcher(repo, [...names]);
     for (const selected of resolved) {
       for (const path of await scopeCandidates(repo, selected, excluded)) {
         let name: string;

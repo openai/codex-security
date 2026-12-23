@@ -6,12 +6,14 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { FileVersions } from "../scan-read-root";
 import { decodeGitPath, encodeGitPath } from "../helpers/inventory-git";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
@@ -133,12 +135,21 @@ function gitDirectory(git: string, source: string, nested = false) {
   return resolvedPathText(path);
 }
 
+export function applyNotRecorded(cause: unknown): never {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  throw new Error(
+    `Apply was not recorded. ${reason} The checkout may already contain the edit. Do not reapply it. Restore access to the original reviewed patch and retry recording the existing change.`,
+    { cause },
+  );
+}
+
 /** Prove that reversing exactly the reviewed bytes restores the recorded base.
  * Git only modifies a private copy, including for untracked files or dirty bases. */
 export async function appliedDigest(
   database: DatabaseSync,
   scanId: string,
   current: Attempt,
+  versions: FileVersions = new Map(),
 ) {
   const {
     base_revision: revision,
@@ -153,14 +164,8 @@ export async function appliedDigest(
     scanId,
     path,
     digest,
-    true,
-  ).catch((cause: unknown) => {
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    throw new Error(
-      `Apply was not recorded. ${reason} The checkout may already contain the edit. Do not reapply it. Restore access to the original reviewed patch and retry recording the existing change.`,
-      { cause },
-    );
-  });
+    versions,
+  ).catch(applyNotRecorded);
   if (!bytes) return;
   const snapshot = await prepareCheckoutSnapshot(
     database,
@@ -206,7 +211,7 @@ export async function appliedDigest(
     );
 
   const temporary = await mkdtemp(
-    join(resolvedPathText(tmpdir()), "codex-security-remediation-"),
+    join(await realpath(tmpdir()), "codex-security-remediation-"),
   );
   try {
     const replay = async (lf: boolean) => {
