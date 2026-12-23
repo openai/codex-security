@@ -8,6 +8,7 @@ import {
   array,
   exclusionReason,
   manifestPath,
+  optionalArray,
   parsePackageUrl,
   record,
   repositoryFilePath,
@@ -343,8 +344,8 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   };
 }
 
-// A custom parser may use the Grype provider name. Only credit grouped
-// records on replay if the native matches reproduce the claimed identity.
+// Custom parsers can use the Grype provider name. A native preview must
+// retain every occurrence ID, even when a finding has just one match.
 export function groupedGrypeMatches(input: ExternalFindings) {
   const { read, report, findings } = input;
   if (report?.["format"] !== grypeReportFormat) return 0;
@@ -354,14 +355,17 @@ export function groupedGrypeMatches(input: ExternalFindings) {
   let count = 0;
   for (const { source_finding_id, evidence } of findings) {
     const data = evidence.source_data;
-    const extra = data?.["additional_matches"];
-    if (data?.["format"] !== grypeReportFormat || !Array.isArray(extra))
-      continue;
+    if (data?.["format"] !== grypeReportFormat)
+      throw new CodexSecurityError("Missing retained Grype evidence.");
+    const extra = optionalArray(
+      data["additional_matches"],
+      "Grype additional matches",
+    );
     for (const native of [data["match"], ...extra]) {
       const row = parseMatch(native, source);
       if (row.id !== source_finding_id)
         throw new CodexSecurityError(
-          "Grouped Grype matches must identify the same finding.",
+          "Retained Grype matches must identify the same finding.",
         );
       validateExternalEvidence(row.evidence, "local");
     }

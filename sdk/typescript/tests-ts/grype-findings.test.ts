@@ -211,8 +211,22 @@ test("grouped matches keep their original row positions and exclude suppressed r
   // A custom parser cannot claim grouped rows using a format tag alone.
   await reject("Every source record", { report: undefined });
   delete data["format"];
-  await reject("Every source record");
+  await reject("Missing retained Grype");
   expect(() => normalizeGrypeFindings({ SchemaVersion: 2 })).toThrow(/matches/);
+});
+
+test("a native preview cannot reassign a single match to another finding", async () => {
+  await using fixture = await local();
+  const preview = normalizeGrypeFindings(report(first));
+  const data = preview.findings[0]!.evidence.source_data!;
+  const prepare = () => fixture.prepareNormalized(preview);
+  data["additional_matches"] = null;
+  await expect(prepare()).rejects.toThrow("Grype additional matches");
+  delete data["additional_matches"];
+  data["match"] = example.matches[1];
+  await expect(prepare()).rejects.toThrow("same finding");
+  delete data["match"];
+  await expect(prepare()).rejects.toThrow("Grype match");
 });
 
 function jar(location: object, virtualPath?: string, purl?: string) {
