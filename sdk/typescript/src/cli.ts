@@ -552,6 +552,7 @@ import {
   requireCleanSubmodules,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
+  inspectGitWorktree,
   gitMarkerRoot,
   gitOutput,
   normalizeRepository,
@@ -2089,11 +2090,11 @@ export async function patchGitBinding(repository: string) {
       "",
     );
   };
-  const root = await enclosingGitWorktreeRoot(repository, undefined, {
+  const worktree = await inspectGitWorktree(repository, undefined, {
     requireIfPresent: true,
     readGit: (_cwd, args) => readGit(args),
   });
-  if (!root) {
+  if (!worktree?.metadata) {
     if (foundGit)
       throw new CodexSecurityError(
         "Git metadata was found without an enclosing checkout's .git marker.",
@@ -2102,12 +2103,12 @@ export async function patchGitBinding(repository: string) {
   }
   // core.worktree can name the real checkout even when nested discovery
   // selects a different config. Compare metadata, resolving linked gitfiles.
-  const gitPath = async (...args: string[]) =>
-    realpath(await readGit(["rev-parse", ...args]));
-  const [discovered, registered, common, selected] = await Promise.all([
-    gitPath("--absolute-git-dir"),
-    gitPath("--resolve-git-dir", join(root, ".git")),
-    gitPath("--git-common-dir"),
+  const { root } = worktree;
+  const { directory: discovered, commonDirectory: common } = worktree.metadata;
+  const [registered, selected] = await Promise.all([
+    readGit(["rev-parse", "--resolve-git-dir", join(root, ".git")]).then(
+      (path) => realpath(path),
+    ),
     realpath(repository),
   ]);
   if (relative(discovered, registered) !== "")
