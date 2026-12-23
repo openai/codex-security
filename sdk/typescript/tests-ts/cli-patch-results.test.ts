@@ -212,6 +212,18 @@ describe("patch outcomes", () => {
     expect(outcome.result.error.message).toContain("outside the checkout");
   });
 
+  test.each(["readOnly", "dangerFullAccess"])(
+    "declines a %s native patch policy without overriding it",
+    async (type) => {
+      const result = await sandboxPatch([], undefined, { type });
+      expect(result.status).not.toBe(0);
+      expect(result.result.error.message).toContain("workspace-write sandbox");
+      expect(result.request("command/exec")).toBeUndefined();
+      expect(result.request("turn/start")).toBeUndefined();
+      expect(result.source).toBe("original\n");
+    },
+  );
+
   test("rejects additional writable roots from the native patch policy before the model turn", async () => {
     const result = await sandboxPatch([], undefined, {
       type: "workspaceWrite",

@@ -4021,8 +4021,9 @@ Run standard patches (including `scan --patch`) from a Codex Security
 installation outside the checkout, for example a global npm installation.
 Keep Codex and the CLI runtime outside any other worker-writable roots,
 including temporary directories when enabled. The CLI checks the installation
-location before starting the patch turn. With `--external-sandbox`, the
-container must also protect the installation.
+location before starting the patch turn. On Windows, enable the Codex
+sandbox so the patch thread can use workspace-write permissions. With
+`--external-sandbox`, the container must also protect the installation.
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,

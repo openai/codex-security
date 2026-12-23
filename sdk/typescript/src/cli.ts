@@ -2416,12 +2416,17 @@ async function patchInstallCheck(command: string, directory: string) {
   return async (policy: JsonObject, environment: NodeJS.ProcessEnv) => {
     if (policy["type"] !== "workspaceWrite")
       throw new ConfigurationError(
-        "Codex did not return a workspace-write patch policy.",
+        "Standard patching requires a workspace-write sandbox. Check the Codex sandbox settings and retry.",
       );
     const roots = z.array(z.string()).parse(policy["writableRoots"] ?? []);
-    const temporary = environmentEntry(environment, "TMPDIR");
-    if (temporary && policy["excludeTmpdirEnvVar"] !== true)
-      roots.push(temporary);
+    if (policy["excludeTmpdirEnvVar"] !== true) {
+      const keys =
+        process.platform === "win32" ? ["TMPDIR", "TEMP", "TMP"] : ["TMPDIR"];
+      for (const key of keys) {
+        const temporary = environmentEntry(environment, key);
+        if (temporary) roots.push(temporary);
+      }
+    }
     if (process.platform !== "win32" && policy["excludeSlashTmp"] !== true)
       roots.push("/tmp");
     await check(roots);

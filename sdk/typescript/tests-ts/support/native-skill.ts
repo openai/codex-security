@@ -13,6 +13,11 @@ export const skillProxy = fileURLToPath(
 );
 export const nativeSkillArgs = [
   skillProxy,
+  // A disabled Windows sandbox downgrades the requested thread to read-only.
+  // Select a backend for thread setup. The proxy handles command/exec locally.
+  ...(process.platform === "win32"
+    ? ["--config", 'windows.sandbox="unelevated"']
+    : []),
   "--config",
   'openai_base_url="http://127.0.0.1:9/v1"',
   "--disable",
