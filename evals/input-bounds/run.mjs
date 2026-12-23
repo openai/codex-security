@@ -14,7 +14,17 @@ if (!entry || !["standard", "deep"].includes(mode) || !destination || !model)
 
 const cli = resolve(entry);
 const root = resolve(destination);
+if (
+  Object.entries(process.env).some(
+    ([k, v]) => k.toUpperCase() === "CODEX_SECURITY_PROJECT_CONFIG" && v.trim(),
+  )
+)
+  throw new Error(
+    "Unset CODEX_SECURITY_PROJECT_CONFIG for this synthetic study.",
+  );
+const env = { ...process.env, CODEX_SECURITY_STATE_DIR: root + ".state" };
 const version = execFileSync(process.execPath, [cli, "--version"], {
+  env,
   encoding: "utf8",
 }).trim();
 mkdirSync(root);
@@ -64,7 +74,7 @@ for (const bounded of [false, true]) {
       "--max-discovery-runs",
       "4",
     );
-  execFileSync(process.execPath, args, { cwd: target, stdio: "inherit" });
+  execFileSync(process.execPath, args, { stdio: "inherit", env });
   const manifest = JSON.parse(
     readFileSync(join(output, "scan-manifest.json"), "utf8"),
   );
@@ -84,5 +94,5 @@ for (const bounded of [false, true]) {
     join(root, "results.json"),
     JSON.stringify(results, null, 2) + "\n",
   );
-  if (!result.pass) process.exitCode = 1;
+  if (!result.provisionalPass) process.exitCode = 1;
 }
