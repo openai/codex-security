@@ -27,6 +27,7 @@
 - compare NuGet, RubyGems and Packagist releases with advisory ranges ([#4247](https://github.com/openai/codex-security/pull/4247))
 - stop reporting combined token totals past the safe integer range ([#4240](https://github.com/openai/codex-security/pull/4240))
 - update React types to 19.3.4 ([#4239](https://github.com/openai/codex-security/pull/4239))
+- align SARIF uploads on CodeQL Action 4.39.7 ([#4237](https://github.com/openai/codex-security/pull/4237))
 
 </details>
 
