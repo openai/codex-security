@@ -5105,7 +5105,7 @@ export class CodexSecurity {
         ...this.#operationTelemetry?.context,
       },
     );
-    this.#operationTelemetry?.describe(requestContext.metadata);
+    this.#operationTelemetry?.describe(requestContext.attribution);
     const pluginPaths = {
       CODEX_SECURITY_POLICY_BASE: undefined,
       ...runtimePaths,
@@ -6504,7 +6504,7 @@ export async function runScanEvents(
       if (finalizedUsage !== undefined) usage = finalizedUsage;
     }
     signal.throwIfAborted();
-    const documents = ["scan-manifest.json", "findings.json"];
+    const documents = ["scan-manifest.json", "findings.json"] as const;
     await requireScanArtifacts(scanDir, documents, signal);
     function draftObject(value: unknown, context: string) {
       if (!isRecord(value))
@@ -6515,12 +6515,21 @@ export async function runScanEvents(
     }
     const readDraft = async (name: string, context = name) => {
       const bytes = await readScanFile(scanDir, name, context, signal);
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      return draftObject(JSON.parse(text), context);
+      let value: unknown;
+      try {
+        value = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        );
+      } catch (cause) {
+        throw new IncompleteScanError(`Invalid JSON in scan draft ${name}.`, {
+          cause,
+        });
+      }
+      return draftObject(value, context);
     };
     const [manifest, findings] = await Promise.all([
-      readDraft("scan-manifest.json"),
-      readDraft("findings.json"),
+      readDraft(documents[0]),
+      readDraft(documents[1]),
     ]);
     const scan = draftObject(manifest["scan"], "manifest.scan");
     const helper = await contractHelper();

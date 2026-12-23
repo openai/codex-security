@@ -46,7 +46,7 @@ import { gzipSync } from "node:zlib";
 import { DatabaseSync as Database } from "node:sqlite";
 import { sqliteBusy } from "../src/sqlite.js";
 import { NoPublishableFindingsError } from "../src/index.js";
-import { expect, spyOn, test, mock } from "bun:test";
+import { expect, expectTypeOf, spyOn, test, mock } from "bun:test";
 import {
   cloudReviewDigest,
   prepareExternalPublication,
@@ -172,6 +172,7 @@ function selectedRows(
 test("snapshot metadata describes serialized values", () => {
   const date = new Date(0);
   const { report } = snapshotNormalizedFindings({ report: { date } });
+  expectTypeOf(report?.["date"]).toEqualTypeOf<unknown>();
   expect(report?.["date"]).toBe(date.toISOString());
 });
 
