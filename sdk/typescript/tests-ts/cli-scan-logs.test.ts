@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { parse as parseYaml } from "yaml";
 import { main } from "../src/cli.js";
 import { scanLogsJson } from "../src/cli-scan-logs-json.js";
 import { capture, dependencies, installStaleSkill } from "./cli-fixtures.js";
@@ -40,10 +41,14 @@ const events = [
   },
 ];
 
-async function fixture(archived = false, continuation = true) {
+async function fixture(
+  archived = false,
+  continuation = true,
+  saved: readonly unknown[] = events,
+) {
   const home = join(state, "desktop-home");
   // The owner comes from the session header, even when the filename omits the ID.
-  const path = await writeRollout(home, "desktop", events, archived);
+  const path = await writeRollout(home, "desktop", saved, archived);
   const scan = {
     scanId,
     ...(continuation && { continuationThreadId: threadId }),
@@ -53,7 +58,7 @@ async function fixture(archived = false, continuation = true) {
     scanId,
     threadId,
     sessions: [{ threadId, parentThreadId: null, path }],
-    events: events.map((event) => ({ threadId, event })),
+    events: saved.map((event) => ({ threadId, event })),
   };
   const deps = dependencies({
     environment: { CODEX_SECURITY_STATE_DIR: state, CODEX_HOME: home },
@@ -105,6 +110,24 @@ test("supports filters, envelopes and JSONL alongside streaming", async () => {
   expect(await f.run("--format=jsonl")).toBe(JSON.stringify(f.logs) + "\n");
 });
 
+test.each(["json", "jsonl", "yaml", "toon", "md"])(
+  "escapes terminal controls in saved %s logs",
+  async (format) => {
+    // Command output from the scanned repository is saved in the session log.
+    const output = "\u001b]0;test\u0007 and \u007f\u009d0;test\u009c";
+    const f = await fixture(false, true, [
+      events[0]!,
+      { type: "event_msg", payload: { aggregated_output: output } },
+    ]);
+    const text = await f.run("--format", format);
+    expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
+    if (format === "yaml") expect(parseYaml(text)).toEqual(f.logs);
+    else if (format === "json" || format === "jsonl")
+      expect(JSON.parse(text)).toEqual(f.logs);
+    else expect(text).toContain("\\u009d");
+  },
+);
+
 test("counts and pages the log payload before enveloping it", async () => {
   const { run } = await fixture();
   const json = async (...flags: string[]) =>
@@ -135,11 +158,13 @@ test("counts and pages the log payload before enveloping it", async () => {
   );
 });
 
-test("formats empty session and event lists", () => {
-  const logs = { scanId, threadId, sessions: [], events: [] };
-  const chunks = [...scanLogsJson(logs)];
+test("escapes streamed metadata even with empty session and event lists", () => {
+  const logs = { scanId, threadId: "worker\u009b", sessions: [], events: [] };
+  const cta = { description: "update\u009b" };
+  const chunks = [...scanLogsJson(logs, cta)];
   expect(Buffer.concat(chunks).toString()).toBe(
-    JSON.stringify(logs, null, 2) + "\n",
+    JSON.stringify({ ...logs, cta }, null, 2).replaceAll("\u009b", "\\u009b") +
+      "\n",
   );
 });
 
