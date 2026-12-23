@@ -1,10 +1,17 @@
 import { asRecord } from "./record.js";
 import {
+  type GitRemote,
   isGitHubCloudHost,
   isGitHubSshOverHttps,
   isGitSsh,
   parseGitRemote,
 } from "./git-remote.js";
+import {
+  ambiguousGitIpHost,
+  ambiguousHostedHttpPath,
+  gitTransportBytes,
+  isWindowsGitDrive,
+} from "./hosted-git-repository.js";
 
 export interface PatchReviewRequest {
   branch: string;
@@ -50,9 +57,14 @@ export function resolvePatchReviewPublisher(
 ): PatchReviewPublisher {
   if (!remote || /[\r\n]/u.test(remote))
     throw new Error("Expected a single push URL for origin.");
-  if (isGitLabRemote(remote, environment))
+  const destination = parsePublicationRemote(remote);
+  if (isGitLabRepository(destination, environment))
     return createGitLabPatchPublisher({ project: remote, run });
-  const push = githubRepository(remote);
+  const push = githubRepository(destination);
+  const fetchRepository = () =>
+    fetchRemote
+      ? githubRepository(parsePublicationRemote(fetchRemote))
+      : undefined;
   if (push.host.startsWith("www."))
     throw new Error(
       "gh removes www. from the GitHub API host. Select the intended host without www. in origin.",
@@ -71,7 +83,7 @@ export function resolvePatchReviewPublisher(
   let upstream: GitHubRepository | undefined;
   if (override && !matches(push)) {
     // An explicit upstream must match the fetch URL on the push host.
-    upstream = fetchRemote ? githubRepository(fetchRemote) : undefined;
+    upstream = fetchRepository();
     if (!upstream || upstream.host !== push.host || !matches(upstream))
       throw new Error(
         "GH_REPO conflicts with the origin push and fetch destinations.",
@@ -79,10 +91,7 @@ export function resolvePatchReviewPublisher(
   }
   const review = upstream ?? push;
   if (!ghHost && !qualified(review)) {
-    if (
-      !upstream &&
-      (!fetchRemote || githubRepository(fetchRemote).host !== push.host)
-    )
+    if (!upstream && fetchRepository()?.host !== push.host)
       throw new Error(
         "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
       );
@@ -109,12 +118,46 @@ function normalizeGitHubSelection(value: string | undefined) {
     .replace(/^([^:/]+|\[[^\]]+\]):443(?=$|\/[^/]+\/[^/]+$)/u, "$1");
 }
 
-function githubRepository(remote: string) {
+// Check the literal transport spelling before using URL's normalized host or path.
+function parsePublicationRemote(remote: string): GitRemote {
   const parsed = parseGitRemote(remote);
-  const project = parsed?.path.replace(/\/$/u, "").replace(/\.git$/iu, "");
+  if (!parsed)
+    throw new Error("Expected a GitHub or GitLab repository URL for origin.");
+  const invalid = "Expected an unambiguous repository URL for origin.";
+  if (/[\x00-\x1f\x7f]/u.test(remote)) throw new Error(invalid);
+  if (parsed.scpStyle) {
+    // Git treats a leading bracketed login as the host. A bare IPv6
+    // host also starts with "[" but has no username.
+    if (
+      (remote.startsWith("[") && parsed.url.username !== "") ||
+      isWindowsGitDrive(remote) ||
+      parsed.path.startsWith(":")
+    )
+      throw new Error(invalid);
+    return parsed;
+  }
+  const address =
+    /^[a-z][a-z\d+.-]*:\/\/(?:([^/@?#]*)@)?([^/@?#]+)\/([^?#]*)$/u.exec(remote);
+  if (!address || /[\\ ]/u.test(remote)) throw new Error(invalid);
+  const [, user, host, path] = address;
+  if (isGitSsh(parsed.url.protocol) || parsed.url.protocol === "git:") {
+    // Git decodes the authority before splitting it into login, host and path.
+    const login = gitTransportBytes(user ?? "", false);
+    if (
+      /[/\\@:#?\x00-\x20\x7f]/u.test(login) ||
+      login.startsWith("[") ||
+      host!.includes("%") ||
+      path !== parsed.path
+    )
+      throw new Error(invalid);
+  } else if (ambiguousGitIpHost(remote) || ambiguousHostedHttpPath(remote))
+    throw new Error(invalid);
+  return parsed;
+}
+
+function githubRepository(parsed: GitRemote) {
+  const project = parsed.path.replace(/\/$/u, "").replace(/\.git$/iu, "");
   if (
-    !parsed ||
-    !project ||
     !githubProject.test(project) ||
     parsed.url.search ||
     parsed.url.hash ||
@@ -334,7 +377,15 @@ function gitlabPatchDescription(body: string): string {
 }
 
 export function isGitLabRemote(remote: string, environment: NodeJS.ProcessEnv) {
-  const host = remoteHost(remote);
+  return isGitLabRepository(parseGitRemote(remote), environment);
+}
+
+function isGitLabRepository(
+  parsed: GitRemote | undefined,
+  environment: NodeJS.ProcessEnv,
+) {
+  if (parsed?.scpStyle && parsed.path.startsWith("/")) return false;
+  const host = parsed?.url.hostname.toLowerCase();
   const gitlabHost =
     environment["GITLAB_HOST"] ||
     environment["GITLAB_URI"] ||
@@ -344,14 +395,8 @@ export function isGitLabRemote(remote: string, environment: NodeJS.ProcessEnv) {
     (host !== undefined &&
       gitlabHost !== undefined &&
       host ===
-        remoteHost(
+        parseGitRemote(
           gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
-        ))
+        )?.url.hostname.toLowerCase())
   );
-}
-
-function remoteHost(remote: string): string | undefined {
-  const parsed = parseGitRemote(remote);
-  if (parsed?.scpStyle && parsed.path.startsWith("/")) return undefined;
-  return parsed?.url.hostname.toLowerCase();
 }

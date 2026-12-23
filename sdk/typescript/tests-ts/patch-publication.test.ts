@@ -192,6 +192,58 @@ test.each([
 );
 
 test.each([
+  "ssh://other.test%2Fx@forge.example.test/team/project.git",
+  "ssh://other.test%2Fx@gitlab.com/team/project.git",
+  "ssh://%5Bother.test%5D@forge.example.test/team/project.git",
+  "ssh://[other.test]@forge.example.test/team/project.git",
+  "[other.test]@forge.example.test:team/project.git",
+  "git+ssh://other.test%2fx@forge.example.test/team/project.git",
+  "ssh+git://git@forge.example.test%2Fother/team/project.git",
+  "https://forge.example.test\\@other.test/../team/project.git",
+  "https://user@other.test@forge.example.test/team/project.git",
+  "ssh://git@forge.example.test/previous/../team/project.git",
+  "https://forge.example.test/previous/%2e%2e/team/project.git",
+])(
+  "rejects an ambiguous push URL before selecting a publisher (%s)",
+  (remote) => {
+    const run = mock(async () => "");
+    expect(() =>
+      resolvePatchReviewPublisher(
+        remote,
+        { GH_REPO: "forge.example.test/team/project" },
+        run,
+        "https://forge.example.test/team/project.git",
+      ),
+    ).toThrow("unambiguous repository URL");
+    expect(run).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
+  "ssh://other.test%2Fx@forge.example.test/upstream/project.git",
+  "ssh://%5Bother.test%5D@forge.example.test/upstream/project.git",
+  "[other.test]@forge.example.test:upstream/project.git",
+])(
+  "rejects an ambiguous fetch URL used to authorize publication (%s)",
+  (fetchRemote) => {
+    const run = mock(async () => "");
+    for (const environment of [
+      {},
+      { GH_REPO: "forge.example.test/upstream/project" },
+    ])
+      expect(() =>
+        resolvePatchReviewPublisher(
+          "git@forge.example.test:team/project.git",
+          environment,
+          run,
+          fetchRemote,
+        ),
+      ).toThrow("unambiguous repository URL");
+    expect(run).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
   undefined,
   "https://elsewhere.example.test/other/project.git",
   "https://forge.example.test:8443/other/project.git",
@@ -212,6 +264,13 @@ test.each([
 );
 
 test.each([
+  ["ssh://git@[2001:db8::1]:2222/team/project.git", "[2001:db8::1]", {}],
+  ["[2001:db8::1]:team/project.git", "[2001:db8::1]", {}],
+  [
+    "https://user%40example:synthetic%2Fvalue@forge.example.test/team/project.git",
+    "forge.example.test",
+    {},
+  ],
   [
     "https://forge.example.test:8443/team/project.git",
     "forge.example.test:8443",
