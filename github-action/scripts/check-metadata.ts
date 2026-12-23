@@ -28,13 +28,14 @@ for (const provider of ['amazon-bedrock', 'openrouter', 'fireworks']) {
 assert.equal(parseWithMetadata({mode:'deep', 'cyber-access-program':'standard'}).cyberAccessProgram, 'standard');
 assert.deepEqual([...inputNames].sort(), Object.keys(metadata.inputs).sort(), 'action.yml inputs must match the parser');
 for (const group of [metadata.inputs, metadata.outputs]) for (const value of Object.values(group) as {description: string}[]) assert.ok(value.description);
-const examples = await readFile(new URL('../README.md', import.meta.url), 'utf8');
-let workflowCount = 0;
-for (const match of examples.matchAll(/```yaml\n([\s\S]*?)\n```/g)) {
-  assert.ok(match[1] !== undefined);
-  const example = parse(match[1]);
-  if (!example?.jobs) continue;
-  workflowCount++;
+const guide = new URL('../README.md', import.meta.url);
+const readme = await readFile(guide, 'utf8');
+const workflows = Array.from(readme.matchAll(/```yaml\n([\s\S]*?)\n```/g), match => parse(match[1]!)).filter(example => example?.jobs);
+assert.equal(workflows.length, 2, 'README must include complete PR and repository workflows');
+const bedrock = 'examples/bedrock.yml';
+assert.ok(readme.includes(`](${bedrock})`), 'README must link to the complete Bedrock workflow');
+workflows.push(parse(await readFile(new URL(bedrock, guide), 'utf8')));
+for (const example of workflows) {
   for (const job of Object.values(example.jobs) as {steps: {uses?: string; with?: Record<string,unknown>}[]}[]) {
     for (const step of job.steps) {
       if (step.uses?.startsWith('openai/codex-security@')) {
@@ -43,5 +44,4 @@ for (const match of examples.matchAll(/```yaml\n([\s\S]*?)\n```/g)) {
     }
   }
 }
-assert.equal(workflowCount, 3, 'README must include complete PR, repository, and Bedrock workflows');
 console.log('Action metadata and implementation contract agree.');

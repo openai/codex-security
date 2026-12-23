@@ -1686,10 +1686,20 @@ test("an operational failure records earlier checks and leaves the remaining adv
     { id: ids[1], status: "blocked", result: null, findings: [] },
     { id: ids[2], status: "pending", result: null, findings: [] },
   ]);
+  expect(result.vulnerabilities[2]!.analyses[0]).toEqual({
+    analyzer: "repository",
+    status: "pending",
+    reason: "An earlier advisory stopped the investigation.",
+  });
   expect(prepareDependencyReport(result).sections).toMatchObject([
-    { pending: false, blocked: { reason: result.reason } },
-    { pending: false },
-    { pending: true },
+    { incomplete: { status: "blocked", reason: result.reason } },
+    { incomplete: { status: "blocked" } },
+    {
+      incomplete: {
+        status: "pending",
+        reason: "An earlier advisory stopped the investigation.",
+      },
+    },
   ]);
 });
 
@@ -1727,7 +1737,11 @@ test("a package continues with independent advisories after a scoped block or ex
   );
   expect((await result).vulnerabilities).toMatchObject([
     { id: ids[0], status: "complete" },
-    { id: ids[1], status: "blocked", analyses: [{ reason: scoped.reason }] },
+    {
+      id: ids[1],
+      status: "blocked",
+      analyses: [{ reason: scoped.reason, audit: { block: scoped } }],
+    },
     {
       id: ids[2],
       status: "blocked",

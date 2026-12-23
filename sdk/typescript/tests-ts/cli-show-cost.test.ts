@@ -175,9 +175,20 @@ test("headless scan reports account limits independently of token receipts", asy
       expect(progress).toContain("in-flight");
       expect(progress).toContain("14:02:00 UTC");
       expect(progress).not.toContain("$");
+      // A worker can report zero tokens, changing the measurement but not the total.
+      const receipt = options.onUsageObservation?.({
+        tokensUpdatedAt: "2026-01-01T14:04:00.000Z",
+        accountRateLimits,
+      });
+      options.onMeasurement?.(
+        measurement({ ...observedUsage }, false, "complete"),
+      );
+      await receipt;
+      expect(stderr.text()).toContain("14:04:00 UTC");
       return result;
     });
-  expect(await runCli(["scan", ".", "--headless", "--json"], deps)).toBe(0);
+  const code = await runCli(["scan", ".", "--headless", "--json"], deps);
+  expect(code, stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
 });
 

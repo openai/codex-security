@@ -93,6 +93,12 @@ test("checks a scan export in one read-only run and attaches answers to the orig
       expect(output?.readOnly).toBe(true);
       expect(prompt).toContain(finding.title);
       expect(prompt).toContain(other.title);
+      const guidance = args.find((arg) =>
+        arg.startsWith("developer_instructions="),
+      );
+      expect(guidance).toContain("rg --no-config");
+      expect(prompt).not.toContain("git grep");
+      expect(prompt).toContain("git show <commit>:./<path>");
       output!.onExecEvent?.({
         type: "turn.completed",
         usage: { input_tokens: 80, cached_input_tokens: 60, output_tokens: 8 },
