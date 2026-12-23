@@ -2,7 +2,7 @@ import type { FindingPatch } from "../src/remediation.js";
 import { join, resolve } from "node:path";
 import { writeJson } from "./support/json.js";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
-import { patchWorktreeRoot, type main } from "../src/cli.js";
+import { patchGitBinding, type main } from "../src/cli.js";
 import type {
   CodexSecurity,
   CodexSecurityConfig,
@@ -277,12 +277,12 @@ export function dependencies(
     writeSynchronously: (stream, value) => stream.write(value),
     forceExit: () => {},
     runCodex: async (...args) => (await options.onCodex?.(...args)) ?? 0,
-    patchWorktreeRoot: async (repository) =>
+    patchGitBinding: async (repository) =>
       [resolve("/current/repository"), resolve("/saved/repository")].includes(
         resolve(repository),
       )
-        ? null
-        : patchWorktreeRoot(repository),
+        ? undefined
+        : patchGitBinding(repository),
     runRepositoryCommand: async (command, args, repository, commandOptions) =>
       (await options.onRepositoryCommand?.(
         command,

@@ -1991,7 +1991,7 @@ interface CliDependencies {
     environment?: NodeJS.ProcessEnv,
     input?: string,
   ): Promise<number>;
-  patchWorktreeRoot(repository: string): Promise<string | null>;
+  patchGitBinding: typeof patchGitBinding;
   runRepositoryCommand(
     command: "git" | "gh" | "glab",
     args: readonly string[],
@@ -2072,12 +2072,18 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
   };
 
 /** @internal Verify the checkout using the same Git as patch commands. */
-export async function patchWorktreeRoot(repository: string) {
-  const readGit = async (cwd: string, args: readonly string[]) => {
-    const output = await runRepositoryCommand("git", args, cwd, {
+export async function patchGitBinding(repository: string) {
+  let foundGit = false;
+  // Keep inherited Git paths relative to the selected directory, even when
+  // the binding check asks for metadata paths relative to the checkout root.
+  const readGit = async (args: readonly string[]) => {
+    if (args[0] === "rev-parse")
+      args = ["rev-parse", "--path-format=absolute", ...args.slice(1)];
+    const output = await runRepositoryCommand("git", args, repository, {
       trim: false,
       disableGitHooks: true,
     });
+    foundGit = true;
     return output.replace(
       process.platform === "win32" ? /\r?\n$/u : /\n$/u,
       "",
@@ -2085,26 +2091,33 @@ export async function patchWorktreeRoot(repository: string) {
   };
   const root = await enclosingGitWorktreeRoot(repository, undefined, {
     requireIfPresent: true,
-    readGit,
+    readGit: (_cwd, args) => readGit(args),
   });
+  if (!root) {
+    if (foundGit)
+      throw new CodexSecurityError(
+        "Git metadata was found without an enclosing checkout's .git marker.",
+      );
+    return undefined;
+  }
   // core.worktree can name the real checkout even when nested discovery
   // selects a different config. Compare metadata, resolving linked gitfiles.
-  if (root && relative(root, repository) !== "") {
-    const discovered = await readGit(repository, [
-      "rev-parse",
-      "--absolute-git-dir",
-    ]);
-    const registered = await readGit(root, [
-      "rev-parse",
-      "--resolve-git-dir",
-      join(root, ".git"),
-    ]);
-    if (relative(await realpath(discovered), await realpath(registered)) !== "")
-      throw new CodexSecurityError(
-        "Git metadata does not match the enclosing checkout's .git marker.",
-      );
-  }
-  return root;
+  const gitPath = async (...args: string[]) =>
+    realpath(await readGit(["rev-parse", ...args]));
+  const [discovered, registered, common, selected] = await Promise.all([
+    gitPath("--absolute-git-dir"),
+    gitPath("--resolve-git-dir", join(root, ".git")),
+    gitPath("--git-common-dir"),
+    realpath(repository),
+  ]);
+  if (relative(discovered, registered) !== "")
+    throw new CodexSecurityError(
+      "Git metadata does not match the enclosing checkout's .git marker.",
+    );
+  // GIT_WORK_TREE can hide metadata from --is-inside-git-dir.
+  if (isWithin(discovered, selected) || isWithin(common, selected))
+    throw new CodexSecurityError("The selected path is inside Git metadata.");
+  return { GIT_DIR: discovered, GIT_WORK_TREE: root };
 }
 
 /** @internal Inspect the sign-in that an interactive scan could actually select. */
@@ -2175,8 +2188,8 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
       environment,
       input,
     ),
-  patchWorktreeRoot,
   runRepositoryCommand,
+  patchGitBinding,
   exportFindings: runArtifactExport,
   runWorkbench: async (
     args,
@@ -11851,7 +11864,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
       );
     }
     // A private object store can make an incomplete tracked Git directory
-    // discoverable. Pin snapshots to the verified marker, including gitfiles.
+    // discoverable. Pin snapshots to the verified metadata directory.
     if (index || directory)
       options = {
         ...options,
@@ -11869,8 +11882,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   return {
     dependencies: local,
     async bind(repository: string) {
-      const root = await dependencies.patchWorktreeRoot(repository);
-      if (root) binding = { GIT_DIR: join(root, ".git"), GIT_WORK_TREE: root };
+      binding = await dependencies.patchGitBinding(repository);
     },
     // Compare the caller's Git paths, before temporary object-store overrides.
     assessmentTarget: (repository: string) =>
