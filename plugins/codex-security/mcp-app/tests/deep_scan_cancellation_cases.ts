@@ -10,12 +10,10 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { assertFlagPair } from "./assertions.ts";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-settings.ts";
-import {
-  CodexSdkWorkerExecutor,
-  fakeCodexFixture,
-} from "./deep_scan_executor_fixture.ts";
+import { CodexSdkWorkerExecutor } from "./support/deep-scan-executor-module.ts";
+import { fakeCodexFixture } from "./deep_scan_executor_fixture.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 
 export function mockWorkerSpawn(
   executablePath: string,
@@ -25,8 +23,7 @@ export function mockWorkerSpawn(
     options: SpawnOptions,
   ) => void,
 ) {
-  const previousPath = process.env.CODEX_CLI_PATH;
-  process.env.CODEX_CLI_PATH = process.execPath;
+  const restore = replaceEnvironment({ CODEX_CLI_PATH: process.execPath });
   const originalSpawn = childProcess.spawn;
   childProcess.spawn = ((
     command: string,
@@ -46,7 +43,7 @@ export function mockWorkerSpawn(
   }) as typeof childProcess.spawn;
   syncBuiltinESMExports();
   return () => {
-    restoreEnv("CODEX_CLI_PATH", previousPath);
+    restore();
     childProcess.spawn = originalSpawn;
     syncBuiltinESMExports();
   };

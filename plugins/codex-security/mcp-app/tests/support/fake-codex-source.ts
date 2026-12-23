@@ -6,6 +6,7 @@ export function fakeCodexSource(
   preflightAllowed: boolean,
   accountResult: unknown,
   preflightMarkerPath: string,
+  markerPath: string,
 ): string {
   return `#!/usr/bin/env node
 import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -18,7 +19,7 @@ const preflightProfile = process.env.FAKE_CODEX_PREFLIGHT_PROFILE ? JSON.parse(p
   };
 const preflightAllowed = ${JSON.stringify(preflightAllowed)};
 const accountResult = ${JSON.stringify(accountResult)};
-const preflightMarkerPath = process.env.FAKE_CODEX_PREFLIGHT_MARKER ?? ${JSON.stringify(preflightMarkerPath)};
+const preflightMarkerPath = process.env.FAKE_CODEX_MARKER ?? ${JSON.stringify(preflightMarkerPath)};
 const env = process.env;
 const pick = (...names) => Object.fromEntries(names.map(name => [name, env[name]]));
 const launch = {
@@ -107,7 +108,7 @@ if (toolProbe && toolProbe.status !== 0) throw toolProbe.error ?? new Error(tool
 const knowledgePath = stdin.includes('synthetic worker configuration fixture') ? process.env.CODEX_SECURITY_KNOWLEDGE_BASE : undefined;
 const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.fromEntries(readdirSync(knowledgePath).map(name => [name, readFileSync(join(knowledgePath, name), 'utf8')]));
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
-writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
+writeFileSync(env.FAKE_CODEX_MARKER ?? ${JSON.stringify(markerPath)}, JSON.stringify({
   ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
   openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
   deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, bundledTool: toolProbe?.stdout.trim(), scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,
@@ -199,20 +200,5 @@ export function workerScanEnvironment(root: string) {
     NODE_DEBUG: "synthetic-scan-debug",
     NODE_EXTRA_CA_CERTS: path.join(root, "scan-ca.pem"),
     CODEX_MCP_NODE_PATH: path.join(root, "scan node"),
-  };
-}
-
-export function restoreEnv(name: string, value: string | undefined) {
-  if (value === undefined) delete process.env[name];
-  else process.env[name] = value;
-}
-
-export function replaceEnvironment(update: NodeJS.ProcessEnv) {
-  const saved = Object.keys(update).map(
-    (name) => [name, process.env[name]] as const,
-  );
-  for (const [name, value] of Object.entries(update)) restoreEnv(name, value);
-  return () => {
-    for (const [name, value] of saved) restoreEnv(name, value);
   };
 }

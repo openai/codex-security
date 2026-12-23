@@ -3,7 +3,8 @@ import {
   resolveCodexPath,
   snapshotWorkerEnvironment,
   appendItemDiagnostic,
-  parseDeepScan,
+} from "./support/deep-scan-executor-module.ts";
+import {
   temporaryDirectories,
   fakeCodexFixture,
   workerRequest,
@@ -21,9 +22,12 @@ import {
   workerGitEnvironment,
   workerRuntimeEnvironment,
   workerScanEnvironment,
-  restoreEnv,
-  replaceEnvironment,
 } from "./support/fake-codex-source.ts";
+import {
+  replaceEnvironment,
+  saveEnvironment,
+  setEnv,
+} from "./support/environment.ts";
 import {
   deniedWorkerPermissionProfile,
   emptyWorkerPermissionProfile,
@@ -82,7 +86,6 @@ const nativeLauncher = path.join(
   "bin",
   "codex.js",
 );
-const previousMarker = process.env.FAKE_CODEX_MARKER;
 const failedArtifactTool = {
   type: "mcp_tool_call",
   server: "cs_artifacts",
@@ -207,7 +210,6 @@ try {
     }
   });
 } finally {
-  restoreEnv("FAKE_CODEX_MARKER", previousMarker);
   await temporaryDirectories.cleanup();
 }
 
@@ -310,7 +312,7 @@ async function testWindowsRootRelativePathsStayBoundToOriginalDrive() {
   await symlink(target, path.join(root, "link"), "junction");
 
   const previousCwd = process.cwd();
-  const previousCodexHome = process.env.CODEX_HOME;
+  const restore = saveEnvironment(["CODEX_HOME"]);
   try {
     process.chdir(root);
     const rootRelativeHome = `\\${path.relative(path.parse(root).root, root)}\\link\\..\\home`;
@@ -338,7 +340,7 @@ process.stdout.write(JSON.stringify({ cwd: process.cwd(), codexHome: process.env
     });
   } finally {
     process.chdir(previousCwd);
-    restoreEnv("CODEX_HOME", previousCodexHome);
+    restore();
   }
 }
 
@@ -358,8 +360,7 @@ async function testWindowsLongExecutableLaunches() {
   await writeFile(promptPath, "fixture long executable worker\n");
   await copyFile(process.execPath, executable);
   assert.ok(executable.length > 260);
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
+  const restore = saveEnvironment(["CODEX_CLI_PATH", "CODEX_HOME"]);
   const originalSpawn = childProcess.spawn;
   const launchedCommands: string[] = [];
   const children: ChildProcess[] = [];
@@ -431,8 +432,7 @@ async function testWindowsLongExecutableLaunches() {
         });
       }),
     );
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
+    restore();
   }
 }
 
@@ -818,10 +818,12 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
   const expectedHome = await realpath(relativeHome);
   assert.notEqual(path.resolve(originalCwd, relativeHome), expectedHome);
 
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
-  const previousSearchPath = process.env.PATH;
-  const previousLowercaseSearchPath = process.env.path;
+  const restore = saveEnvironment([
+    "CODEX_CLI_PATH",
+    "CODEX_HOME",
+    "PATH",
+    "path",
+  ]);
   process.env.CODEX_HOME = relativeHome;
   process.env.path = path.relative(originalCwd, nonExecutableDirectory);
   process.env.PATH = [
@@ -839,7 +841,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
       [linkParent + "/codex", ""],
       [executableLink + "/../codex", ""],
     ] as const) {
-      restoreEnv("CODEX_CLI_PATH", configured);
+      setEnv("CODEX_CLI_PATH", configured);
       process.env.PATH = searchPath;
       assert.equal(
         await realpath(resolveCodexPath()),
@@ -874,10 +876,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
     assertReadOnlyWorkerPolicy(invocation.argv);
     assertWorkerSubagentPolicy(invocation.argv, 0);
   } finally {
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
-    restoreEnv("PATH", previousSearchPath);
-    restoreEnv("path", previousLowercaseSearchPath);
+    restore();
   }
 }
 
@@ -935,8 +934,9 @@ async function testSdkInvocationAndThreadCapture() {
 async function testRuntimeSnapshotReadRetry() {
   await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
     const configPath = path.join(fixture.root, "runtime.toml");
-    const savedPath = process.env.CODEX_SECURITY_CONFIG_PATH;
-    process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+    const restore = replaceEnvironment({
+      CODEX_SECURITY_CONFIG_PATH: configPath,
+    });
     try {
       const executor = new CodexSdkWorkerExecutor({
         parentSandbox: trustedParentSandbox,
@@ -950,7 +950,7 @@ async function testRuntimeSnapshotReadRetry() {
         model_reasoning_effort: "low",
       });
     } finally {
-      restoreEnv("CODEX_SECURITY_CONFIG_PATH", savedPath);
+      restore();
     }
   });
 }
@@ -1986,7 +1986,7 @@ async function testWorkerRuntimeSettings() {
         scans.map((scan) => {
           // Each launch captures its own process environment before its first await.
           for (const [name, value] of Object.entries(scan.ambient))
-            restoreEnv(name, value);
+            setEnv(name, value);
           return scan.run(resumed);
         }),
       );
@@ -2277,6 +2277,8 @@ async function testExternalProviderCredentialsReachWorker() {
 }
 
 async function testLargeScopeTransport() {
+  const { parseDeepScan }: typeof import("../src/deep-scan/response.js") =
+    await importSource("src/deep-scan/response.ts");
   return withWorkerFixture(async (fixture, prompt, output) => {
     const paths = Array.from(
       { length: 16384 },

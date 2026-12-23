@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { migrationsThrough, open } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as Severity from "../src/workbench/severity.ts";
 
 const { assessments, severityCheckpoint, readSeverityClassification } =
   (await importSource("src/workbench/severity.ts")) as typeof Severity;
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function save(
   findingId: string,

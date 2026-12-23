@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { join, sep } from "node:path";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { stableTargetId } from "../src/workbench/repository-migrations.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import {
   applyMigrations,
   migrationsThrough,
   open,
 } from "./workbench-database-fixture.ts";
 
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 test("repairing an unscanned target uses ambient Git only with a recorded checkout boundary", async (t) => {
   const repo = await temporary.create("unscanned-workspace-");
