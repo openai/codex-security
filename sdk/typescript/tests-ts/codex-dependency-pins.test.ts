@@ -68,7 +68,7 @@ test("the Wolfi recipe records sources for its pinned Linux amd64 binaries", asy
     ),
   ]) {
     expect(
-      sources[name] ?? "",
+      sources[name]?.source ?? "",
       `Review Wolfi source and notices for ${name}`,
     ).toMatch(/\/tree\/[a-f0-9]{40}$/);
   }
