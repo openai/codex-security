@@ -152,11 +152,9 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
     args: [command, ...args],
     stateDirectory,
   } = request;
+  const known = command !== undefined && isCommand(command);
   if (request.args.includes("--help") || request.args.includes("-h")) {
-    const spec =
-      command !== undefined && isCommand(command)
-        ? commands[command]
-        : undefined;
+    const spec = known ? commands[command] : undefined;
     const names = spec
       ? [command, ...spec.options.map((name) => "--" + name)]
       : Object.keys(commands);
@@ -164,8 +162,7 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
     if (spec?.description) console.log(spec.description);
     return;
   }
-  if (command === undefined || !isCommand(command))
-    throw new UsageError(`Unknown command: ${command}`);
+  if (!known) throw new UsageError(`Unknown command: ${command}`);
   const payload = fields(command, args);
   const base64 = () =>
     request.inputBase64 ??

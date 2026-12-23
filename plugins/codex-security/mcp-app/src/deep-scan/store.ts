@@ -1,8 +1,5 @@
 import { AsyncLock } from "../async-lock.js";
-import type {
-  DeepScanCommand,
-  DeepScanInput,
-} from "../workbench/deep-state.js";
+import type { DeepScanInputs } from "../workbench/deep-state.js";
 import type { savedScanCommand } from "../workbench-client.js";
 import type { JsonObject } from "../types.js";
 import type { ProgressInput } from "../workbench/scan-progress.js";
@@ -44,22 +41,20 @@ const WORKFLOW_VERSION = "deep-scan-mcp/v1";
 const MAX_IDEMPOTENT_PERSISTENCE_ATTEMPTS = 3;
 const PERSISTENCE_RETRY_BASE_DELAY_MS = 100;
 
-type MutationIds = { scanId?: string; workerId?: string };
 // Begin selects a registered scan or a new target. The receiver checks the
 // selector after the transport has removed undefined fields.
-type Writes = {
-  [
-    K in Exclude<DeepScanCommand, "begin-deep-scan" | "get-deep-scan">
-  ]: DeepScanInput<K>;
-} & {
+interface Writes extends Omit<
+  DeepScanInputs,
+  "get-deep-scan" | "begin-deep-scan"
+> {
   "begin-deep-scan": Omit<
-    DeepScanInput<"begin-deep-scan">,
+    DeepScanInputs["begin-deep-scan"],
     "scanId" | "targetPath"
   > & { scanId?: string; targetPath?: string };
   "update-progress": ProgressInput;
   "preserve-scan-results": PreserveInput;
-};
-type Mutation = MutationIds & { operation: string };
+}
+type Mutation = { operation: keyof Writes; scanId?: string; workerId?: string };
 
 class DeepScanPersistenceError extends Error {
   override name = "DeepScanPersistenceError";
@@ -412,9 +407,8 @@ export class WorkbenchDeepScanStore {
   // Serialize this store's mutations. Reads and lease renewals remain concurrent.
   private enqueueWrite<K extends keyof Writes>(
     operation: K,
-    fields: Writes[K],
+    payload: Writes[K],
   ) {
-    const payload: Writes[keyof Writes] = fields;
     const { scanId } = payload;
     const workerId = "workerId" in payload ? payload.workerId : undefined;
     const run = () => this.savedCommand(operation, structuredClone(payload));
