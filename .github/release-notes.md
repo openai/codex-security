@@ -29,6 +29,7 @@
 - update React types to 19.3.4 ([#4239](https://github.com/openai/codex-security/pull/4239))
 - align SARIF uploads on CodeQL Action 4.39.7 ([#4237](https://github.com/openai/codex-security/pull/4237))
 - update taiki-e/install-action to 2.91.2 ([#4257](https://github.com/openai/codex-security/pull/4257))
+- align Bedrock examples on AWS credentials action 6.3.3 ([#4258](https://github.com/openai/codex-security/pull/4258))
 
 </details>
 

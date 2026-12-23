@@ -6,12 +6,7 @@ import { asRecord, isRecord } from '../src/json.ts';
 import { parseInputs, scanArguments } from '../src/inputs.ts';
 
 test('Bedrock OIDC example scopes temporary credentials to the native scan step', async () => {
-  const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
-  const workflows = [...readme.matchAll(/```yaml\n([\s\S]*?)\n```/g)].map(match => {
-    assert.ok(match[1] !== undefined);
-    return asRecord(parse(match[1]));
-  });
-  const workflow = workflows.find(value => value?.name === 'Codex Security Bedrock');
+  const workflow = asRecord(parse(await readFile(new URL('../examples/bedrock.yml', import.meta.url), 'utf8')));
   assert.ok(workflow && isRecord(workflow.on));
   assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
   const job = asRecord(workflow.jobs)?.security;
