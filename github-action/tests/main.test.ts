@@ -280,7 +280,7 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.equal(result.outputs['estimated-cost'], '0.125');
   assert.ok(result.summary.includes('1,200 input (0 cached) · 50 output'));
   assert.match(result.logs, /report-only/);
-  assert.match(result.summary, /report-only/);
+  assert.match(result.summary, /completed.*report-only/i);
 });
 
 for (const [max, expected] of [
