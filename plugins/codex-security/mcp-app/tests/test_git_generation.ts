@@ -25,6 +25,15 @@ const temporary = testDirectories(test);
 const posix = { skip: process.platform === "win32" };
 const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
 
+test("a Windows share root stays protected even without a visible .git", (t) => {
+  const share = "\\\\server\\share\\";
+  t.mock.method(process, "cwd", () => share);
+  t.mock.method(fs.realpathSync, "native", () => share);
+  t.mock.method(fs, "lstatSync", () => undefined);
+  syncBuiltinMocks(t);
+  assert.deepEqual(launchBoundary(), [share]);
+});
+
 for (const marker of ["file", "directory", "EACCES", "EIO"]) {
   test(`a launch root stays protected when .git lookup returns ${marker}`, (t) => {
     const cwd = process.cwd();
