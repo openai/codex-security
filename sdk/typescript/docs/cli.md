@@ -2018,6 +2018,27 @@ the reported path or set `CODEX_SECURITY_STATE_DIR` to a private, writable
 directory outside the repository. A new state directory has separate history
 and does not migrate existing credentials or reports.
 
+If a checkout “no longer matches its recorded security scan history,” verify
+that the directory still contains the repository you intend to scan. On macOS,
+a volume remount can change the device number. If older scans lack a saved
+repository identity and volume UUID, a matching path and inode alone cannot
+establish that this is the original checkout.
+
+To scan that path again from the CLI, choose a new private state directory
+outside the old state directory, the checkout, and any enclosing repository.
+From the repository root, run the following with an unused directory name.
+
+```sh
+mkdir -m 700 "$HOME/codex-security-fresh" &&
+  CODEX_SECURITY_STATE_DIR="$HOME/codex-security-fresh" codex-security scan .
+```
+
+Use the same setting for subsequent scans and history commands. You may
+need to sign in again. Leave the original database and scan artifacts in
+place. This starts a separate CLI history. It does not change Desktop's
+settings, restore access to unverified scans, or carry over their findings
+and triage decisions.
+
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
 

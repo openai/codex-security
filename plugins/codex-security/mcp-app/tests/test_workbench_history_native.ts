@@ -4,6 +4,7 @@ import { hash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   rmSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
@@ -80,7 +81,7 @@ function checkout(t: TestContext) {
     "initial",
   );
   git("worktree", "add", "--quiet", "--detach", linked);
-  async function start(repository: string, key: string) {
+  async function start(repository: string, key: string, database = path) {
     const scanDir = join(outputs, key);
     mkdirSync(scanDir, { recursive: true, mode: 0o700 });
     const recipe = {
@@ -91,7 +92,7 @@ function checkout(t: TestContext) {
       mock: true,
     };
     return registerCliScan(
-      path,
+      database,
       { repository, scanDir, registration: JSON.stringify({ recipe }) },
       resolve(import.meta.dirname, "../.."),
     );
@@ -176,6 +177,35 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
   } finally {
     db.close();
   }
+});
+
+test("a fresh history can register a checkout without rebinding unverified legacy scans", async (t) => {
+  const { repository, path, start } = checkout(t);
+  await start(repository, "legacy");
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      UPDATE security_targets SET repository_identity=NULL;
+      UPDATE scans SET status='complete', completed_at=started_at,
+        repository_generation=NULL, target_volume_uuid=NULL;`);
+    // On macOS a remount can change just the device, leaving the inode intact.
+    // On Linux a device change alone does not invalidate the checkout.
+    db.exec(
+      process.platform === "linux"
+        ? "UPDATE scans SET target_inode=0"
+        : "UPDATE scans SET target_device=target_device+1",
+    );
+  } finally {
+    db.close();
+  }
+  await assert.rejects(start(repository, "refused"), /refusing to reuse/);
+  const saved = readFileSync(path);
+  const fresh = join(dirname(path), "fresh", "workbench.sqlite3");
+  const scan = await start(repository, "fresh", fresh);
+  const { scans } = await listScans(fresh, { repository });
+  assert.equal(scans.length, 1);
+  assert.equal(scans[0].scanId, scan.scanId);
+  assert.deepEqual(readFileSync(path), saved);
 });
 
 // The native report gate rejects skipped tests.
