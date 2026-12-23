@@ -6,12 +6,15 @@ import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
 
 type Parser = (text: string) => PackagePin[];
+type Skip = (pin: PackagePin, index: string) => void;
 
+const uvPackages = (text: string, skip?: Skip) =>
+  tomlPackages(text, "PyPI", skip);
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
   ["pnpm-lock.yaml", pnpmPackages],
-  ["uv.lock", (text) => tomlPackages(text, "PyPI")],
+  ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
 ]);
@@ -20,8 +23,10 @@ export const lockfileNames = [...parsers.keys()];
 export function lockfileParser(
   path: string,
   warn?: (message: string) => void,
+  skip?: Skip,
 ): Parser | undefined {
   const parser = parsers.get(posix.basename(path));
+  if (parser === uvPackages) return (text) => uvPackages(text, skip);
   const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
   if (!shard && parser !== pnpmPackages) return parser;
   const report = warn && ((message: string) => warn(`${path}: ${message}`));
@@ -33,7 +38,11 @@ export function isLockfile(path: string): boolean {
 }
 
 // A workspace member, fork or private registry can reuse a public package name.
-function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
+function tomlPackages(
+  text: string,
+  ecosystem: "PyPI" | "crates.io",
+  skip?: Skip,
+) {
   const rows = parseToml(text)["package"];
   if (!Array.isArray(rows))
     throw new Error("Expected lockfile package tables.");
@@ -42,6 +51,7 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
     const pkg = asRecord(row);
     if (!pkg) throw new Error("Expected a lockfile package table.");
     const source = pkg["source"];
+    const [pin] = packageRelease(ecosystem, pkg);
     if (ecosystem === "PyPI") {
       const registry = asRecord(source)?.["registry"];
       if (
@@ -49,14 +59,16 @@ function tomlPackages(text: string, ecosystem: "PyPI" | "crates.io") {
         registry !== "https://pypi.org/simple/" &&
         registry !== "https://pypi.python.org/simple" &&
         registry !== "https://pypi.python.org/simple/"
-      )
+      ) {
+        // In a lockfile, a mirror of PyPI looks the same as a private index.
+        if (pin && typeof registry === "string") skip?.(pin, registry);
         continue;
+      }
     } else if (
       source !== "registry+https://github.com/rust-lang/crates.io-index" &&
       source !== "sparse+https://index.crates.io/"
     )
       continue;
-    const [pin] = packageRelease(ecosystem, pkg);
     if (!pin) throw new Error("Expected an exact registry package release.");
     pins.push(pin);
   }

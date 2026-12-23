@@ -81,6 +81,50 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
 });
 
+test("dependency alerts names uv releases it skipped until they are installed", async () => {
+  await using tmp = await scopedTemporaryDirectory("uv-mirror-");
+  const pin = (name: string, source: string) =>
+    `[[package]]\nname = "${name}"\nversion = "1.0"\nsource = { ${source} }\n`;
+  const mirror = 'registry = "https://mirror.example/simple"';
+  const pypi = 'registry = "https://pypi.org/simple"';
+  const app = pin("app", 'editable = "."') + pin("codec", mirror);
+  // One lockfile gets "shared" from PyPI, so that release is checked.
+  const locks = {
+    api: app + pin("shared", mirror),
+    worker: app + pin("shared", pypi),
+  };
+  for (const [directory, text] of Object.entries(locks)) {
+    await mkdir(join(tmp.path, directory));
+    await writeFile(join(tmp.path, directory, "uv.lock"), text);
+  }
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = async () =>
+    osvArchive({
+      id: "GHSA-example",
+      affected: [
+        { package: { name: "codec", ecosystem: "PyPI" }, versions: ["1.0"] },
+      ],
+    });
+  async function alerts() {
+    const { runCli, stdout, stderr } = createCliTest(main);
+    expect(await runCli(["dependency", "alerts"], deps)).toBe(0);
+    const { results } = JSON.parse(stdout.text()).runs[0];
+    return { results, stderr: stderr.text() };
+  }
+  const skipped = await alerts();
+  expect(skipped.results).toEqual([]);
+  expect(skipped.stderr).toContain(
+    "Skipped 1 Python release in api/uv.lock, worker/uv.lock because the index (mirror.example) is not PyPI.",
+  );
+
+  const installed = join(tmp.path, "api/.venv/codec-1.0.dist-info");
+  await mkdir(installed, { recursive: true });
+  await writeFile(join(installed, "METADATA"), "Name: codec\nVersion: 1.0\n");
+  const found = await alerts();
+  expect(found.results).toHaveLength(1);
+  expect(found.stderr).not.toContain("Skipped");
+});
+
 test("dependency alerts reports an OSV outage instead of an empty report", async () => {
   await using tmp = await scopedTemporaryDirectory("installed-dependency-");
   const installed = join(tmp.path, "node_modules", "decoder");

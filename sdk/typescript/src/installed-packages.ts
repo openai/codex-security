@@ -109,6 +109,7 @@ export async function installedPackages({
 
   const directories = [""];
   const files: MetadataFile[] = [];
+  const skipped: { key: string; path: string; index: string }[] = [];
   async function visit(directory: string) {
     const entries = await readdir(join(repository, directory), {
       withFileTypes: true,
@@ -133,7 +134,11 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const lock = external ? undefined : lockfileParser(path, warn);
+      const lock = external
+        ? undefined
+        : lockfileParser(path, warn, (pin, index) =>
+            skipped.push({ key: releaseKey(pin), path, index }),
+          );
       if (
         lock &&
         /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(
@@ -236,9 +241,26 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
+  // An installed copy or another lockfile can still identify a skipped release.
+  const unchecked = skipped.filter(({ key }) => !releases.has(key));
+  if (warn && unchecked.length) {
+    const count = new Set(unchecked.map(({ key }) => key)).size;
+    const paths = examples(unchecked.map(({ path }) => path));
+    const hosts = examples(
+      unchecked.map(({ index }) => URL.parse(index)?.host || index),
+    );
+    warn(
+      `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${paths} because the index (${hosts}) is not PyPI. Install the project in the checkout to check ${count === 1 ? "it" : "them"}.`,
+    );
+  }
   const packages = [...releases.values()];
   assignPythonSites(packages);
   return packages;
+}
+
+function examples(values: string[]) {
+  const unique = [...new Set(values)].sort();
+  return unique.slice(0, 3).join(", ") + (unique.length > 3 ? ", …" : "");
 }
 
 function assignPythonSites(packages: InstalledPackage[]) {
