@@ -467,6 +467,7 @@ esac
       env: { ...options.env, MISSING_IMAGE: "sha256:" + "1".repeat(64) },
     });
     assert.equal(child.status, 1, child.stderr);
+    assert.match(child.stdout, /inconclusive\r?\n$/, child.stderr);
     assert.doesNotMatch(child.stdout, /\x1b/);
     const result = JSON.parse(
       await readFile(join(out, "summary.json"), "utf8"),

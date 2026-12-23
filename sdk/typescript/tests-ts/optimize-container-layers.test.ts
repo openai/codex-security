@@ -569,16 +569,31 @@ function version(
   const id = "sha256:" + createHash("sha256").update(config).digest("hex");
   return { ...image(id, 60, ...layers), config };
 }
-const ambiguous = async () => "0\n30\n20\n0\n10";
+// By default Docker cannot distinguish a zero-byte layer from metadata.
+function configMeter(
+  histories: Record<string, string | null> = {},
+  failedExport?: string,
+) {
+  const reads: string[] = [];
+  const meter = createLayerMeter(
+    async (...args: string[]) => {
+      const history = histories[args.at(-1)!];
+      if (history === null) throw new Error("history unavailable");
+      return history ?? "0\n30\n20\n0\n10";
+    },
+    async (img: ReturnType<typeof version>) => {
+      reads.push(img.Id);
+      if (img.Id === failedExport) throw new Error("export failed");
+      return img.config;
+    },
+  );
+  return { meter, reads };
+}
 
 test("verified config distinguishes metadata from empty layers for pairs, updates and cached hosts", async () => {
   const old = version("v1");
   const next = version("v2");
-  const reads: string[] = [];
-  const meter = createLayerMeter(ambiguous, async (img: typeof old) => {
-    reads.push(img.Id);
-    return img.config;
-  });
+  const { meter, reads } = configMeter();
   const costs = await layerCosts(
     meter,
     old,
@@ -605,11 +620,7 @@ test("dev-only hosts skip refresh exports while standalone update costs remain a
   const old = image("old", 60, "old", "lib", "payload", "dir");
   const next = version("next");
   const peer = version("peer");
-  const reads: string[] = [];
-  const meter = createLayerMeter(ambiguous, async (img: typeof peer) => {
-    reads.push(img.Id);
-    return img.config;
-  });
+  const { meter, reads } = configMeter();
   const update = { updatedSource: next, updatedApp: next };
   const price = (hosts: object) =>
     layerCosts(meter, old, old, old, [peer], update, parseHosts(hosts));
@@ -627,18 +638,11 @@ test("dev-only hosts skip refresh exports while standalone update costs remain a
 test("definitive histories and unrelated chains never cause a configuration export", async () => {
   const old = version("v1");
   const next = version("v2");
-  let calls = 0;
-  const meter = createLayerMeter(
-    async (...args: string[]) =>
-      args.at(-1) === old.Id ? "0\n30\n20\n10" : ambiguous(),
-    async () => {
-      calls++;
-    },
-  );
+  const { meter, reads } = configMeter({ [old.Id]: "0\n30\n20\n10" });
   const costs = await layerCosts(meter, old, next, image("other", 60, "other"));
   assert.equal(costs.sourceAppSharedBytes, 30);
   assert.equal(costs.pairBytes, 120);
-  assert.equal(calls, 0);
+  assert.deepEqual(reads, []);
 });
 
 test("failed or inconsistent configuration evidence cannot supply a missing price", async () => {
@@ -653,11 +657,7 @@ test("failed or inconsistent configuration evidence cannot supply a missing pric
     // Both configurations validate individually but disagree on the prefix.
     version("v2", [false, false, false, false, true]),
   ]) {
-    const calls: string[] = [];
-    const meter = createLayerMeter(ambiguous, async (img: typeof old) => {
-      calls.push(img.Id);
-      return img.config;
-    });
+    const { meter, reads } = configMeter();
     for (const [a, b] of [
       [old, bad],
       [bad, old],
@@ -666,7 +666,7 @@ test("failed or inconsistent configuration evidence cannot supply a missing pric
       assert.equal(result.pairBytes, null);
       assert.equal(result.appDevSharedBytes, null);
     }
-    assert.equal(calls.length, 2);
+    assert.deepEqual(reads.sort(), [old.Id, bad.Id].sort());
   }
 });
 
@@ -674,17 +674,9 @@ test("a definitive peer cannot override contradictory verified layer sizes", asy
   const a = version("a");
   const b = version("b", [false, false, false, false, true]);
   const c = version("c", [false, false, false, false]);
-  const reads: string[] = [];
-  const read = createLayerMeter(
-    async (...args: string[]) =>
-      args.at(-1) === c.Id ? "0\n30\n20\n10" : ambiguous(),
-    async (img: typeof a) => {
-      reads.push(img.Id);
-      return img.config;
-    },
-  );
+  const { meter, reads } = configMeter({ [c.Id]: "0\n30\n20\n10" });
   // The ambiguous pair needs both configs. C's history agrees only with A.
-  const costs = await read([a, b, c], ({ additional }) => [
+  const costs = await meter([a, b, c], ({ additional }) => [
     additional([a, b]),
     additional([a, b, c]),
     additional([b, c]),
@@ -701,13 +693,10 @@ test("later candidate or deployment evidence invalidates an earlier selection", 
   const c = version("c", [false, false, false, false]);
   const byId = new Map([source, a, b, c].map((img) => [img.Id, img]));
   for (const apps of [[c, a], [a, c], [c]]) {
-    const read = createLayerMeter(
-      async (...args: string[]) => {
-        if (args.at(-1) === source.Id) return "200";
-        return args.at(-1) === c.Id ? "0\n30\n20\n10" : ambiguous();
-      },
-      async (img: typeof a) => img.config,
-    );
+    const { meter } = configMeter({
+      [source.Id]: "200",
+      [c.Id]: "0\n30\n20\n10",
+    });
     const prices = new Map(
       apps.map((app) => [
         { id: app.Id, dev: b.Id, compatible: true, savedBytes: 140 },
@@ -724,14 +713,14 @@ test("later candidate or deployment evidence invalidates an earlier selection", 
       // Retaining A in a second service requires pricing the dev set B+A.
       const retained = { source: { id: a.Id, bytes: a.Size }, candidates: [] };
       const result = await priceComparison(
-        read,
+        meter,
         prices,
         [service, retained],
         byId,
         [[0, null]],
       );
       assert.equal(result.selected, null);
-    } else await priceComparison(read, prices, [service], byId);
+    } else await priceComparison(meter, prices, [service], byId);
     assert.equal(service.selected, null);
     for (const candidate of service.candidates)
       assert.equal(Reflect.get(candidate, "layerCosts").pairBytes, null);
@@ -755,18 +744,7 @@ test("cleanup failure stops pricing for all services", async () => {
 test("missing history or a failed export prevents further exports for that prefix", async () => {
   const old = version("v1");
   const next = version("v2");
-  const reads: string[] = [];
-  const meter = createLayerMeter(
-    async (...args: string[]) => {
-      if (args.at(-1) === old.Id) throw new Error("history unavailable");
-      return ambiguous();
-    },
-    async (img: typeof old) => {
-      reads.push(img.Id);
-      if (img.Id === next.Id) throw new Error("export failed");
-      return img.config;
-    },
-  );
+  const { meter, reads } = configMeter({ [old.Id]: null }, next.Id);
   const missing = await layerCosts(meter, old, old, next);
   assert.equal(missing.pairBytes, null);
   assert.equal(reads.length, 0);
@@ -787,18 +765,8 @@ test("an unknown total skips otherwise recoverable exports in either image order
   const peer = version("peer");
   const peers = [missing, peer];
   const images = [app, dev, ...peers];
-  const reads: string[] = [];
-  const read = createLayerMeter(
-    async (...args: string[]) => {
-      if (args.at(-1) === missing.Id) throw new Error("history unavailable");
-      return ambiguous();
-    },
-    async (img: typeof dev) => {
-      reads.push(img.Id);
-      return img.config;
-    },
-  );
-  const totals = await read(images, ({ additional }) => [
+  const { meter, reads } = configMeter({ [missing.Id]: null });
+  const totals = await meter(images, ({ additional }) => [
     additional([app, dev], peers),
     additional([dev, app], peers),
   ]);
@@ -806,7 +774,7 @@ test("an unknown total skips otherwise recoverable exports in either image order
   assert.deepEqual(reads, []);
 
   // The same exports still serve a separate, recoverable cost.
-  const costs = await read(images, ({ additional }) => [
+  const costs = await meter(images, ({ additional }) => [
     additional([dev], peers),
     additional([dev, app], peers),
   ]);
@@ -822,13 +790,9 @@ test("separate services can first encounter ambiguity in the combined deployment
     source: { id: source.Id },
     candidates: [{ id: apps[i]!.Id, dev: apps[i]!.Id, compatible: true }],
   }));
-  const read = createLayerMeter(
-    async (...args: string[]) =>
-      args.at(-1)!.startsWith("sha256:") ? ambiguous() : "100",
-    async (img: (typeof apps)[number]) => img.config,
-  );
-  const report = await read(byId.values(), (meter) =>
-    selectDeployment(services, [[0, 0]], [], byId, meter),
+  const { meter } = configMeter({ a: "100", b: "100" });
+  const report = await meter(byId.values(), (price) =>
+    selectDeployment(services, [[0, 0]], [], byId, price),
   );
   assert.equal(report.selected.pairBytes, 90);
   assert.equal(report.selected.savings.pairSavedBytes, 110);
