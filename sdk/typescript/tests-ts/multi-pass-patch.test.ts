@@ -892,6 +892,8 @@ test("a saved batch publishes the reviewed patch and reports unconfirmed and con
   await writeFile(join(root, "unrelated.ts"), "staged separately\n");
   git(root, "add", "unrelated.ts");
   f.script.scores = [6];
+  f.script.feedback =
+    "The main path is fixed.\n\nThe fallback still accepts invalid input.";
   const url = "https://example.test/review/1";
   const drafts: (readonly string[])[] = [];
   const publish: TestDependencies["runRepositoryCommand"] = async (
@@ -969,7 +971,12 @@ test("a saved batch publishes the reviewed patch and reports unconfirmed and con
     scanId: "example",
     applied: true,
     patches: [
-      { status: "accepted", occurrenceId: "occ_0", score: 6 },
+      {
+        status: "accepted",
+        occurrenceId: "occ_0",
+        score: 6,
+        feedback: f.script.feedback,
+      },
       { status: "failed", occurrenceId: "occ_1" },
       { status: "already_fixed", occurrenceId: "occ_2", files: [] },
     ],
@@ -983,7 +990,10 @@ test("a saved batch publishes the reviewed patch and reports unconfirmed and con
   expect(request).toContain("Checked final occ_0");
   expect(request).not.toContain("Checked final occ_2");
   expect(request).not.toContain(fixedReport.summary);
-  expect(request).toContain("6/10 in its final review. Reviewed the diff.");
+  expect(stderr).toContain(f.script.feedback);
+  expect(request).toContain(
+    `6/10 in its final review.\n\n${f.script.feedback}`,
+  );
   expect(request).not.toContain("verified");
   const retry = () =>
     f.cli(["--resume-pr", result.pullRequest.branch], {

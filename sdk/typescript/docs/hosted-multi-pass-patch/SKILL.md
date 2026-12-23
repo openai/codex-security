@@ -63,8 +63,8 @@ Run `cs patch run init --input input.json --state "$STATE"`.
 Run `cs patch run finalize --state "$STATE"`. If `accepted`, return the best
 reviewed patch regardless of score. Include `candidate.output.patch` and
 `candidate.output.pr_desc_md` unchanged, `trees[candidate.patch_id]` and
-review evidence. Give `rating.score` out of 10 and explain it in one sentence
-using the judge’s rubric and `rating.feedback`. If `failed`, report `reason`.
+review evidence. Give `rating.score` out of 10 and quote `rating.feedback`
+verbatim. If `failed`, report `reason`.
 
 Include any gaps in isolation or verification. The CLI checks
 trees but cannot authenticate agent commands. Get separate authorization

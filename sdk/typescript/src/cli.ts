@@ -13194,10 +13194,10 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    progress.note(rating.feedback);
+    for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
     descriptions.set(i, {
       body: candidate.output.pr_desc_md,
-      reviewNote: `This patch received ${rating.score}/10 in its final review. ${rating.feedback}`,
+      reviewNote: `This patch received ${rating.score}/10 in its final review.\n\n${rating.feedback}`,
     });
     patches.push({
       ...id,

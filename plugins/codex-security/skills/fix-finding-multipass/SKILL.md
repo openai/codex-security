@@ -44,6 +44,6 @@ Choose the highest-scoring patch across all rounds, even if none qualified. Use 
 
 Replay the diff on a fresh copy of the base. If the Git tree ID differs from the reviewed tree ID, report the mismatch and stop.
 
-Return the unapplied diff, PR description and evidence. Include the score out of 10 in both the response and PR description. Use the [rubric](../../multi-pass/prompt/scoring/latest.txt) and judge’s feedback to explain the score and any remaining risk in one sentence.
+Return the unapplied diff, PR description and evidence. Include the [score](../../multi-pass/prompt/scoring/latest.txt) out of 10 and the judge’s verbatim feedback for the winning patch in both the response and PR description.
 
 Get separate authorization to apply, publish or close a finding.

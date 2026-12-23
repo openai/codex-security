@@ -68,7 +68,8 @@ resume.
 
 ## Review and resume
 
-The CLI explains the score in the terminal and any draft PR or merge request.
+The CLI shows the score and the judge’s full feedback in the terminal and
+any draft PR or merge request.
 Use `--json` for each patch’s `score`, `feedback`, checks and limitations.
 Repeat the command with the same checkout and options to resume. A missing
 tree check resumes at the judge, reusing completed reviews. Submodule edits
