@@ -132,7 +132,7 @@ for (const surface of ["CLI", "SDK"] as const) {
 }
 
 test.each(["account", "logout", "loginChatGPT"] as const)(
-  "SDK close cancels %s waiting for the credential-home lock",
+  "SDK close cancels a waiting %s without releasing the credential-home lock",
   async (operation) => {
     await using root = await scopedTemporaryDirectory("auth-cancel-");
     const environment = credentialEnvironment(root.path);
@@ -143,18 +143,33 @@ test.each(["account", "logout", "loginChatGPT"] as const)(
       resolveCodexCommand: invoke,
     });
     const release = await runtime.acquireCodexSecurityCredentialHomeLock(home);
+    const guard = join(home, ".codex-security-scan.sqlite3");
+    const before = await fs.stat(guard, { bigint: true });
     const pending = client[operation]();
+    let next;
     try {
       const signal = await expectLockWait(pending);
+      next = runtime.acquireCodexSecurityCredentialHomeLock(
+        home,
+        AbortSignal.timeout(10_000),
+      );
       const closing = client.close();
       expect(signal?.aborted).toBe(true);
       await closing;
       await expect(pending).rejects.toHaveProperty("name", "AbortError");
       if (operation !== "loginChatGPT") expect(invoke).not.toHaveBeenCalled();
+
+      await expectLockWait(next);
     } finally {
       await release();
       await Promise.allSettled([pending]);
+      if (next) {
+        const releaseNext = await next;
+        await releaseNext();
+      }
     }
+    expect(existsSync(join(home, ".codex-security-scan.lock"))).toBe(false);
+    expect((await fs.stat(guard, { bigint: true })).ino).toBe(before.ino);
   },
 );
 
