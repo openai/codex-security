@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -13,12 +14,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
 import { importModule, importPluginSource } from "./import-module.ts";
+import { installedPlugin } from "./support/commands.ts";
 
 const {
   setupTools,
@@ -47,7 +49,7 @@ const {
   },
 });
 
-function checkout(t: TestContext) {
+function checkout(t: TestContext, source?: string) {
   const root = realpathSync.native(
     mkdtempSync(join(tmpdir(), "native-history-")),
   );
@@ -69,6 +71,10 @@ function checkout(t: TestContext) {
   const git = (...args: string[]) =>
     execFileSync(tools.git, ["-C", repository, ...args]);
   git("init", "--quiet");
+  if (source) {
+    writeFileSync(join(repository, source), "fixture");
+    git("add", source);
+  }
   git(
     "-c",
     "user.name=Fixture",
@@ -97,7 +103,7 @@ function checkout(t: TestContext) {
       resolve(import.meta.dirname, "../.."),
     );
   }
-  return { repository, linked, outputs, path, start };
+  return { repository, linked, outputs, path, start, git: tools.git };
 }
 
 test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
@@ -277,6 +283,73 @@ for (const [type, high] of serials)
     } finally {
       db.close();
     }
+  });
+
+if (process.platform === "win32")
+  test("Windows Deep Scan target check accepts external Git from the MCP launcher", async (t) => {
+    const { repository, path, start, git } = checkout(t, "source.txt");
+    await start(repository, "registered");
+
+    // A launcher on another drive would pass even with the root lookup bug.
+    const drive = parse(git).root.toLowerCase();
+    const staging = [dirname(repository), process.env.USERPROFILE].find(
+      (path) =>
+        path && parse(realpathSync.native(path)).root.toLowerCase() === drive,
+    );
+    if (!staging) return t.skip("Set TEMP to a directory on the Git drive");
+    const plugin = mkdtempSync(
+      join(realpathSync.native(staging), "staged plugin-"),
+    );
+    t.after(() =>
+      rmSync(plugin, { recursive: true, force: true, maxRetries: 10 }),
+    );
+    const launcher = "launch_codex_security_mcp.cmd";
+    const scripts = join(plugin, "scripts");
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(join(plugin, "mcp"));
+    for (const file of [
+      join("scripts", launcher),
+      "mcp/server.mjs",
+      "mcp/server.mjs.br",
+    ])
+      copyFileSync(join(installedPlugin, file), join(plugin, file));
+
+    const check = (targetPath: string, selectedGit?: string) =>
+      execFileSync(
+        process.env.ComSpec!,
+        ["/d", "/c", `.\\${launcher}`, "--check-deep-scan-target"],
+        {
+          cwd: scripts,
+          env: {
+            ...process.env,
+            PATH: dirname(git),
+            CODEX_MCP_NODE_PATH: process.execPath,
+            CODEX_SECURITY_GIT: selectedGit,
+          },
+          input: JSON.stringify({
+            targetPath,
+            includePaths: ["."],
+            filePaths: [],
+            workbenchDatabasePath: path,
+          }),
+          encoding: "utf8",
+          stdio: "pipe",
+        },
+      );
+    assert.equal(check(repository, git), "ok");
+    assert.equal(check(repository), "ok");
+    const snapshot = resolve(repository, "..", "snapshot");
+    mkdirSync(snapshot);
+    writeFileSync(join(snapshot, "source.txt"), "fixture");
+    assert.equal(check(snapshot, git), "ok");
+
+    const unsafe = join(repository, "git.exe");
+    writeFileSync(unsafe, "fixture");
+    for (const target of [repository, snapshot])
+      assert.throws(
+        () => check(target, unsafe),
+        /outside the protected repository/u,
+      );
   });
 
 if (process.platform === "win32")
