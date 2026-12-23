@@ -92,6 +92,11 @@ test(
     const port = await listen(tcp);
     const proxy = createServer((_req, res) => res.writeHead(403).end());
     proxy.on("connect", (req, socket) => {
+      // CONNECT hands us the socket without HTTP's error handler. A client
+      // may reset it after receiving the reply. The probe checks its own status.
+      socket.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ECONNRESET") throw error;
+      });
       // The app server can use the same proxy for its own background requests.
       if (req.url !== "canary.invalid:443") {
         socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
