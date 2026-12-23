@@ -1570,6 +1570,7 @@ ${script}`,
     });
     expect(recover?.permissions).toEqual({ contents: "read" });
     expect(audit.if).toBeUndefined();
+    expect(audit["continue-on-error"]).toBeFalsy();
     for (const mode of ["publish", "recover", ""]) {
       const context = { needs: { verify: { outputs: { mode } } } };
       expect(expression(macos!.if!, context)).toBe(mode === "publish");
