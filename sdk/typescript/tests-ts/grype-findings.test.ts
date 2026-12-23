@@ -271,18 +271,23 @@ test("the declared checkout disambiguates an archive named like its member", () 
   );
 });
 
-test("aliased paths retain repeated members beyond the known parent", () => {
+test("aliased paths retain nested members beyond the known parent", () => {
   const path = "/checkout/real/app.war";
-  const parent = "dist/app.war!/a.jar";
-  const accessPath = "/" + parent + "!/a.jar";
-  const at = (fullPath: string) => {
-    const locations = [{ path, accessPath, fullPath }];
-    return project({ type: "java-archive", locations }, "/checkout");
-  };
-  const complete = at(accessPath);
-  for (const fullPath of [parent, path + "!/a.jar"]) {
-    const row = at(fullPath);
-    expect(row.evidence.locations?.[0]?.path).toBe("dist/app.war");
+  for (const [outer, parent, member, nested] of [
+    ["dist/app.war", "dist/app.war", "!/a.jar", "!/a.jar"],
+    ["dist/app.war", path, "!/a.jar", "!/a.jar"],
+    ["dist!/app.war", path, "!/a.jar", "!/b.jar"],
+    ["dist/app.war", path, ":lib/a.jar", "!/b.jar"],
+  ] as const) {
+    const accessPath = "/" + outer + member + nested;
+    const at = (path: string, fullPath: string) =>
+      project(
+        { type: "java-archive", locations: [{ path, accessPath, fullPath }] },
+        "/checkout",
+      );
+    const complete = at(outer, accessPath);
+    const row = at(path, parent + member);
+    expect(row.evidence.locations?.[0]?.path).toBe(outer);
     expect(row.source_finding_id).toBe(complete.source_finding_id);
   }
 });

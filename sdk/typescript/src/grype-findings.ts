@@ -144,16 +144,18 @@ function archivePaths(raw: string, access: string, java: boolean) {
     let name = nameOf(path);
     // The literal outer filename may end in the same bytes as the member.
     if (resolved.endsWith(name)) return "";
-    if (!literal && member && name.endsWith(member)) {
-      // A repeated member can end both the parent and a deeper access path.
-      // Anchor it to the known outer name, even under a directory alias.
-      if (resolved.endsWith(name.slice(0, -member.length))) return member;
+    if (!literal && member) {
+      // Anchor the full member chain, even when access uses a directory alias.
+      const sameTail = name.endsWith(member);
+      if (sameTail && resolved.endsWith(name.slice(0, -member.length)))
+        return member;
+      const parent = sameTail ? member : member + "!/";
       const outer = nameOf(full).slice(0, -member.length);
       for (const prefix of [outer, outer.slice(outer.lastIndexOf("/"))]) {
-        const start = name.indexOf(prefix + member);
+        const start = name.indexOf(prefix + parent);
         if (start >= 0) return name.slice(start + prefix.length);
       }
-      return member;
+      if (sameTail) return member;
     }
     if (literal || resolved.search(separator) >= 0) {
       const start = name.indexOf(resolved);
