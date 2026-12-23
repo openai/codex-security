@@ -64,6 +64,8 @@ updates:
         patterns: [pnpm/action-setup]
       install-action:
         patterns: [taiki-e/install-action]
+      upload-sarif:
+        patterns: [github/codeql-action/upload-sarif]
     commit-message:
       prefix: ci
 
