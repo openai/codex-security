@@ -22,13 +22,6 @@ describe("TypeScript package skeleton", () => {
   const ci = workflow("node-ci");
   const quality = workflow("test-quality");
 
-  expectTypeOf<AttackPathDataflow["transformations"]>().toEqualTypeOf<
-    string[] | undefined
-  >();
-  expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
-    string | undefined
-  >();
-
   type Revision = Extract<ScanTargetRecord, { kind: "git_revision" }>;
   type Snapshot = Exclude<ScanTargetRecord, Revision>;
   expectTypeOf<Revision["revision"]>().toEqualTypeOf<string>();
@@ -46,6 +39,13 @@ describe("TypeScript package skeleton", () => {
   type Screening = DeduplicationReviewRequest & { stage: "screening" };
   expectTypeOf<Handler<Screening>>().not.toExtend<
     DeduplicationReviewRunner["run"]
+  >();
+
+  expectTypeOf<AttackPathDataflow["transformations"]>().toEqualTypeOf<
+    string[] | undefined
+  >();
+  expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
+    string | undefined
   >();
 
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
