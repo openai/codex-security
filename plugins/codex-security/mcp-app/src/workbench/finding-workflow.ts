@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import {
   workflowBinding,
   type WorkflowBinding,
@@ -17,7 +18,6 @@ import {
   stringifyJson,
 } from "../helpers/json";
 import { isRecord } from "../record";
-import { storedCompletionWarnings } from "./scan-contract";
 import { setupTools } from "./repository-scope";
 import { directoryContentDigest, checkoutGit } from "./checkout-digest";
 import { prepareTargetCheck } from "./checked-target";
@@ -337,7 +337,9 @@ async function verifyReplay(db: DatabaseSync, id: string) {
     const { version, scan, tools, check } = transaction(db, "BEGIN", () => {
       const scan = query.get(id);
       if (!scan) throw new Error("Cannot verify the saved scan.");
-      const [warning] = targetWarnings(storedCompletionWarnings(scan));
+      const [warning] = targetWarnings(
+        storedCompletionWarnings(scan.completion_warnings_json),
+      );
       if (warning) throw new Error(warning);
       return {
         version: dataVersion(db),

@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -6,7 +7,6 @@ import { recordSealedFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
 import { isArray, isRecord } from "../record";
-import { storedCompletionWarnings } from "./scan-contract";
 import {
   bindFinalizationInputs,
   prepareScanFinalization,
@@ -226,7 +226,11 @@ async function sealScanLocked(
       req.claimToken,
       "Scan completion is owned by another continuation.",
     );
-    return completionContext(db, id, storedCompletionWarnings(scan));
+    return completionContext(
+      db,
+      id,
+      storedCompletionWarnings(scan.completion_warnings_json),
+    );
   }
   authorize(db, req);
   const completed = scan.status === "complete";
@@ -252,7 +256,7 @@ async function sealScanLocked(
         "Expected a sealed manifest for the completed scan.",
       );
   }
-  const warnings = storedCompletionWarnings(scan);
+  const warnings = storedCompletionWarnings(scan.completion_warnings_json);
   const warn = (message: string | null | undefined) => {
     if (message && !warnings.includes(message)) warnings.push(message);
   };

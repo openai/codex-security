@@ -5,7 +5,7 @@ import {
   requireUuid,
 } from "./scan-owner";
 import { sqliteBusy } from "../sqlite";
-import { reviewedFileCount } from "./scan-summary";
+import { reviewedFileCount, storedCompletionWarnings } from "./scan-summary";
 import { tableColumns } from "./sqlite-rows";
 import { scopeCount } from "./scope-count";
 import { requireGeneration } from "./deep-coordinator";
@@ -178,10 +178,10 @@ function refreshScopeFileCount(
 function modelProgress(database: DatabaseSync, scanId: string) {
   const row = database
     .prepare(
-      "SELECT json_quote(user_context) AS context, completion_warnings_json AS warnings FROM scans WHERE id=?",
+      "SELECT json_quote(user_context) AS context, completion_warnings_json FROM scans WHERE id=?",
     )
     .get(scanId)!;
-  const warnings = parseJson(String(row.warnings)) as string[];
+  const warnings = storedCompletionWarnings(row.completion_warnings_json);
   return {
     scanId,
     progress: scanProgressResult(database, scanId).progress,

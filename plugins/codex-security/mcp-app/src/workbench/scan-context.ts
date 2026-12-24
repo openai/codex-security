@@ -13,7 +13,11 @@ import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
 import { scanReader } from "./completion-binding";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
-import { latestActivity, storedCost } from "./scan-summary";
+import {
+  latestActivity,
+  storedCost,
+  storedCompletionWarnings,
+} from "./scan-summary";
 import {
   requireScanHistory,
   resolveScanId,
@@ -170,7 +174,7 @@ export function scanResult(
     targetSummary: scan.target_summary,
     updatedAt: latest,
     userContext: scan.user_context,
-    warnings: parseJson(String(scan.completion_warnings_json)),
+    warnings: storedCompletionWarnings(scan.completion_warnings_json),
   };
   const loadFiles = scanFiles(database, scan, includeCoverageDetails);
   const load = async () => {

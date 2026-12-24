@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { basename } from "node:path";
@@ -11,7 +12,6 @@ import { recordSealedFindingUpdates } from "./finding-updates";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
-import { storedCompletionWarnings } from "./scan-contract";
 import {
   checkpointReviewState,
   prepareScanFinalization,
@@ -556,7 +556,7 @@ export async function prepareRetention(
           externalAggregate,
         ));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
-  const stored = storedCompletionWarnings(scan);
+  const stored = storedCompletionWarnings(scan.completion_warnings_json);
   const warnings = stored.filter(
     (warning) => !warning.startsWith(publicationWarning),
   );
@@ -665,7 +665,9 @@ export async function publishAfterStop(
     await publish();
   } catch (error) {
     const scan = completionScan(db, id);
-    const warnings = new Set<string>(storedCompletionWarnings(scan));
+    const warnings = new Set<string>(
+      storedCompletionWarnings(scan.completion_warnings_json),
+    );
     warnings.add(publicationWarning + " " + (error as Error).message);
     db.prepare("UPDATE scans SET completion_warnings_json=? WHERE id=?").run(
       JSON.stringify([...warnings]),

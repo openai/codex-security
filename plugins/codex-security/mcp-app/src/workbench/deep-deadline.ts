@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
 import {
   recoverUnsealedFindings,
@@ -7,7 +8,6 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { recoverSavedDraft } from "../artifact-scan-draft";
 import { isArray, isRecord } from "../record";
-import { storedCompletionWarnings } from "./scan-contract";
 import { contractJson } from "../contract-json";
 import {
   checkpointReviewState,
@@ -203,7 +203,7 @@ export async function prepareDeepDeadline(
     "scan-manifest.json",
     encode({ ...prepared.manifest, scan: body }),
   );
-  const warnings = storedCompletionWarnings(scan);
+  const warnings = storedCompletionWarnings(scan.completion_warnings_json);
   warnings.push(...plan.warnings, ...prepared.warnings);
   return async (commit: (verify: () => void) => void) => {
     await publishStoppedOutputs(

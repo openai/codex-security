@@ -1,7 +1,5 @@
-import {
-  expectedCoverageMode,
-  storedCompletionWarnings,
-} from "./scan-contract";
+import { storedCompletionWarnings } from "./scan-summary";
+import { expectedCoverageMode } from "./scan-contract";
 import { hash } from "node:crypto";
 import { join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -65,7 +63,16 @@ function supportsFeed(scan: CompletionScan, checkpoint = false) {
 type Preview = z.infer<typeof findingPreviewSchema>;
 type Update = z.infer<typeof findingUpdateSchema>;
 
-function preview(finding: Pick<Finding, keyof Preview>): Preview {
+// Older occurrence indexes contain just the fields used by the preview.
+const indexedPreview = z.object({
+  title: z.string(),
+  summary: z.string(),
+  severity: z.object({ level: z.string() }),
+  validation: z.object({ summary: z.string().nullish() }).nullish(),
+  locations: z.array(z.object({ path: z.string(), startLine: z.int() })),
+});
+
+function preview(finding: z.infer<typeof indexedPreview>): Preview {
   return {
     title: truncateUtf8(finding.title, 512),
     summary: truncateUtf8(finding.summary, 2000),
@@ -130,9 +137,9 @@ function* changes(
     if (stage === "retained" && old?.kind !== "withdrawn") continue;
     const fields = fieldHashes(finding);
     const observed = old && old.kind !== "withdrawn";
-    const prior = observed
-      ? (JSON.parse(old.fields_json) as ReturnType<typeof fieldHashes>)
-      : {};
+    const prior: unknown = observed ? JSON.parse(old.fields_json) : {};
+    if (!isRecord(prior))
+      throw new Error("Invalid saved finding field hashes.");
     const changed = observed
       ? [...new Set([...Object.keys(prior), ...Object.keys(fields)])]
           .filter((key) => prior[key] !== fields[key])
@@ -414,23 +421,23 @@ function indexedUpdates(
     )
     .all(scanId, limit, after)
     .map((row, index) => {
-      let finding = JSON.parse(String(row.details_json)) as Parameters<
-        typeof preview
-      >[0];
-      if (!Object.keys(finding).length) {
+      let finding: unknown = JSON.parse(String(row.details_json));
+      if (isRecord(finding) && !Object.keys(finding).length) {
         // The oldest occurrence index stored the preview in separate columns.
         finding = {
-          title: row.title as string,
-          summary: row.summary as string,
-          severity: { level: row.severity as Finding["severity"]["level"] },
+          title: row.title,
+          summary: row.summary,
+          severity: { level: row.severity },
           locations: db
             .prepare(
               `SELECT relative_path AS path,start_line AS startLine FROM finding_locations
             WHERE occurrence_id=? ORDER BY sort_order LIMIT ?`,
             )
-            .all(row.id, locationLimit) as Finding["locations"],
+            .all(row.id, locationLimit),
         };
       }
+      if (!indexedPreview.validate(finding))
+        throw new Error("Invalid indexed finding preview.");
       return {
         cursor: after + index + 1,
         findingId: row.finding_id,
@@ -482,9 +489,9 @@ export async function listFindingUpdates(db: DatabaseSync, request: unknown) {
       )
       .all(id, after, limit + 1) as Entry[];
     if (scan.status === "complete" && rows.length <= limit) {
-      const replay = storedCompletionWarnings(scan).some((warning) =>
-        warning.startsWith(finalWarning),
-      );
+      const replay = storedCompletionWarnings(
+        scan.completion_warnings_json,
+      ).some((warning) => warning.startsWith(finalWarning));
       if (
         !rows.length &&
         !db

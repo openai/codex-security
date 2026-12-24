@@ -4,7 +4,7 @@ import {
   parseJson,
   requireFiniteNumbers,
 } from "../helpers/json.ts";
-import { isArray, isRecord } from "../record.ts";
+import { isArray, isRecord, isStringList } from "../record.ts";
 import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
@@ -89,6 +89,15 @@ export function receiptScope<T>(scope: T[]) {
     : scope;
 }
 
+export function storedCompletionWarnings(value: SQLOutputValue): string[] {
+  const warnings = parseJson(String(value));
+  if (!isStringList(warnings))
+    throw new Error(
+      "Stored scan completion warnings must be a list of strings.",
+    );
+  return warnings;
+}
+
 export function storedCost(value: SQLOutputValue) {
   if (value === null) return {};
   const stored = parseJson(String(value));
@@ -118,7 +127,7 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
     lifecycle: parseJson(String(row.lifecycle_json)),
     ...(row.completion_warnings_json === "[]"
       ? {}
-      : { warnings: parseJson(String(row.completion_warnings_json)) }),
+      : { warnings: storedCompletionWarnings(row.completion_warnings_json) }),
     findingCount: row.finding_count,
     handoffStatus: row.handoff_status,
     mode: row.mode,

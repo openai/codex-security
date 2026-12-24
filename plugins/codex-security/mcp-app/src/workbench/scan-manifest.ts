@@ -7,7 +7,7 @@ import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { SealedContractError } from "../contract-values";
 import { parseJson } from "../helpers/json";
-import { isRecord } from "../record";
+import { isRecord, isStringList } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
   comparisonReader,
@@ -19,7 +19,6 @@ import {
 import { scanLocalRegularFile } from "./finding-artifacts";
 import {
   expectedCoverageMode,
-  isPathList,
   registeredPathParts,
   scanContract,
 } from "./scan-contract";
@@ -83,7 +82,7 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
       scope.excludePaths,
       expected.scope.requiredExcludePaths,
     ) ||
-    !isPathList(scope.includePaths)
+    !isStringList(scope.includePaths)
   )
     return false;
   const prefix = registeredPathParts(String(scan.scope));
@@ -218,8 +217,8 @@ async function coverageFields(
   const { mode, includePaths, excludePaths, explicitExclusions } = coverage;
   if (
     typeof mode !== "string" ||
-    !isPathList(includePaths) ||
-    !isPathList(excludePaths) ||
+    !isStringList(includePaths) ||
+    !isStringList(excludePaths) ||
     !Array.isArray(explicitExclusions)
   )
     return;

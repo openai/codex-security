@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
 import type { TargetKind } from "../models";
-import { isArray, isRecord } from "../record";
+import { isRecord, isStringList } from "../record";
 import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
@@ -34,18 +34,6 @@ export function expectedCoverageMode(
   return scan.mode === "deep" ? "deep_repository" : "repository";
 }
 
-export function storedCompletionWarnings(scan: Row): string[] {
-  const warnings: unknown = JSON.parse(String(scan.completion_warnings_json));
-  if (
-    !isArray(warnings) ||
-    !warnings.every((warning) => typeof warning === "string")
-  )
-    throw new Error(
-      "Stored scan completion warnings must be a list of strings.",
-    );
-  return warnings;
-}
-
 export function storedDiffTarget(row: Row) {
   if (!row.diff_target_kind) return null;
   return {
@@ -68,12 +56,6 @@ function allowedKinds(scan: Row): TargetKind[] {
     : ["git_worktree"];
 }
 
-export function isPathList(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((path) => typeof path === "string")
-  );
-}
-
 // Registration treats empty segments and "." as aliases, but preserves "..".
 export function registeredPathParts(path: string) {
   return path.split("/").filter((part) => part && part !== ".");
@@ -85,7 +67,7 @@ export function registeredDiffPaths(saved: SQLOutputValue) {
   const scopes = parseJson(String(saved));
   if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
   const paths = scopes.diffPaths;
-  return isPathList(paths) ? new Set(paths) : null;
+  return isStringList(paths) ? new Set(paths) : null;
 }
 
 export function registeredPathSelection(
@@ -107,7 +89,7 @@ export function scanRecipe(scan: Row) {
 }
 
 function registeredPaths(value: unknown) {
-  if (!isPathList(value)) throw new Error("Invalid registered scan paths.");
+  if (!isStringList(value)) throw new Error("Invalid registered scan paths.");
   return value;
 }
 
