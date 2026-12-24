@@ -63,6 +63,7 @@ test("pnpm reads package releases once across peers, excluding local and Git sou
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
 /codec@2.0.0(peer@3): {}
 /codec/2.0.0_peer@4: {}
+codec/2.0.1_peer@4.0.0: {}
 registry.example.org/codec/2.1.0_peer@4: {}
 localhost+4873/@lib/codec@2.2.0(peer@3): {}
 local@link:../local: {}
@@ -80,6 +81,7 @@ snapshots:
   const expected: PackagePin[] = [
     { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
     { ecosystem: "npm", name: "codec", version: "2.0.0" },
+    { ecosystem: "npm", name: "codec", version: "2.0.1" },
     { ecosystem: "npm", name: "codec", version: "2.1.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.2.0" },
   ];

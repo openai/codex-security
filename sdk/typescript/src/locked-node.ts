@@ -47,9 +47,10 @@ export function npmPackages(text: string) {
   return distinctReleases(pins);
 }
 
-// Older IDs can have a registry host and +port. Exclude protocols and peer suffixes.
+// Older IDs can have a registry host and +port. In name/1.2.3_peer@4
+// the first segment is the package, even without a leading slash.
 export const pnpmPackageId =
-  /^(?:[a-zA-Z0-9][\w.-]*(?:\+\d+)?\/|\/)?((?:@[^/]+\/)?[^/@:]+)[@/]([^(_]+)/u;
+  /^(?:\/|[a-zA-Z0-9][\w.-]*(?:\+\d+)?\/(?!v?\d+\.\d+\.\d+[-+_(]))?((?:@[^/]+\/)?[^/@:]+)[@/]([^(_]+)/u;
 
 type Warn = (message: string) => void;
 
