@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { runInNewContext } from "node:vm";
 import { renderDependencyCode } from "../src/validation/report/audit.js";
 import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
+import { reportInteractions } from "../src/validation/report/ui.js";
 import {
   renderDependencyReportMarkdown,
   summarizeDependencyReport,
@@ -61,6 +63,74 @@ function panel(html: string, id: string) {
   if (!article) throw new Error("Missing finding: " + id);
   return article;
 }
+
+function reportSearch(html: string) {
+  const links = elements(html, "[data-entry]", [
+    "data-entry",
+    "data-search-text",
+  ]).map(({ text, attrs }) => ({
+    textContent: text,
+    dataset: {
+      entry: attrs["data-entry"],
+      searchText: attrs["data-search-text"],
+    },
+    hidden: false,
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+  }));
+  let filter = () => {};
+  const search = {
+    value: "",
+    addEventListener(_type: string, listener: () => void) {
+      filter = listener;
+    },
+  };
+  runInNewContext(reportInteractions, {
+    URL,
+    location: { href: "https://report.example/" },
+    history: { state: null, replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    document: {
+      documentElement: { classList: { add() {} } },
+      addEventListener() {},
+      getElementById: (id: string) =>
+        id ? { id, closest: () => null, querySelector: () => null } : null,
+      querySelector: (selector: string) =>
+        selector === "[data-search]" ? search : null,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-entry]" ? links : [],
+    },
+  });
+  return (query: string) => {
+    search.value = query;
+    filter();
+    return links.flatMap(({ hidden }, index) => (hidden ? [] : [index]));
+  };
+}
+
+test("report search finds composed and decomposed file names", () => {
+  const names = ["src/plain.ts", "src/Résumé.ts", "src/설정.ts"];
+  for (const stored of ["NFC", "NFD"]) {
+    const find = reportSearch(
+      renderRepository(
+        report(
+          names.map((name, index) =>
+            reviewed(index, { location: name.normalize(stored) }),
+          ),
+        ),
+      ),
+    );
+    expect(find("")).toEqual([0, 1, 2]);
+    expect(find("PLAIN")).toEqual([0]);
+    expect(find("src/re")).toEqual([]);
+    for (const typed of ["NFC", "NFD"]) {
+      expect(find("RÉSUMÉ".normalize(typed))).toEqual([1]);
+      expect(find(" src  설정 ".normalize(typed))).toEqual([2]);
+    }
+  }
+});
 
 test("first-party results keep the supplied identity, verdict and cited evidence across formats", () => {
   const input = {

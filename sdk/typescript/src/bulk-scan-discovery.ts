@@ -345,6 +345,10 @@ function promptChoice<Value>({ label, value, short }: PromptOption<Value>) {
   return { name: label, value, short };
 }
 
+function folded(value: string) {
+  return value.normalize("NFD").toLowerCase().normalize("NFC");
+}
+
 export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
   const context = (signal?: AbortSignal) => {
     const stream = new Writable({
@@ -405,12 +409,12 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                   },
                 },
           source: (term) => {
-            const query = term?.toLowerCase() ?? "";
+            const query = folded(term ?? "");
             return options
-              .filter(
-                ({ label, searchText }) =>
-                  label.toLowerCase().includes(query) ||
-                  searchText?.toLowerCase().includes(query),
+              .filter(({ label, searchText = "" }) =>
+                [label, searchText].some((text) =>
+                  folded(text).includes(query),
+                ),
               )
               .map(promptChoice);
           },

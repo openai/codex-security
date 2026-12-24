@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { Octokit } from "@octokit/core";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import {
+  createTerminalPrompt,
   runBulkScanWizard,
   type BulkScanDiscoveryDependencies,
   type BulkScanPrompt,
@@ -369,5 +370,49 @@ describe("bulk scan repository discovery", () => {
       runBulkScanWizard(dependencies, AbortSignal.abort()),
     ).rejects.toThrow();
     expect(createGitHub).not.toHaveBeenCalled();
+  });
+
+  test("finds composed and decomposed names in the terminal picker", async () => {
+    const search = { ...(await import("@inquirer/search")) };
+    let term: string | undefined;
+    mock.module("@inquirer/search", () => ({
+      ...search,
+      default: async (config: Parameters<typeof search.default>[0]) =>
+        config.source(term, { signal: new AbortController().signal }),
+    }));
+    try {
+      const prompt = createTerminalPrompt({ write: () => true });
+      const names = ["acme/plain", "acme/Résumé", "acme/설정"];
+      for (const stored of ["NFC", "NFD"]) {
+        const options = names.flatMap((name) => [
+          { label: name.normalize(stored), value: name },
+          {
+            label: "clipped…",
+            searchText: name.normalize(stored),
+            value: name,
+          },
+        ]);
+        const found = async (typed?: string) => {
+          term = typed;
+          const choices: unknown = await prompt.select("Repository", options);
+          return (choices as { value: string }[]).map(({ value }) => value);
+        };
+        expect(await found()).toEqual(names.flatMap((name) => [name, name]));
+        expect(await found("PLAIN")).toEqual(["acme/plain", "acme/plain"]);
+        expect(await found("re")).toEqual([]);
+        for (const typed of ["NFC", "NFD"]) {
+          expect(await found("RÉSUMÉ".normalize(typed))).toEqual([
+            "acme/Résumé",
+            "acme/Résumé",
+          ]);
+          expect(await found("설정".normalize(typed))).toEqual([
+            "acme/설정",
+            "acme/설정",
+          ]);
+        }
+      }
+    } finally {
+      mock.module("@inquirer/search", () => search);
+    }
   });
 });
