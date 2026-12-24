@@ -1,3 +1,4 @@
+import type { DeepSession } from "./session-schema.js";
 import {
   WORKER_DRAFT_TOOL,
   effectiveWriterSettings,
@@ -315,12 +316,7 @@ export async function prepareCliDeepScanSession(
   options: RuntimeConfigReadOptions & {
     prompt: string;
   },
-): Promise<{
-  threadId: string;
-  model: string;
-  reasoningEffort?: string;
-  permissionProfile: unknown;
-}> {
+): Promise<DeepSession> {
   return withPreflightClient(options, async (client) => {
     const response = await client.request("thread/start", {
       cwd: options.cwd,

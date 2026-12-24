@@ -21,6 +21,7 @@ for (const module of [
   "xml-encoding",
   "cli-daybreak",
   "codex-prompt",
+  "deep-scan/session-schema",
   "deduplication/refusal",
   "exclusion-alias",
   "finding-prompt",

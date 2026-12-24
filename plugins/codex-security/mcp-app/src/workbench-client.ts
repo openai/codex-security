@@ -1,4 +1,8 @@
-import { commands, type PayloadCommand } from "./workbench/cli-options.js";
+import {
+  commands,
+  isCommand,
+  type PayloadCommand,
+} from "./workbench/cli-options.js";
 import { execFile } from "node:child_process";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -117,7 +121,7 @@ function workbenchExitMessage(error: unknown, command: string) {
 function workbenchTimeout(command: string, returnsContext: boolean): number {
   const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
   const longRunningCommand =
-    Object.hasOwn(commands, command) && commands[command].longRunning;
+    isCommand(command) && commands[command].longRunning;
   return contextHandoff || longRunningCommand ? 300_000 : 30_000;
 }
 
