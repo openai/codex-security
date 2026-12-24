@@ -262,6 +262,33 @@ test("package matching uses a known ecosystem from either side and preserves unq
   expect(matchesPackage(python, { ...python, ecosystem: "npm" })).toBe(false);
 });
 
+test("crates.io packages match across case, hyphens and underscores", () => {
+  const crate = { name: "Sample_codec", ecosystem: "crates.io" };
+  const alias = { ...crate, name: "sample-codec" };
+  expect(matchesPackage(crate, alias)).toBe(true);
+  expect(matchesPackage(alias, crate)).toBe(true);
+  expect(matchesPackage(crate, { ...crate, name: "samplecodec" })).toBe(false);
+  expect(matchesPackage(crate, { ...crate, name: "sample.codec" })).toBe(false);
+  // Other registries can publish both spellings as different packages.
+  for (const ecosystem of ["npm", "Go"])
+    expect(
+      matchesPackage({ ...crate, ecosystem }, { ...alias, ecosystem }),
+    ).toBe(false);
+  expect(matchesPackage(crate, { name: alias.name })).toBe(false);
+
+  const events = [{ introduced: "0" }, { fixed: "0.12.1" }];
+  const advisories = [crate, alias].map((pkg, i) => ({
+    id: "SAMPLE-" + i,
+    url: "https://example.invalid/advisory",
+    affected: [{ package: pkg, ranges: [{ type: "SEMVER", events }] }],
+  }));
+  for (const advisory of advisories) {
+    expect(affectedByFrozenVersion(alias, "0.12.0", [advisory])).toBe(true);
+    expect(affectedByFrozenVersion(alias, "0.12.1", [advisory])).toBe(false);
+  }
+  expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(1);
+});
+
 test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem", () => {
   const sinks = (otherEcosystem: string) =>
     effectiveSinks({

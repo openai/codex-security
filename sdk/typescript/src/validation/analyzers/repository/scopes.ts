@@ -3,7 +3,11 @@ import {
   githubPackages,
   type FrozenDependencyAdvisory,
 } from "../../advisory.js";
-import { pythonName, type DependencyPackage } from "../../package.js";
+import {
+  crateName,
+  pythonName,
+  type DependencyPackage,
+} from "../../package.js";
 import { z } from "zod";
 
 export const scopeSchema = z.strictObject({
@@ -32,7 +36,11 @@ function issuePackages(
   ]) {
     if (!entry) continue;
     const name =
-      entry.ecosystem === "PyPI" ? pythonName(entry.name) : entry.name;
+      entry.ecosystem === "PyPI"
+        ? pythonName(entry.name)
+        : entry.ecosystem === "crates.io"
+          ? crateName(entry.name)
+          : entry.name;
     const key = JSON.stringify([entry.ecosystem, name]);
     if (leads.has(key)) continue;
     leads.set(key, {

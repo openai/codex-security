@@ -8,7 +8,11 @@ import {
   groupOsvAliases,
   osvLeadRecord,
 } from "./validation/advisory.js";
-import { type DependencyPackage, pythonName } from "./validation/package.js";
+import {
+  crateName,
+  type DependencyPackage,
+  pythonName,
+} from "./validation/package.js";
 
 export const packagePin = z.object({
   ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
@@ -70,6 +74,13 @@ export function packageKey({ ecosystem, name }: DependencyPackage) {
   return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
 }
 
+// Match a crate by any spelling, but report the name the checkout uses.
+function advisoryKey(pkg: DependencyPackage) {
+  return pkg.ecosystem === "crates.io"
+    ? pkg.ecosystem + ":" + crateName(pkg.name)
+    : packageKey(pkg);
+}
+
 export function releaseKey(pin: PackagePin) {
   const version =
     pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
@@ -110,7 +121,7 @@ export async function matchDependencies(
   request: LeadRequest = fetch,
   onInconclusive?: (comparison: InconclusiveComparison) => void,
 ) {
-  const releases = Map.groupBy(pins, packageKey);
+  const releases = Map.groupBy(pins, advisoryKey);
   const matches = new Set<InstalledPackage>();
   const advisories: MatchedAdvisory[] = [];
   let inconclusive = 0;
@@ -123,9 +134,9 @@ export async function matchDependencies(
       for (const entry of record.affected ?? []) {
         // One advisory can appear in more than one ecosystem archive.
         if (entry.package?.ecosystem !== ecosystem) continue;
-        const key = packageKey(entry.package);
-        const versions = releases.get(key);
+        const versions = releases.get(advisoryKey(entry.package));
         if (!versions) continue;
+        const key = packageKey(versions[0]!);
         const affected = [];
         for (const pin of versions) {
           const match = affectedByOsvEntry(

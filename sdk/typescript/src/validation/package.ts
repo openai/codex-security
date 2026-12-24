@@ -39,6 +39,12 @@ export function pythonName(name: string) {
   return name.replace(pythonNameSeparator, "-").toLowerCase();
 }
 
+// crates.io reserves every spelling that differs only in case or in - and _.
+// Advisories can name a crate by a spelling other than the published one.
+export function crateName(name: string) {
+  return name.replaceAll("_", "-").toLowerCase();
+}
+
 type PackageName = { name: string; ecosystem?: string };
 
 export function matchesPackage(
@@ -51,9 +57,12 @@ export function matchesPackage(
     expected.ecosystem !== observed.ecosystem
   )
     return false;
-  return (expected.ecosystem ?? observed.ecosystem) === "PyPI"
-    ? pythonName(expected.name) === pythonName(observed.name)
-    : expected.name === observed.name;
+  if ((expected.ecosystem ?? observed.ecosystem) === "PyPI")
+    return pythonName(expected.name) === pythonName(observed.name);
+  // A name without an ecosystem keeps its exact spelling.
+  if (expected.ecosystem === "crates.io" && observed.ecosystem === "crates.io")
+    return crateName(expected.name) === crateName(observed.name);
+  return expected.name === observed.name;
 }
 
 // A frame without an ecosystem can match a PyPI spelling and an exact name
