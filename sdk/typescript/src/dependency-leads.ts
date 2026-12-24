@@ -150,18 +150,14 @@ export async function matchDependencies(
           }
         }
         if (!affected.length) continue;
-        const severity =
+        const severity = (
           entry.database_specific?.severity ??
           record.database_specific?.severity ??
-          "UNRATED";
+          "UNRATED"
+        ).toUpperCase();
         const symbols = affectedSymbols(entry);
         for (const [key, pins] of Map.groupBy(affected, packageKey))
-          selected.push({
-            key,
-            severity: severity.toUpperCase(),
-            symbols,
-            pins,
-          });
+          selected.push({ key, severity, symbols, pins });
       }
       // A match in any affected entry settles this release for this advisory.
       for (const { key, pin, entry } of undecided) {
