@@ -18,6 +18,7 @@ import {
 import { sameCheckedFileDevice } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import { resolveInputPath, resolveParentTraversal } from "./runtime.js";
+import { inputFileRoots } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 import { decodeUtf8Input } from "./utf8.js";
 import type { ScanPromptSettings } from "./scan-settings.js";
@@ -155,22 +156,17 @@ export async function withRegularInputFile<T>(
   if (!selected.isFile()) {
     throw new CodexSecurityError("Input files must be regular files.");
   }
-  const canonical = join(
-    await realpath(await resolveParentTraversal(dirname(path))),
-    basename(path),
-  );
-  const roots = typeof repository === "string" ? [repository] : repository;
-  await checkDocumentPath(
-    path,
-    canonical,
-    Array.isArray(roots)
-      ? await Promise.all(
-          roots.map(async (root: string) =>
-            realpath(await resolveParentTraversal(root)),
-          ),
-        )
-      : roots,
-  );
+  const resolveDirectory = async (path: string) =>
+    realpath(await resolveParentTraversal(path));
+  const canonical = join(await resolveDirectory(dirname(path)), basename(path));
+  // A saved checkout must still exist even when the file is selected directly.
+  if (typeof repository === "string")
+    repository = await resolveDirectory(repository);
+  await checkDocumentPath(path, canonical, async () => {
+    if (typeof repository === "string") return inputFileRoots(repository);
+    if (typeof repository === "function") return repository();
+    return repository && Promise.all(repository.map(resolveDirectory));
+  });
   return withCheckedFile(
     canonical,
     selected,

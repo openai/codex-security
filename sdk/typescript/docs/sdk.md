@@ -213,6 +213,13 @@ const result = await security.run("/path/to/repository", {
 excludes all descendants, and exclusions take precedence over `target`. The default
 is no exclusions. Requested exclusions are recorded in `result.manifest.scan.scope.excludePaths`.
 
+For new local repository and path scans, that list can include the spelling on
+disk when names differ in case or Unicode normalization and identify the same
+entry. It can also include paths reached through selected links. If `alias`
+links to `src`, then `target: ["alias"]` with `excludePaths: ["alias/skip"]`
+also excludes `src/skip`. With `target: ["src"]`, the same exclusion leaves
+`src/skip` in scope. Hosted and resumed scans use their registered exclusions unchanged.
+
 | Option                                      | Use                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
@@ -233,7 +240,9 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
 | `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
 
-Save scan, validation, and post-scan prompt files as UTF-8.
+Save scan, validation, and post-scan prompt files as UTF-8. Select external
+files directly. Even when scanning a subdirectory, a directory link in an
+enclosing checkout cannot supply a prompt file from outside that checkout.
 
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
@@ -591,6 +600,10 @@ Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
+
+`onMeasurement`, `onUsage`, and `onUsageObservation` can return a promise.
+The scan continues without waiting for it. If it rejects, the SDK reports
+the observer name and error to `onObserverError` when provided.
 
 On a local Windows drive, `onActivity` can report a repository-relative path
 when the tool spells the checkout directory with different casing. The SDK

@@ -1,13 +1,10 @@
 import { hash } from "node:crypto";
 import { join } from "node:path";
-import { budgetStop, committedBudgetStop } from "./completion-stop";
-import { completeLocked } from "./scan-completion";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
 import { completionDocument } from "./completion-parent";
-import { completionScan, readCompletionFile } from "./completion-binding";
-import { withScanCompletionLock } from "./completion-lock";
+import { readCompletionFile } from "./completion-binding";
 import { cancelActiveWorkers, markRunningScanFailed } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import {
@@ -179,22 +176,29 @@ function legacyDeepReview(db: DatabaseSync, id: string, dir: string) {
   }
 }
 
-async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
+export function parseStopRequest(
+  command: "cancel-scan" | "fail-scan",
+  payload: unknown,
+): Stop {
+  const request = (command === "cancel-scan" ? cancel : fail).parse(payload);
+  request.scanId = requireUuid(request.scanId, "scan-id");
+  if (!("message" in request) && request.threadId !== undefined)
+    request.threadId = optionalText(request.threadId, 512) ?? "";
+  return request;
+}
+
+export function authorizeStop(db: DatabaseSync, request: Stop) {
+  const receipt = parseScanCost(request.costJson);
+  return { request, receipt, owner: authorize(db, request) };
+}
+
+export async function recordStopLocked(
+  db: DatabaseSync,
+  state: string,
+  { request, receipt, owner }: ReturnType<typeof authorizeStop>,
+) {
   const { scanId } = request;
   const failure = "message" in request;
-  if (!failure && request.threadId !== undefined) {
-    request.threadId = optionalText(request.threadId, 512) ?? "";
-  }
-
-  const receipt = parseScanCost(request.costJson);
-  const owner = authorize(db, request);
-  const saved = completionScan(db, scanId);
-  if (budgetStop(saved)) {
-    if (!failure)
-      throw new Error("This scan already stopped at its cost limit.");
-    return completeLocked(db, state, "complete-scan", request);
-  }
-  if (failure && committedBudgetStop(saved)) return stoppedContext(db, scanId);
   const { dir } = db
     .prepare("SELECT json_quote(scan_dir) AS dir FROM scans WHERE id=?")
     .get(scanId)!;
@@ -279,28 +283,4 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   const context = await stoppedContext(db, scanId);
   if (!context) throw new Error("Could not read the stopped scan.");
   return failure ? context : { ...context.workspace, canceledScanId: scanId };
-}
-
-export function failScanLocked(
-  db: DatabaseSync,
-  state: string,
-  request: Omit<z.infer<typeof fail>, "message"> & { message?: string },
-) {
-  return stopLocked(db, state, {
-    ...request,
-    message: request.message ?? "",
-  });
-}
-
-export async function stopScan(
-  db: DatabaseSync,
-  state: string,
-  command: "cancel-scan" | "fail-scan",
-  payload: unknown,
-) {
-  const request = (command === "cancel-scan" ? cancel : fail).parse(payload);
-  request.scanId = requireUuid(request.scanId, "scan-id");
-  return withScanCompletionLock(state, request.scanId, () =>
-    stopLocked(db, state, request),
-  );
 }

@@ -509,6 +509,28 @@ test(
 );
 
 test(
+  "a filesystem-root launch directory does not hide the installed Git",
+  linux,
+  async (t) => {
+    const { root } = await checkout(t);
+    const { record, list, scope } = registration(t);
+    const cwd = process.cwd();
+    t.after(() => process.chdir(cwd));
+    process.chdir("/");
+    record(root, "first");
+    for (const configured of [gitPath, undefined]) {
+      const restore = replaceEnvironment({ CODEX_SECURITY_GIT: configured });
+      try {
+        assert.equal(scope(root)?.checkout?.root, root);
+        assert.deepEqual(list(root), ["first"]);
+      } finally {
+        restore();
+      }
+    }
+  },
+);
+
+test(
   "configured Git cannot be borrowed from another recorded checkout",
   linux,
   async (t) => {

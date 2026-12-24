@@ -686,25 +686,40 @@ describe("saved scan logs", () => {
     ).toEqual(owned);
   });
 
-  test("legacy saved links recover orphaned scan turns without later private work", async () => {
+  test("legacy links recover worker turns after a pause without shared or later private work", async () => {
     const home = await temporaryHome();
     const audit = taskEvent("task_started", "audit", during);
     const followup = taskEvent("task_started", "private", finish);
-    await writeSession(home, "child", [audit, followup], {
-      parent: "expired",
-      timestamp: during,
+    const write = (parent = "expired", timestamp = during) =>
+      writeSession(home, "child", [audit, followup], { parent, timestamp });
+    await write();
+    await writeSession(home, "owner", [legacyMessage("private")], {
+      timestamp: start,
     });
     const scan = {
-      ...parentScan(),
+      ...desktop,
+      continuationThreadId: "owner",
+      quotaPausedAt: during,
       lifecycle: { startedAt: start, finishedAt: finish },
       progress: completion,
-      rolloutSessions: [{ threadId: "child", parentThreadId: "expired" }],
+      rolloutSessions: [
+        { threadId: "child", parentThreadId: "expired" },
+        { threadId: "expired", parentThreadId: "worker" },
+        { threadId: "owner", parentThreadId: null },
+      ],
     };
-    const logs = await readSavedScanLogs(scan, home, {
-      ...allowMissingRoot,
-      includeSavedSessions: true,
-    });
+    const read = () =>
+      readSavedScanLogs(scan, home, {
+        ...allowMissingRoot,
+        includeSavedSessions: true,
+      });
+    const logs = await read();
+    expect(ids(logs)).toEqual(["child"]);
     expect(logs.events.slice(1)).toEqual([{ threadId: "child", event: audit }]);
+    await write("other");
+    expect(ids(await read())).toEqual([]);
+    await write("expired", before);
+    expect(ids(await read())).toEqual([]);
   });
 
   test("keeps worker events if the parent disappears after discovery", async () => {

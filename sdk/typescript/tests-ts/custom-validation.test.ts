@@ -775,7 +775,7 @@ describe("custom validation", () => {
                   await publishDraft(
                     scanDir,
                     scanId,
-                    workbenchCommand(environment),
+                    workbenchCommand(stateDir),
                     !unfinished && /\bcomplete:\s*true\b/u.test(prompt),
                     documents,
                   );
@@ -788,10 +788,7 @@ describe("custom validation", () => {
         }),
         runWorkbench: async (options, args, input) => {
           commands.push(args[0]!);
-          const workbench = workbenchCommand(
-            environment,
-            options.instructionRoot,
-          );
+          const workbench = workbenchCommand(stateDir, options.instructionRoot);
           const value = await workbench(args, input);
           if (args[0] === "register-cli-scan") {
             scanId = String(value["scanId"]);

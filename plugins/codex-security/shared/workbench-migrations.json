@@ -681,6 +681,14 @@
   },
   {
     "version": 94,
+    "name": "record Deep Scan worker stop reasons and recovery times",
+    "statements": [
+      "ALTER TABLE deep_scan_workers ADD COLUMN stop_reason TEXT;",
+      "ALTER TABLE deep_scan_workers ADD COLUMN recovered_at TEXT;"
+    ]
+  },
+  {
+    "version": 95,
     "name": "retain scan session relationships",
     "statements": [
       "CREATE TABLE scan_session_links (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    thread_id TEXT NOT NULL,\n    parent_thread_id TEXT,\n    PRIMARY KEY (scan_id, thread_id)\n);"

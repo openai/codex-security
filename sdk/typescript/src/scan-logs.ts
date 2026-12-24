@@ -50,6 +50,7 @@ export const scanLogSource = z.looseObject({
   mode: z.string().optional(),
   scanDir: z.string().optional(),
   logCompletedAt: z.string().nullish(),
+  quotaPausedAt: z.string().optional(),
   lifecycle: z
     .looseObject({
       startedAt: z.string().optional(),
@@ -86,6 +87,17 @@ export function savedScanLogBoundaries(scan: ScanLogSource) {
   };
 }
 
+function savedSessions(scan: ScanLogSource) {
+  const links = scan.rolloutSessions;
+  if (!scan.quotaPausedAt || !links) return links;
+  // Recover only descendants of dedicated workers, even through expired logs.
+  const workers = new Set(scan.executionThreadIds);
+  const children = Map.groupBy(links, (link) => link.parentThreadId);
+  for (const parent of workers)
+    for (const child of children.get(parent) ?? []) workers.add(child.threadId);
+  return links.filter((link) => workers.has(link.threadId));
+}
+
 export function readSavedScanLogs(
   scan: ScanLogSource,
   codexHome: string | readonly string[],
@@ -99,16 +111,17 @@ export function readSavedScanLogs(
   }
   return readScanLogs({
     scanId: scan.scanId,
-    threadId: threadId ?? scan.threadIds?.[0],
-    threadIds: scan.threadIds,
+    // A shared Desktop continuation can contain unrelated turns during a pause.
+    threadId: scan.quotaPausedAt
+      ? undefined
+      : (threadId ?? scan.threadIds?.[0]),
+    threadIds: scan.quotaPausedAt ? scan.executionThreadIds : scan.threadIds,
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
     allowMissingRoot: options.allowMissingRoot,
-    // A saved link must not restore a shared owner omitted after a quota pause.
-    rolloutSessions:
-      options.includeSavedSessions && !scan["quotaPausedAt"]
-        ? scan.rolloutSessions
-        : undefined,
+    rolloutSessions: options.includeSavedSessions
+      ? savedSessions(scan)
+      : undefined,
     scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
     startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
@@ -204,6 +217,13 @@ export async function readScanLogs(options: ScanLogOptions) {
     options.startedAt === undefined && root && traversed.has(root.threadId)
       ? root.timestamp
       : options.startedAt;
+  const windowEnd = options.logCompletedAt ?? options.completedAt;
+  const inWindow = ({ timestamp, startedAt: created }: SessionLog) =>
+    created !== null &&
+    timestamp !== null &&
+    typeof startedAt === "string" &&
+    compareTimestamps(timestamp, startedAt) >= 0 &&
+    (windowEnd == null || compareTimestamps(timestamp, windowEnd) < 0);
   if (
     options.scanDirectory &&
     typeof startedAt === "string" &&
@@ -256,7 +276,7 @@ export async function readScanLogs(options: ScanLogOptions) {
       if (
         session !== root &&
         cwd !== null &&
-        withinScanWindow(session, startedAt, options) &&
+        inWindow(session) &&
         directories.some((root) => isScanArtifactDirectory(root, cwd))
       ) {
         included.add(session.threadId);
@@ -277,10 +297,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   for (const link of options.rolloutSessions ?? []) {
     if (included.has(link.threadId)) continue;
     const session = logs.get(link.threadId)?.[0];
-    if (
-      session?.parentThreadId === link.parentThreadId &&
-      withinScanWindow(session, startedAt, options)
-    ) {
+    if (session?.parentThreadId === link.parentThreadId && inWindow(session)) {
       recovered.add(link.threadId);
       included.add(link.threadId);
     }
@@ -310,9 +327,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     const { threadId } = session;
     // A legacy owner may have resumed after sealing. Bound newly recovered
     // workers by the same window that qualified them for this export.
-    const end =
-      options.logCompletedAt ??
-      (recovered.has(threadId) ? options.completedAt : null);
+    const end = recovered.has(threadId) ? windowEnd : options.logCompletedAt;
     const logStart =
       options.completedAt === null || sessionStartedAt(end) !== null
         ? options.startedAt
@@ -408,22 +423,6 @@ export async function readScanLogs(options: ScanLogOptions) {
     }),
     events,
   };
-}
-
-function withinScanWindow(
-  session: SessionLog,
-  startedAt: string | null | undefined,
-  options: ScanLogOptions,
-): boolean {
-  const { timestamp } = session;
-  const end = options.logCompletedAt ?? options.completedAt;
-  return (
-    timestamp !== null &&
-    session.startedAt !== null &&
-    typeof startedAt === "string" &&
-    compareTimestamps(timestamp, startedAt) >= 0 &&
-    (end == null || compareTimestamps(timestamp, end) < 0)
-  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.

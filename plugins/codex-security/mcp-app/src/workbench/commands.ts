@@ -65,10 +65,10 @@ import {
   checkFindingScope,
   completionCommand,
   isCompletionCommand,
+  stopScan,
 } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
-import { stopScan } from "./scan-stop";
 import { recoverResults } from "./scan-recovery";
 
 export async function workbenchCommand(

@@ -3,7 +3,6 @@ import { execFileSync } from "node:child_process";
 import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
-const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
@@ -22,6 +21,7 @@ import workbenchMigrations from "../../shared/workbench-migrations.json" with { 
 import type * as Database from "../src/workbench/database.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const { openWorkbenchDatabase, databaseInfo } = (await importSource(
   "src/workbench/database.ts",
   {
@@ -610,13 +610,19 @@ test("configured directory links create missing destinations privately", async (
 test(
   "an ASCII state alias opens its raw-byte POSIX target without changing a sibling database",
   { skip: process.platform === "win32" },
-  async () => {
+  async (t) => {
     const directory = await temporary.create("workbench-raw-target-");
     const target = Buffer.concat([
       Buffer.from(directory + "/state-"),
       Buffer.from([0xff]),
     ]);
-    await mkdir(target);
+    try {
+      await mkdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
     const alias = join(directory, "alias");
     await symlink(target, alias);
     const sibling = join(directory, "state-\ufffd");
@@ -989,7 +995,11 @@ test("recorded additive migrations restore missing columns and configured error 
   database.exec(`INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
     workers, subagents, stop_after_no_new, max_discovery_runs, created_at, updated_at)
     VALUES ('scan', 1, 'v1', 'running', 'discovery', 1, 0, 7, 10, 'created', 'updated')`);
-  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61])
+  database.exec(`INSERT INTO deep_scan_workers (id, scan_id, kind, status,
+    prompt_path, artifact_dir, error_message, created_at, updated_at)
+    VALUES ('worker', 'scan', 'discovery', 'canceled', 'prompt', 'dir',
+      'coordinator_shutdown: cli_interrupted', 'created', 'updated')`);
+  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61, 94])
     database
       .prepare("INSERT INTO schema_migrations VALUES (?, ?, 'original')")
       .run(
@@ -1010,6 +1020,11 @@ test("recorded additive migrations restore missing columns and configured error 
       .some((column) => column.name === "rubric_binding_json"),
   );
   assertRow(database, "workspaces", { deep_scan_config_json: null });
+  assertRow(database, "deep_scan_workers", {
+    error_message: "coordinator_shutdown: cli_interrupted",
+    stop_reason: null,
+    recovered_at: null,
+  });
   assertRow(database, "deep_scan_runs", {
     service_tier: null,
     terminal_reviewed_surface_count: null,
@@ -1395,24 +1410,22 @@ test("Python session previews free slots 83 and 84 and retain only explicit link
   applyMigrations(db);
   db.exec("INSERT INTO scan_session_links VALUES ('scan','next','owner')");
   applyMigrations(db);
-  assertMigrationNames(db, 83, 84, 87, 94);
+  assertMigrationNames(db, 83, 84, 87, 94, 95);
   assert.equal(storedValue(db, "legacy_scan_session_links", "validator"), 1);
   assert.equal(rowCount(db, "scan_session_links"), 2);
 });
 
-for (const preview of [86, 92]) {
-  test(`session preview ${preview} coexists with instruction digests and reported phases`, (t) => {
-    const db = memory(t, 93);
+for (const preview of [86, 92, 94]) {
+  test(`session preview ${preview} coexists with worker recovery and instruction digests`, (t) => {
+    const db = memory(t, preview === 94 ? 93 : 94);
     insertScan(db);
     db.exec("UPDATE scans SET instruction_digest='original'");
-    applyMigrations(db);
-    db.exec(
-      "INSERT INTO scan_session_links VALUES ('scan', 'worker', 'owner')",
-    );
-    db.prepare("DELETE FROM schema_migrations WHERE version=?").run(preview);
+    const sessions = migrations.find(({ version }) => version === 95)!;
+    db.exec(sessions.statements.join("\n"));
+    db.exec("INSERT INTO scan_session_links VALUES ('scan','worker','owner')");
     db.prepare(
-      "UPDATE schema_migrations SET version=?, applied_at='preview' WHERE version=94",
-    ).run(preview);
+      "INSERT OR REPLACE INTO schema_migrations VALUES (?, ?, 'preview')",
+    ).run(preview, sessions.name);
     // Reopening with the earlier preview could leave both receipts.
     if (preview === 92)
       db.exec(
@@ -1420,8 +1433,9 @@ for (const preview of [86, 92]) {
       );
     applyMigrations(db);
     applyMigrations(db);
-    assertMigrationNames(db, 86, 92, 93, 94);
-    assert.equal(migrationRecord(db, 94)?.applied_at, "preview");
+    assertMigrationNames(db, 86, 92, 93, 94, 95);
+    assert.equal(migrationRecord(db, 95)?.applied_at, "preview");
+    db.prepare("SELECT stop_reason, recovered_at FROM deep_scan_workers");
     assert.equal(storedValue(db, "scans", "instruction_digest"), "original");
     assert.equal(
       storedValue(db, "scan_session_links", "parent_thread_id"),

@@ -36,7 +36,7 @@ test(
 
     const options = { define: bundledMcpDefine("helpers") };
     const { stopScan } = await importSource(
-      "src/workbench/scan-stop.ts",
+      "src/workbench/scan-completion.ts",
       options,
     );
     const { recoverResults } = await importSource(

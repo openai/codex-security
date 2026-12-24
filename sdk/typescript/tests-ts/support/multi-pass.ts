@@ -25,6 +25,7 @@ export function patchContext({ prompt }: { prompt: string }) {
 export class PatchScript {
   private solves = 0;
   scores: number[] = [];
+  feedback = "Reviewed the diff.";
   omitOneTree = false;
   confirmExistingFix = true;
 
@@ -104,7 +105,7 @@ export class PatchScript {
       ratings: Object.fromEntries(
         ids.map((id) => [
           id,
-          { score: id === best ? score : 5, feedback: "Reviewed the diff." },
+          { score: id === best ? score : 5, feedback: this.feedback },
         ]),
       ),
       selected_patch_id: score >= 7 ? best : null,

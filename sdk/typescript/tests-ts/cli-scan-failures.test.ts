@@ -280,6 +280,99 @@ test("keeps full JSONL error envelopes with an output filter", async () => {
   expect(result).not.toHaveProperty("data");
 });
 
+test.each(["jsonl", "yaml"])(
+  "filters partial %s scan data without losing the failure or command metadata",
+  async (format) => {
+    const result = fakeResult(["high", "low"]);
+    result.manifest.scan.status = "interrupted";
+    result.findings.findings[0]!.title = 'ok: true\nerror: "example"';
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      [
+        "scans",
+        "resume",
+        "saved",
+        `--format=${format}`,
+        "--full-output",
+        "--filter-output=manifest,findings",
+      ],
+      dependencies({ result, onWorkbench: savedLaunch }),
+    );
+    const output = format === "yaml" ? parseYaml(stdout) : JSON.parse(stdout);
+    if (format === "jsonl") expect(stdout.trimEnd()).not.toContain("\n");
+    expect(output).toMatchObject({
+      ok: false,
+      error: { code: "SCAN_FAILED" },
+      meta: { command: "scans resume", duration: expect.any(String) },
+    });
+    expect(output.error.message).toContain("interrupted");
+    expect(stderr).toContain(output.error.message);
+    expect(output.data).toEqual({
+      manifest: result.manifest,
+      findings: result.findings,
+    });
+  },
+);
+
+test.each(["json", "yaml"])(
+  "pages partial scan data without truncating the %s failure",
+  async (format) => {
+    const result = fakeResult(["high"]);
+    result.manifest.scan.status = "failed";
+    const run = async (...flags: string[]) => {
+      const { stdout } = await expectCliExit(
+        2,
+        ["scan", `--format=${format}`, "--full-output", ...flags],
+        dependencies({ result }),
+      );
+      return format === "yaml" ? parseYaml(stdout) : JSON.parse(stdout);
+    };
+    const count = await run("--token-count");
+    const total = format === "yaml" ? count : count.meta.tokenCount;
+    expect(total).toBeGreaterThan(8);
+    const page = await run("--token-offset=4", "--token-limit=4");
+    expect(page).toMatchObject({
+      ok: false,
+      error: {
+        code: "SCAN_FAILED",
+        message: "Scan failed; available results were retained.",
+      },
+      meta: { command: "scan", nextOffset: 8 },
+    });
+    expect(page.data).toContain(`showing tokens 4–8 of ${total}`);
+    const empty = await run("--token-offset=4", "--token-limit=0");
+    expect(empty.meta).not.toHaveProperty("nextOffset");
+    expect(empty.error).toEqual(page.error);
+    if (format === "json") {
+      expect(count).toMatchObject({
+        ok: false,
+        error: page.error,
+        meta: { command: "scan" },
+      });
+      expect(count).not.toHaveProperty("data");
+    } else {
+      const { stdout } = await expectCliExit(
+        2,
+        ["scan", "--format=yaml", "--token-count"],
+        dependencies({ result }),
+      );
+      expect(total).toBe(Number(stdout));
+    }
+  },
+);
+
+test("returns partial scan data directly in JSON without --full-output", async () => {
+  const result = fakeResult(["high"]);
+  result.manifest.scan.status = "failed";
+  const { stdout, stderr } = await expectCliExit(
+    2,
+    ["scan", "--json"],
+    dependencies({ result }),
+  );
+  expect(JSON.parse(stdout)).toEqual(result.toJSON());
+  expect(stderr).toContain("Scan failed");
+});
+
 test("applies token controls to the complete failure despite a success-only filter", async () => {
   const args = ["scans", "rerun", "saved", "--format=jsonl"];
   const total = JSON.parse(await failureOutput([...args, "--token-count"]));

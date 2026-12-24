@@ -20,7 +20,7 @@ test(
   "failure between import draft writes records the expected warning without publishing",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
-    const { stopScan } = await importSource("src/workbench/scan-stop.ts");
+    const { stopScan } = await importSource("src/workbench/scan-completion.ts");
     const {
       command,
       openDatabase,

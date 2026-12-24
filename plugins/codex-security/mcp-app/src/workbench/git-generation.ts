@@ -56,6 +56,20 @@ export function* checkoutBoundaries(path: string, strict = true) {
   }
 }
 
+// A genuine filesystem root also contains the installed tools. Leave it
+// unprotected only if we can confirm that it has no checkout marker.
+export function launchBoundary(cwd = process.cwd()) {
+  // A network share can expose a checkout below its .git marker.
+  if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
+  try {
+    // A Windows drive mapped to a directory is a root in name only.
+    if (relative(cwd, resolvedPathText(cwd, false)) !== "") return [cwd];
+    return lstatSync(join(cwd, ".git"), { throwIfNoEntry: false }) ? [cwd] : [];
+  } catch {
+    return [cwd];
+  }
+}
+
 // Treat every recorded and live checkout as untrusted, including the path
 // reached through each symlink. Schema migrations require a native image.
 export function repositoryTools(

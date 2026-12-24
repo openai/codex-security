@@ -1,6 +1,7 @@
 import { progressEvents } from "./support/dependency-cli-fixture.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, mock, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -22,6 +23,7 @@ import {
   prepareStackInput,
 } from "../src/validation/analyzers/stacks/packet.js";
 import { firstPinnedCaller } from "../src/validation/analyzers/stacks/observations.js";
+import { prepareStackAnalyzer } from "../src/validation/analyzers/stacks/launcher.js";
 import { resolveSink } from "../src/validation/analyzers/stacks/sinks.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -499,6 +501,28 @@ test.each([
   },
 );
 
+test.each(["-journal", "-wal", "-shm"])(
+  "stops before review when the investigation has a %s sidecar",
+  async (suffix) => {
+    await using dir = await scopedTemporaryDirectory("stack-review-");
+    const { repo, stacksPath } = await sample(dir.path, false);
+    const run = await prepareStackAnalyzer({
+      repository: repo,
+      input: stacksPath,
+      subject: "npm:sample-codec",
+      vulnDescription: "Which inputs reach decode?",
+      signal: new AbortController().signal,
+      async runAgent({ prompt, readOnly }) {
+        expect(readOnly).not.toBe(true);
+        const { state } = JSON.parse(prompt.split("\n").at(-1)!);
+        await writeFile(state + suffix, "pending");
+        return "Done";
+      },
+    });
+    await expect(run(() => {})).rejects.toThrow(/SQLite sidecar/);
+  },
+);
+
 for (const mode of [
   "correct",
   "duplicate",
@@ -545,6 +569,7 @@ for (const mode of [
       .mockResolvedValueOnce(Response.json(advisory))
       .mockResolvedValue(Response.json(advisory));
     let originalState: string | undefined;
+    let snapshot: string | undefined;
     let reviews = 0;
     let investigations = 0;
     const deps = dependencies({
@@ -589,7 +614,16 @@ for (const mode of [
         expect(command.slice(-2)).toEqual(["validate", "session"]);
         expect(session.repo).toBe(repo);
         originalState ??= state;
-        expect(state).toBe(originalState);
+        if (out?.readOnly) {
+          snapshot = state;
+          expect(state).not.toBe(originalState);
+          if (mode === "hypothesis")
+            // Finalization must use the independently reviewed snapshot.
+            await writeFile(originalState!, "changed after draft");
+        } else {
+          expect(state).toBe(originalState);
+          if (snapshot) expect(existsSync(snapshot)).toBe(false);
+        }
         const db = new DependencyAttemptStore(state, { create: false });
         try {
           expect(db.get("investigation", "final")).toBeUndefined();

@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
-import { afterEach, expect, mock, test } from "bun:test";
+import * as filesystem from "node:fs/promises";
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import type { ThreadEvent, TurnOptions } from "@openai/codex-sdk";
@@ -61,6 +62,61 @@ test("a completed scan receipt enforces the cap when the index lags", async () =
     name: ScanCostLimitExceededError.name,
     cost: { estimatedUsd: 0.2519 },
   });
+});
+
+test("an indexed budget poll stops the scan while progress is reading the archive", async () => {
+  const { repository, codexHome, scanDir } = await scanDirectories();
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const readdir = filesystem.readdir;
+  using _archive = spyOn(filesystem, "readdir").mockImplementation(
+    async (...args) => {
+      if (args[0] === join(codexHome, "archived_sessions")) {
+        reading.resolve();
+        await release.promise;
+      }
+      return Reflect.apply(readdir, filesystem, args);
+    },
+  );
+  let measured = 100;
+  let stoppedDuringRead = false;
+  const costs: number[] = [];
+  await using client = TestClient.withDependencies({
+    ...scanRuntimeDependencies(codexHome, scanDir),
+    runWorkbench: async (_options, args, input) =>
+      args[0] === "read-scan-usage"
+        ? measuredScanUsage(measured, 0, 0)
+        : mockWorkbench(args, input),
+    createCodex: codexFactory(
+      async (_input: string, { signal }: TurnOptions) => ({
+        events: (async function* (): AsyncGenerator<ThreadEvent> {
+          jest.useFakeTimers();
+          try {
+            yield { type: "thread.started", thread_id: "scan-thread" };
+            await reading.promise;
+            await setImmediate();
+            measured = 3_000;
+            jest.advanceTimersByTime(1_000);
+            await setImmediate();
+            stoppedDuringRead =
+              signal!.reason instanceof ScanCostLimitExceededError;
+          } finally {
+            release.resolve();
+            jest.useRealTimers();
+          }
+        })(),
+      }),
+    ),
+  });
+  await expect(
+    client.run(repository, {
+      maxCostUsd: 0.005,
+      onProgress() {},
+      onCost: (cost) => costs.push(cost.inputTokens),
+    }),
+  ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+  expect(stoppedDuringRead).toBe(true);
+  expect(costs.slice(0, 2)).toEqual([100, 3_000]);
 });
 
 test.each([

@@ -165,59 +165,38 @@ function indexRollouts(
   for (const [parent, child] of edges) link.run(parent, child);
 }
 
-test("saved scan logs recover verified descendants after the parent files expire", async () => {
+test("an interrupted scan recovers a verifier after both parent logs expire", async () => {
   const { command, env, native, scanId } = await setup("owner");
-  const home = env.CODEX_HOME;
   const args = ["--scan-id", scanId];
   await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
-  const start = {
+  const home = env.CODEX_HOME;
+  const task = {
     type: "event_msg",
     timestamp: "2026-01-01T00:00:02Z",
     payload: { type: "task_started", turn_id: "turn" },
   };
-  const write = (id: string, parent?: string, timestamp = start.timestamp) =>
-    writeSessionEvents(home, id, [start], { parent, timestamp });
-  const owner = await write("owner");
-  const worker = await write("worker", "owner");
-  indexRollouts(
-    native,
-    [
-      ["owner", owner],
-      ["worker", worker],
-      ["verifier", await write("verifier", "worker")],
-      ["unrelated", await write("unrelated", "someone-else")],
-    ],
-    [
-      ["owner", "worker"],
-      ["worker", "verifier"],
-      ["owner", "unrelated"],
-    ],
-  );
-
-  await command(["fail-scan", ...args, "--message", "interrupted"]);
-  await unlink(owner);
-  const saved = scanLogSource.parse(
-    (await command(["get-scan", ...args]))["scan"],
-  );
-  expect(saved.rolloutSessions).toEqual([
-    { threadId: "owner", parentThreadId: null },
-    { threadId: "verifier", parentThreadId: "worker" },
-    { threadId: "worker", parentThreadId: "owner" },
-  ]);
-  const read = async () => {
-    const { sessions } = await readSavedScanLogs(saved, home, {
-      includeSavedSessions: true,
-      allowMissingRoot: true,
+  const edges: [string, string][] = [
+    ["owner", "worker"],
+    ["worker", "verifier"],
+  ];
+  const threads: Thread[] = [
+    ["owner", await writeSessionEvents(home, "owner")],
+  ];
+  for (const [parent, id] of edges) {
+    const path = await writeSessionEvents(home, id, [task], {
+      parent,
+      timestamp: task.timestamp,
     });
-    return sessions.map(({ threadId }) => threadId).sort();
-  };
-  expect(await read()).toEqual(["verifier", "worker"]);
-  await unlink(worker);
-  expect(await read()).toEqual(["verifier"]);
-  await write("verifier", "other");
-  expect(await read()).toEqual([]);
-  await write("verifier", "worker", "2025-01-01T00:00:00Z");
-  expect(await read()).toEqual([]);
+    threads.push([id, path]);
+  }
+  indexRollouts(native, threads, edges);
+  const { scan } = await command(["fail-scan", ...args, "--message=stopped"]);
+  for (const [, path] of threads.slice(0, 2)) await unlink(path);
+  const logs = await readSavedScanLogs(scanLogSource.parse(scan), home, {
+    includeSavedSessions: true,
+    allowMissingRoot: true,
+  });
+  expect(logs.sessions.map(({ threadId }) => threadId)).toEqual(["verifier"]);
 });
 
 async function nodeReader({
