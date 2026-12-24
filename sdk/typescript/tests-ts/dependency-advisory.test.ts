@@ -448,6 +448,14 @@ test.each([
   },
 );
 
+test("last_affected includes the padded release but only valid queries are compared", () => {
+  const events = [{ introduced: "0" }, { last_affected: "0.4" }];
+  const entry = { ranges: [{ type: "SEMVER", events }] };
+  expect(affectedByOsvEntry("crates.io", "0.4.0", entry)).toBe(true);
+  expect(affectedByOsvEntry("crates.io", "0.4.1", entry)).toBe(false);
+  expect(affectedByOsvEntry("crates.io", "0.4", entry)).toBeUndefined();
+});
+
 test("a SemVer boundary that is not a plain release stays undecided", () => {
   for (const fixed of ["1.0.25.1", "17.06.0-ce", "9.6.0b1", "1.x", "1."]) {
     const range = { type: "SEMVER", events: [{ introduced: "0" }, { fixed }] };
