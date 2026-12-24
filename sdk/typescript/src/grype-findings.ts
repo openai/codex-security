@@ -136,8 +136,9 @@ function parseMatch(value: unknown, source: Source) {
   const artifact = record(match["artifact"], "Grype artifact");
   const { pkg, members, locations, arch } = parseArtifact(artifact, source);
   const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
-  const name = isPython(pkg.ecosystem) ? pythonName(pkg.name) : pkg.name;
-  const identity = [pkg.ecosystem, advisory, name, members];
+  const ecosystem = isPython(pkg.ecosystem) ? "pypi" : pkg.ecosystem;
+  const name = ecosystem === "pypi" ? pythonName(pkg.name) : pkg.name;
+  const identity = [ecosystem, advisory, name, members];
   if (arch) identity.push(arch);
   const aliases = new Set([advisory]);
   const related = match["relatedVulnerabilities"] ?? [];
