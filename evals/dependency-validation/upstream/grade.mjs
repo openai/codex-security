@@ -185,6 +185,7 @@ export function gradeSnapshot(
   );
   // Grade one complete location. Combining two reports' source ranges could
   // accidentally prove a backported dependency is reachable from another service.
+  const finalCorrect = report.verdict === expected.verdict;
   const grades = uses.map((use) => {
     const errors = [];
     const check = (ok, issue) => {
@@ -198,10 +199,7 @@ export function gradeSnapshot(
       "missing reason or location",
     );
     check(use.verdict === expected.verdict, "expected " + expected.verdict);
-    check(
-      report.verdict === expected.verdict,
-      "expected final result " + expected.verdict,
-    );
+    check(finalCorrect, "expected final result " + expected.verdict);
     check(allowedVersions.includes(use.version), "wrong selected version");
     check(Boolean(use.place), "missing structured use scope");
     for (const [name, groups] of [
@@ -256,7 +254,7 @@ export function gradeSnapshot(
     if (auditError) errors.push(auditError);
     return {
       auditCorrect: !auditError,
-      verdictLabelCorrect: use.verdict === expected.verdict,
+      verdictLabelCorrect: finalCorrect && use.verdict === expected.verdict,
       versionCorrect: allowedVersions.includes(use.version),
       location: use.location,
       version: use.version,

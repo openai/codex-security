@@ -581,6 +581,7 @@ test("the optional suite grades a caller's actual route and config in the same a
     complete,
   ]);
   assert.equal(falseAlarm.pass, false);
+  assert.equal(falseAlarm.verdictLabelCorrect, false);
   assert.equal(falseAlarm.location, "inbox");
   assert.deepEqual(falseAlarm.errors, ["expected final result ruled_out"]);
   const undecided = buildReport([complete]);
