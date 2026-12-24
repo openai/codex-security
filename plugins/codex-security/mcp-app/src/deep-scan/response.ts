@@ -154,7 +154,7 @@ export function parseWorker(result: Record<string, unknown>, workerId: string) {
       "Codex Security workbench did not return deepScan.workers.",
     );
   }
-  const value = deepScan.workers.find(
+  const value: unknown = deepScan.workers.find(
     (candidate) => isRecord(candidate) && candidate.id === workerId,
   );
   if (!value) {

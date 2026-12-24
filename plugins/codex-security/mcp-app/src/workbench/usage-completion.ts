@@ -67,7 +67,7 @@ export async function finalizeScanUsage(
       { scanId, threadId },
       process.env,
       BigInt(Date.now()) * 1000n,
-      JSON.parse(String(row.ended)),
+      JSON.parse(String(row.ended)) as string,
       turnId,
     );
     let usage: Record<string, unknown>;

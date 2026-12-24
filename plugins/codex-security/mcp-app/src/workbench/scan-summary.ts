@@ -4,7 +4,7 @@ import {
   parseJson,
   requireFiniteNumbers,
 } from "../helpers/json.ts";
-import { isRecord } from "../record.ts";
+import { isArray, isRecord } from "../record.ts";
 import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
@@ -83,8 +83,8 @@ export function latestActivity(scan: string, progress: string) {
 }
 
 // Legacy records labeled an unreadable directory as both a gap and a thread.
-export function receiptScope(scope: string[]) {
-  return scope.includes("worker-receipts")
+export function receiptScope<T>(scope: T[]) {
+  return scope.some((id) => id === "worker-receipts")
     ? scope.filter((id) => id !== "thread:worker-receipts")
     : scope;
 }
@@ -94,7 +94,7 @@ export function storedCost(value: SQLOutputValue) {
   const stored = parseJson(String(value));
   if (!isRecord(stored)) return {};
   if (!("usage" in stored)) return { cost: stored };
-  if (isRecord(stored.usage) && Array.isArray(stored.usage.coverageScope))
+  if (isRecord(stored.usage) && isArray(stored.usage.coverageScope))
     stored.usage.coverageScope = receiptScope(stored.usage.coverageScope);
   return {
     usage: stored.usage,

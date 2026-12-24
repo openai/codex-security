@@ -23,7 +23,7 @@ import {
   recoverChangeConditions,
 } from "../finding-normalization";
 import type { Finding, FindingsDocument, ScanScope } from "../models";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import { defaultPluginRoot } from "../helpers/helper-files";
 import { validateFindingRows } from "../sealed-contract";
@@ -32,8 +32,10 @@ import { validateParsedJson } from "../validate-json";
 type Fields = Record<string, unknown>;
 const slug = /^[a-z0-9][a-z0-9._/-]*$/u;
 
-function normalize(row: Fields) {
-  const changed: string[] = [];
+function normalize(
+  row: Fields,
+  changed: string[],
+): asserts row is Fields & Pick<Finding, "ruleId" | "identity"> {
   const original = structuredClone(row);
   normalizePersistedFindingDetails(row, "tracking");
   if (!isDeepStrictEqual(original, row)) changed.push("legacy finding details");
@@ -59,7 +61,6 @@ function normalize(row: Fields) {
     changed.push(label);
   }
   if (recoverChangeConditions(row)) changed.push("severity change conditions");
-  return changed;
 }
 
 function salvageEvidence(
@@ -145,10 +146,10 @@ function retainHistory(winner: Finding, loser: Finding) {
   const old = loser.provenance.previousFindings;
   delete loser.provenance.previousFindings;
   const provenance = winner.provenance;
-  const history = Array.isArray(provenance.previousFindings)
+  const history = isArray(provenance.previousFindings)
     ? provenance.previousFindings
     : [];
-  for (const entry of [...(Array.isArray(old) ? old : []), loser]) {
+  for (const entry of [...(isArray(old) ? old : []), loser]) {
     if (!history.some((item) => isDeepStrictEqual(item, entry)))
       history.push(entry);
   }
@@ -159,7 +160,7 @@ function retainHistory(winner: Finding, loser: Finding) {
 // must instead repair every invalid record before crossing the seal boundary.
 export async function recoverUnsealedFindings(
   scan: Parameters<typeof validateFindingRows>[0] & { scope: ScanScope },
-  findings: FindingsDocument,
+  findings: Pick<FindingsDocument, "scanId"> & { findings: unknown[] },
   dir: string,
   warnings: string[],
   {
@@ -177,17 +178,19 @@ export async function recoverUnsealedFindings(
     );
   if (!Array.isArray(findings.findings))
     throw new SealedContractError("findings.findings: expected an array");
-  const schema = JSON.parse(
+  const schema: unknown = JSON.parse(
     await readFile(join(schemaDirectory, "findings.schema.json"), "utf8"),
   );
   const ajv = new Ajv2020({ strict: false });
+  if (!isRecord(schema) && typeof schema !== "boolean")
+    throw new SealedContractError("Invalid finding schema");
   ajv.addSchema(schema, "findings");
-  function validator<T>(path: string) {
+  function validator<T>(path: string): ValidateFunction<T> {
     const rule = ajv.getSchema<T>("findings#/properties/findings/items" + path);
     if (!rule) throw new SealedContractError("Missing finding schema: " + path);
     return rule;
   }
-  const valid = validator("");
+  const valid = validator<Finding>("");
   const evidence = validator<FindingCodeEvidence>(
     "/properties/codeEvidence/items",
   );
@@ -202,23 +205,24 @@ export async function recoverUnsealedFindings(
   const owners = new Map<string, string>();
   const diff = findingScope && "has" in findingScope ? findingScope : undefined;
   try {
-    for (const [index, value] of findings.findings.entries()) {
+    for (const [index, row] of findings.findings.entries()) {
+      let value: Finding;
       const n = index + 1;
       const notes: string[] = [];
       try {
-        if (!isRecord(value)) throw new Error("expected an object");
-        const row: Fields = value;
+        if (!isRecord(row)) throw new Error("expected an object");
         // A file-authored draft may omit identity. Validate with a derived
         // identity, but let the reconciled batch assign sibling instances.
         const derive = beforeReconciliation && row.identity === undefined;
         if (derive) row.identity = buildFindings([row])[0].identity;
         salvageEvidence(row, evidence, notes);
-        const changed = normalize(row);
+        const changed: string[] = [];
+        normalize(row, changed);
         const canonical = deriveFindingIdentity(
           scan.id,
           scan.target.targetId,
-          value.ruleId,
-          value.identity,
+          row.ruleId,
+          row.identity,
         );
         Object.assign(row, canonical);
         for (const [field, check] of optional) {
@@ -226,9 +230,13 @@ export async function recoverUnsealedFindings(
           try {
             if (!check(row[field]))
               throw new Error(ajv.errorsText(check.errors));
-            if (field === "writeup" && value.writeup) {
+            if (
+              field === "writeup" &&
+              isRecord(row.writeup) &&
+              typeof row.writeup.reportPath === "string"
+            ) {
               const path = portableRelativePath(
-                value.writeup.reportPath,
+                row.writeup.reportPath,
                 "writeup.reportPath",
               );
               if (owners.has(path) && owners.get(path) !== canonical.findingId)
@@ -245,9 +253,10 @@ export async function recoverUnsealedFindings(
         }
         validateParsedJson(row, "finding");
         if (!valid(row)) throw new Error(ajv.errorsText(valid.errors));
+        value = row;
         validateFindingRows(scan, [value], "tracking");
         if (beforeReconciliation) validateFindingSemantics([value]);
-        if (derive) delete row.identity;
+        if (derive) Reflect.deleteProperty(row, "identity");
         if (changed.length)
           notes.push(
             `Recovered finding ${n}: normalized ${changed.join(", ")}.`,
@@ -256,7 +265,7 @@ export async function recoverUnsealedFindings(
         const warning = `Skipped malformed finding ${n}: ${(error as Error).message}.`;
         warnings.push(warning);
         discarded.push(warning);
-        onDiscard?.(value);
+        onDiscard?.(row);
         continue;
       }
       // Check each valid row before a duplicate can become retained history.

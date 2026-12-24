@@ -219,7 +219,7 @@ function migrateWorkflowResults(database: DatabaseSync): void {
         dedupe: LegacyStage & { pendingWrite?: unknown };
       };
     };
-    const results: Record<string, unknown> = Object.create(null);
+    const results = Object.create(null) as Record<string, unknown>;
     // Migration 38 requires the three named stages. Preserve any extra results too.
     for (const [stage, value] of Object.entries(stages)) {
       if ("result" in value) results[stage] = value.result;

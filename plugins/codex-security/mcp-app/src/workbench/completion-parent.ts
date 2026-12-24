@@ -451,7 +451,7 @@ export function captureParent(
 export function parentReview(coverage: Document) {
   const review: Document = { openQuestions: [], ...coverage };
   if (Array.isArray(review.surfaces))
-    review.surfaces = review.surfaces.map((row) => ({
+    review.surfaces = review.surfaces.map((row: Document) => ({
       receiptRefs: [],
       ...row,
     }));

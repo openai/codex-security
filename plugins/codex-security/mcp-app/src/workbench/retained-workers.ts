@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
   readCompletionFile,
@@ -76,10 +76,11 @@ export function unchangedSelection(
     // Sealing a Deep aggregate fixes the chosen projection and input.
     // Older batches on disk are not new work to recover.
     if (scan.mode === "deep" && heads["."] && scan.finalized_review_json) {
-      const review = JSON.parse(String(scan.finalized_review_json));
+      const review = asRecord(JSON.parse(String(scan.finalized_review_json)));
       const head = frozen.draftFor("").head;
       if (
         head &&
+        review &&
         review.checkpoint === head.checkpoint &&
         review.inputCheckpoint === head.inputCheckpoint
       ) {

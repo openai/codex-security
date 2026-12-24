@@ -362,10 +362,11 @@ function register(
       );
       query.setReadBigInts(true);
       const scan = query.get(scanId)!;
+      const lifecycle: unknown = JSON.parse(String(scan.lifecycle));
       return {
         ...(archivedScanDir ? { archivedScanDir } : {}),
         contract: scanContract(scan),
-        lifecycle: JSON.parse(String(scan.lifecycle)),
+        lifecycle,
         ...(mode === "standard" ? { phase: scan.phase } : {}),
         ...(mode !== "deep" && "maxTimeMinutes" in recipe
           ? { canSaveTimeBudgetStart: true }

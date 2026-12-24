@@ -90,7 +90,10 @@ function tooLong(value: string, limit: number): boolean {
 
 // A quote opens a quoted cell only at its start. The strict reader allows
 // mixed record endings but rejects even whitespace after the closing quote.
-function* templateRows(source: string, path: string): Generator<string[]> {
+function* templateRows(
+  source: string,
+  path: string,
+): Generator<string[], void> {
   const error = (detail: string) =>
     new Error(`Could not read AVIT template ${path}: ${detail}`);
   const delimiter = /[,\r\n]/g;

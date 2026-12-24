@@ -52,7 +52,7 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
   );
   let latest = times.reduce(latestActivity, "");
   for (const row of management)
-    latest = latestActivity(latest, JSON.parse(String(row.time)));
+    latest = latestActivity(latest, JSON.parse(String(row.time)) as string);
   return latest;
 }
 

@@ -155,7 +155,7 @@ export async function listGlobalFindings(
       JOIN security_targets t ON t.id=s.target_id WHERE o.id=?${filter}`);
     const details = (id: string): Description | undefined => {
       const row = description.get(id);
-      return row && JSON.parse(String(row.details));
+      return row && (JSON.parse(String(row.details)) as Description);
     };
     const selected = [];
     for (const group of index.groups.values()) {

@@ -158,7 +158,7 @@ export function deferredFields(state: unknown, count: unknown) {
   if (
     Array.isArray(deferred) &&
     deferred.every(
-      (entry) =>
+      (entry: unknown): entry is { reason: string; paths?: string[] } =>
         isRecord(entry) &&
         typeof entry.reason === "string" &&
         (entry.paths === undefined || isPathList(entry.paths)),

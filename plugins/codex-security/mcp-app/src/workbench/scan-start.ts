@@ -1,3 +1,4 @@
+import { asRecord } from "../record";
 import { instructionDigest } from "./instruction-digest";
 import { isDeepStrictEqual } from "node:util";
 import { matchesGeneration, setupTools } from "./repository-scope";
@@ -230,7 +231,9 @@ function context(
       JOIN scans s ON w.id=s.workspace_id WHERE s.id=?`,
     )
     .get(id)!.config;
-  const validation = config ? JSON.parse(String(config)).validation : undefined;
+  const validation = config
+    ? asRecord(JSON.parse(String(config)))?.validation
+    : undefined;
   return async () => {
     const result = await load();
     return {
@@ -295,7 +298,7 @@ async function start(
     false,
   );
   if (!workspace && args.validationProjectJson != null) {
-    const project = JSON.parse(args.validationProjectJson);
+    const project: unknown = JSON.parse(args.validationProjectJson);
     if (!project || typeof project !== "object" || Array.isArray(project))
       throw new Error("Project validation settings must be a JSON object.");
   }
@@ -348,7 +351,7 @@ async function start(
       const parsed = deepSettings.safeParse(
         workspace.config === undefined
           ? deepSetup().settings
-          : JSON.parse(workspace.config)?.settings,
+          : asRecord(JSON.parse(workspace.config))?.settings,
       );
       if (!parsed.success)
         throw new Error(

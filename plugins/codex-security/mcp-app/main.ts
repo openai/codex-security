@@ -12,12 +12,14 @@ async function createServer() {
 
 async function main(): Promise<void> {
   if (process.argv[2] === "--check-deep-scan-target") {
-    const { checkSelectedTargets } =
+    const { checkSelectedTargets, selectionSchema } =
       await import("./src/deep-scan/selected-targets.js");
     const { readFileSync } = await import("node:fs");
     try {
       process.stdout.write(
-        checkSelectedTargets(JSON.parse(readFileSync(0, "utf8"))),
+        checkSelectedTargets(
+          selectionSchema.parse(JSON.parse(readFileSync(0, "utf8"))),
+        ),
       );
     } catch (error) {
       console.error(error instanceof Error ? error.message : error);

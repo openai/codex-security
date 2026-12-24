@@ -39,7 +39,8 @@ function unavailable(): never {
 export const validationProviderFromConfiguration: (
   configuration: ValidationProviderConfiguration,
 ) => unknown = unavailable;
-export const assessPluginFindings: (...args: unknown[]) => never = unavailable;
+export const assessPluginFindings: (...args: unknown[]) => Promise<never> =
+  unavailable;
 // Source-only builds can read the protected cache written by the packaged SDK.
 // Require explicit refresh for versions before the combined scoring and migration fixes.
 export const continuumAssessmentVersion = 7;

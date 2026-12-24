@@ -37,11 +37,19 @@ export function needsNumberReviver(text: string) {
 export function parseContractJson(bytes: Buffer): unknown {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   if (!needsNumberReviver(text)) return JSON.parse(text);
-  return JSON.parse(text, function (key, value, context?: { source?: string }) {
-    if (Number.isInteger(value) && !Number.isSafeInteger(value))
-      throw new TypeError("Unsafe integer-valued JSON number.");
-    return rememberDecimal.call(this, key, value, context);
-  });
+  return JSON.parse(
+    text,
+    function (
+      this: object,
+      key,
+      value: unknown,
+      context?: { source?: string },
+    ) {
+      if (Number.isInteger(value) && !Number.isSafeInteger(value))
+        throw new TypeError("Unsafe integer-valued JSON number.");
+      return rememberDecimal.call(this, key, value, context);
+    },
+  );
 }
 
 // Canonical finding coordinates are integers regardless of their JSON spelling.

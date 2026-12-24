@@ -1,3 +1,4 @@
+import { asRecord } from "../record";
 import { basename, dirname, join, sep, win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openSqliteDatabase } from "../sqlite";
@@ -98,8 +99,8 @@ export function usageScan(
     typeof row.recipe_json === "string" &&
     row.recipe_json.includes('"leadSources"')
   ) {
-    const recipe = JSON.parse(row.recipe_json);
-    if (Array.isArray(recipe.leadSources) && recipe.leadSources.length) {
+    const recipe = asRecord(JSON.parse(row.recipe_json));
+    if (Array.isArray(recipe?.leadSources) && recipe.leadSources.length) {
       // Independent review and validation attempts have no spawn edges.
       if (recipe.leadSources.includes("dependencies"))
         addDirectory(join(state, "lead-review-" + id));

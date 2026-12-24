@@ -251,10 +251,11 @@ export function budgetDraft(
   if (!limitations.includes(reason)) limitations.push(reason);
   if (
     !deferred.some(
-      (row) =>
-        row?.reason === reason ||
-        (typeof row?.reason === "string" &&
-          row.reason.startsWith(deferredReason + ": ")),
+      (row: unknown) =>
+        isRecord(row) &&
+        (row.reason === reason ||
+          (typeof row.reason === "string" &&
+            row.reason.startsWith(deferredReason + ": "))),
     )
   )
     deferred.push({ id: "scan-cost-limit", reason });
