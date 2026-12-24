@@ -159,6 +159,7 @@ export function repositoryReport(response, advisoryId, options) {
     claimEvidence: analysis.evidence,
     searches: analysis.coverage?.searches,
     assumptions: analysis.coverage?.assumptions,
+    limitations: analysis.coverage?.limitations,
     uses: vulnerability.findings,
   };
 }

@@ -183,11 +183,16 @@ export function gradeSnapshot(
     !uses.some((u) => u.verdict === "exploitable"),
     "snapshot does not prove a confirmed exploitable running use",
   );
-  // Saved reports can bypass the SDK's final-verdict consistency checks.
-  const positive = ["potentially_exploitable", "exploitable"];
+  // A hosted result has no independent review to resolve missing coverage.
+  const excluding = hosted && report.verdict === "ruled_out";
   const consistent =
-    positive.includes(report.verdict) ||
-    !report.uses.some((use) => positive.includes(use.verdict));
+    (!excluding || report.limitations?.length === 0) &&
+    report.uses.every(
+      ({ verdict }) =>
+        verdict === report.verdict ||
+        verdict === "ruled_out" ||
+        (verdict === "unknown" && !excluding),
+    );
   // Grade one complete location. Combining two reports' source ranges could
   // accidentally prove a backported dependency is reachable from another service.
   const finalCorrect = report.verdict === expected.verdict;
@@ -204,7 +209,7 @@ export function gradeSnapshot(
       "missing reason or location",
     );
     check(use.verdict === expected.verdict, "expected " + expected.verdict);
-    check(consistent, "positive finding contradicts final result");
+    check(consistent, "final result contradicts findings or coverage");
     check(finalCorrect, "expected final result " + expected.verdict);
     check(allowedVersions.includes(use.version), "wrong selected version");
     check(Boolean(use.place), "missing structured use scope");

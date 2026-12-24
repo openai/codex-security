@@ -560,6 +560,16 @@ test("the optional suite grades a caller's actual route and config in the same a
   const gradeHosted = () =>
     gradeSnapshot(hosted, scenario, repo, commit, { hosted: true });
   assert.equal(gradeHosted().pass, true);
+  issue.analyses[0].coverage.limitations.push("Unchecked caller");
+  assert.equal(gradeHosted().pass, false);
+  issue.analyses[0].coverage.limitations.pop();
+  const unknown = { ...complete, location: "worker", verdict: "unknown" };
+  assert.equal(grade([complete, unknown]).pass, true);
+  issue.findings.push({ ...issue.findings[0], ...unknown });
+  issue.result.findingRefs.push(1);
+  assert.equal(gradeHosted().verdictLabelCorrect, false);
+  issue.findings.pop();
+  issue.result.findingRefs.pop();
   assert.throws(
     () => gradeSnapshot(hosted, scenario, repo, commit),
     /final result review/u,
@@ -578,7 +588,7 @@ test("the optional suite grades a caller's actual route and config in the same a
   assert.equal(grade([complete, other]).pass, true);
   const positive = { ...other, verdict: "potentially_exploitable" };
   assert.deepEqual(grade([complete, positive]).errors, [
-    "positive finding contradicts final result",
+    "final result contradicts findings or coverage",
   ]);
   const falseAlarm = grade([positive, complete]);
   assert.equal(falseAlarm.pass, false);
