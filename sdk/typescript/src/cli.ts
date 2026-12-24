@@ -254,6 +254,7 @@ import {
   type ExternalFindings,
 } from "./external-findings.js";
 import {
+  isGitLabRemote,
   publishPatchReview,
   resolvePatchReviewPublisher,
   type RunPatchReviewCommand,
@@ -460,6 +461,7 @@ import {
   requireOutputOutsideRepositories,
   requireWorkbenchCli,
   canonicalConfigPath,
+  validateDirectoryLinks,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
@@ -475,6 +477,9 @@ import {
   resolveParentTraversal,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
+  codexExecutableReadPaths,
+  realToolPath,
+  sameFile,
   pluginMetadata,
   runWorkbench,
   workbenchEnvironment,
@@ -492,7 +497,11 @@ import {
   type matchScanFindings,
   type ScanComparisonOptions,
 } from "./scan-comparison.js";
-import { scanActivitiesFromEvent, type ScanActivity } from "./scan-activity.js";
+import {
+  scanActivitiesFromEvent,
+  windowsPathKey,
+  type ScanActivity,
+} from "./scan-activity.js";
 import {
   OperationTelemetry,
   type OperationTelemetryEvent,
@@ -549,9 +558,13 @@ import {
   abortable,
   DiffTarget,
   resolveRepositoryPath,
+  resolveTargetPath,
+  nullIfMissingFile,
+  pathAncestors,
   requireCleanSubmodules,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
+  inspectGitWorktree,
   gitMarkerRoot,
   gitOutput,
   normalizeRepository,
@@ -1472,7 +1485,7 @@ function findingProgress(
   function finishRepair(result: MultiPassPatchResult, files: number): void {
     const outcome =
       result.status === "accepted"
-        ? `${paint("ACCEPTED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
+        ? `${paint("APPLIED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
         : result.status === "already_fixed"
           ? paint("ALREADY FIXED", 32)
           : `${paint("NO PATCH", 33)} · ${formatItemCount(result.rounds, "round")}`;
@@ -1672,6 +1685,22 @@ interface ScanOutcome {
   error?: string;
 }
 
+interface ScanOutput {
+  exitCode: number;
+  data: unknown;
+  error?: { code: string; message: string };
+  format: Formatter.Format;
+}
+
+function scanEnvelope({ data, error, format }: ScanOutput, meta: unknown) {
+  // A completed scan can exit 1 on a severity policy without an error.
+  if (!error) return { ok: true, data, meta };
+  // Preserve the field order of each public format.
+  return isJsonFormat(format)
+    ? { ok: false, data, meta, error }
+    : { ok: false, error, data, meta };
+}
+
 const jsonDocument = z.record(z.string(), z.unknown());
 const scanArtifactFields = {
   manifest: jsonDocument,
@@ -1848,7 +1877,7 @@ interface SkillCommandOutput {
   readonly command: "validate" | "patch" | "verify-fix" | "exploitability";
   readonly telemetryCommand?: OperationTelemetryEvent["command"];
   readonly telemetryMode?: OperationTelemetryEvent["mode"];
-  readonly requestMetadata?: Readonly<Record<string, string>>;
+  readonly requestContext?: ReturnType<typeof codexSecurityRequestContext>;
   readonly stdout: Writable;
   readonly stderr: Writable;
   readonly appServer?: SkillAppServer & { readonly directory: string };
@@ -1868,7 +1897,7 @@ class PatchCommandError extends CodexSecurityError {
 }
 
 const SANDBOX_UNAVAILABLE_MESSAGE =
-  "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
+  "The patch sandbox could not start. Check the runner's sandbox permissions and retry.";
 
 interface SkillRunOptions {
   readonly onFailure?: (message: string) => void;
@@ -1898,7 +1927,10 @@ interface SkillRunOptions {
   environment?: NodeJS.ProcessEnv;
   requestMetadata?: JsonObject;
   otel?: JsonObject;
-  patchArtifact?: PatchIdentity & { path: string };
+  patchRisk?: {
+    artifact: PatchIdentity & { path: string };
+    instructions: string;
+  };
 }
 
 interface PatchIdentity {
@@ -1918,6 +1950,7 @@ interface SelectedFindings {
 }
 
 interface PatchRiskRequest {
+  review: Awaited<ReturnType<typeof preparePatchRiskReview>>;
   readonly signal?: AbortSignal;
   readonly auth?: ScanAuthMode;
   readonly environment?: NodeJS.ProcessEnv;
@@ -1991,6 +2024,7 @@ interface CliDependencies {
     environment?: NodeJS.ProcessEnv,
     input?: string,
   ): Promise<number>;
+  patchGitBinding: typeof patchGitBinding;
   runRepositoryCommand(
     command: "git" | "gh" | "glab",
     args: readonly string[],
@@ -2051,6 +2085,8 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
             ...args,
           ]
         : [...args];
+    // Never implicitly discover repository configuration in tracked files.
+    if (command === "git") argv.unshift("-c", "safe.bareRepository=explicit");
     const result = execFile(executable.executable, argv, {
       cwd: repository,
       env: childEnvironment({
@@ -2067,6 +2103,55 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     const { stdout } = await result;
     return options?.trim === false ? stdout : stdout.trim();
   };
+
+/** @internal Verify the checkout using the same Git as patch commands. */
+export async function patchGitBinding(repository: string) {
+  let foundGit = false;
+  // Keep inherited Git paths relative to the selected directory, even when
+  // the binding check asks for metadata paths relative to the checkout root.
+  const readGit = async (args: readonly string[]) => {
+    if (args[0] === "rev-parse")
+      args = ["rev-parse", "--path-format=absolute", ...args.slice(1)];
+    const output = await runRepositoryCommand("git", args, repository, {
+      trim: false,
+      disableGitHooks: true,
+    });
+    foundGit = true;
+    return output.replace(
+      process.platform === "win32" ? /\r?\n$/u : /\n$/u,
+      "",
+    );
+  };
+  const worktree = await inspectGitWorktree(repository, undefined, {
+    requireIfPresent: true,
+    readGit: (_cwd, args) => readGit(args),
+  });
+  if (!worktree?.metadata) {
+    if (foundGit)
+      throw new CodexSecurityError(
+        "Git metadata was found without an enclosing checkout's .git marker.",
+      );
+    return undefined;
+  }
+  // core.worktree can name the real checkout even when nested discovery
+  // selects a different config. Compare metadata, resolving linked gitfiles.
+  const { root } = worktree;
+  const { directory: discovered, commonDirectory: common } = worktree.metadata;
+  const [registered, selected] = await Promise.all([
+    readGit(["rev-parse", "--resolve-git-dir", join(root, ".git")]).then(
+      (path) => realpath(path),
+    ),
+    realpath(repository),
+  ]);
+  if (relative(discovered, registered) !== "")
+    throw new CodexSecurityError(
+      "Git metadata does not match the enclosing checkout's .git marker.",
+    );
+  // GIT_WORK_TREE can hide metadata from --is-inside-git-dir.
+  if (isWithin(discovered, selected) || isWithin(common, selected))
+    throw new CodexSecurityError("The selected path is inside Git metadata.");
+  return { GIT_DIR: discovered, GIT_WORK_TREE: root };
+}
 
 /** @internal Inspect the sign-in that an interactive scan could actually select. */
 export async function hasStoredChatGPTSignIn(
@@ -2102,7 +2187,49 @@ export async function hasStoredChatGPTSignIn(
   return isChatGPTLogin(ambient);
 }
 
-const DEFAULT_DEPENDENCIES: CliDependencies = {
+interface SkillInvocation {
+  patch?: Awaited<ReturnType<typeof pinPatchCommand>>;
+  patchGrants?: { roots: ReadonlySet<string>; slashTmp: boolean };
+}
+
+function standardPatchDirectory(output?: SkillCommandOutput) {
+  const server = output?.appServer;
+  return server?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation &&
+    !server.patchRole
+    ? server.directory
+    : undefined;
+}
+
+function resolvePatchCommand(environment: NodeJS.ProcessEnv = process.env) {
+  try {
+    return resolveCodexCommand(environment);
+  } catch (cause) {
+    if (!(cause instanceof PluginBootstrapError)) throw cause;
+    throw new ConfigurationError(
+      "Standard patching requires the bundled Codex installation. Reinstall Codex Security with optional dependencies enabled.",
+      { cause },
+    );
+  }
+}
+
+// Later findings and verification reuse the first standard patch's executable.
+export function nativeSkillRunner(): CliDependencies["runCodex"] {
+  const invocation: SkillInvocation = {};
+  return (args, output, environment, input) =>
+    runCodexSkillCommand(
+      args,
+      output,
+      invocation.patch ??
+        (standardPatchDirectory(output) === undefined
+          ? resolveCodexCommand(environment)
+          : resolvePatchCommand(environment)),
+      environment,
+      input,
+      invocation,
+    );
+}
+
+const DEFAULT_DEPENDENCIES: Omit<CliDependencies, "runCodex"> = {
   createSecurity: (config, onDeepScanDiagnostic) =>
     new CodexSecurity(config, undefined, {
       surface: "cli",
@@ -2128,15 +2255,8 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     writeSync(stream.fd, value);
   },
   forceExit: (signal) => process.kill(process.pid, signal),
-  runCodex: (args, output, environment, input) =>
-    runCodexSkillCommand(
-      args,
-      output,
-      resolveCodexCommand(environment),
-      environment,
-      input,
-    ),
   runRepositoryCommand,
+  patchGitBinding,
   exportFindings: runArtifactExport,
   runWorkbench: async (
     args,
@@ -2231,6 +2351,7 @@ export async function runCodexSkillCommand(
   command: CodexCommand = resolveCodexCommand(),
   processEnvironment: NodeJS.ProcessEnv = process.env,
   input?: string,
+  invocation: SkillInvocation = {},
 ): Promise<number> {
   if (args[0] === "login" && args.includes("--with-api-key")) {
     if (input === undefined && !process.stdin.isTTY) {
@@ -2257,7 +2378,8 @@ export async function runCodexSkillCommand(
         },
       });
       await journal.start();
-      if (output.requestMetadata) journal.describe(output.requestMetadata);
+      if (output.requestContext)
+        journal.describe(output.requestContext.attribution);
       args = [
         ...args,
         ...Object.entries({
@@ -2281,6 +2403,7 @@ export async function runCodexSkillCommand(
       output,
       command,
       definedEnvironment(processEnvironment),
+      invocation,
       input,
     );
     const canceled =
@@ -2372,11 +2495,253 @@ async function checkSkillHome(
     );
 }
 
+// realpath keeps both spellings of a macOS Data volume firmlink.
+async function patchToolPaths(selected: string) {
+  const path = await realToolPath(selected);
+  if (process.platform === "darwin") {
+    const data = "/System/Volumes/Data";
+    const alias = path.startsWith(data + "/")
+      ? path.slice(data.length)
+      : data + path;
+    if (await sameFile(path, alias)) return [path, alias] as const;
+  }
+  return [path] as const;
+}
+
+// Resolve existing ancestors losslessly and use the same verified firmlink
+// spelling for the implicit working directory and all additional grants.
+async function patchRootPath(path: string): Promise<string> {
+  const paths = await patchToolPaths(path).catch(nullIfMissingFile);
+  if (paths) {
+    const [physical, alias] = paths;
+    return alias && alias.length < physical.length ? alias : physical;
+  }
+  const parent = dirname(path);
+  if (parent === path || (await lstat(path).catch(nullIfMissingFile)))
+    throw new ConfigurationError(`Cannot resolve patch write grant: ${path}`);
+  return join(await patchRootPath(parent), basename(path));
+}
+
+function checkPatchRoot(writable: string, installed: readonly string[]) {
+  if (
+    installed.some(
+      (path) => isWithin(writable, path) || isWithin(path, writable),
+    )
+  )
+    throw new ConfigurationError(
+      "The patch worker could modify the host installation. Install and run Codex Security and Codex outside the checkout and all other worker-writable directories, including writable temporary directories.",
+    );
+}
+
+async function pinPatchCommand(command: CodexCommand, checkout: string) {
+  // Check the selected file before reading adjacent npm metadata.
+  const selected = await patchToolPaths(command.command);
+  checkPatchRoot(checkout, selected);
+  const bundled = await patchToolPaths(resolvePatchCommand({}).command);
+  const [launcher, native] = await codexExecutableReadPaths(selected[0]);
+  const executable = bundled[0];
+  const distribution = dirname(dirname(executable));
+  // An arbitrary launcher can reload worker-modified inputs on the next
+  // finding. Only run the native binary shipped with this installation.
+  if (
+    !bundled.includes(native ?? launcher) ||
+    !existsSync(join(distribution, "codex-package.json"))
+  )
+    throw new ConfigurationError(
+      "Standard patching requires the bundled Codex installation. Unset CODEX_CLI_PATH and reinstall Codex Security with optional dependencies enabled if necessary.",
+    );
+  // A script can load mutable dependencies even when its path is pinned.
+  // Only launch native binaries, including when npm metadata was present.
+  const file = await open(executable, "r");
+  const header = Buffer.alloc(4);
+  await file.read(header).finally(() => file.close());
+  const magic = header.toString("hex");
+  const supported =
+    process.platform === "win32"
+      ? magic.startsWith("4d5a") // PE
+      : process.platform === "darwin"
+        ? ["cffaedfe", "cafebabe", "cafebabf"].includes(magic) // Mach-O or universal
+        : magic === "7f454c46"; // ELF
+  if (!supported)
+    throw new ConfigurationError(
+      "The bundled Codex executable is not a native binary. Reinstall Codex Security with optional dependencies enabled.",
+    );
+  return { command: executable, launcher, distribution };
+}
+
+// Config is reloaded between findings. Check even empty file layers: a
+// worker could otherwise create an operator config for the next launch.
+async function checkPatchConfigPaths(
+  roots: string[],
+  homes: ReadonlySet<string>,
+  layers: unknown,
+  origins: unknown,
+) {
+  if (!Array.isArray(layers))
+    throw new ConfigurationError(
+      "Codex did not provide the configuration layers required for Standard patching.",
+    );
+  const files = new Set<string>();
+  for (const home of homes) {
+    files.add(join(home, "config.toml"));
+    files.add(join(home, ".env"));
+  }
+  for (const layer of [...layers, ...Object.values(asRecord(origins) ?? {})]) {
+    const name = asRecord(asRecord(layer)?.["name"]);
+    if (name?.["type"] !== "project" && typeof name?.["file"] === "string")
+      files.add(name["file"]);
+  }
+  // An intermediate link can use either spelling of a Data volume path.
+  const writable = [...roots];
+  if (process.platform === "darwin")
+    for (const root of roots) {
+      const paths = await patchToolPaths(root).catch(nullIfMissingFile);
+      if (paths?.[1]) writable.push(paths[1]);
+    }
+  function check(path: string) {
+    if (writable.some((root) => isWithin(root, path)))
+      throw new ConfigurationError(
+        "The patch worker could modify Codex configuration. Keep Codex homes and operator configuration files outside all patch write grants, including writable temporary directories.",
+      );
+  }
+  for (const file of files) {
+    check(file);
+    check(await patchRootPath(file));
+    // A link can itself be replaced even when its target is protected.
+    await validateDirectoryLinks(file, check, { protectFile: true });
+  }
+}
+
+async function patchInstallCheck(
+  command: NonNullable<SkillInvocation["patch"]>,
+  directory: string,
+  checkout: string,
+  invocation: SkillInvocation,
+  homes: ReadonlySet<string>,
+) {
+  const paths = [
+    dirname(dirname(fileURLToPath(import.meta.url))),
+    await bundledPluginRoot(),
+    process.execPath,
+    command.launcher,
+    command.command,
+    command.distribution,
+  ];
+  const installed = (await Promise.all(paths.map(patchToolPaths))).flat();
+  checkPatchRoot(checkout, installed);
+  return async (
+    policy: JsonObject,
+    config: JsonObject,
+    layers: unknown,
+    origins: unknown,
+  ) => {
+    if (policy["type"] !== "workspaceWrite")
+      throw new SandboxUnavailableError(
+        "Standard patching requires a workspace-write sandbox. Check the Codex sandbox settings and retry.",
+      );
+    const windows = process.platform === "win32";
+    const writableRoots = new Set<string>();
+    async function grantPath(root: string) {
+      const requested = resolveTargetPath(root, directory);
+      const path = await patchRootPath(await resolveParentTraversal(requested));
+      // Case, Windows short names and firmlinks can change the spelling
+      // without redirecting the grant. Inspect the uncollapsed path for links.
+      if (requested !== path) {
+        for (const part of pathAncestors(requested)) {
+          if (!(await lstat(part).catch(nullIfMissingFile))?.isSymbolicLink())
+            continue;
+          if (
+            process.platform === "darwin" &&
+            /^\/(?:tmp|var|etc)$/iu.test(part) &&
+            (await realToolPath(part)) === "/private" + part.toLowerCase()
+          )
+            continue;
+          throw new ConfigurationError(
+            "Standard patching requires direct writable paths. Use a directory without symlinks for temporary and workspace write grants.",
+          );
+        }
+      }
+      return path;
+    }
+    // thread/start reads config again. It may narrow the grants whose
+    // origins we checked in config/read, but must not expand them.
+    const workspace = asRecord(config["sandbox_workspace_write"]);
+    const rootsSchema = z.array(z.string());
+    // thread/start can change drive and server casing via a file URI.
+    const grantKey = (path: string) => (windows ? windowsPathKey(path) : path);
+    const approved = new Set(
+      rootsSchema.parse(workspace?.["writable_roots"] ?? []).map(grantKey),
+    );
+    approved.add(grantKey(directory));
+    const requested = rootsSchema.parse(policy["writableRoots"] ?? []);
+    if (
+      requested.some((root) => !approved.has(grantKey(root))) ||
+      (!windows &&
+        workspace?.["exclude_slash_tmp"] === true &&
+        policy["excludeSlashTmp"] !== true)
+    )
+      throw new ConfigurationError(
+        "Codex returned additional patch write grants after configuration was checked. Review sandbox_workspace_write in your Codex settings and retry.",
+      );
+    for (const root of requested) writableRoots.add(await grantPath(root));
+    const slashTmp =
+      !windows && policy["excludeSlashTmp"] !== true
+        ? await grantPath("/tmp")
+        : undefined;
+    let useSlashTmp = slashTmp !== undefined;
+    // A worker can replace a nested grant through its writable parent.
+    // Dropping the child instead could remove its metadata protections.
+    const roots = [directory, ...writableRoots];
+    if (slashTmp) roots.push(slashTmp);
+    for (const parent of roots)
+      for (const child of roots) {
+        const nested = relativeWithin(parent, child);
+        if (!nested) continue;
+        const first = nested.split(sep, 1)[0]!.toLowerCase();
+        if (
+          parent === directory ||
+          writableRoots.has(parent) ||
+          [".git", ".agents", ".aws", ".codex"].includes(first)
+        )
+          throw new ConfigurationError(
+            "Standard patching requires separate writable roots. Remove overlapping sandbox_workspace_write.writable_roots or disable shared temporary writes with sandbox_workspace_write.exclude_slash_tmp.",
+          );
+        useSlashTmp = false;
+      }
+    for (const root of writableRoots) checkPatchRoot(root, installed);
+    if (slashTmp && useSlashTmp) checkPatchRoot(slashTmp, installed);
+    const effective = [directory, ...writableRoots];
+    const keys = effective.map(grantKey);
+    const first = invocation.patchGrants;
+    if (
+      first &&
+      (keys.some((key) => !first.roots.has(key)) ||
+        (useSlashTmp && !first.slashTmp))
+    )
+      throw new ConfigurationError(
+        "Codex requested additional patch write grants after the first finding. Review sandbox_workspace_write and start a new patch batch.",
+      );
+    if (slashTmp && useSlashTmp) effective.push(slashTmp);
+    await checkPatchConfigPaths(effective, homes, layers, origins);
+    // Keep the original ceiling, but send only this turn's checked grants.
+    invocation.patchGrants ??= { roots: new Set(keys), slashTmp: useSlashTmp };
+    // Keep /tmp implicit. Promoting environment paths to workspace roots
+    // changes Codex's metadata protections and can violate managed policies.
+    return {
+      ...policy,
+      writableRoots: [...writableRoots],
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: !useSlashTmp,
+    };
+  };
+}
+
 async function runCodexSkillProcess(
   args: readonly string[],
   output: SkillCommandOutput | undefined,
   command: CodexCommand,
   processEnvironment: NodeJS.ProcessEnv,
+  invocation: SkillInvocation,
   input?: string,
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
@@ -2387,6 +2752,32 @@ async function runCodexSkillProcess(
     let authentication: ScanAuthentication | null = null;
     let modelProvider: string | undefined;
     let checkPatchAccount = false;
+    let checkPatchInstall:
+      Awaited<ReturnType<typeof patchInstallCheck>> | undefined;
+    let patchWorktrees: string[] | undefined;
+    const patchDirectory = standardPatchDirectory(output);
+    const patchHomes = new Set<string>();
+    if (patchDirectory !== undefined) {
+      patchHomes.add(configuredCodexHome(processEnvironment));
+      const directory = await patchRootPath(patchDirectory);
+      patchWorktrees = await enclosingGitWorktreeRoots(
+        directory,
+        output?.signal,
+      );
+      const checkout = patchWorktrees.at(-1) ?? directory;
+      if (!invocation.patch) {
+        const pinned = await pinPatchCommand(command, checkout);
+        invocation.patch ??= pinned;
+      }
+      checkPatchInstall = await patchInstallCheck(
+        invocation.patch,
+        directory,
+        checkout,
+        invocation,
+        patchHomes,
+      );
+      command = invocation.patch;
+    }
     // runSkill selects auth; other process callers supply their own environment.
     if (output?.auth !== undefined) {
       const directory = await realpath(
@@ -2400,7 +2791,8 @@ async function runCodexSkillProcess(
           : directory;
       const protectedRoots = [
         directory,
-        ...(await enclosingGitWorktreeRoots(checkout, output.signal)),
+        ...(patchWorktrees ??
+          (await enclosingGitWorktreeRoots(checkout, output.signal))),
       ];
       if (output.stackTarget)
         protectedRoots.push(
@@ -2535,6 +2927,8 @@ async function runCodexSkillProcess(
                 directory,
                 ambientConfig,
                 signal,
+                patchDirectory !== undefined &&
+                  !output.appServer.externalSandbox,
               )),
             ];
           } catch (error) {
@@ -2679,7 +3073,7 @@ async function runCodexSkillProcess(
           config: {
             model_provider: "openai",
             analytics: config["analytics"] ?? null,
-            responses_api_metadata: output.requestMetadata ?? {},
+            responses_api_metadata: output.requestContext?.metadata ?? {},
             daybreak: config["daybreak"] ?? null,
             features,
             model_catalog_json: catalog,
@@ -2733,6 +3127,7 @@ async function runCodexSkillProcess(
         selected = { ...selected, ...adapter.environment };
       }
       processEnvironment = selected;
+      if (checkPatchInstall) patchHomes.add(configuredCodexHome(selected));
     }
     const configuredHome =
       process.platform === "win32"
@@ -2877,6 +3272,7 @@ async function runCodexSkillProcess(
                       ...output.appServer,
                       apiKey,
                       checkPatchAccount,
+                      checkPatchInstall,
                       modelProvider,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
@@ -3073,6 +3469,7 @@ async function skillStartupConfigOverrides(
   directory: string,
   ambientConfig: JsonObject,
   signal: AbortSignal,
+  standardPatch: boolean,
 ): Promise<string[]> {
   const ambientFeatures = isJsonObject(ambientConfig["features"])
     ? ambientConfig["features"]
@@ -3084,6 +3481,15 @@ async function skillStartupConfigOverrides(
       ambientFeatures[key],
     ]),
   ];
+  // Carry a user's /tmp restriction across the credential-home switch,
+  // without promoting ambient directories to new workspace write grants.
+  if (
+    standardPatch &&
+    asRecord(ambientConfig["sandbox_workspace_write"])?.[
+      "exclude_slash_tmp"
+    ] === true
+  )
+    settings.push(["sandbox_workspace_write.exclude_slash_tmp", true]);
   // App-server has no private profile-file option. Keep inherited exporter
   // credentials in their native home rather than exposing them in arguments or
   // temporarily changing shared settings while other scans are running.
@@ -3217,7 +3623,7 @@ export async function runCli(
     argv,
     process.stdout,
     process.stderr,
-    DEFAULT_DEPENDENCIES,
+    undefined,
     () => {
       signInInterrupted = true;
     },
@@ -3232,7 +3638,10 @@ export async function main(
   argv: readonly string[] = process.argv.slice(2),
   output: Writable = process.stdout,
   errorOutput: Writable = process.stderr,
-  dependencies: CliDependencies = DEFAULT_DEPENDENCIES,
+  dependencies: CliDependencies = {
+    ...DEFAULT_DEPENDENCIES,
+    runCodex: nativeSkillRunner(),
+  },
   onInterruptedSignIn?: () => void,
 ): Promise<number> {
   // Build the command tree with no executable arguments for shell callbacks.
@@ -3281,6 +3690,7 @@ export async function main(
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
   let renderedOutput: string | undefined;
   let structuredError = false;
+  let scanOutput: ScanOutput | undefined;
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
@@ -3298,6 +3708,17 @@ export async function main(
   const outputPaths = () => Filter.parse(frameworkFlags.filters.at(-1) ?? "");
   // Batch handlers can return useful results after a failure. Keep Incur's
   // field selection and add the original outcome and totals for JSON callers.
+  function batchFailurePaths(result: object) {
+    const paths = outputPaths();
+    for (const [key, value] of Object.entries(result)) {
+      if (
+        typeof value === "number" ||
+        ["counts", "status", "error", "indeterminate"].includes(key)
+      )
+        paths.push([{ key }]);
+    }
+    return paths;
+  }
   function recordBatchFailure(
     format: string,
     code: string,
@@ -3307,15 +3728,7 @@ export async function main(
     if (includeFailureResults(format))
       failedResultOutput = { format, code, message };
     if (!frameworkFlags.filters.length || !isJsonFormat(format)) return;
-    const paths = outputPaths();
-    for (const [key, value] of Object.entries(result)) {
-      if (
-        typeof value === "number" ||
-        ["counts", "status", "error", "indeterminate"].includes(key)
-      )
-        paths.push([{ key }]);
-    }
-    const selected = Filter.apply(result, paths);
+    const selected = Filter.apply(result, batchFailurePaths(result));
     if (isJsonObject(selected)) failureData = selected;
   }
   function recordValidationFailure(format: string) {
@@ -3346,13 +3759,28 @@ export async function main(
   ): Record<string, unknown> | undefined => {
     exitCode = outcome.exitCode;
     const { error: message, data } = outcome;
-    if (message === undefined) return data;
+    const { scanFormat, filters } = frameworkFlags;
     if (data !== undefined) {
-      if (includeFailureResults(format))
-        failedResultOutput = { format, code, message };
-      return data;
+      const keepTotals =
+        batchScan &&
+        message !== undefined &&
+        !!jsonFormat &&
+        filters.length > 0;
+      const outputFormat = keepTotals ? jsonFormat : scanFormat;
+      if (!outputFormat) return data;
+      // Incur can't return data and an error together. Give it no scan data
+      // to format, and use only its command metadata (including notices).
+      const paths = keepTotals ? batchFailurePaths(data) : outputPaths();
+      scanOutput = {
+        exitCode: outcome.exitCode,
+        data: Filter.apply(data, paths),
+        error: message === undefined ? undefined : { code, message },
+        format: outputFormat,
+      };
+      return;
     }
-    if (isJsonFormat(format)) {
+    if (message === undefined) return;
+    if (isJsonFormat(scanFormat ?? format)) {
       if (!fullOutput) {
         const failure = { status: "failed", code, message };
         if (frameworkFlags.filters.length) failureData = failure;
@@ -3386,7 +3814,7 @@ export async function main(
         args,
         errorOutput,
         dependencies,
-        format !== "json" && format !== "jsonl",
+        !isJsonFormat(frameworkFlags.scanFormat ?? format),
         includeFailureResults(format),
       ),
     );
@@ -7223,7 +7651,7 @@ export async function main(
         "Choose exactly one of --component, --components-file, or --auto.",
       ),
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
         const stopDashboard = (): void => {
@@ -7440,27 +7868,38 @@ export async function main(
               `Run this plan: ${diagnosticValue(nextCommand)}\n`,
             );
             if (nextCommandNote) errorOutput.write(`${nextCommandNote}\n`);
-            return {
-              ...result,
-              nextCommand,
-              ...(nextCommandNote && { nextCommandNote }),
-            };
+            return finishScan(
+              {
+                exitCode: 0,
+                data: {
+                  ...result,
+                  nextCommand,
+                  ...(nextCommandNote && { nextCommandNote }),
+                },
+              },
+              format,
+              incurError,
+            );
           }
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed || result.deduplication?.status === "failed"
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Component scan or finding matching failed.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Component scan or finding matching failed."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           stopDashboard();
           failCommand(error, interruptedExitCode(signal));
@@ -7537,7 +7976,7 @@ export async function main(
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -7771,21 +8210,25 @@ export async function main(
             errorOutput.write(
               `${CLI_NAME}: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed > 0 || result.deferred
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Bulk scan has failed or deferred repositories.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Bulk scan has failed or deferred repositories."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           exitCode =
             interruptedExitCode(signal) ??
@@ -8633,8 +9076,7 @@ export async function main(
         {
           args: { issues: ["finding.md"] },
           options: { mode: "multi-pass" },
-          description:
-            "Compare two patches and apply the best qualifying patch.",
+          description: "Apply the best reviewed patch regardless of score.",
         },
       ],
       output: jsonDocument.optional(),
@@ -8654,8 +9096,10 @@ export async function main(
                 "--resume-pr cannot be combined with patch inputs or options.",
               );
             }
+            const repository = dependencies.currentDirectory();
+            await snapshots.bind(repository);
             const pullRequest = await resumePatchPullRequest(
-              dependencies.currentDirectory(),
+              repository,
               resumePr,
               errorOutput,
               dependencies,
@@ -8733,6 +9177,9 @@ export async function main(
             ...options,
             patchAccess: "auto" as const,
           };
+          const riskReview = options.assessPatchRisk
+            ? await preparePatchRiskReview()
+            : undefined;
           if (options.mode === "multi-pass") {
             const { signal, removeSignals } = commandSignal(dependencies);
             try {
@@ -8750,6 +9197,7 @@ export async function main(
                 findings,
                 {
                   ...patchConfiguration,
+                  riskReview,
                   repository,
                   environment,
                   signal,
@@ -8774,6 +9222,7 @@ export async function main(
               removeSignals();
             }
           }
+          await snapshots.bind(repository);
           const publication =
             options.createPr && (!selected || selected.findings.length > 0)
               ? await prepareSavedPatchPublication(repository, dependencies)
@@ -8802,6 +9251,23 @@ export async function main(
           const patches: FindingPatch[] = [];
           let report: ReturnType<typeof captureOutput> | undefined;
           let workerFailure: string | undefined;
+          let preflightError: PatchCommandError | undefined;
+          // Stop the batch, but inventory edits from earlier turns before
+          // reporting a later failure to start the sandbox.
+          const preflightFailure = (error: unknown) => {
+            if (
+              error instanceof PatchCommandError &&
+              error.code === "SANDBOX_UNAVAILABLE"
+            )
+              preflightError = error;
+            else if (selected && error instanceof ConfigurationError)
+              preflightError = new PatchCommandError(
+                "PATCH_FAILED",
+                error.message,
+              );
+            else throw error;
+            return 2;
+          };
           if (selected) {
             patchResult = { scanId: selected.scanId, repository, patches };
             exitCode = await runFindingPatches(
@@ -8811,7 +9277,7 @@ export async function main(
               errorOutput,
               dependencies,
               { ...skillOptions, publication, target },
-            );
+            ).catch(preflightFailure);
           } else {
             report = captureOutput();
             exitCode = await runSkill(
@@ -8828,7 +9294,7 @@ export async function main(
                   workerFailure = message;
                 },
               },
-            );
+            ).catch(preflightFailure);
             if (!structuredOutput)
               await writeCliOutput(
                 output,
@@ -8837,7 +9303,15 @@ export async function main(
           }
 
           const interrupted = selected && isInterruptedExit(exitCode);
-          if (!selected) await target?.check();
+          const comparisonFailed = (error: unknown): never => {
+            if (!interrupted && !preflightError) throw error;
+            throw new PatchCommandError(
+              preflightError?.code ?? "PATCH_FAILED",
+              `${preflightError?.message ?? PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
+            );
+          };
+          if (!selected || preflightError)
+            await target?.check().catch(comparisonFailed);
           const diffOptions = publication ? ["--ignore-submodules=none"] : [];
           if (publication && !selected) diffOptions.unshift("--relative");
           const { files, git } = await capturePatchChanges(
@@ -8845,16 +9319,20 @@ export async function main(
             patchBase,
             dependencies,
             diffOptions,
-          ).catch((error: unknown) => {
-            if (!interrupted) throw error;
-            throw new CodexSecurityError(
-              `${PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
-            );
-          });
+          ).catch(comparisonFailed);
           patchResult = {
             ...(selected ? patchResult : { repository }),
             ...patchInventory(files),
           };
+          if (preflightError) {
+            const state = files.length
+              ? `${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`
+              : "No patch was applied; 0 files changed.";
+            throw new PatchCommandError(
+              preflightError.code,
+              `${preflightError.message}\n${state}`,
+            );
+          }
           if (exitCode !== 0 || files.length === 0) {
             const message = selected
               ? `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`
@@ -8881,7 +9359,7 @@ export async function main(
           }
 
           let patchRisk: PatchRiskAssessment | undefined;
-          if (options.assessPatchRisk && git) {
+          if (riskReview && git) {
             // Published trees already contain just the selected changes.
             // For local saved scans, assess only files verified per finding.
             const scope = publication
@@ -8895,6 +9373,7 @@ export async function main(
             ) {
               patchRisk = await runPatchRiskAssessment(
                 {
+                  review: riskReview,
                   repository,
                   environment: snapshots.assessmentEnvironment(environment),
                   base: publication?.parent ?? git.base,
@@ -9747,8 +10226,16 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
+  const batchScan =
+    commandPath === "bulk-scan" || commandPath === "scan-components";
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
+    scanResult:
+      !inspection &&
+      (scanCommand ||
+        commandPath === "scans resume" ||
+        commandPath === "scans rerun" ||
+        batchScan),
     dependencyReport,
     report:
       !inspection &&
@@ -9986,6 +10473,22 @@ export async function main(
       if (exitCode === 0) exitCode = 2;
     } else {
       if (exitCode !== 0 && !envelopeFormat) return exitCode;
+      // Restore Incur's native diagnostic window if argument parsing failed
+      // before a scan result could supply its own data.
+      if (
+        frameworkFlags.scanFormat &&
+        !jsonFormat &&
+        frameworkFlags.tokenView
+      ) {
+        const diagnostic = asRecord(parseJson(() => frameworkOutput));
+        if (diagnostic?.["ok"] === false)
+          frameworkOutput = formatOutputView(
+            diagnostic,
+            frameworkFlags.scanFormat,
+            true,
+            frameworkFlags.tokenView,
+          );
+      }
       const envelope = jsonFormat
         ? parseJson(() => frameworkOutput)
         : undefined;
@@ -10044,11 +10547,27 @@ export async function main(
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
+    scanOutput === undefined &&
     failureData === undefined &&
     deferredVerificationDiagnostic === undefined
   )
     return exitCode;
   try {
+    if (scanOutput) {
+      const response = fullOutput
+        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+        : { data: scanOutput.data };
+      await writeCliOutput(
+        output,
+        formatOutputView(
+          response,
+          scanOutput.format,
+          fullOutput,
+          frameworkFlags.tokenView,
+        ),
+      );
+      return scanOutput.exitCode;
+    }
     // Incur can add a stale-skills CTA after the logs handler returns.
     const logOutput =
       streamedLogs === undefined
@@ -10268,9 +10787,15 @@ function parseFrameworkArguments(
   argv: readonly string[],
   {
     scan,
+    scanResult,
     dependencyReport,
     report,
-  }: { scan: boolean; dependencyReport: boolean; report: boolean },
+  }: {
+    scan: boolean;
+    scanResult: boolean;
+    dependencyReport: boolean;
+    report: boolean;
+  },
 ) {
   if (scan) {
     for (const flag of OUTPUT_SWITCHES) {
@@ -10377,12 +10902,20 @@ function parseFrameworkArguments(
   const reportFormat: Formatter.Format | undefined = report
     ? (jsonFormat ?? (format === "md" || format === "yaml" ? format : "toon"))
     : undefined;
-  if (!jsonFormat && reportFormat && transformFlag)
+  // Full scans use JSON to carry metadata only. Keep the requested format
+  // for progress, diagnostics and the final structured result.
+  const scanFormat: Formatter.Format | undefined =
+    scanResult && fullOutput && format !== "md"
+      ? (jsonFormat ?? (format === "yaml" ? "yaml" : "toon"))
+      : undefined;
+  if (!jsonFormat && scanFormat) args.push("--json");
+  else if (!jsonFormat && reportFormat && transformFlag)
     args.push("--json", "--full-output");
   else if (!jsonFormat) args.push(...tokenArguments);
   return {
     args,
     formats,
+    scanFormat,
     reportFormat,
     htmlReport,
     jsonFormat,
@@ -10927,7 +11460,7 @@ async function selectSavedFindings(
 
 /** Use the same host-only evidence for inline and reopened remediation. */
 async function remediationFindings(
-  { scanId, repository, findings }: SelectedFindings,
+  { scanId, repository, findings, sealManifestDigest }: SelectedFindings,
   dependencies: CliDependencies,
 ): Promise<Finding[]> {
   const assessments = await savedValidationAssessments(
@@ -10935,6 +11468,7 @@ async function remediationFindings(
     scanId,
     repository,
     findings.map((finding) => finding.occurrenceId),
+    sealManifestDigest,
   );
   return findings.map((item) => {
     const finding = withoutValidationAssessments(item);
@@ -11050,7 +11584,7 @@ async function capturePatchTarget(
 ) {
   const git = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository, { trim: false });
-  const read = async () => {
+  const read = async (receipt?: string) => {
     const { environment } = dependencies;
     // A no-op patch needs no remote, even with --create-pr.
     const hasOrigin =
@@ -11072,27 +11606,41 @@ async function capturePatchTarget(
       hasOrigin && git(["remote", "get-url", "--push", "--all", "origin"]),
     ]);
     // Keep credentials out of the receipt. Preserve the order of push URLs.
-    const digest = sha256Text(
-      JSON.stringify([
-        checkout,
-        origin,
-        destinations,
-        publish && [
-          environment["GH_REPO"],
-          environment["GH_HOST"],
-          environment["GITLAB_HOST"],
-          environment["GITLAB_URI"],
-          environment["GL_HOST"],
-        ],
-      ]),
-    );
+    const targetDigest = (ghHost?: string) =>
+      sha256Text(
+        JSON.stringify([
+          checkout,
+          origin,
+          destinations,
+          publish && [
+            environment["GH_REPO"],
+            ghHost,
+            environment["GITLAB_HOST"],
+            environment["GITLAB_URI"],
+            environment["GL_HOST"],
+          ],
+        ]),
+      );
+    const ghHost = environment["GH_HOST"];
+    const digest = targetDigest(ghHost);
+    // A retry may add GH_HOST to confirm the saved GitHub destination.
+    // The publisher verifies that host, and every operation checks the full digest.
+    if (
+      receipt &&
+      receipt !== digest &&
+      !(
+        ghHost &&
+        (receipt === targetDigest() || receipt === targetDigest("")) &&
+        destinations &&
+        !isGitLabRemote(destinations.replace(/\r?\n$/u, ""), environment)
+      )
+    )
+      throw new CodexSecurityError(
+        "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
+      );
     return { digest, directory, origin, destinations };
   };
-  const initial = await read();
-  if (saved && saved !== initial.digest)
-    throw new CodexSecurityError(
-      "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
-    );
+  const initial = await read(saved);
   return {
     digest: initial.digest,
     publisher(run: RunPatchReviewCommand) {
@@ -11615,9 +12163,24 @@ function safePatchReport(value: string): string {
   return value.split(/\r?\n/gu).map(safePatchText).join("\n").trim();
 }
 
+// Both the prompt reader and receipt validator execute in the host process.
+// Resolve them before a patch worker can edit an alias of the plugin files.
+async function preparePatchRiskReview() {
+  const plugin = await bundledPluginRoot();
+  const { readSkillRuntimeInstructions } = await import(
+    pathToFileURL(join(plugin, "scripts", "skill_instructions.mjs")).href
+  );
+  const instructions: string = await readSkillRuntimeInstructions(
+    plugin,
+    "patch-risk-validation",
+  );
+  return { instructions, helper: await contractHelper() };
+}
+
 async function parsePatchRiskReport(
   report: string,
   expected: PatchIdentity,
+  { helper }: PatchRiskRequest["review"],
 ): Promise<PatchRiskAssessment> {
   const start = report.indexOf(PATCH_RISK_SUMMARY_START);
   const end = report.indexOf(
@@ -11638,7 +12201,6 @@ async function parsePatchRiskReport(
     );
   }
   const receipt = report.slice(end + PATCH_RISK_SUMMARY_END.length).trim();
-  const helper = await contractHelper();
   const json = unwrapJsonFence(receipt);
   const value = parseJson(() => json);
   if (isJsonObject(value)) assertUniqueJsonKeys(json);
@@ -11750,7 +12312,10 @@ async function runPatchRiskAssessment(
         auth: request.auth,
         environment: request.environment,
         signal: request.signal,
-        patchArtifact: { path: patchPath, ...patch },
+        patchRisk: {
+          artifact: { path: patchPath, ...patch },
+          instructions: request.review.instructions,
+        },
       },
     );
     if (status !== 0) {
@@ -11761,7 +12326,7 @@ async function runPatchRiskAssessment(
     const text = report.text();
     if (!text.trim())
       throw new CodexSecurityError("Patch risk assessment returned no report.");
-    const assessment = await parsePatchRiskReport(text, patch);
+    const assessment = await parsePatchRiskReport(text, patch, request.review);
     const assessed = new Set(changedFiles);
     const omitted = request.observedFiles?.filter(
       (file) => !assessed.has(file),
@@ -11781,6 +12346,7 @@ async function runPatchRiskAssessment(
 // Keep local snapshots readable through assessment, then discard them together.
 function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const local = { ...dependencies };
+  let binding: NodeJS.ProcessEnv | undefined;
   let directory: string | undefined;
   let metadata: string | undefined;
   let objects: string | undefined;
@@ -11795,31 +12361,38 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const alternate = (path: string) =>
     [JSON.stringify(path), inherited].filter(Boolean).join(delimiter);
   let alternates: string | undefined;
-  if (!publish) {
-    local.runRepositoryCommand = async (command, args, repository, options) => {
-      const run = dependencies.runRepositoryCommand;
-      if (command !== "git") return run(command, args, repository, options);
-      // Non-Git directories skip the private index and never need a store.
-      if (!directory && options?.environment?.["GIT_INDEX_FILE"]) {
-        alternates = alternate(await sourceObjects(repository));
-        directory = await mkdtemp(
-          join(await realpath(tmpdir()), "codex-security-patch-objects-"),
-        );
-      }
-      if (directory)
-        options = {
-          ...options,
-          environment: {
-            ...options?.environment,
+  local.runRepositoryCommand = async (command, args, repository, options) => {
+    const run = dependencies.runRepositoryCommand;
+    if (command !== "git") return run(command, args, repository, options);
+    // Non-Git directories skip the private index and never need a store.
+    const index = options?.environment?.["GIT_INDEX_FILE"];
+    if (!publish && !directory && index) {
+      alternates = alternate(await sourceObjects(repository));
+      directory = await mkdtemp(
+        join(await realpath(tmpdir()), "codex-security-patch-objects-"),
+      );
+    }
+    // A private object store can make an incomplete tracked Git directory
+    // discoverable. Pin snapshots to the verified metadata directory.
+    if (index || directory)
+      options = {
+        ...options,
+        environment: {
+          ...binding,
+          ...options?.environment,
+          ...(directory && {
             GIT_OBJECT_DIRECTORY: directory,
             GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
-          },
-        };
-      return run(command, args, repository, options);
-    };
-  }
+          }),
+        },
+      };
+    return run(command, args, repository, options);
+  };
   return {
     dependencies: local,
+    async bind(repository: string) {
+      binding = await dependencies.patchGitBinding(repository);
+    },
     // Compare the caller's Git paths, before temporary object-store overrides.
     assessmentTarget: (repository: string) =>
       capturePatchTarget(repository, dependencies, false),
@@ -12102,7 +12675,21 @@ async function runFindingPatches(
   const localInputs = { present: false };
   const snapshot = () =>
     snapshotPatchTree(repository, dependencies, undefined, localInputs);
-  for (const finding of await remediationFindings(selected, dependencies)) {
+  async function collectChanges(base: PatchBase) {
+    await target?.check();
+    return publication && typeof base === "string"
+      ? { before: base, after: await snapshot() }
+      : localChanges(base);
+  }
+  type Changes = Awaited<ReturnType<typeof collectChanges>>;
+  async function touchedPaths(changes: Changes) {
+    return changes instanceof Set
+      ? changes
+      : publication!.diff(changes.before, changes.after);
+  }
+  const verifier = publication && (await loadPublicationVerifier(publication));
+  let touched: Awaited<ReturnType<typeof touchedPaths>> | undefined;
+  async function patchFinding(finding: Finding) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
     const progress = findingProgress(
@@ -12115,14 +12702,15 @@ async function runFindingPatches(
     progress.startPatch(finding, patches.length);
     const patchErrors = progress.errorStream();
     let workerFailure: string | undefined;
-    let status: number;
-    let changes: Set<string> | { before: string; after: string };
-    let base: PatchBase;
+    let status: number | undefined;
+    let changes: Changes;
+    let base: PatchBase | undefined;
     try {
       base =
         publication && !reviewed.length
           ? await snapshot()
           : await snapshotPatchState(repository, dependencies);
+      touched = undefined;
       status = await runSkill(
         "fix-finding",
         [],
@@ -12145,20 +12733,30 @@ async function runFindingPatches(
         },
       );
       if (isInterruptedExit(status)) return status;
-      await target?.check();
-      if (publication && typeof base === "string") {
-        changes = { before: base, after: await snapshot() };
-      } else {
-        changes = await localChanges(base);
-      }
+      changes = await collectChanges(base);
     } finally {
       progress.stop();
+      // Compare an incomplete turn once, without retrying failed snapshots
+      // or masking the original error or interrupt.
+      if (
+        reviewed.length &&
+        base !== undefined &&
+        (status === undefined || isInterruptedExit(status))
+      )
+        touched = await collectChanges(base)
+          .then(touchedPaths)
+          .catch(() => undefined);
     }
 
     const changed =
       changes instanceof Set
         ? changes.size > 0
         : changes.before !== changes.after;
+    // Recording the worker's claimed files can itself fail.
+    touched =
+      reviewed.length && changed
+        ? await touchedPaths(changes)
+        : new Set<string>();
     const failed = (reason: string, files: string[] = []): FindingPatch => ({
       occurrenceId: finding.occurrenceId,
       status: "failed",
@@ -12221,10 +12819,6 @@ async function runFindingPatches(
       }
     }
     if (reviewed.length && changed) {
-      const touched =
-        changes instanceof Set
-          ? changes
-          : await publication!.diff(changes.before, changes.after);
       for (const earlier of reviewed) {
         const overlap = earlier.paths.intersection(touched);
         if (!overlap.size) continue;
@@ -12251,44 +12845,70 @@ async function runFindingPatches(
       overlap: false,
     });
   }
-  // A second verified turn can restore an earlier file while changing others.
-  for (const { patch, base, paths, overlap } of reviewed) {
-    if (!overlap || patch.status !== "verified") continue;
-    const remaining =
-      publication && typeof base === "string"
-        ? await publication.diff(base, publication.tree)
-        : await localChanges(base);
-    if (!paths.isSubsetOf(remaining))
-      invalidatePatch(
-        patch,
-        "A verified file was restored to its pre-patch state.",
-        stderr,
-      );
+  let exit: number | undefined;
+  try {
+    for (const finding of await remediationFindings(selected, dependencies)) {
+      const interrupted = await patchFinding(finding);
+      if (interrupted !== undefined) return interrupted;
+      // A completed turn has already recorded its overlaps.
+      touched = new Set<string>();
+    }
+    exit = await finishBatch();
+    return exit;
+  } finally {
+    if (exit === undefined)
+      for (const { patch, paths, overlap } of reviewed)
+        if (
+          patch.status === "verified" &&
+          (overlap || !touched || !paths.isDisjointFrom(touched))
+        )
+          invalidatePatch(
+            patch,
+            "The batch stopped before the earlier fix could be rechecked.",
+            stderr,
+          );
   }
-  const patchExit = patches.some(({ status }) => status === "failed")
-    ? 2
-    : patches.some(({ status }) => status === "blocked")
-      ? 1
-      : 0;
-  if (publication && !publication.hasChanges) return patchExit;
-  // Even when publication is blocked, overlapping edits can invalidate earlier fixes.
-  const affected = reviewed.filter(({ patch, tree, overlap }) =>
-    publication && !patchExit
-      ? localInputs.present || tree !== publication.tree
-      : overlap && patch.status === "verified",
-  );
-  if (!affected.length) return patchExit;
 
-  const verificationExit = await verifySavedPatchTree(
-    affected,
-    repository,
-    publication?.tree,
-    configuration,
-    options,
-    stderr,
-    dependencies,
-  );
-  return verificationExit || patchExit;
+  async function finishBatch() {
+    // A second verified turn can restore an earlier file while changing others.
+    for (const { patch, base, paths, overlap } of reviewed) {
+      if (!overlap || patch.status !== "verified") continue;
+      const remaining =
+        publication && typeof base === "string"
+          ? await publication.diff(base, publication.tree)
+          : await localChanges(base);
+      if (!paths.isSubsetOf(remaining))
+        invalidatePatch(
+          patch,
+          "A verified file was restored to its pre-patch state.",
+          stderr,
+        );
+    }
+    const patchExit = patches.some(({ status }) => status === "failed")
+      ? 2
+      : patches.some(({ status }) => status === "blocked")
+        ? 1
+        : 0;
+    if (publication && !publication.hasChanges) return patchExit;
+    // Even when publication is blocked, overlapping edits can invalidate earlier fixes.
+    const affected = reviewed.filter(({ patch, tree, overlap }) =>
+      publication && !patchExit
+        ? localInputs.present || tree !== publication.tree
+        : overlap && patch.status === "verified",
+    );
+    if (!affected.length) return patchExit;
+
+    const verificationExit = await verifySavedPatchTree(
+      affected,
+      repository,
+      verifier,
+      configuration,
+      options,
+      stderr,
+      dependencies,
+    );
+    return verificationExit || patchExit;
+  }
 }
 
 function invalidatePatch(
@@ -12304,10 +12924,18 @@ function invalidatePatch(
   );
 }
 
+// Load host code and its dependencies before the worker can write through
+// checkout hardlinks. Read the publication tree only after the batch finishes.
+async function loadPublicationVerifier(publication: PatchPublication) {
+  const { withFinalPatch } = await import("./multi-pass/patch.js");
+  const { snapshotSubmodules } = await import("./multi-pass/workspace.js");
+  return { publication, withFinalPatch, snapshotSubmodules };
+}
+
 async function verifySavedPatchTree(
   affected: { finding: Finding; patch: FindingPatch }[],
   repository: string,
-  tree: string | undefined,
+  verifier: Awaited<ReturnType<typeof loadPublicationVerifier>> | undefined,
   configuration: SkillConfiguration,
   options: SkillRunOptions,
   stderr: Writable,
@@ -12315,8 +12943,7 @@ async function verifySavedPatchTree(
 ) {
   const { signal, removeSignals } = commandSignal(dependencies);
   let exit = 0;
-  const target =
-    tree === undefined ? "the final checkout" : "the tree to publish";
+  const target = verifier ? "the tree to publish" : "the final checkout";
   try {
     stderr.write(
       `Rechecking ${formatItemCount(affected.length, "finding")} on ${target}.\n`,
@@ -12356,10 +12983,10 @@ async function verifySavedPatchTree(
       return results;
     }
     let results: FindingVerification[];
-    if (tree === undefined) results = await verify(repository);
+    if (!verifier) results = await verify(repository);
     else {
-      const { withFinalPatch } = await import("./multi-pass/patch.js");
-      const { snapshotSubmodules } = await import("./multi-pass/workspace.js");
+      const { withFinalPatch, snapshotSubmodules, publication } = verifier;
+      const { tree } = publication;
       // Leave gitlinks uninitialized as in a fresh clone. Standard patches
       // may update them, so copying local dependency contents would be unsafe.
       const submodules = await snapshotSubmodules(repository, "", signal);
@@ -12680,7 +13307,7 @@ async function executeDependencyAgent(
     Object.hasOwn(definitions, provider)
       ? definitions[provider]
       : undefined;
-  const { metadata } = codexSecurityRequestContext(publicSettings, {
+  const requestContext = codexSecurityRequestContext(publicSettings, {
     surface: "cli",
     command,
     providerResolved: provider !== undefined || !linkedEvidence,
@@ -12688,7 +13315,7 @@ async function executeDependencyAgent(
   const settings: JsonObject = {
     ...publicSettings,
     developer_instructions: investigationSkill("Search the checkout"),
-    responses_api_metadata: metadata,
+    responses_api_metadata: requestContext.metadata,
     model: model.model,
     model_reasoning_effort: request.coordinator
       ? "high"
@@ -12773,7 +13400,7 @@ async function executeDependencyAgent(
             model_providers: { [provider]: selectedDefinition },
           }),
       },
-      requestMetadata: metadata,
+      requestContext,
       investigationServers: servers,
       ...(linkedEvidence && {
         appServer: {
@@ -12830,7 +13457,7 @@ type MultiPassOptions = SkillConfiguration &
     auth: ScanAuthMode;
     environment?: NodeJS.ProcessEnv;
     createPr?: boolean;
-    assessPatchRisk?: boolean;
+    riskReview?: PatchRiskRequest["review"];
     snapshots: ReturnType<typeof patchSnapshots>;
   };
 
@@ -13060,7 +13687,7 @@ async function runMultiPassPatches(
     : undefined;
   const target =
     publication?.target ??
-    (options.assessPatchRisk
+    (options.riskReview
       ? await snapshots.assessmentTarget(repository)
       : undefined);
   if (publication && options.supplied && !publication.isClean)
@@ -13073,7 +13700,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, string>();
+  const descriptions = new Map<number, { body: string; reviewNote: string }>();
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13170,9 +13797,10 @@ async function runMultiPassPatches(
     }
     if (result.status === "failed") {
       rejected++;
-      const reason = "No candidate qualified after multi-pass review.";
+      const reason =
+        "No patch was proposed and the judge could not confirm an existing fix.";
       patches.push({ ...id, ...result, reason, files: [] });
-      stderr.write(reason + "\n");
+      progress.note(reason);
       continue;
     }
 
@@ -13194,14 +13822,11 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    descriptions.set(
-      i,
-      [
-        `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
-        candidate.output.pr_desc_md,
-        `Final score ${rating.score}/10.`,
-      ].join("\n\n"),
-    );
+    for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
+    descriptions.set(i, {
+      body: candidate.output.pr_desc_md,
+      reviewNote: `This patch received ${rating.score}/10 in its final review.\n\n${rating.feedback}`,
+    });
     patches.push({
       ...id,
       status: result.status,
@@ -13292,8 +13917,8 @@ async function runMultiPassPatches(
             const verification = await verifyFinal(directory, id, finding);
             patches[index]!["finalVerification"] = verification;
             // The original description may describe edits that no longer exist.
-            if (descriptions.has(index))
-              descriptions.set(index, verification.evidence);
+            const description = descriptions.get(index);
+            if (description) description.body = verification.evidence;
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -13305,10 +13930,11 @@ async function runMultiPassPatches(
       ),
     );
   }
-  if (options.assessPatchRisk) await target?.check();
-  const patchRisk = options.assessPatchRisk
+  if (options.riskReview) await target?.check();
+  const patchRisk = options.riskReview
     ? await runPatchRiskAssessment(
         {
+          review: options.riskReview,
           repository,
           signal,
           auth,
@@ -13332,7 +13958,9 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      [...descriptions.values()].join("\n\n---\n\n"),
+      [...descriptions.values()]
+        .map(({ body, reviewNote }) => `${body}\n\n${reviewNote}`)
+        .join("\n\n---\n\n"),
       signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
@@ -13340,7 +13968,7 @@ async function runMultiPassPatches(
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",
-      `No patch qualified for ${rejected} of ${findings.length} findings.`,
+      `No patch was available for ${rejected} of ${findings.length} findings.`,
     );
 }
 
@@ -13445,16 +14073,17 @@ async function runSkill(
     (metadata) => metadata.version,
     () => undefined,
   );
+  const scratch =
+    process.platform === "win32"
+      ? "create a uniquely named directory in the workspace and set TEMP and TMP to its absolute path"
+      : 'create a unique workspace directory with mktemp -d "$PWD/.patch-XXXXXXXX" and set TMPDIR to its absolute path';
   const preparedPrompt =
     patchRole ??
     (await prepareFindingPrompt(
       JSON.stringify(contents),
       async (findingData) => {
         if (assess) {
-          const { readSkillRuntimeInstructions } = await import(
-            pathToFileURL(join(plugin, "scripts", "skill_instructions.mjs"))
-              .href
-          );
+          const { artifact, instructions } = options.patchRisk!;
           return [
             "Follow the bundled $codex-security:assess-patch-risk instructions and rubric included below. Do not reload these instruction files.",
             await readFile(join(plugin, "skills", skill, "SKILL.md"), "utf8"),
@@ -13464,9 +14093,9 @@ async function runSkill(
               "utf8",
             ),
             "Assess the immutable patch artifact described by this JSON object. Copy every field except path into the assessment’s patch identity:",
-            JSON.stringify(options.patchArtifact),
+            JSON.stringify(artifact),
             `Use the following validation instructions. The literal <plugin-root> path is this JSON string: ${JSON.stringify(plugin)}.`,
-            await readSkillRuntimeInstructions(plugin, "patch-risk-validation"),
+            instructions,
             "Wrap only the concise Markdown report between these exact marker lines:",
             PATCH_RISK_SUMMARY_START,
             PATCH_RISK_SUMMARY_END,
@@ -13474,6 +14103,13 @@ async function runSkill(
           ].join("\n");
         }
         return [
+          ...(patch &&
+          !options.externalSandbox &&
+          options.verificationMode !== "static"
+            ? [
+                `If an authorized validation command needs writable temporary storage, ${scratch} for that command only. Remove only that temporary directory afterward, even on failure. Keep temporary files out of the patch.`,
+              ]
+            : []),
           validate
             ? await standaloneValidationPrompt(
                 plugin,
@@ -13595,7 +14231,7 @@ async function runSkill(
         autoValidationModel: validate ? model : undefined,
         ...(assess ? { telemetryCommand: "assess-patch-risk" as const } : {}),
         telemetryMode: patchMode,
-        requestMetadata: requestContext.metadata,
+        requestContext,
         signal: options.signal,
         auth: options.auth ?? "auto",
         directory,
@@ -13649,6 +14285,49 @@ async function runSkill(
   }
 }
 
+function trustedSkillOrigin(value: unknown): boolean {
+  const origin = asRecord(value);
+  const source = asRecord(origin?.["name"])?.["type"];
+  return (
+    typeof origin?.["version"] === "string" &&
+    typeof source === "string" &&
+    [
+      "sessionFlags",
+      "user",
+      "system",
+      "mdm",
+      "enterpriseManaged",
+      "packagedDefaults",
+      "legacyManagedConfigTomlFromFile",
+      "legacyManagedConfigTomlFromMdm",
+    ].includes(source)
+  );
+}
+
+// Even a Codex-trusted project cannot authorize writes outside the patch
+// workspace. Codex records an origin for each array element.
+function trustedPatchGrants(config: JsonObject, origins: unknown): boolean {
+  const workspace = asRecord(config["sandbox_workspace_write"]);
+  const sources = asRecord(origins);
+  const roots = workspace?.["writable_roots"] ?? [];
+  const slashTmp = sources?.["sandbox_workspace_write.exclude_slash_tmp"];
+  if (
+    process.platform !== "win32" &&
+    workspace?.["exclude_slash_tmp"] === false &&
+    slashTmp !== undefined &&
+    !trustedSkillOrigin(slashTmp)
+  )
+    return false;
+  return (
+    Array.isArray(roots) &&
+    roots.every((_, i) =>
+      trustedSkillOrigin(
+        sources?.[`sandbox_workspace_write.writable_roots.${i}`],
+      ),
+    )
+  );
+}
+
 // Validate effective routes before account or catalog requests, even when
 // a project disables Daybreak.
 function trustedSkillCatalog(config: JsonObject, origins: unknown): boolean {
@@ -13665,22 +14344,7 @@ function trustedSkillCatalog(config: JsonObject, origins: unknown): boolean {
       (key === "chatgpt_base_url" && url === "https://chatgpt.com/backend-api/")
     )
       return true;
-    const origin = asRecord(asRecord(origins)?.[key]);
-    const source = asRecord(origin?.["name"])?.["type"];
-    return (
-      typeof origin?.["version"] === "string" &&
-      typeof source === "string" &&
-      [
-        "sessionFlags",
-        "user",
-        "system",
-        "mdm",
-        "enterpriseManaged",
-        "packagedDefaults",
-        "legacyManagedConfigTomlFromFile",
-        "legacyManagedConfigTomlFromMdm",
-      ].includes(source)
-    );
+    return trustedSkillOrigin(asRecord(origins)?.[key]);
   });
 }
 
@@ -13725,6 +14389,7 @@ export async function readSkillCommandOutput(
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
+    readonly checkPatchInstall?: Awaited<ReturnType<typeof patchInstallCheck>>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
@@ -13750,6 +14415,7 @@ export async function readSkillCommandOutput(
   let accountDiagnostic: string | undefined;
   let config: JsonObject = {};
   let layers: unknown;
+  let origins: unknown;
   let model: string | undefined;
   let provider: string | undefined;
   let daybreakRequestId = 0;
@@ -13763,6 +14429,7 @@ export async function readSkillCommandOutput(
   const externalSandbox = appServer?.externalSandbox
     ? { type: "externalSandbox", networkAccess: "enabled" }
     : undefined;
+  let turnSandbox: JsonObject | undefined = externalSandbox;
   const send = (request: JsonObject): void => {
     appServer?.input.write(`${JSON.stringify(request)}\n`);
   };
@@ -13836,7 +14503,7 @@ export async function readSkillCommandOutput(
         sendRequest(3, "turn/start", {
           threadId: threadId!,
           ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
-          ...(externalSandbox ? { sandboxPolicy: externalSandbox } : {}),
+          ...(turnSandbox ? { sandboxPolicy: turnSandbox } : {}),
           ...(patchSchema && { outputSchema: patchSchema }),
           input: [{ type: "text", text: prompt, text_elements: [] }],
         });
@@ -13921,8 +14588,19 @@ export async function readSkillCommandOutput(
       const hasConfig = isConfigTable(settings);
       config = hasConfig ? settings : {};
       layers = result?.["layers"];
+      origins = result?.["origins"];
+      if (
+        appServer.checkPatchInstall &&
+        !externalSandbox &&
+        !trustedPatchGrants(config, origins)
+      ) {
+        const message =
+          "Standard patching requires operator-configured write grants. Remove repository sandbox_workspace_write grants and configure any required directories in your Codex user settings.";
+        callbackFailure = { cause: new ConfigurationError(message) };
+        return fail(message);
+      }
       if (checkCatalog) {
-        if (!hasConfig || !trustedSkillCatalog(config, result?.["origins"]))
+        if (!hasConfig || !trustedSkillCatalog(config, origins))
           return fail(
             `Codex could not verify a trusted ${patch || appServer.patchSchema ? "patch" : "model"} catalog route. Remove repository endpoint overrides and retry.`,
           );
@@ -14062,7 +14740,9 @@ export async function readSkillCommandOutput(
               ? {}
               : { cwd: appServer.directory }),
             includeLayers:
-              Boolean(coordinator) || appServer.sandbox === "read-only",
+              Boolean(coordinator) ||
+              appServer.sandbox === "read-only" ||
+              Boolean(appServer.checkPatchInstall && !externalSandbox),
           });
         } else if (
           value["id"] === 4 ||
@@ -14116,10 +14796,44 @@ export async function readSkillCommandOutput(
               fail("Codex did not return the patch thread's sandbox policy.");
               continue;
             }
+            if (!externalSandbox && appServer.checkPatchInstall) {
+              try {
+                // A legacy policy can discard a named profile's read-only
+                // exceptions when applied to command/exec or turn/start.
+                const profile = result.activePermissionProfile;
+                if (
+                  sandboxPolicy["type"] === "workspaceWrite" &&
+                  profile &&
+                  profile.id !== ":workspace"
+                )
+                  throw new ConfigurationError(
+                    "Standard patching cannot preserve this active permission profile. The patch requires Codex's built-in workspace-write policy.",
+                  );
+                turnSandbox = await appServer.checkPatchInstall(
+                  sandboxPolicy,
+                  config,
+                  layers,
+                  origins,
+                );
+              } catch (error) {
+                sandboxUnavailable = error instanceof SandboxUnavailableError;
+                if (!sandboxUnavailable)
+                  callbackFailure = {
+                    cause:
+                      error instanceof ConfigurationError
+                        ? error
+                        : new ConfigurationError(errorMessage(error), {
+                            cause: error,
+                          }),
+                  };
+                fail(errorMessage(error));
+                continue;
+              }
+            }
             sendRequest(5, "command/exec", {
               command: [process.execPath, "-e", ""],
               cwd: appServer.directory!,
-              sandboxPolicy,
+              sandboxPolicy: turnSandbox ?? sandboxPolicy,
             });
             continue;
           }
@@ -14605,11 +15319,13 @@ async function executeScan(
     const repositoryPath = arguments_.validate
       ? resolveInputPath(repository, directory)
       : resolveRepositoryPath(repository, directory);
+    let repositorySpelling: string | undefined;
     if (arguments_.validate || repositoryPath.split(sep).includes("..")) {
       repository = await normalizeRepository(
         repositoryPath,
         preparationAbortController.signal,
       );
+      if (repositoryPath !== repository) repositorySpelling = repositoryPath;
     }
     const target = arguments_.target;
     const prompts = await resolveScanPrompts(
@@ -14825,6 +15541,7 @@ async function executeScan(
     );
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
+      ...(repositorySpelling && { repositorySpelling }),
       ...(arguments_.rubricPath === undefined
         ? {}
         : { rubricPath: arguments_.rubricPath }),
@@ -15549,14 +16266,15 @@ async function executeScan(
           costLimitNote:
             "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
             (effectivePreflight.mode === "deep"
-              ? ` A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run ${CLI_NAME} scans show SCAN_ID.`
-              : ""),
+              ? " A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run"
+              : " A Standard scan stopped before its first checkpoint may leave no report. After a checkpoint, report.md and findings.json may contain partial results. Run") +
+            ` ${CLI_NAME} scans show SCAN_ID with the ID from the failure summary.`,
         }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
             effectivePreflight.mode === "deep"
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
-              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
+              : "The Standard scan time budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
         scanPromptFile: arguments_.scanPromptFile,
         validationPromptFile: arguments_.validationPromptFile,
@@ -15748,9 +16466,13 @@ async function executeScan(
         : patchSelection.createPullRequest;
     const snapshots = patchSnapshots(dependencies, createPr);
     try {
+      if (selected.findings.length) await snapshots.bind(repository);
       const publication =
         createPr && selected.findings.length > 0
-          ? await prepareSavedPatchPublication(repository, dependencies)
+          ? await prepareSavedPatchPublication(
+              repository,
+              snapshots.dependencies,
+            )
           : undefined;
       const cyberAccessProgram =
         arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;
@@ -15884,8 +16606,8 @@ function isLocalScanFailure(
     (typeof error === "object" &&
       error !== null &&
       "code" in error &&
-      typeof (error as { code: unknown }).code === "string" &&
-      LOCAL_SYSCALL_CODES.has((error as { code: string }).code)) ||
+      typeof error.code === "string" &&
+      LOCAL_SYSCALL_CODES.has(error.code)) ||
     (error instanceof Error && isLocalScanFailure(error.cause, seen))
   );
 }

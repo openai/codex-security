@@ -41,6 +41,9 @@ must stay within the parent session's permissions, which may allow network
 access and the use of inherited MCP servers. To report a bypass involving an
 inherited tool, show which enforced restriction on the tool or operation failed.
 
+Maintainers can [check Deep Scan worker permissions on Linux](plugins/codex-security/mcp-app/TESTING.md#check-deep-scan-worker-permissions-on-linux)
+before login using synthetic files and loopback listeners.
+
 ## What to report
 
 Include the product version, operating system, active configuration, attacker's

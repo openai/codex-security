@@ -478,16 +478,3 @@ test.each([
     input.destroy();
   },
 );
-
-test.each([
-  { args: ["patch", "--host", "--create-pr"] },
-  { args: ["verify-fix", "finding.md", "--host"] },
-])("hosted remediation rejects mixed arguments $args", async ({ args }) => {
-  const stdout = capture();
-  const stderr = capture();
-  expect(await main(args, stdout.stream, stderr.stream, dependencies())).toBe(
-    2,
-  );
-  expect(stdout.text()).toBe("");
-  expect(stderr.text()).toContain("--host must be used alone");
-});

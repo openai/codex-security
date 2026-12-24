@@ -144,7 +144,8 @@ const itemRecord = z.object({
   unavailable: optionalText,
 } satisfies SchemaFields<ValidationItemRecord>);
 
-const providerAssessment = z.object({
+/** @internal */
+export const providerAssessment = z.object({
   ...validationResponseSchema.shape,
   provenance: z.object({
     provider: nonblank,
@@ -184,15 +185,15 @@ export type ValidationInput = Finding | Record<string, unknown> | string;
 export interface ValidationProvider {
   readonly name: string;
   readonly version: string;
-  validate(
+  validate: (
     finding: ValidationInput,
     context: ValidationProviderContext,
-  ): Promise<ValidationProviderAssessment>;
+  ) => Promise<ValidationProviderAssessment>;
   /** Submit a complete validation scope before waiting for any result. */
-  validateBatch?(
+  validateBatch?: (
     findings: readonly ValidationInput[],
     context: ValidationProviderContext,
-  ): Promise<ValidationProviderAssessment[]>;
+  ) => Promise<ValidationProviderAssessment[]>;
 }
 
 export type ValidationProviderConfiguration = {

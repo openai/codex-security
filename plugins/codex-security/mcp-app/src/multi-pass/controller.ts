@@ -172,6 +172,17 @@ function terminal(action: Action | undefined) {
   return action === "reassess" || action === "select";
 }
 
+// A parallel round can have ratings even when the judge selected no patch.
+function bestProposal(record: Round) {
+  return record.attempts.reduce((a, b) => {
+    if (!a.rating) return b;
+    if (!b.rating) return a;
+    if (a.rating.score !== b.rating.score)
+      return a.rating.score > b.rating.score ? a : b;
+    return a.candidate!.patch_id! < b.candidate!.patch_id! ? a : b;
+  });
+}
+
 function bestResult(rounds: Round[]): MultiPassPatchResult {
   if (rounds[0] && alreadyFixed(rounds[0])) {
     const reports = fixedReports(rounds[0]);
@@ -179,7 +190,7 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
       status: "already_fixed",
       rounds: 1,
       report: {
-        summary: rounds[0]!.aggregator_justification!,
+        summary: rounds[0].aggregator_justification!,
         checks: reports.flatMap((r) => r.checks),
         limitations: [...new Set(reports.flatMap((r) => r.limitations))],
       },
@@ -187,15 +198,14 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
   }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
-    const proposal = proposalFor(record);
-    const rating = record.reassessment ?? proposal?.rating;
+    const proposal = bestProposal(record);
+    const rating = record.reassessment ?? proposal.rating;
     if (
       !rating ||
-      rating.score < flow.acceptThreshold ||
       (best.status === "accepted" && best.rating.score >= rating.score)
     )
       continue;
-    const candidate = proposal?.candidate;
+    const candidate = proposal.candidate;
     if (!candidate?.patch_id)
       throw new CodexSecurityError("Missing accepted patch.");
     best = {
@@ -441,17 +451,10 @@ export async function runController(
       if (attempt.candidate) generated++;
       for (const role of reviewers) if (attempt.reviews[role]) reviews[role]++;
     }
-    let score =
-      record.reassessment?.score ?? proposalFor(record)?.rating?.score;
-    if (record.aggregator_container_calls) {
-      // A parallel round with no qualifying candidate has no aggregate.
-      if (attempts.length)
-        score ??= record.attempts.reduce(
-          (best, attempt) => Math.max(best, attempt.rating?.score ?? 0),
-          0,
-        );
+    const score =
+      record.reassessment?.score ?? bestProposal(record).rating?.score;
+    if (record.aggregator_container_calls)
       stage ??= record.reassessment ? "reassessed" : "scored";
-    }
     const event: MultiPassProgress = {
       round: record.round,
       maxRounds,
@@ -459,7 +462,7 @@ export async function runController(
       generated,
       reviews,
       stage: stage ?? (generated ? "reviewing" : "generating"),
-      score,
+      ...(score !== undefined && { score }),
       revise: stage === "scored" && !terminal(actions[record.round - 1]),
       resumed,
     };

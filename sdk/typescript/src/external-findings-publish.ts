@@ -1210,19 +1210,15 @@ async function preparePublicationInput(
       ? await readCloudCredentials(environment, dependencies.signal)
       : snapshotCloudCredentials(await getCredentials());
   const mediaType = scannerImportMediaType(provider);
-  let importScope: "personal" | "workspace" | undefined;
-  let canStartJob = false;
-  let repositorySeverities: string[] | undefined;
   const jobVersionHeader = "Codex-Security-Private-Import-Job-Version";
   const providerJobVersion = privateJobVersions[provider];
   // Older services recognize an exact v2 request for AWS. Only ask for v3
   // when publishing a provider introduced by that contract.
   const requestedJobVersion = String(providerJobVersion ?? 2);
-  let jobApiVersion: typeof providerJobVersion;
-  async function request(
+  async function sendRequest(
     endpoint: string,
     body?: FindingImportRequest,
-  ): Promise<unknown> {
+  ): Promise<Response> {
     dependencies.signal?.throwIfAborted();
     // Allow upload and response transport around the server's publication budget.
     const timeout = AbortSignal.timeout(body ? 60_000 : 30_000);
@@ -1263,60 +1259,93 @@ async function preparePublicationInput(
       throw new CloudImportError(response.status, message);
     }
     checkScannerImportMedia(response, mediaType);
-    if (repositoryCatalog) {
-      const advertised = (header: string) =>
-        response.headers
-          .get(header)
-          ?.split(",")
-          .map((item) => item.trim());
-      const enabled =
-        advertised("Codex-Security-Private-Import-Providers")?.includes(
-          provider,
-        ) ?? false;
-      if (mediaType !== "application/json") {
-        // Pin the route across catalog pages and the final check before writing.
-        const scope = response.headers.get("Codex-Security-Import-Scope");
-        if (
-          (scope !== "personal" && scope !== "workspace") ||
-          (importScope && scope !== importScope)
-        )
-          throw new CodexSecurityError(
-            "Cloud returned an invalid import scope for this account.",
-          );
-        if (importScope === "workspace" && enabled !== canStartJob)
-          throw new CodexSecurityError(
-            "Private import provider availability changed. Review the destination again.",
-          );
-        importScope = scope;
-      }
-      repositorySeverities = advertised(
-        "Codex-Security-Repository-Import-Severities",
-      );
-      canStartJob = enabled;
-      jobApiVersion =
-        response.headers.get(jobVersionHeader) === requestedJobVersion
-          ? providerJobVersion
-          : undefined;
-    }
+    return response;
+  }
+  async function requestJson(
+    endpoint: string,
+    body?: FindingImportRequest,
+  ): Promise<unknown> {
+    const response = await sendRequest(endpoint, body);
     return response.json();
   }
-  async function discoverDestination(): Promise<ImportRepository> {
-    const destinations: ImportRepository[] = [];
+
+  type CatalogSettings = {
+    importScope: "personal" | "workspace" | undefined;
+    canStartJob: boolean;
+    repositorySeverities: string[] | undefined;
+    jobApiVersion: typeof providerJobVersion;
+  };
+
+  function readCatalogSettings(
+    headers: Headers,
+    previous?: CatalogSettings,
+  ): CatalogSettings {
+    const advertised = (header: string) =>
+      headers
+        .get(header)
+        ?.split(",")
+        .map((item) => item.trim());
+    const canStartJob =
+      advertised("Codex-Security-Private-Import-Providers")?.includes(
+        provider,
+      ) ?? false;
+    let importScope: CatalogSettings["importScope"];
+    if (mediaType !== "application/json") {
+      // Pin the route across catalog pages and the final check before writing.
+      const scope = headers.get("Codex-Security-Import-Scope");
+      if (
+        (scope !== "personal" && scope !== "workspace") ||
+        (previous && scope !== previous.importScope)
+      )
+        throw new CodexSecurityError(
+          "Cloud returned an invalid import scope for this account.",
+        );
+      if (
+        previous?.importScope === "workspace" &&
+        canStartJob !== previous.canStartJob
+      )
+        throw new CodexSecurityError(
+          "Private import provider availability changed. Review the destination again.",
+        );
+      importScope = scope;
+    }
+    return {
+      importScope,
+      canStartJob,
+      repositorySeverities: advertised(
+        "Codex-Security-Repository-Import-Severities",
+      ),
+      jobApiVersion:
+        headers.get(jobVersionHeader) === requestedJobVersion
+          ? providerJobVersion
+          : undefined,
+    };
+  }
+
+  async function discoverDestination(previous?: CatalogSettings) {
+    let settings = previous;
+    const key = catalogKey(repository);
+    let match: ImportRepository | undefined;
     let page: string | null = null;
     const seenPages = new Set<string>();
     do {
-      const result = validateRepositories(
-        await request(
-          `/repositories?limit=20&repository=${encodeURIComponent(repository)}${page ? `&page=${encodeURIComponent(page)}` : ""}`,
-        ),
+      const response = await sendRequest(
+        `/repositories?limit=20&repository=${encodeURIComponent(repository)}${page ? `&page=${encodeURIComponent(page)}` : ""}`,
       );
-      destinations.push(
-        ...result.data.filter(
-          (item) =>
-            item.id === repository ||
-            catalogKey(item.url) === catalogKey(repository),
-        ),
-      );
+      settings = readCatalogSettings(response.headers, settings);
+      const result = validateRepositories(await response.json());
+      for (const destination of result.data) {
+        if (
+          destination.id !== repository &&
+          catalogKey(destination.url) !== key
+        )
+          continue;
+        if (match)
+          throw new CodexSecurityError(
+            "The repository matches multiple connectors. Select an unambiguous Cloud repository.",
+          );
+        match = destination;
+      }
       page = result.next;
       if (
         result.has_more !== (page !== null) ||
@@ -1327,17 +1356,16 @@ async function preparePublicationInput(
         );
       if (page !== null) seenPages.add(page);
     } while (page !== null);
-    const [destination] = destinations;
-    if (!destination || destinations.length !== 1)
+    if (!match)
       throw new CodexSecurityError(
-        destinations.length
-          ? "The repository matches multiple connectors. Select an unambiguous Cloud repository."
-          : "The destination repository is not available to this Cloud account. Copy its repository URL or ID from Codex Security Cloud and check that you are signed into the intended account.",
+        "The destination repository is not available to this Cloud account. Copy its repository URL or ID from Codex Security Cloud and check that you are signed into the intended account.",
       );
-    if (trivyReportUrls) validateTrivyRepositoryUrl(destination.url);
-    return destination;
+    if (trivyReportUrls) validateTrivyRepositoryUrl(match.url);
+    // Legacy JSON capabilities reflect the last page, even for an earlier match.
+    return { destination: match, settings };
   }
-  const destination = await discoverDestination();
+  const { destination, settings } = await discoverDestination();
+  const { importScope, canStartJob, repositorySeverities } = settings;
   const deferred = typeof supplied === "function";
   const resolved = deferred ? await supplied(destination) : supplied;
   if (deferred) checkSelection(resolved);
@@ -1390,7 +1418,8 @@ async function preparePublicationInput(
     );
   }
   async function confirmDestination() {
-    const confirmed = await discoverDestination();
+    const { destination: confirmed, settings: confirmedSettings } =
+      await discoverDestination(settings);
     if (
       confirmed.id !== destination.id ||
       confirmed.repo_connector_id !== destination.repo_connector_id ||
@@ -1403,6 +1432,7 @@ async function preparePublicationInput(
       throw new CodexSecurityError(
         "The repository changed while preparing this publication. Review the destination again.",
       );
+    return confirmedSettings;
   }
   function suppliedSemgrepScopeDigest() {
     const scope = semgrepPlatformReportScope(report, provider);
@@ -1938,7 +1968,10 @@ async function preparePublicationInput(
             throw new CodexSecurityError(
               "A repository submission is pending. Review its saved request before continuing.",
             );
-          if (importScope && !active?.jobId) await confirmDestination();
+          const currentSettings =
+            importScope && !active?.jobId
+              ? await confirmDestination()
+              : settings;
           const checkpoint = active ?? {
             ...binding,
             sourceCheckpoint,
@@ -1947,7 +1980,9 @@ async function preparePublicationInput(
               hostedSource?.github === false ? ("other" as const) : undefined,
             uploadRequestId: randomUUID(),
             jobRequestId: randomUUID(),
-            jobApiVersion: retrying ? stored?.jobApiVersion : jobApiVersion,
+            jobApiVersion: retrying
+              ? stored?.jobApiVersion
+              : currentSettings.jobApiVersion,
             fileId: undefined,
             jobId: undefined,
             receipt: undefined,
@@ -2080,7 +2115,7 @@ async function preparePublicationInput(
           limit: "2",
         });
         const summaries = validateSourceReports(
-          await request(`${sourceReportsPath}?${query}`),
+          await requestJson(`${sourceReportsPath}?${query}`),
         );
         if (summaries.has_more || summaries.data.length > 1)
           throw new CodexSecurityError(
@@ -2299,7 +2334,7 @@ async function preparePublicationInput(
               cached[batchIndex] ??
               matchPublicationReceipt(
                 validateImportReceipt(
-                  await request(`${importPrefix}/finding_imports`, batch),
+                  await requestJson(`${importPrefix}/finding_imports`, batch),
                 ),
                 batch,
               );
@@ -2322,7 +2357,7 @@ async function preparePublicationInput(
           await readInBatches(readbacks, async (item) => {
             const { expected } = item;
             const report = validateSourceReport(
-              await request(
+              await requestJson(
                 `${sourceReportsPath}/${encodeURIComponent(item.source_report_id)}`,
               ),
             );

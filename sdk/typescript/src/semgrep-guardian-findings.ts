@@ -1,3 +1,4 @@
+import { position } from "./native-json-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { CodexSecurityError } from "./errors.js";
 import type {
@@ -237,7 +238,9 @@ export function normalizeGuardianSelection(
       const rule = text(finding["rulePath"]);
       const message = text(finding["message"]);
       const path = platformLocationPath(finding["filePath"]);
-      const line = finding["line"];
+      const raw = finding["line"];
+      const line =
+        !path || raw == null || raw === 0 ? null : position(raw, "Start line");
       return {
         title: rule ?? message ?? `Semgrep finding ${finding["id"]}`,
         description: message,
@@ -247,9 +250,7 @@ export function normalizeGuardianSelection(
             .replace(/^severity_/u, ""),
         ),
         branch: ref,
-        locations: path
-          ? [{ path, line: line === 0 ? null : (line ?? null) }]
-          : [],
+        locations: path ? [{ path, line }] : [],
         ...(tool === "get_semgrep_sast_findings" && {
           details: {
             kind: "sast",

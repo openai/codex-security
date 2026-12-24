@@ -7,10 +7,25 @@ import { dirname, join, resolve } from "node:path";
 const sdk = resolve(import.meta.dirname, "..");
 const plugin = resolve(sdk, "../../plugins/codex-security");
 for (const module of [
+  "checkmarx-encoding",
+  "executable-path",
+  "finding-csv-rows",
+  "finding-store",
+  "git-worktree",
+  "repository-origin",
+  "scan-cost-schema",
+  "scan-time-budget",
+  "sqlite",
+  "token-usage",
+  "workbench-arguments",
+  "xml-encoding",
   "cli-daybreak",
   "codex-prompt",
+  "deep-scan/session-schema",
   "deduplication/refusal",
+  "exclusion-alias",
   "finding-prompt",
+  "finding-update-schema",
   "json-keys",
   "multi-pass/contracts",
   "multi-pass/controller",
@@ -21,7 +36,9 @@ for (const module of [
   "multi-pass/turn",
   "multi-pass/workers",
   "multi-pass/workspace",
+  "workbench/comparison-schema",
   "workbench/completion-time",
+  "workbench/progress-phases",
 ]) {
   const file = module + ".ts";
   const destination = join(sdk, "src", file);

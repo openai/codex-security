@@ -1,3 +1,5 @@
+import { z } from "zod";
+import type { RestorationIdentity } from "./contract-helpers.js";
 import {
   configuredExecutableValue,
   isExplicitPathWithTrailingWhitespace,
@@ -100,6 +102,7 @@ import {
   InvalidTargetError,
   OutputDirectoryError,
   OutputDirectoryNotEmptyError,
+  ConfigurationError,
   OutputInsideProtectedRootError,
   PluginBootstrapError,
   LocalPluginBootstrapError,
@@ -1392,13 +1395,18 @@ function outputInspectionError(
 export async function validateDirectoryLinks(
   requested: string,
   validateLocation: (path: string) => void,
+  { protectFile = false } = {},
 ): Promise<void> {
-  const directories = [dirname(requested)];
+  const directories = [protectFile ? requested : dirname(requested)];
   const visited = new Set<string>();
   while (directories.length > 0) {
     let directory = directories.pop()!;
     while (dirname(directory) !== directory && !visited.has(directory)) {
       visited.add(directory);
+      // Replacing a directory before ".." with a link can redirect a file
+      // even when both the original link and its final target are protected.
+      if (protectFile && basename(directory) === "..")
+        validateLocation(await realToolPath(dirname(directory)));
       if ((await lstat(directory).catch(nullIfMissingFile))?.isSymbolicLink()) {
         const parent = await realpath(
           await resolveParentTraversal(dirname(directory)),
@@ -1413,6 +1421,7 @@ export async function validateDirectoryLinks(
 
 // Bun on Windows ignores libuv's exclusive-open flag. Run the two in-process
 // artifact mutations with the same trusted Node executable as the workbench.
+/** @internal */
 export async function scanArtifactWriter(
   directory: string,
   options?: WorkbenchCommandOptions,
@@ -1458,11 +1467,20 @@ export async function scanArtifactWriter(
       throw new Error(result.stderr || "Failed to write the scan artifact.");
     return result.stdout;
   }
+  const identitySchema = z
+    .tuple([z.string(), z.string(), z.string()])
+    .nullable();
   return {
-    scanRestorationIdentity: async (path: string) =>
-      JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
+    scanRestorationIdentity: async (
+      path: string,
+    ): Promise<RestorationIdentity | null> =>
+      identitySchema.parse(
+        JSON.parse(
+          await invoke("identify", [path], undefined, options?.signal),
+        ),
+      ),
     projectSavedModel: (
-      path: string | readonly string[],
+      path: string | RestorationIdentity,
       signal?: AbortSignal,
     ) =>
       invoke(
@@ -1472,7 +1490,7 @@ export async function scanArtifactWriter(
         signal,
       ),
     restoreScanArtifact: (
-      identity: readonly string[],
+      identity: RestorationIdentity,
       name: string,
       contents: Uint8Array,
     ) => invoke("restore", [...identity, name], contents),
@@ -2548,10 +2566,19 @@ export function resolveCodexCommand(
   return { command: resolveBundledCodexExecutable() };
 }
 
+// A symlink may target raw POSIX bytes. Decoding them lossily can select a
+// different executable with a literal replacement character in its name.
+export async function realToolPath(path: string): Promise<string> {
+  const bytes = await realpath(path, { encoding: "buffer" });
+  if (!isUtf8(bytes))
+    throw new ConfigurationError("The selected tool path is not valid UTF-8.");
+  return bytes.toString();
+}
+
 export async function codexExecutableReadPaths(
   command: string,
-): Promise<string[]> {
-  const executable = await realpath(command);
+): Promise<[executable: string] | [launcher: string, native: string]> {
+  const executable = await realToolPath(command);
   const packageJson = resolve(dirname(executable), "..", "package.json");
   try {
     const metadata = JSON.parse(await readFile(packageJson, "utf8"));
@@ -2560,7 +2587,7 @@ export async function codexExecutableReadPaths(
       typeof metadata.bin?.codex !== "string"
     )
       return [executable];
-    const launcher = await realpath(
+    const launcher = await realToolPath(
       resolve(dirname(packageJson), metadata.bin.codex),
     );
     if (launcher !== executable) return [executable];
@@ -2572,7 +2599,7 @@ export async function codexExecutableReadPaths(
   // npm's entrypoint launches a native binary, which Linux re-executes in the sandbox.
   return [
     executable,
-    await realpath(resolveBundledCodexExecutable(packageJson)),
+    await realToolPath(resolveBundledCodexExecutable(packageJson)),
   ];
 }
 

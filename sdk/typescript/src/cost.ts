@@ -316,8 +316,8 @@ export class ScanCostTracker {
   #threadId: string | null = null;
   #observingWorkers = true;
   #timer: NodeJS.Timeout | null = null;
-  #pending: Promise<void> = Promise.resolve();
-  #observation: Promise<void> | undefined;
+  #pendingUsage: Promise<void> = Promise.resolve();
+  #observation?: Promise<void>;
   #measurement: ObservedMeasurement = {
     usage: null,
     cost: null,
@@ -1858,7 +1858,7 @@ export class ScanCostTracker {
     this.#receipts.set(threadId, receipt);
     const store = this.#options.workerReceipts;
     if (store)
-      this.#pending = this.#pending
+      this.#pendingUsage = this.#pendingUsage
         .then(() => writeSessionReceipt(store, receipt))
         .catch((error) => this.#options.onError?.(error));
   }
@@ -1870,13 +1870,13 @@ export class ScanCostTracker {
     if (this.#timer !== null) return;
     let polling = false;
     let rerun = false;
-    const poll = () => {
+    const pollUsage = () => {
       if (polling) {
         rerun = true;
         return;
       }
       polling = true;
-      void this.refresh(true)
+      void this.#queueUsage(true)
         .catch((error: unknown) => {
           this.#options.onError?.(error);
         })
@@ -1884,21 +1884,35 @@ export class ScanCostTracker {
           polling = false;
           if (rerun && this.#timer !== null) {
             rerun = false;
-            poll();
+            pollUsage();
           }
         });
+    };
+    const poll = () => {
+      // Budget catch-up reads must not trigger extra archive walks.
+      if (!this.#observation) void this.#observeSessions();
+      pollUsage();
     };
     this.#timer = setInterval(poll, COST_POLL_INTERVAL_MS);
     this.#timer.unref();
     poll();
   }
 
-  public async refresh(polling = false): Promise<ScanCostSnapshot> {
-    // Resume and stop need a fresh pass through session history. Wait outside
-    // the receipt and budget queue so live checks can continue in the meantime.
-    const observation = this.#observeSessions(polling);
-    if (!polling && observation) await observation;
-    const update = this.#pending.then(async () => {
+  public async refresh(): Promise<ScanCostSnapshot> {
+    const update = this.#queueUsage(false);
+    // Resume needs current session history and stop must drain observers,
+    // even if the budget read fails. Neither wait belongs in the usage queue.
+    const observation = this.#observeSessions();
+    try {
+      await update;
+    } finally {
+      await observation;
+    }
+    return this.#snapshot;
+  }
+
+  #queueUsage(polling: boolean): Promise<void> {
+    const update = this.#pendingUsage.then(async () => {
       try {
         await this.#refreshUsage(polling);
       } catch (error) {
@@ -1914,35 +1928,34 @@ export class ScanCostTracker {
         throw error;
       }
     });
-    this.#pending = update.catch(() => {});
-    await update;
-    return this.#snapshot;
+    this.#pendingUsage = update.catch(() => {});
+    return update;
   }
 
-  #observeSessions(polling: boolean): Promise<void> | undefined {
-    if (!this.#options.readBudgetUsage) return;
-    // Coalesce live observations instead of queuing more archive walks.
-    if (polling && this.#observation) return;
+  #observeSessions(): Promise<void> | undefined {
+    // Without an index the session logs themselves supply the measured cost.
     if (
-      this.#options.onActivity ||
-      this.#options.activityObservations?.verifyDirectory ||
-      this.#options.onProgress ||
-      this.#options.onWorkerEvent ||
-      this.#options.onSessionEvent ||
-      this.#options.onUsageObservation
-    ) {
-      // Include receipts queued before this pass without blocking later writes.
-      const observation = Promise.all([this.#pending, this.#observation])
-        .then(() => this.#readSessions())
-        .catch((error) => this.#options.onObservationError?.(error))
-        .catch(() => {}) // The optional diagnostic callback can also fail.
-        .finally(() => {
-          if (this.#observation === observation) this.#observation = undefined;
-        });
-      this.#observation = observation;
-      return observation;
-    }
-    return undefined;
+      !this.#options.readBudgetUsage ||
+      !(
+        this.#options.onActivity ||
+        this.#options.activityObservations?.verifyDirectory ||
+        this.#options.onProgress ||
+        this.#options.onWorkerEvent ||
+        this.#options.onSessionEvent ||
+        this.#options.onUsageObservation
+      )
+    )
+      return;
+    const observation = (this.#observation ?? Promise.resolve())
+      .then(() => this.#readSessions())
+      .catch((error) => this.#options.onObservationError?.(error))
+      // A failing warning callback must not reject a detached poll.
+      .catch(() => {})
+      .finally(() => {
+        if (this.#observation === observation) this.#observation = undefined;
+      });
+    this.#observation = observation;
+    return observation;
   }
 
   async #refreshUsage(polling: boolean): Promise<void> {

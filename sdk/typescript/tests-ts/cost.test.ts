@@ -1675,59 +1675,85 @@ describe("live scan cost tracking", () => {
     expect(updates[0]).toHaveProperty("cacheWriteInputTokensReported", false);
     expect(updates[1]).not.toHaveProperty("cacheWriteInputTokensReported");
   });
-  test("reports indexed spending over the limit while progress is waiting on an archive", async () => {
+  test("checks spending during a blocked session refresh and reconciles final usage once", async () => {
     const home = await codexHome();
-    const started = Promise.withResolvers<void>();
+    const path = await writeSession(home, scanThreadId, basicUsage(1_000, 0));
+    const reading = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const readdir = filesystem.readdir;
-    let archiveReads = 0;
-    using _reading = spyOn(filesystem, "readdir").mockImplementation(
-      async (...args) => {
-        if (args[0] === join(home, "archived_sessions")) {
-          archiveReads++;
-          started.resolve();
+    const open = filesystem.open;
+    using blocked = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        if (args[0] === path) {
+          reading.resolve();
           await release.promise;
         }
-        return Reflect.apply(readdir, filesystem, args);
+        return open(...args);
       },
     );
-    const maxCostUsd = 0.05;
+    let indexed = basicUsage(1_000, 0);
     const costs: number[] = [];
-    let usage = basicUsage(1_000, 0);
-    const receipt = basicUsage(1_000, 3_000);
     const tracker = costTracker(home, {
-      maxCostUsd,
+      maxCostUsd: 0.01,
       onProgress: () => {},
-      readBudgetUsage: async () => ({
-        usage: tokenUsage(usage),
-        complete: true,
-      }),
       onCost: (cost) => costs.push(cost.estimatedUsd),
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(indexed),
+        complete: true,
+        threadCount: 1,
+        coverageScope: [`thread:${scanThreadId}`],
+      }),
     });
+    let final: ReturnType<typeof tracker.stop> | undefined;
     jest.useFakeTimers();
     try {
       tracker.start(scanThreadId);
-      await started.promise;
+      await reading.promise;
       await setImmediate();
-      expect(costs).toHaveLength(1);
-      expect(costs.at(-1)).toBeLessThan(maxCostUsd);
-      // An explicit refresh before a paid turn also waits for session history.
-      const refresh = tracker.refresh();
-      usage = basicUsage(1_000, 2_000);
+      expect(costs).toEqual([0.005]);
+
+      // An explicit refresh must report a newer receipt immediately, even
+      // though it waits for session history before the next paid turn.
+      tracker.recordUsage(basicUsage(2_000, 0));
+      let refreshed = false;
+      const refresh = tracker.refresh().then(() => {
+        refreshed = true;
+      });
+      await setImmediate();
+      expect(costs).toEqual([0.005, 0.01]);
+
+      indexed = basicUsage(3_000, 0);
       jest.advanceTimersByTime(1_000);
       await setImmediate();
-      expect(costs.at(-1)).toBeGreaterThan(maxCostUsd);
-      expect(archiveReads).toBe(1);
+      expect(costs).toEqual([0.005, 0.01, 0.015]);
+      expect(refreshed).toBe(false);
+
+      // Stop must bypass the throttle. The index and final receipt cover
+      // the same thread, so the final cost is the cumulative total once.
+      indexed = basicUsage(4_000, 0);
+      let stopped = false;
+      final = tracker.stop(indexed).then((snapshot) => {
+        stopped = true;
+        return snapshot;
+      });
+      await setImmediate();
+      expect(costs).toEqual([0.005, 0.01, 0.015, 0.02]);
+      expect(stopped).toBe(false);
+      expect(blocked.mock.calls.filter(([file]) => file === path)).toHaveLength(
+        1,
+      );
       release.resolve();
       await refresh;
+      expect((await final).measurement).toMatchObject({
+        coverage: "complete",
+        threadCount: 1,
+        usage: { total_tokens: 4_000 },
+        cost: { estimatedUsd: 0.02 },
+      });
+      expect(costs).toEqual([0.005, 0.01, 0.015, 0.02]);
     } finally {
       release.resolve();
       jest.useRealTimers();
-      const { measurement } = await tracker.stop(receipt);
-      expect(measurement).toMatchObject({
-        usage: receipt,
-        coverage: "partial",
-      });
+      await (final ?? tracker.stop());
     }
   });
 
@@ -1737,8 +1763,14 @@ describe("live scan cost tracking", () => {
     const failure = new Error("budget unavailable");
     const errors: unknown[] = [];
     let reads = 0;
-    const tracker = costTracker(await codexHome(), {
+    const home = await codexHome();
+    const archive = join(home, "archived_sessions");
+    using directories = spyOn(filesystem, "readdir").mockResolvedValue([]);
+    const walks = () =>
+      directories.mock.calls.filter(([path]) => path === archive).length;
+    const tracker = costTracker(home, {
       maxCostUsd: 1,
+      onProgress: () => {},
       async readBudgetUsage() {
         if (++reads === 1) return first.promise;
         if (reads === 2) return retry.promise;
@@ -1749,10 +1781,16 @@ describe("live scan cost tracking", () => {
     jest.useFakeTimers();
     try {
       tracker.start(scanThreadId);
+      await setImmediate();
       jest.advanceTimersByTime(1000);
+      await setImmediate();
+      // Progress continues during a slow indexed read. Catching up on that
+      // read must not add another archive walk between ticks.
+      expect(walks()).toBe(2);
       first.reject(failure);
       await setImmediate();
       expect(reads).toBe(2);
+      expect(walks()).toBe(2);
       jest.advanceTimersByTime(1000);
       const final = tracker.stop();
       retry.reject(failure);

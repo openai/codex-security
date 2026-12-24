@@ -1,3 +1,4 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { runHostCli } from "./support/host-cli.mjs";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -1037,12 +1038,21 @@ test("hosted receipts preserve the session and hash MCP checkpoints as written",
 });
 
 test("hosted exclusions are normalized, sealed, and checked before dispatch", async () => {
-  const input = await fixture(["service-a/generated.ts"]);
+  // A case-insensitive checkout must not expand the host's frozen scope.
+  const input = await fixture(["service-a/Generated.ts"]);
+  const missing = Array.from(
+    { length: 500 },
+    (_, i) => `missing${i.toString().padStart(6, "0")}`,
+  );
+  const expected = ["missing", ...missing, "service-a/generated.ts"];
   const executor = draftExecutor((request) => {
-    expect(request.scope.excludePaths).toEqual([
-      "missing",
-      "service-a/generated.ts",
-    ]);
+    expect(
+      request.runtime.environment["CODEX_SECURITY_LITERAL_EXCLUSIONS"],
+    ).toBe("1");
+    expect(request.scope.excludePaths).toEqual(expected);
+    expect(
+      JSON.parse(request.runtime.environment["CODEX_SECURITY_EXCLUDE_PATHS"]!),
+    ).toEqual(expected);
     expect(request.prompt).toContain("service-a/generated.ts");
   });
   const result = await runHostedScan(
@@ -1050,16 +1060,18 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
       ...input,
       scope: {
         paths: ["service-a"],
-        excludePaths: ["service-a/generated.ts", "missing", "./missing"],
+        excludePaths: [
+          "service-a/generated.ts",
+          ...missing,
+          "missing",
+          "./missing",
+        ],
       },
     },
     { executor },
   );
   expect(result.status, JSON.stringify(result)).toBe("completed");
-  expect(result.scope.excludePaths).toEqual([
-    "missing",
-    "service-a/generated.ts",
-  ]);
+  expect(result.scope.excludePaths).toEqual(expected);
   const manifest = await readJson<ScanManifest>(
     join(result.outputDirectory, "scan-manifest.json"),
   );
@@ -1216,27 +1228,21 @@ test.each([
   { args: ["scan", ".", "--host"] },
   { args: ["scan", "--host", "--diff"] },
   { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
-])("host mode rejects unsupported combinations %p", async ({ args }) => {
-  const stdout = capture();
-  const stderr = capture();
-  expect(await main(args, stdout.stream, stderr.stream, dependencies())).toBe(
-    2,
-  );
-  expect(stdout.text()).toBe("");
-  expect(stderr.text()).toContain("--host must be used alone");
+  { args: ["patch", "--host", "--create-pr"] },
+  { args: ["verify-fix", "finding.md", "--host"] },
+])("host mode rejects unsupported combinations $args", async ({ args }) => {
+  const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+  expect(stdout).toBe("");
+  expect(stderr).toContain("--host must be used alone");
 });
 
 test("--host=false leaves a scan preview in CLI mode", async () => {
-  const stdout = capture();
-  expect(
-    await main(
-      ["scan", ".", "--host=false", "--dry-run", "--json"],
-      stdout.stream,
-      capture().stream,
-      dependencies(),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text()).dryRun).toBe(true);
+  const { stdout } = await expectCliExit(
+    0,
+    ["scan", ".", "--host=false", "--dry-run", "--json"],
+    dependencies(),
+  );
+  expect(JSON.parse(stdout).dryRun).toBe(true);
 });
 
 test.each(["paths", "diff", "cancel"])(

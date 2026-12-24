@@ -130,7 +130,7 @@ export async function prepareDeepDeadline(
     };
     const discarded = await recoverUnsealedFindings(
       { id, target: binding.target, scope: binding.scope },
-      worker,
+      { document: worker },
       dir,
       plan.warnings,
       undefined,

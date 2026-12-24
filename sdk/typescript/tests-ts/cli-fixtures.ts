@@ -2,7 +2,7 @@ import type { FindingPatch } from "../src/remediation.js";
 import { join, resolve } from "node:path";
 import { writeJson } from "./support/json.js";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
-import type { main } from "../src/cli.js";
+import { patchGitBinding, type main } from "../src/cli.js";
 import type {
   CodexSecurity,
   CodexSecurityConfig,
@@ -109,6 +109,7 @@ export function fakeResult(
       completedAt: "2026-01-01T00:00:01Z",
       target: {
         kind: "directory_snapshot",
+        snapshotDigest: `codex-security-snapshot/v1:sha256:${"0".repeat(64)}`,
         targetId: "id",
         displayName: "repo",
       },
@@ -277,6 +278,12 @@ export function dependencies(
     writeSynchronously: (stream, value) => stream.write(value),
     forceExit: () => {},
     runCodex: async (...args) => (await options.onCodex?.(...args)) ?? 0,
+    patchGitBinding: async (repository) =>
+      [resolve("/current/repository"), resolve("/saved/repository")].includes(
+        resolve(repository),
+      )
+        ? undefined
+        : patchGitBinding(repository),
     runRepositoryCommand: async (command, args, repository, commandOptions) =>
       (await options.onRepositoryCommand?.(
         command,

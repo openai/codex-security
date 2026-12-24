@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { RuleExecution, TraceScope } from "./types.ts";
+import type { ReplayExecution, TraceScope } from "./types.ts";
 
 export function configIdentity(config: unknown) {
   const text = JSON.stringify(config);
@@ -15,6 +15,6 @@ export function scopeSummary({ rules, ...scope }: TraceScope) {
   };
 }
 
-export function executionSummary({ config, ...execution }: RuleExecution) {
+export function executionSummary({ config, ...execution }: ReplayExecution) {
   return { ...execution, ruleIds: config.rules.map((rule) => rule.id) };
 }

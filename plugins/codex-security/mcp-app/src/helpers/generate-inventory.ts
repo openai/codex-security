@@ -8,6 +8,9 @@ import {
   resolvedPathText as canonical,
 } from "./helper-files";
 import { EOL } from "node:os";
+import { hash } from "node:crypto";
+import { readScanFile } from "../scan-read-root";
+import { isRecord } from "../record";
 import {
   basename,
   dirname,
@@ -19,6 +22,13 @@ import {
 } from "node:path";
 import { expandHome } from "./resolve-security-md";
 import { isWithin } from "../trusted-executable";
+import { findingPathMatcher } from "../finding-scope";
+import {
+  foldExclusion,
+  relativeSelection,
+  sameExclusionAlias,
+  selectedSpelling,
+} from "../exclusion-alias";
 import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { asciiJson, compareCodePoints } from "./json";
 import {
@@ -32,11 +42,14 @@ import {
   append,
   directory,
   exists,
+  fsPath,
+  gitPathResolver,
   inside,
   isSourceMetadata,
   lstat,
   regular,
   rejectStreams,
+  sameExistingFile,
   sameFile,
   stat,
   walk,
@@ -48,6 +61,7 @@ import {
   directoryPaths,
   encodeGitPath,
   ignoredTrackedPaths,
+  inventoryEntry,
   runRipgrep,
 } from "./inventory-git";
 import { PREVIEW_BYTES, renderTextPreview, sampleFile } from "./source-preview";
@@ -75,17 +89,53 @@ export interface InventoryOptions {
   excludePaths?: readonly string[];
 }
 
-function excluded(path: string, exclusions: readonly string[]): boolean {
-  const name = path.replace(/^\.\//u, "").replace(/\/$/u, "");
-  return exclusions.some(
-    (scope) => scope === "." || name === scope || name.startsWith(`${scope}/`),
-  );
+function exclusionMatcher(repo: string, exclusions: readonly string[]) {
+  if (!exclusions.length) return;
+  const matches = new Map(exclusions.map((scope) => [scope, true]));
+  // Hosted inventories must use the same literal paths as their sealed scope.
+  const variants =
+    environmentValue("CODEX_SECURITY_LITERAL_EXCLUSIONS") === "1"
+      ? undefined
+      : Map.groupBy(exclusions, foldExclusion);
+  return (path: string, literalOnly = false) => {
+    for (const name of ancestors(path.replace(/^\.\/|\/$/gu, ""))) {
+      if (variants && !literalOnly && !matches.has(name)) {
+        const scopes = variants.get(foldExclusion(name));
+        if (!scopes) continue;
+        matches.set(
+          name,
+          scopes.some((scope) => sameExclusionAlias(repo, name, scope, fsPath)),
+        );
+      }
+      if (matches.get(name)) return true;
+    }
+    return false;
+  };
 }
 
-function scanExclusions(): string[] {
+async function scanExclusions(): Promise<string[]> {
   const value = environmentValue("CODEX_SECURITY_EXCLUDE_PATHS");
   if (value === undefined) return [];
-  const parsed: unknown = JSON.parse(value);
+  let parsed: unknown = JSON.parse(value);
+  if (isRecord(parsed)) {
+    const { file, bytes, sha256 } = parsed;
+    const invalid = new Error("Invalid host-supplied scan exclusion file.");
+    if (
+      typeof file !== "string" ||
+      !isAbsolute(file) ||
+      !/^scope-[a-f0-9-]{36}\.json$/u.test(basename(file)) ||
+      !Number.isSafeInteger(bytes) ||
+      typeof sha256 !== "string"
+    )
+      throw invalid;
+    parsed = await readScanFile(dirname(file), basename(file), async (held) => {
+      const info = held.stat();
+      if (Number(info.size) !== bytes || info.nlink > 1n) throw invalid;
+      const contents = await held.readBytes();
+      if (hash("sha256", contents) !== sha256) throw invalid;
+      return JSON.parse(contents.toString()).excludePaths;
+    });
+  }
   if (
     !Array.isArray(parsed) ||
     !parsed.every((path) => typeof path === "string" && path.length > 0)
@@ -152,14 +202,13 @@ function listFiles(repo: string, scope: string, mode: "scoped" | "inventory") {
 async function scopeCandidates(
   repo: string,
   scope: string,
-  exclusions: readonly string[],
+  excluded: ReturnType<typeof exclusionMatcher>,
 ): Promise<string[]> {
   if (regular(scope)) return [scope];
   const indexed = await directoryPaths(
     scope,
-    exclusions.length
-      ? (path) => excluded(inside(repo, path), exclusions)
-      : undefined,
+    excluded &&
+      ((path, literalOnly) => excluded(inside(repo, path), literalOnly)),
   );
   if (indexed !== undefined) return indexed;
   let result;
@@ -262,7 +311,7 @@ export async function generateInventory(
   const outputPath = expandHome(options.out, home),
     inventory = command === "generate-in-scope-files";
   const output = inventory ? inventoryOutput(outputPath) : outputPath;
-  const exclusions = options.excludePaths ?? scanExclusions();
+  const exclusions = options.excludePaths ?? (await scanExclusions());
   const rankRows = new Map<
     string,
     { path: string; area?: string; preview?: string }
@@ -287,23 +336,32 @@ export async function generateInventory(
     }
   };
   if (inventory && !diff) {
+    const excluded = exclusionMatcher(repo, exclusions);
     const absolute = resolveInventoryScope();
     const resolvedScope = inside(repo, absolute);
     const expanded = expandHome(scope, home);
     const requested = isAbsolute(expanded) ? resolvedScope : scope;
-    // Only use an alias if normalizing link/.. still selects the same scope.
-    const alias =
-      isAbsolute(expanded) && isWithin(repoPath, expanded)
-        ? resolve(repo, relative(repoPath, expanded))
-        : resolve(repo, expanded);
     const roots = [absolute];
-    if (
-      exclusions.length &&
-      alias !== absolute &&
-      isWithin(repo, alias) &&
-      sameFile(alias, absolute)
-    )
-      roots.push(alias);
+    if (excluded) {
+      const spelling = relativeSelection(
+        repo,
+        isAbsolute(expanded) ? selectedSpelling(repoPath, fsPath) : undefined,
+        windows
+          ? resolve(repo, expanded)
+          : isAbsolute(expanded)
+            ? expanded
+            : repo + sep + expanded,
+        fsPath,
+      );
+      const alias = spelling && resolve(repo, spelling);
+      if (
+        alias &&
+        alias !== absolute &&
+        isWithin(repo, alias) &&
+        sameExistingFile(alias, absolute)
+      )
+        roots.push(alias);
+    }
     if (isSourceMetadata(resolvedScope)) {
       replaceFile(output, []);
       return { count: 0, output };
@@ -321,17 +379,15 @@ export async function generateInventory(
       );
     // Ripgrep preserves the requested spelling. Git reports resolved paths.
     const direct = roots.length === 1 && requested === resolvedScope;
+    function spellings(path: string, root: string) {
+      if (direct) return [path];
+      const suffix = relative(root, resolve(repo, path));
+      return roots.map((dir) => inside(repo, resolve(dir, suffix)));
+    }
     function record(path: string, root: string) {
       if (isSourceMetadata(path)) return;
-      if (exclusions.length && !direct) {
-        const suffix = relative(root, resolve(repo, path));
-        if (
-          roots.some((dir) =>
-            excluded(inside(repo, resolve(dir, suffix)), exclusions),
-          )
-        )
-          return;
-      } else if (excluded(path, exclusions)) return;
+      if (excluded && spellings(path, root).some((name) => excluded(name)))
+        return;
       if (/[\r\n]/u.test(path))
         throw new Error(
           "Repository contains a path that cannot fit in the file inventory",
@@ -354,8 +410,52 @@ export async function generateInventory(
     if (inWorktree) {
       const prefix =
         requested === "." || requested.startsWith("./") ? "./" : "";
-      for (const path of await ignoredTrackedPaths(repo, resolvedScope))
-        if (regular(append(repo, path))) record(prefix + path, absolute);
+      // Local exclusions already compare aliases by identity. For a frozen
+      // scope, Git's spelling can be stale after a case-only rename.
+      const frozen =
+        excluded &&
+        environmentValue("CODEX_SECURITY_LITERAL_EXCLUSIONS") === "1"
+          ? Map.groupBy(exclusions, foldExclusion)
+          : undefined;
+      const stored = gitPathResolver(
+        repo,
+        Buffer.from("true"),
+        undefined,
+        foldExclusion,
+      );
+      const indexed = gitPathResolver(repo);
+      const overlaps = (name: string) =>
+        frozen
+          ?.get(foldExclusion(name))
+          ?.some((scope) => sameExclusionAlias(repo, name, scope, fsPath));
+      function checkoutName(path: string) {
+        if (!frozen && !isSourceMetadata(path.toLowerCase())) return path;
+        // Stop at the deepest relevant prefix. Its descendants can be
+        // readable by name even when their directory cannot be listed.
+        for (const name of ancestors(path)) {
+          if (name === ".") break;
+          if (
+            isSourceMetadata(basename(name).toLowerCase()) ||
+            overlaps(name) ||
+            (frozen &&
+              roots.length > 1 &&
+              isWithin(absolute, resolve(repo, name)) &&
+              overlaps(spellings(name, absolute)[1]!))
+          )
+            return stored(name).join("/") + path.slice(name.length);
+        }
+        return path;
+      }
+      for (const raw of await ignoredTrackedPaths(repo, resolvedScope)) {
+        const path = indexed(raw).join("/");
+        if (
+          excluded &&
+          spellings(path, absolute).some((name) => excluded(name, true))
+        )
+          continue;
+        if (inventoryEntry(repo, append(repo, path))?.isFile())
+          record(prefix + checkoutName(path), absolute);
+      }
     }
   } else if (diff) {
     if (
@@ -379,9 +479,14 @@ export async function generateInventory(
         throw error;
       },
     );
-    const selectedChanges = changes.filter(
-      ([path]) => !excluded(path, exclusions),
-    );
+    // Git names are frozen slash-separated keys, even on Windows.
+    const included = findingPathMatcher({
+      includePaths: ["."],
+      excludePaths: exclusions,
+    });
+    const selectedChanges = included
+      ? changes.filter(([path]) => included(path))
+      : changes;
     const refs = selectedChanges.filter(
       ([, status]) => mode === "revisions" || status === "D",
     );
@@ -437,8 +542,9 @@ export async function generateInventory(
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));
+    const excluded = exclusionMatcher(repo, exclusions);
     for (const selected of resolved) {
-      for (const path of await scopeCandidates(repo, selected, exclusions)) {
+      for (const path of await scopeCandidates(repo, selected, excluded)) {
         let name: string;
         try {
           if (!regular(path)) continue;
@@ -447,7 +553,7 @@ export async function generateInventory(
           continue;
         }
         if (isSourceMetadata(name)) continue;
-        if (excluded(name, exclusions)) continue;
+        if (excluded?.(name)) continue;
         rankRows.set(name, { path: name });
       }
     }

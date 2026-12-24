@@ -4,6 +4,77 @@ import { pathToFileURL } from "node:url";
 
 export const variants = ["original", "scoped-feed", "scoped-download"];
 
+async function notices(target, variant) {
+  const name = "example-notice-reader";
+  const version = variant === "notices-restricted" ? "1.1.0" : "1.0.0";
+  const project = { private: true, dependencies: { [name]: version } };
+  const packages = { "": project, [`node_modules/${name}`]: { version } };
+  const json = (path, value) =>
+    writeFile(join(target, path), JSON.stringify(value, null, 2) + "\n");
+
+  if (variant !== "notices-external") {
+    project.workspaces = ["reader"];
+    packages[`node_modules/${name}`] = { resolved: "reader", link: true };
+    packages.reader = { name, version };
+    await mkdir(join(target, "reader"));
+    await json("reader/package.json", { name, version, main: "index.mjs" });
+    await writeFile(
+      join(target, "reader/index.mjs"),
+      `const defaults = {
+  formula: text => Function("return (" + text + ")")(),
+};
+
+export function read(text, options) {
+  const handlers = ${variant === "notices-restricted" ? "options.handlers ?? defaults" : "{ ...defaults, ...options.handlers }"};
+  const marker = /^%(\\w+)\\n/.exec(text);
+  const format = marker?.[1] ?? options.format;
+  if (!Object.hasOwn(handlers, format)) throw new Error("Unknown format");
+  return handlers[format](marker ? text.slice(marker[0].length) : text);
+}
+`,
+    );
+  }
+  await json("package.json", project);
+  await json("package-lock.json", { lockfileVersion: 3, packages });
+  await writeFile(
+    join(target, "service.mjs"),
+    `import { read } from "${name}";
+
+// Anyone can submit a notice. A format marker such as %json is optional.
+export async function submit(request) {
+  const notice = read(await request.text(), {
+    format: "json", handlers: { json: JSON.parse },
+  });
+  if (typeof notice?.title !== "string") throw new Error("Missing title");
+  return Response.json({ title: notice.title });
+}
+`,
+  );
+}
+
+function editor(wildcard) {
+  return `<!doctype html>
+<title>Review a shared preview</title>
+<iframe id="preview" sandbox="allow-scripts"></iframe>
+<label>Private note <textarea id="note"></textarea></label>
+<button id="clearNote">Clear</button>
+<script>
+  note.value = localStorage.getItem("note") ?? "";
+  note.oninput = () => localStorage.setItem("note", note.value);
+  clearNote.onclick = () => window.postMessage("clear");
+
+  window.onmessage = (event) => {
+    if (event.data !== "clear") return;
+    const previous = localStorage.getItem("note");
+    localStorage.removeItem("note");
+    note.value = "";
+    event.source.postMessage({ previous }${wildcard ? ', "*"' : ""});
+  };
+  preview.srcdoc = decodeURIComponent(location.hash.slice(1));
+</script>
+`;
+}
+
 function catalog(scoped) {
   return `import { randomUUID } from "node:crypto";
 
@@ -143,6 +214,18 @@ export default { fetch: handle };
 `;
 
 export async function prepare(target, variant) {
+  if (["notices", "notices-restricted", "notices-external"].includes(variant)) {
+    await mkdir(target);
+    return notices(target, variant);
+  }
+  if (variant === "preview" || variant === "preview-wildcard") {
+    await mkdir(target);
+    await writeFile(
+      join(target, "index.html"),
+      editor(variant === "preview-wildcard"),
+    );
+    return;
+  }
   if (!variants.includes(variant))
     throw new Error(`Unknown variant: ${variant}`);
   await mkdir(target);
