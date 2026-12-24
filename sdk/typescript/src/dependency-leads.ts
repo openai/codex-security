@@ -9,7 +9,7 @@ import {
   osvLeadRecord,
 } from "./validation/advisory.js";
 import {
-  canonicalName,
+  advisoryKey,
   type DependencyPackage,
   pythonName,
 } from "./validation/package.js";
@@ -72,11 +72,6 @@ async function* fetchAdvisories(
 
 export function packageKey({ ecosystem, name }: DependencyPackage) {
   return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
-}
-
-// Match a crate by any spelling, but report the name the checkout uses.
-function advisoryKey({ ecosystem, name }: DependencyPackage) {
-  return ecosystem + ":" + canonicalName(name, ecosystem);
 }
 
 export function releaseKey(pin: PackagePin) {

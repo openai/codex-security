@@ -43,9 +43,14 @@ export function nameSeparator(ecosystem: string | undefined) {
   return nameSeparators.get(ecosystem ?? "");
 }
 
-export function canonicalName(name: string, ecosystem: string | undefined) {
+function canonicalName(name: string, ecosystem: string | undefined) {
   const separator = nameSeparator(ecosystem);
   return separator ? name.replace(separator, "-").toLowerCase() : name;
+}
+
+// Match aliases without changing the installed names used in reports.
+export function advisoryKey({ ecosystem, name }: DependencyPackage) {
+  return JSON.stringify([ecosystem, canonicalName(name, ecosystem)]);
 }
 
 export function pythonName(name: string) {
@@ -58,13 +63,9 @@ export function matchesPackage(
   expected: PackageName,
   observed: PackageName,
 ): boolean {
-  if (
-    expected.ecosystem !== undefined &&
-    observed.ecosystem !== undefined &&
-    expected.ecosystem !== observed.ecosystem
-  )
-    return false;
   const ecosystem = expected.ecosystem ?? observed.ecosystem;
+  if (observed.ecosystem !== undefined && ecosystem !== observed.ecosystem)
+    return false;
   return (
     canonicalName(expected.name, ecosystem) ===
     canonicalName(observed.name, ecosystem)
