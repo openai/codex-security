@@ -179,6 +179,8 @@ test("progress and history show a quota pause until explicit resume", async (t) 
     ["2000-01-02T01:00:00Z", 97],
   ] as const) {
     setDeadline.run(startTime, hours);
+    if (typeof startTime === "string")
+      await assert.rejects(start(2), /original discovery deadline/);
     await check(true);
   }
   // An offset start and a fractional millisecond cutoff exercise UTC

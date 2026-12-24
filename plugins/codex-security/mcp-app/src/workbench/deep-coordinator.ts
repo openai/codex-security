@@ -1,4 +1,5 @@
 import { isSubscriptionLimit } from "../deep-scan/errors";
+import { discoveryDeadlineAt } from "../deep-scan/deadline";
 import { hasSnapshot, pluginRunning } from "./quota-state";
 import { getWorkerOutputs } from "./worker-archives";
 import type { DeepState } from "./deep-state";
@@ -264,6 +265,12 @@ export function claimCoordinator(
     if (!resume && coordinatorLeaseLive(db, dir, scanId, state, now))
       return "observing";
     if (resume || paused) {
+      const hours = state.config.maxTimeHours;
+      const deadline = discoveryDeadlineAt(state.createdAt, hours);
+      if (!deadline || hours <= 0 || hours > 96)
+        throw new Error(
+          "Cannot verify the original discovery deadline. Cancel the scan and start a new one.",
+        );
       if (!verifyCheckout) return "verify";
       verifyCheckout();
     }
