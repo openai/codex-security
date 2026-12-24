@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { cp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
@@ -19,36 +19,37 @@ import {
 const { deepScanCommand } = await importPluginSource(
   "src/workbench/deep-state.ts",
 );
+type Repository = Awaited<ReturnType<typeof createRepositoryHistory>>;
+type Fixture = Awaited<ReturnType<typeof createWorkbenchFixture>>;
 function gitTest(
   name: string,
-  body: (
-    fixture: Awaited<ReturnType<typeof createRepositoryHistory>>,
-  ) => Promise<void>,
+  body: (f: Repository, t: TestContext) => Promise<void>,
 ) {
   test(name, { skip: !existsSync(gitPath) }, async (t) =>
-    body(await createRepositoryHistory(t)),
+    body(await createRepositoryHistory(t), t),
   );
 }
 const quota = "You’ve hit your usage limit. Try again later.";
 const policy = "The input was rejected by the content policy.";
 
-async function launch(
-  fixture: Awaited<ReturnType<typeof createWorkbenchFixture>>,
-) {
+const begin = (f: Fixture, fields: object = f.request) =>
+  deepScanCommand("begin-deep-scan", f.state, {
+    workflowVersion: "deep-scan-mcp/v1",
+    ...fields,
+  });
+
+async function launch(fixture: Fixture) {
   const { state, request } = fixture;
-  const workflowVersion = "deep-scan-mcp/v1";
-  const { deepScan: run } = await deepScanCommand("begin-deep-scan", state, {
+  const { deepScan: run } = await begin(fixture, {
     ...request,
     model: "original",
     reasoningEffort: "high",
-    workflowVersion,
   });
   const { scanId } = run;
   const owner = { scanId, threadId: request.threadId };
   const start = (coordinatorGeneration?: number, fields = {}) =>
-    deepScanCommand("begin-deep-scan", state, {
+    begin(fixture, {
       ...owner,
-      workflowVersion,
       model: "later",
       reasoningEffort: "max",
       coordinatorGeneration,
@@ -66,11 +67,8 @@ async function launch(
       })
     ).deepScan;
   const dispatch = async (label: string, coordinatorGeneration = 2) => {
-    const {
-      id: workerId,
-      resultPath,
-      ...worker
-    } = await createWorkerFixture(run, label, "discovery");
+    const work = await createWorkerFixture(run, label, "discovery");
+    const { id: workerId, resultPath, ...worker } = work;
     const update = (status: string, fields = {}) =>
       deepScanCommand("upsert-deep-scan-worker", state, {
         ...worker,
@@ -119,12 +117,8 @@ test("quota interruption requires the owning thread, claim, generation and concu
   ).deepScan.scanId;
   const admission = await start(2, { claimToken });
   assert.equal(admission.confirmationRequired, true);
-  assert.deepEqual(
-    admission.otherRunningDeepScans.map(
-      (scan: { scanId: string }) => scan.scanId,
-    ),
-    [second],
-  );
+  assert.equal(admission.otherRunningDeepScans.length, 1);
+  assert.equal(admission.otherRunningDeepScans[0].scanId, second);
   const resumed = await start(2, {
     claimToken,
     confirmedConcurrentScanId: [second],
@@ -151,16 +145,12 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   const { scanId } = owner;
   const check = async (paused: boolean, deadline?: string) => {
     const { scan } = await f.command("get-scan", { scanId });
-    const {
-      scans: [summary],
-    } = await f.command("list-scans", {});
-    const progress = (
-      await f.command("get-scan", { scanId, progressOnly: true })
-    ).scan.progress;
-    assert.deepEqual(progress, scan.progress);
+    const { scans } = await f.command("list-scans", {});
+    const poll = await f.command("get-scan", { scanId, progressOnly: true });
+    assert.deepEqual(poll.scan.progress, scan.progress);
     assert.ok(scan.quotaPausedAt);
     assert.ok(!scan.threadIds.includes(owner.threadId));
-    for (const p of [progress, summary.progress]) {
+    for (const p of [scan.progress, scans[0].progress]) {
       assert.equal(p.status, "running");
       assert.equal(p.pauseReason, paused ? "usage_limit" : undefined);
       assert.equal(p.resumeGeneration, paused ? 2 : undefined);
@@ -175,19 +165,20 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   );
   await check(false);
   db.exec("UPDATE deep_scan_runs SET coordinator_generation=2");
-  db.exec("UPDATE deep_scan_runs SET created_at=x'00'");
-  await check(true);
-  db.exec("UPDATE deep_scan_runs SET created_at='unknown'");
-  await check(true);
-  db.exec(
-    "UPDATE deep_scan_runs SET created_at='2000-01-02T01:00:00Z', max_time_hours=97",
+  const setDeadline = db.prepare(
+    "UPDATE deep_scan_runs SET created_at=?,max_time_hours=?",
   );
-  await check(true);
+  for (const [startTime, hours] of [
+    [Buffer.alloc(1), 1],
+    ["unknown", 1],
+    ["2000-01-02T01:00:00Z", 97],
+  ] as const) {
+    setDeadline.run(startTime, hours);
+    await check(true);
+  }
   // An offset start and a fractional millisecond cutoff exercise UTC
   // conversion and the first millisecond when discovery can no longer start.
-  db.exec(
-    "UPDATE deep_scan_runs SET created_at='2000-01-02T01:00:00.123+01:00', max_time_hours=0.5000001",
-  );
+  setDeadline.run("2000-01-02T01:00:00.123+01:00", 0.5000001);
   await check(true, "2000-01-02T00:30:00.124Z");
   const replies = await Promise.all([start(2), start(2)]);
   assert.equal(
@@ -215,7 +206,7 @@ for (const failures of [
       failures.join(", "),
     async (t) => {
       const f = await createWorkbenchFixture(t);
-      const { expire, dispatch, claim, pause, start, db } = await launch(f);
+      const { expire, dispatch, claim, pause, start } = await launch(f);
       const workers = [await dispatch("first"), await dispatch("second")];
       for (const [i, errorMessage] of failures.entries())
         await workers[i].update("failed", {
@@ -234,14 +225,10 @@ for (const failures of [
         assert.deepEqual(await pause(final.coordinatorGeneration), final);
         const resumed = await start(final.coordinatorGeneration);
         assert.equal(resumed.deepScan.dispatchedCount, 0);
-        const recovered = db
-          .prepare(
-            `SELECT error_message FROM deep_scan_workers WHERE scan_id=?
-           AND stop_reason='coordinator_shutdown' AND recovered_at IS NOT NULL`,
-          )
-          .all(final.scanId);
         assert.deepEqual(
-          recovered.map((worker) => worker.error_message).sort(),
+          resumed.deepScan.workers
+            .map((w: { error: string }) => w.error)
+            .sort(),
           [...failures].sort(),
         );
         expire();
@@ -309,15 +296,10 @@ gitTest(
   async (f) => {
     const path = join(f.targetPath, "fixture.py");
     f.git("update-index", "--assume-unchanged", "fixture.py");
-    const start = () =>
-      deepScanCommand("begin-deep-scan", f.state, {
-        ...f.request,
-        workflowVersion: "deep-scan-mcp/v1",
-      });
     // Both results are still awaiting acknowledgement and share a Git digest.
     const finish = async (content: string, completedAt: string) => {
       await writeFile(path, content);
-      const { deepScan, startDisposition } = await start();
+      const { deepScan, startDisposition } = await begin(f);
       assert.equal(startDisposition, "created");
       const db = f.openDatabase();
       db.prepare(
@@ -336,7 +318,7 @@ gitTest(
     const first = await finish("first", "2026-01-01T00:00:00Z");
     await finish("second", "2026-01-02T00:00:00Z");
     await writeFile(path, "first");
-    const recovered = await start();
+    const recovered = await begin(f);
     assert.equal(recovered.startDisposition, "joined");
     assert.equal(recovered.deepScan.scanId, first);
   },
@@ -406,38 +388,33 @@ gitTest("resume and takeover verify the saved checkout volume", async (f) => {
   assert.equal(adopted.workbenchDatabasePath, db.location());
 });
 
-test(
-  "a busy writer forces resume to recheck the checkout",
-  { skip: !existsSync(gitPath) },
-  async (t) => {
-    const f = await createRepositoryHistory(t);
-    const { db, start, pause } = await launch(f);
-    await pause();
-    const { exec } = DatabaseSync.prototype;
-    const hook = t.mock.method(
-      DatabaseSync.prototype,
-      "exec",
-      function (this: DatabaseSync, sql: string) {
-        if (
-          sql !== "BEGIN IMMEDIATE" ||
-          this.prepare("PRAGMA busy_timeout").get()!.timeout !== 0
-        )
-          return exec.call(this, sql);
-        hook.mock.restore();
-        // Another writer acquired the lock during snapshot verification.
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          exec.call(this, sql);
-        } finally {
-          f.commit("--allow-empty", "-qm", "new revision");
-          db.exec("COMMIT");
-        }
-      },
-    );
-    await assert.rejects(start(2), /revision or contents changed/);
-    assert.equal((await start()).deepScan.resumeAvailable, true);
-  },
-);
+gitTest("a busy writer forces resume to recheck the checkout", async (f, t) => {
+  const { db, start, pause } = await launch(f);
+  await pause();
+  const { exec } = DatabaseSync.prototype;
+  const hook = t.mock.method(
+    DatabaseSync.prototype,
+    "exec",
+    function (this: DatabaseSync, sql: string) {
+      if (
+        sql !== "BEGIN IMMEDIATE" ||
+        this.prepare("PRAGMA busy_timeout").get()!.timeout !== 0
+      )
+        return exec.call(this, sql);
+      hook.mock.restore();
+      // Another writer acquired the lock during snapshot verification.
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        exec.call(this, sql);
+      } finally {
+        f.commit("--allow-empty", "-qm", "new revision");
+        db.exec("COMMIT");
+      }
+    },
+  );
+  await assert.rejects(start(2), /revision or contents changed/);
+  assert.equal((await start()).deepScan.resumeAvailable, true);
+});
 
 gitTest(
   "an observer cannot take over a resumed scan after its Git directory is replaced",

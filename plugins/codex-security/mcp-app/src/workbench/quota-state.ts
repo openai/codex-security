@@ -12,13 +12,13 @@ export const hasSnapshot = `scans.target_snapshot_digest IS NOT NULL
 
 // Legacy interruptions are terminal. The pause marker survives resume for
 // log attribution, so require a nonterminal interruption as well.
-export const pausedGeneration = `CASE WHEN run.status='interrupted' AND run.phase!='terminal'
+export const resumablePause = `run.status='interrupted' AND run.phase!='terminal'
   AND typeof(run.coordinator_generation)='integer' AND run.coordinator_generation>=1
   AND run.coordinator_generation<${Number.MAX_SAFE_INTEGER}
   AND ${pluginRunning} AND json_type(scans.source_scopes_json,'$.quotaPausedAt')='text'
-  AND ${hasSnapshot} THEN run.coordinator_generation END`;
+  AND ${hasSnapshot}`;
 
-export const pauseDetails = `CASE WHEN ${pausedGeneration} THEN
+export const pauseDetails = `CASE WHEN ${resumablePause} THEN
   CASE WHEN typeof(run.created_at)='text' AND run.max_time_hours>0 AND run.max_time_hours<=96
     THEN json_array(run.coordinator_generation,run.created_at,run.max_time_hours)
     ELSE json_array(run.coordinator_generation) END END`;

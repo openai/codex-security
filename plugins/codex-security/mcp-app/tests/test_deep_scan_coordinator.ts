@@ -1762,11 +1762,8 @@ for (const mode of [
       assert.equal(terminal?.status, "interrupted");
       assert.equal(store.iterations.length, 0);
       assert.equal(drafts.length, 0);
-      store.run = {
-        ...(await store.get()),
-        status: "running",
-        error: undefined,
-      };
+      await store.reopen();
+      store.run.error = undefined;
       terminal = await runCoordinator(fixture, store, executor, {
         run: store.run,
         onComplete,
@@ -1795,11 +1792,23 @@ for (const mode of [
     }
   });
 
+async function pendingPause() {
+  const { fixture, store } = await coordinatorFixture();
+  const run = { ...store.run, error: usageLimit, coordinatorGeneration: 2 };
+  const start = (options: Partial<CoordinatorOptions> = {}) =>
+    startCoordinator(fixture, store, new FakeExecutor(), {
+      run,
+      threadId: "owner",
+      onStopped: async () => assert.fail("A pause cannot seal results"),
+      ...options,
+    });
+  return { store, run, start };
+}
+
 for (const reader of ["cleanup", "heartbeat"])
   test(`a delayed quota reply follows the resumed owner (${reader})`, async () => {
     const observed = Promise.withResolvers<void>();
-    const { fixture, store } = await coordinatorFixture();
-    const run = { ...store.run, error: usageLimit, coordinatorGeneration: 2 };
+    const { store, run, start } = await pendingPause();
     store.fail = async () => {
       store.run.coordinatorGeneration = 3;
       if (reader === "heartbeat") {
@@ -1812,17 +1821,15 @@ for (const reader of ["cleanup", "heartbeat"])
       }
       return { ...run, status: "interrupted", resumeAvailable: true };
     };
-    const terminal = await runCoordinator(fixture, store, new FakeExecutor(), {
-      run,
-      threadId: "owner",
+    const coordinator = start({
       heartbeatIntervalMs: reader === "heartbeat" ? 10 : 60000,
-      onStopped: async () => assert.fail("must not seal another generation"),
       observeReplacement: async (next) => {
         observed.resolve();
         await new Promise((resolve) => setImmediate(resolve));
         return { ...next, status: "succeeded" };
       },
     });
+    const terminal = await coordinator.wait(undefined, 5_000);
     assert.equal(terminal?.status, "succeeded");
     assert.equal(terminal.coordinatorGeneration, 3);
     assert.equal(terminal.resumeAvailable, undefined);
@@ -1830,8 +1837,7 @@ for (const reader of ["cleanup", "heartbeat"])
 
 for (const outcome of ["takeover", "unavailable", "failed"])
   test(`a quota pause admits parent cancellation during cleanup (${outcome})`, async (t) => {
-    const { fixture, store } = await coordinatorFixture();
-    const run = { ...store.run, error: usageLimit, coordinatorGeneration: 2 };
+    const { store, run, start } = await pendingPause();
     const reading = pausePoint();
     const takeover = outcome === "takeover";
     store.fail = async () => {
@@ -1849,12 +1855,7 @@ for (const outcome of ["takeover", "unavailable", "failed"])
       return { ...run, status: "interrupted", resumeAvailable: true };
     };
     const observeReplacement = t.mock.fn(async () => run);
-    const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
-      run,
-      threadId: "owner",
-      onStopped: async () => assert.fail("must not seal another generation"),
-      observeReplacement,
-    });
+    const coordinator = start({ observeReplacement });
     await reading.entered;
     await new Promise((resolve) => setImmediate(resolve));
     const failed = outcome === "failed";
@@ -1883,7 +1884,7 @@ for (const outcome of ["takeover", "unavailable", "failed"])
 
 for (const confirmation of ["none", "retry", "cleanup"]) {
   test(`a pause retry must confirm the durable state (${confirmation})`, async () => {
-    const { fixture, store } = await coordinatorFixture();
+    const { store, start } = await pendingPause();
     const persist = store.fail.bind(store);
     let attempts = 0;
     store.fail = async (...args) => {
@@ -1897,11 +1898,7 @@ for (const confirmation of ["none", "retry", "cleanup"]) {
       }
       throw new Error("workbench unavailable");
     };
-    const result = runCoordinator(fixture, store, new FakeExecutor(), {
-      run: { ...store.run, error: usageLimit, coordinatorGeneration: 2 },
-      threadId: "owner",
-      onStopped: async () => assert.fail("must not seal a pause"),
-    });
+    const result = start().wait(undefined, 5_000);
     if (confirmation !== "none")
       assert.equal((await result)?.status, "interrupted");
     else
