@@ -296,12 +296,7 @@ function mutateFromDirectory(
   contents?: Buffer | ScanFile,
   expected?: string,
 ) {
-  // An uncaught error would print this script and its stack to the user.
-  const script = `process.once("uncaughtException", (error) => {
-    process.stderr.write(error.message);
-    process.exitCode = 1;
-  });
-  (() => {
+  const script = `function publish() {
     const fs = require("node:fs");
     const {root, parts, op, fields, expected, copy} = JSON.parse(process.argv[1]);
     const version = info => info ? fields.map(key => info[key]).join(":") : "";
@@ -334,7 +329,7 @@ function mutateFromDirectory(
     }
     if (op.type === "rename") {
       const from = stat(op.source);
-      if (!from?.isFile()) throw Error("expected a regular non-symlink file");
+      if (!from?.isFile()) throw Error("expected a regular non-symlink source: " + op.source);
       fs.renameSync(op.source, leaf);
       check(from, stat(leaf));
       return;
@@ -377,7 +372,11 @@ function mutateFromDirectory(
         fs.unlinkSync(temp);
       }
     }
-  })();`;
+  }
+  try { publish(); } catch (error) {
+    process.stderr.write(error.message);
+    process.exitCode = 1;
+  }`;
   const copy = contents && !Buffer.isBuffer(contents) ? contents : undefined;
   const request = JSON.stringify({
     root,
@@ -401,10 +400,19 @@ function mutateFromDirectory(
   // Early refusal may also break a large stdin write.
   if (result.status === 75)
     throw new ScanOutputChanged("Scan file changed during publication.");
-  if (result.error) throw result.error;
+  const message = result.stderr?.toString().trim();
+  if (
+    result.error &&
+    !(
+      result.status === 1 &&
+      message &&
+      (result.error as NodeJS.ErrnoException).code === "EPIPE"
+    )
+  )
+    throw result.error;
   if (result.status !== 0)
     throw new Error(
-      `${parts.join("/")}: ${result.stderr.toString().trim() || "could not publish the scan artifact"}`,
+      `${parts.join("/")}: ${message || "could not publish the scan artifact"}`,
     );
   return result.stdout.toString();
 }

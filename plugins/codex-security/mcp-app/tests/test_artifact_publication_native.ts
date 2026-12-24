@@ -76,8 +76,13 @@ test("publication errors name the blocked file without internal details", async 
   fs.mkdirSync(join(root, "artifacts", "report.html"), { recursive: true });
   const reader = openArtifactRoot(root);
   t.after(() => reader.close());
-  for (const contents of [Buffer.from("report"), null])
+  for (const contents of [Buffer.alloc(4 << 20), null])
     assert.throws(() => reader.publishFile("artifacts/report.html", contents), {
       message: "artifacts/report.html: expected a regular non-symlink file",
     });
+  if (process.platform === "darwin")
+    assert.throws(
+      () => reader.renameFile("artifacts/report.html", "artifacts/backup"),
+      /source: report\.html/u,
+    );
 });
