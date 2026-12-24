@@ -5,6 +5,7 @@ import {
   packageKey,
   releaseKey,
   type InstalledPackage,
+  type PackagePin,
 } from "./dependency-leads.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
@@ -12,6 +13,7 @@ import { installedMetadata } from "./installed-metadata.js";
 import { lockfileNames, lockfileParser } from "./locked-packages.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
+import { pythonVersionKey } from "./validation/python-version.js";
 
 export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
 
@@ -109,6 +111,8 @@ export async function installedPackages({
 
   const directories = [""];
   const files: MetadataFile[] = [];
+  const uvKey = (pin: PackagePin) =>
+    packageKey(pin) + "@" + pythonVersionKey(pin.version);
   const skipped: { key: string; path: string; host: string }[] = [];
   async function visit(directory: string) {
     const entries = await readdir(join(repository, directory), {
@@ -137,7 +141,7 @@ export async function installedPackages({
       const lock = external
         ? undefined
         : lockfileParser(path, warn, (pin, host) =>
-            skipped.push({ key: releaseKey(pin), path, host }),
+            skipped.push({ key: uvKey(pin), path, host }),
           );
       if (
         lock &&
@@ -246,11 +250,17 @@ export async function installedPackages({
     );
   }
   // An installed copy or another lockfile can still identify a skipped release.
-  const unchecked = skipped.filter(
-    ({ key, path }) => !releases.has(key) && !malformed.has(path),
+  const missing = Map.groupBy(
+    skipped.filter(({ path }) => !malformed.has(path)),
+    ({ key }) => key,
   );
-  if (unchecked.length) {
-    const count = new Set(unchecked.map(({ key }) => key)).size;
+  for (const pin of releases.values()) {
+    if (!missing.size) break;
+    if (pin.ecosystem === "PyPI") missing.delete(uvKey(pin));
+  }
+  const count = missing.size;
+  if (count) {
+    const unchecked = [...missing.values()].flat();
     const paths = examples(unchecked.map(({ path }) => path));
     const hosts = examples(unchecked.map(({ host }) => host));
     incomplete(

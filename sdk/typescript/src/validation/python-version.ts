@@ -68,6 +68,15 @@ function compare(a: Version, b: Version) {
   );
 }
 
+// Equality of installed releases includes the local build label.
+export function pythonVersionKey(version: string) {
+  const v = parse(version);
+  if (!v) return;
+  while (v.release.at(-1) === 0n) v.release.pop();
+  const base = v.release.join(".");
+  return [v.epoch, base, phase(v), v.serial, v.post, v.dev, v.local].join(":");
+}
+
 export function comparePythonVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);

@@ -84,15 +84,17 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
 
 test("dependency alerts names uv releases it skipped until they are installed", async () => {
   await using tmp = await scopedTemporaryDirectory("uv-mirror-");
-  const pin = (name: string, source: string) =>
-    `[[package]]\nname = "${name}"\nversion = "1.0"\nsource = { ${source} }\n`;
+  const pin = (name: string, source: string, version = "1.0") =>
+    `[[package]]\nname = "${name}"\nversion = "${version}"\nsource = { ${source} }\n`;
   const mirror = 'registry = "https://mirror.example/simple"';
   const pypi = 'registry = "https://pypi.org/simple"';
   const app = pin("app", 'editable = "."') + pin("codec", mirror);
   // One lockfile gets "shared" from PyPI, so that release is checked.
   const locks = {
     api: app + pin("shared", mirror),
-    worker: pin("codec", 'registry = "broken:secret"') + pin("shared", pypi),
+    worker:
+      pin("codec", 'registry = "broken:secret"', "1.0.0") +
+      pin("shared", pypi, "1.0.0"),
   };
   for (const [directory, text] of Object.entries(locks)) {
     await mkdir(join(tmp.path, directory));
@@ -127,7 +129,10 @@ test("dependency alerts names uv releases it skipped until they are installed", 
 
   const installed = join(tmp.path, "api/.venv/codec-1.0.dist-info");
   await mkdir(installed, { recursive: true });
-  await writeFile(join(installed, "METADATA"), "Name: codec\nVersion: 1.0\n");
+  const metadata = join(installed, "METADATA");
+  await writeFile(metadata, "Name: codec\nVersion: 1.0.0+vendor\n");
+  await expect(strict()).rejects.toThrow("Skipped 1 Python release");
+  await writeFile(metadata, "Name: codec\nVersion: 1.0.0\n");
   expect(await strict()).toHaveLength(2);
   const found = await alerts();
   expect(found.results).toHaveLength(1);
