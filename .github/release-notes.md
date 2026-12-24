@@ -4,17 +4,11 @@
 
 ## Highlights
 
-<details>
-<summary>Changes to review for highlights</summary>
+If you run `cs patch` in standard mode (the default) or use `cs scan --patch`, check your installation before upgrading. The patch worker must be unable to overwrite its tools or configuration.
 
-- correct RubyGems and NuGet advisory false negatives ([#4263](https://github.com/openai/codex-security/pull/4263))
-- keep budget checks running during slow progress reads ([#4277](https://github.com/openai/codex-security/pull/4277))
-- bind patch snapshots to the selected Git worktree ([#4288](https://github.com/openai/codex-security/pull/4288))
-- respect enclosing checkouts when reading input files ([#4289](https://github.com/openai/codex-security/pull/4289))
-- share Deep Scan recovery after a cost limit stop ([#4293](https://github.com/openai/codex-security/pull/4293))
-- keep standard patch tooling outside writable directories ([#4291](https://github.com/openai/codex-security/pull/4291))
-
-</details>
+- **Patch results.** Snapshots use the selected Git worktree, even from a subdirectory. Patching stops if Git points to another checkout. If a batch stops before overlapping fixes can be rechecked, they’re marked `failed`.
+- **Dependency alerts.** Rerun `cs dependency alerts` for RubyGems or NuGet projects. OSV matching now catches affected platform-specific gems and NuGet prereleases that 0.17.0 could miss.
+- **Scan costs.** Slow progress updates no longer delay `--max-cost` checks when indexed usage is available. If Deep Scan hits the limit and saving is interrupted, `cs scans resume SCAN_ID` saves partial findings and reports the original failure without another model turn.
 
 <!-- release-section: highlights:end -->
 
@@ -22,6 +16,21 @@
 
 ## Upgrade notes
 
-No additional migration steps are documented for this release.
+**Breaking change for standard patches.** Install Codex Security, its bundled Codex and Node outside the entire checkout and any other directory the worker can write to, including shared `/tmp` when enabled. Unset `CODEX_CLI_PATH` if it selects a wrapper or a separate Codex installation. The override must resolve to the bundled native executable, directly or through its npm launcher. These restrictions don’t apply to scan-only or multi-pass runs.
+
+Both Unix examples run from the same checkout. Set `VERSION` to the release you’re deploying.
+
+```sh
+# Before (0.17.0)
+CODEX_CLI_PATH=/opt/codex/bin/codex ./node_modules/.bin/cs patch ./finding.md
+
+# After
+npm install -g --include=optional "@openai/codex-security@${VERSION:?}"
+unset CODEX_CLI_PATH
+"$(npm prefix -g)/bin/cs" patch ./finding.md
+```
+
+- **Patch runners.** Keep Codex homes and operator configuration outside writable directories. Use the built-in `workspace-write` policy. If tools need extra writable directories, list them in the user’s `sandbox_workspace_write.writable_roots` before the batch starts. A later request for broader access stops the batch. `TMPDIR`, `TEMP` and `TMP` alone no longer grant writes. See [sandbox setup for CI, Windows and containers](https://github.com/openai/codex-security/blob/2c190bec4a98c1a3bcf7f2e8743f07b7cce3d359/sdk/typescript/docs/cli.md#standard-patch).
+- **File inputs.** Pass external findings, prompts, context and schemas by their direct paths. Directory links that lead outside an enclosing checkout are rejected even when you run from a subdirectory.
 
 <!-- release-section: upgrades:end -->
