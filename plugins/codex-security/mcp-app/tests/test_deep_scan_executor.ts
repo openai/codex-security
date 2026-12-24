@@ -1433,6 +1433,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     CODEX_HOME: home,
     CODEX_SECURITY_CONFIG_PATH: config,
     CODEX_SECURITY_POLICY_BASE: (explicit ? "b" : "a").repeat(40),
+    CODEX_SECURITY_LITERAL_EXCLUSIONS: explicit ? "1" : undefined,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
     OPENAI_API_KEY: undefined,
     CODEX_API_KEY: undefined,
@@ -1680,6 +1681,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.equal(
       launch.environment.CODEX_SECURITY_POLICY_BASE,
       ambient.CODEX_SECURITY_POLICY_BASE,
+    );
+    assert.equal(
+      launch.environment.CODEX_SECURITY_LITERAL_EXCLUSIONS,
+      ambient.CODEX_SECURITY_LITERAL_EXCLUSIONS,
     );
     if (model === undefined) assert.ok(!launch.args.includes("--model"));
     else assertFlagPair(launch.args, "--model", model);
@@ -2285,7 +2290,8 @@ async function testLargeScopeTransport() {
       (_, i) => "background jobs/café-" + i + "-" + "a".repeat(110),
     );
     const files = paths.filter((_, i) => i % 2 === 0);
-    const excluded = ["examples"];
+    const excluded = paths.slice(0, 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(excluded)) > 128 * 1024);
     const { scanId, scope, includePaths, filePaths, excludePaths } =
       parseDeepScan({
         deepScan: {
@@ -2319,23 +2325,64 @@ async function testLargeScopeTransport() {
         excludePaths,
       },
     });
-    await writeFile(prompt, "Read scope");
-    await executor.run(
-      workerRequest(prompt, output, {
-        resumeThreadId: "scope",
-        artifactContext: { root: output, layout: "worker" },
+    const { renderDiscoveryPrompt } = await importSource(
+      "src/deep-scan/templates.ts",
+    );
+    await writeFile(
+      prompt,
+      renderDiscoveryPrompt({
+        scanId,
+        scope,
+        includePaths,
+        excludePaths,
+        pluginRoot: fixture.root,
+        targetPath: fixture.root,
+        workerLabel: "discovery-0001",
+        subagents: 0,
       }),
     );
-    const { scopeInput, scanExclusions, argv } = await readJson(
-      fixture.markerPath,
+    const config = path.join(fixture.root, "restricted.toml");
+    await writeFile(
+      config,
+      '[shell_environment_policy]\ninclude_only = ["PATH"]\n',
     );
-    assert.deepEqual(scopeInput.paths, paths);
-    assert.deepEqual(scopeInput.filePaths, files);
-    assert.deepEqual(scopeInput.excludePaths, excluded);
-    assert.deepEqual(JSON.parse(scanExclusions), excluded);
-    assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
-    assert.ok(path.isAbsolute(scopeInput.file));
-    await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+    const restore = replaceEnvironment({
+      CODEX_HOME: fixture.root,
+      CODEX_SECURITY_CONFIG_PATH: config,
+    });
+    try {
+      for (const resumed of [false, true]) {
+        await executor.run(
+          workerRequest(prompt, output, {
+            ...(resumed && {
+              resumeThreadId: "scope",
+              continuationPrompt: "Continue the review.",
+            }),
+            artifactContext: { root: output, layout: "worker" },
+          }),
+        );
+        const { scopeInput, scanExclusions, argv, stdin, profileContents } =
+          await readJson(fixture.markerPath);
+        const settings = {
+          ...plainToml(profileContents ?? ""),
+          ...plainToml(nativeConfigOverrides(argv).join("\n")),
+        };
+        assert.deepEqual(settings.shell_environment_policy.include_only, [
+          "PATH",
+        ]);
+        assert.deepEqual(scopeInput.paths, paths);
+        assert.deepEqual(scopeInput.filePaths, files);
+        assert.deepEqual(scopeInput.excludePaths, excluded);
+        assert.equal(JSON.parse(scanExclusions).file, scopeInput.file);
+        assert.ok(stdin.includes(JSON.stringify(scopeInput.file)));
+        assert.doesNotMatch(stdin, /background jobs\/café-/);
+        assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
+        assert.ok(path.isAbsolute(scopeInput.file));
+        await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+      }
+    } finally {
+      restore();
+    }
   });
 }
 
@@ -2893,10 +2940,6 @@ async function testDraftSubmissionLimit() {
       structured_content: { code: "invalid_worker_draft" },
     },
   };
-  const disconnected = {
-    ...failedArtifactTool,
-    error: { message: "Disconnected" },
-  };
   await withWorkerFixture(async ({ root }, prompt, output) => {
     let index = 0;
     async function run(...items: object[]) {
@@ -2908,17 +2951,17 @@ async function testDraftSubmissionLimit() {
       );
       return writerFixture(root, file, output)();
     }
-    const [failed, successful, transient, storage] = await Promise.all([
+    const [failed, successful, transient] = await Promise.all([
       run(rejected, { ...saved, tool: "read_deep_scan_peer_notes" }, rejected),
       run(rejected, saved, rejected, { ...rejected, server: "other" }),
-      run(rejected, disconnected),
       run(rejected, {
         ...failedArtifactTool,
-        result: resultWithText("Injected checkpoint write failure"),
+        error: { message: "Disconnected" },
       }),
     ]);
     for (const response of [
       { result: {} },
+      { result: resultWithText("Injected checkpoint write failure") },
       nativeError(inputError.replace(failedArtifactTool.tool, "other")),
       nativeError(inputError.replace("-32602", "-32603")),
     ]) {
@@ -2938,7 +2981,6 @@ async function testDraftSubmissionLimit() {
     );
     assert.equal(successful.draftSubmissionFailure, undefined);
     assert.equal(transient.draftSubmissionFailure, "transport");
-    assert.equal(storage.draftSubmissionFailure, "transport");
     assert.deepEqual(
       transient.diagnostics?.slice(-2).map((d) => d.message),
       ["Invalid input at threatModel", "Disconnected"],

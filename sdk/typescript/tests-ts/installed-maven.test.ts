@@ -220,6 +220,22 @@ test("resolves cached Maven source and accepts only files from that release", as
   expect(await ownsSource(copy, detached)).toBe(false);
 });
 
+test("distinguishes detached paths from nested Maven cache sources", async () => {
+  const cache = ".m2/repository/";
+  const detached = (path: string) =>
+    ownsSource(
+      { ...codec, locations: [], source: path },
+      { repository: ".", path },
+    );
+  expect(await detached(cache.repeat(4096) + "Codec.java")).toBe(true);
+  expect(await detached(cache + "src/Codec.java")).toBe(true);
+  expect(await detached(cache + cache + "src/Codec.java")).toBe(false);
+  expect(await detached(cache + "a\nb/src/Codec.java")).toBe(true);
+  expect(await detached(cache + "a\nb/" + cache + "v/src/Codec.java")).toBe(
+    false,
+  );
+});
+
 test("propagates cancellation even for invalid archives", async () => {
   await expect(
     mavenPackages(

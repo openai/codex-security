@@ -538,7 +538,10 @@ export class DeepScanWorkerRunner {
       status: "canceled",
       attempt,
       threadId,
-      ...(coordinatorShutdown && { error: `coordinator_shutdown: ${reason}` }),
+      ...(coordinatorShutdown && {
+        coordinatorShutdown,
+        error: `coordinator_shutdown: ${reason}`,
+      }),
     });
   }
 }

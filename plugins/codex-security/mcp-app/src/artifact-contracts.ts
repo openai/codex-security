@@ -240,8 +240,9 @@ const finding = z.looseObject({
     .optional(),
   root_cause: z.never().optional(),
   remediation: nonEmptyText,
-  validation: z.union([details.findingValidation, z.null()]).optional(),
-  attackPath: z.union([details.findingAttackPath, z.null()]).optional(),
+  // Keep nested issue paths visible to MCP, which only renders top-level issues.
+  validation: details.findingValidation.nullable().optional(),
+  attackPath: details.findingAttackPath.nullable().optional(),
   remediationTests: textList.optional(),
   preventiveControls: textList.optional(),
   provenance: z.looseObject({
@@ -316,6 +317,12 @@ const surface = z.looseObject({
     .optional(),
   riskArea: nonEmptyText.optional(),
   notes: nonEmptyText.optional(),
+  groupedFinding: z
+    .strictObject({ candidateId, summaryExcerpt: nonEmptyText })
+    .describe(
+      "Standard parent only. When rejecting a separate report as a duplicate, put its candidateId on the surface. Link to the retained finding's candidateId and quote this path's trigger and effect from its summary.",
+    )
+    .optional(),
 });
 
 const reviewState = z.looseObject({

@@ -850,6 +850,14 @@ default to none. For persistent exclusions, set `scan.exclude_paths` in a select
 project config. CLI exclusions replace that configured list. Excluded files remain
 readable as context, but findings whose locations are all excluded are removed
 from scan results.
+
+New local repository and path scans also record the spelling on disk when names
+differ in case or Unicode normalization and identify the same entry.
+If `alias` links to `src`, then
+`--path alias --exclude-path alias/skip` also excludes `src/skip`.
+With `--path src`, the same exclusion leaves `src/skip` in scope.
+Hosted and resumed scans use their registered exclusions unchanged.
+
 The scan summary and saved scan details
 show requested paths and exclusions. `coverage.deferred` records unfinished
 requested work separately from optional `coverage.openQuestions` follow-up.
@@ -869,7 +877,11 @@ Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
 With a cost limit, `scan --dry-run` reports `maxCostUsd` and a `costLimitNote`
 explaining how usage is measured and why in-flight requests can exceed
-the limit. For Deep Scan it also shows where to check for deferred work.
+the limit. A Standard scan stopped before its first checkpoint may leave
+no report. After a checkpoint, `report.md` and `findings.json` may contain
+partial results. Run `codex-security scans show SCAN_ID` with the ID from
+the failure summary to inspect the saved scan. For Deep Scan the preview
+shows where to check for deferred work.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
@@ -1954,7 +1966,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_EMBEDDINGS_URL`                                             | Final embeddings URL. Required for models other than `text-embedding-3-small` and `text-embedding-3-large`.          |
 | `CODEX_SECURITY_EMBEDDINGS_API_KEY`                                         | Dedicated bearer token. A custom URL with a model override never inherits OpenAI or Codex keys.                      |
 | `CODEX_SECURITY_EMBEDDINGS_MODEL`, `CODEX_SECURITY_EMBEDDINGS_DIMENSIONS`   | Custom local dedupe embedding model and its vector length. Set both together.                                        |
-| `GH_HOST`                                                                   | GitHub Enterprise host for bulk discovery.                                                                           |
+| `GH_HOST`                                                                   | GitHub host for bulk discovery and draft patch reviews.                                                              |
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |
 | `CODEX_SECURITY_NPM_REGISTRY`, `npm_config_registry`, `NPM_CONFIG_REGISTRY` | Update registry, in precedence order.                                                                                |
 | `CI`                                                                        | Disable interactive update notices.                                                                                  |
@@ -2053,6 +2065,40 @@ to a directory, `DC` (`0x2`, `FILE_ADD_FILE`) grants file creation and
 `DT` (`0x40`, `FILE_DELETE_CHILD`) grants deletion even of protected children.
 Entries flagged `IO` (inherit only) apply to descendants. Restrict deletion
 rights on credential paths to trusted accounts.
+
+#### Rescan a checkout with unverified history
+
+If the workbench says a checkout “no longer matches its recorded security
+scan history,” first verify that the path contains the repository you intend
+to scan. On macOS, remounting a volume can change its device number. When
+older scans lack a verified repository identity and volume UUID, the path
+and inode alone cannot establish that this is the original checkout.
+
+Leave the old database and scan directories in place. To inspect the original
+findings from a trusted, intact scan directory, use its path. The CLI checks
+the saved artifacts and prints the findings without opening the history
+database.
+
+```sh
+codex-security export /path/to/old-scan --export-format json --output -
+```
+
+This requires a supported sealed scan. It cannot establish ownership by the
+current checkout or show later triage decisions. Looking up a scan by ID can
+upgrade the database and refresh reports at their saved paths.
+
+To start a separate CLI history, choose a new private directory outside the
+old state directory, the checkout, and any enclosing repository. From the
+repository root, run the following with an unused directory name.
+
+```sh
+mkdir -m 700 "$HOME/codex-security-fresh" &&
+  CODEX_SECURITY_STATE_DIR="$HOME/codex-security-fresh" codex-security scan .
+```
+
+Use the same setting for subsequent scans and history commands. You may
+need to sign in again. The new history does not inherit the old findings
+or triage decisions. This shell command leaves Desktop's settings unchanged.
 
 ### Progress and cost
 
@@ -3282,6 +3328,11 @@ The per-scan view shows individual occurrences, including those outside the
 `scans show` preview. Read the saved decision directly with
 `findings show OCCURRENCE_ID --json` in `finding.triage.note`.
 
+In an interactive terminal, `findings show OCCURRENCE_ID` previews the saved
+validation method, outcome, evidence and limitations for that occurrence.
+The preview can omit or shorten details. Check the scan's `report.md` when
+available. A confirmed finding can be based on source review alone.
+
 In the terminal, `findings list` shows the occurrence ID for each open finding.
 Copy that ID into `findings false-positive` with your reason. Subsequent scans can
 use the explanation while it applies. In `scans show SCAN_ID --json`, each
@@ -3956,7 +4007,10 @@ evidence and skip findings closed in triage. See [model selection](#choose-a-pat
 #### Choose a patch mode
 
 `patch` defaults to `--mode standard`. `scan --patch` always uses standard
-mode. For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
+mode. Standard mode supports subdirectories of Git checkouts and linked
+worktrees. Before staging a snapshot, it checks that Git uses the enclosing
+checkout's `.git` metadata. It refuses paths inside Git metadata.
+For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
 checkout root or select a saved finding targeting one.
 
 ```bash
@@ -3996,11 +4050,14 @@ remain available as diffs.
 
 With `--json`, each entry in `patches` reports one outcome.
 
-- `accepted` applies the patch and permits risk assessment and publication.
+- `accepted` applies the best reviewed patch regardless of score and permits
+  risk assessment and publication. See the [scoring rubric](../../../plugins/codex-security/multi-pass/prompt/scoring/latest.txt)
+  to interpret `score` and `feedback`.
 - `already_fixed` gives the judge’s explanation and solver checks without a
   score or edits. If every finding is already fixed, the CLI exits 0 with
   `applied: false` and skips assessment and publication.
-- `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
+- `failed` means no solver proposed a patch and the judge could not confirm
+  an existing fix. The CLI continues and exits nonzero.
 
 Each entry lists that step’s files. The total counts net changes. After
 the last accepted patch, the CLI rechecks each earlier `accepted` and
@@ -4018,6 +4075,92 @@ If you supply the agents, run `cs patch run skill` for the
 applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 
 #### Standard patch
+
+Run standard patches (including `scan --patch`) from a Codex Security
+installation outside the checkout, for example a global npm installation.
+Keep Codex and the CLI runtime outside any other worker-writable roots,
+including temporary directories when enabled. Use independent copies of
+installed files if the checkout shares dependencies through hardlinks.
+The CLI loads the requested publication verifier and patch-risk helpers
+before the first patch turn, but a write through a hardlink still changes
+the installation on disk.
+
+Standard patches request Codex's built-in workspace-write policy. The
+CLI stops if the thread has a different active permission profile,
+because the patch policy cannot preserve that profile's restrictions.
+
+Before each turn, the CLI checks the writable directories and passes the
+same policy to sandbox preflight and the patch worker. The first finding
+sets the maximum write access for the batch. Later findings can use fewer
+roots. If a later turn would gain a new root or enable shared `/tmp`
+writes, the CLI stops before that turn. Review your settings and start a
+new batch if you need more access.
+
+Keep the launching and credential homes and operator configuration files
+outside all writable roots, including shared `/tmp` when enabled. This
+also applies to links and their targets. Use separate
+directories with direct paths. The CLI rejects symlink redirects and
+nested workspace grants. Keep paths stable and check mount aliases
+separately. When enabled, Unix `/tmp` retains Codex's shared-directory
+protections. The CLI omits a temporary grant that contains another
+writable directory, such as `/tmp` when patching `/tmp/project`.
+
+Temporary environment variables do not grant additional write access.
+On Windows, the patch can write only in its workspace and configured
+writable directories. If a tool needs writable temporary storage, create
+a dedicated directory and include its absolute path in
+`sandbox_workspace_write.writable_roots` in your Codex user configuration.
+Even a trusted repository cannot add writable roots or enable shared
+`/tmp` writes in its project configuration.
+Set `TEMP` and `TMP` on Windows or `TMPDIR` on Unix to that directory.
+Managed policies can restrict additional grants.
+
+With a stored login, the worker uses the private credential home's
+writable roots. An extra root listed only in the launching user's
+`CODEX_HOME/config.toml` is not forwarded. For standalone patches,
+configure extra roots in the private home. Scans can rewrite that
+configuration.
+
+For `scan --patch`, keep the CLI's temporary directory outside the checkout.
+The scan rejects a host temporary directory inside the checkout. If a
+validation command needs writable temporary storage, the CLI instructs
+the patch worker to create a unique workspace subdirectory, use it only
+for the command and clean it up afterward. This requires no extra grant.
+For example, the worker can run an authorized Go test on Unix with
+
+```sh
+(
+  scratch=$(mktemp -d "$PWD/.patch-XXXXXXXX") || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  TMPDIR="$scratch" go test ./...
+)
+```
+
+On Windows the worker can use a fresh PowerShell process for the check.
+
+```powershell
+$scratch = New-Item -ItemType Directory -Name ([guid]::NewGuid().ToString()) -ErrorAction Stop
+try {
+  $env:TEMP = $env:TMP = $scratch.FullName
+  go test ./...
+  exit $LASTEXITCODE
+} finally {
+  Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
+```
+
+Standard patches require the native Codex distribution bundled with Codex
+Security. A `CODEX_CLI_PATH` override must resolve to that executable,
+directly or through its npm launcher. The CLI runs the native executable
+for each finding and for subsequent verification. Unset the override if
+you use a custom wrapper or a separate Codex installation.
+
+On Windows, patches require a configured sandbox backend. Standalone
+patches with stored logins read the private credential home's settings.
+Scans rewrite that configuration, so `scan --patch` with a stored login
+can lose a backend set only in that home. With
+`--external-sandbox`, the container must protect the installation and
+configuration files and enforce write limits throughout the batch.
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,
@@ -4199,8 +4342,19 @@ or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
 Use a single push URL for `origin`. GitHub lookup and draft creation both
 use its host and repository. The GitHub API host, including any custom HTTPS
 port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
-host-qualified `GH_REPO`. To send a draft from a fork to an upstream
-repository, configure `origin` to fetch from the upstream and push to the fork
+host-qualified `GH_REPO`. If you set `GH_HOST`, it must match the push host
+and HTTPS port even if `GH_REPO` also specifies a host. Use `github.com` as
+the API host for GitHub's `ssh.github.com` SSH endpoint. Push hosts starting
+with `www.` are rejected because `gh` removes that prefix.
+
+For GitHub Enterprise Server, if `GH_ENTERPRISE_TOKEN` or
+`GITHUB_ENTERPRISE_TOKEN` is set, explicitly select the host with `GH_HOST`
+or `GH_REPO=HOST/OWNER/REPO`. This is required even when the fetch and push
+hosts match. This token check does not apply to `github.com` or `*.ghe.com`
+on the default HTTPS port.
+
+To send a draft from a fork to an upstream repository, configure `origin`
+to fetch from the upstream and push to the fork
 on the same host. Set `GH_REPO` to the upstream repository. An unrelated
 `GH_REPO` stops publication before a push. An open review for the same source
 branch at another commit also stops publication.
@@ -4259,7 +4413,10 @@ After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
 the same repository if a receipt was saved. It reuses the commit and rejects
 changed branches. New commits save a digest of the checkout and publication
 settings in the local branch configuration. Restore those settings before
-retrying. Older commits without a digest use the current settings.
+retrying. If a GitHub receipt was saved without `GH_HOST`, you can add
+`GH_HOST` with the original push host and HTTPS port to confirm the destination.
+Leave `GH_REPO` and all other publication settings unchanged. Older commits
+without a digest use the current settings.
 
 ### Patch Linear issues
 
@@ -4365,9 +4522,10 @@ the old per-command skills when it creates the combined skill.
 `mcp add` registers detected compatible clients. If it finds none in the
 selected scope, choose a client with `--agent NAME` (repeatable), or register
 every compatible client with `--all`. For example, `mcp add --scope project
---agent cursor` writes Cursor's project configuration. In user scope, Codex
-detection and registration use `CODEX_HOME` when set. Amp supports user
-registration only.
+--agent cursor` writes Cursor's project configuration. Resolved configuration
+paths must be valid UTF-8. Project links must resolve inside the project.
+In user scope, Codex detection and registration use `CODEX_HOME` when set.
+Amp supports user registration only.
 
 By default, `mcp add` stores absolute paths to the current runtime and CLI
 with the argument `--mcp`. Clients use that installation regardless of their

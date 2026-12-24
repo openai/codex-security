@@ -32,6 +32,7 @@ export type DeepScanWorkerMutation = Omit<
 > & {
   scanId: string;
   terminalFailure?: boolean;
+  coordinatorShutdown?: boolean;
   replaceableFailureKind?: DeepScanReplaceableFailureKind;
 };
 
