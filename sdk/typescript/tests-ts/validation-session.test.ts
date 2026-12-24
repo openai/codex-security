@@ -125,10 +125,8 @@ async function fixture(
         throw new Error("A hosted investigation must not launch Codex.");
       },
     });
-    if (input)
-      deps.recordsInput = Readable.from(
-        input instanceof Uint8Array ? [input] : [JSON.stringify(input)],
-      );
+    if (input instanceof Readable) deps.recordsInput = input;
+    else if (input) deps.recordsInput = Readable.from([JSON.stringify(input)]);
     const io = createCliTest(main);
     const code = await io.runCli(
       [
@@ -696,15 +694,20 @@ const hypothesis = [
 ];
 const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
 
-test("session JSON input accepts leading UTF-8 BOMs", async () => {
+test("session JSON input ignores only leading UTF-8 BOMs", async () => {
   await using dir = await scopedTemporaryDirectory("session-bom-");
   const { run, repo } = await fixture(dir.path);
   await run(["init", ...hypothesis, "--repo", repo]);
-  const plan = [{ step: "Trace decode", status: "in_progress" }];
+  const plan = [{ step: "Trace\uFEFFdecode", status: "in_progress" }];
+  const json = JSON.stringify({ plan });
   for (const bom of ["\uFEFF", "\uFEFF\uFEFF"]) {
-    const input = Buffer.from(bom + JSON.stringify({ plan }));
+    const bytes = Buffer.from(bom + json);
+    const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1)]);
     expect(await run(["update-plan"], input)).toEqual({ plan });
   }
+  await expect(
+    run(["update-plan"], Readable.from([json + "\uFEFF"])),
+  ).rejects.toThrow();
 });
 
 test("deprecated exploitability run shares state with validate session and warns on stderr", async () => {
