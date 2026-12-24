@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { SCAN_SEVERITIES, ScanSettingsSchema } from "./scan-settings.js";
 import { recoveredScanCost } from "./scan-cost-schema.js";
-import type { FindingSearchScope } from "./finding-store.js";
+import { workflowBinding } from "./finding-store.js";
 import type { CustomPublicationResult } from "./custom-publish.js";
 
 const ids = z.array(z.string());
@@ -157,20 +157,7 @@ export const recoveredUsage = z
   .catchall(z.json())
   .nullish();
 
-const scope: z.ZodType<FindingSearchScope> = z.union([
-  z.strictObject({ repositoryId: z.string().min(1) }),
-  z.strictObject({ allRepositories: z.literal(true) }),
-]);
-const workflowBinding = z.object({
-  repositoryPath: text,
-  scanRequestDigest: text,
-  scanId: text,
-  scanDir: text,
-  artifactDigest: text,
-  destination: text,
-  scope: scope.optional(),
-});
-export type WorkflowBinding = z.output<typeof workflowBinding>;
+export type { WorkflowBinding } from "./finding-store.js";
 export type WorkflowState = z.output<typeof workflowReceipt>;
 export const workflowReceipt = z
   .looseObject({

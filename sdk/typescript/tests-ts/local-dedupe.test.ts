@@ -190,21 +190,30 @@ test("the primary key and custom endpoint survive a copied Windows environment",
   });
 });
 
-test.each(["qwen3-embedding:0.6b", "text-embedding-3-private"])(
-  "rejects %s without an explicit endpoint before embedding",
-  (model) => {
+test.each([
+  ["qwen3-embedding:0.6b", "1024", undefined, "URL"],
+  ["text-embedding-3-private", "1024", undefined, "URL"],
+  ["third", "3", "", "URL"],
+  ["", "", "https://example.invalid", "MODEL"],
+  ["", "3", "https://example.invalid", "MODEL"],
+  ["first", "", "https://example.invalid", "DIMENSIONS"],
+  ["first", "0", "https://example.invalid", "DIMENSIONS"],
+] as const)(
+  "rejects model %p, dimensions %p and endpoint %p before embedding",
+  (model, dimensions, url, field) => {
     expect(
       () =>
         new LocalDeduplication(
           {
             CODEX_SECURITY_EMBEDDINGS_MODEL: model,
-            CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "1024",
+            CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: dimensions,
+            CODEX_SECURITY_EMBEDDINGS_URL: url,
             CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
           },
           { repositoryId: "synthetic" },
           ".",
         ),
-    ).toThrow("CODEX_SECURITY_EMBEDDINGS_URL");
+    ).toThrow("CODEX_SECURITY_EMBEDDINGS_" + field);
   },
 );
 
@@ -227,12 +236,7 @@ test("custom endpoints isolate review credentials and reuse text embeddings unti
       });
     },
   });
-  const run = (
-    model: string,
-    dimensions = "3",
-    key?: string,
-    url = String(server.url),
-  ) =>
+  const run = (model: string, key?: string) =>
     f.dedupe(
       { embedding: undefined },
       {
@@ -240,25 +244,17 @@ test("custom endpoints isolate review credentials and reuse text embeddings unti
           ...f.environment,
           OPENAI_API_KEY: "synthetic-review-key",
           CODEX_SECURITY_EMBEDDINGS_API_KEY: key,
-          CODEX_SECURITY_EMBEDDINGS_URL: url,
+          CODEX_SECURITY_EMBEDDINGS_URL: String(server.url),
           CODEX_SECURITY_EMBEDDINGS_MODEL: model,
-          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: dimensions,
+          CODEX_SECURITY_EMBEDDINGS_DIMENSIONS: "3",
         },
         reviewer: emptyNeighborhoodReviewer(),
       },
     );
-  await run("first", "3", "synthetic-embedding-key");
-  await run("first", "3", "rotated-embedding-key");
+  await run("first", "synthetic-embedding-key");
+  await run("first", "rotated-embedding-key");
   await run("text-embedding-3-small");
-  const error = "CODEX_SECURITY_EMBEDDINGS_MODEL";
-  await expect(run("third", "3", "", "")).rejects.toThrow(
-    "CODEX_SECURITY_EMBEDDINGS_URL",
-  );
-  await expect(run("", "")).rejects.toThrow(error);
-  await expect(run("")).rejects.toThrow(error);
-  await expect(run("first", "")).rejects.toThrow(error);
-  await expect(run("first", "0")).rejects.toThrow(error);
-  await expect(run("third", "3", "")).rejects.toThrow(
+  await expect(run("third", "")).rejects.toThrow(
     "CODEX_SECURITY_EMBEDDINGS_API_KEY",
   );
   expect(requests).toEqual(

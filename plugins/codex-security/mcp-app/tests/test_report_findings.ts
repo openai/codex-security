@@ -8,6 +8,7 @@ const {
   writeupReportPath,
   usesDeepPresentation,
 } = await importSource("src/report-findings.ts");
+const { leadEvidence } = await importSource("src/report-leads.ts");
 
 const base = {
   occurrenceId: "occurrence",
@@ -23,6 +24,48 @@ const base = {
   remediationTests: ["A", "A"],
   extensions: { reportId: "R", candidateId: "candidate" },
 };
+
+test("shared chains keep each finding's CVE labels without rendering the details again", () => {
+  const first = { report: "report.sarif", run: 0, result: 1, ruleId: "entry" };
+  const second = { ...first, result: 2, ruleId: "cve-2099-1234" };
+  let fixReads = 0;
+  const findings = [undefined, [], ["a|b", "c<d"]].map((cveIds, i) => ({
+    ...base,
+    ruleId: String(i),
+    provenance: {
+      lead: {
+        ...first,
+        chain: [second],
+        affectedControl: "shared",
+        cveIds,
+        get remediation() {
+          fixReads++;
+          return "Repair the shared control.";
+        },
+      },
+    },
+  }));
+  const overview = leadEvidence(findings);
+  assert.ok(overview.includes("**Fix**  Repair the shared control."));
+  assert.ok(
+    overview.includes(
+      "Linked CVEs  **CVE-2099-1234** ([#1](#finding-1), [#2](#finding-2), [#3](#finding-3))",
+    ),
+  );
+
+  fixReads = 0;
+  const labels = findings.map((finding, i) =>
+    findingSection(i + 1, finding).filter((line: string) =>
+      line.startsWith("| Linked CVEs |"),
+    ),
+  );
+  assert.deepEqual(labels, [
+    ["| Linked CVEs | CVE-2099-1234 · [How they link](#attack-chains) |"],
+    ["| Linked CVEs | None · [How they link](#attack-chains) |"],
+    ["| Linked CVEs | a\\|b → c\\<d · [How they link](#attack-chains) |"],
+  ]);
+  assert.equal(fixReads, 0);
+});
 
 test("inline, linked and grouped report findings match the report fixtures", () => {
   const provenance = {

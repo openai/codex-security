@@ -1,0 +1,15 @@
+{
+  "extends": "../../plugins/codex-security/mcp-app/tsconfig.json",
+  "files": ["scripts/check-sdk-helpers.mts"],
+  "include": [
+    "../../plugins/codex-security/mcp-app/*.ts",
+    "../../plugins/codex-security/mcp-app/src"
+  ],
+  "compilerOptions": {
+    "lib": ["ESNext"],
+    "paths": {
+      "#validation-runtime": ["./src/plugin-validation.ts"],
+      "#dependency-runtime": ["./src/native-dependency-review.ts"]
+    }
+  }
+}

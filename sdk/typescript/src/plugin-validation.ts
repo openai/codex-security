@@ -1,16 +1,16 @@
+import { z } from "zod";
 import { compareTimestamps } from "./timestamps.js";
 import { validationSummary } from "./validation-provider-report.js";
 import {
+  workbenchPoll,
   evidenceTime,
   verifiedAdmissions,
   type WorkbenchPoll,
 } from "./saved-continuum-assessment.js";
-import {
-  continuumObservations,
-  type ContinuumObservation,
-} from "./continuum-validation-evidence.js";
+import { continuumObservations } from "./continuum-validation-evidence.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
+  providerAssessment,
   supplementalValidationStatus,
   retryableAssessment,
   assessBatch,
@@ -26,18 +26,6 @@ export { continuumAssessmentVersion } from "./validation-assessment-store.js";
 export { savedValidationAssessments } from "./saved-validation-assessments.js";
 export { withPublicationLock } from "./publication-state.js";
 export type { ValidationProviderConfiguration };
-
-// While membership is uncertain, keep the disputed evidence in private retry
-// state. Previously saved full assessments also have these fields.
-type Dispute = {
-  record: ValidationItemRecord;
-  reconfirmAfter?: number;
-  siblingOnly?: boolean;
-};
-type PluginRetry = ValidationProviderAssessment &
-  ContinuumObservation & {
-    disputes?: Record<string, Dispute>;
-  };
 
 // Keep disputed evidence, but refresh issue metadata and the reason for deferral.
 function deferAssessment(
@@ -218,15 +206,64 @@ function reconcileRetry(
   if (Object.keys(disputes).length) update.disputes = disputes;
 }
 
+// While membership is uncertain, keep the disputed evidence in private retry
+// state. Previously saved full assessments also have these fields.
+const dispute = z.object({
+  record: providerAssessment.shape.record.unwrap(),
+  reconfirmAfter: z.number().optional(),
+  siblingOnly: workbenchPoll.shape.siblingOnly,
+});
+const retryEntries = z.array(
+  providerAssessment.extend({
+    occurrenceId: z.string().optional(),
+    issueChanged: z.boolean().optional(),
+    siblingOnly: workbenchPoll.shape.siblingOnly,
+    siblingArtifacts: workbenchPoll.shape.siblingArtifacts,
+    disputes: z.record(z.string(), dispute).optional(),
+  }),
+);
+const pollEntries = z.record(z.string(), workbenchPoll);
+
+type Dispute = z.input<typeof dispute>;
+type PluginRetry = z.input<typeof retryEntries>[number];
+
 export async function assessPluginFindings(
   configuration: ValidationProviderConfiguration,
   findings: Record<string, unknown>[],
   context: ValidationProviderContext,
   resolveProvider = validationProviderFromConfiguration,
-  previous: PluginRetry[] = [],
+  previous: unknown = [],
   legacyRecords: readonly unknown[] = [],
-  previousPolls: Record<string, WorkbenchPoll> = {},
+  previousPolls: unknown = {},
 ) {
+  // Validate in place to retain provider extensions and unmodified reports.
+  if (!retryEntries.validate(previous) || !pollEntries.validate(previousPolls))
+    throw new Error("Invalid saved validation retry data.");
+  if (
+    (previous.length > 0 && previous.length !== findings.length) ||
+    previous.some((entry, index) => {
+      const { occurrenceId, record, disputes } = entry;
+      const id = findings[index]?.["occurrenceId"];
+      return (
+        (occurrenceId !== undefined && occurrenceId !== id) ||
+        (record && record.itemId !== id) ||
+        // Legacy transport failures have no ID and will be polled again.
+        (!record &&
+          occurrenceId === undefined &&
+          !retryableAssessment(entry)) ||
+        Object.entries(disputes ?? {}).some(
+          ([issue, { record: disputed }]) =>
+            disputed.itemId !== id ||
+            disputed.issueArn !== issue ||
+            disputed.findingArn !== record?.findingArn ||
+            disputed.submittedAt !== record?.submittedAt,
+        )
+      );
+    })
+  )
+    throw new Error(
+      "Saved validation retries do not match the sealed findings.",
+    );
   const provider = resolveProvider(configuration);
   // Each assessment corresponds to the same position in the sealed findings.
   const pending = findings.filter(
@@ -237,7 +274,7 @@ export async function assessPluginFindings(
   let next = 0;
   const pins = verifiedAdmissions(legacyRecords, configuration);
   const polls = new Map(Object.entries(previousPolls));
-  const assessments = findings.map((finding, index) => {
+  const assessments = findings.map<PluginRetry>((finding, index) => {
     const saved = previous[index];
     if (saved && !retryableAssessment(saved)) return saved;
     const update: PluginRetry = { ...updates[next++]! };
@@ -314,6 +351,8 @@ export async function assessPluginFindings(
         }
       }
     }
+    if (!update.record && typeof finding["occurrenceId"] === "string")
+      update.occurrenceId = finding["occurrenceId"];
     return update;
   });
   const summary = validationSummary(assessments);

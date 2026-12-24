@@ -1,3 +1,7 @@
+import {
+  comparisonSchema,
+  type Comparison,
+} from "./workbench/comparison-schema.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { existsSync } from "node:fs";
 import { isArray, isRecord } from "./record.js";
@@ -222,9 +226,7 @@ export interface ScanComparisonProgress {
   pages?: number;
 }
 
-export interface ScanComparisonResult extends z.infer<
-  typeof comparisonSchema
-> {}
+export interface ScanComparisonResult extends Comparison {}
 
 /** @internal */
 interface ReadOnlyCodex {
@@ -294,28 +296,6 @@ interface CompletedScanMatchingOptions extends Pick<
   ): Promise<Record<string, unknown>>;
   matchFindings?: typeof matchScanFindings;
 }
-
-const reason = z
-  .string()
-  .min(1)
-  .refine((value) => value.trim().length > 0);
-const findingPairSchema = z.strictObject({
-  beforeOccurrenceId: z.string(),
-  afterOccurrenceId: z.string(),
-  reason,
-});
-const comparisonSchema = z.strictObject({
-  matches: z.array(
-    z.strictObject({
-      beforeOccurrenceIds: z.array(z.string()).min(1),
-      afterOccurrenceIds: z.array(z.string()).min(1),
-      confidence: z.literal("high"),
-      reason,
-    }),
-  ),
-  uncertain: z.array(findingPairSchema),
-  related: z.array(findingPairSchema).exactOptional(),
-});
 
 const evidenceRequestSchema = z.strictObject({
   kind: z.literal("evidence"),

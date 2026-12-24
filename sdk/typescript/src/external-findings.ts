@@ -10,6 +10,7 @@ import {
   requireJsonNumber,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
+import type { SnykIssuesFindings } from "./snyk-rest-findings.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
 
 /** A provider occurrence and its evidence, independent of a Codex assessment. */
@@ -210,12 +211,22 @@ function cloneScannerDiagnostic(source: Error): Error {
 }
 
 /** @internal Capture fresh input once, so preview, limits and storage use the same JSON. */
-export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
-  input: T,
+export function snapshotNormalizedFindings(
+  input: ExternalFindings,
+  checkEvidenceNumber?: (value: number) => void,
+  target?: ExternalImportTarget,
+  provider?: string,
+): ExternalFindings & Partial<SnykIssuesFindings>;
+/** @internal */
+export function snapshotNormalizedFindings(
+  input: Pick<ExternalFindings, "report">,
+): Pick<ExternalFindings, "report">;
+export function snapshotNormalizedFindings(
+  input: Partial<ExternalFindings>,
   checkEvidenceNumber = (value: number) => requireJsonNumber(value, "Evidence"),
   target: ExternalImportTarget = "local",
   provider?: string,
-): T {
+): Partial<ExternalFindings> {
   const fields = new Map<string, unknown>();
   const errors: { path: string[]; error: Error }[] = [];
   let root: unknown;
@@ -279,7 +290,7 @@ export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
   for (const [key, value] of fields) result[key] = value;
   for (const { path, error: source } of errors) {
     const key = path.pop()!;
-    let parent = result;
+    let parent: Record<string, unknown> = result;
     for (const field of path) parent = parent[field] as Record<string, unknown>;
     const error = cloneScannerDiagnostic(source);
     Object.defineProperties(
@@ -301,7 +312,7 @@ export function snapshotNormalizedFindings<T extends Partial<ExternalFindings>>(
       )
         result[key] = structuredClone(Reflect.get(input, key) as unknown);
   }
-  return result as T;
+  return result;
 }
 
 export function importSummary(input: ExternalFindings) {
@@ -315,7 +326,9 @@ export function importSummary(input: ExternalFindings) {
 }
 
 /** @internal Clone owned values without serializing the evidence again in every preview view. */
-export function cloneImportPreview<T extends ExternalFindings>(input: T): T {
+export function cloneImportPreview<T extends ExternalFindings>(
+  input: T,
+): Omit<T, "report"> & Pick<ExternalFindings, "report"> {
   if (input.report === undefined) return structuredClone(input);
   return {
     ...structuredClone({ ...input, report: undefined }),

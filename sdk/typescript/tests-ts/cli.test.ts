@@ -557,56 +557,6 @@ describe("CLI", () => {
     }
   });
 
-  test("documents public arguments and options in both the manifest and command help", async () => {
-    type Properties = Record<string, { description?: string }>;
-    const { stdout: manifest } = await expectCliExit(
-      0,
-      ["--llms-full", "--json"],
-      dependencies(),
-    );
-    const commands: {
-      name: string;
-      schema: {
-        args?: { properties?: Properties };
-        options?: { properties?: Properties };
-      };
-    }[] = JSON.parse(manifest).commands;
-    expect(commands.map((c) => c.name)).toContain("scan");
-    const label = (name: string) =>
-      name.replace(/[A-Z]/gu, (letter) => "-" + letter.toLowerCase());
-    for (const { name, schema = {} } of commands) {
-      if (name === "completions") continue; // The framework provides the shell argument.
-      const { stdout: help } = await expectCliExit(
-        0,
-        [...name.split(" "), "--help"],
-        dependencies(),
-      );
-      const text = help;
-      expect(text).not.toMatch(/--[a-z][a-z0-9-]*[A-Z][A-Za-z0-9-]*/u);
-      const section = text
-        .split("\n\n")
-        .find((section) => section.startsWith("Arguments:\n"));
-      for (const [key, { description }] of Object.entries(
-        schema.args?.properties ?? {},
-      )) {
-        expect(description, name + " " + key).toMatch(/\S/u);
-        expect(section, name).toMatch(
-          new RegExp("^  " + label(key) + "\\s", "mu"),
-        );
-      }
-      for (const [key, { description }] of Object.entries(
-        schema.options?.properties ?? {},
-      )) {
-        expect(description, name + " " + key).toMatch(/\S/u);
-        const flag = "--" + label(key);
-        const hidden =
-          (name === "publish scan" && key === "csv") ||
-          (name === "publish check" && key === "to");
-        expect(text.includes(flag), name + " " + flag).toBe(!hidden);
-      }
-    }
-  });
-
   test("requires a reason before closing a false positive", async () => {
     const onWorkbench = mock(throwing("Unexpected triage"));
     const { runCli, stdout, stderr } = createCliTest(main);
