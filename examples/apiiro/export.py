@@ -43,7 +43,9 @@ def apiiro_request(base_url, token, sleep=time.sleep):
         raise ValueError("The Apiiro API token must be a printable ASCII header value")
 
     def request(path):
-        for delay in (*RETRY_DELAYS, None):
+        for delay in (0, *RETRY_DELAYS):
+            if delay:
+                sleep(delay)
             # A fixed-origin HTTPSConnection does not follow redirects or forward the token.
             connection = http.client.HTTPSConnection(host, port, timeout=60)
             try:
@@ -57,9 +59,9 @@ def apiiro_request(base_url, token, sleep=time.sleep):
                 error, retry = exc, True
             finally:
                 connection.close()
-            if not retry or delay is None:
-                raise error
-            sleep(delay)
+            if not retry:
+                break
+        raise error
 
     return request
 
