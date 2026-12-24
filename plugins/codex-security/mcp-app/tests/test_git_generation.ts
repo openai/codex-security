@@ -554,9 +554,7 @@ test(
     const bin = join(prefix, "node_modules/.bin");
     mkdirSync(bin, { recursive: true });
     const script = join(bin, "git");
-    writeFileSync(script, '#!/bin/sh\nexec /usr/bin/git "$@"\n', {
-      mode: 0o755,
-    });
+    writeFileSync(script, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     process.env.CODEX_SECURITY_GIT = script;
     assert.throws(() => app.setupTools(repo), refused);
     process.env.CODEX_SECURITY_GIT = brewGit;

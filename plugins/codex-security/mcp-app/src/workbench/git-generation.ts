@@ -77,14 +77,12 @@ export function launchBoundary(cwd = process.cwd()) {
 // one checkout. Exempt only that Git, never a project-local PATH wrapper.
 function homebrewGitLaunch(cwd: string) {
   const git = process.env.CODEX_SECURITY_GIT;
-  const plugin = loadedPluginRoot();
-  if (!git || !plugin || cwd !== plugin) return false;
+  if (!git || cwd !== loadedPluginRoot) return false;
   const prefix = /^(.+)\/Cellar\/node(?:@\d+)?\/[^/]+\/bin\/node$/u.exec(
     process.execPath,
   )?.[1];
-  if (!prefix || !isWithin(join(prefix, "lib/node_modules"), plugin))
-    return false;
-  const binary = protectedHostPathResolver(cwd, [plugin])(git);
+  if (!prefix || !isWithin(join(prefix, "lib/node_modules"), cwd)) return false;
+  const binary = protectedHostPathResolver(cwd, [cwd])(git);
   return (
     binary !== null &&
     (git === join(prefix, "bin/git") || git === binary) &&
