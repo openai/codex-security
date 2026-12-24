@@ -4031,7 +4031,15 @@ CLI stops if the thread has a different active permission profile,
 because the patch policy cannot preserve that profile's restrictions.
 
 Before each turn, the CLI checks the writable directories and passes the
-same policy to sandbox preflight and the patch worker. Use separate
+same policy to sandbox preflight and the patch worker. The first finding
+sets the maximum write access for the batch. Later findings can use fewer
+roots. If a later turn would gain a new root or enable shared `/tmp`
+writes, the CLI stops before that turn. Review your settings and start a
+new batch if you need more access.
+
+Keep the launching and credential homes and operator configuration files
+outside all writable roots, including shared `/tmp` when enabled. This
+also applies to links and their targets. Use separate
 directories with direct paths. The CLI rejects symlink redirects and
 nested workspace grants. Keep paths stable and check mount aliases
 separately. When enabled, Unix `/tmp` retains Codex's shared-directory
@@ -4092,7 +4100,8 @@ On Windows, patches require a configured sandbox backend. Standalone
 patches with stored logins read the private credential home's settings.
 Scans rewrite that configuration, so `scan --patch` with a stored login
 can lose a backend set only in that home. With
-`--external-sandbox`, the container must also protect the installation.
+`--external-sandbox`, the container must protect the installation and
+configuration files and enforce write limits throughout the batch.
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,

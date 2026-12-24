@@ -1393,13 +1393,18 @@ function outputInspectionError(
 export async function validateDirectoryLinks(
   requested: string,
   validateLocation: (path: string) => void,
+  { protectFile = false } = {},
 ): Promise<void> {
-  const directories = [dirname(requested)];
+  const directories = [protectFile ? requested : dirname(requested)];
   const visited = new Set<string>();
   while (directories.length > 0) {
     let directory = directories.pop()!;
     while (dirname(directory) !== directory && !visited.has(directory)) {
       visited.add(directory);
+      // Replacing a directory before ".." with a link can redirect a file
+      // even when both the original link and its final target are protected.
+      if (protectFile && basename(directory) === "..")
+        validateLocation(await realToolPath(dirname(directory)));
       if ((await lstat(directory).catch(nullIfMissingFile))?.isSymbolicLink()) {
         const parent = await realpath(
           await resolveParentTraversal(dirname(directory)),

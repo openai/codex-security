@@ -460,6 +460,7 @@ import {
   requireOutputOutsideRepositories,
   requireWorkbenchCli,
   canonicalConfigPath,
+  validateDirectoryLinks,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
@@ -2118,6 +2119,7 @@ export async function hasStoredChatGPTSignIn(
 
 interface SkillInvocation {
   patch?: Awaited<ReturnType<typeof pinPatchCommand>>;
+  patchGrants?: { roots: ReadonlySet<string>; slashTmp: boolean };
 }
 
 function standardPatchDirectory(output?: SkillCommandOutput) {
@@ -2495,12 +2497,55 @@ async function pinPatchCommand(command: CodexCommand, checkout: string) {
   return { command: executable, launcher, distribution };
 }
 
-// Keep the CLI, plugin, runtime and both npm entrypoints out of the checkout
-// and all additional directories in which the worker may write.
+// Config is reloaded between findings. Check even empty file layers: a
+// worker could otherwise create an operator config for the next launch.
+async function checkPatchConfigPaths(
+  roots: string[],
+  homes: ReadonlySet<string>,
+  layers: unknown,
+  origins: unknown,
+) {
+  if (!Array.isArray(layers))
+    throw new ConfigurationError(
+      "Codex did not provide the configuration layers required for Standard patching.",
+    );
+  const files = new Set<string>();
+  for (const home of homes) {
+    files.add(join(home, "config.toml"));
+    files.add(join(home, ".env"));
+  }
+  for (const layer of [...layers, ...Object.values(asRecord(origins) ?? {})]) {
+    const name = asRecord(asRecord(layer)?.["name"]);
+    if (name?.["type"] !== "project" && typeof name?.["file"] === "string")
+      files.add(name["file"]);
+  }
+  // An intermediate link can use either spelling of a Data volume path.
+  const writable = [...roots];
+  if (process.platform === "darwin")
+    for (const root of roots) {
+      const paths = await patchToolPaths(root).catch(nullIfMissingFile);
+      if (paths?.[1]) writable.push(paths[1]);
+    }
+  function check(path: string) {
+    if (writable.some((root) => isWithin(root, path)))
+      throw new ConfigurationError(
+        "The patch worker could modify Codex configuration. Keep Codex homes and operator configuration files outside all patch write grants, including writable temporary directories.",
+      );
+  }
+  for (const file of files) {
+    check(file);
+    check(await patchRootPath(file));
+    // A link can itself be replaced even when its target is protected.
+    await validateDirectoryLinks(file, check, { protectFile: true });
+  }
+}
+
 async function patchInstallCheck(
   command: NonNullable<SkillInvocation["patch"]>,
   directory: string,
   checkout: string,
+  invocation: SkillInvocation,
+  homes: ReadonlySet<string>,
 ) {
   const paths = [
     dirname(dirname(fileURLToPath(import.meta.url))),
@@ -2512,7 +2557,12 @@ async function patchInstallCheck(
   ];
   const installed = (await Promise.all(paths.map(patchToolPaths))).flat();
   checkPatchRoot(checkout, installed);
-  return async (policy: JsonObject, config: JsonObject) => {
+  return async (
+    policy: JsonObject,
+    config: JsonObject,
+    layers: unknown,
+    origins: unknown,
+  ) => {
     if (policy["type"] !== "workspaceWrite")
       throw new SandboxUnavailableError(
         "Standard patching requires a workspace-write sandbox. Check the Codex sandbox settings and retry.",
@@ -2588,6 +2638,21 @@ async function patchInstallCheck(
       }
     for (const root of writableRoots) checkPatchRoot(root, installed);
     if (slashTmp && useSlashTmp) checkPatchRoot(slashTmp, installed);
+    const effective = [directory, ...writableRoots];
+    const keys = effective.map(grantKey);
+    const first = invocation.patchGrants;
+    if (
+      first &&
+      (keys.some((key) => !first.roots.has(key)) ||
+        (useSlashTmp && !first.slashTmp))
+    )
+      throw new ConfigurationError(
+        "Codex requested additional patch write grants after the first finding. Review sandbox_workspace_write and start a new patch batch.",
+      );
+    if (slashTmp && useSlashTmp) effective.push(slashTmp);
+    await checkPatchConfigPaths(effective, homes, layers, origins);
+    // Keep the original ceiling, but send only this turn's checked grants.
+    invocation.patchGrants ??= { roots: new Set(keys), slashTmp: useSlashTmp };
     // Keep /tmp implicit. Promoting environment paths to workspace roots
     // changes Codex's metadata protections and can violate managed policies.
     return {
@@ -2619,7 +2684,9 @@ async function runCodexSkillProcess(
       Awaited<ReturnType<typeof patchInstallCheck>> | undefined;
     let patchWorktrees: string[] | undefined;
     const patchDirectory = standardPatchDirectory(output);
+    const patchHomes = new Set<string>();
     if (patchDirectory !== undefined) {
+      patchHomes.add(configuredCodexHome(processEnvironment));
       const directory = await patchRootPath(patchDirectory);
       patchWorktrees = await enclosingGitWorktreeRoots(
         directory,
@@ -2634,6 +2701,8 @@ async function runCodexSkillProcess(
         invocation.patch,
         directory,
         checkout,
+        invocation,
+        patchHomes,
       );
       command = invocation.patch;
     }
@@ -2986,6 +3055,7 @@ async function runCodexSkillProcess(
         selected = { ...selected, ...adapter.environment };
       }
       processEnvironment = selected;
+      if (checkPatchInstall) patchHomes.add(configuredCodexHome(selected));
     }
     const configuredHome =
       process.platform === "win32"
@@ -14134,10 +14204,7 @@ export async function readSkillCommandOutput(
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
-    readonly checkPatchInstall?: (
-      policy: JsonObject,
-      config: JsonObject,
-    ) => Promise<JsonObject>;
+    readonly checkPatchInstall?: Awaited<ReturnType<typeof patchInstallCheck>>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
@@ -14163,6 +14230,7 @@ export async function readSkillCommandOutput(
   let accountDiagnostic: string | undefined;
   let config: JsonObject = {};
   let layers: unknown;
+  let origins: unknown;
   let model: string | undefined;
   let provider: string | undefined;
   let daybreakRequestId = 0;
@@ -14335,10 +14403,11 @@ export async function readSkillCommandOutput(
       const hasConfig = isConfigTable(settings);
       config = hasConfig ? settings : {};
       layers = result?.["layers"];
+      origins = result?.["origins"];
       if (
         appServer.checkPatchInstall &&
         !externalSandbox &&
-        !trustedPatchGrants(config, result?.["origins"])
+        !trustedPatchGrants(config, origins)
       ) {
         const message =
           "Standard patching requires operator-configured write grants. Remove repository sandbox_workspace_write grants and configure any required directories in your Codex user settings.";
@@ -14346,7 +14415,7 @@ export async function readSkillCommandOutput(
         return fail(message);
       }
       if (checkCatalog) {
-        if (!hasConfig || !trustedSkillCatalog(config, result?.["origins"]))
+        if (!hasConfig || !trustedSkillCatalog(config, origins))
           return fail(
             `Codex could not verify a trusted ${patch || appServer.patchSchema ? "patch" : "model"} catalog route. Remove repository endpoint overrides and retry.`,
           );
@@ -14486,7 +14555,9 @@ export async function readSkillCommandOutput(
               ? {}
               : { cwd: appServer.directory }),
             includeLayers:
-              Boolean(coordinator) || appServer.sandbox === "read-only",
+              Boolean(coordinator) ||
+              appServer.sandbox === "read-only" ||
+              Boolean(appServer.checkPatchInstall && !externalSandbox),
           });
         } else if (
           value["id"] === 4 ||
@@ -14556,6 +14627,8 @@ export async function readSkillCommandOutput(
                 turnSandbox = await appServer.checkPatchInstall(
                   sandboxPolicy,
                   config,
+                  layers,
+                  origins,
                 );
               } catch (error) {
                 sandboxUnavailable = error instanceof SandboxUnavailableError;

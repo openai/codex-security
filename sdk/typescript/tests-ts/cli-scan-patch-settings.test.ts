@@ -127,7 +127,7 @@ async function patchSettings(
           { command: process.execPath },
           env,
           undefined,
-          proxyInvocation,
+          proxyInvocation(),
         );
         if (status === 0) {
           if (options.standalone) output!.stdout.write("Patch complete.");

@@ -29,6 +29,7 @@ import {
 import {
   dependencies,
   completePatch,
+  capture,
   savedScan,
   resultWithFindings,
 } from "./cli-fixtures.js";
@@ -159,33 +160,53 @@ async function sandboxPatch(
   inherited?: NodeJS.ProcessEnv,
 ) {
   await using fixture = await repositoryFixture();
+  const outcome = await runSandboxPatch(fixture, flags, () => ({
+    ...inherited,
+    SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
+    SYNTHETIC_PATCH_POLICY: JSON.stringify(policy),
+    SYNTHETIC_CONFIG_RESPONSE: JSON.stringify(configuration),
+  }));
+  const { events } = await readOperationTelemetry(fixture.path("../state"));
+  expect(events.map((event) => event.mode)).toEqual(["standard", "standard"]);
+  return outcome;
+}
+
+async function runSandboxPatch(
+  fixture: Awaited<ReturnType<typeof repositoryFixture>>,
+  flags: string[],
+  settings: (index: number) => NodeJS.ProcessEnv,
+) {
   const log = fixture.path("../requests.jsonl");
   const batch = flags.includes("--scan");
+  const invocation = proxyInvocation();
+  let index = 0;
   const outcome = await fixture.patch(batch ? flags : ["issue", ...flags], {
     ...(batch ? patchBatch(fixture.directory) : {}),
-    onCodex: (args, output, environment) =>
-      runCodexSkillCommand(
+    onCodex: (args, output, environment) => {
+      const file = index ? "second.ts" : "app.ts";
+      const reply = capture();
+      if (batch)
+        completePatch({ ...output!, stdout: reply.stream }, { files: [file] });
+      return runCodexSkillCommand(
         [proxy, ...args],
         output,
         { command: process.execPath },
         {
           ...environment,
-          ...inherited,
           SYNTHETIC_PROVIDER_LOG: log,
-          SYNTHETIC_PATCH_FILE: fixture.path("app.ts"),
-          SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
-          SYNTHETIC_PATCH_POLICY: JSON.stringify(policy),
-          SYNTHETIC_CONFIG_RESPONSE: JSON.stringify(configuration),
+          SYNTHETIC_PATCH_FILE: fixture.path(file),
+          SYNTHETIC_PATCH_RESULT: batch ? reply.text() : undefined,
+          ...settings(index++),
         },
         undefined,
-        proxyInvocation,
-      ),
+        invocation,
+      );
+    },
   });
   const requests = await readJsonLines(log);
-  const { events } = await readOperationTelemetry(fixture.path("../state"));
-  expect(events.map((event) => event.mode)).toEqual(["standard", "standard"]);
   return {
     ...outcome,
+    requests,
     directory: fixture.directory,
     threads: requests.filter((request) => request.method === "thread/start")
       .length,
@@ -479,6 +500,129 @@ describe("patch outcomes", () => {
     },
   );
 
+  const unix = process.platform !== "win32";
+  test.each([
+    "expand",
+    "narrow",
+    "restore in thread",
+    ...(unix ? ["enable /tmp"] : []),
+  ])("checks patch grants across both findings (%s)", async (change) => {
+    const sharedTmp = change === "enable /tmp";
+    await using fixture = await repositoryFixture();
+    const a = fixture.path("../a");
+    const b = fixture.path("../b");
+    await mkdir(a);
+    await mkdir(b);
+    const first = sharedTmp || change === "expand" ? [a] : [a, b];
+    const second = change === "expand" ? [a, b] : [a];
+    const outcome = await runSandboxPatch(
+      fixture,
+      ["--scan", "scan-1"],
+      (index) => {
+        const approved = index ? second : first;
+        const excludeSlashTmp = !sharedTmp || index === 0;
+        const configuration = workspaceGrants(approved);
+        Object.assign(configuration.config.sandbox_workspace_write, {
+          exclude_slash_tmp: excludeSlashTmp,
+        });
+        configuration.origins["sandbox_workspace_write.exclude_slash_tmp"] =
+          userOrigin;
+        return {
+          SYNTHETIC_CONFIG_RESPONSE: JSON.stringify(configuration),
+          SYNTHETIC_PATCH_POLICY: JSON.stringify({
+            type: "workspaceWrite",
+            excludeSlashTmp,
+            writableRoots: change === "restore in thread" ? first : approved,
+          }),
+        };
+      },
+    );
+    // A checkout under /tmp suppresses the implicit grant in both turns.
+    const allowed =
+      change === "narrow" ||
+      (sharedTmp &&
+        fixture.directory.startsWith((await realpath("/tmp")) + sep));
+    expect(outcome.status, outcome.stderr).toBe(allowed ? 0 : 2);
+    for (const method of ["command/exec", "turn/start"]) {
+      const grants = outcome.requests
+        .filter((request) => request.method === method)
+        .map((request) => {
+          expect(request.params.sandboxPolicy.excludeSlashTmp).toBe(true);
+          return request.params.sandboxPolicy.writableRoots;
+        });
+      expect(grants).toEqual(allowed ? [first, second] : [first]);
+    }
+    expect(outcome.source).toBe("fixed\n");
+  });
+
+  test.each([
+    "checkout",
+    "extra",
+    ...(unix ? ["linked config", "link traversal", "/tmp"] : []),
+  ])("checks operator configuration before patching (%s)", async (source) => {
+    await using fixture = await repositoryFixture();
+    const extra = fixture.path("../extra");
+    await mkdir(extra);
+    const config = workspaceGrants([extra]);
+    const layers: unknown[] = [];
+    if (source === "linked config" || source === "link traversal") {
+      const home = fixture.path("../home");
+      await mkdir(home);
+      const file = join(home, "operator.toml");
+      await writeFile(file, "");
+      // Both endpoints are protected, but the worker can replace the hop.
+      const data = "/System/Volumes/Data" + extra;
+      const hop = join(
+        process.platform === "darwin" && (await sameFile(data, extra))
+          ? data
+          : extra,
+        "hop",
+      );
+      if (source === "linked config") await symlink(file, hop);
+      else await mkdir(hop);
+      await symlink(
+        source === "linked config" ? hop : hop + "/../../home/operator.toml",
+        join(home, "config.toml"),
+      );
+    } else {
+      const root =
+        source === "checkout"
+          ? fixture.directory
+          : source === "extra"
+            ? extra
+            : await realpath("/tmp");
+      const layer = {
+        name: { type: "system", file: join(root, "operator.toml") },
+        version: "fixture",
+      };
+      if (source === "extra")
+        config.origins["sandbox_workspace_write.writable_roots.0"] = layer;
+      else layers.push(layer);
+    }
+    const outcome = await runSandboxPatch(fixture, [], () => ({
+      SYNTHETIC_CONFIG_RESPONSE: JSON.stringify({ ...config, layers }),
+      SYNTHETIC_PATCH_POLICY: JSON.stringify({
+        type: "workspaceWrite",
+        excludeSlashTmp: source !== "/tmp",
+        writableRoots: [extra],
+      }),
+    }));
+    if (
+      source === "/tmp" &&
+      fixture.directory.startsWith((await realpath("/tmp")) + sep)
+    ) {
+      expect(outcome.status, outcome.stderr).toBe(0);
+      expect(outcome.request("turn/start").sandboxPolicy.excludeSlashTmp).toBe(
+        true,
+      );
+      return;
+    }
+    expect(outcome.status, outcome.stderr).toBe(2);
+    expect(outcome.request("command/exec")).toBeUndefined();
+    expect(outcome.request("turn/start")).toBeUndefined();
+    expect(outcome.source).toBe("original\n");
+  });
+
   test("compares only Windows drives and UNC servers case-insensitively", () => {
     expect(windowsPathKey("D:\\Scratch")).toBe(windowsPathKey("d:/Scratch"));
     const share = windowsPathKey("\\\\SERVER\\Share\\Scratch");
@@ -713,7 +857,7 @@ describe("patch outcomes", () => {
               ),
             },
             undefined,
-            proxyInvocation,
+            proxyInvocation(),
           );
         },
       });

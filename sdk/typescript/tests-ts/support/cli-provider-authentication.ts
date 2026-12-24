@@ -96,7 +96,7 @@ export async function runProviderSkill(
           { command: process.execPath },
           environment,
           input,
-          proxyInvocation,
+          proxyInvocation(),
         );
         expect(output?.codexOverrides).toEqual(originalOverrides);
         return result;

@@ -1790,13 +1790,13 @@ process.stdout.write(JSON.stringify({
       },
       { command: process.execPath },
       {
-        CODEX_HOME: directory,
+        CODEX_HOME: await skillState.temporaryDirectory(),
         CODEX_SECURITY_STATE_DIR: await skillState.temporaryDirectory(),
         SYNTHETIC_PROVIDER_LOG: path,
         SYNTHETIC_TURN_EVENTS: JSON.stringify(events),
       },
       undefined,
-      proxyInvocation,
+      proxyInvocation(),
     );
     return {
       status,

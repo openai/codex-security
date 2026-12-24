@@ -380,6 +380,10 @@ test.each(["omitted", "explicit"] as const)(
     const { root, environment, ambientHome, sharedHome, repository, run } =
       await storedApiKey(temp.path);
     await writeCodexConfig(join(ambientHome, "config.toml"), {});
+    const patchOnly = join(root, "patch-only");
+    const sharedRoot = join(root, "shared-root");
+    await mkdir(patchOnly);
+    await mkdir(sharedRoot);
     const scanConfig = join(root, "scan.toml");
     const workerConfigPath = join(root, "workers.toml");
     const workerRuntime: JsonObject =
@@ -452,7 +456,16 @@ test.each(["omitted", "explicit"] as const)(
       resumeThreadId?: string,
     ) => {
       child.stdin.write(JSON.stringify({ kind, resumeThreadId }) + "\n");
-      return await response();
+      const result = await response();
+      expect(result.permissions).toMatchObject({
+        extends: ":read-only",
+        filesystem: { ":root": "read" },
+      });
+      expect(Object.keys(result.permissions.filesystem)).not.toContain(
+        patchOnly,
+      );
+      expect(result.writableRoots).not.toContain(patchOnly);
+      return result;
     };
     try {
       const { baseUrl } = await response();
@@ -462,6 +475,8 @@ test.each(["omitted", "explicit"] as const)(
         worker_runtime: workerRuntime,
       });
       const workerConfig = {
+        // A legacy grant may coexist with the selected read-only profile.
+        sandbox_workspace_write: { writable_roots: [sharedRoot] },
         model_catalog_json: modelCatalog,
         openai_base_url: baseUrl,
         mcp_servers: {
@@ -481,8 +496,6 @@ test.each(["omitted", "explicit"] as const)(
       const { threadId, resumed, ...baseline } = await worker("discovery");
       expect(threadId).toBeString();
       expect(resumed).toBe(false);
-      expect(baseline.filesystem).toMatchObject({ ":root": "read" });
-      expect(baseline.writableRoots).toEqual([]);
       expect(baseline.requestPath).toBe(
         settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
       );
@@ -511,7 +524,11 @@ test.each(["omitted", "explicit"] as const)(
         otel: { environment: "synthetic-patch", exporter: "none" },
         responses_api_metadata: { "synthetic.tag": "patch" },
       });
-      expect(await run()).toMatchObject({
+      const patch = await run({
+        "sandbox_workspace_write.writable_roots": [patchOnly],
+      });
+      expect(patch.sandbox_workspace_write.writable_roots).toContain(patchOnly);
+      expect(patch).toMatchObject({
         daybreak: true,
         features,
       });

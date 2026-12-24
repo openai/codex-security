@@ -7,13 +7,13 @@ import { resolveCodexCommand } from "../../src/runtime.js";
 
 // App-server protocol tests inject a trusted fixture command. Production
 // runners start without a pinned command and must validate the installation.
-export const proxyInvocation = {
+export const proxyInvocation = () => ({
   patch: {
     command: process.execPath,
     launcher: process.execPath,
     distribution: dirname(process.execPath),
   },
-};
+});
 
 export const modelCatalog = fileURLToPath(
   new URL("../fixtures/native-skill-model-catalog.json", import.meta.url),
@@ -98,7 +98,7 @@ export async function runNativeSkill(
     { command: process.execPath },
     environment,
     undefined,
-    proxyInvocation,
+    proxyInvocation(),
   );
   if (status !== 0) throw Error(stderr.text());
   return JSON.parse(stdout.text());
