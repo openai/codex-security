@@ -431,10 +431,10 @@ function scriptPathDirectory(
   return view;
 }
 
-// A direct file grant can have hard links outside its directory. On
-// macOS realpath can also preserve both sides of a firmlink. For missing
-// names there, reserve unresolved children of the last existing ancestor
-// without assuming how the volume compares case.
+// A direct file grant can have hard links outside its directory. Firmlinks
+// and bind mounts can also give the same directory multiple real paths.
+// For missing grants, reserve unresolved children of the nearest existing
+// ancestor without assuming how the filesystem compares names.
 function patchGrantAliases(roots: readonly string[]) {
   const identities = new Map<string, string | null>();
   // An external tool may also have a name *inside* a directory grant.
@@ -461,10 +461,7 @@ function patchGrantAliases(roots: readonly string[]) {
     if (parent) parents.add(parent);
     for (const path of ancestors(root)) {
       const id = identity(path);
-      if (!id) {
-        if (process.platform !== "darwin") break;
-        continue;
-      }
+      if (!id) continue;
       (path === root ? existing : missingUnder).add(id);
       break;
     }
