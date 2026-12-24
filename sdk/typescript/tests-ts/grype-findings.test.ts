@@ -163,7 +163,11 @@ test("grouped matches keep their original row positions and exclude suppressed r
   await reject("Exclusion reason", {
     excluded: [{ position: 4, reason: " ", source_finding_id: null }],
   });
-  const data = preview.findings[0]!.evidence.source_data!;
+  const { evidence } = preview.findings[0]!;
+  evidence.severity = "low";
+  await reject("evidence must match");
+  evidence.severity = "high";
+  const data = evidence.source_data!;
   data["additional_matches"] = [first, example.matches[1]];
   await reject("same finding");
   delete data["format"];
@@ -176,6 +180,9 @@ test("a native preview cannot reassign a single match to another finding", async
   const preview = normalizeGrypeFindings(report(first));
   const data = preview.findings[0]!.evidence.source_data!;
   const prepare = () => fixture.prepareNormalized(preview);
+  const { evidence } = preview.findings[0]!;
+  evidence.packages![0]!.installed_version = "9.0.0";
+  await expect(prepare()).rejects.toThrow("evidence must match");
   data["additional_matches"] = null;
   await expect(prepare()).rejects.toThrow("Grype additional matches");
   delete data["additional_matches"];
@@ -520,6 +527,18 @@ test("Python metadata can change distribution spelling and drop files across ver
     "Flask_Cors",
     "flask-cors",
   ]);
+});
+
+test("a Go module with an optional package URL keeps one package in the preview", () => {
+  const pkg = { type: "go-module", name: "example.org/sdk", version: "1.0.0" };
+  const { findings } = normalizeGrypeFindings(
+    report(
+      match(pkg),
+      match({ ...pkg, purl: "pkg:golang/example.org/sdk@1.0.0" }),
+    ),
+  );
+  expect(findings).toHaveLength(1);
+  expect(findings[0]!.evidence.packages).toHaveLength(1);
 });
 
 test("native Python and NuGet IDs survive adding a package URL", () => {

@@ -31,7 +31,8 @@ Python `.dist-info` or `.egg-info` directories. Other filename conventions
 can create a separate finding on upgrade. The most severe match supplies
 the summary. The originals are in `source_data.match`
 and `source_data.additional_matches`. When replaying a native preview through
-the SDK, keep its `report` so the importer can verify occurrence IDs.
+the SDK, keep its `report`. The importer verifies each occurrence ID and
+rebuilds the grouped evidence from the retained matches.
 
 Directory locations list files under the scan root for every version, including
 outer archives. A single recognized manifest or lockfile supplies `manifest_path`.

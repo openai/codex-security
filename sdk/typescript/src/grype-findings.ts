@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { CodexSecurityError } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
@@ -151,10 +152,8 @@ function parseMatch(value: unknown, source: Source) {
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
 
   const artifact = record(match["artifact"], "Grype artifact");
-  const { pkg, registry, members, locations, arch } = parseArtifact(
-    artifact,
-    source,
-  );
+  const { pkg, members, locations, arch } = parseArtifact(artifact, source);
+  const registry = pkg.ecosystem;
   const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
   let name = pkg.name;
   if (registry === "pypi") name = pythonName(name);
@@ -280,10 +279,9 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   }
   const manifests = [...paths].filter(manifestPath);
   return {
-    registry,
     pkg: {
       name: coordinate?.name ?? maven ?? artifactName,
-      ecosystem,
+      ecosystem: registry,
       installed_version: version,
       manifest_path: manifests.length === 1 ? manifests[0]! : null,
     },
@@ -439,14 +437,19 @@ export function groupedGrypeMatches(input: ExternalFindings) {
       throw new CodexSecurityError("Missing retained Grype evidence.");
     const { match, additional_matches } = data;
     const extra = optionalArray(additional_matches, "Grype additional matches");
-    for (const native of [match, ...extra]) {
+    const rows = [match, ...extra].map((native) => {
       const row = parseMatch(native, source);
       if (row.id !== source_finding_id)
         throw new CodexSecurityError(
           "Retained Grype matches must identify the same finding.",
         );
       validateExternalEvidence(row.evidence, "local");
-    }
+      return row.evidence;
+    });
+    if (!isDeepStrictEqual(evidence, combine(rows)))
+      throw new CodexSecurityError(
+        "Grype evidence must match the retained native records.",
+      );
     count += extra.length;
   }
   return count;
