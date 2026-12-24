@@ -51,7 +51,6 @@ export async function collectScanUsage(
   const { warnings } = scan;
   // Only registered roots belong in history. Live requests can add other IDs.
   const links = request.sessionLinks;
-  const spawnParents = links && new Map<string, string>();
   if (links)
     for (const id of threads([...scan.owners, ...scan.workers]))
       links.set(id, null);
@@ -81,7 +80,6 @@ export async function collectScanUsage(
         scan,
         started,
         ended,
-        spawnParents,
       ));
     } catch {
       warnings.add("codex_state_unavailable");
@@ -107,7 +105,7 @@ export async function collectScanUsage(
       updated = at;
   }
   for (const [id, session] of sessions) {
-    const parent = session.parentThreadId;
+    const parent = session.root ? undefined : session.parentThreadId;
     if (parent !== undefined && excluded.has(parent)) {
       excluded.add(id);
       continue;
@@ -172,7 +170,8 @@ export async function collectScanUsage(
       for (const id of children.get(parent) ?? [])
         if (
           id !== parent &&
-          (links.has(id) || (!shared && spawnParents?.get(id) === parent))
+          (links.has(id) ||
+            (!shared && sessions.get(id)?.parentThreadId === parent))
         )
           links.set(id, parent);
     }

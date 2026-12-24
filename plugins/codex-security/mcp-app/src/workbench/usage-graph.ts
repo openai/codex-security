@@ -21,6 +21,7 @@ export type UsageScan = ReturnType<typeof usageScan>;
 
 export interface Session {
   parentThreadId?: string;
+  root?: true;
   path: string;
 }
 
@@ -225,7 +226,6 @@ export async function discoverRollouts(
   scan: UsageScan,
   started: bigint,
   ended: bigint,
-  spawnParents?: Map<string, string>,
 ) {
   const { directories, roots, warnings } = scan;
   const db = openSqliteDatabase(path, { readOnly: true });
@@ -308,7 +308,8 @@ export async function discoverRollouts(
       }
       if (cwd !== undefined)
         for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
-      sessions.set(id, { path });
+      // Usage roots remain independently measurable even with a spawn edge.
+      sessions.set(id, { ...sessions.get(id), path, root: true });
       for (const row of iterateRows(children, [id])) {
         const parent = read(row.parentId);
         const child = read(row.childId);
@@ -316,12 +317,10 @@ export async function discoverRollouts(
           warnings.add("thread_lineage_incomplete");
           continue;
         }
-        // Directory matches are independently measurable. Keep the indexed
-        // edge for history even if the child also qualifies as a usage root.
-        if (!row.cycle && spawnParents && !spawnParents.has(child))
-          spawnParents.set(child, parent);
+        const known = sessions.get(child);
         if (row.cycle) unavailable(child, "thread_lineage_cycle");
-        else if (!sessions.has(child)) {
+        else if (known) known.parentThreadId ??= parent;
+        else {
           const path = rolloutPath(read(row.path));
           if (!path) unavailable(child, "rollout_unavailable");
           else sessions.set(child, { parentThreadId: parent, path });
