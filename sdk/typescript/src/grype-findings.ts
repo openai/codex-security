@@ -23,8 +23,23 @@ import { pythonName, pythonNameSeparator } from "./validation/package.js";
 
 export const grypeReportFormat = "grype-scan/v1";
 
-const isPython = (type: string | null) =>
-  /^(?:pypi|python)$/iu.test(type ?? "");
+// Syft PackageURLType aliases. Generic PURLs cannot identify a registry.
+const registries = new Map([
+  ["dart-pub", "pub"],
+  ["dotnet", "nuget"],
+  ["erlang-otp", "otp"],
+  ["go-module", "golang"],
+  ["java-archive", "maven"],
+  ["jenkins-plugin", "maven"],
+  ["lua-rocks", "luarocks"],
+  ["php-composer", "composer"],
+  ["php-pear", "pear"],
+  ["php-pecl", "pear"],
+  ["pod", "cocoapods"],
+  ["python", "pypi"],
+  ["r-package", "cran"],
+  ["rust-crate", "cargo"],
+]);
 const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/iu;
 
 function parseSource(source: unknown) {
@@ -134,11 +149,13 @@ function parseMatch(value: unknown, source: Source) {
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
 
   const artifact = record(match["artifact"], "Grype artifact");
-  const { pkg, members, locations, arch } = parseArtifact(artifact, source);
+  const { pkg, registry, members, locations, arch } = parseArtifact(
+    artifact,
+    source,
+  );
   const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
-  const ecosystem = isPython(pkg.ecosystem) ? "pypi" : pkg.ecosystem;
-  const name = ecosystem === "pypi" ? pythonName(pkg.name) : pkg.name;
-  const identity = [ecosystem, advisory, name, members];
+  const name = registry === "pypi" ? pythonName(pkg.name) : pkg.name;
+  const identity = [registry, advisory, name, members];
   if (arch) identity.push(arch);
   const aliases = new Set([advisory]);
   const related = match["relatedVulnerabilities"] ?? [];
@@ -245,9 +262,11 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const version = installed?.includes("\0") ? null : installed;
   const purl = text(artifact["purl"]);
   const coordinate = parsePackageUrl(purl);
-  const type = text(artifact["language"]) ?? text(artifact["type"]);
+  const type = text(artifact["type"]) ?? text(artifact["language"]);
   const ecosystem = coordinate?.ecosystem ?? (maven ? "maven" : type);
-  const locationId = installationKey(artifactName, version, ecosystem);
+  const key = ecosystem?.toLowerCase() ?? null;
+  const registry = key && (registries.get(key) ?? key);
+  const locationId = installationKey(artifactName, version, registry);
   const all = array(artifact["locations"] ?? [], "Grype locations");
   for (const { path, outer, entry } of source.locations(all, virtual, java)) {
     if (path) paths.add(path);
@@ -257,6 +276,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   }
   const manifests = [...paths].filter(manifestPath);
   return {
+    registry,
     pkg: {
       name: coordinate?.name ?? maven ?? artifactName,
       ecosystem,
@@ -278,7 +298,7 @@ function installationKey(
   version: string | null,
   type: string | null,
 ) {
-  const python = isPython(type);
+  const python = type === "pypi";
   const name = pythonName(pkg);
   const separators = name.split("-").length - 1;
   const marker = "-" + version;

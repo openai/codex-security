@@ -25,7 +25,13 @@ function project(fields: object, target = ".") {
 
 test("imports every installation of one vulnerable package, updates it in place and keeps it local", async () => {
   await using fixture = await local(remote);
-  const bundled = match({ ...first.artifact, id: "bundled" });
+  const bundled = match({
+    ...first.artifact,
+    id: "bundled",
+    purl: "",
+    type: "npm",
+    language: "javascript",
+  });
   const upgraded = structuredClone(first);
   upgraded.artifact.version = "2.0.0";
   upgraded.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
