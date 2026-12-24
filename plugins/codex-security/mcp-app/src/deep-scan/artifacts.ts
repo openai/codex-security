@@ -130,7 +130,10 @@ export async function finishWorkerDrafts(attempt: string) {
   const lock = attempt + ".sqlite";
   if (existsSync(lock)) {
     await withSqliteLock(lock, () => {});
-    await fs.rm(lock, { force: true });
+    // On Windows a revoked waiter can still hold the disposable lock open.
+    await fs.rm(lock, { force: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EBUSY" && error.code !== "EPERM") throw error;
+    });
   }
 }
 

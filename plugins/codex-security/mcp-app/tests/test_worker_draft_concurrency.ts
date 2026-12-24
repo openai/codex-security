@@ -148,6 +148,14 @@ for (const file of ["result.json", "threatmodel.md"]) {
     );
     const root = await scan(t);
     const token = path.join(root, "limits.toml");
+    const rm = fs.rm;
+    t.mock.method(fs, "rm", async (...args: Parameters<typeof rm>) => {
+      if (args[0] === token + ".sqlite")
+        throw Object.assign(new Error("SQLite waiter still connected"), {
+          code: file === "result.json" ? "EBUSY" : "EPERM",
+        });
+      return rm(...args);
+    });
     await fs.writeFile(token, "");
     const first = await worker(t, root, "discovery-0001", token);
     const destination = path.join(first.output, file);
@@ -171,9 +179,8 @@ for (const file of ["result.json", "threatmodel.md"]) {
       assert.equal((await first.draft("late")).isError, true);
       await finishWorkerDrafts(retry);
       assert.deepEqual(await next.findings(), ["first", "second"]);
-      for (const marker of [token, retry]) {
-        assert.equal(existsSync(marker + ".sqlite"), false);
-      }
+      assert.equal(existsSync(token + ".sqlite"), true);
+      assert.equal(existsSync(retry + ".sqlite"), false);
     } finally {
       release.resolve();
       await draft;
