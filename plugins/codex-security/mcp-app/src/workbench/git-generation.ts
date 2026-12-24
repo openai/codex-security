@@ -61,7 +61,6 @@ export function* checkoutBoundaries(path: string, strict = true) {
 // A genuine filesystem root also contains the installed tools. Leave it
 // unprotected only if we can confirm that it has no checkout marker.
 export function launchBoundary(cwd = process.cwd()) {
-  if (homebrewGitLaunch(cwd)) return [];
   // A network share can expose a checkout below its .git marker.
   if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
   try {
@@ -75,23 +74,31 @@ export function launchBoundary(cwd = process.cwd()) {
 
 // Homebrew can install the running Node, the global plugin and Git inside
 // one checkout. Exempt only that Git, never a project-local PATH wrapper.
-function homebrewGitLaunch(cwd: string) {
-  const git = process.env.CODEX_SECURITY_GIT;
-  if (!git || cwd !== loadedPluginRoot) return false;
+function homebrewGit(
+  cwd: string,
+  git: string,
+  roots: Set<string>,
+  launch: string[],
+) {
+  if (cwd !== loadedPluginRoot) return;
   const prefix = /^(.+)\/Cellar\/node(?:@\d+)?\/[^/]+\/bin\/node$/u.exec(
     process.execPath,
   )?.[1];
-  if (!prefix || !isWithin(join(prefix, "lib/node_modules"), cwd)) return false;
-  const roots = [...checkoutBoundaries(cwd)].filter((root) => root !== prefix);
-  const binary = protectedHostPathResolver(cwd, roots)(git);
-  return (
-    binary !== null &&
+  if (!prefix || !isWithin(join(prefix, "lib/node_modules"), cwd)) return;
+  const external = protectedHostPathResolver(cwd, [
+    ...roots,
+    ...launch.filter((root) => root !== prefix),
+  ]);
+  const binary = external(git);
+  if (
+    binary &&
     (git === join(prefix, "bin/git") || git === binary) &&
     /^[0-9][^/]*\/bin\/git$/u.test(
       relative(join(prefix, "Cellar/git"), binary),
     ) &&
     toolHeader(binary) === "native"
-  );
+  )
+    return binary;
 }
 
 // Treat every recorded and live checkout as untrusted, including the path
@@ -101,7 +108,14 @@ export function repositoryTools(
   allowConfiguredScript: boolean,
   systemOnly = false,
 ) {
-  const external = protectedHostPathResolver(process.cwd(), [...roots]);
+  const cwd = process.cwd();
+  // Keep launch boundaries separate. A saved or requested prefix is always protected.
+  const launch = launchBoundary(cwd).flatMap((path) =>
+    [...new Set([path, resolvedPathText(path, true)])].flatMap((spelling) => [
+      ...checkoutBoundaries(spelling),
+    ]),
+  );
+  const external = protectedHostPathResolver(cwd, [...roots, ...launch]);
   const stat = process.platform === "linux" ? "/usr/bin/stat" : undefined;
   if (stat && (!external(stat) || toolHeader(stat) !== "native")) return;
   const configured = process.env.CODEX_SECURITY_GIT;
@@ -161,6 +175,9 @@ export function repositoryTools(
       continue;
     }
     if (!allowedImage(candidate)) {
+      // Keep the checked Cellar binary even if Homebrew relinks bin/git.
+      const git = configured && homebrewGit(cwd, candidate, roots, launch);
+      if (git) return { git, stat };
       if (scripts)
         throw new Error(
           "CODEX_SECURITY_GIT must stay outside the protected repository.",

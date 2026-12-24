@@ -501,7 +501,8 @@ test(
     const plugin = join(prefix, "lib/node_modules/plugin");
     mkdirSync(join(plugin, "mcp"), { recursive: true });
     mkdirSync(join(prefix, "Cellar/git/1/bin"), { recursive: true });
-    fs.copyFileSync("/usr/bin/git", join(prefix, "Cellar/git/1/bin/git"));
+    const cellarGit = join(prefix, "Cellar/git/1/bin/git");
+    fs.copyFileSync("/usr/bin/git", cellarGit);
     mkdirSync(join(prefix, "bin"));
     symlinkSync("../Cellar/git/1/bin/git", join(prefix, "bin/git"));
     const app = await importModule({
@@ -528,7 +529,13 @@ test(
     const refused = /outside the protected repository/;
 
     process.chdir(plugin);
-    assert.equal(app.setupTools(repo).git, brewGit);
+    assert.equal(app.setupTools(repo).git, cellarGit);
+    fs.unlinkSync(brewGit);
+    assert.equal(app.setupTools(repo).git, "");
+    process.env.CODEX_SECURITY_GIT = cellarGit;
+    assert.equal(app.setupTools(repo).git, cellarGit);
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    symlinkSync("../Cellar/git/1/bin/git", brewGit);
     for (const target of [prefix, join(prefix, "lib")])
       assert.throws(() => app.setupTools(target), refused);
     const database = open(t);
