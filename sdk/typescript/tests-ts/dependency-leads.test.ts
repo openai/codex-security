@@ -241,11 +241,14 @@ function zip64(archive: Buffer) {
 }
 
 test.each([
-  ["skips malware records when it downloads an OSV archive", "regular", 4],
-  ["skips malware records when it downloads a ZIP64 OSV archive", "ZIP64", 4],
-  ["reads the whole OSV archive if it is replaced midway", "replaced", 4],
-  ["uses the whole OSV archive if a proxy sends it midway", "whole", 2],
-])("%s", async (_, kind, requests) => {
+  ["skips malware records when it downloads an OSV archive", "regular"],
+  ["skips malware records when it downloads a ZIP64 OSV archive", "ZIP64"],
+  ["reads the whole OSV archive if it is replaced midway", "replaced"],
+  ["reads the whole OSV archive if a smaller one replaces it", "smaller"],
+  ["reads the whole OSV archive if a proxy ignores a later range", "ignored"],
+  ["reads the whole OSV archive if a later range comes back short", "short"],
+  ["reads the whole OSV archive if a proxy rejects ranges", "rejected"],
+])("%s", async (_, kind) => {
   const name = "codec";
   const build = (...ids: string[]) => {
     const files = ids.map((id) => {
@@ -262,21 +265,26 @@ test.each([
   const ids = ["GHSA-1", "MAL-small", "GHSA-2", "MAL-large"];
   let archive = build(...ids, "PYSEC-1");
   if (kind === "ZIP64") archive = zip64(archive);
-  // OSV replaces this archive after its directory is read.
-  const earlier = kind === "replaced" ? build(...ids) : archive;
+  if (kind === "smaller") archive = build("GHSA-1", "GHSA-2", "PYSEC-1");
+  const replaced = kind === "replaced" || kind === "smaller";
+  const earlier = replaced ? build(...ids, "PYSEC-0") : archive;
   const sent: number[] = [];
   const request: LeadRequest = async (_, { headers }) => {
-    const current = sent.length < 2 ? earlier : archive;
-    const etag = `"${current.length}"`;
-    if (kind === "whole" && sent.length === 1) {
+    const turn = sent.length;
+    const current = turn < (kind === "smaller" ? 1 : 2) ? earlier : archive;
+    const etag = current === archive ? '"new"' : '"old"';
+    const range = new Headers(headers).get("range");
+    if (!range || (kind === "ignored" && turn === 1)) {
       sent.push(current.length);
       return new Response(current, { headers: { etag } });
     }
-    const range = new Headers(headers).get("range") ?? "bytes=0-";
-    const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(range)!;
+    const [, from, to] = /^bytes=(\d*)-(\d+)$/.exec(range)!;
     const start = from ? Number(from) : current.length - Number(to);
-    const end = from && to ? Number(to) + 1 : current.length;
+    let end = from ? Number(to) + 1 : current.length;
+    if (kind === "short" && turn === 2) end -= 100;
     sent.push(end - start);
+    if (kind === "rejected" || start >= current.length)
+      return new Response(null, { status: 416 });
     return new Response(current.subarray(start, end), {
       status: 206,
       headers: {
@@ -295,12 +303,11 @@ test.each([
     "GHSA-2",
     "PYSEC-1",
   ]);
-  // The end, the directory, and one part on each side of MAL-large. A
-  // replaced archive is read whole instead of its second part.
-  expect(sent).toHaveLength(requests);
-  expect(Math.max(...sent) > 2_000_000).toBe(
-    kind === "replaced" || kind === "whole",
-  );
+  if (kind === "regular" || kind === "ZIP64") {
+    // The end, the directory, and one part on each side of MAL-large.
+    expect(sent).toHaveLength(4);
+    expect(Math.max(...sent)).toBeLessThan(2_000_000);
+  } else expect(sent.at(-1)).toBe(archive.length);
 });
 
 test("matches only installed copies and preserves every location for source review", async () => {

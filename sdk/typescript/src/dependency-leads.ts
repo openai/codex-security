@@ -69,24 +69,23 @@ function* advisoryRanges(archive: Buffer) {
 // advisories and leave the rest empty. These parts are the same for every
 // project, so the requests reveal nothing about its packages.
 async function fetchArchive(get: (range: string) => Promise<Response>) {
-  const read = async (response: Response) =>
-    Buffer.from(await response.arrayBuffer());
   const tail = await get("-65557");
-  const bytes = await read(tail);
+  const bytes = Buffer.from(await tail.arrayBuffer());
   const size = Number(tail.headers.get("content-range")?.split("/")[1]);
-  // A proxy can ignore any of these ranges and send the whole archive.
+  // A proxy can ignore the range and send the whole archive.
   if (tail.status !== 206 || bytes.length === size) return bytes;
   const archive = Buffer.alloc(size);
   bytes.copy(archive, size - bytes.length);
   for (const { start, end } of advisoryRanges(archive)) {
     const part = await get(`${start}-${end - 1}`);
-    if (part.status !== 206) return read(part);
-    // If OSV replaced the archive between requests, read the new one whole.
-    if (part.headers.get("etag") !== tail.headers.get("etag")) {
+    if (
+      part.headers.get("etag") !== tail.headers.get("etag") ||
+      part.headers.get("content-range") !== `bytes ${start}-${end - 1}/${size}`
+    ) {
       await part.body?.cancel();
-      return read(await get("0-"));
+      throw new Error("Unexpected range response.");
     }
-    (await read(part)).copy(archive, start);
+    Buffer.from(await part.arrayBuffer()).copy(archive, start);
   }
   return archive;
 }
@@ -99,22 +98,28 @@ async function* fetchAdvisories(
 ) {
   const url = `https://osv-vulnerabilities.storage.googleapis.com/${ecosystem}/all.zip`;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  const get = async (range?: string) => {
+    const response = await request(url, {
+      ...(range && { headers: { range: `bytes=${range}` } }),
+      redirect: "error",
+      signal: deadline,
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`HTTP ${response.status}`);
+    }
+    return response;
+  };
+  const unzip = (archive: Uint8Array) =>
+    unzipSync(archive, { filter: ({ name }) => isAdvisory(name) });
   try {
-    const archive = await fetchArchive(async (range) => {
-      const response = await request(url, {
-        headers: { range: `bytes=${range}` },
-        redirect: "error",
-        signal: deadline,
+    const files = await fetchArchive(get)
+      .then(unzip)
+      .catch(async () => {
+        deadline.throwIfAborted();
+        // Ranges only save time. If one fails, read the whole archive.
+        return unzip(new Uint8Array(await (await get()).arrayBuffer()));
       });
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error(`HTTP ${response.status}`);
-      }
-      return response;
-    });
-    const files = unzipSync(archive, {
-      filter: ({ name }) => isAdvisory(name),
-    });
     const names = Object.keys(files).sort();
     if (!names.length) throw new Error("Empty vulnerability archive.");
     // ZIP entry order can change between downloads of the same advisories.
