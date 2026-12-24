@@ -22,11 +22,27 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
       },
       "node_modules/a/node_modules/codec": { version: "1.2.3" },
       "packages/app/node_modules/@lib/codec": { version: "2.0.0-beta.1" },
+      // cnpm registries, such as npmmirror, have their own tarball path.
+      "node_modules/decoder": {
+        version: "3.0.0",
+        resolved:
+          "https://registry.example.org/decoder/download/decoder-3.0.0.tgz?cache=0",
+      },
+      "node_modules/@lib/decoder": {
+        version: "3.1.0",
+        resolved:
+          "https://registry.example.org/@lib/decoder/download/@lib/decoder-3.1.0.tgz",
+      },
       "node_modules/fork": {
         version: "1.2.3",
         resolved: "git+https://example.org/pkg",
       },
       "node_modules/archive": { version: "1.2.3", resolved: "file:pkg.tgz" },
+      "node_modules/release": {
+        version: "1.2.3",
+        resolved:
+          "https://example.org/owner/release/releases/download/v1.2.3/release-1.2.3.tgz",
+      },
       "node_modules/range": { version: "^1.2.3" },
     },
     dependencies: version === 2 ? { alias: { version: "1.2.3" } } : undefined,
@@ -35,6 +51,8 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
     { ecosystem: "npm", name: "codec", version: "1.2.3" },
     { ecosystem: "npm", name: "packed", version: "1.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
+    { ecosystem: "npm", name: "decoder", version: "3.0.0" },
+    { ecosystem: "npm", name: "@lib/decoder", version: "3.1.0" },
   ]);
 });
 
@@ -61,6 +79,7 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
 
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
+decoder@3.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}
 /codec@2.0.0(peer@3): {}
 /codec/2.0.0_peer@4: {}
 local@link:../local: {}
@@ -76,6 +95,7 @@ snapshots:
   ignored@1.0.0: {}`;
   const expected: PackagePin[] = [
     { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+    { ecosystem: "npm", name: "decoder", version: "3.0.0" },
     { ecosystem: "npm", name: "codec", version: "2.0.0" },
   ];
   expect(lockfileParser("pnpm-lock.yaml")!(lock)).toEqual(expected);

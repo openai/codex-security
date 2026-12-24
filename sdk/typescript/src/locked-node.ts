@@ -3,12 +3,19 @@ import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
+// npm registries serve /name/-/file.tgz. cnpm registries, such as npmmirror,
+// also serve /name/download/name-version.tgz.
+const registryPaths = [
+  /^https?:\/\/[^/?#]+\/[^?#]+\/-\//u,
+  /^https?:\/\/[^/?#]+\/((?:@[^/?#]+\/)?[^/?#]+)\/download\/\1-[^/?#]+\.tgz(?:$|[?#])/u,
+];
+
 // Both managers can omit registry URLs. A file, Git checkout or arbitrary
 // tarball can declare the same name and version as a published package.
 function registryTarball(url: unknown) {
   return (
     url === undefined ||
-    (typeof url === "string" && /^https?:\/\/[^/?#]+\/[^?#]+\/-\//u.test(url))
+    (typeof url === "string" && registryPaths.some((path) => path.test(url)))
   );
 }
 
