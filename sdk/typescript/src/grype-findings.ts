@@ -89,7 +89,7 @@ function parseSource(source: unknown) {
     // Java metadata names one archive. Resolve the longest complete outer
     // name (which may itself contain !/) before expanding the member once.
     const unique = new Map<string, (typeof rows)[number]>();
-    const owners = new Set<string>();
+    let owner: string | undefined;
     let boundary = 0;
     for (const row of rows) {
       const key = JSON.stringify([row.outer, row.entry]);
@@ -98,21 +98,17 @@ function parseSource(source: unknown) {
         const parent = name(alias);
         const end = parent.length;
         if (!end || end < boundary || !path.startsWith(parent)) continue;
-        if (
-          end !== path.length &&
-          path[end] !== ":" &&
-          !path.startsWith("!/", end)
-        )
+        if (path[end] && path[end] !== ":" && !path.startsWith("!/", end))
           continue;
-        if (end > boundary) owners.clear();
+        // Ties between distinct locations are ambiguous.
+        if (end > boundary) owner = key;
+        else if (owner !== key) owner = undefined;
         boundary = end;
-        owners.add(key);
       }
     }
-    if (owners.size === 1) {
-      const [key] = owners;
-      const owner = unique.get(key!)!;
-      owner.entry = extendMember(owner.entry, path.slice(boundary), java);
+    if (owner) {
+      const row = unique.get(owner)!;
+      row.entry = extendMember(row.entry, path.slice(boundary), java);
     }
     return unique.values();
   }
@@ -154,7 +150,9 @@ function parseMatch(value: unknown, source: Source) {
   const authority = /^https?:\/\/[^/\\@?#]+(?:[/?#]|$)/iu;
   const url = links.find((url) => authority.test(url) && URL.canParse(url));
   const { imageID } = source;
-  const image = imageID !== null && { type: "image", target: { imageID } };
+  const image = imageID !== null && {
+    source: { type: "image", target: { imageID } },
+  };
   return {
     id: stableId("grype", identity),
     evidence: {
@@ -165,11 +163,7 @@ function parseMatch(value: unknown, source: Source) {
       locations,
       advisory_ids: [...aliases],
       packages: [{ ...pkg, fixed_versions }],
-      source_data: {
-        format: grypeReportFormat,
-        match,
-        ...(image && { source: image }),
-      },
+      source_data: { format: grypeReportFormat, match, ...image },
     } satisfies ExternalFindingEvidence,
   };
 }
@@ -246,7 +240,12 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   // Binary metadata can include bytes past a NUL terminator.
   const installed = text(artifact["version"]);
   const version = installed?.includes("\0") ? null : installed;
-  const locationId = installationKey(artifactName, version);
+  const purl = text(artifact["purl"]);
+  const coordinate = parsePackageUrl(purl);
+  const type = text(artifact["language"]) ?? text(artifact["type"]);
+  const ecosystem = coordinate?.ecosystem ?? (maven ? "maven" : type);
+  const python = !ecosystem || /^(?:pypi|python)$/iu.test(ecosystem);
+  const locationId = installationKey(artifactName, version, python);
   const all = array(artifact["locations"] ?? [], "Grype locations");
   for (const { path, outer, entry } of source.locations(all, virtual, java)) {
     if (path) paths.add(path);
@@ -255,13 +254,10 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
     members.add(chain ? archive + "\0" + chain : archive);
   }
   const manifests = [...paths].filter(manifestPath);
-  const purl = text(artifact["purl"]);
-  const coordinate = parsePackageUrl(purl);
-  const type = text(artifact["language"]) ?? text(artifact["type"]);
   return {
     pkg: {
       name: coordinate?.name ?? maven ?? artifactName,
-      ecosystem: coordinate?.ecosystem ?? (maven ? "maven" : type),
+      ecosystem,
       installed_version: version,
       manifest_path: manifests.length === 1 ? manifests[0]! : null,
     },
@@ -275,25 +271,27 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
 }
 
 // Ignore version changes in the package's own filename or Python metadata directory.
-function installationKey(artifactName: string, version: string | null) {
-  const name = pythonName(artifactName);
+function installationKey(pkg: string, version: string | null, python: boolean) {
+  const name = pythonName(pkg);
   const separators = name.split("-").length - 1;
   const marker = "-" + version;
+  const nugetStem = (pkg + "." + version).toLowerCase();
   return (path: string) => {
     if (path.includes("\0")) throw new Error("Grype paths cannot contain NUL.");
     if (!version) return path;
     const parts = path.split("/");
     const file = parts.length - 1;
     // A metadata directory owns its descendants, even versioned filenames.
-    const metadata = parts.findLastIndex(
-      (part, index) => index < file && /\.(?:dist|egg)-info$/u.test(part),
-    );
+    const info = /\.(?:dist|egg)-info$/u;
+    const metadata = python
+      ? parts.findLastIndex((s, i) => i < file && info.test(s))
+      : -1;
     for (const [index, tail] of [
       [metadata, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
       [file, /^(?:$|-|\.\D)/u],
     ] as const) {
-      if (index < 0) continue;
-      const part = parts[index]!;
+      const part = parts[index];
+      if (!part) continue;
       // Skip separators inside the package name and check just one version boundary.
       const [boundary] = part.matchAll(pythonNameSeparator).drop(separators);
       if (!boundary || !part.startsWith(marker, boundary.index)) continue;
@@ -301,18 +299,17 @@ function installationKey(artifactName: string, version: string | null) {
       if (pythonName(prefix) !== name) continue;
       const end = part.slice(boundary.index + marker.length);
       if (!tail.test(end)) continue;
-      // A versioned installation remains distinct from a literal x.jar.
+      // Keep versioned and literal unversioned installations distinct.
       parts[index] = (index === file ? prefix : name) + "\0" + end;
       return parts.slice(0, index + 1).join("/");
     }
     // NuGet archives use <id>.<version> with a case-insensitive package ID.
     const nuget = /\.(?:symbols\.nupkg|s?nupkg)$/iu.exec(path);
-    if (nuget) {
-      const stem = path.slice(path.lastIndexOf("/") + 1, nuget.index);
-      if (stem.toLowerCase() === (artifactName + "." + version).toLowerCase())
-        return path.slice(0, nuget.index - version.length) + "\0" + nuget[0];
-    }
-    return path;
+    if (!nuget) return path;
+    const stem = path.slice(path.lastIndexOf("/") + 1, nuget.index);
+    return stem.toLowerCase() === nugetStem
+      ? path.slice(0, nuget.index - version.length) + "\0" + nuget[0]
+      : path;
   };
 }
 
@@ -405,11 +402,9 @@ export function groupedGrypeMatches(input: ExternalFindings) {
     const data = evidence.source_data;
     if (data?.["format"] !== grypeReportFormat)
       throw new CodexSecurityError("Missing retained Grype evidence.");
-    const extra = optionalArray(
-      data["additional_matches"],
-      "Grype additional matches",
-    );
-    for (const native of [data["match"], ...extra]) {
+    const { match, additional_matches } = data;
+    const extra = optionalArray(additional_matches, "Grype additional matches");
+    for (const native of [match, ...extra]) {
       const row = parseMatch(native, source);
       if (row.id !== source_finding_id)
         throw new CodexSecurityError(

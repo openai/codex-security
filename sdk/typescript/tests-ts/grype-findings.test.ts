@@ -483,6 +483,17 @@ test("only an exact version in the package's own filename is ignored", () => {
   );
 });
 
+test("npm lockfiles inside a same-named Python package stay distinct", () => {
+  const matches = ["package-lock.json", "yarn.lock"].map((file) => {
+    const { artifact } = install(
+      "parser-{v}.dist-info/examples/" + file,
+      "1.0",
+    );
+    return match({ ...artifact, purl: "pkg:npm/parser@1.0" });
+  });
+  expect(normalizeGrypeFindings(report(...matches)).findings).toHaveLength(2);
+});
+
 test("Python metadata can change distribution spelling and drop files across versions", () => {
   const python = (name: string, version: string, ...files: string[]) =>
     match({
