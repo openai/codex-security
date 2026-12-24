@@ -1450,9 +1450,13 @@ export function createCodexSecurityServer(): McpServer {
     workspaceId?: string;
   }) => {
     const updated = await workbench("update-scan-context", input);
+    // Every pass of a Deep Scan reads the context saved when the scan started.
+    const progress = asRecord(asRecord(updated.scan)?.progress);
     return scanActionResult(
       input.threadId ? modelScanContext(updated) : updated,
-      "Updated Codex Security scan context.",
+      progress?.independentReviews
+        ? deepScanContextGuidance
+        : "Updated Codex Security scan context.",
     );
   };
 
@@ -1460,7 +1464,7 @@ export function createCodexSecurityServer(): McpServer {
     "update_codex_security_scan_context",
     scanContextUpdateSchema,
     "Update Codex Security Scan Context",
-    "Update the context for a running scan or set its native investigation allowance. Context replacements apply to the next phase.",
+    "Update the context for a running scan or set its native investigation allowance. Context replacements apply to the next phase. A Deep Scan that has started keeps its original context.",
     async (
       { scanId, userContext, handoffClaimToken, maxTimeMinutes },
       extra,
@@ -1976,6 +1980,9 @@ const deepScanWaitGuidance =
   "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
   "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
   "Never rejoin after cancellation, refusal or a terminal error.";
+const deepScanContextGuidance =
+  "Saved the new context, but this Deep Scan has already started and keeps its original context. " +
+  "Tell the user. The change needs a new Deep Scan, so let them decide whether to cancel this one.";
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
   "For each, page through its catalog to find advisories relevant to those calls. Each catalog row gives the line of the full advisory in the package's evidence file. " +
