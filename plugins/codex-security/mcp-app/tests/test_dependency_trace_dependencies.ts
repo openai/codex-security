@@ -98,10 +98,10 @@ function installLines(recipe: string, name = "ffmpeg") {
 test("a build cites the first install of a package in each stage and consuming file", () => {
   const recipe = [
     "# syntax = docker/dockerfile:1.7",
-    "FROM debian:stable AS build",
+    "FROM --platform=$BUILDPLATFORM debian:stable AS build",
     "RUN apt-get -y install xz-utils g++ libstdc++6 ffmpeg",
     "RUN apt-get install -y ffmpeg",
-    "FROM alpine",
+    "from  --platform=linux/arm64/v8  alpine",
     "RUN apk --no-cache add R libstdc++ ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
@@ -146,41 +146,6 @@ test("leading install options and version pins keep the package name and RUN cit
   ]) {
     assert.deepEqual(installLines(`FROM base\nRUN ${command}`), [2], command);
   }
-});
-
-test("a stage that selects a platform keeps its name and install citations", () => {
-  const recipe = [
-    "FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build",
-    "RUN apk add --no-cache ffmpeg",
-    "FROM --platform=linux/arm64/v8 debian:stable",
-    "RUN apt-get install -y ffmpeg",
-    "from  --platform=${TARGETPLATFORM}  alpine",
-    "RUN apk add ffmpeg",
-  ].join("\n");
-  assert.deepEqual(
-    dependencyEvidence(recipe, "Dockerfile", "ffmpeg").map((fact) => [
-      fact.line,
-      fact.step.from?.name,
-      fact.step.from?.scope,
-    ]),
-    [
-      [2, "stage build", "Dockerfile#FROM line 1"],
-      [4, "stage at line 3", "Dockerfile#FROM line 3"],
-      [6, "stage at line 5", "Dockerfile#FROM line 5"],
-    ],
-  );
-  for (const from of [
-    "FROM --platform=$BUILDPLATFORM ${BASE}",
-    "FROM --platform= debian",
-    "FROM --platform linux/amd64 debian",
-    "FROM --platform=linux/amd64",
-    "FROM --example=1 debian",
-  ])
-    assert.deepEqual(
-      installLines(`${from}\nRUN apt-get install ffmpeg`),
-      [],
-      from,
-    );
 });
 
 test("a digest-pinned dockerfile:1 syntax directive keeps the recipe", () => {
@@ -240,6 +205,11 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN cat <<'EOF'\nRUN apt-get install ffmpeg\nEOF",
     "LABEL example=\\\nRUN apt-get install ffmpeg",
     'SHELL ["/bin/echo"]\nRUN apt-get install ffmpeg',
+    "FROM --platform=${TARGETPLATFORM} ${BASE}\nRUN apt-get install ffmpeg",
+    "FROM --platform= debian\nRUN apt-get install ffmpeg",
+    "FROM --platform linux/amd64 debian\nRUN apt-get install ffmpeg",
+    "FROM --platform=linux/amd64\nRUN apt-get install ffmpeg",
+    "FROM --unknown=1 debian\nRUN apt-get install ffmpeg",
     "FROM ${BASE}\nRUN apt-get install ffmpeg",
     "An example:\n```dockerfile\nFROM debian\nRUN apt-get install ffmpeg\n```",
   ]) {
