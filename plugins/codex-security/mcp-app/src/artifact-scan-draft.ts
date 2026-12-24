@@ -368,6 +368,8 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       scope,
       target,
     );
+    if (context.mode === "standard")
+      checkGroupedFindings(reviewState.surfaces, scopedFindings);
     const hasHardening =
       (await readOptionalArtifactTextWithMetadata(
         context,
@@ -725,6 +727,34 @@ function candidateDisposition<T extends DraftSurface>(
   surface: T,
 ): surface is T & { candidateId: string } {
   return closesCandidate(surface) && typeof surface.candidateId === "string";
+}
+
+// Check the surviving draft, including earlier dispositions and additions-only
+// submissions. Archived candidate evidence is not part of a finding's summary.
+function checkGroupedFindings(
+  surfaces: CoverageSurface[],
+  findings: CanonicalFinding[],
+) {
+  for (const surface of surfaces) {
+    if (surface.groupedFinding === undefined) continue;
+    const link = asRecord(surface.groupedFinding);
+    const excerpt = link?.summaryExcerpt;
+    if (
+      surface.disposition !== "rejected" ||
+      !isNonEmptyString(surface.candidateId) ||
+      !isNonEmptyString(link?.candidateId) ||
+      surface.candidateId === link.candidateId ||
+      !isNonEmptyString(excerpt) ||
+      !findings.some(
+        (finding) =>
+          finding.provenance.candidateId === link.candidateId &&
+          finding.summary.includes(excerpt),
+      )
+    )
+      throw new Error(
+        `scan draft: check groupedFinding on surface ${surface.id}. A rejected duplicate needs its own candidateId and a different retained provenance.candidateId. Copy summaryExcerpt verbatim from that finding's current summary, including the validated trigger and effect. Update the surface by ID or leave an unresolved path deferred.`,
+      );
+  }
 }
 
 // Only omitted ownership can be inferred for legacy checkpoints.

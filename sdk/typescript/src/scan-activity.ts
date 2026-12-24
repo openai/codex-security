@@ -474,6 +474,12 @@ function windowsActivityRoot(path: string): string {
     .replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
 }
 
+/** Compare Windows drives and servers without folding share or directory names. */
+export function windowsPathKey(path: string): string {
+  const root = windowsActivityRoot(path);
+  return root + path.slice(root.length).replaceAll("\\", "/");
+}
+
 /** Check a case alias while observing its source host. Replays lack this evidence. */
 export function sameWindowsActivityDirectory(
   repository: string,

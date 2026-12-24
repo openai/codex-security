@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import {
+import { hash, randomUUID } from "node:crypto";
+import fs, {
   chmod,
   mkdir,
   readFile,
@@ -11,7 +11,11 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  bundledMcpDefine,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { installedPlugin } from "./support/commands.ts";
@@ -103,19 +107,29 @@ test("legacy seals are verified before publication and competing writers never o
   }
   const moved = "artifacts/remediation/request/renamed.patch";
   const saved = await prepare(moved);
+  const parent = dirname(join(scanDir, moved));
+  const [temp] = await readdir(parent);
   try {
-    const parent = dirname(join(scanDir, moved));
     await rename(parent, parent + ".moved");
     await mkdir(parent);
+    await writeFile(join(parent, temp!), "replacement");
     await assert.rejects(saved.publish(), /directory changed/);
   } finally {
     saved.close();
   }
+  assert.equal(await readFile(join(parent, temp!), "utf8"), "replacement");
+  if (process.platform === "linux")
+    assert.deepEqual(await readdir(parent + ".moved"), []);
   await assert.rejects(stat(join(scanDir, moved)), { code: "ENOENT" });
 });
 
-test("failed remediation retries preserve ownership and verify only the exact reviewed changes", async (t) => {
-  const { act, grant, targetPath, scanDir } = await fixture(t);
+test("failed remediation retries preserve ownership when a saved patch is missing before replay", (t) =>
+  retryApply(t, "saved"));
+test("failed remediation retries verify the existing edit when an inline patch moves during replay", (t) =>
+  retryApply(t, "inline"));
+
+async function retryApply(t: TestContext, source: "saved" | "inline") {
+  const { act, grant, targetPath, scanDir, command, scanId } = await fixture(t);
   const request = "request-finding-remediation";
   const cancel = "cancel-finding-remediation-request";
   const retry = "claim-finding-remediation-resend";
@@ -140,24 +154,78 @@ test("failed remediation retries preserve ownership and verify only the exact re
   assert.deepEqual(await act(cancel), canceled);
   grant.actionToken = randomUUID();
   await act(retry);
-  const generated = await update("generated", 2, {
-    patchStdin: true,
-    patchBase64: patch.toString("base64"),
-  });
-  assert.deepEqual(await readFile(join(scanDir, generated.patchPath)), patch);
+  if (source === "saved") await writeFile(join(scanDir, "saved.diff"), patch);
+  const generated = await update(
+    "generated",
+    2,
+    source === "saved"
+      ? {
+          patchPath: "./saved.diff",
+          patchDigest: "sha256:" + hash("sha256", patch),
+        }
+      : { patchStdin: true, patchBase64: patch.toString("base64") },
+  );
+  const saved = join(scanDir, generated.patchPath);
+  assert.deepEqual(await readFile(saved), patch);
+  assert.equal(generated.patch, patch.toString());
   assert.equal(generated.summary, null);
   const appliedAction = await act(action, {
     action: "apply",
     expectedVersion: 3,
   });
-  const applyFailed = await update("failed", appliedAction.version, {
-    summary: "Interrupted apply",
-  });
-  assert.equal(applyFailed.pendingAction, "apply");
-  grant.actionToken = randomUUID();
-  await act(retry);
   const file = join(targetPath, "fixture.py");
   await writeFile(file, "console.log('fixed');\n");
+  const movePatch = () => rename(saved, saved + ".moved");
+  if (source === "saved") await movePatch();
+  else {
+    // The checkout copy starts after reading the patch, before recording Apply.
+    const mkdtemp = fs.mkdtemp;
+    let moved = false;
+    t.mock.method(
+      fs,
+      "mkdtemp",
+      async (...args: Parameters<typeof mkdtemp>) => {
+        if (!moved && String(args[0]).endsWith("codex-security-remediation-")) {
+          await movePatch();
+          moved = true;
+        }
+        return mkdtemp(...args);
+      },
+    );
+    syncBuiltinMocks(t);
+  }
+  const error: unknown = await update("applied", appliedAction.version, {
+    baseRevision: "unversioned",
+    patchPath: generated.patchPath,
+    assignedFinding: source === "inline",
+  }).catch((cause) => cause);
+  assert.ok(error instanceof Error);
+  assert.match(error.message, /Apply was not recorded.*Do not reapply/s);
+  if (source === "saved")
+    assert.match(error.message, /patch file was not found/);
+  const { scan } = await command("get-scan", { scanId });
+  const pending = scan.findings[0].remediationState;
+  assert.equal(pending.state, "generated");
+  assert.equal(pending.version, appliedAction.version);
+  assert.equal(pending.pendingAction, "apply");
+  const applyFailed = await update("failed", appliedAction.version, {
+    assignedFinding: true,
+    patchPath: generated.patchPath,
+    summary: error.message,
+  });
+  assert.equal(applyFailed.state, "failed");
+  assert.equal(applyFailed.pendingAction, "apply");
+  assert.equal(applyFailed.patchDigest, generated.patchDigest);
+  assert.equal(applyFailed.patch, null);
+  assert.equal(await readFile(file, "utf8"), "console.log('fixed');\n");
+  grant.actionToken = randomUUID();
+  assert.equal((await act(retry)).summary, error.message);
+  await writeFile(saved, "changed patch");
+  await assert.rejects(
+    update("applied", applyFailed.version, { baseRevision: "unversioned" }),
+    /Patch digest.*Do not reapply/s,
+  );
+  await rename(saved + ".moved", saved);
   if (process.platform !== "win32") {
     await chmod(file, 0o640);
     await assert.rejects(
@@ -195,4 +263,4 @@ test("failed remediation retries preserve ownership and verify only the exact re
     update("failed", verifyFailed.version),
     /request changed/,
   );
-});
+}
