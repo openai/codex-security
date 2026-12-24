@@ -59,7 +59,7 @@ export function resolvePatchReviewPublisher(
     throw new Error("Expected a single push URL for origin.");
   const destination = parsePublicationRemote(remote);
   if (isGitLabRepository(destination, environment))
-    return createGitLabPatchPublisher({ project: remote, run });
+    return createGitLabPatchPublisher(run, destination);
   const push = githubRepository(destination);
   const fetchRepository = () =>
     fetchRemote
@@ -127,11 +127,14 @@ function parsePublicationRemote(remote: string): GitRemote {
   if (/[\x00-\x1f\x7f]/u.test(remote)) throw new Error(invalid);
   if (parsed.scpStyle) {
     // Git treats a leading bracketed login as the host. A bare IPv6
-    // host also starts with "[" but has no username.
+    // host also starts with "[" but has no username. SCP path bytes
+    // are literal and must keep their meaning when passed as a URL.
     if (
       (remote.startsWith("[") && parsed.url.username !== "") ||
       isWindowsGitDrive(remote) ||
-      parsed.path.startsWith(":")
+      parsed.path.startsWith(":") ||
+      /[%?#\\]/u.test(parsed.path) ||
+      /(?:^|\/)\.{1,2}(?:\/|$)/u.test(parsed.path)
     )
       throw new Error(invalid);
     return parsed;
@@ -150,7 +153,11 @@ function parsePublicationRemote(remote: string): GitRemote {
       path !== parsed.path
     )
       throw new Error(invalid);
-  } else if (ambiguousGitIpHost(remote) || ambiguousHostedHttpPath(remote))
+  } else if (
+    (parsed.url.protocol !== "https:" && parsed.url.protocol !== "http:") ||
+    ambiguousGitIpHost(remote) ||
+    ambiguousHostedHttpPath(remote)
+  )
     throw new Error(invalid);
   return parsed;
 }
@@ -314,18 +321,16 @@ function createGitHubPatchPublisher(
   };
 }
 
-export function createGitLabPatchPublisher({
-  project,
-  run,
-}: {
-  /** Review project URL, independent of the Git push destination. */
-  project: string;
-  run: RunPatchReviewCommand;
-}): PatchReviewPublisher {
-  const remote = parseGitRemote(project);
-  const repository = remote?.scpStyle
-    ? `${remote.url}/${remote.path}`
-    : project;
+function createGitLabPatchPublisher(
+  run: RunPatchReviewCommand,
+  { url, path, scpStyle }: GitRemote,
+): PatchReviewPublisher {
+  // glab authenticates separately. Never put HTTP userinfo in its argv.
+  const repository = scpStyle
+    ? `${url}/${path}`
+    : url.protocol === "https:" || url.protocol === "http:"
+      ? url.origin + url.pathname
+      : url.href;
   return {
     label: "Merge request",
     findExisting: async (branch, commit) =>

@@ -1,6 +1,5 @@
 import { expect, mock, test } from "bun:test";
 import {
-  createGitLabPatchPublisher,
   publishPatchReview,
   resolvePatchReviewPublisher,
 } from "../src/patch-publication.js";
@@ -32,9 +31,10 @@ test("recovers a closed GitLab merge request in the selected project after a los
     ]);
     throw failure;
   });
-  const publisher = createGitLabPatchPublisher({
+  const publisher = resolvePatchReviewPublisher(
     project,
-    run: async (command, args) => {
+    { GITLAB_HOST: "forge.example.test" },
+    async (command, args) => {
       expect(command).toBe("glab");
       expect(args[args.indexOf("--repo") + 1]).toBe(project);
       expect(args[args.indexOf("--source-branch") + 1]).toBe(request.branch);
@@ -51,7 +51,7 @@ test("recovers a closed GitLab merge request in the selected project after a los
       expect(args[args.indexOf("--description") + 1]).toContain(request.body);
       return create();
     },
-  });
+  );
   const options = { ...request, publisher, pushBranch };
   await expect(publishPatchReview(options)).rejects.toBe(failure);
   expect(await publishPatchReview(options)).toBe(url);
@@ -145,6 +145,11 @@ test.each([
     {},
   ],
   [
+    "https://user%40example:synthetic%2Fvalue@forge.example.test:8443/group/subgroup/project.git",
+    "https://forge.example.test:8443/group/subgroup/project.git",
+    { GITLAB_HOST: "forge.example.test" },
+  ],
+  [
     "ssh://git@gitlab.com/group/project.git",
     "ssh://git@gitlab.com/group/project.git",
     {},
@@ -203,6 +208,11 @@ test.each([
   "https://user@other.test@forge.example.test/team/project.git",
   "ssh://git@forge.example.test/previous/../team/project.git",
   "https://forge.example.test/previous/%2e%2e/team/project.git",
+  "git@gitlab.com:group/repo.git?other",
+  "git@gitlab.com:group/repo.git#other",
+  "git@gitlab.com:group%2fsubgroup/project.git",
+  "git@gitlab.com:group/../team/project.git",
+  "file://gitlab.com/group/project.git",
 ])(
   "rejects an ambiguous push URL before selecting a publisher (%s)",
   (remote) => {
