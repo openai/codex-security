@@ -600,7 +600,7 @@ async function publishScanAttempt(
         : result.created.length
           ? `Linear issues were recorded in local history, but the recovery copy failed: ${persistenceFailure.detail}`
           : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
-    const cause =
+    const cause: unknown =
       persistenceFailure === undefined
         ? options.signal?.aborted
           ? options.signal.reason
@@ -1514,7 +1514,7 @@ async function runPublicationCodex(
     const onAbort = (): void => {
       if (cancellationRequested) return;
       cancellationRequested = true;
-      termination = terminatePublicationProcess(child, signal);
+      termination = terminatePublicationProcess(child, signal).catch(reject);
       forcedTermination = setTimeout(() => {
         terminatePublicationProcessGroup(child, "SIGKILL");
       }, 1_000);
@@ -1561,18 +1561,20 @@ async function runPublicationCodex(
       );
     });
     child.once("close", (code, terminationSignal) => {
-      void (termination ?? Promise.resolve()).finally(() => {
-        if (cancellationRequested && process.platform !== "win32") {
-          terminatePublicationProcessGroup(child, "SIGKILL");
-        }
-        cleanup();
-        resolve({
-          exitCode: terminationSignal === null ? (code ?? 1) : 1,
-          stdout,
-          stderr,
-          ...(terminationSignal === null ? {} : { terminatedBySignal: true }),
-        });
-      });
+      void (termination ?? Promise.resolve())
+        .then(() => {
+          if (cancellationRequested && process.platform !== "win32") {
+            terminatePublicationProcessGroup(child, "SIGKILL");
+          }
+          cleanup();
+          resolve({
+            exitCode: terminationSignal === null ? (code ?? 1) : 1,
+            stdout,
+            stderr,
+            ...(terminationSignal === null ? {} : { terminatedBySignal: true }),
+          });
+        })
+        .catch(reject);
     });
     child.stdin.end(input);
   });

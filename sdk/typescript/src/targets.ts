@@ -157,6 +157,11 @@ function requireValidDiffTarget(target: DiffTargetOptions): void {
 }
 
 export type ScanTarget = "repository" | DiffTarget | readonly string[];
+export function isPathTarget(
+  target: ScanTarget | undefined,
+): target is readonly string[] {
+  return Array.isArray(target);
+}
 export type NormalizedTargetKind =
   "repository" | "paths" | "refs" | "working_tree";
 
@@ -439,7 +444,11 @@ export async function isGitHead(
       (constants.O_NONBLOCK ?? 0) |
       (constants.O_NOFOLLOW ?? 0),
   );
-  await abortable(() => file.read(header), signal).finally(() => file.close());
+  try {
+    await abortable(() => file.read(header), signal);
+  } finally {
+    await file.close();
+  }
   return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u.test(header.toString());
 }
 

@@ -174,7 +174,7 @@ export class CodexLoginHandle {
     this.#child.stderr.on("data", (chunk: string) => {
       this.#recordOutput("stderr", chunk);
     });
-    this.#completion = new Promise<LoginResult>((resolve, reject) => {
+    const result = new Promise<LoginResult>((resolve, reject) => {
       this.#child.once("close", (exitCode) => {
         clearTimeout(this.#forcedTermination);
         if (!this.#canceled) {
@@ -204,7 +204,15 @@ export class CodexLoginHandle {
         });
         reject(error);
       });
-    }).finally(onFinish);
+    });
+    this.#completion = finishLogin();
+    async function finishLogin() {
+      try {
+        return await result;
+      } finally {
+        await onFinish?.();
+      }
+    }
   }
 
   public get loginId(): null {

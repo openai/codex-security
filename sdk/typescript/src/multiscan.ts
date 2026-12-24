@@ -48,7 +48,7 @@ import {
   sha256Text,
 } from "./contract.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isArray, isRecord } from "./record.js";
 import {
   BATCH_COST_EXHAUSTED,
   BatchCostPool,
@@ -90,6 +90,7 @@ import {
   UNSUPPORTED_GIT_ENVIRONMENT,
   resolveTargetPath,
   type ScanMode,
+  isPathTarget,
 } from "./targets.js";
 import {
   atOrAboveSeverity,
@@ -1763,7 +1764,7 @@ function registeredPaths(
   if (
     isRecord(target) &&
     target["kind"] === "paths" &&
-    Array.isArray(target["paths"])
+    isArray(target["paths"])
   )
     return target["paths"];
 }
@@ -1783,7 +1784,7 @@ function matchesRegisteredRequest(
     knowledgeBaseSnapshot,
   );
   const matches = (settings: ScanOptions): boolean => {
-    if (Array.isArray(settings.target)) {
+    if (isPathTarget(settings.target)) {
       if (scanRequestDigest(options.config, settings, checkout) === saved)
         return true;
       // A legacy digest could collapse symlink/.. traversal. Confirm the

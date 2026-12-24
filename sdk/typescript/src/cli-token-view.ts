@@ -108,7 +108,7 @@ export function formatOutputView(
   // SDK's) and include the formatter's trailing newline in the token count.
   const tokens: Pick<typeof tokenx, "estimateTokenCount" | "sliceByTokens"> =
     nativeWindow
-      ? createRequire(import.meta.resolve("incur"))("tokenx")
+      ? (createRequire(import.meta.resolve("incur"))("tokenx") as typeof tokenx)
       : tokenx;
   // Before dispatch, Incur pages argument errors themselves. Once a scan
   // returns data, even an empty selection must leave the error untouched.

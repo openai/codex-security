@@ -9,7 +9,7 @@ import type {
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
-import { asRecord } from "./record.js";
+import { asRecord, isArray } from "./record.js";
 import {
   normalizeScannerFindings,
   array,
@@ -145,7 +145,7 @@ export async function collectTenzaiFindings(
 }
 
 function reportRows(input: unknown) {
-  if (Array.isArray(input)) return input;
+  if (isArray(input)) return input;
   const document = record(input, "Tenzai report");
   if (document["items"] !== undefined) {
     const items = array(document["items"], "Tenzai findings");

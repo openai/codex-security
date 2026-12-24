@@ -342,7 +342,7 @@ export async function collectSonarIssues(
   runSonar?: SonarCommand,
 ): Promise<SonarCapture> {
   const suppliedEnvironment = options.environment ?? process.env;
-  const environment: NodeJS.ProcessEnv = Object.create(null);
+  const environment = Object.create(null) as NodeJS.ProcessEnv;
   for (const name in suppliedEnvironment)
     environment[name] = suppliedEnvironment[name];
   options = { ...options, cwd: resolve(options.cwd), environment };

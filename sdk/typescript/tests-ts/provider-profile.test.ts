@@ -84,7 +84,7 @@ const startupProviders = {
 
 async function readNativeConfig(home: string, command: CodexCommand) {
   const { readDeepScanRuntimeConfig } = await nativePermissionPreflight();
-  return readDeepScanRuntimeConfig({
+  const effective = await readDeepScanRuntimeConfig({
     codexPath: command.command,
     commandArgs: command.args,
     cwd: home,
@@ -104,6 +104,8 @@ async function readNativeConfig(home: string, command: CodexCommand) {
     signal: new AbortController().signal,
     context: "helper",
   });
+  if (!effective) throw new Error("Missing native configuration");
+  return effective;
 }
 
 test("native preflight preserves consent and attribution while reading exporters from its private home", async () => {
@@ -138,12 +140,12 @@ test("native preflight preserves consent and attribution while reading exporters
     "synthetic-helper-exporter",
   );
   const effective = await readNativeConfig(home, native);
-  expect(effective.analytics).toEqual({ enabled: false });
-  expect(effective.otel).toMatchObject({
+  expect(effective["analytics"]).toEqual({ enabled: false });
+  expect(effective["otel"]).toMatchObject({
     exporter: "none",
     environment: "synthetic-shared",
   });
-  expect(effective.responses_api_metadata).toEqual({
+  expect(effective["responses_api_metadata"]).toEqual({
     "synthetic.tag": "selected",
   });
   expect(await readFile(join(home, "config.toml"), "utf8")).toBe(sharedConfig);
@@ -151,8 +153,8 @@ test("native preflight preserves consent and attribution while reading exporters
     home,
     await providerPreflightCommand(resolveCodexCommand({}), {}),
   );
-  expect(next.analytics).toEqual({ enabled: true });
-  expect(next.responses_api_metadata ?? null).toBeNull();
+  expect(next["analytics"]).toEqual({ enabled: true });
+  expect(next["responses_api_metadata"] ?? null).toBeNull();
 });
 
 test.each([false, true])(
@@ -413,7 +415,7 @@ test("native startup selects a dotted profile with only its public provider meta
     },
   });
   const effective = await readNativeConfig(await temporaryDirectory(), command);
-  expect(effective.model_provider).toBe("synthetic.gateway");
+  expect(effective["model_provider"]).toBe("synthetic.gateway");
 });
 
 test.each([
@@ -435,7 +437,7 @@ test.each([
     const effective = readNativeConfig(home, native);
     if (selection === "")
       await expect(effective).rejects.toThrow("Model provider `` not found");
-    else expect((await effective).model_provider).toBe(selection);
+    else expect((await effective)["model_provider"]).toBe(selection);
   },
 );
 

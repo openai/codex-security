@@ -29,7 +29,7 @@ export interface OpenGrepImportOptions {
 
 // Occurrences are sorted by ID and can retain traces from nonadjacent input rows.
 const sourcePositions = new WeakMap<
-  ExternalFindings["findings"],
+  readonly unknown[],
   ReadonlyMap<string, readonly number[]>
 >();
 

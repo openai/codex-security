@@ -173,6 +173,9 @@ export function firstNonGlobal(
 type Commands = NonNullable<ReturnType<typeof Cli.toCommands.get>>;
 type CommandEntry = ReturnType<Commands["get"]>;
 
+// Incur erases the specific Zod object types when it stores commands in the registry.
+export type CommandSchema = z.ZodObject<Record<string, z.ZodType>>;
+
 /** Resolve the same leaf and output capabilities for dispatch and completion. */
 export function selectCommand(
   entry: CommandEntry,
@@ -210,7 +213,9 @@ export function selectCommand(
     selectedIndex = nextIndex;
   }
   const optionFields =
-    selected && "options" in selected ? selected.options?.shape : undefined;
+    selected && "options" in selected
+      ? (selected.options as CommandSchema | undefined)?.shape
+      : undefined;
   // Commands that publish a full investigation report can render HTML.
   const dependencyReport =
     !!optionFields?.["reportFile"] &&
@@ -329,7 +334,8 @@ function integrationGroups(
       description:
         "Check whether this CLI starts its MCP server and lists tools. To test the registered launcher, connect from your client.",
       options: z.object({}),
-      run: async () => JSON.parse(await builtin(["mcp", "doctor", "--json"])),
+      run: async (): Promise<unknown> =>
+        JSON.parse(await builtin(["mcp", "doctor", "--json"])),
     })
     .command("add", {
       description:

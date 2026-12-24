@@ -10,10 +10,11 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   deepMerge,
   inlineToml,
+  isJsonSetting,
   type JsonObject,
   type JsonValue,
 } from "./config.js";
-import { isRecord } from "./record.js";
+import { isArray, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import {
   captureCommandOutput,
@@ -51,7 +52,7 @@ function suppliedParentRouting(
   overrides: readonly string[],
 ): JsonObject | undefined {
   try {
-    const config: JsonObject = Object.create(null);
+    const config: JsonObject = { __proto__: null };
     for (const override of overrides) {
       const equals = override.indexOf("=");
       const key = override.slice(0, equals).trim();
@@ -66,7 +67,7 @@ function suppliedParentRouting(
             ? codeModeTable(next)
             : next;
         table = table[part] = Object.assign(
-          Object.create(null),
+          { __proto__: null },
           isRecord(child) ? child : {},
         );
       }
@@ -121,7 +122,7 @@ export async function readDeepScanParentConfig(
     plugin?: { marketplacePath: string; pluginName: string };
     pluginServers?: Record<string, unknown>;
   },
-): Promise<JsonObject | undefined> {
+): Promise<Record<string, unknown> | undefined> {
   const { codexOptions } = options;
   const config = codexOptions.config ?? {};
   const overrides = await preflightConfigOverrides(
@@ -172,10 +173,8 @@ export async function readDeepScanParentConfig(
         context: "parent-config",
         plugin: options.plugin,
       },
-      (
-        config: JsonObject,
-        hasEmptyCatalog: (server: string) => Promise<boolean>,
-      ) => inspectFilteredPeers(config, options.pluginServers, hasEmptyCatalog),
+      (config, hasEmptyCatalog) =>
+        inspectFilteredPeers(config, options.pluginServers, hasEmptyCatalog),
     ),
   );
 }
@@ -205,7 +204,7 @@ function* competingPeers(servers: Record<string, unknown>) {
 }
 
 function parentRegistrations(
-  config: JsonObject,
+  config: Record<string, unknown>,
   pluginServers?: Record<string, unknown>,
 ) {
   // Native registrations take precedence over the selected plugin's entries.
@@ -228,10 +227,10 @@ function parentRegistrations(
 }
 
 async function inspectFilteredPeers(
-  config: JsonObject,
+  config: Record<string, unknown>,
   pluginServers: Record<string, unknown> | undefined,
   hasEmptyCatalog: (server: string) => Promise<boolean>,
-): Promise<JsonObject> {
+): Promise<Record<string, unknown>> {
   const registrations = parentRegistrations(config, pluginServers);
   if (!registrations || registrations.editable) return config;
   const { configured, peers } = registrations;
@@ -245,13 +244,17 @@ async function inspectFilteredPeers(
   return { ...config, mcp_servers: routing };
 }
 
+function isJsonArray(value: unknown): value is JsonValue[] {
+  return isArray(value) && value.every(isJsonSetting);
+}
+
 function normalizedServerName(server: string): string {
   return server.replace(/[-.:@/]/gu, "_");
 }
 
 /** Keep direct dispatch scoped to the original SDK coordinator turn and MCP server. */
 export function deepScanParentToolOverrides(
-  config: JsonObject,
+  config: Record<string, unknown>,
   pluginServers: Record<string, unknown>,
 ): string[] {
   const features = config["features"] ?? {};
@@ -261,7 +264,7 @@ export function deepScanParentToolOverrides(
     return [];
   const direct =
     (isRecord(mode) ? mode["direct_only_tool_namespaces"] : undefined) ?? [];
-  if (!Array.isArray(direct)) return [];
+  if (!isJsonArray(direct)) return [];
 
   const owner = PLUGIN_NAME;
   let required = [prefixedNamespace, bareNamespace];
@@ -270,7 +273,7 @@ export function deepScanParentToolOverrides(
   if (!registrations) return [];
   const { peers, omitted, editable } = registrations;
   if (editable) {
-    if (omitted != null && !Array.isArray(omitted)) return [];
+    if (omitted != null && !isJsonArray(omitted)) return [];
     const surfaces = omitted ?? [];
     if (surfaces.includes("code_mode") && surfaces.includes("deferred"))
       return [];
@@ -292,7 +295,7 @@ export function deepScanParentToolOverrides(
   const current = namespace(owner);
   if (occupied.has(current)) {
     const excluded = isRecord(mode) ? mode["excluded_tool_namespaces"] : null;
-    const routed = Array.isArray(excluded) ? [...direct, ...excluded] : direct;
+    const routed = isArray(excluded) ? [...direct, ...excluded] : direct;
     // Moving the owner also renames its peers. Keep names that the caller
     // explicitly routed or excluded from Code Mode.
     if (
@@ -310,7 +313,7 @@ export function deepScanParentToolOverrides(
     overrides.push(
       `features.non_prefixed_mcp_tool_names=${inlineToml({
         enabled: true,
-        server_names: [...(Array.isArray(selected) ? selected : []), owner],
+        server_names: [...(isJsonArray(selected) ? selected : []), owner],
       })}`,
     );
     required = [bareNamespace];
@@ -344,7 +347,7 @@ export async function* runDeepScan(
   const profile = await nativeProfileClient(options.pluginRoot);
   const configured = options.codexOptions;
   const { command, environment } = await deepScanLaunch(options);
-  const session = (await withCodexPreflightLock(
+  const session = await withCodexPreflightLock(
     environment,
     options.signal,
     () =>
@@ -364,12 +367,7 @@ export async function* runDeepScan(
           options.prompt +
           "\n\nThe host runs this Deep Scan coordinator directly and owns finalization. This saved request supplies context for later follow-up; do not start a replacement scan.",
       }),
-  )) as {
-    threadId: string;
-    model: string;
-    reasoningEffort?: string;
-    permissionProfile: unknown;
-  };
+  );
   yield { type: "thread.started", thread_id: session.threadId };
   options.signal.throwIfAborted();
   const node = process.versions["bun"]
