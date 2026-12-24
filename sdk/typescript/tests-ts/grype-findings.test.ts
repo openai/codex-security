@@ -426,7 +426,7 @@ const upgrades = [
   "lib/parser-{v}.jar",
   "app.war!/WEB-INF/lib/parser-{v}.jar",
   "site-packages/parser-{v}.dist-info/METADATA",
-  "parser-{v}-py3.8.egg-info/PKG-INFO",
+  "parser-{v}-py3.8.egg-info/licenses/LICENSE",
   wheel,
   "bundle.zip!/" + wheel,
   "specifications/parser-{v}-aarch64-linux.gemspec",
@@ -465,7 +465,8 @@ test("only an exact version in the package's own filename is ignored", () => {
       .source_finding_id;
   for (const template of [
     "parser-{v}.3.jar",
-    "parser-{v}.3.dist-info/METADATA",
+    "parser-{v}.3.dist-info/licenses/LICENSE",
+    "other-{v}.dist-info/licenses/LICENSE",
     "other-{v}.jar",
     "parser-{v}/lib/parser.jar",
     "pkg/mod/example.net/parent@v{v}/go.mod",
@@ -493,10 +494,16 @@ test("Python metadata can change distribution spelling and drop files across ver
       })),
     });
   const older = python("Flask_Cors", "3.0.8", "METADATA", "top_level.txt");
-  const newer = python("flask-cors", "3.0.9", "METADATA");
+  const newer = python(
+    "flask-cors",
+    "3.0.9",
+    "METADATA",
+    "licenses/LICENSE",
+    "licenses/flask-cors-3.0.9.txt",
+  );
   const { findings } = normalizeGrypeFindings(report(older, newer));
   expect(findings).toHaveLength(1);
-  expect(findings[0]!.evidence.locations).toHaveLength(3);
+  expect(findings[0]!.evidence.locations).toHaveLength(5);
   expect(findings[0]!.evidence.packages!.map((p) => p.name)).toEqual([
     "Flask_Cors",
     "flask-cors",

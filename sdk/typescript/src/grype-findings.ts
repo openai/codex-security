@@ -282,19 +282,18 @@ function installationKey(artifactName: string, version: string | null) {
   return (path: string) => {
     if (path.includes("\0")) throw new Error("Grype paths cannot contain NUL.");
     if (!version) return path;
-    // NuGet archives use <id>.<version> with a case-insensitive package ID.
-    const nuget = /\.(?:symbols\.nupkg|s?nupkg)$/iu.exec(path);
-    if (nuget) {
-      const stem = path.slice(path.lastIndexOf("/") + 1, nuget.index);
-      if (stem.toLowerCase() === (artifactName + "." + version).toLowerCase())
-        return path.slice(0, nuget.index - version.length) + "\0" + nuget[0];
-    }
     const parts = path.split("/");
+    const file = parts.length - 1;
+    // A metadata directory owns its descendants, even versioned filenames.
+    const metadata = parts.findLastIndex(
+      (part, index) => index < file && /\.(?:dist|egg)-info$/u.test(part),
+    );
     for (const [index, tail] of [
-      [parts.length - 1, /^(?:$|-|\.\D)/u],
-      [parts.length - 2, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
+      [metadata, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
+      [file, /^(?:$|-|\.\D)/u],
     ] as const) {
-      const part = parts[index] ?? "";
+      if (index < 0) continue;
+      const part = parts[index]!;
       // Skip separators inside the package name and check just one version boundary.
       const [boundary] = part.matchAll(pythonNameSeparator).drop(separators);
       if (!boundary || !part.startsWith(marker, boundary.index)) continue;
@@ -303,8 +302,15 @@ function installationKey(artifactName: string, version: string | null) {
       const end = part.slice(boundary.index + marker.length);
       if (!tail.test(end)) continue;
       // A versioned installation remains distinct from a literal x.jar.
-      parts[index] = (index === parts.length - 1 ? prefix : name) + "\0" + end;
+      parts[index] = (index === file ? prefix : name) + "\0" + end;
       return parts.slice(0, index + 1).join("/");
+    }
+    // NuGet archives use <id>.<version> with a case-insensitive package ID.
+    const nuget = /\.(?:symbols\.nupkg|s?nupkg)$/iu.exec(path);
+    if (nuget) {
+      const stem = path.slice(path.lastIndexOf("/") + 1, nuget.index);
+      if (stem.toLowerCase() === (artifactName + "." + version).toLowerCase())
+        return path.slice(0, nuget.index - version.length) + "\0" + nuget[0];
     }
     return path;
   };
