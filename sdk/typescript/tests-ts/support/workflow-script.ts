@@ -63,6 +63,7 @@ export function runWorkflowScript(
 codex-security() {
   printf '%s\\0' "$@" > "$ARGUMENTS_PATH"
   printf '{"mock":true}\\n'
+  printf '%s' "\${MOCK_STDERR:-}" >&2
   return "$MOCK_EXIT_CODE"
 }
 ${script}`;

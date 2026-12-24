@@ -1,3 +1,4 @@
+import type { ReviewRequest, ReviewRunner } from "./record-review.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
 import {
   bundledSeverityRubric,
@@ -56,14 +57,9 @@ export type ClassifySeverityRecordsInput = z.infer<
   typeof classifySeverityRecordsInputSchema
 >;
 
-export interface SeverityClassificationReviewRequest {
-  requestId: string;
+export interface SeverityClassificationReviewRequest extends ReviewRequest {
   stage: "severity-classification";
-  model: string;
   effort: ClassifySeverityRecordsInput["effort"];
-  trustedInstructions: string;
-  prompt: string;
-  schema: unknown;
 }
 
 export type SeverityRecordDiagnosticCode =
@@ -88,12 +84,7 @@ export interface ClassifySeverityRecordsOptions {
   onDiagnostic?: (code: SeverityRecordDiagnosticCode, ordinal?: number) => void;
   /** Independent reviews per record: integer 1–10, default 3. */
   classificationRuns?: number;
-  reviewRunner: {
-    run(
-      request: SeverityClassificationReviewRequest,
-      options?: { signal?: AbortSignal },
-    ): Promise<unknown>;
-  };
+  reviewRunner: ReviewRunner<SeverityClassificationReviewRequest>;
   signal?: AbortSignal;
 }
 
