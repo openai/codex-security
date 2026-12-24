@@ -593,16 +593,12 @@ export class DeepScanCoordinator {
 
   private scheduleDiscoveryDeadline(): void {
     const now = this.clock.now();
-    const createdAt =
-      this.state.createdAt === undefined
-        ? now
-        : Date.parse(this.state.createdAt);
-    const startedAt = Number.isFinite(createdAt) ? createdAt : now;
     const remainingMs =
       discoveryCutoff(
-        startedAt,
+        this.state.createdAt,
         this.state.config.maxTimeHours,
         this.options.discoveryTimeoutMs,
+        now,
       ) - now;
     if (remainingMs <= 0) {
       this.stopDiscoveryAtDeadline();

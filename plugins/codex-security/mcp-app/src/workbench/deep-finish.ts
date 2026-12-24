@@ -10,7 +10,7 @@ import {
 } from "./deep-coordinator";
 import { checkedPath, timestamp, upsert } from "./deep-workers";
 import type { DeepState } from "./deep-state";
-import { completionTime } from "./completion-time";
+import { discoveryCutoff } from "../deep-scan/deadline";
 import type { DatabaseSync } from "node:sqlite";
 
 export function requireDeepScanWorkersFinished(
@@ -79,14 +79,9 @@ export const finish = z.strictObject({
 });
 
 export function deadlineReached(state: DeepState) {
-  const start = completionTime(state.createdAt);
-  if (!start) throw new DeepStateUnavailable();
-  const seconds =
-    Date.now() / 1000 -
-    start.second -
-    Number("0." + start.fraction.slice(0, 6));
-  const deadline = state.config.maxTimeHours * 3600;
-  return seconds >= deadline;
+  const cutoff = discoveryCutoff(state.createdAt, state.config.maxTimeHours);
+  if (!Number.isFinite(cutoff)) throw new DeepStateUnavailable();
+  return Date.now() >= cutoff;
 }
 
 export function finishDeepScan(

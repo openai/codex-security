@@ -1,17 +1,21 @@
 import { completionTime } from "../workbench/completion-time.ts";
 
+// Saved runs have microsecond precision. Round up once, before adding
+// epoch seconds, so discovery, progress and finalization share a cutoff.
 export function discoveryCutoff(
-  start: number,
+  createdAt?: string,
   maxTimeHours = 96,
-  timeoutMs = maxTimeHours * 60 * 60 * 1_000,
+  timeoutMs = maxTimeHours * 3_600_000,
+  fallbackStart = NaN,
 ) {
-  return start + timeoutMs;
+  const start = completionTime(createdAt);
+  if (!start) return fallbackStart + Math.ceil(timeoutMs);
+  const micros = Number(start.fraction.slice(0, 6).padEnd(6, "0"));
+  return start.second * 1000 + Math.ceil(micros / 1000 + timeoutMs);
 }
 
-// Report the first millisecond when rejoining cannot start discovery.
-// Without a saved start time, the coordinator's fallback depends on when it starts.
 export function discoveryDeadlineAt(createdAt?: string, maxTimeHours?: number) {
-  if (!createdAt || !completionTime(createdAt)) return;
-  const cutoff = discoveryCutoff(Date.parse(createdAt), maxTimeHours);
-  return new Date(Math.ceil(cutoff)).toJSON() ?? undefined;
+  return (
+    new Date(discoveryCutoff(createdAt, maxTimeHours)).toJSON() ?? undefined
+  );
 }

@@ -178,8 +178,8 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   }
   // An offset start and a fractional millisecond cutoff exercise UTC
   // conversion and the first millisecond when discovery can no longer start.
-  setDeadline.run("2000-01-02T01:00:00.123+01:00", 0.5000001);
-  await check(true, "2000-01-02T00:30:00.124Z");
+  setDeadline.run("2000-01-02T01:00:00.123800+01:00", 0.5000001);
+  await check(true, "2000-01-02T00:30:00.125Z");
   const replies = await Promise.all([start(2), start(2)]);
   assert.equal(
     replies.filter((r) => r.coordinatorDisposition === "adopted").length,
