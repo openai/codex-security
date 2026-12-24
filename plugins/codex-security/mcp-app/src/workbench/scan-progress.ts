@@ -183,7 +183,7 @@ function modelProgress(database: DatabaseSync, scanId: string) {
   return {
     scanId,
     progress: scanProgressResult(database, scanId).progress,
-    userContext: JSON.parse(String(row.context)),
+    userContext: JSON.parse(String(row.context)) as string | null,
     ...(warnings.length ? { warnings } : {}),
   };
 }

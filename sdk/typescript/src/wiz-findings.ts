@@ -5,7 +5,7 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type { ImportedRepositoryReference } from "./external-import-models.js";
-import { asRecord, canonicalJson } from "./record.js";
+import { asRecord, canonicalJson, isArray } from "./record.js";
 import {
   exclusionReason,
   parseJsonOrJsonl,
@@ -310,7 +310,7 @@ function repositoryFinding(
 
 function records(payload: unknown): FindingInput {
   const repositories: FindingInput["repositories"] = new Map();
-  if (Array.isArray(payload))
+  if (isArray(payload))
     return { records: payload.map((value) => ({ value })), repositories };
   const envelope = asRecord(payload);
   if (!envelope)

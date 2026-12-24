@@ -1,4 +1,4 @@
-import { nodeErrorCode } from "./record.js";
+import { asRecord, nodeErrorCode } from "./record.js";
 import { isNonEmptyString } from "./value.js";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -110,7 +110,7 @@ function resolveUpdate(
   if (modules >= 0) {
     try {
       const text = readFileSync(join(directory, "package.json"), "utf8");
-      manifest = JSON.parse(text.replace(/^\uFEFF/u, ""));
+      manifest = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
     } catch (error) {
       if (nodeErrorCode(error) !== "ENOENT") throw error;
     }
@@ -300,7 +300,10 @@ async function runGlobalNpm(
       env,
       stdio: ["ignore", process.stderr, process.stderr],
     });
-    const [code, signal] = await once(child, "close");
+    const [code, signal] = (await once(child, "close")) as [
+      number | null,
+      NodeJS.Signals | null,
+    ];
     if (code !== 0)
       throw new Error(`npm install exited with ${signal ?? code}.`);
   } finally {

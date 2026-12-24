@@ -87,7 +87,8 @@ export function validateComparison(
       "Scan comparison matches must identify distinct scan findings.";
     if (!Array.isArray(ids) || !ids.length) throw new Error(error);
     for (const id of ids) {
-      if (!allowed.has(id) || used.has(id)) throw new Error(error);
+      if (typeof id !== "string" || !allowed.has(id) || used.has(id))
+        throw new Error(error);
       used.set(id, group);
     }
   }

@@ -116,7 +116,8 @@ import {
   type NativeCodexConfig,
   type JsonObject,
 } from "./config.js";
-import { asRecord, isRecord, nodeErrorCode } from "./record.js";
+import type { RestorationIdentity } from "./contract-helpers.js";
+import { asRecord, isArray, isRecord, nodeErrorCode } from "./record.js";
 import {
   campaignExecutable,
   inspectTrustedExecutable,
@@ -513,11 +514,9 @@ export async function acquireCodexSecurityCredentialHomeLock(
       throw error;
     }
 
-    const heartbeat = setInterval(async () => {
-      try {
-        const now = new Date();
-        await utimes(lock, now, now);
-      } catch {}
+    const heartbeat = setInterval(() => {
+      const now = new Date();
+      utimes(lock, now, now).catch(() => {});
     }, CREDENTIAL_LOCK_HEARTBEAT_MILLISECONDS);
     heartbeat.unref();
 
@@ -1174,11 +1173,13 @@ export async function runWorkbench(
       request = JSON.stringify(stateDirectory);
     } else if (command && args.length === 1 && input !== undefined) {
       // Validate exactly one document, then preserve numeric precision on the wire.
-      const payload = JSON.parse(input);
+      const payload: unknown = JSON.parse(input);
       if (command === "finding-workflow") {
-        command = ["get-review", "save-review"].includes(payload?.action)
-          ? "finding-workflow-review"
-          : "finding-workflow-state";
+        const action = asRecord(payload)?.["action"];
+        command =
+          action === "get-review" || action === "save-review"
+            ? "finding-workflow-review"
+            : "finding-workflow-state";
       }
       request = `{"stateDirectory":${JSON.stringify(stateDirectory)},"payload":${input}}`;
     } else {
@@ -1459,8 +1460,20 @@ export async function scanArtifactWriter(
     return result.stdout;
   }
   return {
-    scanRestorationIdentity: async (path: string) =>
-      JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
+    async scanRestorationIdentity(
+      path: string,
+    ): Promise<RestorationIdentity | null> {
+      const value: unknown = JSON.parse(
+        await invoke("identify", [path], undefined, options?.signal),
+      );
+      if (!isArray(value) || value.length !== 3) return null;
+      const [root, device, inode] = value;
+      return typeof root === "string" &&
+        typeof device === "string" &&
+        typeof inode === "string"
+        ? [root, device, inode]
+        : null;
+    },
     projectSavedModel: (
       path: string | readonly string[],
       signal?: AbortSignal,
@@ -2482,7 +2495,7 @@ async function pluginRuntimeProjection(
   }
   const launcher = "launch_codex_security_mcp_sdk";
   const environment = server["env_vars"];
-  if (environment !== undefined && !Array.isArray(environment)) return files;
+  if (environment !== undefined && !isArray(environment)) return files;
   server["env_vars"] = [
     ...(environment ?? []),
     ...[
@@ -2554,15 +2567,11 @@ export async function codexExecutableReadPaths(
   const executable = await realpath(command);
   const packageJson = resolve(dirname(executable), "..", "package.json");
   try {
-    const metadata = JSON.parse(await readFile(packageJson, "utf8"));
-    if (
-      metadata?.name !== "@openai/codex" ||
-      typeof metadata.bin?.codex !== "string"
-    )
+    const metadata = asRecord(JSON.parse(await readFile(packageJson, "utf8")));
+    const bin = asRecord(metadata?.["bin"])?.["codex"];
+    if (metadata?.["name"] !== "@openai/codex" || typeof bin !== "string")
       return [executable];
-    const launcher = await realpath(
-      resolve(dirname(packageJson), metadata.bin.codex),
-    );
+    const launcher = await realpath(resolve(dirname(packageJson), bin));
     if (launcher !== executable) return [executable];
   } catch {
     // A custom executable need not belong to a readable, valid npm package.

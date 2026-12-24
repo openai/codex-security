@@ -12,7 +12,7 @@ import {
   dependencyGraphEvidenceDocument,
   dependencyGraphEvidenceFormat,
 } from "./graph-evidence.js";
-import { asRecord, isRecord } from "../record.js";
+import { asRecord, isArray, isRecord } from "../record.js";
 import { parseJson } from "../value.js";
 
 // An external tool can advertise an unbounded chain of resources. These limits
@@ -371,8 +371,9 @@ export function createDependencyLinkedResourceCapture({
       if (resource.receipt === undefined)
         resource.receipt = await capture(resource);
       const parts = resource.receipt?.result["contents"];
-      if (!Array.isArray(parts)) continue;
+      if (!isArray(parts)) continue;
       for (const part of parts) {
+        if (!isRecord(part)) continue;
         const mime = part["mimeType"];
         const asJson =
           mime == null ? interpretation === "json" : jsonMime(mime);

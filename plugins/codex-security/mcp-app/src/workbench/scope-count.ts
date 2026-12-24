@@ -1,3 +1,4 @@
+import { asRecord } from "../record";
 import type { DatabaseSync } from "node:sqlite";
 import { asciiJson } from "../helpers/json";
 import { readCompletionFile } from "./completion-binding";
@@ -17,10 +18,10 @@ export function scopeCount(db: DatabaseSync, id: string, dir: string) {
     .get(id);
   if (!row) return null;
   try {
-    const [target, json] = JSON.parse(String(row.data));
-    const recipe = JSON.parse(json);
-    if (recipe?.target?.kind !== "paths") return null;
-    const repositories = [target, recipe.repository].filter(
+    const [target, json] = JSON.parse(String(row.data)) as [string, string];
+    const recipe = asRecord(JSON.parse(json));
+    if (asRecord(recipe?.target)?.kind !== "paths") return null;
+    const repositories = [target, recipe?.repository].filter(
       (value): value is string => typeof value === "string",
     );
     const max = Math.max(
@@ -32,14 +33,18 @@ export function scopeCount(db: DatabaseSync, id: string, dir: string) {
       max,
     );
     if (!bytes) return null;
-    const report = JSON.parse(
-      new TextDecoder("utf8", { fatal: true }).decode(bytes),
-      (key, item: unknown, context?: { source?: string }) =>
-        key === "count" && !/^-?\d+$/u.test(context?.source ?? "")
-          ? null
-          : item,
+    const report = asRecord(
+      JSON.parse(
+        new TextDecoder("utf8", { fatal: true }).decode(bytes),
+        (key, item: unknown, context?: { source?: string }) =>
+          key === "count" && !/^-?\d+$/u.test(context?.source ?? "")
+            ? null
+            : item,
+      ),
     );
     return report?.scanId === id &&
+      typeof report.repository === "string" &&
+      typeof report.count === "number" &&
       repositories.includes(report.repository) &&
       Number.isSafeInteger(report.count) &&
       report.count >= 0

@@ -39,6 +39,13 @@ export const validatedFileDigests = new WeakMap<
 
 export class ContractSchemaError extends ContractValidationError {}
 
+/** Require the document envelope before the plugin validates draft contents. */
+export function draftObject(value: unknown, name: string) {
+  if (!isRecord(value))
+    throw new ContractSchemaError(`Invalid scan draft ${name}.`);
+  return value;
+}
+
 type LoadContractOptions = {
   pluginRoot: string;
   expectedScanId?: string;

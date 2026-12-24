@@ -16,7 +16,7 @@ import {
 import { isWithin } from "./trusted-executable.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import { resolve } from "node:path";
-import { resolveTargetPath } from "./targets.js";
+import { isPathTarget, resolveTargetPath } from "./targets.js";
 import type { ScanOptions } from "./api.js";
 import { DEFAULT_SCAN_MODE } from "./scan-settings.js";
 import type { LoadedContract } from "./contract.js";
@@ -96,7 +96,7 @@ export function scanRequestDigest(
       ...workflowOptions(options),
       telemetryContext: legacyTelemetryContext,
       ...(repository !== undefined &&
-        Array.isArray(target) && {
+        isPathTarget(target) && {
           target: {
             paths: target.map((path) =>
               resolveTargetPath(expandHome(path), repository),

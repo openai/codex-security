@@ -1,5 +1,6 @@
 import { errorMessage } from "../errors.js";
 import type { Finding } from "../models.js";
+import { isArray, isRecord } from "../record.js";
 import { VERSION } from "../version.js";
 import { createEmbeddingEncoder } from "./embedding-tokenizer.js";
 import { FindingsError } from "./errors.js";
@@ -245,13 +246,13 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
         `${returned}. Expected ${JSON.stringify(this.model)}`,
       );
     }
-    if (!Array.isArray(payload.data) || payload.data.length !== chunks.length) {
+    if (!isArray(payload.data) || payload.data.length !== chunks.length) {
       throw invalidEmbeddingResponse();
     }
     const seen = new Set<number>();
     for (const item of payload.data) {
-      const index: unknown = item?.index;
-      const embedding: unknown = item?.embedding;
+      if (!isRecord(item)) throw invalidEmbeddingResponse();
+      const { index, embedding } = item;
       if (!Array.isArray(embedding)) throw invalidEmbeddingResponse();
       if (embedding.length !== this.dimensions) {
         throw invalidEmbeddingResponse(

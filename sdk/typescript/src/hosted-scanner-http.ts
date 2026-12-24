@@ -80,7 +80,7 @@ export function scannerEnvironmentValue(
     for (
       let owner: object | null = environment;
       owner && owner !== process.env;
-      owner = Object.getPrototypeOf(owner)
+      owner = Reflect.getPrototypeOf(owner)
     ) {
       if (Object.hasOwn(owner, key)) return true;
     }

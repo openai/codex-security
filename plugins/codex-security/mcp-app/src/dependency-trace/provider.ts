@@ -27,6 +27,7 @@ import {
   type TrustedExecutable,
 } from "../trusted-executable.ts";
 import { catalogEvidence, catalogNames, maxCatalogBytes } from "./catalog.ts";
+import { asRecord } from "../record.ts";
 import { configIdentity } from "./rule-config.ts";
 import type { DiscoveryScope } from "./discovery-scope.ts";
 import {
@@ -93,7 +94,7 @@ function empty(reason: string): ScopeResult {
 
 function nativeDiagnostics(stdout: string): string {
   try {
-    const parsed = JSON.parse(stdout);
+    const parsed = asRecord(JSON.parse(stdout));
     if (Array.isArray(parsed?.errors) && parsed.errors.length > 0)
       return JSON.stringify(parsed.errors);
   } catch {
@@ -203,7 +204,8 @@ async function invoke(
       });
       source.pipe(child.stdin!);
     }
-    const [code] = await once(child, "close");
+    await once(child, "close");
+    const code = child.exitCode;
     signal.throwIfAborted();
     if (inputError) throw inputError;
     if (truncated && !mode)
@@ -475,18 +477,22 @@ async function findProjectReferences(
       ? "Project reference output exceeded the byte limit."
       : undefined;
     for (const row of stdout.toString().split("\n").slice(0, -1)) {
-      const { type, data } = JSON.parse(row);
-      if (type !== "match") continue;
-      if (
-        typeof data.path.text !== "string" ||
-        typeof data.lines.text !== "string"
-      ) {
+      const result = asRecord(JSON.parse(row));
+      if (result?.type !== "match") continue;
+      const data = asRecord(result.data);
+      const path = asRecord(data?.path)?.text;
+      const text = asRecord(data?.lines)?.text;
+      if (typeof path !== "string" || typeof text !== "string") {
         reason ??= "A matching path or line was not UTF-8.";
         continue;
       }
-      if (!component.test(data.lines.text)) continue;
+      if (!component.test(text)) continue;
+      if (typeof data?.line_number !== "number") {
+        reason ??= "A matching line had no line number.";
+        continue;
+      }
       references.push({
-        path: checkoutPath(root, data.path.text),
+        path: checkoutPath(root, path),
         line: data.line_number,
       });
     }
@@ -572,9 +578,11 @@ export function localProvider(
   }
 
   async function checkoutGit() {
-    const metadata = await lstat(join(root, ".git")).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-    });
+    const metadata = await lstat(join(root, ".git")).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      },
+    );
     if (!metadata) return undefined;
     const git = await tool("git");
     if (!git)
@@ -846,7 +854,8 @@ export function localProvider(
       ruleExecution = {
         id: configIdentity([identity.sha256, engine, taint]).sha256,
         configSha256: identity.sha256,
-        config: JSON.parse(identity.text),
+        // Snapshot precisely the serialized executedConfig sent to the engine.
+        config: JSON.parse(identity.text) as ReturnType<typeof executedConfig>,
         engine: engine!,
         taintIntrafile: taint,
       };

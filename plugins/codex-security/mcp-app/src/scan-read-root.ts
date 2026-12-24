@@ -224,7 +224,8 @@ function heldFile(descriptor: number) {
     },
     async readAndClose() {
       const chunks: Buffer[] = [];
-      for await (const chunk of this.takeReadStream()) chunks.push(chunk);
+      const stream: AsyncIterable<Buffer> = this.takeReadStream();
+      for await (const chunk of stream) chunks.push(chunk);
       return Buffer.concat(chunks);
     },
   };

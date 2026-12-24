@@ -1,6 +1,6 @@
 import { workbenchArgs } from "./workbench-arguments.js";
 import { existsSync } from "node:fs";
-import { isRecord } from "./record.js";
+import { isArray, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import { dirname, join } from "node:path";
 import {
@@ -182,7 +182,7 @@ export function resolveMatchingBatch(
   ): readonly Finding[] {
     const rows =
       findingsByScanId === undefined ? inline : findingsByScanId?.[scanId];
-    if (!Array.isArray(rows))
+    if (!isArray(rows))
       throw new CodexSecurityError(
         `Matching plan is missing findings for scan ${scanId}.`,
       );
@@ -974,7 +974,7 @@ export async function matchCompletedScan(
   );
   const previousScans = new Set(
     options.previousFindings.flatMap((finding) =>
-      Array.isArray(finding["knownScanIds"]) ? finding["knownScanIds"] : [],
+      isArray(finding["knownScanIds"]) ? finding["knownScanIds"] : [],
     ),
   );
   const dismissals = new Set(
@@ -1467,7 +1467,7 @@ export async function comparisonEnvironment(
 }
 
 function indexOccurrences(input: ScanComparisonInput) {
-  if (!Array.isArray(input.before) || !Array.isArray(input.after))
+  if (!isArray(input.before) || !isArray(input.after))
     throw new CodexSecurityError("Scan comparison findings must be arrays.");
   const before = new Map<string, Finding>();
   const after = new Map<string, Finding>();

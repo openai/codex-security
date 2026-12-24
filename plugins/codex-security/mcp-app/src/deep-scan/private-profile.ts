@@ -17,7 +17,7 @@ export function mergeConfigTables(
         isRecord(inherited) && isRecord(value)
           ? mergeConfigTables(inherited, value)
           : value,
-      ];
+      ] as const;
     }),
   ]);
 }

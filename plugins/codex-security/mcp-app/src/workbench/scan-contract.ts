@@ -3,10 +3,44 @@ import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
 import type { TargetKind } from "../models";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
+
+export function expectedCoverageMode(scan: Row) {
+  if (scan.mode === "diff") {
+    switch (scan.diff_target_kind) {
+      case "commit":
+        return "commit";
+      case "range":
+        return "branch_diff";
+      case "working_tree":
+        return "working_tree";
+      case null:
+      default:
+        throw new Error(
+          "This migrated diff scan does not have a validated change set.",
+        );
+    }
+  }
+  const target = scanRecipe(scan)?.target;
+  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
+    return "scoped_path";
+  return scan.mode === "deep" ? "deep_repository" : "repository";
+}
+
+export function storedCompletionWarnings(scan: Row): string[] {
+  const warnings: unknown = JSON.parse(String(scan.completion_warnings_json));
+  if (
+    !isArray(warnings) ||
+    !warnings.every((warning) => typeof warning === "string")
+  )
+    throw new Error(
+      "Stored scan completion warnings must be a list of strings.",
+    );
+  return warnings;
+}
 
 export function storedDiffTarget(row: Row) {
   if (!row.diff_target_kind) return null;

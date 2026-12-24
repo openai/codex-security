@@ -10,13 +10,16 @@ import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
 import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
-  expectedCoverageMode,
   completionTarget,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
 import { completionDocument, usesExternalCoverage } from "./completion-parent";
-import { scanContract, scanRecipe } from "./scan-contract";
+import {
+  expectedCoverageMode,
+  scanContract,
+  scanRecipe,
+} from "./scan-contract";
 
 type Row = Record<string, unknown>;
 const deferredReason =
@@ -248,10 +251,11 @@ export function budgetDraft(
   if (!limitations.includes(reason)) limitations.push(reason);
   if (
     !deferred.some(
-      (row) =>
-        row?.reason === reason ||
-        (typeof row?.reason === "string" &&
-          row.reason.startsWith(deferredReason + ": ")),
+      (row: unknown) =>
+        isRecord(row) &&
+        (row.reason === reason ||
+          (typeof row.reason === "string" &&
+            row.reason.startsWith(deferredReason + ": "))),
     )
   )
     deferred.push({ id: "scan-cost-limit", reason });

@@ -228,7 +228,7 @@ function retain(state: RunState, result: MultiPassPatchResult) {
     result.status === "accepted" ? result.candidate.patch_id : null;
 }
 
-function readState(raw: unknown): RunState {
+export function readState(raw: unknown): RunState {
   const saved = stateSchema.parse(raw);
   if (saved.version === 4) return saved;
   // Check every redundant v3 copy before discarding it. Never prefer a

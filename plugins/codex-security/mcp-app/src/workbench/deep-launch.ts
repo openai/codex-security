@@ -1,3 +1,4 @@
+import { asRecord } from "../record";
 import { instructionDigest } from "./instruction-digest";
 import { optionalText } from "./scan-text";
 import { randomUUID } from "node:crypto";
@@ -146,12 +147,16 @@ async function attemptLaunch<T>(
           throw new Error(
             "The saved scan no longer matches the selected repository checkout.",
           );
-        const config = JSON.parse(String(previous.deep_scan_config_json));
+        const config = asRecord(
+          JSON.parse(String(previous.deep_scan_config_json)),
+        );
         return result(String(previous.id), {
           startDisposition: "joined",
-          ...(config?.validation && {
-            validationProviderConfiguration: config.validation,
-          }),
+          ...(config?.validation
+            ? {
+                validationProviderConfiguration: config.validation,
+              }
+            : {}),
         });
       }
       const consent = pending();

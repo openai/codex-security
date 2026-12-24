@@ -225,7 +225,7 @@ export async function appliedDigest(
   }
 
   const retained = new Set<string>(
-    JSON.parse(current.replay_paths_json ?? "[]"),
+    JSON.parse(current.replay_paths_json ?? "[]") as string[],
   );
 
   const replaySelection = (root: string) =>

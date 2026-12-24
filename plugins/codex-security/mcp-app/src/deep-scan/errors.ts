@@ -59,7 +59,9 @@ function isAccessDenied(reason: string): boolean {
   let code: unknown;
   if (body.trimStart().startsWith("{")) {
     try {
-      const { detail, error } = JSON.parse(body);
+      const parsed = asRecord(JSON.parse(body));
+      const detail = asRecord(parsed?.detail);
+      const error = asRecord(parsed?.error);
       // Native 403s prefer detail.code to error.code, then the auth header.
       const [first, second] = forbidden ? [detail, error] : [error, detail];
       code = typeof first?.code === "string" ? first.code : second?.code;

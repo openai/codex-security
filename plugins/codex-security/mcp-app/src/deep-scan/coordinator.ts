@@ -585,7 +585,9 @@ export class DeepScanCoordinator {
       return;
     }
     this.heartbeatTimeout = setTimeout(() => {
-      void this.renewHeartbeat();
+      void this.renewHeartbeat().catch((error: unknown) => {
+        this.logFailure("coordinator_heartbeat_failed", error);
+      });
     }, this.options.heartbeatIntervalMs ?? COORDINATOR_HEARTBEAT_INTERVAL_MS);
     this.heartbeatTimeout.unref?.();
   }

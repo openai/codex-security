@@ -6,7 +6,7 @@ import { repositoryFilePath } from "./scanner-import.js";
 import { errorMessage } from "./errors.js";
 import { compareTimestamps } from "./timestamps.js";
 import { validationBatch, validationRecord } from "./validation-batch.js";
-import { asRecord } from "./record.js";
+import { asRecord, isArray } from "./record.js";
 import {
   continuumClient,
   continuumCommand,
@@ -116,8 +116,8 @@ const severities = ["informational", "low", "medium", "high", "critical"];
 
 function affectedCode(finding: AnyFinding) {
   const { codeEvidence, locations: broad } = finding;
-  const detailed = Array.isArray(codeEvidence) ? codeEvidence : [];
-  const rows = [...detailed, ...(Array.isArray(broad) ? broad : [])];
+  const detailed = isArray(codeEvidence) ? codeEvidence : [];
+  const rows = [...detailed, ...(isArray(broad) ? broad : [])];
   if (!rows.length) {
     const suppliedLocation = text(finding["location"]);
     const path = text(finding["path"] ?? finding["filePath"]);

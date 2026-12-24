@@ -65,7 +65,12 @@ export function canPreviewFindings(
   );
   return Boolean(
     scan &&
-    findingRelations(db, scanId, JSON.parse(String(scan.started)), proposed),
+    findingRelations(
+      db,
+      scanId,
+      JSON.parse(String(scan.started)) as string,
+      proposed,
+    ),
   );
 }
 
@@ -176,7 +181,8 @@ export function getFinding(
           "SELECT json_quote(scan_id) AS scan FROM finding_occurrences WHERE id=? AND details_json='{}'",
         )
         .get(id);
-      if (row) await backfillLegacyDetails(db, JSON.parse(String(row.scan)));
+      if (row)
+        await backfillLegacyDetails(db, JSON.parse(String(row.scan)) as string);
     },
   );
 }

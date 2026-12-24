@@ -1015,6 +1015,41 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   );
 }
 
+test("heartbeat logs a rejected parent check and retries it", async () => {
+  const fixture = await fixtureRun(twoRunConfig());
+  const run = { ...fixture.run, coordinatorGeneration: 2 };
+  const events: DeepScanLogEvent[] = [];
+  let reads = 0;
+  const executor = Object.assign(
+    new FakeExecutor({ blockDiscoveryAfterCalls: 0 }),
+    {
+      async readParentRefusal() {
+        if (++reads === 1) throw new Error("parent check failed");
+        return undefined;
+      },
+    },
+  );
+  const coordinator = new DeepScanCoordinatorRegistry().start({
+    run,
+    store: new FakeStore(run),
+    executor,
+    pluginRoot: fixture.pluginRoot,
+    clock: immediateClock,
+    threadId: "thread-fixture",
+    heartbeatIntervalMs: 5,
+    log: (event: DeepScanLogEvent) => events.push(event),
+  });
+  try {
+    await eventually(() => reads >= 2);
+    assert.ok(
+      events.some((event) => event.event === "coordinator_heartbeat_failed"),
+    );
+  } finally {
+    coordinator.cancel("heartbeat test completed");
+    await coordinator.settled();
+  }
+});
+
 async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   const fixture = await fixtureRun(twoRunConfig());
   const run = { ...fixture.run, coordinatorGeneration: 2 };

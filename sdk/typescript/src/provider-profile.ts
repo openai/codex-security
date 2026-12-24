@@ -1,3 +1,5 @@
+import type * as CodexProfile from "../../../plugins/codex-security/scripts/codex_profile.mjs";
+import type { PreflightHelpers } from "./preflight-helpers.js";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -197,7 +199,13 @@ export async function createProviderProfile(
     environment: { ...adapter?.environment, ...headerEnvironment },
     configOverrides:
       adapter && sdkConfigFlags({ features: adapter.config.features }),
-    cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
+    async cleanup() {
+      try {
+        await adapter?.close();
+      } finally {
+        await cleanup();
+      }
+    },
   };
 }
 
@@ -305,8 +313,7 @@ export async function preflightReadOnlyProfileCodex(
   signal?: AbortSignal,
 ): Promise<{ permissionProfileId: string; configOverrides: string[] }> {
   const preflight = await nativePermissionPreflight();
-  const permissionProfileId =
-    preflight.DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID as string;
+  const permissionProfileId = preflight.DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID;
   const configOverrides = [
     ...(options.configOverrides ?? []),
     `default_permissions=${JSON.stringify(permissionProfileId)}`,
@@ -376,16 +383,17 @@ export async function withCodexPreflightLock<T>(
   }
 }
 
-async function pluginModule(path: string, root?: string) {
-  return import(
-    pathToFileURL(join(root ?? (await bundledPluginRoot()), path)).href
-  );
+async function pluginUrl(path: string, root?: string) {
+  return pathToFileURL(join(root ?? (await bundledPluginRoot()), path)).href;
 }
 
-export function nativePermissionPreflight(root?: string) {
-  return pluginModule("mcp/permission-profile-preflight.mjs", root);
+export async function nativePermissionPreflight(root?: string) {
+  const url = await pluginUrl("mcp/permission-profile-preflight.mjs", root);
+  return (await import(url)) as PreflightHelpers;
 }
 
-export function nativeProfileClient(root?: string) {
-  return pluginModule("scripts/codex_profile.mjs", root);
+/** @internal */
+export async function nativeProfileClient(root?: string) {
+  const url = await pluginUrl("scripts/codex_profile.mjs", root);
+  return (await import(url)) as typeof CodexProfile;
 }

@@ -11,6 +11,7 @@ import { recordSealedFindingUpdates } from "./finding-updates";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
+import { storedCompletionWarnings } from "./scan-contract";
 import {
   checkpointReviewState,
   prepareScanFinalization,
@@ -555,7 +556,7 @@ export async function prepareRetention(
           externalAggregate,
         ));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
-  const stored = JSON.parse(String(scan.completion_warnings_json)) as string[];
+  const stored = storedCompletionWarnings(scan);
   const warnings = stored.filter(
     (warning) => !warning.startsWith(publicationWarning),
   );
@@ -664,9 +665,7 @@ export async function publishAfterStop(
     await publish();
   } catch (error) {
     const scan = completionScan(db, id);
-    const warnings = new Set<string>(
-      JSON.parse(String(scan.completion_warnings_json)),
-    );
+    const warnings = new Set<string>(storedCompletionWarnings(scan));
     warnings.add(publicationWarning + " " + (error as Error).message);
     db.prepare("UPDATE scans SET completion_warnings_json=? WHERE id=?").run(
       JSON.stringify([...warnings]),

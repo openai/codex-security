@@ -250,8 +250,8 @@ export async function fingerprintSubmodules(
       hash.update(await readlink(path)).update("\0");
     } else if (entry.isFile()) {
       hash.update(`${entry.size}\0`);
-      for await (const chunk of createReadStream(path, { signal }))
-        hash.update(chunk);
+      const stream: AsyncIterable<Buffer> = createReadStream(path, { signal });
+      for await (const chunk of stream) hash.update(chunk);
     } else
       throw new CandidateExportError(`Unsupported submodule file: ${path}`);
   }

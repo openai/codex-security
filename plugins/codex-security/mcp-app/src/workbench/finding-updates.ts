@@ -1,3 +1,7 @@
+import {
+  expectedCoverageMode,
+  storedCompletionWarnings,
+} from "./scan-contract";
 import { hash } from "node:crypto";
 import { join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -19,7 +23,6 @@ import type { PreparedScanFinalization } from "../scan-finalization";
 import { loadSealedContract } from "../sealed-contract";
 import {
   completionScan,
-  expectedCoverageMode,
   readCompletionFile,
   registeredFindings,
   verifyManifestBinding,
@@ -85,7 +88,7 @@ type Entry = {
 };
 
 function fieldHashes(finding: Finding) {
-  const fields: Record<string, string> = Object.create(null);
+  const fields = Object.create(null) as Record<string, string>;
   for (let [name, value] of Object.entries(finding)) {
     if (["findingId", "occurrenceId", "fingerprints"].includes(name)) continue;
     // Appending an old revision does not change the current assessment.
@@ -124,7 +127,9 @@ function* changes(
     if (stage === "retained" && old?.kind !== "withdrawn") continue;
     const fields = fieldHashes(finding);
     const observed = old && old.kind !== "withdrawn";
-    const prior = observed ? JSON.parse(old.fields_json) : {};
+    const prior = observed
+      ? (JSON.parse(old.fields_json) as ReturnType<typeof fieldHashes>)
+      : {};
     const changed = observed
       ? [...new Set([...Object.keys(prior), ...Object.keys(fields)])]
           .filter((key) => prior[key] !== fields[key])
@@ -254,6 +259,7 @@ function checkpoint(
   const surfaces = asRecord(draft.reviewState)?.surfaces;
   if (Array.isArray(surfaces))
     for (const row of surfaces) {
+      if (!isRecord(row) || typeof row.candidateId !== "string") continue;
       if (
         row.disposition === "rejected" ||
         row.disposition === "not_applicable"
@@ -357,9 +363,9 @@ function update(
     cursor: row.cursor,
     findingId: row.finding_id,
     kind: row.kind,
-    ...JSON.parse(row.preview_json),
+    ...(JSON.parse(row.preview_json) as ReturnType<typeof preview>),
     ...(row.changed_json
-      ? { changedFields: JSON.parse(row.changed_json) }
+      ? { changedFields: JSON.parse(row.changed_json) as string[] }
       : {}),
   };
 }
@@ -403,19 +409,21 @@ function indexedUpdates(
     )
     .all(scanId, limit, after)
     .map((row, index) => {
-      let finding = JSON.parse(String(row.details_json));
+      let finding = JSON.parse(String(row.details_json)) as Parameters<
+        typeof preview
+      >[0];
       if (!Object.keys(finding).length) {
         // The oldest occurrence index stored the preview in separate columns.
         finding = {
-          title: row.title,
-          summary: row.summary,
-          severity: { level: row.severity },
+          title: row.title as string,
+          summary: row.summary as string,
+          severity: { level: row.severity as Finding["severity"]["level"] },
           locations: db
             .prepare(
               `SELECT relative_path AS path,start_line AS startLine FROM finding_locations
             WHERE occurrence_id=? ORDER BY sort_order LIMIT ?`,
             )
-            .all(row.id, locationLimit),
+            .all(row.id, locationLimit) as Finding["locations"],
         };
       }
       return {
@@ -469,8 +477,8 @@ export async function listFindingUpdates(db: DatabaseSync, request: unknown) {
       )
       .all(id, after, limit + 1) as Entry[];
     if (scan.status === "complete" && rows.length <= limit) {
-      const replay = JSON.parse(String(scan.completion_warnings_json)).some(
-        (warning: string) => warning.startsWith(finalWarning),
+      const replay = storedCompletionWarnings(scan).some((warning) =>
+        warning.startsWith(finalWarning),
       );
       if (
         !rows.length &&

@@ -16,6 +16,7 @@ import {
 } from "#validation-runtime";
 import type { JsonObject } from "./types.js";
 import { asRecord } from "./record.js";
+import { z } from "zod";
 import { protectedHostPathResolver } from "./helpers/inventory-git.js";
 
 /** Text accompanies structured content so every MCP client exposes the result. */
@@ -126,29 +127,34 @@ export async function bindValidationProviderConfiguration(
   await replaceArtifactText(path, JSON.stringify(configuration));
 }
 
-interface SavedValidation {
-  schemaVersion?: number;
-  attemptId?: string;
-  configuration: ValidationProviderConfiguration;
-  repositoryPath: string;
-  records: { items: JsonObject[] };
-  result: JsonObject & { report: string };
-  retry?: unknown[] | null;
-  polls?: JsonObject;
-}
+const configurationSchema = z.looseObject({ provider: z.string() });
+const savedValidationSchema = z.object({
+  schemaVersion: z.number().optional(),
+  attemptId: z.string().optional(),
+  configuration: configurationSchema,
+  repositoryPath: z.string(),
+  records: z.looseObject({ items: z.array(z.looseObject({})) }),
+  result: z.looseObject({ report: z.string() }),
+  retry: z.array(z.unknown()).nullish(),
+  polls: z.looseObject({}).optional(),
+});
+
+type SavedValidation = z.infer<typeof savedValidationSchema>;
 
 async function readSavedValidation(
   path: string,
   configuration: ValidationProviderConfiguration,
   repositoryPath: string,
 ): Promise<SavedValidation | undefined> {
-  let saved: SavedValidation;
+  let saved: unknown;
   try {
     saved = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
   }
+  if (!savedValidationSchema.validate(saved))
+    throw new Error("Invalid saved validation record.");
   if (
     JSON.stringify(saved.configuration) !== JSON.stringify(configuration) ||
     saved.repositoryPath !== repositoryPath
@@ -202,7 +208,10 @@ async function completedScanValidation(
         provider: "continuum",
         message: sharingConflict,
       };
-    configuration = JSON.parse(await readFile(path, "utf8"));
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (!configurationSchema.validate(value))
+      throw new Error("Invalid saved validation provider configuration.");
+    configuration = value;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     return { status: "failed", message: String(error) };

@@ -135,7 +135,7 @@ export async function withWorkbenchDatabase<T>(
   }
 }
 
-export function workbenchDatabasePath(state: string): string {
+function databaseLocation(state: unknown) {
   if (
     typeof state !== "string" ||
     !isAbsolute(state) ||
@@ -145,7 +145,11 @@ export function workbenchDatabasePath(state: string): string {
       "database-info requires an absolute Unicode state-directory string.",
     );
   }
-  return `${state}${sep}workbench.sqlite3`;
+  return { state, path: `${state}${sep}workbench.sqlite3` };
+}
+
+export function workbenchDatabasePath(state: string): string {
+  return databaseLocation(state).path;
 }
 
 export function withReadOnlyDatabase<T>(
@@ -164,10 +168,11 @@ export function withReadOnlyDatabase<T>(
 }
 
 export async function databaseInfo(
-  state: string,
+  input: unknown,
 ): Promise<{ databasePath: string }> {
+  const { state, path } = databaseLocation(input);
   // Keep an ASCII alias usable even when its destination has raw POSIX bytes.
-  const database = await openWorkbenchDatabase(workbenchDatabasePath(state), {
+  const database = await openWorkbenchDatabase(path, {
     deferred: true,
   });
   database.close();

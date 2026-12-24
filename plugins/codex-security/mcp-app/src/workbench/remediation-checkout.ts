@@ -145,7 +145,7 @@ export function prepareCheckoutSnapshot(
         checkoutGit(git, scan.path, ["rev-parse", "--show-toplevel"]).status ===
           0)
     ) {
-      const paths: string[] = JSON.parse(validation.replayPaths);
+      const paths = JSON.parse(validation.replayPaths) as string[];
       const visible = gitSelection(git, scan.path);
       const retained = paths.filter(
         (name) => !visible.names.has(name.replace(/\/$/u, "")),

@@ -13,6 +13,7 @@ test("workbench publication gets five minutes and timeout errors retain the help
     stderr: "",
   });
   let timeout: number | undefined;
+  let spawned = true;
   const launch = Object.assign(() => {}, {
     [promisify.custom]: (
       _node: string,
@@ -21,7 +22,7 @@ test("workbench publication gets five minutes and timeout errors retain the help
     ) => {
       timeout = options.timeout;
       return Object.assign(Promise.reject(failure), {
-        child: { stdin: new PassThrough() },
+        child: { stdin: spawned ? new PassThrough() : undefined },
       });
     },
   });
@@ -58,6 +59,18 @@ test("workbench publication gets five minutes and timeout errors retain the help
     await assert.rejects(runWorkbench([name]), /timed out.*30 /);
     assert.equal(timeout, 30_000);
   }
+  await t.test(
+    "spawn failure without stdin preserves the helper error",
+    async () => {
+      spawned = false;
+      failure = Object.assign(new Error("spawn EMFILE"), { code: "EMFILE" });
+      await assert.rejects(
+        runWorkbench(["get-scan"]),
+        (error: unknown) => error === failure,
+      );
+      spawned = true;
+    },
+  );
   failure = Object.assign(new Error("buffer too large"), {
     killed: true,
     code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",

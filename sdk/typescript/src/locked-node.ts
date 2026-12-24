@@ -84,7 +84,7 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let map = document.contents;
   if (!isMap(map)) throw new Error("Expected a pnpm lockfile.");
   const noAliases = { maxAliasCount: 0 };
-  const lock = document.toJS(noAliases);
+  const lock: unknown = document.toJS(noAliases);
   if (!shard) {
     const roots = map.items.filter(({ key }) => String(key) === "packages");
     if (roots.length > 1) throw new Error("Found multiple pnpm package maps.");
@@ -94,7 +94,9 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   }
 
   // YAML conversion keeps the last value. Only inspect pairs when keys collapsed.
-  const entries = Object.entries(shard ? lock : lock.packages);
+  const packages = shard ? lock : asRecord(lock)?.["packages"];
+  if (!isRecord(packages)) throw new Error("Expected a pnpm package map.");
+  const entries = Object.entries(packages);
   const duplicates = map.items.length !== entries.length;
   if (duplicates && !warn) throw new Error("Found duplicate pnpm package IDs.");
   const groups = duplicates
@@ -108,7 +110,7 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
     const pairs = groups?.get(id);
     if (pairs && pairs.length > 1) {
       repeated++;
-      const records = pairs.map(({ value }) =>
+      const records = pairs.map(({ value }): unknown =>
         value?.toJS(document, noAliases),
       );
       if (!sameRegistrySource(records)) {

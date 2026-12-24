@@ -154,7 +154,7 @@ function section(
   reservations: Record<string, number> = {},
 ) {
   if (!isRecord(value)) return bound(value, budget);
-  const ordered: Fields = Object.create(null);
+  const ordered = Object.create(null) as Fields;
   for (const [aliases, bytes] of Object.entries(reservations)) {
     const key = aliases.split(" ").find((name) => name in value);
     if (key) ordered[key] = bound(value[key], bytes);
