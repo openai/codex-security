@@ -27,7 +27,7 @@ import {
   STANDALONE_REMEDIATION_EVIDENCE,
 } from "./finding.js";
 import { patchHost } from "./patch.js";
-import { flow } from "./prompts.js";
+import { flow, reviewerRole } from "./prompts.js";
 import {
   stepWorkspaces,
   type SavedCheckout,
@@ -55,12 +55,26 @@ const submission = z.strictObject({
   finalResponse: z.string().min(1),
 });
 
-interface Request extends PatchRole {
-  requestId: string;
-  workspace: string;
-  directory: string;
-  sandbox: "workspace-write" | "read-only";
-}
+const requestFields = {
+  requestId: z.uuid(),
+  workspace: z.string(),
+  directory: z.string(),
+  prompt: z.string(),
+  outputSchema: z.record(z.string(), z.json()),
+};
+const requestSchema = z.discriminatedUnion("sandbox", [
+  z.object({
+    ...requestFields,
+    sandbox: z.literal("workspace-write"),
+    role: z.literal("solver"),
+  }),
+  z.object({
+    ...requestFields,
+    sandbox: z.literal("read-only"),
+    role: z.enum(["judge", ...reviewerRole.options]),
+  }),
+]);
+type Request = z.infer<typeof requestSchema>;
 interface Run {
   controller?: RunState;
   input: z.infer<typeof inputSchema>;
@@ -84,6 +98,59 @@ export type PatchStep =
 
 async function json(path: string) {
   return JSON.parse(await readRegularInputFile(path, null));
+}
+
+async function directory(path: string) {
+  const stat = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+  if (!stat?.isDirectory()) throw new Error("Invalid patch workspace.");
+  return stat;
+}
+
+async function validateCheckout(
+  workspace: string,
+  location: string,
+  saved: SavedCheckout | undefined,
+) {
+  await directory(workspace);
+  const { dev, ino } = await directory(join(workspace, "repo"));
+  if (
+    saved?.location !== location ||
+    saved.dev !== String(dev) ||
+    saved.ino !== String(ino)
+  )
+    throw new Error("Invalid patch workspace.");
+}
+
+// A resumed "next" returns pending requests without re-entering checkout().
+async function validatePending(run: Run, root: string) {
+  const pending = Object.entries(run.pending);
+  if (!pending.length) return;
+  await directory(root);
+  const ids = new Set<string>();
+  for (const [key, { request }] of pending) {
+    if (!requestSchema.validate(request) || ids.has(request.requestId))
+      throw new Error("Invalid pending patch request.");
+    ids.add(request.requestId);
+    const { role } = request;
+    const judge = role === "judge";
+    const slot = Number(key.slice(role.length + 1));
+    if (
+      judge
+        ? key !== role
+        : !Number.isSafeInteger(slot) || slot < 1 || key !== role + "-" + slot
+    )
+      throw new Error("Invalid pending patch request.");
+    const location = judge || role === "solver" ? role : "review";
+    const workspace = join(root, judge ? location : location + "-" + slot);
+    const repo = join(workspace, "repo");
+    if (
+      workspace !== request.workspace ||
+      request.directory !== (judge ? workspace : repo)
+    )
+      throw new Error("Invalid patch workspace.");
+    if (judge) await directory(workspace);
+    else await validateCheckout(workspace, location, run.slots[slot]);
+  }
 }
 
 async function advance(run: Run, source: StepSource, step: PatchStep) {
@@ -152,13 +219,14 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
       run.pending[key] = {
         correction: dispatch.correction,
         request: {
-          role,
           directory,
           outputSchema,
           workspace,
           prompt,
           requestId: randomUUID(),
-          sandbox: role === "solver" ? "workspace-write" : "read-only",
+          ...(role === "solver"
+            ? { role, sandbox: "workspace-write" }
+            : { role, sandbox: "read-only" }),
         },
       };
       throw new PendingPatchTurn();
@@ -190,8 +258,23 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
     async review(role, candidate, signal, slot) {
       return task(role + "-" + slot).review(role, candidate, signal, slot);
     },
-    async rank(...args) {
-      const judgment = await task("judge").rank(...args);
+    async rank(attempts, ...args) {
+      // Replay supplies the exact slots for this judgment, even when
+      // reassessing an earlier round. Unused cached slots may be gone.
+      if (run.pending["judge"]) {
+        const judge = work.judgeDirectory;
+        const [first] = Object.keys(run.entries);
+        for (const { slot, candidate } of attempts) {
+          const id = candidate.patch_id;
+          const primary = id === first;
+          const location = primary ? "judge" : "patch-" + id;
+          const workspace = primary ? judge : join(judge, location);
+          if (run.entries[id]?.path !== join(workspace, "repo"))
+            throw new Error("Invalid patch workspace.");
+          await validateCheckout(workspace, location, run.slots[slot]);
+        }
+      }
+      const judgment = await task("judge").rank(attempts, ...args);
       for (const [id, entry] of Object.entries(run.entries))
         run.trees[id] = entry.tree;
       run.entries = {};
@@ -319,10 +402,7 @@ export async function runPatchStep(
     if (run.fingerprint !== fingerprint)
       throw new Error("The saved patch inputs or runtime changed.");
     run.input = input;
-    for (const { request } of Object.values(run.pending)) {
-      const entry = await lstat(request.directory).catch(nullIfMissingFile);
-      if (!entry?.isDirectory()) throw new Error("Invalid patch workspace.");
-    }
+    await validatePending(run, root);
     const completed = await advance(
       run,
       {

@@ -6,6 +6,7 @@ import {
   scanPhaseSchema,
   type ScanProgress,
   scanProgressFromEvent,
+  scanProgressUpdatesFromText,
 } from "../src/worker-progress.js";
 
 test("each scan and worker phase has a visible progress label", () => {
@@ -184,22 +185,22 @@ test("reads multiple updates, extra fields and large worker counts after verbose
   });
 });
 
-test("ignores command output inside indented and nested Markdown fences", () => {
-  const event = command(
-    [
-      "   ````markdown",
-      "````text",
-      progress(0),
-      "```",
-      progress(1),
-      "   ````  ",
-      "Inline ``` is not a fence.",
-      progress(2),
-    ].join("\n"),
-  );
-  expect(scanProgressFromEvent(event).updates).toEqual([
+test("live and replayed progress ignore markers inside indented and nested Markdown fences", () => {
+  const output = [
+    "   ````markdown",
+    "````text",
+    progress(0),
+    "```",
+    progress(1),
+    "   ````  ",
+    "Inline ``` is not a fence.",
+    progress(2),
+  ].join("\n");
+  const expected: ScanProgress[] = [
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ]);
+  ];
+  expect(scanProgressFromEvent(command(output)).updates).toEqual(expected);
+  expect(scanProgressUpdatesFromText(output)).toEqual(expected);
 });
 
 test("reports only the live progress and dispatch after fenced and inline examples", () => {

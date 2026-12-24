@@ -14,11 +14,10 @@ import {
   answer,
   checkPackage,
   preparePackage,
-  progressEvents,
   promptPacket,
 } from "./support/dependency-cli-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-import { writeCompactJson, writeJson } from "./support/json.js";
+import { readJsonLines, writeCompactJson, writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -361,8 +360,10 @@ async function checkReviewed(source: "inline" | "native") {
           ).toMatchObject({ api_key_cyber_access_programs: true });
         }
         expect(output?.command).toBe("exploitability");
-        expect(requestMetadata(args)).toEqual(output?.requestMetadata);
-        expect(output?.requestMetadata).toMatchObject({
+        expect<unknown>(requestMetadata(args)).toEqual(
+          output?.requestContext?.metadata,
+        );
+        expect(output?.requestContext?.attribution).toMatchObject({
           codex_security_surface: "cli",
           codex_security_command: "exploitability",
           codex_security_provider: blue ? "openai" : "openrouter",
@@ -470,7 +471,7 @@ async function checkReviewed(source: "inline" | "native") {
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(json);
   if (source === "inline") await checkReportSchema(json);
   const report = exploitabilityReportSchema.parse(json);
-  const events = await progressEvents(eventsPath);
+  const events = await readJsonLines(eventsPath);
   expect([...new Set(events.map((event) => event.type))]).toEqual([
     "stage",
     "report_ready",

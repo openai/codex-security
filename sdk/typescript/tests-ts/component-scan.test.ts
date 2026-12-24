@@ -214,6 +214,27 @@ function scan(paths: Fixture, options: Partial<ComponentScanOptions> = {}) {
   });
 }
 
+async function scanBatches(
+  paths: Fixture,
+  batches: Record<"apps/api" | "apps/web" | "shared", Finding[]>,
+  options: Partial<ComponentScanOptions>,
+) {
+  const requested: string[] = [];
+  const byScope = new Map(Object.entries(batches));
+  const summary = await scan(paths, {
+    ...options,
+    createSecurity: client((repository, options) => {
+      const target = scope(repository, options);
+      requested.push(target);
+      const findings = byScope.get(target);
+      ok(findings);
+      return completed(repository, options, findings);
+    }),
+  });
+  expect(requested.sort()).toEqual(Object.keys(batches).sort());
+  return summary;
+}
+
 async function cli(
   paths: Fixture,
   args: string[],
@@ -527,18 +548,12 @@ test("resumes skipped matching from saved findings without repeating scans", asy
 
 test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a"), finding("unmatched"), finding("b")],
-    [finding("c", "critical"), finding("d")],
-    [finding("e", "critical"), finding("f")],
-  ];
-  let batch = 0;
-  const summary = await scan(paths, {
-    maxTotalCostUsd: 9,
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches[batch++]),
-    ),
-  });
+  const batches = {
+    "apps/api": [finding("a"), finding("unmatched"), finding("b")],
+    "apps/web": [finding("c", "critical"), finding("d")],
+    shared: [finding("e", "critical"), finding("f")],
+  };
+  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
   const saved = await readFindings(summary.findingsPath!);
   const result = await resumeComponentMatching(saved, {
     repository: paths.repository,
@@ -583,17 +598,12 @@ test("resumed component and finding IDs cannot alias across separators", async (
 
 test("a transitive join keeps the earliest finding tied for highest severity", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a"), finding("b", "critical")],
-    [finding("c", "critical")],
-    [finding("d")],
-  ];
-  const summary = await scan(paths, {
-    maxTotalCostUsd: 9,
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches.shift()),
-    ),
-  });
+  const batches = {
+    "apps/api": [finding("a"), finding("b", "critical")],
+    "apps/web": [finding("c", "critical")],
+    shared: [finding("d")],
+  };
+  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
   const saved = await readFindings(summary.findingsPath!);
   const result = await resumeComponentMatching(saved, {
     repository: paths.repository,
@@ -1286,19 +1296,15 @@ test("merges confirmed root causes with complete evidence and the highest severi
     },
   };
   const inputs: ScanComparisonInput[] = [];
-  const batches = [
-    [finding("a1"), finding("a2"), finding("u1")],
-    [finding("b1"), finding("b2", "critical"), finding("u2")],
-    [finding("c1"), finding("c2")],
-  ] satisfies [Finding[], ...Finding[][]];
-  let batch = 0;
+  const batches = {
+    "apps/api": [finding("a1"), finding("a2"), finding("u1")],
+    "apps/web": [finding("b1"), finding("b2", "critical"), finding("u2")],
+    shared: [finding("c1"), finding("c2")],
+  };
   const onDeduplicationStarted = mock(throwing("optional observer"));
-  const summary = await scan(paths, {
+  const summary = await scanBatches(paths, batches, {
     config,
     onDeduplicationStarted,
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches[batch++]),
-    ),
     matchFindings: matcher((input, options) => {
       inputs.push(input);
       expect(options).toMatchObject({
@@ -1354,20 +1360,17 @@ test("merges confirmed root causes with complete evidence and the highest severi
         join(paths.outputDir, "component-1", "findings.json"),
       )
     ).findings,
-  ).toEqual(batches[0]);
+  ).toEqual(batches["apps/api"]);
 });
 
 test("rejects separate matches against two members of one confirmed group", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a")],
-    [finding("b")],
-    [finding("c"), finding("d")],
-  ];
-  const summary = await scan(paths, {
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches.shift()),
-    ),
+  const batches = {
+    "apps/api": [finding("a")],
+    "apps/web": [finding("b")],
+    shared: [finding("c"), finding("d")],
+  };
+  const summary = await scanBatches(paths, batches, {
     matchFindings: matcher(({ after }) => ({
       matches:
         after.length === 1
@@ -1426,16 +1429,13 @@ test("keeps related and uncertain findings separate even when fingerprints agree
 
 test("filters only related pairs joined by a later component", async () => {
   const paths = await fixture();
-  const batches = [
-    [finding("a")],
-    [finding("b"), finding("c")],
-    [finding("d")],
-  ];
+  const batches = {
+    "apps/api": [finding("a")],
+    "apps/web": [finding("b"), finding("c")],
+    shared: [finding("d")],
+  };
   const separate = uncertain("a", "c");
-  const summary = await scan(paths, {
-    createSecurity: client(async (repository, options) =>
-      completed(repository, options, batches.shift()),
-    ),
+  const summary = await scanBatches(paths, batches, {
     matchFindings: matcher(({ after }) =>
       after.length === 2
         ? {
