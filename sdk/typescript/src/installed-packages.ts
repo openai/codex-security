@@ -251,7 +251,7 @@ export async function installedPackages({
     const count = new Set(unchecked.map(({ key }) => key)).size;
     const paths = examples(unchecked.map(({ path }) => path));
     const hosts = examples(
-      unchecked.map(({ index }) => URL.parse(index)?.host || index),
+      unchecked.map(({ index }) => URL.parse(index)?.host || "unknown"),
     );
     incomplete(
       `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${paths} because the index (${hosts}) is not PyPI. Install the project in the checkout to check ${count === 1 ? "it" : "them"}.`,

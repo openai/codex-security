@@ -92,7 +92,7 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   // One lockfile gets "shared" from PyPI, so that release is checked.
   const locks = {
     api: app + pin("shared", mirror),
-    worker: app + pin("shared", pypi),
+    worker: pin("codec", 'registry = "broken:secret"') + pin("shared", pypi),
   };
   for (const [directory, text] of Object.entries(locks)) {
     await mkdir(join(tmp.path, directory));
@@ -122,7 +122,7 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   const skipped = await alerts();
   expect(skipped.results).toEqual([]);
   expect(skipped.stderr).toContain(
-    "Skipped 1 Python release in api/uv.lock, worker/uv.lock because the index (mirror.example) is not PyPI.",
+    "Skipped 1 Python release in api/uv.lock, worker/uv.lock because the index (mirror.example, unknown) is not PyPI.",
   );
 
   const installed = join(tmp.path, "api/.venv/codec-1.0.dist-info");
