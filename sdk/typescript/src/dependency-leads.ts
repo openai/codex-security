@@ -29,57 +29,48 @@ export const sarifAlternative =
 const isAdvisory = (name: string) =>
   name.endsWith(".json") && !name.startsWith("MAL-");
 
-// Yields the directory of a ZIP archive, then the parts that hold advisories.
-// The caller fills in each range before asking for the next.
-function* advisoryRanges(archive: Buffer) {
-  const end = archive.lastIndexOf("PK\x05\x06");
-  if (end < 0) return;
-  let directory = archive.readUInt32LE(end + 16);
-  // Archives with more than 65,535 records, such as npm's, use ZIP64.
-  if (archive.readUInt32LE(end - 20) === 0x07064b50) {
-    const record = Number(archive.readBigUInt64LE(end - 12));
-    directory = Number(archive.readBigUInt64LE(record + 48));
-  }
+// fflate handles extraction but doesn't expose ZIP entry offsets. Read only
+// the directory and the runs of advisories, coalescing gaps under 1 MB.
+function* advisoryRanges(zip: Buffer) {
+  const end = zip.lastIndexOf("PK\x05\x06");
+  // npm uses ZIP64 for its record count. Entry offsets still fit in 32 bits.
+  const directory =
+    zip.readUInt32LE(end - 20) === 0x07064b50
+      ? zip.readUInt32LE(zip.readUInt32LE(end - 12) + 48)
+      : zip.readUInt32LE(end + 16);
   yield { start: directory, end };
 
-  const entries: { name: string; start: number }[] = [];
-  let at = directory;
-  while (archive.readUInt32LE(at) === 0x02014b50) {
-    const extra = at + 46 + archive.readUInt16LE(at + 28);
-    entries.push({
-      name: archive.toString("utf8", at + 46, extra),
-      start: archive.readUInt32LE(at + 42),
-    });
-    at = extra + archive.readUInt16LE(at + 30) + archive.readUInt16LE(at + 32);
+  const entries = [];
+  for (let at = directory; zip.readUInt32LE(at) === 0x02014b50;) {
+    const extra = at + 46 + zip.readUInt16LE(at + 28);
+    const start = zip.readUInt32LE(at + 42);
+    if (start >= directory) throw new Error("Unsupported ZIP offset.");
+    const keep = isAdvisory(zip.toString("utf8", at + 46, extra));
+    entries.push({ start, keep });
+    at = extra + zip.readUInt16LE(at + 30) + zip.readUInt16LE(at + 32);
   }
   entries.sort((a, b) => a.start - b.start);
-  const ranges: { start: number; end: number }[] = [];
-  for (const [i, { name, start }] of entries.entries()) {
-    if (!isAdvisory(name)) continue;
+  const runs: { start: number; end: number }[] = [];
+  for (const [i, { start, keep }] of entries.entries()) {
+    if (!keep) continue;
     const end = entries[i + 1]?.start ?? directory;
-    const last = ranges.at(-1);
-    // Reading across a small gap is faster than another request.
+    const last = runs.at(-1);
     if (last && start - last.end < 1_000_000) last.end = end;
-    else ranges.push({ start, end });
+    else runs.push({ start, end });
   }
-  yield* ranges;
+  yield* runs;
 }
 
-// Most of npm's archive is MAL records. Read only the parts that hold
-// advisories and leave the rest empty. These parts are the same for every
-// project, so the requests reveal nothing about its packages.
 async function fetchArchive(get: (range: string) => Promise<Response>) {
-  // A ZIP archive ends with a 22-byte record and up to 65,535 bytes of comment.
-  const length = 65_557;
-  const tail = await get(`-${length}`);
-  // A proxy can ignore the range and send the whole archive.
-  if (tail.status !== 206) return Buffer.from(await tail.arrayBuffer());
+  // ZIP end record plus the maximum comment length.
+  const tail = await get("-65557");
+  if (tail.status === 200) return tail.bytes();
+  const tag = tail.headers.get("etag") ?? "";
   const size = Number(tail.headers.get("content-range")?.split("/")[1]);
-  const archive = Buffer.alloc(size);
-  // Every part must be the exact range, from the same version of the archive.
-  const add = async (part: Response, start: number, end: number) => {
+  const read = async (part: Response, start: number, end: number) => {
     if (
-      part.headers.get("etag") !== tail.headers.get("etag") ||
+      !/^"[^"]+"$/u.test(tag) ||
+      part.headers.get("etag") !== tag ||
       part.headers.get("content-range") !== `bytes ${start}-${end - 1}/${size}`
     ) {
       await part.body?.cancel();
@@ -87,12 +78,19 @@ async function fetchArchive(get: (range: string) => Promise<Response>) {
     }
     const bytes = Buffer.from(await part.arrayBuffer());
     if (bytes.length !== end - start) throw new Error("Incomplete range.");
-    bytes.copy(archive, start);
+    return bytes;
   };
-  await add(tail, size - length, size);
-  for (const { start, end } of advisoryRanges(archive))
-    await add(await get(`${start}-${end - 1}`), start, end);
-  return archive;
+  const suffix = await read(tail, Math.max(0, size - 65557), size);
+  if (suffix.length === size) return suffix;
+  if (size > 0xffffffff) throw new Error("Unsupported ZIP size.");
+  const zip = Buffer.alloc(size);
+  suffix.copy(zip, size - suffix.length);
+  for (const { start, end } of advisoryRanges(zip)) {
+    const part = await get(`${start}-${end - 1}`);
+    if (part.status === 200) return part.bytes();
+    (await read(part, start, end)).copy(zip, start);
+  }
+  return zip;
 }
 
 // Download by ecosystem so private package names and versions stay local.
@@ -109,22 +107,21 @@ async function* fetchAdvisories(
       redirect: "error",
       signal: deadline,
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`HTTP ${response.status}`);
-    }
-    return response;
+    if (response.status === 200 || (range && response.status === 206))
+      return response;
+    await response.body?.cancel();
+    throw new Error(`HTTP ${response.status}`);
   };
   const unzip = (archive: Uint8Array) =>
     unzipSync(archive, { filter: ({ name }) => isAdvisory(name) });
   try {
-    const files = await fetchArchive(get)
-      .then(unzip)
-      .catch(async () => {
-        deadline.throwIfAborted();
-        // Ranges only save time. If one fails, read the whole archive.
-        return unzip(new Uint8Array(await (await get()).arrayBuffer()));
-      });
+    let files;
+    try {
+      files = unzip(await fetchArchive(get));
+    } catch {
+      deadline.throwIfAborted();
+      files = unzip(await (await get()).bytes());
+    }
     const names = Object.keys(files).sort();
     if (!names.length) throw new Error("Empty vulnerability archive.");
     // ZIP entry order can change between downloads of the same advisories.

@@ -249,6 +249,8 @@ test.each([
   ["reads the whole OSV archive if a later range starts elsewhere", "shifted"],
   ["reads the whole OSV archive if a later range is cut off", "cut off"],
   ["reads the whole OSV archive if a proxy rejects ranges", "rejected"],
+  ["does not combine ranges with no ETag", "untagged"],
+  ["does not combine ranges with a weak ETag", "weak"],
 ])("%s", async (_, kind) => {
   const name = "codec";
   const build = (...ids: string[]) => {
@@ -290,7 +292,9 @@ test.each([
     return new Response(current.subarray(start, end - missing), {
       status: 206,
       headers: {
-        etag,
+        ...(kind !== "untagged" && {
+          etag: kind === "weak" ? "W/" + etag : etag,
+        }),
         "content-range": `bytes ${start}-${end - 1}/${current.length}`,
       },
     });
@@ -310,6 +314,8 @@ test.each([
     expect(sent).toHaveLength(4);
     expect(Math.max(...sent)).toBeLessThan(2_000_000);
   } else expect(sent.at(-1)).toBe(archive.length);
+  if (["untagged", "weak", "ignored"].includes(kind))
+    expect(sent).toHaveLength(2);
 });
 
 test("matches only installed copies and preserves every location for source review", async () => {
