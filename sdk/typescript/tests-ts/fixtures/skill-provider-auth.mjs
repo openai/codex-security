@@ -157,6 +157,7 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
       }
       if (process.env.SYNTHETIC_PATCH_FILE)
         writeFileSync(process.env.SYNTHETIC_PATCH_FILE, "fixed\n");
+      if (process.env.SYNTHETIC_EXIT_AFTER_PATCH) process.exit(1);
       completeTurn(
         request,
         () =>

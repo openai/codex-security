@@ -707,6 +707,67 @@ describe("patch outcomes", () => {
     );
   }
 
+  test
+    .skipIf(!unix)
+    .each(["Git", "PATH", "exec path", "interpreter", "unchanged"])(
+    "checks hard links into a directory grant after the turn (%s)",
+    async (route) => {
+      await using f = await repositoryFixture();
+      const grant = f.path("../grant");
+      const child = join(grant, "child");
+      const tools = f.path("../tools");
+      await mkdir(grant);
+      await mkdir(tools);
+      const helper = join(tools, route === "Git" ? "git" : "trusted-filter");
+      const git = Bun.which("git")!.replaceAll("'", "'\\''");
+      await writeFile(
+        child,
+        route === "Git"
+          ? `#!/bin/sh\nexec '${git}' "$@"\n`
+          : "#!/bin/sh\necho checked > ../filter-ran\ncat\n",
+        { mode: 0o755 },
+      );
+      if (route === "interpreter") {
+        const interpreter = f.path("../loader");
+        await link(child, interpreter);
+        await writeFile(helper, `#!${interpreter}\n`, { mode: 0o755 });
+      } else await link(child, helper);
+      if (route !== "Git") {
+        await f.write(".gitattributes", "*.ts filter=probe\n");
+        f.git(
+          "config",
+          "filter.probe.clean",
+          "if grep -q fixed app.ts; then trusted-filter; else cat; fi",
+        );
+        f.git("config", "filter.probe.required", "true");
+      }
+      using _env = gitEnvironment(
+        route === "exec path"
+          ? { GIT_EXEC_PATH: tools }
+          : { PATH: [tools, process.env["PATH"]].join(delimiter) },
+      );
+      const result = await runSandboxPatch(f, [], () => ({
+        ...grantedPatch([grant]),
+        SYNTHETIC_GIT_SHIM: route === "unchanged" ? undefined : child,
+        SYNTHETIC_EXIT_AFTER_PATCH: route === "PATH" ? "1" : undefined,
+      }));
+      expect(result.source, result.stderr).toBe("fixed\n");
+      if (route === "unchanged") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(await readFile(f.path("../filter-ran"), "utf8")).toBe(
+          "checked\n",
+        );
+      } else {
+        expect(await readFile(child, "utf8")).toContain("exit 99");
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("Hard-linked host tool changed");
+        await expect(readFile(f.path("shim-ran"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      }
+    },
+  );
+
   test.skipIf(!unix)(
     "rejects Git exec path traversal through a missing grant",
     async () => {

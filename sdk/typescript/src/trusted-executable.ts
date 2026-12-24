@@ -381,6 +381,7 @@ export async function inspectTrustedExecutable(
     patch.git !== executable
   )
     executable = null;
+  if (executable !== null) patch?.view?.verifyLinkedTools();
   return { executable, environment: sanitizedEnvironment };
 }
 

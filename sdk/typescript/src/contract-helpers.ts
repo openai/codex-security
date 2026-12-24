@@ -96,5 +96,6 @@ export interface ContractHelpers {
     cleanup(): void;
     allows(path: string): boolean;
     allowsDirectory(path: string): boolean;
+    verifyLinkedTools(): void;
   };
 }

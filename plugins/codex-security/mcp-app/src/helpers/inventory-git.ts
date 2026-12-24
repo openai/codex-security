@@ -1,5 +1,6 @@
 import { unicodeEscape } from "./json.ts";
 import { isWithin } from "../trusted-executable.ts";
+import { sameVersion } from "../scan-read-root.ts";
 import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,
@@ -17,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+  type BigIntStats,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -435,6 +437,9 @@ function scriptPathDirectory(
 // without assuming how the volume compares case.
 function patchGrantAliases(roots: readonly string[]) {
   const identities = new Map<string, string | null>();
+  // An external tool may also have a name *inside* a directory grant.
+  // Watch each multiply linked inode once, including resolved interpreters.
+  const linked = new Map<string, { path: string; info: BigIntStats }>();
   function identity(path: string) {
     const cached = identities.get(path);
     if (cached !== undefined) return cached;
@@ -443,6 +448,8 @@ function patchGrantAliases(roots: readonly string[]) {
       throwIfNoEntry: false,
     });
     const id = info ? `${info.dev}:${info.ino}` : null;
+    if (id && info?.isFile() && info.nlink > 1n && !linked.has(id))
+      linked.set(id, { path, info });
     identities.set(path, id);
     return id;
   }
@@ -468,6 +475,19 @@ function patchGrantAliases(roots: readonly string[]) {
       if (id) return existing.has(id);
       const parent = identity(dirname(path));
       return parent !== null && missingUnder.has(parent);
+    },
+    verifyLinkedTools() {
+      for (const [id, { path, info }] of linked) {
+        if (existing.has(id)) continue; // Direct file grants were excluded.
+        const now = lstatSync(fsPath(path), {
+          bigint: true,
+          throwIfNoEntry: false,
+        });
+        if (!sameVersion(info, now))
+          throw new Error(
+            `Hard-linked host tool changed during patching: ${path}`,
+          );
+      }
     },
     containsGrant(path: string) {
       const id = identity(path);
@@ -521,9 +541,16 @@ export function inventoryToolPath(
         (directory.isWellFormed() && !aliases.containsGrant(directory)))
     );
   }
+  const verifyLinkedTools = () => aliases?.verifyLinkedTools();
   // Windows removes unsafe search entries in the SDK, before CreateProcess.
   if (windows)
-    return { path, allows: pathAllowed, allowsDirectory, cleanup() {} };
+    return {
+      path,
+      allows: pathAllowed,
+      allowsDirectory,
+      verifyLinkedTools,
+      cleanup() {},
+    };
   const scripts = new Map<string, string>();
   const interpreterAllowed = interpreterCheck(
     cwd,
@@ -569,6 +596,7 @@ export function inventoryToolPath(
     path: directories.join(delimiter) || "/dev/null",
     allows,
     allowsDirectory,
+    verifyLinkedTools,
     cleanup() {
       for (const directory of temporary) {
         try {
