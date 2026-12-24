@@ -2003,7 +2003,7 @@ async function testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence
 
 test("a sub-millisecond limit can expire before the first dispatch", async () => {
   const { fixture, store } = await coordinatorFixture({ maxTimeHours: 1e-12 });
-  fixture.run.createdAt = new Date(immediateClock.now()).toISOString();
+  fixture.run.createdAt = new Date(immediateClock.now() - 1).toISOString();
   const { drafts, onComplete } = captureDrafts();
   const terminal = await runCoordinator(fixture, store, new FakeExecutor(), {
     onComplete,
