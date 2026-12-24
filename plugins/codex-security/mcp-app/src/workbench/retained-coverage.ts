@@ -589,14 +589,17 @@ function combineReports(
       parent.some(
         (row) =>
           incorporated(row, id, observation) ||
-          (provenance(row).workerId === undefined &&
+          // A reduction that lists its sources covers only those reports.
+          (!(
+            reduced.has(row) && Array.isArray(provenance(row).sourceFindings)
+          ) &&
+            provenance(row).workerId === undefined &&
             sameObservation(row, observation) &&
             ((row.summary === observation.summary &&
               isDeepStrictEqual(row.severity, observation.severity)) ||
               (!latest &&
                 reduced.has(row) &&
                 row.identity !== undefined &&
-                !Array.isArray(provenance(row).sourceFindings) &&
                 isDeepStrictEqual(row.identity, observation.identity)))),
       )
     )
