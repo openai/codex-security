@@ -16,7 +16,7 @@ import {
 } from "./python-version.js";
 import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions } from "./maven-version.js";
-import { compareNugetVersions } from "./nuget-version.js";
+import { compareNugetVersions, nugetVersionMatches } from "./nuget-version.js";
 import { compareRubyVersions } from "./ruby-version.js";
 import { dependencyRecordHash } from "./record-hash.js";
 import { evidenceJsonValue } from "./evidence.js";
@@ -629,7 +629,7 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
-// These ecosystems use the same comparison for ranges and listed releases.
+// Ecosystem release order. Some ecosystems have separate equality rules for lists.
 const releaseOrder = new Map([
   ["NuGet", compareNugetVersions],
   ["Packagist", compareComposerVersions],
@@ -743,6 +743,7 @@ export function affectedByOsvEntry(
     if (ecosystem === "Go" || ecosystem === "npm")
       return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
     if (ecosystem === "PyPI") return pythonVersionMatches(version, listed);
+    if (ecosystem === "NuGet") return nugetVersionMatches(version, listed);
     const compare = releaseOrder.get(ecosystem);
     if (!compare) return false;
     const order = compare(version, listed);

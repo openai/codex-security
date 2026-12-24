@@ -16,18 +16,32 @@ export function findingDetailSchemas(
     }),
   ]);
 
-  const textOrSummary = z.union([
-    text,
-    z.looseObject({
-      summary: text.optional(),
-      source: text.optional(),
-      sink: text.optional(),
-      outcome: text.optional(),
-      transformations: textList.optional(),
-      evidenceRefs: textList.optional(),
-      evidence_refs: z.never().optional(),
-    }),
-  ]);
+  const textOrSummary = z.union(
+    [
+      text,
+      z.looseObject({
+        summary: text.optional(),
+        source: text.optional(),
+        sink: text.optional(),
+        outcome: text.optional(),
+        transformations: textList.optional(),
+        evidenceRefs: textList.optional(),
+        evidence_refs: z.never().optional(),
+      }),
+    ],
+    {
+      error: (issue) => {
+        if (Array.isArray(issue.input))
+          return "Use text or {summary: text} retaining every step in order. Correct only invalid fields";
+        // MCP omits union branches. For an object, keep the field errors
+        // from the structured branch so the caller can preserve valid steps.
+        if (issue.input && typeof issue.input === "object")
+          return issue.errors[1]
+            ?.map(({ path, message }) => `${path.join(".")}: ${message}`)
+            .join("\n");
+      },
+    },
+  );
 
   const findingReachability = z.union([
     text,

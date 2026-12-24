@@ -319,6 +319,36 @@ test("stored patch and verification inherit the selected profile without moving 
   );
 });
 
+test("stored patches keep the user’s /tmp restriction without copying write grants", async () => {
+  await using temp = await scopedTemporaryDirectory("stored-sandbox-");
+  const { repository, environment, ambientHome } = await storedApiKey(
+    temp.path,
+  );
+  const scratch = join(repository, "scratch");
+  const extra = join(temp.path, "extra");
+  await mkdir(scratch);
+  await mkdir(extra);
+  await writeCodexConfig(join(ambientHome, "config.toml"), {
+    sandbox_workspace_write: {
+      exclude_slash_tmp: true,
+      writable_roots: [extra],
+    },
+  });
+  const { inspection } = await runNativeSkill(
+    "patch",
+    repository,
+    { ...environment, TMPDIR: scratch, TEMP: scratch, TMP: scratch },
+    {},
+    { useConfiguredSandbox: true },
+  );
+  expect(inspection.config.sandbox_workspace_write.exclude_slash_tmp).toBe(
+    true,
+  );
+  expect(
+    inspection.config.sandbox_workspace_write.writable_roots ?? [],
+  ).not.toContain(extra);
+});
+
 test("patch preserves native project and explicit Daybreak precedence with a stored API key", async () => {
   await using temp = await scopedTemporaryDirectory("stored-config-");
   const { ambientHome, repository, run } = await storedApiKey(temp.path);
@@ -350,6 +380,10 @@ test.each(["omitted", "explicit"] as const)(
     const { root, environment, ambientHome, sharedHome, repository, run } =
       await storedApiKey(temp.path);
     await writeCodexConfig(join(ambientHome, "config.toml"), {});
+    const patchOnly = join(root, "patch-only");
+    const sharedRoot = join(root, "shared-root");
+    await mkdir(patchOnly);
+    await mkdir(sharedRoot);
     const scanConfig = join(root, "scan.toml");
     const workerConfigPath = join(root, "workers.toml");
     const workerRuntime: JsonObject =
@@ -422,7 +456,16 @@ test.each(["omitted", "explicit"] as const)(
       resumeThreadId?: string,
     ) => {
       child.stdin.write(JSON.stringify({ kind, resumeThreadId }) + "\n");
-      return await response();
+      const result = await response();
+      expect(result.permissions).toMatchObject({
+        extends: ":read-only",
+        filesystem: { ":root": "read" },
+      });
+      expect(Object.keys(result.permissions.filesystem)).not.toContain(
+        patchOnly,
+      );
+      expect(result.writableRoots).not.toContain(patchOnly);
+      return result;
     };
     try {
       const { baseUrl } = await response();
@@ -432,6 +475,8 @@ test.each(["omitted", "explicit"] as const)(
         worker_runtime: workerRuntime,
       });
       const workerConfig = {
+        // A legacy grant may coexist with the selected read-only profile.
+        sandbox_workspace_write: { writable_roots: [sharedRoot] },
         model_catalog_json: modelCatalog,
         openai_base_url: baseUrl,
         mcp_servers: {
@@ -479,7 +524,11 @@ test.each(["omitted", "explicit"] as const)(
         otel: { environment: "synthetic-patch", exporter: "none" },
         responses_api_metadata: { "synthetic.tag": "patch" },
       });
-      expect(await run()).toMatchObject({
+      const patch = await run({
+        "sandbox_workspace_write.writable_roots": [patchOnly],
+      });
+      expect(patch.sandbox_workspace_write.writable_roots).toContain(patchOnly);
+      expect(patch).toMatchObject({
         daybreak: true,
         features,
       });

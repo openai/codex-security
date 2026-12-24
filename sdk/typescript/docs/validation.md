@@ -60,6 +60,8 @@ You can also pass captured GitHub code scanning alerts and Continuum findings, i
 
 ### Pass text or files
 
+Select external finding, context and output schema files directly. Even when you run `cs validate` from a subdirectory, a directory link in an enclosing checkout cannot supply a file from outside that checkout.
+
 Use an existing local path or a file URL such as `file:///home/reviewer/finding.md` or `file:///C:/reviews/finding.md`. In Node, use `pathToFileURL(absolutePath).href` to encode spaces and special characters. For file URLs, absolute paths and paths starting with `~/`, `./` or `../`, a missing file stops the command before the model runs. When reading finding inputs, `validate`, `patch` and `verify-fix` also reject missing `.json` files, even without a path prefix. Use `text:finding.json` to pass the name as literal text.
 
 Prefix literal text with `text:` to prevent file or CVE lookup. For example, `cs validate text:CVE-2019-10744` treats the ID as a claim. Use `text:/path is exposed` for path-shaped prose and `text:text:example` for a claim that starts with `text:`.
@@ -255,6 +257,8 @@ cs validate CVE-2019-10744 --config stacks-only.yaml --format md
 ```
 
 Add `repository: {}` alongside `stacks` to run both. The configured input is relative to the project file. A project file in a Git worktree can select captures inside the checkout. For external captures, use a trusted project file outside Git worktrees or pass `--analyzer-input stacks=./other-capture` directly. The flag overrides the configured input and resolves relative to your working directory. Without a capture, the CLI skips stacks. If that leaves no analyzer, the command asks for input.
+
+For dependency stacks, the CLI reviews and finalizes a private copy of the completed investigation. If a SQLite journal or another sidecar remains when the investigator returns, the check stops before review. Retry the check with a fresh investigation.
 
 ### Identify the loaded dependency
 
