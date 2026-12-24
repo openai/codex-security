@@ -6,27 +6,25 @@ import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
 
 type Parser = (text: string) => PackagePin[];
-type Skip = (pin: PackagePin, index: string) => void;
+type Skip = (pin: PackagePin, host: string) => void;
 
-const uvPackages = (text: string, skip?: Skip) =>
-  tomlPackages(text, "PyPI", skip);
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
   ["pnpm-lock.yaml", pnpmPackages],
-  ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
 ]);
-export const lockfileNames = [...parsers.keys()];
+export const lockfileNames = [...parsers.keys(), "uv.lock"];
 
 export function lockfileParser(
   path: string,
   warn?: (message: string) => void,
   skip?: Skip,
 ): Parser | undefined {
-  const parser = parsers.get(posix.basename(path));
-  if (parser === uvPackages) return (text) => uvPackages(text, skip);
+  const name = posix.basename(path);
+  if (name === "uv.lock") return (text) => tomlPackages(text, "PyPI", skip);
+  const parser = parsers.get(name);
   const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
   if (!shard && parser !== pnpmPackages) return parser;
   const report = warn && ((message: string) => warn(`${path}: ${message}`));
@@ -51,26 +49,24 @@ function tomlPackages(
     const pkg = asRecord(row);
     if (!pkg) throw new Error("Expected a lockfile package table.");
     const source = pkg["source"];
-    const [pin] = packageRelease(ecosystem, pkg);
+    let index;
     if (ecosystem === "PyPI") {
       const registry = asRecord(source)?.["registry"];
-      if (
-        registry !== "https://pypi.org/simple" &&
-        registry !== "https://pypi.org/simple/" &&
-        registry !== "https://pypi.python.org/simple" &&
-        registry !== "https://pypi.python.org/simple/"
-      ) {
-        // In a lockfile, a mirror of PyPI looks the same as a private index.
-        if (pin && typeof registry === "string") skip?.(pin, registry);
-        continue;
-      }
+      if (registry === undefined) continue;
+      if (typeof registry !== "string")
+        throw new Error("Expected a registry URL.");
+      // A mirror and a private Python index look identical in a lockfile.
+      if (!/^https:\/\/pypi\.(?:python\.)?org\/simple\/?$/u.test(registry))
+        index = registry;
     } else if (
       source !== "registry+https://github.com/rust-lang/crates.io-index" &&
       source !== "sparse+https://index.crates.io/"
     )
       continue;
+    const [pin] = packageRelease(ecosystem, pkg);
     if (!pin) throw new Error("Expected an exact registry package release.");
-    pins.push(pin);
+    if (index === undefined) pins.push(pin);
+    else skip?.(pin, URL.parse(index)?.host || "unknown");
   }
   return pins;
 }

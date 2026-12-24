@@ -109,7 +109,7 @@ export async function installedPackages({
 
   const directories = [""];
   const files: MetadataFile[] = [];
-  const skipped: { key: string; path: string; index: string }[] = [];
+  const skipped: { key: string; path: string; host: string }[] = [];
   async function visit(directory: string) {
     const entries = await readdir(join(repository, directory), {
       withFileTypes: true,
@@ -136,8 +136,8 @@ export async function installedPackages({
       }
       const lock = external
         ? undefined
-        : lockfileParser(path, warn, (pin, index) =>
-            skipped.push({ key: releaseKey(pin), path, index }),
+        : lockfileParser(path, warn, (pin, host) =>
+            skipped.push({ key: releaseKey(pin), path, host }),
           );
       if (
         lock &&
@@ -184,7 +184,7 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
-  const malformed: string[] = [];
+  const malformed = new Set<string>();
   async function read({ path, parse, locked }: MetadataFile) {
     const packages = await withRegularInputFile(
       join(repository, path),
@@ -197,7 +197,7 @@ export async function installedPackages({
         try {
           return parse(bytes.toString("utf8"));
         } catch {
-          if (locked) malformed.push(path);
+          if (locked) malformed.add(path);
           return [];
         }
       },
@@ -240,19 +240,19 @@ export async function installedPackages({
     i += batch.length;
     for (const result of await readBatch(batch.map(read))) record(result);
   }
-  if (malformed.length) {
+  if (malformed.size) {
     incomplete(
-      `Could not parse ${malformed.length} dependency lockfile${malformed.length === 1 ? "" : "s"}: ${malformed.sort().slice(0, 3).join(", ")}.`,
+      `Could not parse ${malformed.size} dependency lockfile${malformed.size === 1 ? "" : "s"}: ${examples([...malformed])}.`,
     );
   }
   // An installed copy or another lockfile can still identify a skipped release.
-  const unchecked = skipped.filter(({ key }) => !releases.has(key));
+  const unchecked = skipped.filter(
+    ({ key, path }) => !releases.has(key) && !malformed.has(path),
+  );
   if (unchecked.length) {
     const count = new Set(unchecked.map(({ key }) => key)).size;
     const paths = examples(unchecked.map(({ path }) => path));
-    const hosts = examples(
-      unchecked.map(({ index }) => URL.parse(index)?.host || "unknown"),
-    );
+    const hosts = examples(unchecked.map(({ host }) => host));
     incomplete(
       `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${paths} because the index (${hosts}) is not PyPI. Install the project in the checkout to check ${count === 1 ? "it" : "them"}.`,
     );
