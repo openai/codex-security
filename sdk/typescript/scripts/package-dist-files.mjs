@@ -171,6 +171,7 @@ const distModules = [
   "deep-scan",
   "deep-config",
   "deep-scan-defaults",
+  "deep-scan/session-schema",
   "dependency-leads",
   "dependency-sources",
   "dependency-tools",

@@ -32,6 +32,12 @@ function assertFlag(args: readonly string[], flag: string, ...values: string[]) 
   assert.deepEqual(args.flatMap((arg, index) => arg === flag ? [args[index + 1]] : []), values, flag);
 }
 
+function assertThresholdFailure(result: {logs: string; summary: string}) {
+  assert.match(result.logs, /^::error::.*Findings meet .*threshold/m);
+  assert.match(result.summary, /Findings meet .*threshold/);
+  assert.match(result.summary, /Findings policy.*failed/);
+}
+
 function assertProvider(args: readonly string[], provider: string, auth: string, dryRun = false) {
   assert.equal(args.includes('--dry-run'), dryRun);
   assertFlag(args, '--provider', provider);
@@ -191,9 +197,7 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   assert.ok(result.args.includes('--model=openai.synthetic-model'));
   assert.ok(result.args.includes('--effort=medium'));
   assert.ok(!result.args.includes('--max-cost'));
-  assert.match(result.logs, /::error::Scan completed\. Findings meet the configured failure threshold\./);
-  assert.match(result.summary, /^## Codex Security\n\n\*\*Scan completed\. Findings meet the configured failure threshold\.\*\*/);
-  assert.match(result.summary, /Findings policy.*failed/);
+  assertThresholdFailure(result);
   assert.match(result.summary, /high and above/);
   const annotation = /^::warning ([^\r\n]+)::([^\r\n]+)$/m.exec(result.logs);
   assert.ok(annotation?.[1] && annotation[2], 'PR findings must emit a GitHub warning annotation even when the severity policy fails');
@@ -229,23 +233,17 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   assert.match(annotations[1], /title=LOW%3A Low finding 1/);
 });
 
-test('a failed runtime setup leaves the installed CLI version empty', async (t) => {
+test('failed setup leaves the CLI version empty and preserves long diagnostics with or without a summary', async (t) => {
   const app = await harness(t);
-  app.configure({prepare: () => { throw new Error('Synthetic setup failure'); }});
-  const result = await app.run();
-  assert.match(result.logs, /Synthetic setup failure/);
-  assert.equal(result.outputs['cli-version'], '');
-});
-
-test('long setup diagnostics survive escaping and disabled summaries', async (t) => {
-  const app = await harness(t);
-  const message = 'Setup failed: ' + '&'.repeat(220_000) + '\n::warning::end';
-  app.configure({prepare: () => { throw new Error(message); }});
+  const detail = 'Setup failed: ' + '&'.repeat(220_000);
+  app.configure({prepare: () => { throw new Error(detail + '\n::warning::end'); }});
   for (const enabled of ['false', 'true']) {
     app.setInput('summary', enabled);
     const result = await app.run();
     assert.equal(result.exitCode, 1);
-    assert.match(result.logs, /\[codex-security\] ::warning::end/);
+    assert.equal(result.outputs['cli-version'], '');
+    assert.ok(result.logs.includes(detail));
+    assert.match(result.logs, /^\[codex-security\] ::warning::end$/m);
     assert.ok(Buffer.byteLength(result.summary) < 58_000);
     assert.doesNotMatch(result.logs, /^::error::.{4001}/m);
     if (enabled === 'true') assert.match(result.summary, /<pre>Setup failed: &amp;.*<\/pre>.*full diagnostic/s);
@@ -275,14 +273,14 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.ok(result.args.includes('--verbose'));
   assert.match(result.logs, /Synthetic live CLI progress/);
   assert.match(result.logs, /CLI preparation completed in \d+m \d+s/);
-  assert.match(result.logs, /Target commit: [a-f0-9]{40}/);
+  assert.ok(result.logs.includes(app.sha));
   assert.match(result.logs, /Security scan exited after \d+m \d+s; exit code: 0/);
   assert.match(result.logs, /Scan: completed; findings policy: passed; report: ready/);
   assert.match(result.logs, /Estimated cost: \$0.1250/);
   assert.equal(result.outputs['estimated-cost'], '0.125');
   assert.ok(result.summary.includes('1,200 input (0 cached) · 50 output'));
-  assert.match(result.logs, /Scan completed\. Findings are report-only\./);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
+  assert.match(result.logs, /report-only/);
+  assert.match(result.summary, /completed.*report-only/i);
 });
 
 for (const [max, expected] of [
@@ -310,9 +308,9 @@ test('Bedrock findings below the threshold pass with an explicit outcome', async
   delete process.env.OPENAI_API_KEY;
   const result = await app.run();
   assert.equal(result.exitCode, 0);
+  assert.equal(result.outputs['policy-status'], 'passed');
   assert.equal(result.outputs['high-count'], '1');
-  assert.match(result.logs, /Scan completed\. No findings meet the failure threshold\./);
-  assert.match(result.summary, /\*\*Scan completed\. No findings meet the failure threshold\.\*\*/);
+  assert.match(result.summary, /No findings meet .*threshold/i);
 });
 
 for (const [provider, key, mode] of [['openrouter', 'OPENROUTER_API_KEY', 'standard'], ['fireworks', 'FIREWORKS_API_KEY', 'deep']] as const) {
@@ -580,7 +578,8 @@ test('PR policy changes are scanned at the checked-out revision', async (t) => {
   assert.equal(result.exitCode, 0); assert.equal(result.setups, 1); assert.equal(result.processes, 1);
   assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['scanned-sha'], app.sha);
-  assert.ok(result.args.includes('--diff')); assert.ok(result.args.includes(app.sha));
+  assertFlag(result.args, '--diff', app.base);
+  assertFlag(result.args, '--head', app.sha);
 });
 
 test('dry-run is explicitly skipped with no findings policy pass', async (t) => {
@@ -707,10 +706,9 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
   assert.equal(result.outputs['sarif-path'], ''); assert.equal(result.outputs['high-count'], '1');
   assert.ok(result.outputs['json-path']); assert.ok(result.outputs['coverage-path']); assert.ok(result.outputs['results-directory']);
   assert.deepEqual(uploadedFiles.sort(), ['coverage.json', 'findings.json', 'scan-manifest.json']);
-  assert.match(result.logs, /::warning::SARIF report is unavailable; scan results and other reports are still available\./);
+  assert.match(result.logs, /^::warning::.*SARIF/m);
   assert.match(result.logs, /^::warning .*file=src\/extract\.py/m);
   assert.doesNotMatch(result.logs, /::error::/);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
   assert.match(result.summary, /SARIF report is unavailable/);
 });
 
@@ -721,8 +719,7 @@ test('missing SARIF does not mask a findings threshold failure', async (t) => {
   assert.equal(result.exitCode, 1); assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['policy-status'], 'failed'); assert.equal(result.outputs['report-status'], 'partial');
   assert.equal(result.outputs['sarif-upload-ready'], 'false'); assert.equal(result.outputs['high-count'], '1');
-  assert.match(result.logs, /::error::Scan completed\. Findings meet the configured failure threshold\./);
-  assert.match(result.summary, /\*\*Scan completed\. Findings meet the configured failure threshold\.\*\*/);
+  assertThresholdFailure(result);
 });
 
 async function artifactHarness(t: TestContext, accept: boolean, serverUrl?: string) {

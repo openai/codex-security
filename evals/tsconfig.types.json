@@ -1,0 +1,18 @@
+{
+  "extends": "../plugins/codex-security/mcp-app/tsconfig.json",
+  "compilerOptions": {
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "typeRoots": ["../sdk/typescript/node_modules/@types"],
+    "rootDir": "..",
+    "outDir": "../sdk/typescript/.eval-types",
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true
+  },
+  "include": [
+    "../plugins/codex-security/mcp-app/src/assets.d.ts",
+    "secret-discovery/runtime-helpers.mts",
+    "../sdk/typescript/src/api.ts",
+    "../sdk/typescript/src/auth.ts"
+  ]
+}

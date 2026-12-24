@@ -3,7 +3,7 @@ import type {
   Finding as ScanFinding,
   FindingCodeEvidence,
   FindingLocation,
-} from "../../sdk/typescript/src/models.js";
+} from "../../sdk/typescript/dist/models.js";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 
 export type SourceLocation = FindingLocation;

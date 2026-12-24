@@ -1,3 +1,4 @@
+/.eval-types/
 /dist/
 /_bundled_plugin/
 /.plugin-build-*/
@@ -27,6 +28,7 @@
 /src/xml-encoding.ts
 /src/cli-daybreak.ts
 /src/codex-prompt.ts
+/src/deep-scan/session-schema.ts
 /src/deduplication/refusal.ts
 /src/exclusion-alias.ts
 /src/finding-prompt.ts

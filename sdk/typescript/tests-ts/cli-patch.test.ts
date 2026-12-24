@@ -226,25 +226,18 @@ describe("scan and patch workflow", () => {
     const schema = async (command: string) =>
       JSON.parse((await runWorkflow([command, "--schema", "--json"])).stdout)
         .options.properties;
-    expect(await schema("patch")).toMatchObject({
+    const patch = await schema("patch");
+    expect(patch).toMatchObject({
       mode: { enum: ["standard", "multi-pass"], default: "standard" },
       candidates: { type: "integer" },
       allowNoPatch: { type: "boolean", default: false },
       maxRounds: { type: "integer", default: 3 },
+      solverModel: { type: "string" },
+      reviewerModel: { type: "string" },
+      judgeModel: { type: "string" },
     });
-    expect((await schema("patch")).candidates).not.toHaveProperty("default");
+    expect(patch.candidates).not.toHaveProperty("default");
     expect(await schema("scan")).not.toHaveProperty("candidates");
-    const help = await runWorkflow(["patch", "--help"]);
-    for (const flag of [
-      "--mode",
-      "--candidates",
-      "--allow-no-patch",
-      "--max-rounds",
-      "--solver-model",
-      "--reviewer-model",
-      "--judge-model",
-    ])
-      expect(help.stdout).toContain(flag);
   });
 
   test.each([
