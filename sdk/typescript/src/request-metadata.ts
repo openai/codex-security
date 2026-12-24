@@ -25,8 +25,7 @@ export function codexSecurityRequestContext(
 ) {
   const resolved = resolveCodexProfile(config);
   const configured = resolved["responses_api_metadata"];
-  const metadata = Object.freeze({
-    ...(isRecord(configured) ? configured : {}),
+  const attribution = Object.freeze({
     codex_security_surface: context.surface,
     codex_security_command: context.command,
     codex_security_package_version: VERSION,
@@ -53,8 +52,13 @@ export function codexSecurityRequestContext(
     ...(context.command === "patch"
       ? { codex_security_patch_mode: context.patchMode ?? "standard" }
       : {}),
-  }) as Readonly<Record<string, string>>;
+  });
+  const metadata: Readonly<JsonObject> = Object.freeze({
+    ...(isRecord(configured) ? configured : {}),
+    ...attribution,
+  });
   return Object.freeze({
+    attribution,
     metadata,
     // The SDK's structured config flattens literal dotted keys into nested tables.
     configOverride: `responses_api_metadata=${inlineToml(metadata)}`,

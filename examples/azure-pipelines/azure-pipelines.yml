@@ -30,7 +30,7 @@ resources:
 
 variables:
   # Review and test upgrades against a full scan, a committed diff, and SARIF export.
-  codexSecurityVersion: "0.17.1"
+  codexSecurityVersion: "0.18.0"
   awsServiceConnection: codex-security-bedrock
   awsRegion: us-east-1
   bedrockModelId: REPLACE_WITH_APPROVED_MODEL_ID
@@ -111,7 +111,9 @@ jobs:
               args+=(--fail-on-severity "$FAIL_ON_SEVERITY")
             fi
             status=0
-            codex-security "${args[@]}" > "$REPORT_DIRECTORY/result.json" || status=$?
+            # Reserve the task log for commands emitted by the pipeline.
+            codex-security "${args[@]}" > "$REPORT_DIRECTORY/result.json" \
+              2> "$REPORT_DIRECTORY/scan.log" || status=$?
             printf '##vso[task.setvariable variable=scanExitCode]%s\n' "$status"
             exit "$status"
         env:
@@ -132,7 +134,8 @@ jobs:
           script: |
             set -euo pipefail
             codex-security export "$SCAN_DIRECTORY" --export-format sarif \
-              --source-root "$TARGET_DIRECTORY" --output "$REPORT_DIRECTORY/results.sarif"
+              --source-root "$TARGET_DIRECTORY" --output "$REPORT_DIRECTORY/results.sarif" \
+              > "$REPORT_DIRECTORY/export.log" 2>&1
             printf '##vso[task.setvariable variable=sarifReady]true\n'
         env:
           TARGET_DIRECTORY: $(targetDirectory)

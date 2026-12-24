@@ -4,12 +4,11 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import * as timers from "node:timers/promises";
 import { expect, mock, spyOn, test } from "bun:test";
-import type { JsonObject } from "../src/index.js";
 import * as auth from "../src/auth.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import * as runtime from "../src/runtime.js";
 import * as targets from "../src/targets.js";
-import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies, fakeResult, savedScan } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { TestClient } from "./support/api-client.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -206,13 +205,7 @@ test(verificationAbort, async () => {
   const deps = dependencies({
     result,
     environment,
-    onWorkbench: () => ({
-      scan: {
-        scanId: "scan",
-        targetPath: directory,
-        findings: result.findings.findings as unknown as JsonObject[],
-      },
-    }),
+    onWorkbench: () => savedScan(result, "scan", directory),
     onCodex: (args, output) =>
       runCodexSkillCommand(
         args,

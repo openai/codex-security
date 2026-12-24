@@ -361,8 +361,10 @@ async function checkReviewed(source: "inline" | "native") {
           ).toMatchObject({ api_key_cyber_access_programs: true });
         }
         expect(output?.command).toBe("exploitability");
-        expect(requestMetadata(args)).toEqual(output?.requestMetadata);
-        expect(output?.requestMetadata).toMatchObject({
+        expect<unknown>(requestMetadata(args)).toEqual(
+          output?.requestContext?.metadata,
+        );
+        expect(output?.requestContext?.attribution).toMatchObject({
           codex_security_surface: "cli",
           codex_security_command: "exploitability",
           codex_security_provider: blue ? "openai" : "openrouter",

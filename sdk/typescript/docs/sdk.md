@@ -972,6 +972,7 @@ imports, pass `{ repository, findings: [{ id, version }] }`.
 ```ts
 import { prepareStoredFindingsPublication } from "@openai/codex-security";
 
+if (!importId) throw new Error("No findings to publish.");
 const { groups, excluded } = await prepareStoredFindingsPublication(
   { repository: checkout, importId },
   { repository: cloudRepository },
@@ -1190,6 +1191,38 @@ access to other targets, disclosure of credentials, or writes outside approved
 paths. Keep state and scan artifacts private and outside the repository.
 
 ## Compatibility
+
+### Migrating TypeScript targets and callbacks
+
+- When constructing a `DiffTarget` directly, supply both `base` and `head` for
+  `kind: "refs"`. Omit `head` for `kind: "working_tree"`. The factories
+  `DiffTarget.refs({ base })` and `DiffTarget.workingTree()` still use their
+  existing defaults. To extend the constructor options, intersect
+  `ConstructorParameters<typeof DiffTarget>[0]` with your additional fields
+  in a type alias.
+- For a sealed scan, check `target.kind` before reading its identity. A Git
+  revision requires `revision`. A worktree, diff or directory snapshot
+  requires `snapshotDigest`. Include the corresponding field in fixtures.
+- Type each executor, review runner or validation provider callback from its
+  interface. Accept the full input union and narrow it inside the callback.
+  For example, a remediation executor can branch on `request.operation`.
+  Validation providers must handle strings and objects. Batch callbacks
+  receive a readonly array.
+
+```ts
+import type {
+  ScanTargetRecord,
+  ValidationProvider,
+} from "@openai/codex-security";
+
+function scanIdentity(target: ScanTargetRecord): string {
+  return target.kind === "git_revision"
+    ? target.revision
+    : target.snapshotDigest;
+}
+
+type ProviderInput = Parameters<ValidationProvider["validate"]>[0];
+```
 
 ### Package and plugin versions
 
