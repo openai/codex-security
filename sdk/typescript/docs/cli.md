@@ -4074,6 +4074,92 @@ applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 
 #### Standard patch
 
+Run standard patches (including `scan --patch`) from a Codex Security
+installation outside the checkout, for example a global npm installation.
+Keep Codex and the CLI runtime outside any other worker-writable roots,
+including temporary directories when enabled. Use independent copies of
+installed files if the checkout shares dependencies through hardlinks.
+The CLI loads the requested publication verifier and patch-risk helpers
+before the first patch turn, but a write through a hardlink still changes
+the installation on disk.
+
+Standard patches request Codex's built-in workspace-write policy. The
+CLI stops if the thread has a different active permission profile,
+because the patch policy cannot preserve that profile's restrictions.
+
+Before each turn, the CLI checks the writable directories and passes the
+same policy to sandbox preflight and the patch worker. The first finding
+sets the maximum write access for the batch. Later findings can use fewer
+roots. If a later turn would gain a new root or enable shared `/tmp`
+writes, the CLI stops before that turn. Review your settings and start a
+new batch if you need more access.
+
+Keep the launching and credential homes and operator configuration files
+outside all writable roots, including shared `/tmp` when enabled. This
+also applies to links and their targets. Use separate
+directories with direct paths. The CLI rejects symlink redirects and
+nested workspace grants. Keep paths stable and check mount aliases
+separately. When enabled, Unix `/tmp` retains Codex's shared-directory
+protections. The CLI omits a temporary grant that contains another
+writable directory, such as `/tmp` when patching `/tmp/project`.
+
+Temporary environment variables do not grant additional write access.
+On Windows, the patch can write only in its workspace and configured
+writable directories. If a tool needs writable temporary storage, create
+a dedicated directory and include its absolute path in
+`sandbox_workspace_write.writable_roots` in your Codex user configuration.
+Even a trusted repository cannot add writable roots or enable shared
+`/tmp` writes in its project configuration.
+Set `TEMP` and `TMP` on Windows or `TMPDIR` on Unix to that directory.
+Managed policies can restrict additional grants.
+
+With a stored login, the worker uses the private credential home's
+writable roots. An extra root listed only in the launching user's
+`CODEX_HOME/config.toml` is not forwarded. For standalone patches,
+configure extra roots in the private home. Scans can rewrite that
+configuration.
+
+For `scan --patch`, keep the CLI's temporary directory outside the checkout.
+The scan rejects a host temporary directory inside the checkout. If a
+validation command needs writable temporary storage, the CLI instructs
+the patch worker to create a unique workspace subdirectory, use it only
+for the command and clean it up afterward. This requires no extra grant.
+For example, the worker can run an authorized Go test on Unix with
+
+```sh
+(
+  scratch=$(mktemp -d "$PWD/.patch-XXXXXXXX") || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  TMPDIR="$scratch" go test ./...
+)
+```
+
+On Windows the worker can use a fresh PowerShell process for the check.
+
+```powershell
+$scratch = New-Item -ItemType Directory -Name ([guid]::NewGuid().ToString()) -ErrorAction Stop
+try {
+  $env:TEMP = $env:TMP = $scratch.FullName
+  go test ./...
+  exit $LASTEXITCODE
+} finally {
+  Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
+```
+
+Standard patches require the native Codex distribution bundled with Codex
+Security. A `CODEX_CLI_PATH` override must resolve to that executable,
+directly or through its npm launcher. The CLI runs the native executable
+for each finding and for subsequent verification. Unset the override if
+you use a custom wrapper or a separate Codex installation.
+
+On Windows, patches require a configured sandbox backend. Standalone
+patches with stored logins read the private credential home's settings.
+Scans rewrite that configuration, so `scan --patch` with a stored login
+can lose a backend set only in that home. With
+`--external-sandbox`, the container must protect the installation and
+configuration files and enforce write limits throughout the batch.
+
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,
 text/files, and Linear inputs. Paths resolve from the invocation directory, even

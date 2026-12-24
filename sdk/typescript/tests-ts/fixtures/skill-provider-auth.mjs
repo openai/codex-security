@@ -91,7 +91,7 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
       send({ id: request.id, result: { type: "apiKey" } });
     } else if (request.method === "config/read") {
       const result = process.env.SYNTHETIC_CONFIG_RESPONSE
-        ? JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE)
+        ? { layers: [], ...JSON.parse(process.env.SYNTHETIC_CONFIG_RESPONSE) }
         : { config: {}, layers: [] };
       send({ id: request.id, result });
     } else if (request.method === "model/list") {
@@ -115,12 +115,18 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
         id: request.id,
         result: {
           thread: { id: "synthetic-thread" },
-          sandbox: {
-            type:
-              request.params.sandbox === "read-only"
-                ? "readOnly"
-                : "workspaceWrite",
-          },
+          activePermissionProfile: process.env.SYNTHETIC_PATCH_PROFILE
+            ? { id: process.env.SYNTHETIC_PATCH_PROFILE }
+            : null,
+          sandbox: process.env.SYNTHETIC_PATCH_POLICY
+            ? JSON.parse(process.env.SYNTHETIC_PATCH_POLICY)
+            : request.params.sandbox === "read-only"
+              ? { type: "readOnly" }
+              : {
+                  type: "workspaceWrite",
+                  excludeSlashTmp: true,
+                  excludeTmpdirEnvVar: true,
+                },
         },
       });
     } else if (request.method === "command/exec") {
@@ -155,7 +161,8 @@ if (process.env.SYNTHETIC_SKILL_COMMAND === "validate") {
                   },
                 ],
               })
-            : "Synthetic patch complete",
+            : (process.env.SYNTHETIC_PATCH_RESULT ??
+              "Synthetic patch complete"),
         "synthetic-thread",
       );
     }
