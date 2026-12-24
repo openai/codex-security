@@ -144,7 +144,8 @@ const itemRecord = z.object({
   unavailable: optionalText,
 } satisfies SchemaFields<ValidationItemRecord>);
 
-const providerAssessment = z.object({
+/** @internal */
+export const providerAssessment = z.object({
   ...validationResponseSchema.shape,
   provenance: z.object({
     provider: nonblank,

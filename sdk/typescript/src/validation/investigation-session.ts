@@ -41,6 +41,10 @@ import {
 } from "./analyzers/repository/review-queue.js";
 
 type Definition = { name: string; description: string; inputSchema: object };
+const objectSchema = z.object({ type: z.literal("object") });
+type AdvertisedTool = Definition & {
+  inputSchema: z.infer<typeof objectSchema>;
+};
 export type Tool = Definition & {
   writes?: boolean;
   run(input: unknown): unknown;
@@ -65,12 +69,12 @@ export interface InvestigationHelpers {
       excludedSourcePaths?: readonly string[];
       journal?: <R>(
         apply: (entry: GraphChange) => R,
-        entry?: GraphChange,
+        entry?: unknown,
       ) => R | undefined;
     },
   ): Promise<Graph>;
   startDependencyToolServer(
-    tools: Definition[],
+    tools: AdvertisedTool[],
     call: (name: string, args: unknown) => Promise<unknown>,
   ): Promise<Bridge>;
 }
@@ -89,7 +93,7 @@ export async function openInvestigationGraph(
 }
 
 export interface InvestigationTools {
-  definitions: Definition[];
+  definitions: AdvertisedTool[];
   call(name: string, args: unknown): Promise<unknown>;
 }
 export function toolRegistry(
@@ -99,11 +103,13 @@ export function toolRegistry(
 ): InvestigationTools {
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   return {
-    definitions: tools.map(({ name, description, inputSchema }) => ({
-      name,
-      description,
-      inputSchema,
-    })),
+    definitions: tools.map(({ name, description, inputSchema }) => {
+      if (!objectSchema.validate(inputSchema))
+        throw new Error(
+          `Investigation tool ${name} requires an object input schema.`,
+        );
+      return { name, description, inputSchema };
+    }),
     async call(name, args) {
       signal?.throwIfAborted();
       const tool = byName.get(name);
@@ -377,7 +383,7 @@ function scopeFields(input: unknown) {
 }
 export type SearchSummary = {
   source: string;
-  scope?: string[];
+  scope?: readonly string[];
   details?: string[];
   evidenceReferences?: string[];
   result?: DependencySearch["result"];

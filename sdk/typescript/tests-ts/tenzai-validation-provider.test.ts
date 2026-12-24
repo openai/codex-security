@@ -402,6 +402,23 @@ test("a rate-limited POST with broken diagnostics retries only on the next invoc
   expect(post).toHaveBeenCalledTimes(2);
 });
 
+test("malformed location or preconditions never start a paid test", async () => {
+  const { batch, post } = await fixture();
+  const records = [
+    { locations: [{ path: "file.ts" }] },
+    { locations: [{ path: "file.ts", startLine: 3, endLine: 2 }] },
+    { locations: [{ path: "  ", startLine: 1 }] },
+    { attackPath: { preconditions: "login" } },
+    { attackPath: { preconditions: null } },
+    { attackPath: { reachability: { preconditions: null } } },
+  ].map((fields) => ({ ...finding(), ...fields }));
+  // @ts-expect-error JavaScript callers can supply malformed evidence.
+  const results = await batch(records);
+  expect(post).not.toHaveBeenCalled();
+  expect(results).toHaveLength(records.length);
+  for (const result of results) expect(result.record?.invalidInput).toBe(true);
+});
+
 test("a finding without an identity starts no test", async () => {
   const { batch, post } = await fixture();
 
