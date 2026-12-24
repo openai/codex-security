@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { Octokit } from "@octokit/core";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import {
-  createTerminalPrompt,
+  pickerSource,
   runBulkScanWizard,
   type BulkScanDiscoveryDependencies,
   type BulkScanPrompt,
@@ -372,47 +372,30 @@ describe("bulk scan repository discovery", () => {
     expect(createGitHub).not.toHaveBeenCalled();
   });
 
-  test("finds composed and decomposed names in the terminal picker", async () => {
-    const search = { ...(await import("@inquirer/search")) };
-    let term: string | undefined;
-    mock.module("@inquirer/search", () => ({
-      ...search,
-      default: async (config: Parameters<typeof search.default>[0]) =>
-        config.source(term, { signal: new AbortController().signal }),
-    }));
-    try {
-      const prompt = createTerminalPrompt({ write: () => true });
-      const names = ["acme/plain", "acme/Résumé", "acme/설정"];
-      for (const stored of ["NFC", "NFD"]) {
-        const options = names.flatMap((name) => [
-          { label: name.normalize(stored), value: name },
-          {
-            label: "clipped…",
-            searchText: name.normalize(stored),
-            value: name,
-          },
-        ]);
-        const found = async (typed?: string) => {
-          term = typed;
-          const choices: unknown = await prompt.select("Repository", options);
-          return (choices as { value: string }[]).map(({ value }) => value);
-        };
-        expect(await found()).toEqual(names.flatMap((name) => [name, name]));
-        expect(await found("PLAIN")).toEqual(["acme/plain", "acme/plain"]);
-        expect(await found("re")).toEqual([]);
-        for (const typed of ["NFC", "NFD"]) {
-          expect(await found("RÉSUMÉ".normalize(typed))).toEqual([
-            "acme/Résumé",
-            "acme/Résumé",
-          ]);
-          expect(await found("설정".normalize(typed))).toEqual([
-            "acme/설정",
-            "acme/설정",
-          ]);
-        }
+  test("finds composed and decomposed names in the terminal picker", () => {
+    for (const stored of ["NFC", "NFD"]) {
+      const options = ["acme/plain", "acme/Résumé", "acme/설정"].flatMap(
+        (name) => {
+          const value = name.normalize(stored);
+          return [
+            { label: value, value },
+            { label: "clipped…", short: "clip", searchText: value, value },
+          ];
+        },
+      );
+      const find = pickerSource(options);
+      const choices = options.map(({ label, value, short }) => ({
+        name: label,
+        value,
+        short,
+      }));
+      expect(find()).toEqual(choices);
+      expect(find("PLAIN")).toEqual(choices.slice(0, 2));
+      expect(find("re")).toEqual([]);
+      for (const typed of ["NFC", "NFD"]) {
+        expect(find("RÉSUMÉ".normalize(typed))).toEqual(choices.slice(2, 4));
+        expect(find("설정".normalize(typed))).toEqual(choices.slice(4));
       }
-    } finally {
-      mock.module("@inquirer/search", () => search);
     }
   });
 });

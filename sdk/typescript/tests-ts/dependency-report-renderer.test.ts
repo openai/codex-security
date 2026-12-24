@@ -79,13 +79,7 @@ function reportSearch(html: string) {
     removeAttribute() {},
     addEventListener() {},
   }));
-  let filter = () => {};
-  const search = {
-    value: "",
-    addEventListener(_type: string, listener: () => void) {
-      filter = listener;
-    },
-  };
+  const search = Object.assign(new EventTarget(), { value: "" });
   runInNewContext(reportInteractions, {
     URL,
     location: { href: "https://report.example/" },
@@ -105,7 +99,7 @@ function reportSearch(html: string) {
   });
   return (query: string) => {
     search.value = query;
-    filter();
+    search.dispatchEvent(new Event("input"));
     return links.flatMap(({ hidden }, index) => (hidden ? [] : [index]));
   };
 }

@@ -52,6 +52,7 @@ interface GitHubRepositoriesResponse {
 }
 
 type PromptOption<Value> = { label: string; value: Value; short?: string };
+type SearchOption<Value> = PromptOption<Value> & { searchText?: string };
 
 export interface BulkScanPrompt {
   isInteractive(): boolean;
@@ -68,7 +69,7 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly (PromptOption<Value> & { searchText?: string })[],
+    options: readonly SearchOption<Value>[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
@@ -349,6 +350,23 @@ function folded(value: string) {
   return value.normalize("NFD").toLowerCase().normalize("NFC");
 }
 
+export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
+  const entries = options.map((option) => ({
+    choice: promptChoice(option),
+    label: folded(option.label),
+    searchText: folded(option.searchText ?? ""),
+  }));
+  return (term = "") => {
+    const query = folded(term);
+    const matches = [];
+    for (const { label, searchText, choice } of entries) {
+      if (label.includes(query) || searchText.includes(query))
+        matches.push(choice);
+    }
+    return matches;
+  };
+}
+
 export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
   const context = (signal?: AbortSignal) => {
     const stream = new Writable({
@@ -408,16 +426,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                     searchTerm: (term: string) => `${term}\n  ${header}`,
                   },
                 },
-          source: (term) => {
-            const query = folded(term ?? "");
-            return options
-              .filter(({ label, searchText = "" }) =>
-                [label, searchText].some((text) =>
-                  folded(text).includes(query),
-                ),
-              )
-              .map(promptChoice);
-          },
+          source: pickerSource(options),
         },
         context(signal),
       );
