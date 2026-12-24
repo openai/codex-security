@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { ContractValidationError, loadContract } from "../src/index.js";
 import type { ScanManifest } from "../src/models.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";

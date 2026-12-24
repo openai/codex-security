@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { matchScanFindings } from "../src/scan-comparison.js";
 import { jsonCodex } from "./support/codex.js";
 import { propertyOptions } from "./support/property.js";

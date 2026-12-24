@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { scanProgressFromEvent } from "../src/worker-progress.js";
 import { propertyOptions } from "./support/property.js";
 
