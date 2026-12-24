@@ -353,6 +353,7 @@ function scriptPathDirectory(
   temporary: string[],
   scripts: ReadonlyMap<string, string>,
   allows: (path: string, link: boolean) => boolean,
+  containsGrant = false,
 ): string {
   const entries = readdirSync(fsPath(directory), {
     withFileTypes: true,
@@ -363,11 +364,13 @@ function scriptPathDirectory(
     decodePosixBytes(Buffer.isBuffer(entry) ? entry : entry.name);
   const allowed = entries.filter((entry) => {
     const path = append(directory, nameOf(entry));
+    if (containsGrant && isProtected(path)) return false;
     const kind = Buffer.isBuffer(entry) ? lstat(path) : entry;
     const link = kind.isSymbolicLink();
     return (!link && !kind.isFile()) || allows(path, link);
   });
-  if (allowed.length === entries.length) return directory;
+  // Even if a granted child is still missing, expose only checked names.
+  if (!containsGrant && allowed.length === entries.length) return directory;
   // Keep safe neighbors in their original PATH position. env and the kernel
   // then handle lookup, argument splitting and missing interpreters normally.
   let copy: string | undefined;
@@ -426,13 +429,63 @@ function scriptPathDirectory(
   return view;
 }
 
-function protectedPathBoundary(roots: readonly string[]) {
+// A direct file grant can have hard links outside its directory. On
+// macOS realpath can also preserve both sides of a firmlink. For missing
+// names there, reserve unresolved children of the last existing ancestor
+// without assuming how the volume compares case.
+function patchGrantAliases(roots: readonly string[]) {
+  const identities = new Map<string, string | null>();
+  function identity(path: string) {
+    const cached = identities.get(path);
+    if (cached !== undefined) return cached;
+    const info = lstatSync(fsPath(path), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    const id = info ? `${info.dev}:${info.ino}` : null;
+    identities.set(path, id);
+    return id;
+  }
+  const existing = new Set<string>();
+  const missingUnder = new Set<string>();
+  const parents = new Set<string>();
+  for (const root of roots) {
+    const parent = identity(dirname(root));
+    if (parent) parents.add(parent);
+    for (const path of ancestors(root)) {
+      const id = identity(path);
+      if (!id) {
+        if (process.platform !== "darwin") break;
+        continue;
+      }
+      (path === root ? existing : missingUnder).add(id);
+      break;
+    }
+  }
+  return {
+    protects(path: string) {
+      const id = identity(path);
+      if (id) return existing.has(id);
+      const parent = identity(dirname(path));
+      return parent !== null && missingUnder.has(parent);
+    },
+    containsGrant(path: string) {
+      const id = identity(path);
+      return id !== null && parents.has(id);
+    },
+  };
+}
+
+function protectedPathBoundary(
+  roots: readonly string[],
+  aliases?: ReturnType<typeof patchGrantAliases>,
+) {
   const key = (path: string) =>
     sep === "\\" ? windowsLinkPath(path).toLowerCase() : path;
   const boundaries = new Set(roots.map(key));
   return (entry: string) => {
     for (const parent of ancestors(entry))
-      if (boundaries.has(key(parent))) return true;
+      if (boundaries.has(key(parent)) || aliases?.protects(parent)) return true;
     return false;
   };
 }
@@ -448,18 +501,34 @@ export function inventoryToolPath(
   path: string,
   cwd: string,
   roots: readonly string[],
-  mode: "native" | "script" | "campaign",
+  mode: "native" | "script" | "campaign" | "patch",
 ) {
   const temporary: string[] = [];
-  const isProtected = protectedPathBoundary(roots);
-  const pathAllowed = campaignPathCheck(isProtected, cwd);
+  const patch = mode === "patch";
+  const shared = patch || mode === "campaign";
+  const aliases = patch ? patchGrantAliases(roots) : undefined;
+  const isProtected = protectedPathBoundary(roots, aliases);
+  // Creating a missing grant in path/../tool can expose an unseen helper
+  // or interpreter. Reject even traversal back out of a patch grant.
+  const checked = campaignPathResolver(isProtected, cwd, patch);
+  const pathAllowed = (path: string) => checked(path) !== null;
+  // A direct file grant can supply a helper in an otherwise safe directory.
+  function allowsDirectory(path: string) {
+    const directory = checked(path);
+    return (
+      directory !== null &&
+      (!aliases ||
+        (directory.isWellFormed() && !aliases.containsGrant(directory)))
+    );
+  }
   // Windows removes unsafe search entries in the SDK, before CreateProcess.
-  if (windows) return { path, allows: pathAllowed, cleanup() {} };
+  if (windows)
+    return { path, allows: pathAllowed, allowsDirectory, cleanup() {} };
   const scripts = new Map<string, string>();
   const interpreterAllowed = interpreterCheck(
     cwd,
     pathAllowed,
-    mode === "campaign",
+    shared,
     scripts,
   );
   const allows = (file: string) =>
@@ -467,16 +536,21 @@ export function inventoryToolPath(
   const directories = path.split(delimiter).flatMap((entry) => {
     try {
       const lookup = isAbsolute(entry) ? entry : append(cwd, entry);
-      if (mode === "campaign" && !pathAllowed(lookup)) return [];
+      if (shared && !pathAllowed(lookup)) return [];
       let directory = canonical(lookup);
-      if (isProtected(directory)) return [];
+      if (isProtected(directory) || (patch && !directory.isWellFormed()))
+        return [];
       if (mode !== "native")
         directory = scriptPathDirectory(
           directory,
           isProtected,
           temporary,
           scripts,
-          (file, link) => (link ? allows(file) : interpreterAllowed(file)),
+          (file, link) =>
+            link
+              ? allows(file)
+              : !aliases?.protects(file) && interpreterAllowed(file),
+          aliases?.containsGrant(directory),
         );
       // A directory containing ":" can be on PATH through an external alias.
       if (directory.includes(delimiter))
@@ -494,6 +568,7 @@ export function inventoryToolPath(
   return {
     path: directories.join(delimiter) || "/dev/null",
     allows,
+    allowsDirectory,
     cleanup() {
       for (const directory of temporary) {
         try {
