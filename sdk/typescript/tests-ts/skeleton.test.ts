@@ -6,7 +6,14 @@ import { parse } from "smol-toml";
 import {
   type AttackPathDataflow,
   type AttackPathReachability,
+  type DeduplicationReviewRequest,
+  type DeduplicationReviewRunner,
+  type RemediationExecutionRequest,
+  type RemediationExecutor,
+  type ScanTargetRecord,
+  type ValidationProvider,
   CodexSecurity,
+  type ScanOptions,
 } from "../src/index.js";
 import { bashCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -16,12 +23,37 @@ describe("TypeScript package skeleton", () => {
   const ci = workflow("node-ci");
   const quality = workflow("test-quality");
 
+  type Revision = Extract<ScanTargetRecord, { kind: "git_revision" }>;
+  type Snapshot = Exclude<ScanTargetRecord, Revision>;
+  expectTypeOf<Revision["revision"]>().toEqualTypeOf<string>();
+  expectTypeOf<Snapshot["snapshotDigest"]>().toEqualTypeOf<string>();
+
+  type Handler<T> = (input: T) => never;
+  type PatchOnly = Extract<RemediationExecutionRequest, { operation: "patch" }>;
+  expectTypeOf<Handler<PatchOnly>>().not.toExtend<RemediationExecutor["run"]>();
+  expectTypeOf<Handler<string>>().not.toExtend<
+    ValidationProvider["validate"]
+  >();
+  expectTypeOf<Handler<string[]>>().not.toExtend<
+    NonNullable<ValidationProvider["validateBatch"]>
+  >();
+  type Screening = DeduplicationReviewRequest & { stage: "screening" };
+  expectTypeOf<Handler<Screening>>().not.toExtend<
+    DeduplicationReviewRunner["run"]
+  >();
+
   expectTypeOf<AttackPathDataflow["transformations"]>().toEqualTypeOf<
     string[] | undefined
   >();
   expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
     string | undefined
   >();
+
+  test("usage observer types expose asynchronous completion", () => {
+    type Name = "onMeasurement" | "onUsage" | "onUsageObservation";
+    type Results = { [K in Name]: ReturnType<NonNullable<ScanOptions[K]>> };
+    expectTypeOf<Results>().toEqualTypeOf<Record<Name, void | Promise<void>>>();
+  });
 
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
     for (const version of ["22.22.2", "24.15.0", "26.0.0"]) {

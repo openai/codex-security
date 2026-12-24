@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
-const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import {
   applyMigrations,
@@ -16,11 +16,12 @@ import {
   openRaw,
 } from "./workbench-database-fixture.ts";
 import { upgradeFile } from "./support/upgrade.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
 import type * as Database from "../src/workbench/database.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
+const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const { openWorkbenchDatabase, databaseInfo } = (await importSource(
   "src/workbench/database.ts",
   {
@@ -38,8 +39,7 @@ const historicalRepositoryMigrations: readonly Migrations.Migration[] =
       "utf8",
     ),
   );
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function memory(t: TestContext, version?: number) {
   const database = openRaw(t);
@@ -610,13 +610,19 @@ test("configured directory links create missing destinations privately", async (
 test(
   "an ASCII state alias opens its raw-byte POSIX target without changing a sibling database",
   { skip: process.platform === "win32" },
-  async () => {
+  async (t) => {
     const directory = await temporary.create("workbench-raw-target-");
     const target = Buffer.concat([
       Buffer.from(directory + "/state-"),
       Buffer.from([0xff]),
     ]);
-    await mkdir(target);
+    try {
+      await mkdir(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
     const alias = join(directory, "alias");
     await symlink(target, alias);
     const sibling = join(directory, "state-\ufffd");
@@ -989,7 +995,11 @@ test("recorded additive migrations restore missing columns and configured error 
   database.exec(`INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
     workers, subagents, stop_after_no_new, max_discovery_runs, created_at, updated_at)
     VALUES ('scan', 1, 'v1', 'running', 'discovery', 1, 0, 7, 10, 'created', 'updated')`);
-  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61])
+  database.exec(`INSERT INTO deep_scan_workers (id, scan_id, kind, status,
+    prompt_path, artifact_dir, error_message, created_at, updated_at)
+    VALUES ('worker', 'scan', 'discovery', 'canceled', 'prompt', 'dir',
+      'coordinator_shutdown: cli_interrupted', 'created', 'updated')`);
+  for (const version of [27, 28, 31, 32, 47, 54, 55, 58, 59, 60, 61, 94])
     database
       .prepare("INSERT INTO schema_migrations VALUES (?, ?, 'original')")
       .run(
@@ -1010,6 +1020,11 @@ test("recorded additive migrations restore missing columns and configured error 
       .some((column) => column.name === "rubric_binding_json"),
   );
   assertRow(database, "workspaces", { deep_scan_config_json: null });
+  assertRow(database, "deep_scan_workers", {
+    error_message: "coordinator_shutdown: cli_interrupted",
+    stop_reason: null,
+    recovered_at: null,
+  });
   assertRow(database, "deep_scan_runs", {
     service_tier: null,
     terminal_reviewed_surface_count: null,
@@ -1544,12 +1559,7 @@ test("Node repository migration-label collisions roll back without changing stor
 });
 
 test("database-info upgrades a linked repository's stored43 history without losing scan visibility", async (t) => {
-  const prior = process.env.CODEX_SECURITY_GIT;
-  process.env.CODEX_SECURITY_GIT = "/usr/bin/git";
-  t.after(() => {
-    if (prior === undefined) delete process.env.CODEX_SECURITY_GIT;
-    else process.env.CODEX_SECURITY_GIT = prior;
-  });
+  t.after(replaceEnvironment({ CODEX_SECURITY_GIT: "/usr/bin/git" }));
   const directory = await temporary.create("workbench-linked-upgrade-");
   const databasePath = join(directory, "workbench.sqlite3");
   const repository = join(directory, "repository");

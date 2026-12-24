@@ -89,6 +89,7 @@ export async function savedValidationAssessments(
   scanId: string,
   repository: string,
   ids: readonly string[],
+  sealManifestDigest?: string,
 ) {
   type Evidence =
     | ReturnType<typeof continuumEvidence>
@@ -102,7 +103,9 @@ export async function savedValidationAssessments(
   if (!store) return assessments;
   const requested = new Set(ids);
   const [aws, tests] = await Promise.all([
-    readContinuum(store, requested).catch(() => undefined),
+    readContinuum(store, requested, sealManifestDigest ?? null).catch(
+      () => undefined,
+    ),
     store.readSnapshots("tenzai", requested).catch(() => undefined),
   ]);
   for (const [id, item] of aws ?? [])

@@ -6,13 +6,13 @@ import { normalizePath, resolvedPathText } from "../helpers/helper-files";
 import { parseJson } from "../helpers/json";
 import { decodeUtf8 } from "../helpers/utf8";
 import { openArtifactRoot } from "../scan-read-root";
-import { isScanStart, commands, payloadKey } from "./cli-options";
+import { isScanStart, commands, isCommand, payloadKey } from "./cli-options";
 import { absolutePath, canonicalScanRoot, statePath } from "./state-path";
 import { dispatchWorkbench, pollProgress } from "./commands";
 import { databaseInfo, workbenchDatabasePath } from "./database";
 
 const flags = new Set(
-  "user-context-stdin join-only include-dependencies terminal-failure progress-only check-target include-coverage-details prefer-worktree force recipe-json-stdin registration-json-stdin archive-existing previous-scan-absent allow-unavailable require-matches save-if-missing matches-json-stdin model-update refresh-scope-file-count return-context take-over-stale assigned-finding patch-stdin validate-only".split(
+  "user-context-stdin join-only include-dependencies terminal-failure coordinator-shutdown progress-only check-target include-coverage-details prefer-worktree force recipe-json-stdin registration-json-stdin archive-existing previous-scan-absent allow-unavailable require-matches save-if-missing matches-json-stdin model-update refresh-scope-file-count return-context take-over-stale assigned-finding patch-stdin validate-only".split(
     " ",
   ),
 );
@@ -61,22 +61,20 @@ function parseValue(name: string, value: string) {
   return value;
 }
 
-function fields(command: string, args: string[]) {
-  if (!Object.hasOwn(commands, command))
-    throw new UsageError(`Unknown command: ${command}`);
+function fields(command: keyof typeof commands, args: string[]) {
   const spec = commands[command];
   const names = spec.options;
   const seen = new Set<string>();
   const result: Record<string, unknown> = {};
   for (let i = 0; i < args.length; i++) {
-    const pair = /^--([\w-]+)(?:=(.*))?$/su.exec(args[i]);
-    if (!pair) throw new UsageError(`Unexpected argument: ${args[i]}`);
-    const matches = names.includes(pair[1])
-      ? [pair[1]]
-      : names.filter((n) => n.startsWith(pair[1]));
-    if (matches.length !== 1)
-      throw new UsageError(`unrecognized arguments: --${pair[1]}`);
-    const [name] = matches;
+    const pair = args[i]?.match(/^--([\w-]+)(?:=(.*))?$/su);
+    if (!pair?.[1]) throw new UsageError(`Unexpected argument: ${args[i]}`);
+    const prefix = pair[1];
+    const [name, other] = names.includes(prefix)
+      ? [prefix]
+      : names.filter((n) => n.startsWith(prefix));
+    if (!name || other)
+      throw new UsageError(`unrecognized arguments: --${prefix}`);
     seen.add(name);
     const key = payloadKey(name);
     if (flags.has(name)) {
@@ -154,10 +152,9 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
     args: [command, ...args],
     stateDirectory,
   } = request;
+  const known = command !== undefined && isCommand(command);
   if (request.args.includes("--help") || request.args.includes("-h")) {
-    const spec = Object.hasOwn(commands, command)
-      ? commands[command]
-      : undefined;
+    const spec = known ? commands[command] : undefined;
     const names = spec
       ? [command, ...spec.options.map((name) => "--" + name)]
       : Object.keys(commands);
@@ -165,6 +162,7 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
     if (spec?.description) console.log(spec.description);
     return;
   }
+  if (!known) throw new UsageError(`Unknown command: ${command}`);
   const payload = fields(command, args);
   const base64 = () =>
     request.inputBase64 ??

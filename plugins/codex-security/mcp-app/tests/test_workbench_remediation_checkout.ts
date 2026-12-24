@@ -17,7 +17,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { createDeepScan } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,
@@ -309,7 +309,11 @@ linuxTest(
     const patch = Buffer.alloc(100000, 255);
     const digest = "sha256:" + hash("sha256", patch);
     await writeFile(path, patch);
-    await assert.doesNotReject(verify(db, scanId, "./saved.diff", digest));
+    assert.equal(await verify(db, scanId, "./saved.diff", digest), undefined);
+    assert.deepEqual(
+      await verify(db, scanId, "./saved.diff", digest, {}),
+      patch,
+    );
     await symlink(path, join(scanDir, "linked.diff"));
     const reject = (name: string | null, error: RegExp) =>
       assert.rejects(verify(db, scanId, name, digest), error);
@@ -671,6 +675,67 @@ for (const unborn of [true, false]) {
       await writeFile(ignored, "changed cache\n");
       await attempt.check();
       await writeFile(local, "unrelated edit\n");
+      await attempt.rejectDrift();
+    },
+  );
+}
+
+for (const scope of ["dep", "dep/src"]) {
+  test(
+    `replay binds unrelated additions inside an unborn gitlink at ${scope}`,
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const { targetPath, git, start, openDatabase } =
+        await createRepositoryHistory(t);
+      const ref = git("rev-parse", "HEAD").trim();
+      git("checkout", "--quiet", "--orphan", "fresh");
+      git("config", "core.ignorecase", "true");
+      git("update-index", "--add", "--cacheinfo", `160000,${ref},dep`);
+      const path = join(targetPath, scope);
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "file"), "before\n");
+      const direct = scope === "dep";
+      if (direct) {
+        await mkdir(join(path, "empty/.git"), { recursive: true });
+        await writeFile(join(targetPath, ".git/info/exclude"), "dep/\n");
+        const nested = join(path, "nested");
+        git("init", "-q", nested);
+        git("init", "-q", join(nested, "sub"));
+        git(
+          "-C",
+          nested,
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${ref},sub`,
+        );
+        await writeFile(join(path, "nested/.git/info/exclude"), "ignored\n");
+        await writeFile(join(path, "nested/sub/local.tmp"), "before");
+      }
+      const scanId = await start(path);
+      const db = openDatabase();
+      const attempt = await review(
+        db,
+        scanId,
+        direct
+          ? editedFile("file") +
+              addedFile("empty/new") +
+              addedFile("nested/sub/.gitignore", "*.tmp")
+          : addedFile(".gitignore", "*.tmp"),
+      );
+      if (direct) {
+        await writeFile(join(path, "file"), "after\n");
+        await writeFile(join(path, "empty/new"), "new\n");
+        await writeFile(join(path, "nested/sub/.gitignore"), "*.tmp\n");
+        await writeFile(join(path, "nested/ignored"), "cache");
+      } else await writeFile(join(path, ".gitignore"), "*.tmp\n");
+      await attempt.check();
+      if (direct) {
+        await writeFile(join(path, "nested/sub/local.tmp"), "drift");
+        await attempt.rejectDrift();
+        await writeFile(join(path, "nested/sub/local.tmp"), "before");
+      }
+      await writeFile(join(path, "extra"), "drift");
       await attempt.rejectDrift();
     },
   );

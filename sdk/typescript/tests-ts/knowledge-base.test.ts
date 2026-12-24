@@ -66,22 +66,16 @@ function docxBody(
   return zipSync({ "word/document.xml": bytes });
 }
 
-function pdfContent(operators: string, form?: string): Uint8Array {
-  const stream = `BT /F1 12 Tf 72 720 Td ${operators} ET`;
+function pdfContent(stream: string, form: string): Uint8Array {
   const font = "/Font << /F1 4 0 R >>";
-  const forms = form ? " /XObject << /Word 6 0 R >>" : "";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << ${font}${forms} >> /Contents 5 0 R >>`,
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << ${font} /XObject << /Word 6 0 R >> >> /Contents 5 0 R >>`,
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
+    `<< /Type /XObject /Subtype /Form /BBox [0 0 300 100] /Resources << ${font} >> /Length ${Buffer.byteLength(form)} >>\nstream\n${form}\nendstream`,
   ];
-  if (form) {
-    objects.push(
-      `<< /Type /XObject /Subtype /Form /BBox [0 0 300 100] /Resources << ${font} >> /Length ${Buffer.byteLength(form)} >>\nstream\n${form}\nendstream`,
-    );
-  }
   let output = "%PDF-1.4\n";
   const offsets = [0];
   for (const [index, object] of objects.entries()) {
@@ -312,7 +306,7 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   const path = await document(
     "architecture.pdf",
     pdfContent(
-      "(Policy ) Tj /F1 14 Tf (guide) Tj /F1 12 Tf 0 -14 Td (Require) Tj ET q 1 0 0 1 117.348 706 cm /Word Do Q BT",
+      "BT /F1 12 Tf 72 720 Td (Policy ) Tj /F1 14 Tf (guide) Tj /F1 12 Tf 0 -14 Td (Require) Tj ET q 1 0 0 1 117.348 706 cm /Word Do Q",
       "BT /F1 12 Tf (authentication) Tj ET",
     ),
   );

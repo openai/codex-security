@@ -4,7 +4,7 @@ import { rm, symlink, readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, beforeEach } from "node:test";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 import {
@@ -229,7 +229,7 @@ test(
 );
 
 test(
-  "legacy recovery refunds an interrupted discovery and keeps a worker's first failure",
+  "legacy recovery refunds interrupted discoveries and keeps a worker's first failure",
   linux,
   async (t) => {
     const fixture = await createWorkbenchFixture(t);
@@ -239,12 +239,18 @@ test(
     const worker = await createWorkerFixture(run, "legacy", "discovery");
     await store.updateWorker({ ...worker, status: "running" });
     assert.equal((await store.claimCoordinator(owner)).acquired, false);
-    fixture
-      .openDatabase()
-      .exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+    // Generation 1 also saved cancellations without any diagnostic.
+    const canceled = await createWorkerFixture(run, "stopped", "discovery");
+    await store.updateWorker({ ...canceled, status: "running" });
+    const db = fixture.openDatabase();
+    db.prepare("UPDATE deep_scan_workers SET status='canceled' WHERE id=?").run(
+      canceled.id,
+    );
+    db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
     const claim = await store.claimCoordinator(owner);
     assert.equal(claim.run.dispatchedCount, 0);
-    assert.match(claim.run.workers[0].error, /replacement attempt/);
+    for (const interrupted of claim.run.workers)
+      assert.match(interrupted.error, /replacement attempt/);
     const setup = { ...worker, id: randomUUID(), kind: "setup" };
     await store.updateWorker({ ...setup, status: "running" });
     await store.updateWorker({
@@ -255,8 +261,7 @@ test(
     });
     const failed = await store.fail(run.scanId, "cleanup failure");
     assert.equal(failed.error, "provider failure");
-    const parent = fixture
-      .openDatabase()
+    const parent = db
       .prepare(
         "SELECT status, failure_message, completed_at, log_completed_at FROM scans",
       )
@@ -273,6 +278,108 @@ test(
       await deepScanCommand("get-deep-scan", fixture.state, owner),
       repeated,
     );
+  },
+);
+
+for (const [stop, error, expectedDispatches, priorError] of [
+  ["shutdown", "host disconnected", 0],
+  [
+    "shutdown",
+    "coordinator_shutdown: cli_interrupted",
+    0,
+    "retryable worker failure",
+  ],
+  ["ordinary", "coordinator_shutdown: user cancellation", 1],
+  ["legacy", "coordinator_shutdown: cli_interrupted", 0],
+  ["legacy", "coordinator shutdown: cli_interrupted", 1],
+  ["legacy", null, 1],
+  ["legacy", "coordinator_shutdown_recovered: replacement attempt required", 1],
+] as const) {
+  test(
+    `repeated adoption preserves ${stop} cancellation: ${error}`,
+    linux,
+    async (t) => {
+      const fixture = await createWorkbenchFixture(t);
+      const native = nativeCommand(fixture.state);
+      const store = new WorkbenchDeepScanStore(native);
+      const { run } = await fixture.beginAndClaim(store, { threadId });
+      const worker = await createWorkerFixture(run, "discovery", "discovery");
+      await store.updateWorker({
+        ...worker,
+        status: "running",
+        error: priorError,
+      });
+      await store.updateWorker({
+        ...worker,
+        status: "canceled",
+        error: error ?? undefined,
+        coordinatorShutdown: stop === "shutdown" ? true : undefined,
+      });
+      const db = fixture.openDatabase();
+      if (stop === "legacy")
+        db.exec("UPDATE deep_scan_workers SET stop_reason=NULL");
+      for (let i = 0; i < 2; i++) {
+        db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+        const { coordinatorDisposition, deepScan } = await native(
+          "claim-deep-scan-coordinator",
+          { scanId: run.scanId, threadId },
+        );
+        assert.equal(coordinatorDisposition, "adopted");
+        assert.equal(deepScan.dispatchedCount, expectedDispatches);
+        assert.equal(deepScan.workers[0].error, priorError ?? error);
+      }
+    },
+  );
+}
+
+test(
+  "adoption re-buffers inputs of a dedup worker stopped by its coordinator",
+  linux,
+  async (t) => {
+    const fixture = await createWorkbenchFixture(t);
+    const native = nativeCommand(fixture.state);
+    const store = new WorkbenchDeepScanStore(native);
+    const { run } = await fixture.beginAndClaim(store, { threadId });
+    const input = await createWorkerFixture(run, "input", "discovery");
+    await store.updateWorker({ ...input, status: "running" });
+    await writePrivateFile(input.resultPath, "{}");
+    await store.updateWorker({
+      ...input,
+      status: "succeeded",
+      resultManifestPath: input.resultPath,
+    });
+    // Current checkpoints commit atomically. Recreate a saved in-flight merge.
+    const db = fixture.openDatabase();
+    const reducer = await createWorkerFixture(run, "reducer", "dedup");
+    db.exec("UPDATE deep_scan_workers SET merge_state='merging'");
+    db.prepare(
+      `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,created_at,updated_at)
+      SELECT ?,scan_id,'dedup','running',?,?,updated_at,updated_at FROM deep_scan_runs`,
+    ).run(reducer.id, reducer.promptPath, reducer.artifactDir);
+    db.prepare("INSERT INTO deep_scan_dedup_inputs VALUES (?,?,?,0)").run(
+      run.scanId,
+      reducer.id,
+      input.id,
+    );
+    const error = "host disconnected";
+    await store.updateWorker({
+      ...reducer,
+      status: "canceled",
+      coordinatorShutdown: true,
+      error,
+    });
+    db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+    const { deepScan } = await native("claim-deep-scan-coordinator", {
+      scanId: run.scanId,
+      threadId,
+    });
+    assert.equal(deepScan.dispatchedCount, 1);
+    assert.partialDeepStrictEqual(deepScan.workers, [
+      { id: input.id, mergeState: "buffered" },
+    ]);
+    assert.partialDeepStrictEqual(deepScan.workers, [
+      { id: reducer.id, status: "canceled", error },
+    ]);
   },
 );
 

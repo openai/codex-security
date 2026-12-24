@@ -3,22 +3,10 @@ import childProcess, { type SpawnOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import type { CodexSdkWorkerExecutor as Executor } from "../src/deep-scan/executor.js";
 import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import { assertConfigOverrides } from "./assertions.ts";
-import { executor } from "./support/deep-scan-executor-module.ts";
 import { createFakeCodexFixture } from "./support/fake-codex-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
-
-export const {
-  resolveCodexPath,
-  snapshotWorkerEnvironment,
-  appendItemDiagnostic,
-  parseDeepScan,
-} = executor;
-
-export const CodexSdkWorkerExecutor: typeof Executor =
-  executor.CodexSdkWorkerExecutor;
 
 export const temporaryDirectories = createTemporaryDirectories(true);
 export const fakeCodexFixture = createFakeCodexFixture.bind(
@@ -54,7 +42,6 @@ export function captureWorkerLaunches(
     const environment: NodeJS.ProcessEnv = {
       ...options.env,
       FAKE_CODEX_MARKER: markerPath,
-      FAKE_CODEX_PREFLIGHT_MARKER: markerPath,
     };
     if (permissionProfile)
       environment.FAKE_CODEX_PREFLIGHT_PROFILE = JSON.stringify(

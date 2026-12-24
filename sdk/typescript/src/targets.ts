@@ -1,4 +1,10 @@
 import { nodeErrorCode } from "./record.js";
+import {
+  foldExclusion,
+  relativeSelection,
+  sameExclusionAlias,
+  selectedSpelling,
+} from "./exclusion-alias.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
@@ -24,6 +30,7 @@ import {
   dirname,
   isAbsolute,
   join,
+  posix,
   relative,
   resolve,
   sep,
@@ -82,13 +89,11 @@ const GIT_REPOSITORY_ENVIRONMENT = new Set([
   "GIT_SHALLOW_FILE",
 ]);
 
-export type DiffTargetKind = "refs" | "working_tree";
+export type DiffTargetOptions =
+  | { kind: "refs"; base: string; head: string }
+  | { kind: "working_tree"; base: string; head?: never };
 
-export interface DiffTargetOptions {
-  kind: DiffTargetKind;
-  base: string;
-  head?: string;
-}
+export type DiffTargetKind = DiffTargetOptions["kind"];
 
 /** Git changes selected for a scan. */
 export class DiffTarget {
@@ -125,7 +130,7 @@ export class DiffTarget {
   }
 }
 
-function requireValidDiffTarget(target: DiffTargetOptions): void {
+function requireValidDiffTarget(target: DiffTarget): void {
   if (target.kind !== "refs" && target.kind !== "working_tree") {
     throw new InvalidTargetError(
       `Unsupported diff target kind: ${String(target.kind)}`,
@@ -285,6 +290,13 @@ type ReadWorktreeGit = (
 ) => Promise<string>;
 
 export async function enclosingGitWorktreeRoot(
+  ...args: Parameters<typeof inspectGitWorktree>
+) {
+  return (await inspectGitWorktree(...args))?.root ?? null;
+}
+
+/** Strict inspection returns the metadata paths that passed the binding checks. */
+export async function inspectGitWorktree(
   repository: string,
   signal?: AbortSignal,
   options: {
@@ -292,7 +304,7 @@ export async function enclosingGitWorktreeRoot(
     readGit?: ReadWorktreeGit;
     ancestor?: boolean;
   } = {},
-): Promise<string | null> {
+) {
   const strict = options.requireIfPresent === true;
   const readGit = options.readGit ?? gitOutput;
   const markerRoot = strict
@@ -342,9 +354,13 @@ export async function enclosingGitWorktreeRoot(
       "Git's worktree root does not match the selected checkout's .git marker. Select the intended checkout explicitly or fix its Git configuration.",
     );
   }
-  if (markerRoot !== null)
-    await requireGitWorktreeBinding(canonicalRoot, signal, readGit);
-  return canonicalRoot;
+  return {
+    root: canonicalRoot,
+    metadata:
+      markerRoot === null
+        ? null
+        : await requireGitWorktreeBinding(canonicalRoot, signal, readGit),
+  };
 }
 
 export async function enclosingGitWorktreeRoots(
@@ -628,7 +644,7 @@ async function requireGitWorktreeBinding(
   repository: string,
   signal: AbortSignal | undefined,
   readGit: ReadWorktreeGit,
-): Promise<void> {
+) {
   let cause: unknown;
   try {
     const [directory, commonDirectory] = await gitMetadataDirectories(
@@ -636,16 +652,17 @@ async function requireGitWorktreeBinding(
       signal,
       { readGit },
     );
+    const binding = { directory, commonDirectory };
     if (
       [directory, commonDirectory].every((path) => isWithin(repository, path))
     )
-      return;
+      return binding;
     if (relative(directory, commonDirectory) === "") {
       // The toplevel check already verified the configured worktree path.
       if (
         await readGit(repository, ["config", "--get", "core.worktree"], signal)
       )
-        return;
+        return binding;
     } else {
       // A copied backlink is not registration in the common Git directory.
       const worktreesDirectory = await abortable(
@@ -665,7 +682,7 @@ async function requireGitWorktreeBinding(
             await abortable(() => realpath(dirname(backlink)), signal),
           ) === ""
         )
-          return;
+          return binding;
       }
     }
   } catch (error) {
@@ -699,14 +716,227 @@ export async function normalizeTarget(
   target: ScanTarget,
   signal?: AbortSignal,
 ): Promise<ResolvedTarget> {
-  const resolved = await normalizeSourceTarget(repository, target, signal);
+  return (await normalizeScanScope(repository, target, undefined, signal))
+    .normalized;
+}
+
+// Find candidate ancestors and descendants without comparing unrelated
+// selections and exclusions. Filesystem identity still decides each match.
+function overlapIndex(paths: readonly string[]) {
+  const exact = Map.groupBy(paths, foldExclusion);
+  const below = new Map<string, string[]>();
+  for (const path of paths) {
+    for (const parent of pathAncestors(posix.dirname(foldExclusion(path)))) {
+      if (parent === ".") break;
+      const names = below.get(parent);
+      if (names) names.push(path);
+      else below.set(parent, [path]);
+    }
+  }
+  return function* (path: string) {
+    if (path === ".") {
+      yield* paths;
+      return;
+    }
+    const key = foldExclusion(path);
+    for (const parent of pathAncestors(key)) yield* exact.get(parent) ?? [];
+    yield* below.get(key) ?? [];
+  };
+}
+
+export async function normalizeScanScope(
+  repository: string,
+  target: ScanTarget,
+  rawExclusions: readonly string[] | undefined,
+  signal?: AbortSignal,
+  repositorySpelling = repository,
+) {
+  const root = await normalizeRepository(repository, signal);
+  const literal = normalizeExcludedPaths(rawExclusions);
+  const supplied = literal.length
+    ? selectedSpelling(resolveRepositoryPath(repositorySpelling))
+    : undefined;
+  const exclusions = new Set(literal);
+  // A folded prefix is only a candidate. Distinct entries on case-sensitive
+  // volumes must never cause a lookup below an unrelated directory.
+  function excludedSuffix(scope: string, path: string) {
+    if (scope === ".") return path;
+    const parts = scope.split("/");
+    const excluded = path.split("/");
+    const depth = Math.min(parts.length, excluded.length);
+    const left = parts.slice(0, depth).join("/");
+    const right = excluded.slice(0, depth).join("/");
+    if (
+      left === right ||
+      (foldExclusion(left) === foldExclusion(right) &&
+        sameExclusionAlias(root, left, right))
+    )
+      return excluded.slice(depth).join("/");
+  }
+  // Only the requested spelling tells us which alias the user selected.
+  // Preserve its exclusions when the SDK saves canonical paths for a retry.
+  let projectable: ReturnType<typeof overlapIndex> | undefined;
+  function project(candidate: string, selected: string, absolute: boolean) {
+    const requested = relativeSelection(
+      root,
+      absolute ? supplied : undefined,
+      candidate,
+    )
+      ?.split(sep)
+      .join("/");
+    if (!requested || requested === selected) return;
+    projectable ??= overlapIndex(literal);
+    for (const path of projectable(requested)) {
+      const suffix = excludedSuffix(requested, path);
+      if (suffix !== undefined) exclusions.add(posix.join(selected, suffix));
+    }
+  }
+  const resolved = await resolveSourceTarget(
+    root,
+    target,
+    signal,
+    literal.length ? project : undefined,
+  );
   for (const normalized of resolved.paths) {
     if (normalizedScanRelativePath(normalized, true) === undefined)
       throw new InvalidTargetError(
         `Path target cannot be stored in a scan manifest: ${JSON.stringify(normalized)}`,
       );
   }
-  return resolved;
+  const covered = (path: string) =>
+    path !== "." &&
+    pathAncestors(posix.dirname(path)).some((parent) => exclusions.has(parent));
+  // Findings are matched against the saved names without reading the checkout.
+  // Keep missing paths literal and never follow links supplied as exclusions.
+  if (
+    exclusions.size &&
+    !exclusions.has(".") &&
+    (resolved.kind === "paths" || resolved.kind === "repository")
+  ) {
+    const variants = Map.groupBy(exclusions, foldExclusion);
+    const selections = overlapIndex(resolved.paths);
+    const directories = new Map<string, Map<string, string[]>>();
+    async function directoryNames(parent: string) {
+      let names = directories.get(parent);
+      if (!names) {
+        const entries = await abortable(
+          () => readdir(parent, { encoding: "buffer" }),
+          signal,
+        );
+        names = Map.groupBy(
+          entries.filter(isUtf8).map((name) => name.toString()),
+          foldExclusion,
+        );
+        directories.set(parent, names);
+      }
+      return names;
+    }
+    function storedName(parent: string, part: string) {
+      const siblings = directories.get(parent)?.get(foldExclusion(part));
+      return siblings?.includes(part)
+        ? part
+        : siblings?.find((name) => sameExclusionAlias(parent, part, name));
+    }
+    paths: for (const path of [...exclusions]) {
+      if (covered(path)) continue;
+      if (process.platform === "win32" && windowsUnsafePathComponent(path))
+        continue;
+      if (
+        resolved.paths.length &&
+        !selections(path).some(
+          (scope) => excludedSuffix(scope, path) !== undefined,
+        )
+      )
+        continue;
+      let current = root;
+      const parts = path.split("/");
+      for (const [index, part] of parts.entries()) {
+        const parent = relative(root, current).split(sep).join("/");
+        if (
+          parent &&
+          variants
+            .get(foldExclusion(parent))
+            ?.some(
+              (name) =>
+                name === parent || sameExclusionAlias(root, parent, name),
+            )
+        )
+          continue paths;
+        const child = join(current, part);
+        const info = await abortable(
+          () =>
+            lstat(child).catch(async (error) => {
+              // The component may be too long for this volume. A long
+              // checkout prefix can also cause this error, so verify absence.
+              if (
+                nodeErrorCode(error) === "ENAMETOOLONG" &&
+                !(await directoryNames(current)).has(foldExclusion(part))
+              )
+                return null;
+              return nullIfMissingPath(error);
+            }),
+          signal,
+        );
+        if (!info || (info.isSymbolicLink() && index < parts.length - 1))
+          continue paths;
+        current = child;
+      }
+      // Missing exclusions don't require listing search-only parents. Once
+      // the walk succeeds, use stored names: realpath can echo the input case.
+      current = root;
+      for (const [index, part] of parts.entries()) {
+        try {
+          await directoryNames(current);
+        } catch (error) {
+          if (nodeErrorCode(error) !== "EACCES") throw error;
+          // Reuse a verified selection spelling under a search-only parent.
+          // Broader scopes and conflicting spellings still need the listing.
+          const prefix = parts.slice(0, index + 1).join("/");
+          let spelling: string | undefined;
+          for (const scope of selections(prefix)) {
+            const suffix = excludedSuffix(scope, prefix);
+            if (suffix === undefined) continue;
+            const name = scope.split("/")[index];
+            if (suffix || (spelling && spelling !== name)) throw error;
+            spelling = name;
+          }
+          if (!spelling) throw error;
+          current = join(current, spelling);
+          continue;
+        }
+        const stored = storedName(current, part);
+        if (!stored) continue paths;
+        current = join(current, stored);
+      }
+      exclusions.add(relative(root, current).split(sep).join("/"));
+    }
+    // Register selections with the same spelling as their exclusions. Only
+    // use directory listings already needed to resolve those exclusions.
+    if (resolved.kind === "paths" && directories.size) {
+      const paths = new Set<string>();
+      for (const path of resolved.paths) {
+        const parts = path.split("/");
+        let parent = root;
+        for (const [index, part] of parts.entries()) {
+          const stored = storedName(parent, part) ?? part;
+          parts[index] = stored;
+          parent = join(parent, stored);
+        }
+        paths.add(parts.join("/"));
+      }
+      const [first, ...rest] = paths;
+      resolved.paths = [first!, ...rest];
+    }
+  }
+  return {
+    repository: root,
+    normalized: resolved,
+    // Keep all literal names. A later selection or stored spelling can
+    // cover earlier projections, which needn't inflate the worker environment.
+    excludePaths: [...exclusions].filter(
+      (path, index) => index < literal.length || !covered(path),
+    ),
+  };
 }
 
 // Policy drafts share checkout safeguards but do not store scan path targets.
@@ -715,7 +945,19 @@ export async function normalizeSourceTarget(
   target: ScanTarget,
   signal?: AbortSignal,
 ): Promise<ResolvedTarget> {
-  const root = await normalizeRepository(repository, signal);
+  return resolveSourceTarget(
+    await normalizeRepository(repository, signal),
+    target,
+    signal,
+  );
+}
+
+async function resolveSourceTarget(
+  root: string,
+  target: ScanTarget,
+  signal?: AbortSignal,
+  project?: (candidate: string, selected: string, absolute: boolean) => void,
+): Promise<ResolvedTarget> {
   throwIfAborted(signal);
   if (target === "repository") {
     return { kind: "repository", paths: [] };
@@ -762,7 +1004,8 @@ export async function normalizeSourceTarget(
       );
     }
     requireUtf8Path("Path target", value);
-    const candidate = resolveTargetPath(expandHome(value), root);
+    const expanded = expandHome(value);
+    const candidate = resolveTargetPath(expanded, root);
     let canonical: string;
     try {
       // Some runtimes cannot canonicalize special files to filesystem paths.
@@ -805,6 +1048,7 @@ export async function normalizeSourceTarget(
       );
     }
     const normalized = relativePath.split(sep).join("/") || ".";
+    project?.(candidate, normalized, isAbsolute(expanded));
     paths.add(normalized);
   }
   const [first, ...rest] = paths;
@@ -1257,7 +1501,7 @@ export async function gitOutput(
 
 export function unavailableGitMarkerPath(
   error: unknown,
-  search: "nearest" | "outermost",
+  search: "nearest" | "outermost" | "all",
 ): boolean {
   const code = nodeErrorCode(error);
   return (
@@ -1289,6 +1533,17 @@ const nativeSourcePaths: GitMarkerPaths = {
   encode: (path) => path,
   resolve: realpath,
 };
+
+/** A link can belong to the selected directory or any enclosing checkout. */
+export async function inputFileRoots(directory: string): Promise<string[]> {
+  const enclosing = await walkGitMarkers(
+    dirname(directory),
+    undefined,
+    "all",
+    nativeSourcePaths,
+  );
+  return [directory, ...enclosing];
+}
 
 export async function gitMarkerRoot(
   repository: string,
@@ -1348,7 +1603,7 @@ export async function gitProtectionRoots(
 async function walkGitMarkers(
   path: string,
   signal: AbortSignal | undefined,
-  search: "nearest" | "outermost",
+  search: "nearest" | "outermost" | "all",
   paths: GitMarkerPaths,
   skipEmptyAncestor = false,
 ): Promise<string[]> {
@@ -1372,7 +1627,9 @@ async function walkGitMarkers(
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
   }
-  return paths === nativeSourcePaths ? roots.slice(-1) : roots;
+  return search === "outermost" && paths === nativeSourcePaths
+    ? roots.slice(-1)
+    : roots;
 }
 
 function isolatedGitEnvironment(

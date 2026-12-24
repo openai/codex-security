@@ -1,4 +1,5 @@
 import * as lists from "./collection-filters";
+import { workerKindSchema, workerStatusSchema } from "../deep-scan/response";
 import { replaceableFailureKinds } from "../deep-scan/types.js";
 import { remediationAction, remediationState } from "./remediation-options.ts";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases.ts";
@@ -107,7 +108,7 @@ const findingActions = {
 export type FindingActionCommand = keyof typeof findingActions;
 export const isFindingAction = inGroup(findingActions);
 
-const definitions = {
+export const commands = {
   "resolve-scan-root": command("", "scan-root"),
   "create-workspace": command(
     "workspace-id",
@@ -140,11 +141,11 @@ const definitions = {
   ),
   "upsert-deep-scan-worker": longCommand(
     "scan-id worker-id kind status prompt-path artifact-dir",
-    "result-manifest-path attempt sdk-thread-id error-message terminal-failure replaceable-failure-kind coordinator-generation",
+    "result-manifest-path attempt sdk-thread-id error-message terminal-failure coordinator-shutdown replaceable-failure-kind coordinator-generation",
     {
       choices: {
-        kind: ["setup", "discovery", "dedup"],
-        status: ["queued", "running", "succeeded", "failed", "canceled"],
+        kind: workerKindSchema.options,
+        status: workerStatusSchema.options,
         "replaceable-failure-kind": replaceableFailureKinds,
       },
     },
@@ -302,10 +303,10 @@ const cliOnly = [
   "finding-workflow",
 ] as const;
 export type PayloadCommand = Exclude<
-  keyof typeof definitions,
+  keyof typeof commands,
   (typeof cliOnly)[number] | "database-info"
 >;
-export const commands: Record<string, ReturnType<typeof command>> = definitions;
+export const isCommand = inGroup(commands);
 export const workbenchHelpers = Object.keys(commands).filter(
   (name) => !cliOnly.some((cli) => cli === name),
 );

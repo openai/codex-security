@@ -41,6 +41,8 @@ import {
   isExecutableFile,
 } from "../executable-path.js";
 import { writePrivateFile } from "./artifacts.js";
+import { exclusionReference, inlineExclusions } from "../exclusion-alias.js";
+import { jsonForPrompt } from "../codex-prompt.js";
 import {
   mergeConfigTables,
   takePrivateProfile,
@@ -276,14 +278,28 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         childEnv.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = deepConfigFile;
       }
       const excludePaths = artifactContext?.excludePaths ?? [];
-      if (promptDir && includePaths !== undefined) {
+      let exclusionInput = inlineExclusions(excludePaths);
+      const largeExclusions = exclusionInput === undefined;
+      if (
+        (promptDir && includePaths !== undefined) ||
+        exclusionInput === undefined
+      ) {
         const filePaths = artifactContext?.filePaths ?? [];
+        const contents = JSON.stringify({
+          paths: includePaths,
+          filePaths,
+          excludePaths,
+        });
         includePathsFile = await writePrivateFile(
-          join(promptDir, `scope-${randomUUID()}.json`),
-          JSON.stringify({ paths: includePaths, filePaths, excludePaths }),
+          join(
+            promptDir ?? workerCodexHome(childEnv),
+            `scope-${randomUUID()}.json`,
+          ),
+          contents,
         );
+        exclusionInput ??= exclusionReference(includePathsFile, contents);
       }
-      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = JSON.stringify(excludePaths);
+      childEnv.CODEX_SECURITY_EXCLUDE_PATHS = exclusionInput;
       // Resolve worker approvals separately so each launch has one policy.
       const {
         approval_policy: _policy,
@@ -446,7 +462,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const verifyExecutable = () =>
         verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
-        discovery && this.compactArtifactServer(discovery, includePathsFile);
+        discovery &&
+        this.compactArtifactServer(discovery, includePaths && includePathsFile);
       const preflight = await preflightDeepScanWorkerPermissionProfile({
         ...launchOptions(),
         worker: { model: this.modelSettings.model },
@@ -545,9 +562,13 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       const thread = discovery?.resumeThreadId
         ? codex.resumeThread(discovery.resumeThreadId, threadOptions)
         : codex.startThread(threadOptions);
-      const workerPrompt = discovery?.resumeThreadId
+      let workerPrompt = discovery?.resumeThreadId
         ? (discovery.continuationPrompt ?? prompt)
         : prompt;
+      // Each attempt replaces the previous temporary file. A worker's shell
+      // policy may also hide the process environment reference.
+      if (discovery && largeExclusions && includePathsFile)
+        workerPrompt = `Use the scope file ${jsonForPrompt(includePathsFile)} for this turn. Its excludePaths are excluded from review along with all descendants.${includePaths ? " Its paths array is the authorized includePaths list." : ""} Consult the lists as needed and pass this reference to delegated reviewers.\n\n${workerPrompt}`;
       const input =
         discovery && pluginRoot
           ? `${workerPrompt}\n\nFor a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name and read <skill-name>/SKILL.md beneath ${JSON.stringify(join(pluginRoot, "skills"))}. Follow that file and resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow; this does not expand the worker's assigned role.`
@@ -758,7 +779,7 @@ function workerSubagentConfig(
   };
 }
 
-function workerPermissionProfile(
+export function workerPermissionProfile(
   sandbox: DeepWorkerParentSandbox,
   workerUsageDirectory?: string,
 ) {
@@ -817,7 +838,7 @@ function workerPermissionProfile(
 }
 
 /** Retain SDK failure messages for a later deterministic artifact check. */
-function appendItemDiagnostic(
+export function appendItemDiagnostic(
   diagnostics: CodexWorkerDiagnostic[],
   item: unknown,
 ): void {
@@ -934,7 +955,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-async function bindCodexExecutable(
+export async function bindCodexExecutable(
   env: NodeJS.ProcessEnv,
   originalCwd: string,
   signal?: AbortSignal,
@@ -960,7 +981,7 @@ async function bindCodexExecutable(
   return { path, identity, sha256 };
 }
 
-async function verifyBoundCodexExecutable(
+export async function verifyBoundCodexExecutable(
   executable: BoundCodexExecutable,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1003,7 +1024,7 @@ async function verifyBoundCodexExecutable(
   }
 }
 
-async function codexExecutableDigest(
+export async function codexExecutableDigest(
   path: string,
   signal?: AbortSignal,
 ): Promise<string> {
@@ -1254,12 +1275,14 @@ export async function workerRuntimeSettings(
   return settings;
 }
 
-async function snapshotWorkerEnvironment(): Promise<Record<string, string>> {
+export async function snapshotWorkerEnvironment(): Promise<
+  Record<string, string>
+> {
   const environment = Object.fromEntries(
     Object.entries(process.env).filter(
       (entry): entry is [string, string] => entry[1] !== undefined,
     ),
-  ) as Record<string, string>;
+  );
   if (process.platform === "win32") {
     // process.env is case-insensitive on Windows; a plain object is not.
     // Keep its selected values while giving the child one spelling per key.

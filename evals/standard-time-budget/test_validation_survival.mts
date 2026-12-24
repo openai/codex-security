@@ -7,18 +7,18 @@ import test, { type TestContext } from "node:test";
 import { readJson } from "../../plugins/codex-security/mcp-app/tests/support/json.ts";
 import { startMcpClient } from "../../plugins/codex-security/mcp-app/tests/support/mcp-client.ts";
 import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
-import type { ThreadEvent } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import * as sdk from "../../sdk/typescript/dist/api.js";
+import {
+  loadApi,
+  type ThreadEvent,
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { bundledPluginRoot } from "../../sdk/typescript/dist/runtime.js";
-import type { FindingsDocument } from "../../sdk/typescript/src/models.js";
+import type { FindingsDocument } from "../../sdk/typescript/dist/models.js";
 import { runComparison, type Variant } from "./experiment.mts";
 import { prepareStandardEval, type Fixture } from "./fixtures.mts";
 import { createStandardRunner } from "./production.mts";
 import { summarizeRuns } from "./summary.mts";
 
-const { CodexSecurity } =
-  sdk as unknown as typeof import("../../sdk/typescript/src/api.js");
-
+const { CodexSecurity } = await loadApi();
 const threadId = "synthetic-eval-thread";
 
 async function readCheckpoint(scanDir: string) {

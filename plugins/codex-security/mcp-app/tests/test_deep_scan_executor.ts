@@ -3,7 +3,8 @@ import {
   resolveCodexPath,
   snapshotWorkerEnvironment,
   appendItemDiagnostic,
-  parseDeepScan,
+} from "./support/deep-scan-executor-module.ts";
+import {
   temporaryDirectories,
   fakeCodexFixture,
   workerRequest,
@@ -21,9 +22,12 @@ import {
   workerGitEnvironment,
   workerRuntimeEnvironment,
   workerScanEnvironment,
-  restoreEnv,
-  replaceEnvironment,
 } from "./support/fake-codex-source.ts";
+import {
+  replaceEnvironment,
+  saveEnvironment,
+  setEnv,
+} from "./support/environment.ts";
 import {
   deniedWorkerPermissionProfile,
   emptyWorkerPermissionProfile,
@@ -31,6 +35,7 @@ import {
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
 import { importSource } from "./import-module.ts";
+import { resolveDeepWorkerParentSandbox } from "./support/parent-sandbox.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
 import { promises as fs, type PathLike, statSync } from "node:fs";
@@ -72,16 +77,12 @@ import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.t
 import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
 import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
-const { resolveDeepWorkerParentSandbox } = await importSource(
-  "src/deep-scan/parent-sandbox.ts",
-);
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
 const nativeLauncher = path.join(
   path.dirname(sdkRequire.resolve("@openai/codex/package.json")),
   "bin",
   "codex.js",
 );
-const previousMarker = process.env.FAKE_CODEX_MARKER;
 const ipcFrameError =
   "code-mode delegate response exceeds the IPC frame limit: code-mode IPC frame length 76008279 exceeds 67108864 bytes";
 
@@ -182,7 +183,6 @@ try {
     }
   });
 } finally {
-  restoreEnv("FAKE_CODEX_MARKER", previousMarker);
   await temporaryDirectories.cleanup();
 }
 
@@ -285,7 +285,7 @@ async function testWindowsRootRelativePathsStayBoundToOriginalDrive() {
   await symlink(target, path.join(root, "link"), "junction");
 
   const previousCwd = process.cwd();
-  const previousCodexHome = process.env.CODEX_HOME;
+  const restore = saveEnvironment(["CODEX_HOME"]);
   try {
     process.chdir(root);
     const rootRelativeHome = `\\${path.relative(path.parse(root).root, root)}\\link\\..\\home`;
@@ -313,7 +313,7 @@ process.stdout.write(JSON.stringify({ cwd: process.cwd(), codexHome: process.env
     });
   } finally {
     process.chdir(previousCwd);
-    restoreEnv("CODEX_HOME", previousCodexHome);
+    restore();
   }
 }
 
@@ -333,8 +333,7 @@ async function testWindowsLongExecutableLaunches() {
   await writeFile(promptPath, "fixture long executable worker\n");
   await copyFile(process.execPath, executable);
   assert.ok(executable.length > 260);
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
+  const restore = saveEnvironment(["CODEX_CLI_PATH", "CODEX_HOME"]);
   const originalSpawn = childProcess.spawn;
   const launchedCommands: string[] = [];
   const children: ChildProcess[] = [];
@@ -406,8 +405,7 @@ async function testWindowsLongExecutableLaunches() {
         });
       }),
     );
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
+    restore();
   }
 }
 
@@ -793,10 +791,12 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
   const expectedHome = await realpath(relativeHome);
   assert.notEqual(path.resolve(originalCwd, relativeHome), expectedHome);
 
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
-  const previousSearchPath = process.env.PATH;
-  const previousLowercaseSearchPath = process.env.path;
+  const restore = saveEnvironment([
+    "CODEX_CLI_PATH",
+    "CODEX_HOME",
+    "PATH",
+    "path",
+  ]);
   process.env.CODEX_HOME = relativeHome;
   process.env.path = path.relative(originalCwd, nonExecutableDirectory);
   process.env.PATH = [
@@ -814,7 +814,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
       [linkParent + "/codex", ""],
       [executableLink + "/../codex", ""],
     ] as const) {
-      restoreEnv("CODEX_CLI_PATH", configured);
+      setEnv("CODEX_CLI_PATH", configured);
       process.env.PATH = searchPath;
       assert.equal(
         await realpath(resolveCodexPath()),
@@ -849,10 +849,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
     assertReadOnlyWorkerPolicy(invocation.argv);
     assertWorkerSubagentPolicy(invocation.argv, 0);
   } finally {
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
-    restoreEnv("PATH", previousSearchPath);
-    restoreEnv("path", previousLowercaseSearchPath);
+    restore();
   }
 }
 
@@ -910,8 +907,9 @@ async function testSdkInvocationAndThreadCapture() {
 async function testRuntimeSnapshotReadRetry() {
   await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
     const configPath = path.join(fixture.root, "runtime.toml");
-    const savedPath = process.env.CODEX_SECURITY_CONFIG_PATH;
-    process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+    const restore = replaceEnvironment({
+      CODEX_SECURITY_CONFIG_PATH: configPath,
+    });
     try {
       const executor = new CodexSdkWorkerExecutor({
         parentSandbox: trustedParentSandbox,
@@ -925,7 +923,7 @@ async function testRuntimeSnapshotReadRetry() {
         model_reasoning_effort: "low",
       });
     } finally {
-      restoreEnv("CODEX_SECURITY_CONFIG_PATH", savedPath);
+      restore();
     }
   });
 }
@@ -1408,6 +1406,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     CODEX_HOME: home,
     CODEX_SECURITY_CONFIG_PATH: config,
     CODEX_SECURITY_POLICY_BASE: (explicit ? "b" : "a").repeat(40),
+    CODEX_SECURITY_LITERAL_EXCLUSIONS: explicit ? "1" : undefined,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
     OPENAI_API_KEY: undefined,
     CODEX_API_KEY: undefined,
@@ -1655,6 +1654,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.equal(
       launch.environment.CODEX_SECURITY_POLICY_BASE,
       ambient.CODEX_SECURITY_POLICY_BASE,
+    );
+    assert.equal(
+      launch.environment.CODEX_SECURITY_LITERAL_EXCLUSIONS,
+      ambient.CODEX_SECURITY_LITERAL_EXCLUSIONS,
     );
     if (model === undefined) assert.ok(!launch.args.includes("--model"));
     else assertFlagPair(launch.args, "--model", model);
@@ -1957,7 +1960,7 @@ async function testWorkerRuntimeSettings() {
         scans.map((scan) => {
           // Each launch captures its own process environment before its first await.
           for (const [name, value] of Object.entries(scan.ambient))
-            restoreEnv(name, value);
+            setEnv(name, value);
           return scan.run(resumed);
         }),
       );
@@ -2248,13 +2251,16 @@ async function testExternalProviderCredentialsReachWorker() {
 }
 
 async function testLargeScopeTransport() {
+  const { parseDeepScan }: typeof import("../src/deep-scan/response.js") =
+    await importSource("src/deep-scan/response.ts");
   return withWorkerFixture(async (fixture, prompt, output) => {
     const paths = Array.from(
       { length: 16384 },
       (_, i) => "background jobs/café-" + i + "-" + "a".repeat(110),
     );
     const files = paths.filter((_, i) => i % 2 === 0);
-    const excluded = ["examples"];
+    const excluded = paths.slice(0, 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(excluded)) > 128 * 1024);
     const { scanId, scope, includePaths, filePaths, excludePaths } =
       parseDeepScan({
         deepScan: {
@@ -2288,23 +2294,64 @@ async function testLargeScopeTransport() {
         excludePaths,
       },
     });
-    await writeFile(prompt, "Read scope");
-    await executor.run(
-      workerRequest(prompt, output, {
-        resumeThreadId: "scope",
-        artifactContext: { root: output, layout: "worker" },
+    const { renderDiscoveryPrompt } = await importSource(
+      "src/deep-scan/templates.ts",
+    );
+    await writeFile(
+      prompt,
+      renderDiscoveryPrompt({
+        scanId,
+        scope,
+        includePaths,
+        excludePaths,
+        pluginRoot: fixture.root,
+        targetPath: fixture.root,
+        workerLabel: "discovery-0001",
+        subagents: 0,
       }),
     );
-    const { scopeInput, scanExclusions, argv } = await readJson(
-      fixture.markerPath,
+    const config = path.join(fixture.root, "restricted.toml");
+    await writeFile(
+      config,
+      '[shell_environment_policy]\ninclude_only = ["PATH"]\n',
     );
-    assert.deepEqual(scopeInput.paths, paths);
-    assert.deepEqual(scopeInput.filePaths, files);
-    assert.deepEqual(scopeInput.excludePaths, excluded);
-    assert.deepEqual(JSON.parse(scanExclusions), excluded);
-    assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
-    assert.ok(path.isAbsolute(scopeInput.file));
-    await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+    const restore = replaceEnvironment({
+      CODEX_HOME: fixture.root,
+      CODEX_SECURITY_CONFIG_PATH: config,
+    });
+    try {
+      for (const resumed of [false, true]) {
+        await executor.run(
+          workerRequest(prompt, output, {
+            ...(resumed && {
+              resumeThreadId: "scope",
+              continuationPrompt: "Continue the review.",
+            }),
+            artifactContext: { root: output, layout: "worker" },
+          }),
+        );
+        const { scopeInput, scanExclusions, argv, stdin, profileContents } =
+          await readJson(fixture.markerPath);
+        const settings = {
+          ...plainToml(profileContents ?? ""),
+          ...plainToml(nativeConfigOverrides(argv).join("\n")),
+        };
+        assert.deepEqual(settings.shell_environment_policy.include_only, [
+          "PATH",
+        ]);
+        assert.deepEqual(scopeInput.paths, paths);
+        assert.deepEqual(scopeInput.filePaths, files);
+        assert.deepEqual(scopeInput.excludePaths, excluded);
+        assert.equal(JSON.parse(scanExclusions).file, scopeInput.file);
+        assert.ok(stdin.includes(JSON.stringify(scopeInput.file)));
+        assert.doesNotMatch(stdin, /background jobs\/café-/);
+        assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
+        assert.ok(path.isAbsolute(scopeInput.file));
+        await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+      }
+    } finally {
+      restore();
+    }
   });
 }
 
