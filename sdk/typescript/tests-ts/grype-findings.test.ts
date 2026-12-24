@@ -520,3 +520,18 @@ test("Python metadata can change distribution spelling and drop files across ver
     "flask-cors",
   ]);
 });
+
+test("egg metadata without a PURL or versioned path retains its Python identity", () => {
+  const id = (name: string, directory: string, ...files: string[]) =>
+    project({
+      name,
+      purl: "",
+      type: "python",
+      locations: files.map((file) => ({ path: directory + "/" + file })),
+    }).source_finding_id;
+  const dir = "lib/parser.egg-info";
+  const first = id("Parser", dir, "PKG-INFO");
+  expect(id("parser", dir, "PKG-INFO")).toBe(first);
+  expect(id("Parser", dir, "PKG-INFO", "requires.txt")).toBe(first);
+  expect(id("Parser", "src/parser.egg-info", "PKG-INFO")).not.toBe(first);
+});

@@ -23,6 +23,8 @@ import { pythonName, pythonNameSeparator } from "./validation/package.js";
 
 export const grypeReportFormat = "grype-scan/v1";
 
+const isPython = (type: string | null) =>
+  /^(?:pypi|python)$/iu.test(type ?? "");
 const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/iu;
 
 function parseSource(source: unknown) {
@@ -134,7 +136,7 @@ function parseMatch(value: unknown, source: Source) {
   const artifact = record(match["artifact"], "Grype artifact");
   const { pkg, members, locations, arch } = parseArtifact(artifact, source);
   const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
-  const name = pkg.ecosystem === "pypi" ? pythonName(pkg.name) : pkg.name;
+  const name = isPython(pkg.ecosystem) ? pythonName(pkg.name) : pkg.name;
   const identity = [pkg.ecosystem, advisory, name, members];
   if (arch) identity.push(arch);
   const aliases = new Set([advisory]);
@@ -244,8 +246,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const coordinate = parsePackageUrl(purl);
   const type = text(artifact["language"]) ?? text(artifact["type"]);
   const ecosystem = coordinate?.ecosystem ?? (maven ? "maven" : type);
-  const python = !ecosystem || /^(?:pypi|python)$/iu.test(ecosystem);
-  const locationId = installationKey(artifactName, version, python);
+  const locationId = installationKey(artifactName, version, ecosystem);
   const all = array(artifact["locations"] ?? [], "Grype locations");
   for (const { path, outer, entry } of source.locations(all, virtual, java)) {
     if (path) paths.add(path);
@@ -271,21 +272,30 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
 }
 
 // Ignore version changes in the package's own filename or Python metadata directory.
-function installationKey(pkg: string, version: string | null, python: boolean) {
+function installationKey(
+  pkg: string,
+  version: string | null,
+  type: string | null,
+) {
+  const python = isPython(type);
   const name = pythonName(pkg);
   const separators = name.split("-").length - 1;
   const marker = "-" + version;
   const nugetStem = (pkg + "." + version).toLowerCase();
   return (path: string) => {
     if (path.includes("\0")) throw new Error("Grype paths cannot contain NUL.");
-    if (!version) return path;
     const parts = path.split("/");
     const file = parts.length - 1;
     // A metadata directory owns its descendants, even versioned filenames.
     const info = /\.(?:dist|egg)-info$/u;
-    const metadata = python
-      ? parts.findLastIndex((s, i) => i < file && info.test(s))
-      : -1;
+    const metadata =
+      python || !type
+        ? parts.findLastIndex((s, i) => i < file && info.test(s))
+        : -1;
+    const egg = python && parts[metadata]?.match(/^(.+)\.egg-info$/u);
+    if (egg && pythonName(egg[1]!) === name)
+      return [...parts.slice(0, metadata), name + ".egg-info"].join("/");
+    if (!version) return path;
     for (const [index, tail] of [
       [metadata, /^(?:-py\d[\d.]*)?\.(?:dist|egg)-info$/u],
       [file, /^(?:$|-|\.\D)/u],
