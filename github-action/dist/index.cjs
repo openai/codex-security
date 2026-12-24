@@ -100366,7 +100366,7 @@ async function processReportFile(root, name, adapt) {
   const flags = import_node_fs2.constants.O_NOFOLLOW | import_node_fs2.constants.O_NONBLOCK;
   let writeDenied;
   const file = await (0, import_promises4.open)(path6, flags | (adapt ? import_node_fs2.constants.O_RDWR : import_node_fs2.constants.O_RDONLY)).catch((error2) => {
-    if (!adapt || !["EACCES", "EPERM", "EROFS"].includes(error2.code)) throw error2;
+    if (!adapt || !(error2 instanceof Error) || !("code" in error2) || error2.code !== "EACCES" && error2.code !== "EPERM" && error2.code !== "EROFS") throw error2;
     writeDenied = error2;
     return (0, import_promises4.open)(path6, flags | import_node_fs2.constants.O_RDONLY);
   });
