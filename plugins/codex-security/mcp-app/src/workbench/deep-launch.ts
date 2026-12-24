@@ -24,12 +24,11 @@ import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
 import { deepSetup, inspectSetup } from "./setup-inspection";
 import { dataVersion, transaction } from "./transaction";
 
-export const launch = begin
-  .omit({ scanId: true, coordinatorGeneration: true })
-  .extend({
-    targetPath: z.string(),
-    scanRoot: upsert.shape.promptPath,
-  });
+export const launch = begin.omit({ scanId: true }).extend({
+  coordinatorGeneration: z.never().optional(),
+  targetPath: z.string(),
+  scanRoot: upsert.shape.promptPath,
+});
 
 // Terminal results may be recovered by another thread until acknowledged.
 // Compare the original spelling of the project path even if it no longer exists.
