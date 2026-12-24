@@ -1,13 +1,14 @@
 import type { AgentType, McpServerConfig } from "add-mcp";
+import { isUtf8 } from "node:buffer";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { editMcpConfig } from "./cli-mcp-config.js";
 import { readUtf8File } from "./utf8.js";
-import { nullIfMissingFile } from "./targets.js";
+import { nullIfMissingFile, pathAncestors } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
 // These CLI aliases are accepted by add-mcp in addition to its exported agent IDs.
@@ -73,24 +74,40 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
     : { command: tokens[0]!, args: tokens.slice(1) };
 }
 
-async function checkProjectConfig(root: string, file: string) {
-  if (!isWithin(root, file))
+async function realpathUtf8(path: string) {
+  // Keep the identity of the resolved path when converting it to a string.
+  const bytes = await realpath(path, { encoding: "buffer" });
+  if (!isUtf8(bytes))
+    throw new Error(
+      `Resolved MCP configuration path must be valid UTF-8: ${path}`,
+    );
+  return bytes.toString("utf8");
+}
+
+async function resolveConfig(file: string, root?: string) {
+  if (root && !isWithin(root, file))
     throw new Error(`Project configuration must stay inside ${root}: ${file}`);
-  for (let path = file; path !== root; path = dirname(path)) {
-    let entry = await lstat(path).catch(nullIfMissingFile);
-    if (entry?.isSymbolicLink()) {
-      const target = await realpath(path);
-      if (!isWithin(root, target))
-        throw new Error(
-          `Project configuration resolves outside ${root}: ${path}`,
-        );
-      if (path === file) entry = await stat(target);
-    }
-    if (path === file && entry && (!entry.isFile() || entry.nlink !== 1))
+  let resolved: string | undefined;
+  for (const path of pathAncestors(file)) {
+    if (path === root) break;
+    const entry = await lstat(path).catch(nullIfMissingFile);
+    if (!entry || (resolved && !entry.isSymbolicLink())) continue;
+    const target = await realpathUtf8(path);
+    // Use the closest existing ancestor as the edit key for new files too.
+    resolved ??= join(target, relative(path, file));
+    if (!root) return resolved;
+    if (!isWithin(root, target))
+      throw new Error(
+        `Project configuration resolves outside ${root}: ${path}`,
+      );
+    if (path !== file) continue;
+    const info = await stat(target);
+    if (!info.isFile() || info.nlink !== 1)
       throw new Error(
         `Project configuration must be a regular file with one link: ${path}`,
       );
   }
+  return resolved ?? file;
 }
 
 export async function registerMcp(
@@ -114,7 +131,7 @@ export async function registerMcp(
     detectProjectAgents,
     upsertServer,
   } = await import("add-mcp");
-  const cwd = await realpath(process.cwd());
+  const cwd = await realpathUtf8(".");
   const all = getAgentTypes();
   const targets = new Set<AgentType>();
   const ampDir = join(homedir(), ".config", "amp");
@@ -179,12 +196,11 @@ export async function registerMcp(
         ? join(ampDir, "settings.json")
         : (agent.resolveConfigPath?.(agent, { local, cwd }) ??
           (local ? join(cwd, agent.localConfigPath!) : agent.configPath));
-    if (local) await checkProjectConfig(cwd, path);
-    const resolved = (await realpath(path).catch(nullIfMissingFile)) ?? path;
+    const resolved = await resolveConfig(path, local ? cwd : undefined);
     const pending = edits.get(resolved);
     const original = pending
       ? pending.original
-      : await readUtf8File(path).catch(nullIfMissingFile);
+      : await readUtf8File(resolved).catch(nullIfMissingFile);
     const text = editMcpConfig(
       pending?.text ?? original,
       agent,

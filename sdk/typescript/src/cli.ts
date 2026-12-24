@@ -254,6 +254,7 @@ import {
   type ExternalFindings,
 } from "./external-findings.js";
 import {
+  isGitLabRemote,
   publishPatchReview,
   resolvePatchReviewPublisher,
   type RunPatchReviewCommand,
@@ -552,6 +553,7 @@ import {
   requireCleanSubmodules,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
+  inspectGitWorktree,
   gitMarkerRoot,
   gitOutput,
   normalizeRepository,
@@ -1472,7 +1474,7 @@ function findingProgress(
   function finishRepair(result: MultiPassPatchResult, files: number): void {
     const outcome =
       result.status === "accepted"
-        ? `${paint("ACCEPTED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
+        ? `${paint("APPLIED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
         : result.status === "already_fixed"
           ? paint("ALREADY FIXED", 32)
           : `${paint("NO PATCH", 33)} · ${formatItemCount(result.rounds, "round")}`;
@@ -1670,6 +1672,22 @@ interface ScanOutcome {
   patchReviewCanceled?: true;
   data?: Record<string, unknown>;
   error?: string;
+}
+
+interface ScanOutput {
+  exitCode: number;
+  data: unknown;
+  error?: { code: string; message: string };
+  format: Formatter.Format;
+}
+
+function scanEnvelope({ data, error, format }: ScanOutput, meta: unknown) {
+  // A completed scan can exit 1 on a severity policy without an error.
+  if (!error) return { ok: true, data, meta };
+  // Preserve the field order of each public format.
+  return isJsonFormat(format)
+    ? { ok: false, data, meta, error }
+    : { ok: false, error, data, meta };
 }
 
 const jsonDocument = z.record(z.string(), z.unknown());
@@ -1991,6 +2009,7 @@ interface CliDependencies {
     environment?: NodeJS.ProcessEnv,
     input?: string,
   ): Promise<number>;
+  patchGitBinding: typeof patchGitBinding;
   runRepositoryCommand(
     command: "git" | "gh" | "glab",
     args: readonly string[],
@@ -2051,6 +2070,8 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
             ...args,
           ]
         : [...args];
+    // Never implicitly discover repository configuration in tracked files.
+    if (command === "git") argv.unshift("-c", "safe.bareRepository=explicit");
     const result = execFile(executable.executable, argv, {
       cwd: repository,
       env: childEnvironment({
@@ -2067,6 +2088,55 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     const { stdout } = await result;
     return options?.trim === false ? stdout : stdout.trim();
   };
+
+/** @internal Verify the checkout using the same Git as patch commands. */
+export async function patchGitBinding(repository: string) {
+  let foundGit = false;
+  // Keep inherited Git paths relative to the selected directory, even when
+  // the binding check asks for metadata paths relative to the checkout root.
+  const readGit = async (args: readonly string[]) => {
+    if (args[0] === "rev-parse")
+      args = ["rev-parse", "--path-format=absolute", ...args.slice(1)];
+    const output = await runRepositoryCommand("git", args, repository, {
+      trim: false,
+      disableGitHooks: true,
+    });
+    foundGit = true;
+    return output.replace(
+      process.platform === "win32" ? /\r?\n$/u : /\n$/u,
+      "",
+    );
+  };
+  const worktree = await inspectGitWorktree(repository, undefined, {
+    requireIfPresent: true,
+    readGit: (_cwd, args) => readGit(args),
+  });
+  if (!worktree?.metadata) {
+    if (foundGit)
+      throw new CodexSecurityError(
+        "Git metadata was found without an enclosing checkout's .git marker.",
+      );
+    return undefined;
+  }
+  // core.worktree can name the real checkout even when nested discovery
+  // selects a different config. Compare metadata, resolving linked gitfiles.
+  const { root } = worktree;
+  const { directory: discovered, commonDirectory: common } = worktree.metadata;
+  const [registered, selected] = await Promise.all([
+    readGit(["rev-parse", "--resolve-git-dir", join(root, ".git")]).then(
+      (path) => realpath(path),
+    ),
+    realpath(repository),
+  ]);
+  if (relative(discovered, registered) !== "")
+    throw new CodexSecurityError(
+      "Git metadata does not match the enclosing checkout's .git marker.",
+    );
+  // GIT_WORK_TREE can hide metadata from --is-inside-git-dir.
+  if (isWithin(discovered, selected) || isWithin(common, selected))
+    throw new CodexSecurityError("The selected path is inside Git metadata.");
+  return { GIT_DIR: discovered, GIT_WORK_TREE: root };
+}
 
 /** @internal Inspect the sign-in that an interactive scan could actually select. */
 export async function hasStoredChatGPTSignIn(
@@ -2137,6 +2207,7 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
       input,
     ),
   runRepositoryCommand,
+  patchGitBinding,
   exportFindings: runArtifactExport,
   runWorkbench: async (
     args,
@@ -3281,6 +3352,7 @@ export async function main(
   let streamedLogs: Awaited<ReturnType<typeof readSavedScanLogs>> | undefined;
   let renderedOutput: string | undefined;
   let structuredError = false;
+  let scanOutput: ScanOutput | undefined;
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
@@ -3298,6 +3370,17 @@ export async function main(
   const outputPaths = () => Filter.parse(frameworkFlags.filters.at(-1) ?? "");
   // Batch handlers can return useful results after a failure. Keep Incur's
   // field selection and add the original outcome and totals for JSON callers.
+  function batchFailurePaths(result: object) {
+    const paths = outputPaths();
+    for (const [key, value] of Object.entries(result)) {
+      if (
+        typeof value === "number" ||
+        ["counts", "status", "error", "indeterminate"].includes(key)
+      )
+        paths.push([{ key }]);
+    }
+    return paths;
+  }
   function recordBatchFailure(
     format: string,
     code: string,
@@ -3307,15 +3390,7 @@ export async function main(
     if (includeFailureResults(format))
       failedResultOutput = { format, code, message };
     if (!frameworkFlags.filters.length || !isJsonFormat(format)) return;
-    const paths = outputPaths();
-    for (const [key, value] of Object.entries(result)) {
-      if (
-        typeof value === "number" ||
-        ["counts", "status", "error", "indeterminate"].includes(key)
-      )
-        paths.push([{ key }]);
-    }
-    const selected = Filter.apply(result, paths);
+    const selected = Filter.apply(result, batchFailurePaths(result));
     if (isJsonObject(selected)) failureData = selected;
   }
   function recordValidationFailure(format: string) {
@@ -3346,13 +3421,28 @@ export async function main(
   ): Record<string, unknown> | undefined => {
     exitCode = outcome.exitCode;
     const { error: message, data } = outcome;
-    if (message === undefined) return data;
+    const { scanFormat, filters } = frameworkFlags;
     if (data !== undefined) {
-      if (includeFailureResults(format))
-        failedResultOutput = { format, code, message };
-      return data;
+      const keepTotals =
+        batchScan &&
+        message !== undefined &&
+        !!jsonFormat &&
+        filters.length > 0;
+      const outputFormat = keepTotals ? jsonFormat : scanFormat;
+      if (!outputFormat) return data;
+      // Incur can't return data and an error together. Give it no scan data
+      // to format, and use only its command metadata (including notices).
+      const paths = keepTotals ? batchFailurePaths(data) : outputPaths();
+      scanOutput = {
+        exitCode: outcome.exitCode,
+        data: Filter.apply(data, paths),
+        error: message === undefined ? undefined : { code, message },
+        format: outputFormat,
+      };
+      return;
     }
-    if (isJsonFormat(format)) {
+    if (message === undefined) return;
+    if (isJsonFormat(scanFormat ?? format)) {
       if (!fullOutput) {
         const failure = { status: "failed", code, message };
         if (frameworkFlags.filters.length) failureData = failure;
@@ -3386,7 +3476,7 @@ export async function main(
         args,
         errorOutput,
         dependencies,
-        format !== "json" && format !== "jsonl",
+        !isJsonFormat(frameworkFlags.scanFormat ?? format),
         includeFailureResults(format),
       ),
     );
@@ -7223,7 +7313,7 @@ export async function main(
         "Choose exactly one of --component, --components-file, or --auto.",
       ),
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         let dashboard: ScanDashboard | null = null;
         const componentNames = new Map<string, string>();
         const stopDashboard = (): void => {
@@ -7440,27 +7530,38 @@ export async function main(
               `Run this plan: ${diagnosticValue(nextCommand)}\n`,
             );
             if (nextCommandNote) errorOutput.write(`${nextCommandNote}\n`);
-            return {
-              ...result,
-              nextCommand,
-              ...(nextCommandNote && { nextCommandNote }),
-            };
+            return finishScan(
+              {
+                exitCode: 0,
+                data: {
+                  ...result,
+                  nextCommand,
+                  ...(nextCommandNote && { nextCommandNote }),
+                },
+              },
+              format,
+              incurError,
+            );
           }
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed || result.deduplication?.status === "failed"
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Component scan or finding matching failed.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Component scan or finding matching failed."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           stopDashboard();
           failCommand(error, interruptedExitCode(signal));
@@ -7537,7 +7638,7 @@ export async function main(
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: jsonDocument.optional(),
-      async run({ args, options, format }) {
+      async run({ args, options, format, error: incurError }) {
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
@@ -7771,21 +7872,25 @@ export async function main(
             errorOutput.write(
               `${CLI_NAME}: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
-          exitCode =
+          const status =
             interruptedExitCode(signal) ??
             (result.failed > 0 || result.deferred
               ? 2
               : result.policyFailed
                 ? 1
                 : 0);
-          if (exitCode > 1)
-            recordBatchFailure(
-              format,
-              "SCAN_FAILED",
-              "Bulk scan has failed or deferred repositories.",
-              result,
-            );
-          return { ...result };
+          return finishScan(
+            {
+              exitCode: status,
+              data: { ...result },
+              error:
+                status > 1
+                  ? "Bulk scan has failed or deferred repositories."
+                  : undefined,
+            },
+            format,
+            incurError,
+          );
         } catch (error) {
           exitCode =
             interruptedExitCode(signal) ??
@@ -8633,8 +8738,7 @@ export async function main(
         {
           args: { issues: ["finding.md"] },
           options: { mode: "multi-pass" },
-          description:
-            "Compare two patches and apply the best qualifying patch.",
+          description: "Apply the best reviewed patch regardless of score.",
         },
       ],
       output: jsonDocument.optional(),
@@ -8654,8 +8758,10 @@ export async function main(
                 "--resume-pr cannot be combined with patch inputs or options.",
               );
             }
+            const repository = dependencies.currentDirectory();
+            await snapshots.bind(repository);
             const pullRequest = await resumePatchPullRequest(
-              dependencies.currentDirectory(),
+              repository,
               resumePr,
               errorOutput,
               dependencies,
@@ -8774,6 +8880,7 @@ export async function main(
               removeSignals();
             }
           }
+          await snapshots.bind(repository);
           const publication =
             options.createPr && (!selected || selected.findings.length > 0)
               ? await prepareSavedPatchPublication(repository, dependencies)
@@ -9747,8 +9854,16 @@ export async function main(
     return frameworkFlags.tokenError;
   }
   const scanCommand = command === "scan" && !scanImport;
+  const batchScan =
+    commandPath === "bulk-scan" || commandPath === "scan-components";
   const frameworkFlags = parseFrameworkArguments(argv, {
     scan: command === "scan",
+    scanResult:
+      !inspection &&
+      (scanCommand ||
+        commandPath === "scans resume" ||
+        commandPath === "scans rerun" ||
+        batchScan),
     dependencyReport,
     report:
       !inspection &&
@@ -9986,6 +10101,22 @@ export async function main(
       if (exitCode === 0) exitCode = 2;
     } else {
       if (exitCode !== 0 && !envelopeFormat) return exitCode;
+      // Restore Incur's native diagnostic window if argument parsing failed
+      // before a scan result could supply its own data.
+      if (
+        frameworkFlags.scanFormat &&
+        !jsonFormat &&
+        frameworkFlags.tokenView
+      ) {
+        const diagnostic = asRecord(parseJson(() => frameworkOutput));
+        if (diagnostic?.["ok"] === false)
+          frameworkOutput = formatOutputView(
+            diagnostic,
+            frameworkFlags.scanFormat,
+            true,
+            frameworkFlags.tokenView,
+          );
+      }
       const envelope = jsonFormat
         ? parseJson(() => frameworkOutput)
         : undefined;
@@ -10044,11 +10175,27 @@ export async function main(
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
     streamedLogs === undefined &&
+    scanOutput === undefined &&
     failureData === undefined &&
     deferredVerificationDiagnostic === undefined
   )
     return exitCode;
   try {
+    if (scanOutput) {
+      const response = fullOutput
+        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+        : { data: scanOutput.data };
+      await writeCliOutput(
+        output,
+        formatOutputView(
+          response,
+          scanOutput.format,
+          fullOutput,
+          frameworkFlags.tokenView,
+        ),
+      );
+      return scanOutput.exitCode;
+    }
     // Incur can add a stale-skills CTA after the logs handler returns.
     const logOutput =
       streamedLogs === undefined
@@ -10268,9 +10415,15 @@ function parseFrameworkArguments(
   argv: readonly string[],
   {
     scan,
+    scanResult,
     dependencyReport,
     report,
-  }: { scan: boolean; dependencyReport: boolean; report: boolean },
+  }: {
+    scan: boolean;
+    scanResult: boolean;
+    dependencyReport: boolean;
+    report: boolean;
+  },
 ) {
   if (scan) {
     for (const flag of OUTPUT_SWITCHES) {
@@ -10377,12 +10530,20 @@ function parseFrameworkArguments(
   const reportFormat: Formatter.Format | undefined = report
     ? (jsonFormat ?? (format === "md" || format === "yaml" ? format : "toon"))
     : undefined;
-  if (!jsonFormat && reportFormat && transformFlag)
+  // Full scans use JSON to carry metadata only. Keep the requested format
+  // for progress, diagnostics and the final structured result.
+  const scanFormat: Formatter.Format | undefined =
+    scanResult && fullOutput && format !== "md"
+      ? (jsonFormat ?? (format === "yaml" ? "yaml" : "toon"))
+      : undefined;
+  if (!jsonFormat && scanFormat) args.push("--json");
+  else if (!jsonFormat && reportFormat && transformFlag)
     args.push("--json", "--full-output");
   else if (!jsonFormat) args.push(...tokenArguments);
   return {
     args,
     formats,
+    scanFormat,
     reportFormat,
     htmlReport,
     jsonFormat,
@@ -11050,7 +11211,7 @@ async function capturePatchTarget(
 ) {
   const git = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository, { trim: false });
-  const read = async () => {
+  const read = async (receipt?: string) => {
     const { environment } = dependencies;
     // A no-op patch needs no remote, even with --create-pr.
     const hasOrigin =
@@ -11072,27 +11233,41 @@ async function capturePatchTarget(
       hasOrigin && git(["remote", "get-url", "--push", "--all", "origin"]),
     ]);
     // Keep credentials out of the receipt. Preserve the order of push URLs.
-    const digest = sha256Text(
-      JSON.stringify([
-        checkout,
-        origin,
-        destinations,
-        publish && [
-          environment["GH_REPO"],
-          environment["GH_HOST"],
-          environment["GITLAB_HOST"],
-          environment["GITLAB_URI"],
-          environment["GL_HOST"],
-        ],
-      ]),
-    );
+    const targetDigest = (ghHost?: string) =>
+      sha256Text(
+        JSON.stringify([
+          checkout,
+          origin,
+          destinations,
+          publish && [
+            environment["GH_REPO"],
+            ghHost,
+            environment["GITLAB_HOST"],
+            environment["GITLAB_URI"],
+            environment["GL_HOST"],
+          ],
+        ]),
+      );
+    const ghHost = environment["GH_HOST"];
+    const digest = targetDigest(ghHost);
+    // A retry may add GH_HOST to confirm the saved GitHub destination.
+    // The publisher verifies that host, and every operation checks the full digest.
+    if (
+      receipt &&
+      receipt !== digest &&
+      !(
+        ghHost &&
+        (receipt === targetDigest() || receipt === targetDigest("")) &&
+        destinations &&
+        !isGitLabRemote(destinations.replace(/\r?\n$/u, ""), environment)
+      )
+    )
+      throw new CodexSecurityError(
+        "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
+      );
     return { digest, directory, origin, destinations };
   };
-  const initial = await read();
-  if (saved && saved !== initial.digest)
-    throw new CodexSecurityError(
-      "The Git checkout or publication destination changed since the patch commit was saved. Review the commit and restore the original destination before retrying.",
-    );
+  const initial = await read(saved);
   return {
     digest: initial.digest,
     publisher(run: RunPatchReviewCommand) {
@@ -11781,6 +11956,7 @@ async function runPatchRiskAssessment(
 // Keep local snapshots readable through assessment, then discard them together.
 function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const local = { ...dependencies };
+  let binding: NodeJS.ProcessEnv | undefined;
   let directory: string | undefined;
   let metadata: string | undefined;
   let objects: string | undefined;
@@ -11795,31 +11971,38 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const alternate = (path: string) =>
     [JSON.stringify(path), inherited].filter(Boolean).join(delimiter);
   let alternates: string | undefined;
-  if (!publish) {
-    local.runRepositoryCommand = async (command, args, repository, options) => {
-      const run = dependencies.runRepositoryCommand;
-      if (command !== "git") return run(command, args, repository, options);
-      // Non-Git directories skip the private index and never need a store.
-      if (!directory && options?.environment?.["GIT_INDEX_FILE"]) {
-        alternates = alternate(await sourceObjects(repository));
-        directory = await mkdtemp(
-          join(await realpath(tmpdir()), "codex-security-patch-objects-"),
-        );
-      }
-      if (directory)
-        options = {
-          ...options,
-          environment: {
-            ...options?.environment,
+  local.runRepositoryCommand = async (command, args, repository, options) => {
+    const run = dependencies.runRepositoryCommand;
+    if (command !== "git") return run(command, args, repository, options);
+    // Non-Git directories skip the private index and never need a store.
+    const index = options?.environment?.["GIT_INDEX_FILE"];
+    if (!publish && !directory && index) {
+      alternates = alternate(await sourceObjects(repository));
+      directory = await mkdtemp(
+        join(await realpath(tmpdir()), "codex-security-patch-objects-"),
+      );
+    }
+    // A private object store can make an incomplete tracked Git directory
+    // discoverable. Pin snapshots to the verified metadata directory.
+    if (index || directory)
+      options = {
+        ...options,
+        environment: {
+          ...binding,
+          ...options?.environment,
+          ...(directory && {
             GIT_OBJECT_DIRECTORY: directory,
             GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates,
-          },
-        };
-      return run(command, args, repository, options);
-    };
-  }
+          }),
+        },
+      };
+    return run(command, args, repository, options);
+  };
   return {
     dependencies: local,
+    async bind(repository: string) {
+      binding = await dependencies.patchGitBinding(repository);
+    },
     // Compare the caller's Git paths, before temporary object-store overrides.
     assessmentTarget: (repository: string) =>
       capturePatchTarget(repository, dependencies, false),
@@ -13073,7 +13256,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, string>();
+  const descriptions = new Map<number, { body: string; reviewNote: string }>();
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13170,9 +13353,10 @@ async function runMultiPassPatches(
     }
     if (result.status === "failed") {
       rejected++;
-      const reason = "No candidate qualified after multi-pass review.";
+      const reason =
+        "No patch was proposed and the judge could not confirm an existing fix.";
       patches.push({ ...id, ...result, reason, files: [] });
-      stderr.write(reason + "\n");
+      progress.note(reason);
       continue;
     }
 
@@ -13194,14 +13378,11 @@ async function runMultiPassPatches(
       base === before
         ? changed
         : await patchTreePaths(repository, local, base, head);
-    descriptions.set(
-      i,
-      [
-        `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
-        candidate.output.pr_desc_md,
-        `Final score ${rating.score}/10.`,
-      ].join("\n\n"),
-    );
+    for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
+    descriptions.set(i, {
+      body: candidate.output.pr_desc_md,
+      reviewNote: `This patch received ${rating.score}/10 in its final review.\n\n${rating.feedback}`,
+    });
     patches.push({
       ...id,
       status: result.status,
@@ -13292,8 +13473,8 @@ async function runMultiPassPatches(
             const verification = await verifyFinal(directory, id, finding);
             patches[index]!["finalVerification"] = verification;
             // The original description may describe edits that no longer exist.
-            if (descriptions.has(index))
-              descriptions.set(index, verification.evidence);
+            const description = descriptions.get(index);
+            if (description) description.body = verification.evidence;
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -13332,7 +13513,9 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      [...descriptions.values()].join("\n\n---\n\n"),
+      [...descriptions.values()]
+        .map(({ body, reviewNote }) => `${body}\n\n${reviewNote}`)
+        .join("\n\n---\n\n"),
       signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
@@ -13340,7 +13523,7 @@ async function runMultiPassPatches(
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",
-      `No patch qualified for ${rejected} of ${findings.length} findings.`,
+      `No patch was available for ${rejected} of ${findings.length} findings.`,
     );
 }
 
@@ -14605,11 +14788,13 @@ async function executeScan(
     const repositoryPath = arguments_.validate
       ? resolveInputPath(repository, directory)
       : resolveRepositoryPath(repository, directory);
+    let repositorySpelling: string | undefined;
     if (arguments_.validate || repositoryPath.split(sep).includes("..")) {
       repository = await normalizeRepository(
         repositoryPath,
         preparationAbortController.signal,
       );
+      if (repositoryPath !== repository) repositorySpelling = repositoryPath;
     }
     const target = arguments_.target;
     const prompts = await resolveScanPrompts(
@@ -14825,6 +15010,7 @@ async function executeScan(
     );
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
+      ...(repositorySpelling && { repositorySpelling }),
       ...(arguments_.rubricPath === undefined
         ? {}
         : { rubricPath: arguments_.rubricPath }),
@@ -15549,14 +15735,15 @@ async function executeScan(
           costLimitNote:
             "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
             (effectivePreflight.mode === "deep"
-              ? ` A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run ${CLI_NAME} scans show SCAN_ID.`
-              : ""),
+              ? " A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run"
+              : " A Standard scan stopped before its first checkpoint may leave no report. After a checkpoint, report.md and findings.json may contain partial results. Run") +
+            ` ${CLI_NAME} scans show SCAN_ID with the ID from the failure summary.`,
         }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
             effectivePreflight.mode === "deep"
               ? "Deep Scan stops discovery at the deadline. Merging completed results and writing the report can continue afterward."
-              : "The Standard scan budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
+              : "The Standard scan time budget is advisory. Scans may finish early and should stop opening investigations at the deadline. Reporting can continue afterward.",
         }),
         scanPromptFile: arguments_.scanPromptFile,
         validationPromptFile: arguments_.validationPromptFile,
@@ -15748,9 +15935,13 @@ async function executeScan(
         : patchSelection.createPullRequest;
     const snapshots = patchSnapshots(dependencies, createPr);
     try {
+      if (selected.findings.length) await snapshots.bind(repository);
       const publication =
         createPr && selected.findings.length > 0
-          ? await prepareSavedPatchPublication(repository, dependencies)
+          ? await prepareSavedPatchPublication(
+              repository,
+              snapshots.dependencies,
+            )
           : undefined;
       const cyberAccessProgram =
         arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;

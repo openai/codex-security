@@ -273,6 +273,7 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
       "CODEX_SECURITY_GIT",
       "CODEX_SECURITY_KNOWLEDGE_BASE",
       "CODEX_SECURITY_EXCLUDE_PATHS",
+      "CODEX_SECURITY_LITERAL_EXCLUSIONS",
       "CODEX_SECURITY_CONFIG_PATH",
       "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
       "CODEX_SECURITY_SCAN_DIR",

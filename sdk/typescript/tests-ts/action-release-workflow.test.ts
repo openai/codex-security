@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { releaseRunner } from "./support/release-runner.js";
-import { runWorkflowScript } from "./support/workflow-script.js";
+import { argumentsFor, runWorkflowScript } from "./support/workflow-script.js";
 import { expression, namedStep, workflow } from "./support/workflow.js";
 
 const flow = workflow("node-github-release");
@@ -33,8 +33,6 @@ const fake = readFileSync(
   new URL("./fixtures/gh-action-release.sh", import.meta.url),
   "utf8",
 );
-const binaryJq =
-  process.platform === "win32" ? 'jq() { command jq --binary "$@"; }' : "";
 function path(value: string) {
   return value.replaceAll("\\", "/");
 }
@@ -275,7 +273,6 @@ test.each([0, 42])(
     const existingCache = join(runner, "existing-cache");
     mkdirSync(existingCache, { recursive: true });
     writeFileSync(join(existingCache, "cached-package"), "cached bytes");
-    const argumentsPath = join(directory, "sfw-arguments");
     const result = runWorkflowScript(
       directory,
       `npm() { printf 'npm %s\\n' "$*"; }
@@ -295,13 +292,12 @@ ${validate.run}`,
       {
         RUNNER_TEMP: runner.replaceAll("\\", "/"),
         npm_config_cache: existingCache.replaceAll("\\", "/"),
-        SFW_ARGUMENTS: argumentsPath.replaceAll("\\", "/"),
+        SFW_ARGUMENTS: path(directory) + "/arguments",
         FIREWALL_EXIT: String(firewallExit),
       },
-      ["-e", "-o", "pipefail"],
     );
     expect(result.status, result.stderr).toBe(firewallExit);
-    const args = readFileSync(argumentsPath, "utf8").split("\0").slice(0, -1);
+    const args = argumentsFor(directory);
     expect(args.slice(0, 4)).toEqual(["npm", "ci", "--prefix", "runtime"]);
     expect(args).toContain("--registry=https://registry.npmjs.org/");
     expect(args).toContain("--ignore-scripts");
@@ -426,7 +422,7 @@ function publication() {
         "action",
         publish,
         { INTERRUPT: interrupt, RELEASE_STORE: path(store) },
-        binaryJq + "\n" + fake,
+        fake,
       ),
     state: () => ({
       latest: read("published").trim(),

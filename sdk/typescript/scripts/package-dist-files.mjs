@@ -192,6 +192,7 @@ const distModules = [
   "feedback",
   "finding-catalogue",
   "finding-store",
+  "exclusion-alias",
   "finding-prompt",
   "finding-updates",
   "findings-import",

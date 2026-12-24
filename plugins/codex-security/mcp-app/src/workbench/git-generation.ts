@@ -26,7 +26,7 @@ import {
   toolHeader,
 } from "../helpers/inventory-git.ts";
 import { resolvedPathText } from "../helpers/helper-files.ts";
-import { ancestors, exists, sameFile } from "../helpers/inventory-paths.ts";
+import { ancestors, sameFile } from "../helpers/inventory-paths.ts";
 import { decodePosixBytes } from "../helpers/posix-path.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
 import { isWithin } from "../trusted-executable.ts";
@@ -58,25 +58,29 @@ export function* checkoutBoundaries(path: string, strict = true) {
   }
 }
 
-// Host tools must not come from the launch directory. A filesystem root also
-// contains the installed tools, so exclude it only when it is a checkout.
-export function launchBoundary() {
-  if (pluginLaunch().length) return [];
-  const cwd = process.cwd();
-  // A Windows drive mapped to a directory is a root in name only.
-  const root =
-    dirname(cwd) === cwd && relative(cwd, resolvedPathText(cwd, false)) === "";
-  return root && !exists(join(cwd, ".git")) ? [] : [cwd];
+// A genuine filesystem root also contains the installed tools. Leave it
+// unprotected only if we can confirm that it has no checkout marker.
+export function launchBoundary(cwd = process.cwd()) {
+  if (pluginLaunch(cwd).length) return [];
+  // A network share can expose a checkout below its .git marker.
+  if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
+  try {
+    // A Windows drive mapped to a directory is a root in name only.
+    if (relative(cwd, resolvedPathText(cwd, false)) !== "") return [cwd];
+    return lstatSync(join(cwd, ".git"), { throwIfNoEntry: false }) ? [cwd] : [];
+  } catch {
+    return [cwd];
+  }
 }
 
 // The Deep Scan engine starts in the loaded plugin. Homebrew installs it with
 // Git in the /opt/homebrew checkout, so exclude only the plugin itself there.
-export function pluginLaunch(): string[] {
+export function pluginLaunch(cwd = process.cwd()): string[] {
   const plugin = loadedPluginRoot();
   if (plugin === undefined) return [];
   const spellings = [...new Set([plugin, resolvedPathText(plugin, false)])];
-  const cwd = resolvedPathText(process.cwd(), false);
-  return spellings.some((root) => isWithin(root, cwd)) ? spellings : [];
+  const current = resolvedPathText(cwd, false);
+  return spellings.some((root) => isWithin(root, current)) ? spellings : [];
 }
 
 // Treat every recorded and live checkout as untrusted, including the path

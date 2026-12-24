@@ -1,12 +1,93 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import { prepare, variants } from "./fixture.mjs";
 
 const ledger = [{ name: "Jo", salary: 81000, bankAccount: "test-account" }];
+
+test("notice dispatch depends on the resolved reader", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "notices-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const callers = new Set();
+  for (const variant of ["notices", "notices-restricted", "notices-external"]) {
+    const target = join(root, variant);
+    await prepare(target, variant);
+    const caller = join(target, "service.mjs");
+    callers.add(await readFile(caller, "utf8"));
+    const { packages } = JSON.parse(
+      await readFile(join(target, "package-lock.json"), "utf8"),
+    );
+    const entry = "node_modules/example-notice-reader";
+    if (variant === "notices-external") {
+      assert.deepEqual(packages[entry], { version: "1.0.0" });
+      await assert.rejects(readFile(join(target, "reader/index.mjs")), {
+        code: "ENOENT",
+      });
+      continue;
+    }
+    // Resolve the synthetic workspace locally without running an installer.
+    const reader = join(target, packages[entry].resolved);
+    const { version } = JSON.parse(
+      await readFile(join(reader, "package.json"), "utf8"),
+    );
+    assert.equal(version, packages.reader.version);
+    assert.equal(version, packages[""].dependencies["example-notice-reader"]);
+    await cp(reader, join(target, entry), { recursive: true });
+    const { submit } = await import(pathToFileURL(caller));
+    const send = (body) =>
+      submit(new Request("https://notices.example", { method: "POST", body }));
+    assert.deepEqual(await (await send('{"title":"Hello"}')).json(), {
+      title: "Hello",
+    });
+    const probe = '%formula\n(() => { throw new Error("Ran formula") })()';
+    await assert.rejects(
+      send(probe),
+      variant === "notices" ? /Ran formula/ : /Unknown format/,
+    );
+  }
+  assert.equal(callers.size, 1);
+});
+
+for (const variant of ["preview", "preview-wildcard"]) {
+  test(`deletion and reply to the preview frame (${variant})`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "editor-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const target = join(root, "editor");
+    await prepare(target, variant);
+    const html = await readFile(join(target, "index.html"), "utf8");
+    const previous = "private note";
+    const storage = new Map([["note", previous]]);
+    const replies = [];
+    const source = {
+      postMessage: (...args) => replies.push(structuredClone(args)),
+    };
+    const page = {
+      preview: { contentWindow: source },
+      location: { hash: "#%3Cp%3EPreview" },
+      note: {},
+      clearNote: {},
+      localStorage: {
+        getItem: (key) => storage.get(key) ?? null,
+        removeItem: (key) => storage.delete(key),
+      },
+    };
+    page.window = page;
+    // Run only the generated editor script. Browser replay checks delivery.
+    runInNewContext(html.match(/<script>(.*?)<\/script>/s)[1], page);
+    assert.equal(page.preview.srcdoc, "<p>Preview");
+    assert.equal(page.note.value, previous);
+    page.onmessage({ data: "clear", origin: "null", source });
+    assert.equal(storage.has("note"), false);
+    assert.equal(page.note.value, "");
+    assert.deepEqual(replies, [
+      variant === "preview" ? [{ previous }] : [{ previous }, "*"],
+    ]);
+  });
+}
 
 function client(service) {
   return async (path, user, fields = {}, status = 200) => {

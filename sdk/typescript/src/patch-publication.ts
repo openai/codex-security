@@ -1,5 +1,6 @@
 import { asRecord } from "./record.js";
 import {
+  isGitHubCloudHost,
   isGitHubSshOverHttps,
   isGitSsh,
   parseGitRemote,
@@ -49,50 +50,64 @@ export function resolvePatchReviewPublisher(
 ): PatchReviewPublisher {
   if (!remote || /[\r\n]/u.test(remote))
     throw new Error("Expected a single push URL for origin.");
-  const host = remoteHost(remote);
-  const gitlabHost =
-    environment["GITLAB_HOST"] ||
-    environment["GITLAB_URI"] ||
-    environment["GL_HOST"];
-  const gitlab =
-    host === "gitlab.com" ||
-    (host !== undefined &&
-      gitlabHost !== undefined &&
-      host ===
-        remoteHost(
-          gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
-        ));
-  if (gitlab) return createGitLabPatchPublisher({ project: remote, run });
+  if (isGitLabRemote(remote, environment))
+    return createGitLabPatchPublisher({ project: remote, run });
   const push = githubRepository(remote);
-  const override = environment["GH_REPO"]?.toLowerCase();
-  const matches = (repo: GitHubRepository) =>
+  if (push.host.startsWith("www."))
+    throw new Error(
+      "gh removes www. from the GitHub API host. Select the intended host without www. in origin.",
+    );
+  // --repo overrides gh's host selection, even during the pre-push lookup.
+  const ghHost = normalizeGitHubSelection(environment["GH_HOST"]);
+  if (ghHost && ghHost !== push.host && ghHost !== push.transportHost)
+    throw new Error("The GitHub API host for origin must match GH_HOST.");
+  const override = normalizeGitHubSelection(environment["GH_REPO"]);
+  // Saved overrides may name ssh.github.com when the remote uses that alias.
+  const qualified = (repo: GitHubRepository) =>
     override === repo.qualified.toLowerCase() ||
-    override === repo.project.toLowerCase();
-  if (!override || matches(push)) {
-    // gh authenticates during lookup. A push URL alone cannot select its API host.
+    override === repo.transportHost + "/" + repo.project.toLowerCase();
+  const matches = (repo: GitHubRepository) =>
+    qualified(repo) || override === repo.project.toLowerCase();
+  let upstream: GitHubRepository | undefined;
+  if (override && !matches(push)) {
+    // An explicit upstream must match the fetch URL on the push host.
+    upstream = fetchRemote ? githubRepository(fetchRemote) : undefined;
+    if (!upstream || upstream.host !== push.host || !matches(upstream))
+      throw new Error(
+        "GH_REPO conflicts with the origin push and fetch destinations.",
+      );
+  }
+  const review = upstream ?? push;
+  if (!ghHost && !qualified(review)) {
     if (
-      environment["GH_HOST"]?.toLowerCase() !== push.host &&
-      override !== push.qualified.toLowerCase() &&
+      !upstream &&
       (!fetchRemote || githubRepository(fetchRemote).host !== push.host)
     )
       throw new Error(
         "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
       );
-    return createGitHubPatchPublisher(run, push.qualified);
+    // Unlike a saved login, an enterprise environment token is not host-bound.
+    if (
+      !isGitHubCloudHost(review.host) &&
+      (environment["GH_ENTERPRISE_TOKEN"] ||
+        environment["GITHUB_ENTERPRISE_TOKEN"])
+    )
+      throw new Error(
+        "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
+      );
   }
-
-  // An explicit upstream must match the selected fetch URL. A changed gh
-  // default or an unrelated GH_REPO must never redirect the review.
-  const upstream = fetchRemote && githubRepository(fetchRemote);
-  if (upstream && upstream.host === push.host && matches(upstream))
-    return createGitHubPatchPublisher(run, upstream.qualified, push);
-  throw new Error(
-    "GH_REPO conflicts with the origin push and fetch destinations.",
-  );
+  return createGitHubPatchPublisher(run, review.qualified, upstream && push);
 }
 
 type GitHubRepository = ReturnType<typeof githubRepository>;
 const githubProject = /^[\w-]+\/[\w.-]+$/u;
+
+// URL.host omits the default HTTPS port. Match it for HOST and HOST/OWNER/REPO.
+function normalizeGitHubSelection(value: string | undefined) {
+  return value
+    ?.toLowerCase()
+    .replace(/^([^:/]+|\[[^\]]+\]):443(?=$|\/[^/]+\/[^/]+$)/u, "$1");
+}
 
 function githubRepository(remote: string) {
   const parsed = parseGitRemote(remote);
@@ -108,11 +123,23 @@ function githubRepository(remote: string) {
     throw new Error("Expected a GitHub or GitLab repository URL for origin.");
   // Only HTTPS ports select the API endpoint. SSH ports select Git transport.
   const { url } = parsed;
-  const host = isGitHubSshOverHttps(url)
-    ? "github.com"
-    : (url.protocol === "https:" ? url.host : url.hostname).toLowerCase();
+  const transportHost = (
+    url.protocol === "https:" ? url.host : url.hostname
+  ).toLowerCase();
+  // A remote without an explicit SSH port can select 443 through SSH config.
+  const host =
+    isGitHubSshOverHttps(url) ||
+    (isGitSsh(url.protocol) && !url.port && transportHost === "ssh.github.com")
+      ? "github.com"
+      : transportHost;
   const owner = project.slice(0, project.indexOf("/"));
-  return { host, owner, project, qualified: host + "/" + project };
+  return {
+    host,
+    transportHost,
+    owner,
+    project,
+    qualified: host + "/" + project,
+  };
 }
 
 function sameGitHubProject(
@@ -304,6 +331,23 @@ function gitlabPatchDescription(body: string): string {
   for (const match of body.replaceAll("\r", "").matchAll(/^[ \t]*(>+)/gmu))
     fenceLength = Math.max(fenceLength, match[1]!.length + 1);
   return `${">".repeat(fenceLength)}\n${body}`;
+}
+
+export function isGitLabRemote(remote: string, environment: NodeJS.ProcessEnv) {
+  const host = remoteHost(remote);
+  const gitlabHost =
+    environment["GITLAB_HOST"] ||
+    environment["GITLAB_URI"] ||
+    environment["GL_HOST"];
+  return (
+    host === "gitlab.com" ||
+    (host !== undefined &&
+      gitlabHost !== undefined &&
+      host ===
+        remoteHost(
+          gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
+        ))
+  );
 }
 
 function remoteHost(remote: string): string | undefined {
