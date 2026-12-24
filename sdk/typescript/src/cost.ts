@@ -1890,7 +1890,7 @@ export class ScanCostTracker {
     };
     const poll = () => {
       // Budget catch-up reads must not trigger extra archive walks.
-      if (!this.#observation) this.#observeSessions();
+      if (!this.#observation) void this.#observeSessions();
       pollUsage();
     };
     this.#timer = setInterval(poll, COST_POLL_INTERVAL_MS);
@@ -1902,8 +1902,7 @@ export class ScanCostTracker {
     const update = this.#queueUsage(false);
     // Resume needs current session history and stop must drain observers,
     // even if the budget read fails. Neither wait belongs in the usage queue.
-    this.#observeSessions();
-    const observation = this.#observation;
+    const observation = this.#observeSessions();
     try {
       await update;
     } finally {
@@ -1933,7 +1932,7 @@ export class ScanCostTracker {
     return update;
   }
 
-  #observeSessions(): void {
+  #observeSessions(): Promise<void> | undefined {
     // Without an index the session logs themselves supply the measured cost.
     if (
       !this.#options.readBudgetUsage ||
@@ -1956,6 +1955,7 @@ export class ScanCostTracker {
         if (this.#observation === observation) this.#observation = undefined;
       });
     this.#observation = observation;
+    return observation;
   }
 
   async #refreshUsage(polling: boolean): Promise<void> {

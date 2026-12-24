@@ -14,6 +14,7 @@ export function startHeadDriftMonitor(
   signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
 
   async function check(): Promise<void> {
+    if (signal.aborted) return;
     try {
       const revision = await options.readRevision(signal);
       if (
@@ -24,18 +25,12 @@ export function startHeadDriftMonitor(
         controller.abort();
         options.onDrift();
       }
-    } finally {
-      if (!signal.aborted) timer = setTimeout(poll, 1_000).unref();
-    }
-  }
-
-  function poll() {
-    if (signal.aborted) return;
-    void check().catch(() => {
+    } catch {
       // Failed reads and warning observers must not interrupt the scan.
-    });
+    }
+    if (!signal.aborted) timer = setTimeout(check, 1_000).unref();
   }
 
-  poll();
+  void check();
   return () => controller.abort();
 }

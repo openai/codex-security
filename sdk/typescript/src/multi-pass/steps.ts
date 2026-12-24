@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { asRecord, isRecord } from "../record.js";
 import { workflowDigest } from "../finding-workflow.js";
@@ -21,7 +22,7 @@ import {
   requireCleanSubmodules,
 } from "../targets.js";
 import { VERSION } from "../version.js";
-import type { Backend, RunState } from "./contracts.js";
+import { patchId, type Backend, type RunState } from "./contracts.js";
 import { PendingPatchTurn, readState, runController } from "./controller.js";
 import {
   standaloneRemediationText,
@@ -30,6 +31,7 @@ import {
 import { patchHost } from "./patch.js";
 import { flow, reviewerRole } from "./prompts.js";
 import {
+  savedCheckout,
   stepWorkspaces,
   type SavedCheckout,
   type StepSource,
@@ -81,26 +83,17 @@ const savedRun = z.object({
       correction: z.custom<object>(isRecord).optional(),
     }),
   ),
-  slots: z.record(
-    z.string(),
-    z.object({
-      location: z.string(),
-      dev: z.string(),
-      ino: z.string(),
-      tree: z.string(),
-      patchDigest: z.string().optional(),
-    }),
-  ),
+  slots: z.record(z.string().regex(/^[1-9]\d*$/u), savedCheckout),
   entries: z.record(
-    z.string(),
+    patchId,
     z.object({
       path: z.string(),
       patch_path: z.string(),
-      tree: z.string(),
+      tree: savedCheckout.shape.tree,
       inspection_command: z.string(),
     }),
   ),
-  trees: z.record(z.string(), z.string()),
+  trees: z.record(patchId, savedCheckout.shape.tree),
   executions: z.array(
     submission.omit({ finalResponse: true }).extend({
       role: z.enum(["solver", "judge", ...reviewerRole.options]),
@@ -142,10 +135,12 @@ async function validateCheckout(
 
 // A resumed "next" returns pending requests without re-entering checkout().
 async function validatePending(run: Run, root: string) {
+  const ids = new Set(run.executions.map(({ requestId }) => requestId));
+  if (ids.size !== run.executions.length)
+    throw new Error("Invalid saved patch run. Duplicate completed request ID.");
   const pending = Object.entries(run.pending);
   if (!pending.length) return;
   await directory(root);
-  const ids = new Set<string>();
   for (const [key, { request }] of pending) {
     if (ids.has(request.requestId))
       throw new Error("Invalid pending patch request.");
@@ -428,9 +423,8 @@ export async function runPatchStep(
       );
     }
     const run = parsed.data;
-    if (run.fingerprint !== fingerprint)
+    if (run.fingerprint !== fingerprint || !isDeepStrictEqual(run.input, input))
       throw new Error("The saved patch inputs or runtime changed.");
-    run.input = input;
     await validatePending(run, root);
     const completed = await advance(
       run,

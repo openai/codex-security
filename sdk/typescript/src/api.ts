@@ -203,6 +203,8 @@ export type { DeepScanOptions, ScanAuthMode } from "./scan-settings.js";
 import {
   expectedCoverageMode,
   loadContract,
+  draftObject,
+  parseDraftObject,
   readScanFile,
   requireScanFile,
   snapshotHostedSources,
@@ -6589,26 +6591,9 @@ export async function runScanEvents(
     signal.throwIfAborted();
     const documents = ["scan-manifest.json", "findings.json"] as const;
     await requireScanArtifacts(scanDir, documents, signal);
-    function draftObject(value: unknown, context: string) {
-      if (!isRecord(value))
-        throw new IncompleteScanError(
-          `Expected a scan draft object at ${context}.`,
-        );
-      return value;
-    }
     const readDraft = async (name: string, context = name) => {
       const bytes = await readScanFile(scanDir, name, context, signal);
-      let value: unknown;
-      try {
-        value = JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-        );
-      } catch (cause) {
-        throw new IncompleteScanError(`Invalid JSON in scan draft ${name}.`, {
-          cause,
-        });
-      }
-      return draftObject(value, context);
+      return parseDraftObject(bytes, name, context);
     };
     const [manifest, findings] = await Promise.all([
       readDraft(documents[0]),

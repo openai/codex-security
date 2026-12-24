@@ -362,11 +362,7 @@ export async function writeDependencyReportFile(
   const temporary = join(dirname(reportFile), `.report-${randomUUID()}.tmp`);
   const file = await open(temporary, "wx", 0o600);
   try {
-    try {
-      await file.writeFile(body);
-    } finally {
-      await file.close();
-    }
+    await file.writeFile(body).finally(() => file.close());
     signal.throwIfAborted();
     // Publish the complete file without replacing a concurrent writer.
     await link(temporary, reportFile);

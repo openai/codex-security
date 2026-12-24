@@ -423,6 +423,54 @@ test("resuming rejects changed workspaces, roles, permissions and duplicate IDs"
   }
 });
 
+test("a legacy controller checkpoint resumes inside a saved patch run", async () => {
+  const { root, next } = await fixture({ candidates: 1 });
+  const file = join(root, "state", "run.json");
+  const run = JSON.parse(await readFile(file, "utf8"));
+  run.controller = {
+    version: 3,
+    fingerprint: run.fingerprint,
+    status: "running",
+    rounds: [],
+    output: null,
+    accepted_round: null,
+    error: null,
+  };
+  await writeCompactJson(file, run);
+  const requests = await next();
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(await readFile(file, "utf8")).controller.version).toBe(4);
+  expect(await next()).toEqual(requests);
+});
+
+test("resume rejects malformed saved runs and reuse of finished request IDs without rewriting state", async () => {
+  const { root, next, respond, submit } = await fixture({ candidates: 2 });
+  const [first, second] = await next();
+  await submit(first, await respond(first));
+  const file = join(root, "state", "run.json");
+  const original = await readFile(file, "utf8");
+  const saved = JSON.parse(original);
+  const [finished] = saved.executions;
+  for (const change of [
+    { executions: [{ ...finished, requestId: second.requestId }] },
+    { executions: [finished, finished] },
+    { slots: { ...saved.slots, extra: saved.slots[1] } },
+    { entries: { "0001": { tree: null } } },
+    { trees: { "not-a-patch": "tree" } },
+  ]) {
+    const bytes = JSON.stringify({ ...saved, ...change });
+    await writeFile(file, bytes);
+    await expect(next()).rejects.toThrow(
+      /Invalid (saved patch run|pending patch request)/u,
+    );
+    expect(await readFile(file, "utf8")).toBe(bytes);
+  }
+  await writeFile(file, original);
+  const resumed = await next();
+  expect(resumed).toContainEqual(second);
+  expect(resumed).not.toContainEqual(first);
+});
+
 test("next cannot redispatch a redirected workspace or a replacement checkout", async () => {
   const { next } = await fixture({ candidates: 1 });
   const [{ workspace, directory }] = await next();

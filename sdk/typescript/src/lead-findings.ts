@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { contractHelper } from "./bundled-plugin.js";
 import type { JsonObject } from "./config.js";
-import { draftObject, readScanFile } from "./contract.js";
+import { draftObject, parseDraftObject, readScanFile } from "./contract.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
@@ -228,10 +228,7 @@ async function readDraft({
   async function read(name: string) {
     const bytes = await readScanFile(scanDir, name, name, signal);
     digest.update(`${name}\0present\0`).update(bytes).update("\0");
-    return draftObject(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
-      name,
-    );
+    return parseDraftObject(bytes, name);
   }
   const manifest = await read("scan-manifest.json");
   const scan = draftObject(manifest["scan"], "manifest.scan");
@@ -249,7 +246,7 @@ async function readDraft({
   const reviewState =
     scan["reviewState"] == null
       ? await read("coverage.json")
-      : draftObject(scan["reviewState"], "reviewState");
+      : draftObject(scan["reviewState"], "manifest.scan.reviewState");
   if (scan["reviewState"]) digest.update("coverage.json\0missing\0");
   const expectedDraftDigest = digest.digest("hex");
   return { draft: { manifest, findings, reviewState }, expectedDraftDigest };
