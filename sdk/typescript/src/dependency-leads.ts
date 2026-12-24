@@ -134,7 +134,6 @@ export async function matchDependencies(
         if (entry.package?.ecosystem !== ecosystem) continue;
         const versions = releases.get(advisoryKey(entry.package));
         if (!versions) continue;
-        const key = packageKey(versions[0]!);
         const affected = [];
         for (const pin of versions) {
           const match = affectedByOsvEntry(
@@ -147,7 +146,7 @@ export async function matchDependencies(
             affected.push(pin);
             matches.add(pin);
           } else if (match === undefined) {
-            undecided.push({ key, pin, entry });
+            undecided.push({ key: packageKey(pin), pin, entry });
           }
         }
         if (!affected.length) continue;
@@ -155,12 +154,14 @@ export async function matchDependencies(
           entry.database_specific?.severity ??
           record.database_specific?.severity ??
           "UNRATED";
-        selected.push({
-          key,
-          severity: severity.toUpperCase(),
-          symbols: affectedSymbols(entry),
-          pins: affected,
-        });
+        const symbols = affectedSymbols(entry);
+        for (const [key, pins] of Map.groupBy(affected, packageKey))
+          selected.push({
+            key,
+            severity: severity.toUpperCase(),
+            symbols,
+            pins,
+          });
       }
       // A match in any affected entry settles this release for this advisory.
       for (const { key, pin, entry } of undecided) {

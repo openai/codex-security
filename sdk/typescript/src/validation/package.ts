@@ -32,11 +32,10 @@ export interface DependencyPackage {
   name: string;
 }
 
-// Registries that treat several spellings of a name as one package. An advisory
-// can use a spelling other than the published one.
+export const pythonNameSeparator = /[-_.]+/gu;
+
 const nameSeparators = new Map([
-  // PEP 503 normalizes distribution names, not import paths or evidence.
-  ["PyPI", /[-_.]+/gu],
+  ["PyPI", pythonNameSeparator],
   ["crates.io", /[-_]/gu],
 ]);
 
@@ -80,7 +79,7 @@ export function unqualifiedPackageKey(
 ) {
   const known = new Set<string>();
   for (const pkg of packages) {
-    if (pkg?.name)
+    if (pkg?.name && nameSeparators.has(pkg.ecosystem))
       known.add(pkg.ecosystem + ":" + canonicalName(pkg.name, pkg.ecosystem));
   }
   return (name: string) => {

@@ -183,12 +183,18 @@ test("matches a crate whose advisory uses another spelling of its name", async (
     ecosystem: "crates.io",
     name: "Sample-codec",
     version: "0.12.0",
-    locations: ["Cargo.lock"],
+    locations: [],
+    lockfiles: ["Cargo.lock"],
   };
-  const other = { ...pin, name: "sample-codec-core" };
-  const fixed = { ...pin, version: "0.12.1" };
+  const alias = {
+    ...pin,
+    name: "sample_codec",
+    locations: ["vendor/Cargo.toml"],
+    lockfiles: [],
+  };
+  const fixed = { ...pin, name: "sample-codec", version: "0.12.1" };
   const { matches, versionAlerts } = await matchDependencies(
-    [pin, fixed, other],
+    [fixed, pin, alias, { ...pin, name: "sample-codec-core" }],
     new AbortController().signal,
     async () =>
       osvArchive({
@@ -196,20 +202,15 @@ test("matches a crate whose advisory uses another spelling of its name", async (
         affected: [
           {
             package: { ecosystem: "crates.io", name: "sample_codec" },
-            ranges: [
-              {
-                type: "SEMVER",
-                events: [{ introduced: "0.11.0" }, { fixed: "0.12.1" }],
-              },
-            ],
+            versions: [pin.version],
           },
         ],
       }),
   );
-  expect(matches).toEqual([pin]);
-  // Report the spelling in the lockfile, not the one in the advisory.
+  expect(matches).toEqual([pin, alias]);
   expect(versionAlerts()).toMatchObject([
-    { versions: ["0.12.0"], properties: { package: "crates.io:Sample-codec" } },
+    { copies: [pin], properties: { package: "crates.io:Sample-codec" } },
+    { copies: [alias], properties: { package: "crates.io:sample_codec" } },
   ]);
 });
 
