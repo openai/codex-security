@@ -61,7 +61,7 @@ export function* checkoutBoundaries(path: string, strict = true) {
 // A genuine filesystem root also contains the installed tools. Leave it
 // unprotected only if we can confirm that it has no checkout marker.
 export function launchBoundary(cwd = process.cwd()) {
-  if (pluginLaunch(cwd).length) return [];
+  if (homebrewGitLaunch(cwd)) return [];
   // A network share can expose a checkout below its .git marker.
   if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
   try {
@@ -73,14 +73,26 @@ export function launchBoundary(cwd = process.cwd()) {
   }
 }
 
-// The Deep Scan engine starts in the loaded plugin. Homebrew installs it with
-// Git in the /opt/homebrew checkout, so exclude only the plugin itself there.
-export function pluginLaunch(cwd = process.cwd()): string[] {
+// Homebrew can install the running Node, the global plugin and Git inside
+// one checkout. Exempt only that Git, never a project-local PATH wrapper.
+function homebrewGitLaunch(cwd: string) {
+  const git = process.env.CODEX_SECURITY_GIT;
   const plugin = loadedPluginRoot();
-  if (plugin === undefined) return [];
-  const spellings = [...new Set([plugin, resolvedPathText(plugin, false)])];
-  const current = resolvedPathText(cwd, false);
-  return spellings.some((root) => isWithin(root, current)) ? spellings : [];
+  if (!git || !plugin || cwd !== plugin) return false;
+  const prefix = /^(.+)\/Cellar\/node(?:@\d+)?\/[^/]+\/bin\/node$/u.exec(
+    process.execPath,
+  )?.[1];
+  if (!prefix || !isWithin(join(prefix, "lib/node_modules"), plugin))
+    return false;
+  const binary = protectedHostPathResolver(cwd, [plugin])(git);
+  return (
+    binary !== null &&
+    (git === join(prefix, "bin/git") || git === binary) &&
+    /^[0-9][^/]*\/bin\/git$/u.test(
+      relative(join(prefix, "Cellar/git"), binary),
+    ) &&
+    toolHeader(binary) === "native"
+  );
 }
 
 // Treat every recorded and live checkout as untrusted, including the path

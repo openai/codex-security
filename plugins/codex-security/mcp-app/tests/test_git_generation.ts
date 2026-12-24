@@ -500,11 +500,16 @@ test(
     const plugin = join(prefix, "lib/node_modules/plugin");
     mkdirSync(join(plugin, "mcp"), { recursive: true });
     mkdirSync(join(prefix, "Cellar/git/1/bin"), { recursive: true });
-    symlinkSync("/usr/bin/git", join(prefix, "Cellar/git/1/bin/git"));
+    fs.copyFileSync("/usr/bin/git", join(prefix, "Cellar/git/1/bin/git"));
     mkdirSync(join(prefix, "bin"));
     symlinkSync("../Cellar/git/1/bin/git", join(prefix, "bin/git"));
     const app = await importModule({
-      define: { __dirname: JSON.stringify(join(plugin, "mcp")) },
+      define: {
+        __dirname: JSON.stringify(join(plugin, "mcp")),
+        "process.execPath": JSON.stringify(
+          join(prefix, "Cellar/node/1/bin/node"),
+        ),
+      },
       stdin: {
         contents: `
         export { applyMigrations } from "./migrations";
@@ -545,7 +550,16 @@ test(
       .get()!;
     assert.equal(typeof identity, "string");
 
-    // The SDK also selects Git for scans started anywhere else.
+    // The SDK may also select a project-local wrapper on PATH.
+    const bin = join(prefix, "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    const script = join(bin, "git");
+    writeFileSync(script, '#!/bin/sh\nexec /usr/bin/git "$@"\n', {
+      mode: 0o755,
+    });
+    process.env.CODEX_SECURITY_GIT = script;
+    assert.throws(() => app.setupTools(repo), refused);
+    process.env.CODEX_SECURITY_GIT = brewGit;
     process.chdir(prefix);
     assert.throws(() => app.setupTools(repo), refused);
     process.chdir(plugin);

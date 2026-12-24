@@ -8,7 +8,6 @@ import {
   gitGeneration,
   filesystemId,
   launchBoundary,
-  pluginLaunch,
   repositoryTools,
 } from "./git-generation.ts";
 import { historicalTime } from "./completion-time.ts";
@@ -69,8 +68,6 @@ function migrationTools(database: DatabaseSync) {
         resolvedPathText(path, false),
       ]))
         for (const root of checkoutBoundaries(spelling)) roots.add(root);
-    // Not its enclosing checkouts, which can hold the installed Git.
-    for (const root of pluginLaunch()) roots.add(root);
     return repositoryTools(roots, false);
   } catch {
     // No generation can be authenticated without a trusted tool chain.
