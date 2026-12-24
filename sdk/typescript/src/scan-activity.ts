@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { z } from "zod";
 import { isRecord } from "./record.js";
+import { graphemes } from "./terminal-columns.js";
 import { parseJson } from "./value.js";
 
 const MAX_ACTIVITY_PATHS = 8;
@@ -377,11 +378,19 @@ function prose(text: string, limit?: number): string {
       return `${result}${result.endsWith("\n") ? plain.trimStart() : plain}`;
     }, "")
     .trim();
-  if (limit === undefined) return normalized;
-  const characters = Array.from(normalized);
-  return characters.length <= limit
-    ? normalized
-    : `${characters.slice(0, limit - 1).join("")}…`;
+  if (limit === undefined || normalized.length <= limit) return normalized;
+  let offset = 0;
+  let count = 0;
+  for (const point of normalized) {
+    if (++count === limit) {
+      if (offset + point.length === normalized.length) break;
+      // Reserve one code point for the ellipsis without splitting a grapheme.
+      const end = graphemes.segment(normalized).containing(offset)!.index;
+      return normalized.slice(0, end) + "…";
+    }
+    offset += point.length;
+  }
+  return normalized;
 }
 
 function customShellCommand(name: string, value: unknown): string | null {
