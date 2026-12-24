@@ -5,7 +5,6 @@ import { graphemes } from "./terminal-columns.js";
 import { parseJson } from "./value.js";
 
 const MAX_ACTIVITY_PATHS = 8;
-const MAX_PROSE_CHARACTERS = 1_000;
 const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
 // A leading # starts a comment. A # inside a word is literal.
 const POSIX_TOKEN =
@@ -361,8 +360,8 @@ export function proseActivity(
   return description ? { id, kind, status, description, paths: [] } : null;
 }
 
-function prose(text: string, limit?: number): string {
-  const normalized = text
+function prose(text: string): string {
+  return text
     .split(
       /((?<!`)`{3,}[^`\r\n]*(?:\r?\n[\s\S]*?(?:\r?\n[ \t]*`{3,}[ \t]*(?=\r?\n|$)|$)|$)|`[^`\r\n]+`)/gu,
     )
@@ -378,18 +377,15 @@ function prose(text: string, limit?: number): string {
       return `${result}${result.endsWith("\n") ? plain.trimStart() : plain}`;
     }, "")
     .trim();
-  if (limit === undefined || normalized.length <= limit) return normalized;
-  let offset = 0;
-  let count = 0;
-  for (const point of normalized) {
-    if (++count === limit && offset + point.length < normalized.length) {
-      // Reserve one code point for the ellipsis without splitting a grapheme.
-      const end = graphemes.segment(normalized).containing(offset)!.index;
-      return normalized.slice(0, end) + "…";
-    }
-    offset += point.length;
-  }
-  return normalized;
+}
+
+function preview(text: string) {
+  const plain = prose(text);
+  // On overflow, reserve the 1,000th code point for the ellipsis.
+  const prefix = /^.{999}(?=..)/su.exec(plain);
+  if (!prefix) return plain;
+  const end = graphemes.segment(plain).containing(prefix[0].length)!.index;
+  return plain.slice(0, end) + "…";
 }
 
 function customShellCommand(name: string, value: unknown): string | null {
@@ -429,13 +425,11 @@ function toolDescription(
   if (name === "send_message" || name === "followup_task") {
     const target = arguments_["target"] ?? arguments_["recipient"];
     const message = arguments_["message"] ?? arguments_["text"];
-    return `${name}${typeof target === "string" ? ` → ${target}` : ""}${typeof message === "string" ? `: ${prose(message, MAX_PROSE_CHARACTERS)}` : ""}`;
+    return `${name}${typeof target === "string" ? ` → ${target}` : ""}${typeof message === "string" ? `: ${preview(message)}` : ""}`;
   }
   if (name === "spawn_agent") {
     const task = arguments_["message"] ?? arguments_["task"];
-    return typeof task === "string"
-      ? `spawn_agent · ${prose(task, MAX_PROSE_CHARACTERS)}`
-      : name;
+    return typeof task === "string" ? `spawn_agent · ${preview(task)}` : name;
   }
   if (name === "exec" && typeof input === "string") {
     if (/\b(?:exec_command|shell_command)\s*\(/u.test(input)) {
