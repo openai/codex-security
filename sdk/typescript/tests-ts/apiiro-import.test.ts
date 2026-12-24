@@ -83,42 +83,30 @@ test("Apiiro accepts one page, an array of pages and an array of risks", async (
       ids as string[],
     );
   }
-  for (const report of [{ error: "HTTP 401" }, { items: "none" }, [1]])
+  for (const report of [
+    { error: "HTTP 401" },
+    { items: "none" },
+    [1],
+    { items: [], next: false },
+    [{ items: [sast], next: "more" }, oss],
+  ])
     await expect(read(report)).rejects.toThrow(/Apiiro/u);
 });
 
 test("Apiiro reports a last page that names a next page", async () => {
+  const first = { items: [sast], next: "token" };
   for (const [report, lastPageHasNext] of [
-    // One page of a longer export.
-    [{ items: [sast], next: "token" }, true],
-    [
-      [
-        { items: [sast], next: "token" },
-        { items: [oss], next: "token-2" },
-      ],
-      true,
-    ],
-    // Every page of an export.
-    [
-      [
-        { items: [sast], next: "token" },
-        { items: [oss], next: null },
-      ],
-      false,
-    ],
+    [first, true],
+    [[first, { items: [oss], next: "token-2" }], true],
+    [[first, { items: [oss], next: null }], false],
     [{ items: [sast, oss] }, false],
-    // Risks picked by hand carry no page.
     [[sast], false],
   ] as const) {
     const result = await read(report);
     expect(result.report).toMatchObject({ lastPageHasNext });
-    // A part of an export is still imported.
     expect(result.findings[0]!.source_finding_id).toBe(sast["id"] as string);
-    expect(apiiroReportNotes(result.report).join("\n")).toInclude(
-      lastPageHasNext ? "not the whole export" : "",
-    );
-    expect(apiiroReportNotes(result.report)).toHaveLength(
-      lastPageHasNext ? 1 : 0,
+    expect(apiiroReportNotes(result.report)).toEqual(
+      lastPageHasNext ? [expect.stringContaining("not the whole export")] : [],
     );
   }
 });
@@ -358,44 +346,14 @@ test("Apiiro keeps only listed fields of a secrets risk", async () => {
     "****",
   ])
     expect(stored).not.toContain(dropped);
+  // Keep the fixture's metadata; strip private fields from each occurrence.
+  const expected = structuredClone(secret);
+  for (const key of ["secretDigest", "previewLines", "validity"])
+    delete expected[key];
+  for (const key of ["appearances", "changeLog"])
+    for (const entry of expected[key] as Risk[]) delete entry["censoredLines"];
   expect(findings[0]!.evidence.source_data!["risk"]).toEqual({
-    id: secret["id"],
-    apiiroRiskUrl: secret["apiiroRiskUrl"],
-    riskLevel: "Critical",
-    riskStatus: "Open",
-    riskCategory: "Secrets",
-    ruleName: "Secrets in code",
-    findingName: "Generic secret",
-    findingCategory: null,
-    secretType: "GenericSecret",
-    secretTypeDescription: "Generic secret",
-    detectionMethod: "PatternedKey",
-    exposure: "Exposed",
-    fileType: "Configuration",
-    discoveredOn: secret["discoveredOn"],
-    commitSha: secret["commitSha"],
-    appearancesTotal: 1,
-    changeLogTotal: 1,
-    appearances: [
-      {
-        branchName: "main",
-        commitSha: secret["commitSha"],
-        commitTime: "2026-01-14T08:00:00Z",
-        inDefaultBranch: true,
-        inLatestCommit: true,
-      },
-    ],
-    changeLog: [
-      {
-        branchName: "main",
-        commitSha: secret["commitSha"],
-        commitTime: "2026-01-14T08:00:00Z",
-        occurrenceType: "Added",
-      },
-    ],
-    entity: secret["entity"],
-    source: secret["source"],
-    sourceCode: secret["sourceCode"],
+    ...expected,
     statusOverride: { status: "Ignored", changedOn: "2026-01-16T00:00:00Z" },
   });
   // The JSON preview prints the same retained risk.
@@ -436,6 +394,20 @@ test("Apiiro keeps only listed fields of a secrets risk", async () => {
     ...sast,
     futureField: "synthetic-kept",
   });
+});
+
+test("Secrets remain protected when the type is missing or other markers conflict", async () => {
+  const { secretType: _, ...row } = secret;
+  const { findings } = await read([
+    {
+      ...row,
+      issueTitle: null,
+      dependencyName: "example",
+      secretValue: "synthetic-value",
+    },
+  ]);
+  expect(findings[0]!.evidence.details?.kind).toBe("secret");
+  expect(JSON.stringify(findings)).not.toContain("synthetic-value");
 });
 
 test("Apiiro excludes risks without a repository and rejects another repository", async () => {
@@ -681,92 +653,54 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
   await expect(fixture.prepareNormalized(wrongRepository)).rejects.toThrow(
     /repository/u,
   );
-  const nativeRepository = structuredClone(preview);
-  (
-    nativeRepository.findings[0]!.evidence.source_data!["risk"] as {
-      entity: { details: Risk };
+  type Evidence = (typeof preview.findings)[number]["evidence"];
+  type Change = (evidence: Evidence, risk: Risk, repository: Risk) => void;
+  async function rejectsChanges(input: typeof preview, changes: Change[]) {
+    for (const change of changes) {
+      const copy = structuredClone(input);
+      const evidence = copy.findings[0]!.evidence;
+      const risk = evidence.source_data!["risk"] as Risk;
+      change(evidence, risk, (risk["entity"] as { details: Risk }).details);
+      await expect(fixture.prepareNormalized(copy)).rejects.toThrow(
+        /identity|retained risk/u,
+      );
     }
-  ).entity.details["url"] = "https://github.com/example/other";
-  await expect(fixture.prepareNormalized(nativeRepository)).rejects.toThrow(
-    /repository/u,
-  );
-  for (const key of ["example-project-release", undefined]) {
-    const nativeKey = structuredClone(preview);
-    (
-      nativeKey.findings[0]!.evidence.source_data!["risk"] as {
-        entity: { details: Risk };
-      }
-    ).entity.details["key"] = key;
-    await expect(fixture.prepareNormalized(nativeKey)).rejects.toThrow(
-      /identity and repository/u,
-    );
   }
-  // The stored verdict follows the retained risk, in both directions.
-  expect(sast["triageResult"]).toBe("TruePositive");
-  const relabeledRisk = structuredClone(preview);
-  (relabeledRisk.findings[0]!.evidence.source_data!["risk"] as Risk)[
-    "triageResult"
-  ] = "FalsePositive";
-  const relabeledEvidence = structuredClone(preview);
-  relabeledEvidence.findings[0]!.evidence.details!.scanner_verdict =
-    "FalsePositive";
-  const withoutVerdict = structuredClone(preview);
-  withoutVerdict.findings[0]!.evidence.details!.scanner_verdict = null;
-  for (const mismatch of [relabeledRisk, relabeledEvidence, withoutVerdict])
-    await expect(fixture.prepareNormalized(mismatch)).rejects.toThrow(
-      /triage result of their retained risk/u,
-    );
-  // A source without a monitored repository key is not bound to a branch.
+  await rejectsChanges(preview, [
+    (_e, _r, repo) => (repo["url"] = "https://github.com/example/other"),
+    (_e, _r, repo) => (repo["key"] = "example-project-release"),
+    (_e, _r, repo) => delete repo["key"],
+    (e) => (e.details!.repository!.id = "example-project-develop"),
+    (e) => (e.branch = "develop"),
+    (_e, r) => (r["triageResult"] = "FalsePositive"),
+    (e) => (e.details!.scanner_verdict = "FalsePositive"),
+    (e) => (e.details!.scanner_verdict = null),
+  ]);
   const keyless = structuredClone(preview);
   keyless.report!["repositoryKey"] = null;
-  (
-    keyless.findings[0]!.evidence.source_data!["risk"] as {
-      entity: { details: Risk };
-    }
-  ).entity.details["key"] = undefined;
-  await expect(fixture.prepareNormalized(keyless)).rejects.toThrow(
-    /identity and repository/u,
-  );
+  await rejectsChanges(keyless, [(_e, _r, repo) => delete repo["key"]]);
+
   await fixture.writeJson([secret]);
   const secrets = (await fixture.prepare()).preview;
   await fixture.prepareNormalized(secrets);
-  for (const previews of [
-    { previewLines: ["synthetic preview"] },
-    { secretDigest: "synthetic-secret-digest" },
-    { appearances: [{ censoredLines: ["synthetic preview"] }] },
-    { changeLog: [{ censoredLines: ["synthetic preview"] }] },
-  ]) {
-    const withPreviews = structuredClone(secrets);
-    Object.assign(
-      withPreviews.findings[0]!.evidence.source_data!["risk"] as Risk,
-      previews,
-    );
-    await expect(fixture.prepareNormalized(withPreviews)).rejects.toThrow(
-      /secret previews/u,
-    );
-  }
-  // A replayed secrets finding holds only the fields that the reader keeps.
-  for (const extra of [
-    (risk: Risk) => (risk["futureField"] = "synthetic-unlisted"),
-    (risk: Risk) => (risk["constructor"] = "synthetic-unlisted"),
-    (risk: Risk) =>
-      ((risk["appearances"] as Risk[])[0]!["futureField"] = "synthetic"),
-    (risk: Risk) =>
-      ((risk["entity"] as { details: Risk }).details["futureField"] = null),
-    (risk: Risk) => (risk["validity"] = { nested: "synthetic-unlisted" }),
-    (risk: Risk) => (risk["source"] = ["synthetic-unlisted"]),
-    // A secrets finding stays one without its secret type.
-    (risk: Risk) => {
-      delete risk["secretType"];
-      risk["futureField"] = "synthetic-unlisted";
+  await rejectsChanges(secrets, [
+    (e) => (e.source_data!["previewLines"] = ["synthetic"]),
+    (e) => (e.description = "synthetic-preview"),
+    (_e, r) => (r["previewLines"] = ["synthetic"]),
+    (_e, r) => (r["secretDigest"] = "synthetic"),
+    (_e, r) => (r["appearances"] = [{ censoredLines: ["synthetic"] }]),
+    (_e, r) => (r["changeLog"] = [{ censoredLines: ["synthetic"] }]),
+    (_e, r) => (r["futureField"] = "synthetic"),
+    (_e, r) => (r["constructor"] = "synthetic"),
+    (_e, r) => ((r["appearances"] as Risk[])[0]!["futureField"] = "synthetic"),
+    (_e, _r, repo) => (repo["futureField"] = null),
+    (_e, r) => (r["validity"] = { nested: "synthetic" }),
+    (_e, r) => (r["source"] = ["synthetic"]),
+    (_e, r) => {
+      delete r["secretType"];
+      r["futureField"] = "synthetic";
     },
-  ]) {
-    const withExtra = structuredClone(secrets);
-    extra(withExtra.findings[0]!.evidence.source_data!["risk"] as Risk);
-    await expect(fixture.prepareNormalized(withExtra)).rejects.toThrow(
-      /only the fields that the apiiro reader keeps/u,
-    );
-  }
+  ]);
   await fixture.writeJson([sast]);
   fixture.git(
     "remote",

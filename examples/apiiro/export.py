@@ -84,10 +84,12 @@ def export(category, repository_id, output, request):
                 if not isinstance(page, dict) or not isinstance(page.get("items"), list):
                     raise ValueError("Apiiro did not return a page of risks")
                 file.write(",\n" if pages else "[\n")
-                file.write(json.dumps(page, ensure_ascii=False))
+                json.dump(page, file, ensure_ascii=False)
                 risks += len(page["items"])
                 pages += 1
                 token = page.get("next")
+                if token is not None and not isinstance(token, str):
+                    raise ValueError("Apiiro returned an invalid page cursor")
                 if not token:
                     break
                 # A cursor that comes back would repeat the same pages forever.

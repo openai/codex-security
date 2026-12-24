@@ -55,7 +55,12 @@ class ExportTests(unittest.TestCase):
                 self.assertEqual(urlsplit(self.request.call_args.args[0]).path, path)
 
     def test_failures_leave_no_artifact(self):
-        for responses in ([json.dumps({"error": "denied"})], [page("a", next_token="t"), "[]"]):
+        for responses in (
+            [json.dumps({"error": "denied"})],
+            [page("a", next_token="t"), "[]"],
+            [page("a", next_token=False)],
+            [page("a", next_token={"unexpected": "cursor"})],
+        ):
             with self.subTest(responses=responses), self.assertRaisesRegex(ValueError, "page"):
                 self.request.side_effect = responses
                 export("sast", REPOSITORY, self.output, self.request)
