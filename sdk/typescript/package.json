@@ -139,7 +139,7 @@
     "@types/semver": "7.8.0",
     "@types/yauzl": "3.4.0",
     "esbuild": "0.28.2",
-    "fast-check": "4.11.0",
+    "fast-check": "5.0.1",
     "ink-testing-library": "4.0.0",
     "js-tiktoken": "1.0.21",
     "json-schema-to-typescript": "16.0.0",
