@@ -23,7 +23,8 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
       "node_modules/a/node_modules/codec": { version: "1.2.3" },
       "packages/app/node_modules/@lib/codec": { version: "2.0.0-beta.1" },
       // cnpm registries, such as npmmirror, have their own tarball path.
-      "node_modules/decoder": {
+      "node_modules/mirror-alias": {
+        name: "decoder",
         version: "3.0.0",
         resolved:
           "https://registry.example.org/decoder/download/decoder-3.0.0.tgz?cache=0",
@@ -38,6 +39,10 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
         resolved: "git+https://example.org/pkg",
       },
       "node_modules/archive": { version: "1.2.3", resolved: "file:pkg.tgz" },
+      "node_modules/forked": {
+        version: "1.2.3",
+        resolved: "https://example.org/build/download/build-1.2.3.tgz",
+      },
       "node_modules/release": {
         version: "1.2.3",
         resolved:
@@ -79,6 +84,7 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
 
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
+decoder@2.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}
 decoder@3.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}
 /codec@2.0.0(peer@3): {}
 /codec/2.0.0_peer@4: {}

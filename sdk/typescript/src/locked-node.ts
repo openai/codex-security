@@ -3,20 +3,15 @@ import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
-// npm registries serve /name/-/file.tgz. cnpm registries, such as npmmirror,
-// also serve /name/download/name-version.tgz.
-const registryPaths = [
-  /^https?:\/\/[^/?#]+\/[^?#]+\/-\//u,
-  /^https?:\/\/[^/?#]+\/((?:@[^/?#]+\/)?[^/?#]+)\/download\/\1-[^/?#]+\.tgz(?:$|[?#])/u,
-];
-
-// Both managers can omit registry URLs. A file, Git checkout or arbitrary
-// tarball can declare the same name and version as a published package.
-function registryTarball(url: unknown) {
-  return (
-    url === undefined ||
-    (typeof url === "string" && registryPaths.some((path) => path.test(url)))
-  );
+// cnpm's download URL must name this release. An unrelated tarball
+// can declare the same package name and version in its manifest.
+function registryTarball(url: unknown, pin: PackagePin | undefined) {
+  if (url === undefined) return true;
+  if (typeof url !== "string") return false;
+  if (/^https?:\/\/[^/?#]+\/[^?#]+\/-\//u.test(url)) return true;
+  if (!pin) return false;
+  const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
+  return path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`;
 }
 
 export function npmPackages(text: string) {
@@ -33,18 +28,17 @@ export function npmPackages(text: string) {
       const name = legacy
         ? path
         : /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)$/u.exec(path)?.[1];
-      if (name && registryTarball(pkg["resolved"])) {
+      if (name) {
         const version = pkg["version"];
         const alias =
           typeof version === "string"
             ? /^npm:(.+)@([^@]+)$/u.exec(version)
             : null;
-        pins.push(
-          ...packageRelease("npm", {
-            name: alias?.[1] ?? pkg["name"] ?? name,
-            version: alias?.[2] ?? version,
-          }),
-        );
+        const [pin] = packageRelease("npm", {
+          name: alias?.[1] ?? pkg["name"] ?? name,
+          version: alias?.[2] ?? version,
+        });
+        if (pin && registryTarball(pkg["resolved"], pin)) pins.push(pin);
       }
       if (legacy && pkg["dependencies"]) read(pkg["dependencies"]);
     }
@@ -113,25 +107,23 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let skipped = 0;
   for (const [id, entry] of entries) {
     const pairs = groups?.get(id);
-    if (pairs && pairs.length > 1) {
-      repeated++;
-      const records = pairs.map(({ value }) =>
-        value?.toJS(document, noAliases),
-      );
-      if (!sameRegistrySource(records)) {
-        skipped++;
-        continue;
-      }
-    } else {
-      if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
-      if (!registryResolution(asRecord(entry["resolution"]))) continue;
-    }
+    let pin: PackagePin | undefined;
     // pnpm 5 used /name/version; newer releases use name@version.
     const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(id);
     if (match)
-      pins.push(
-        ...packageRelease("npm", { name: match[1], version: match[2] }),
-      );
+      [pin] = packageRelease("npm", { name: match[1], version: match[2] });
+    if (!pairs || pairs.length === 1) {
+      if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
+      if (!registryResolution(asRecord(entry["resolution"]), pin)) continue;
+    } else {
+      repeated++;
+      const records = pairs.map((p) => p.value?.toJS(document, noAliases));
+      if (!sameRegistrySource(records, pin)) {
+        skipped++;
+        continue;
+      }
+    }
+    if (pin) pins.push(pin);
   }
   if (repeated)
     warn?.(
@@ -140,12 +132,15 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   return pins;
 }
 
-function registryResolution(source: Record<string, unknown> | undefined) {
+function registryResolution(
+  source: Record<string, unknown> | undefined,
+  pin: PackagePin | undefined,
+) {
   return (
     !source?.["type"] &&
     !source?.["directory"] &&
     !source?.["repo"] &&
-    registryTarball(source?.["tarball"])
+    registryTarball(source?.["tarball"], pin)
   );
 }
 
@@ -163,13 +158,13 @@ function normalizedSourceValue(key: string, value: string) {
 
 // Peer and development flags do not identify a release. pnpm can omit the
 // tarball URL, but two explicit values for the same field must agree.
-function sameRegistrySource(records: unknown[]) {
+function sameRegistrySource(records: unknown[], pin: PackagePin | undefined) {
   const known = new Map<string, string>();
   for (const record of records) {
     if (!isRecord(record)) return false;
     const source = record["resolution"];
     if (source === undefined) continue;
-    if (!isRecord(source) || !registryResolution(source)) return false;
+    if (!isRecord(source) || !registryResolution(source, pin)) return false;
     for (const key of ["integrity", "tarball", "registry"]) {
       const value = source[key];
       if (value === undefined) continue;
