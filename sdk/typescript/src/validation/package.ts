@@ -32,17 +32,25 @@ export interface DependencyPackage {
   name: string;
 }
 
-export const pythonNameSeparator = /[-_.]+/gu;
+// Registries that treat several spellings of a name as one package. An advisory
+// can use a spelling other than the published one.
+const nameSeparators = new Map([
+  // PEP 503 normalizes distribution names, not import paths or evidence.
+  ["PyPI", /[-_.]+/gu],
+  ["crates.io", /[-_]/gu],
+]);
 
-// PEP 503 normalizes distribution names, not import paths or evidence.
-export function pythonName(name: string) {
-  return name.replace(pythonNameSeparator, "-").toLowerCase();
+export function nameSeparator(ecosystem: string | undefined) {
+  return nameSeparators.get(ecosystem ?? "");
 }
 
-// crates.io reserves every spelling that differs only in case or in - and _.
-// Advisories can name a crate by a spelling other than the published one.
-export function crateName(name: string) {
-  return name.replaceAll("_", "-").toLowerCase();
+export function canonicalName(name: string, ecosystem: string | undefined) {
+  const separator = nameSeparator(ecosystem);
+  return separator ? name.replace(separator, "-").toLowerCase() : name;
+}
+
+export function pythonName(name: string) {
+  return canonicalName(name, "PyPI");
 }
 
 type PackageName = { name: string; ecosystem?: string };
@@ -57,27 +65,30 @@ export function matchesPackage(
     expected.ecosystem !== observed.ecosystem
   )
     return false;
-  if ((expected.ecosystem ?? observed.ecosystem) === "PyPI")
-    return pythonName(expected.name) === pythonName(observed.name);
-  // A name without an ecosystem keeps its exact spelling.
-  if (expected.ecosystem === "crates.io" && observed.ecosystem === "crates.io")
-    return crateName(expected.name) === crateName(observed.name);
-  return expected.name === observed.name;
+  const ecosystem = expected.ecosystem ?? observed.ecosystem;
+  return (
+    canonicalName(expected.name, ecosystem) ===
+    canonicalName(observed.name, ecosystem)
+  );
 }
 
-// A frame without an ecosystem can match a PyPI spelling and an exact name
-// in another ecosystem. Group those candidates together to detect ambiguity.
+// A frame without an ecosystem can match another spelling on PyPI or crates.io
+// and an exact name in another ecosystem. Group those candidates together to
+// detect ambiguity.
 export function unqualifiedPackageKey(
   packages: Iterable<{ ecosystem: string; name: string | null } | undefined>,
 ) {
-  const pythonKeys = new Set<string>();
+  const known = new Set<string>();
   for (const pkg of packages) {
-    if (pkg?.ecosystem === "PyPI" && pkg.name)
-      pythonKeys.add(pythonName(pkg.name));
+    if (pkg?.name)
+      known.add(pkg.ecosystem + ":" + canonicalName(pkg.name, pkg.ecosystem));
   }
   return (name: string) => {
-    const key = pythonName(name);
-    return pythonKeys.has(key) ? key : name;
+    for (const ecosystem of nameSeparators.keys()) {
+      const key = canonicalName(name, ecosystem);
+      if (known.has(ecosystem + ":" + key)) return key;
+    }
+    return name;
   };
 }
 

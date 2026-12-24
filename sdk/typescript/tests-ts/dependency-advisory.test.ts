@@ -274,7 +274,7 @@ test("crates.io packages match across case, hyphens and underscores", () => {
     expect(
       matchesPackage({ ...crate, ecosystem }, { ...alias, ecosystem }),
     ).toBe(false);
-  expect(matchesPackage(crate, { name: alias.name })).toBe(false);
+  expect(matchesPackage(crate, { name: alias.name })).toBe(true);
 
   const events = [{ introduced: "0" }, { fixed: "0.12.1" }];
   const advisories = [crate, alias].map((pkg, i) => ({
@@ -289,8 +289,8 @@ test("crates.io packages match across case, hyphens and underscores", () => {
   expect(issueScopes(advisories, "a".repeat(40))).toHaveLength(1);
 });
 
-test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem", () => {
-  const sinks = (otherEcosystem: string) =>
+test("inferred sinks cannot attribute aliases shared with another ecosystem", () => {
+  const sinks = (ecosystem: string, otherEcosystem: string) =>
     effectiveSinks({
       format: "codex-security.sinks/v2",
       cve,
@@ -303,17 +303,19 @@ test("inferred sinks cannot attribute PyPI aliases shared with another ecosystem
           ],
           vulnerabilities: [
             {
-              package: { ecosystem: "PyPI", name: "sample-codec" },
+              package: { ecosystem, name: "sample-codec" },
               vulnerable_functions: ["decode"],
             },
           ],
         },
       ],
     });
-  expect(sinks("npm")).toEqual([]);
-  expect(sinks("PyPI")).toMatchObject([
-    { definition: { package: "Sample_Codec", function: "decode" } },
-  ]);
+  for (const ecosystem of ["PyPI", "crates.io"]) {
+    expect(sinks(ecosystem, "npm")).toEqual([]);
+    expect(sinks(ecosystem, ecosystem)).toMatchObject([
+      { definition: { package: "Sample_Codec", function: "decode" } },
+    ]);
+  }
 });
 
 test("package lookup keeps distinct advisories and unifies aliases across pages", async () => {

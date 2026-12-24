@@ -1476,7 +1476,8 @@ test("deployment and caller access must cover this workload and selected build",
     { version: "2.0.0" },
   );
   const alias = { ...f.scope, component: "Fixture_Parser" };
-  await verify(running, { scope: { ...alias, ecosystem: "PyPI" } });
+  for (const ecosystem of ["PyPI", "crates.io"])
+    await verify(running, { scope: { ...alias, ecosystem } });
   await expect(verify(running, { scope: alias })).rejects.toThrow("version");
   for (const version of ["2.0.0", "3.0.0"])
     await expect(verify(deployed, { version })).rejects.toThrow("version");
