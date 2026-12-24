@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { isConfigTable } from "../config.js";
+import { asRecord, isRecord } from "../record.js";
 import { workflowDigest } from "../finding-workflow.js";
 import { HostedRemediationInputSchema } from "../hosted-remediation.js";
 import { readRegularInputFile } from "../prompt-files.js";
@@ -21,25 +23,16 @@ import {
 } from "../targets.js";
 import { VERSION } from "../version.js";
 import type { Backend, RunState } from "./contracts.js";
-import { PendingPatchTurn, runController } from "./controller.js";
+import { PendingPatchTurn, readState, runController } from "./controller.js";
 import {
   standaloneRemediationText,
   STANDALONE_REMEDIATION_EVIDENCE,
 } from "./finding.js";
 import { patchHost } from "./patch.js";
-import { flow } from "./prompts.js";
-import {
-  stepWorkspaces,
-  type SavedCheckout,
-  type StepSource,
-} from "./step-workspace.js";
-import type { PatchRole } from "./turn.js";
+import { flow, reviewerRole } from "./prompts.js";
+import { stepWorkspaces, type StepSource } from "./step-workspace.js";
 import { createBackend } from "./workers.js";
-import {
-  localGit,
-  snapshotSubmodules,
-  type JudgeWorkspace,
-} from "./workspace.js";
+import { localGit, snapshotSubmodules } from "./workspace.js";
 
 const inputSchema = HostedRemediationInputSchema.omit({
   verificationMode: true,
@@ -55,26 +48,51 @@ const submission = z.strictObject({
   finalResponse: z.string().min(1),
 });
 
-interface Request extends PatchRole {
-  requestId: string;
-  workspace: string;
-  directory: string;
-  sandbox: "workspace-write" | "read-only";
-}
-interface Run {
-  controller?: RunState;
-  input: z.infer<typeof inputSchema>;
-  fingerprint: string;
-  pending: Record<string, { request: Request; correction?: object }>;
-  slots: Record<number, SavedCheckout>;
-  entries: Record<string, JudgeWorkspace>;
-  trees: Record<string, string>;
-  executions: {
-    requestId: string;
-    role: PatchRole["role"];
-    sessionId?: string;
-  }[];
-}
+const role = z.union([z.enum(["solver", "judge"]), reviewerRole]);
+const savedRun = z.object({
+  controller: z.unknown().transform(readState).optional(),
+  input: inputSchema,
+  fingerprint: z.string(),
+  pending: z.record(
+    z.string(),
+    z.object({
+      request: z.object({
+        role,
+        prompt: z.string(),
+        outputSchema: z.custom(isConfigTable),
+        requestId: z.string(),
+        workspace: z.string(),
+        directory: z.string(),
+        sandbox: z.enum(["workspace-write", "read-only"]),
+      }),
+      correction: z.custom<object>(isRecord).optional(),
+    }),
+  ),
+  slots: z.record(
+    z.string(),
+    z.object({
+      location: z.string(),
+      dev: z.string(),
+      ino: z.string(),
+      tree: z.string(),
+      patchDigest: z.string().optional(),
+    }),
+  ),
+  entries: z.record(
+    z.string(),
+    z.object({
+      path: z.string(),
+      patch_path: z.string(),
+      tree: z.string(),
+      inspection_command: z.string(),
+    }),
+  ),
+  trees: z.record(z.string(), z.string()),
+  executions: z.array(
+    z.object({ requestId: z.string(), role, sessionId: z.string().optional() }),
+  ),
+});
+type Run = z.infer<typeof savedRun>;
 
 export type PatchStep =
   | { action: "init"; input: string }
@@ -82,7 +100,7 @@ export type PatchStep =
   | { action: "finalize" }
   | { action: "submit"; result: string };
 
-async function json(path: string) {
+async function json(path: string): Promise<unknown> {
   return JSON.parse(await readRegularInputFile(path, null));
 }
 
@@ -253,7 +271,7 @@ export async function runPatchStep(
   const input = inputSchema.parse(
     fresh
       ? await json(step.input)
-      : (await json(join(state, "run.json"))).input,
+      : asRecord(await json(join(state, "run.json")))?.["input"],
   );
   const repository = await normalizeRepository(input.repository, signal);
   if (
@@ -315,7 +333,7 @@ export async function runPatchStep(
     }
 
     // A submission may have committed between reading the input and locking.
-    const run: Run = await json(path);
+    const run = savedRun.parse(await json(path));
     if (run.fingerprint !== fingerprint)
       throw new Error("The saved patch inputs or runtime changed.");
     run.input = input;

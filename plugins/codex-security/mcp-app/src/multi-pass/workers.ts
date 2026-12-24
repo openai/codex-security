@@ -33,7 +33,7 @@ export function parseJudgment(message: string, hasReports = false) {
     if (token === "{") objects.push(new Set());
     else if (token === "}") objects.pop();
     else if (token.endsWith(":")) {
-      const key = JSON.parse(token.slice(0, -1));
+      const key = JSON.parse(token.slice(0, -1)) as string;
       const fields = objects.at(-1)!;
       if (fields.has(key))
         throw new CodexSecurityError("Duplicate key in patch rating response.");
@@ -117,14 +117,17 @@ export function createBackend(
             );
             // A missing or blank description from an older worker must not
             // reuse a stale file or a prior turn's description on correction.
-            const reply = JSON.parse(message);
+            const reply: unknown = JSON.parse(message);
+            const fields =
+              typeof reply === "object" && reply !== null ? reply : {};
+            const description =
+              "pr_desc_md" in fields ? fields.pr_desc_md : null;
             const { outcome, pr_desc_md, ...report } = schema.parse({
-              ...reply,
+              ...fields,
               pr_desc_md:
-                typeof reply?.pr_desc_md === "string" &&
-                reply.pr_desc_md.trim() === ""
+                typeof description === "string" && description.trim() === ""
                   ? null
-                  : (reply?.pr_desc_md ?? null),
+                  : description,
             });
             let problem = "The captured diff against base_commit is empty.";
             try {
