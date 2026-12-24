@@ -129,7 +129,14 @@ test("resume parallel roles out of order, verify all trees and export without ap
       return [id, git(candidate.repository_root, "write-tree")];
     }),
   );
-  const file = context.candidates[ids[1]!].patch_path;
+  const { repository_root: second, patch_path: file } =
+    context.candidates[ids[1]!];
+  await rename(second, second + "-saved");
+  await mkdir(second);
+  await expect(cli("next")).rejects.toThrow(/Invalid patch workspace/);
+  await rm(second, { recursive: true });
+  await rename(second + "-saved", second);
+  expect((await cli("next")).requests).toEqual([request]);
   const original = await readFile(file);
   await writeFile(file, "tamper");
   await expect(submit(request, decision)).rejects.toThrow(/patch file changed/);

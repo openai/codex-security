@@ -100,15 +100,31 @@ async function json(path: string) {
   return JSON.parse(await readRegularInputFile(path, null));
 }
 
+async function directory(path: string) {
+  const stat = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+  if (!stat?.isDirectory()) throw new Error("Invalid patch workspace.");
+  return stat;
+}
+
+async function validateCheckout(
+  workspace: string,
+  location: string,
+  saved: SavedCheckout | undefined,
+) {
+  await directory(workspace);
+  const { dev, ino } = await directory(join(workspace, "repo"));
+  if (
+    saved?.location !== location ||
+    saved.dev !== String(dev) ||
+    saved.ino !== String(ino)
+  )
+    throw new Error("Invalid patch workspace.");
+}
+
 // A resumed "next" returns pending requests without re-entering checkout().
 async function validatePending(run: Run, root: string) {
   const pending = Object.entries(run.pending);
   if (!pending.length) return;
-  async function directory(path: string) {
-    const stat = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
-    if (!stat?.isDirectory()) throw new Error("Invalid patch workspace.");
-    return stat;
-  }
   await directory(root);
   const ids = new Set<string>();
   for (const [key, { request }] of pending) {
@@ -132,18 +148,8 @@ async function validatePending(run: Run, root: string) {
       request.directory !== (judge ? workspace : repo)
     )
       throw new Error("Invalid patch workspace.");
-    await directory(workspace);
-    const { dev, ino } = await directory(repo);
-    const slots = judge ? Object.values(run.slots) : [run.slots[slot]];
-    if (
-      !slots.some(
-        (saved) =>
-          saved?.location === location &&
-          saved.dev === String(dev) &&
-          saved.ino === String(ino),
-      )
-    )
-      throw new Error("Invalid patch workspace.");
+    if (judge) await directory(workspace);
+    else await validateCheckout(workspace, location, run.slots[slot]);
   }
 }
 
@@ -252,8 +258,23 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
     async review(role, candidate, signal, slot) {
       return task(role + "-" + slot).review(role, candidate, signal, slot);
     },
-    async rank(...args) {
-      const judgment = await task("judge").rank(...args);
+    async rank(attempts, ...args) {
+      // Replay supplies the exact slots for this judgment, even when
+      // reassessing an earlier round. Unused cached slots may be gone.
+      if (run.pending["judge"]) {
+        const judge = work.judgeDirectory;
+        const [first] = Object.keys(run.entries);
+        for (const { slot, candidate } of attempts) {
+          const id = candidate.patch_id;
+          const primary = id === first;
+          const location = primary ? "judge" : "patch-" + id;
+          const workspace = primary ? judge : join(judge, location);
+          if (run.entries[id]?.path !== join(workspace, "repo"))
+            throw new Error("Invalid patch workspace.");
+          await validateCheckout(workspace, location, run.slots[slot]);
+        }
+      }
+      const judgment = await task("judge").rank(attempts, ...args);
       for (const [id, entry] of Object.entries(run.entries))
         run.trees[id] = entry.tree;
       run.entries = {};
