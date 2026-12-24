@@ -164,11 +164,9 @@ async function executeWorkbench(
       signal,
     },
   );
-  // Spawn can fail before stdin exists. Always observe the execution promise.
-  execution.child.stdin?.on("error", () => {
-    // The workbench may exit before consuming stdin; surface its process error.
-  });
-  execution.child.stdin?.end(input);
+  // A failed launch may leave no pipe. If it closes early, surface the
+  // process error from the execution promise.
+  execution.child.stdin?.on("error", () => {}).end(input);
   const { stdout } = await execution.catch((error: unknown) => {
     if (
       error instanceof Error &&
