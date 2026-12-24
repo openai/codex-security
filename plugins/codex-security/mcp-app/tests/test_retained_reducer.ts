@@ -247,6 +247,60 @@ for (const archived of [false, true]) {
   });
 }
 
+test("stopping keeps reports that the reducer separated at one location", async (t) => {
+  const { root, context } = await fixture(t, "deep");
+  const discovery = join(
+    root,
+    "artifacts/deep_discovery/workers/discovery-1/output",
+  );
+  const reduction = join(root, "artifacts/deep_discovery/dedup-1/output");
+  const reports = ["name", "sort"].map((parameter) =>
+    finding("SQL injection in search handler", {
+      identity: { anchor: `search-${parameter}` },
+      summary: "User input reaches the query.",
+      rootCause: { summary: `The ${parameter} parameter is concatenated.` },
+    }),
+  );
+  await writePrivateFile(
+    join(discovery, "result.json"),
+    JSON.stringify({
+      scanId: context.scanId,
+      complete: true,
+      findings: reports,
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    }),
+  );
+  const reduced = reports.map((row, index) => {
+    const id = `one:${index}`;
+    const sourceFindings = [{ id, finding: row }];
+    const provenance = {
+      ...row.provenance,
+      sourceFindingIds: [id],
+      sourceFindings,
+    };
+    return { ...row, provenance };
+  });
+  await writePrivateFile(
+    join(reduction, "result.json"),
+    JSON.stringify({ scanId: context.scanId, findings: reduced }),
+  );
+  const merge = mergeFor(root, context.scanId, [
+    savedWorker(discovery, "one", "succeeded"),
+    { ...savedWorker(reduction, "two", "succeeded"), kind: "dedup" },
+  ]);
+  const live = await merge();
+  const { scan } = live[0];
+  const replay = await merge({
+    frozenSourceDigests: scan.preservedSources,
+    checkpointHeads: scan.preservedCheckpointHeads,
+  });
+  for (const [, { findings }] of [live, replay])
+    assert.deepEqual(
+      findings.map((row: { identity: unknown }) => row.identity),
+      reports.map((row) => row.identity),
+    );
+});
+
 test("a legacy reducer may strengthen an identified report without duplicating it", async (t) => {
   const { normal, recovered, recover } = await recoveryPair(t, "deep");
   const discovery = join(

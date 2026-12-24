@@ -925,8 +925,11 @@ export async function captureSavedResults(
         throw new Error("Invalid saved reduction.");
       // Only models salvaged from a discovery attempt have a recovered origin.
       if (canSelectModel) selectModel(result.threatModel, source);
+      // The reduction already separated its own reports. Compare them only
+      // with the parent draft, never with each other.
+      const drafted = parent.slice();
       for (const row of inScope(result.findings.filter(isRecord)))
-        if (!parent.some((current) => sameObservation(current, row))) {
+        if (!drafted.some((current) => sameObservation(current, row))) {
           restorePublicationIdentity(row);
           reduced.add(row);
           parent.push(row);
