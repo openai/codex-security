@@ -127,7 +127,7 @@ test.each([
 
 test("prices fractional-nanodollar Bedrock rates exactly across token mixes", () => {
   const count = fc.integer({ min: 0, max: 1_000_000_000 });
-  fc.assert(
+  return fc.assert(
     fc.property(
       count,
       count,
@@ -155,7 +155,7 @@ test("prices fractional-nanodollar Bedrock rates exactly across token mixes", ()
         ).toBe(Number(halfNanodollars) / 2_000_000_000);
       },
     ),
-    propertyOptions,
+    propertyOptions(),
   );
 });
 

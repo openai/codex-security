@@ -21,8 +21,8 @@ describe("canonical scan contract", () => {
     const manifest = await readJson<ScanManifest>(manifestPath);
     await mkdir(dirname(artifactPath), { recursive: true });
 
-    await fc.assert(
-      fc.asyncProperty(
+    return fc.assert(
+      fc.property(
         fc.uint8Array({ minLength: 1, maxLength: 256 }),
         fc.nat(),
         fc.integer({ min: 1, max: 255 }),
@@ -51,10 +51,7 @@ describe("canonical scan contract", () => {
           ).rejects.toBeInstanceOf(ContractValidationError);
         },
       ),
-      {
-        ...propertyOptions,
-        numRuns: Number(process.env["CODEX_SECURITY_PROPERTY_RUNS"] ?? "20"),
-      },
+      propertyOptions(20),
     );
   });
 });
