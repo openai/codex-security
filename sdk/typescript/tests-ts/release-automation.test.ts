@@ -1478,18 +1478,6 @@ ${script}`,
     },
   );
 
-  test("revalidates the protected tag immediately before publishing", () => {
-    const { jobs } = protectedReleaseWorkflow;
-    const publisher = jobs["publish"]!.steps!;
-    const publishIndex = publisher.findIndex(
-      (step) => step.name === "Publish to npm using trusted publishing",
-    );
-    expect(publisher[publishIndex - 1]).toMatchObject({
-      name: "Revalidate protected release tag",
-      uses: "$/.github/actions/revalidate-release-tag",
-    });
-  });
-
   test.each([
     ["refs/heads/npm-v0.1.0", "[]", "real Git tag"],
     [
@@ -1596,6 +1584,7 @@ ${script}`,
       const guard = steps[steps.indexOf(download) - 1]!;
       expect(guard.name).toBe(check);
       expect(guard.if).toBe(download.if);
+      expect(guard["continue-on-error"]).toBeFalsy();
       expect(download.with).toMatchObject({
         "artifact-ids": "${{ needs.verify.outputs." + key + " }}",
         "digest-mismatch": "error",
@@ -1644,35 +1633,40 @@ ${script}`,
     );
   });
 
-  test("checks the Daybreak artifact and signing run before publishing Codex Security", () => {
+  test("revalidates the protected tag before each npm publish and verifies Daybreak first when paired", () => {
     const steps = protectedReleaseWorkflow.jobs["publish"]!.steps!;
     const download = namedStep(steps, "Download verified Daybreak package");
     const history = namedStep(steps, "Check Daybreak publication history");
-    const publish = namedStep(
-      steps,
-      "Publish Daybreak using trusted publishing",
+    const publishers = steps.filter((step) =>
+      step.run?.startsWith("npm publish "),
     );
-    const revalidate = steps[steps.indexOf(publish) - 1]!;
+    expect(publishers).toHaveLength(2);
+    const publish = publishers[0]!;
+    const legacy = publishers[1]!;
+    expect(legacy.if).toBeUndefined();
+    expect(legacy.run).toContain("npm publish ./dist/*.tgz --provenance");
+    for (const publisher of publishers) {
+      const guard = steps[steps.indexOf(publisher) - 1]!;
+      expect(guard.uses).toBe("$/.github/actions/revalidate-release-tag");
+      expect(guard.if).toBe(publisher.if);
+      expect(guard["continue-on-error"]).toBeFalsy();
+      expect(publisher["continue-on-error"]).toBeFalsy();
+    }
     const verify = namedStep(
       steps,
       "Verify Daybreak publication and provenance",
     );
-    const legacy = namedStep(steps, "Publish to npm using trusted publishing");
-    expect(download.with).toMatchObject({
-      "artifact-ids": "${{ needs.verify.outputs.daybreak-artifact-id }}",
-      "digest-mismatch": "error",
-      path: "dist/daybreak",
-    });
-    expect(revalidate.uses).toBe("$/.github/actions/revalidate-release-tag");
+    expect(verify["continue-on-error"]).toBeFalsy();
+    expect(download.with?.["path"]).toBe("dist/daybreak");
     expect(publish.run).toContain(
       'npm publish "./dist/daybreak/openai-daybreak-$RELEASE_VERSION.tgz" --provenance --access public --tag latest',
     );
-    const sequence = [download, history, revalidate, publish, verify, legacy];
+    const sequence = [download, history, publish, verify, legacy];
     expect(steps.filter((step) => sequence.includes(step))).toEqual(sequence);
     for (const [flag, mode, enabled] of [
       ["false", "", []],
       ["true", "recover", [download, history, verify]],
-      ["true", "publish", [download, history, revalidate, publish, verify]],
+      ["true", "publish", [download, history, publish, verify]],
     ] as const) {
       const context = {
         needs: {
