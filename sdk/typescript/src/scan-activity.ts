@@ -382,8 +382,7 @@ function prose(text: string, limit?: number): string {
   let offset = 0;
   let count = 0;
   for (const point of normalized) {
-    if (++count === limit) {
-      if (offset + point.length === normalized.length) break;
+    if (++count === limit && offset + point.length < normalized.length) {
       // Reserve one code point for the ellipsis without splitting a grapheme.
       const end = graphemes.segment(normalized).containing(offset)!.index;
       return normalized.slice(0, end) + "…";
