@@ -306,42 +306,40 @@ test("Standard context omits lead inputs while the app retains the replay recipe
   const app = await tools.call("get_codex_security_scan", { scanId }, null);
   assert.deepEqual(app.recipe, recipe);
 });
-test("changing the context of a started Deep Scan says that it keeps its original context", async (t) => {
-  const { root, repo, connect, workbench } = await artifactFixture(t);
-  const scanDir = path.join(root, "scan");
-  await mkdir(scanDir, { mode: 0o700 });
-  const { scanId } = workbench([
-    "register-cli-scan",
-    "--repository",
-    repo,
-    "--scan-dir",
-    scanDir,
-    "--recipe-json",
-    JSON.stringify({
-      config: {},
-      mode: "deep",
-      repository: repo,
-      target: { kind: "repository", paths: [] },
-    }),
-  ]);
-  const thread = ["--scan-id", scanId, "--thread-id", owner];
-  workbench(["set-scan-thread", ...thread]);
+test("updating the context of a started Deep Scan explains which context it uses", async (t) => {
+  const { repo, connect, workbench } = await artifactFixture(t);
   const tools = await connect();
+  const { claim } = await startAppScan(tools, {
+    mode: "deep",
+    targetPath: repo,
+    scope: ".",
+  });
   const update = (userContext: string) =>
-    tools.reply("update_codex_security_scan_context", { scanId, userContext });
+    tools.reply("update_codex_security_scan_context", {
+      ...claim,
+      userContext,
+    });
   const original = "Review the login flow";
-  const before = await update(original);
-  assert.equal(before.text, "Updated Codex Security scan context.");
-  assert.equal(before.value.instructions, undefined);
-  const begin = ["begin-deep-scan", ...thread, "--scan-root", root];
-  assert.equal(workbench(begin).deepScan.userContext, original);
-  for (const later of ["Review the upload endpoint", "", original]) {
-    const { text, value } = await update(later);
+  assert.equal((await update(original)).value.instructions, undefined);
+  const { scanId, handoffClaimToken } = claim;
+  const thread = ["--scan-id", scanId, "--thread-id", owner];
+  workbench(["begin-deep-scan", ...thread, "--claim-token", handoffClaimToken]);
+  for (const { text, value } of [
+    await update(original),
+    await update("Review uploads"),
+    await tools.reply(
+      "update_codex_security_scan_context_from_app",
+      { scanId, userContext: "" },
+      null,
+    ),
+  ]) {
     assert.equal(value.instructions, text);
-    assert.match(text, /already started and keeps its original context/);
-    assert.match(text, /If .*different context.*new Deep Scan/);
-    assert.equal(workbench(begin).deepScan.userContext, original);
+    assert.match(text, /keeps its original context.*new Deep Scan/);
   }
+  assert.equal(
+    workbench(["get-deep-scan", ...thread]).deepScan.userContext,
+    original,
+  );
 });
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);

@@ -359,6 +359,8 @@ const scanMutationSchema = {
     "Opaque continuation token returned by the native launcher. Pass it on every progress, completion, or failure update after a resume.",
   ),
 };
+const contextTiming =
+  "Standard and diff scans use the new context in the next phase. A started Deep Scan keeps its original context.";
 const scanContextUpdateSchema = {
   ...scanMutationSchema,
   maxTimeMinutes: z
@@ -369,7 +371,7 @@ const scanContextUpdateSchema = {
       "Investigation minutes explicitly requested by the user for a native Standard or diff scan. The first allowance is retained across retries and resumes.",
     ),
   userContext: optionalText.describe(
-    "Complete replacement context for the running scan. Pass an empty string to clear it. Omit it when setting only the investigation allowance.",
+    "Context to save. Pass an empty string to clear it. Omit it when setting only the investigation allowance.",
   ),
 };
 const appScanContextUpdateSchema = {
@@ -1451,11 +1453,11 @@ export function createCodexSecurityServer(): McpServer {
   }) => {
     const updated = await workbench("update-scan-context", input);
     const context = input.threadId ? modelScanContext(updated) : updated;
-    if (asRecord(asRecord(context.scan)?.progress)?.independentReviews) {
+    const progress = asRecord(asRecord(context.scan)?.progress);
+    if (progress?.independentReviews) {
       const instructions =
-        "Saved the context. Tell the user this Deep Scan has already started and keeps its original context. " +
-        "If they want a different context, they need a new Deep Scan. Let them decide whether to cancel this one.";
-      return scanActionResult({ instructions, ...context }, instructions);
+        "Saved. This Deep Scan keeps its original context. Using a different context requires a new Deep Scan.";
+      return scanActionResult({ ...context, instructions }, instructions);
     }
     return scanActionResult(context, "Updated Codex Security scan context.");
   };
@@ -1464,7 +1466,7 @@ export function createCodexSecurityServer(): McpServer {
     "update_codex_security_scan_context",
     scanContextUpdateSchema,
     "Update Codex Security Scan Context",
-    "Update a running scan's context or set its native investigation allowance. Standard and diff scans use the new context in the next phase. A started Deep Scan keeps its original context.",
+    `Save context for a running scan or set its native investigation allowance. ${contextTiming}`,
     async (
       { scanId, userContext, handoffClaimToken, maxTimeMinutes },
       extra,
@@ -1489,7 +1491,7 @@ export function createCodexSecurityServer(): McpServer {
     "update_codex_security_scan_context_from_app",
     appScanContextUpdateSchema,
     "Update Codex Security Scan Context From App",
-    "App-only. Replace the context for the running scan attached to this workspace.",
+    `App-only. Save context for this workspace and its running scan. ${contextTiming}`,
     async ({ scanId, userContext }) => {
       const current = await workbench("get-scan", { scanId });
       const workspace = asRecord(current.workspace);
