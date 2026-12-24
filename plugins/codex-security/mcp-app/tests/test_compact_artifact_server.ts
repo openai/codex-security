@@ -330,14 +330,16 @@ test("changing the context of a started Deep Scan says that it keeps its origina
   const update = (userContext: string) =>
     tools.reply("update_codex_security_scan_context", { scanId, userContext });
   const original = "Review the login flow";
-  const { text } = await update(original);
-  assert.equal(text, "Updated Codex Security scan context.");
+  const before = await update(original);
+  assert.equal(before.text, "Updated Codex Security scan context.");
+  assert.equal(before.value.instructions, undefined);
   const begin = ["begin-deep-scan", ...thread, "--scan-root", root];
   assert.equal(workbench(begin).deepScan.userContext, original);
-  for (const later of ["Review the upload endpoint", ""]) {
-    const { text } = await update(later);
+  for (const later of ["Review the upload endpoint", "", original]) {
+    const { text, value } = await update(later);
+    assert.equal(value.instructions, text);
     assert.match(text, /already started and keeps its original context/);
-    assert.match(text, /needs a new Deep Scan/);
+    assert.match(text, /If .*different context.*new Deep Scan/);
     assert.equal(workbench(begin).deepScan.userContext, original);
   }
 });

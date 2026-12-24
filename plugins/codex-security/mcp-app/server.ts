@@ -1450,21 +1450,21 @@ export function createCodexSecurityServer(): McpServer {
     workspaceId?: string;
   }) => {
     const updated = await workbench("update-scan-context", input);
-    // Every pass of a Deep Scan reads the context saved when the scan started.
-    const progress = asRecord(asRecord(updated.scan)?.progress);
-    return scanActionResult(
-      input.threadId ? modelScanContext(updated) : updated,
-      progress?.independentReviews
-        ? deepScanContextGuidance
-        : "Updated Codex Security scan context.",
-    );
+    const context = input.threadId ? modelScanContext(updated) : updated;
+    if (asRecord(asRecord(context.scan)?.progress)?.independentReviews) {
+      const instructions =
+        "Saved the context. Tell the user this Deep Scan has already started and keeps its original context. " +
+        "If they want a different context, they need a new Deep Scan. Let them decide whether to cancel this one.";
+      return scanActionResult({ instructions, ...context }, instructions);
+    }
+    return scanActionResult(context, "Updated Codex Security scan context.");
   };
 
   modelTools.write(
     "update_codex_security_scan_context",
     scanContextUpdateSchema,
     "Update Codex Security Scan Context",
-    "Update the context for a running scan or set its native investigation allowance. Context replacements apply to the next phase. A Deep Scan that has started keeps its original context.",
+    "Update a running scan's context or set its native investigation allowance. Standard and diff scans use the new context in the next phase. A started Deep Scan keeps its original context.",
     async (
       { scanId, userContext, handoffClaimToken, maxTimeMinutes },
       extra,
@@ -1980,9 +1980,6 @@ const deepScanWaitGuidance =
   "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
   "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
   "Never rejoin after cancellation, refusal or a terminal error.";
-const deepScanContextGuidance =
-  "Saved the new context, but this Deep Scan has already started and keeps its original context. " +
-  "Tell the user. The change needs a new Deep Scan, so let them decide whether to cancel this one.";
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
   "For each, page through its catalog to find advisories relevant to those calls. Each catalog row gives the line of the full advisory in the package's evidence file. " +
