@@ -636,6 +636,16 @@ const releaseOrder = new Map([
   ["RubyGems", compareRubyVersions],
 ]);
 
+// GitHub advisories can shorten or zero-pad a boundary, such as 0.62 or 19.03.9.
+// Like OSV, fill missing parts with zero and drop the padding.
+function semverBoundary(boundary: string) {
+  const parts = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/u.exec(boundary)?.slice(1);
+  return (
+    parts?.map((part = "0") => part.replace(/^0+(?=\d)/u, "")).join(".") ??
+    boundary
+  );
+}
+
 // OSV events may arrive in any order. The latest transition reached by this
 // release decides its status. Limits apply to the entire timeline.
 function inRange(
@@ -643,13 +653,13 @@ function inRange(
   range: Range,
   ecosystem: string,
 ): boolean | undefined {
+  const semver =
+    range.type === "SEMVER" || ["npm", "Go", "crates.io"].includes(ecosystem);
   function compare(left: string, right: string) {
-    if (range.type === "SEMVER") return compareVersions("semver", left, right);
-    if (range.type !== "ECOSYSTEM") return;
+    if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
+    if (semver) return compareVersions("semver", left, right);
     if (ecosystem === "Maven") return compareMavenVersions(left, right);
     if (ecosystem === "PyPI") return comparePythonVersions(left, right);
-    if (["npm", "Go", "crates.io"].includes(ecosystem))
-      return compareVersions("semver", left, right);
     return releaseOrder.get(ecosystem)?.(left, right);
   }
   if (compare(version, version) === undefined) return;
@@ -661,16 +671,17 @@ function inRange(
   let affectedFromBeginning = false;
   let beforeAnyLimit = false;
   for (const event of range.events) {
-    const [name, boundary] = Object.entries(event)[0]!;
+    const [name, value] = Object.entries(event)[0]!;
     kinds.add(name);
-    if (name === "introduced" && boundary === "0") {
+    if (name === "introduced" && value === "0") {
       affectedFromBeginning = true;
       continue;
     }
-    if (name === "limit" && boundary.includes("*")) {
+    if (name === "limit" && value.includes("*")) {
       beforeAnyLimit = true;
       continue;
     }
+    const boundary = semver ? semverBoundary(value) : value;
     const order = compare(version, boundary);
     if (order === undefined) return;
     if (name === "limit") {
