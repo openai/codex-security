@@ -39,29 +39,37 @@ function status(value) {
       action_required: "Needs attention",
       skipped: "Skipped",
       neutral: "Neutral",
+      stale: "Stale",
       waiting: "Waiting for approval",
       queued: "Queued",
       pending: "Queued",
       requested: "Queued",
       in_progress: "Running",
+      completed: "Not recorded",
     }[current] ?? current
   );
 }
 
-function jobStatus(jobs, run) {
-  const failed = jobs.find((job) =>
-    ["failure", "cancelled", "timed_out", "action_required"].includes(
-      job.conclusion,
-    ),
+function blockingJob(jobs) {
+  return (
+    jobs.find((job) =>
+      ["failure", "cancelled", "timed_out", "action_required"].includes(
+        job.conclusion,
+      ),
+    ) ??
+    jobs.find((job) => job.status !== "completed") ??
+    jobs.find((job) => !["skipped", "success"].includes(job.conclusion))
   );
-  if (failed) return status(failed);
-  if (jobs.length === 0)
+}
+
+function jobStatus(jobs, run) {
+  if (!jobs.length)
     return run?.status === "completed" ? "Not reached" : "Not started";
-  const unfinished = jobs.find((job) => job.status !== "completed");
-  if (unfinished) return status(unfinished);
-  return jobs.every((job) => job.conclusion === "skipped")
-    ? "Skipped"
-    : "Passed";
+  const blocker = blockingJob(jobs);
+  if (blocker) return status(blocker);
+  return jobs.some((job) => job.conclusion === "success")
+    ? "Passed"
+    : "Skipped";
 }
 
 function actionStatus(jobs, run) {
@@ -70,11 +78,7 @@ function actionStatus(jobs, run) {
       job.name === "verify matching Action" ||
       job.name === "independently rebuild matching Action",
   );
-  const blocker =
-    prerequisites.find(
-      (job) =>
-        job.conclusion && !["success", "skipped"].includes(job.conclusion),
-    ) ?? prerequisites.find((job) => job.status !== "completed");
+  const blocker = blockingJob(prerequisites);
   if (blocker) return status(blocker);
   const publisher = jobs.find((job) => job.name === "publish matching Action");
   if (publisher) return status(publisher);

@@ -770,10 +770,7 @@ export function appendFinding(
 /** Validate each scanner projection only after resolving ambiguous source identities. */
 export function normalizeScannerFindings<T>(
   records: T[],
-  project: (
-    record: T,
-    id: string,
-  ) => Pick<ExternalFinding["evidence"], "title" | "severity">,
+  project: (record: T, id: string) => ExternalFinding["evidence"],
   identify: (record: T) => string,
   target: ExternalImportTarget,
   options?: Pick<ExternalFindings, "report">,

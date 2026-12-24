@@ -2,32 +2,47 @@ import {
   chmod,
   mkdir,
   readFile,
+  realpath,
+  symlink,
   rm,
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "bun:test";
 import { exportEnvironment } from "../src/artifact-export.js";
+import { ConfigurationError } from "../src/errors.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import { windowsPathKey } from "../src/scan-activity.js";
+import {
+  codexExecutableReadPaths,
+  resolveCodexCommand,
+  sameFile,
+} from "../src/runtime.js";
 import {
   main,
+  nativeSkillRunner,
   runCodexSkillCommand,
   runRepositoryCommand,
 } from "../src/cli.js";
 import {
   dependencies,
   completePatch,
+  capture,
   savedScan,
   resultWithFindings,
 } from "./cli-fixtures.js";
-import { git as gitIn } from "./git-fixture.js";
+import { git as gitIn, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
+import { proxyInvocation } from "./support/native-skill.js";
 import { PatchScript } from "./support/multi-pass.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+const proxy = fileURLToPath(
+  new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
+);
 type FixtureOptions = NonNullable<Parameters<typeof dependencies>[0]>;
 
 async function repositoryFixture(
@@ -112,31 +127,89 @@ async function repositoryFixture(
   return { ...temp, directory, git, path, write, patch, expectChanges };
 }
 
-async function sandboxPatch(flags: string[], response?: unknown) {
-  await using fixture = await repositoryFixture();
-  const log = fixture.path("../requests.jsonl");
-  const proxy = fileURLToPath(
-    new URL("./fixtures/skill-provider-auth.mjs", import.meta.url),
+function patchBatch(directory: string, count = 2) {
+  const result = resultWithFindings(
+    Array.from({ length: count }, () => "high"),
   );
-  const outcome = await fixture.patch(["issue", ...flags], {
-    onCodex: (args, output, environment) =>
-      runCodexSkillCommand(
+  for (const finding of result.findings.findings)
+    finding.locations[0]!.path = "app.ts";
+  return { result, onWorkbench: () => savedScan(result, "scan-1", directory) };
+}
+
+const userOrigin = { name: { type: "user" }, version: "fixture" };
+const projectOrigin = { name: { type: "project" }, version: "fixture" };
+
+function workspaceGrants(roots: string[]) {
+  return {
+    config: { sandbox_workspace_write: { writable_roots: roots } },
+    origins: Object.fromEntries(
+      roots.map((_, i) => [
+        `sandbox_workspace_write.writable_roots.${i}`,
+        userOrigin,
+      ]),
+    ),
+  };
+}
+
+async function sandboxPatch(
+  flags: string[],
+  response?: unknown,
+  policy?: Record<string, unknown> & { writableRoots?: string[] },
+  configuration: Record<string, unknown> | undefined = policy?.writableRoots &&
+    workspaceGrants(policy.writableRoots),
+  inherited?: NodeJS.ProcessEnv,
+) {
+  await using fixture = await repositoryFixture();
+  const outcome = await runSandboxPatch(fixture, flags, () => ({
+    ...inherited,
+    SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
+    SYNTHETIC_PATCH_POLICY: JSON.stringify(policy),
+    SYNTHETIC_CONFIG_RESPONSE: JSON.stringify(configuration),
+  }));
+  const { events } = await readOperationTelemetry(fixture.path("../state"));
+  expect(events.map((event) => event.mode)).toEqual(["standard", "standard"]);
+  return outcome;
+}
+
+async function runSandboxPatch(
+  fixture: Awaited<ReturnType<typeof repositoryFixture>>,
+  flags: string[],
+  settings: (index: number) => NodeJS.ProcessEnv,
+) {
+  const log = fixture.path("../requests.jsonl");
+  const batch = flags.includes("--scan");
+  const invocation = proxyInvocation();
+  let index = 0;
+  const outcome = await fixture.patch(batch ? flags : ["issue", ...flags], {
+    ...(batch ? patchBatch(fixture.directory) : {}),
+    onCodex: (args, output, environment) => {
+      const file = index ? "second.ts" : "app.ts";
+      const reply = capture();
+      if (batch)
+        completePatch({ ...output!, stdout: reply.stream }, { files: [file] });
+      return runCodexSkillCommand(
         [proxy, ...args],
         output,
         { command: process.execPath },
         {
           ...environment,
           SYNTHETIC_PROVIDER_LOG: log,
-          SYNTHETIC_PATCH_FILE: fixture.path("app.ts"),
-          SYNTHETIC_PREFLIGHT_RESPONSE: JSON.stringify(response),
+          SYNTHETIC_PATCH_FILE: fixture.path(file),
+          SYNTHETIC_PATCH_RESULT: batch ? reply.text() : undefined,
+          ...settings(index++),
         },
-      ),
+        undefined,
+        invocation,
+      );
+    },
   });
   const requests = await readJsonLines(log);
-  const { events } = await readOperationTelemetry(fixture.path("../state"));
-  expect(events.map((event) => event.mode)).toEqual(["standard", "standard"]);
   return {
     ...outcome,
+    requests,
+    directory: fixture.directory,
+    threads: requests.filter((request) => request.method === "thread/start")
+      .length,
     source: await readFile(fixture.path("app.ts"), "utf8"),
     request: (method: string) =>
       requests.find((request) => request.method === method)?.params,
@@ -183,6 +256,687 @@ describe("patch outcomes", () => {
     expect(result.stderr).toContain(
       "WARNING: --external-sandbox disables Codex sandbox enforcement",
     );
+  });
+
+  test("rejects an enclosing checkout's launcher before reading npm metadata", async () => {
+    await using fixture = await repositoryFixture();
+    const component = fixture.path("component");
+    await mkdir(component);
+    const binary = fixture.path("node_modules");
+    await mkdir(binary);
+    const launcher = join(binary, "codex.exe");
+    await writeFile(launcher, "synthetic native executable", { mode: 0o700 });
+    await fixture.write(
+      "package.json",
+      JSON.stringify({
+        name: "@openai/codex",
+        bin: { codex: "node_modules/codex.exe" },
+      }),
+    );
+    const alias = fixture.path("../outside");
+    await symlink(binary, alias, "junction");
+    const runner = nativeSkillRunner();
+    const outcome = await fixture.patch(["issue"], {
+      currentDirectory: component,
+      onCodex: (args, output, env) =>
+        runner(args, output, {
+          ...env,
+          CODEX_CLI_PATH: join(alias, "codex.exe"),
+        }),
+    });
+    expect(outcome.status).toBe(2);
+    expect(outcome.result.error.message).toContain("outside the checkout");
+  });
+
+  test
+    .skipIf(process.platform === "win32")
+    .each(["direct", "file", "directory"])(
+    "stops a batch before a %s launcher can load worker-writable inputs",
+    async (kind) => {
+      await using fixture = await repositoryFixture();
+      await mkdir(fixture.path("../install/bin"), { recursive: true });
+      const script = fixture.path("../install/bin/codex");
+      const alias = fixture.path("../dispatcher");
+      const log = fixture.path("../launches");
+      // A package marker cannot protect this launcher's checkout dependency.
+      await writeFile(fixture.path("../install/codex-package.json"), "{}");
+      await writeFile(
+        script,
+        '#!/bin/sh\ncat "$1" >> "$2"\nshift 2\nexec "$@"\n',
+        { mode: 0o700 },
+      );
+      let executable = script;
+      if (kind !== "direct") {
+        await symlink(kind === "file" ? script : dirname(script), alias);
+        executable = kind === "file" ? alias : join(alias, "codex");
+      }
+      const runner = nativeSkillRunner();
+      const file = fixture.path("app.ts");
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        ...patchBatch(fixture.directory),
+        onCodex: (args, output, env) =>
+          runner([file, log, process.execPath, proxy, ...args], output, {
+            ...env,
+            CODEX_CLI_PATH: executable,
+            SYNTHETIC_PROVIDER_LOG: fixture.path("../requests.jsonl"),
+            SYNTHETIC_PATCH_FILE: file,
+          }),
+      });
+      await expect(readFile(log)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(file, "utf8")).toBe("original\n");
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain("Unset CODEX_CLI_PATH");
+    },
+  );
+
+  test("rejects an unknown native executable before starting a two-finding batch", async () => {
+    await using fixture = await repositoryFixture();
+    const runner = nativeSkillRunner();
+    const outcome = await fixture.patch(["--scan", "scan-1"], {
+      ...patchBatch(fixture.directory),
+      onCodex: (args, output, env) =>
+        runner(args, output, { ...env, CODEX_CLI_PATH: process.execPath }),
+    });
+    expect(outcome.status).toBe(2);
+    expect(outcome.result).toMatchObject({
+      applied: false,
+      filesChanged: 0,
+      files: [],
+    });
+    expect(outcome.result.error.message).toContain("Unset CODEX_CLI_PATH");
+  });
+
+  test.skipIf(process.platform !== "linux")(
+    "does not confuse a raw-byte launcher with a literal replacement character",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("patch-launcher-");
+      const raw = Buffer.concat([
+        Buffer.from(temp.path + "/"),
+        Buffer.from([0xff]),
+      ]);
+      const valid = join(temp.path, "\ufffd");
+      const alias = join(temp.path, "codex");
+      await writeFile(raw, "selected");
+      await writeFile(valid, "sibling");
+      await symlink(raw, alias);
+      await expect(codexExecutableReadPaths(alias)).rejects.toThrow("UTF-8");
+      const grant = await sandboxPatch([], undefined, {
+        type: "workspaceWrite",
+        writableRoots: [alias],
+      });
+      expect(grant.result.error.message).toContain("UTF-8");
+      expect(grant.request("turn/start")).toBeUndefined();
+      expect(basename((await codexExecutableReadPaths(valid))[0])).toBe(
+        "\ufffd",
+      );
+    },
+  );
+
+  test("passes only checked workspace roots to preflight and the patch turn", async () => {
+    await using temp = await scopedTemporaryDirectory("patch-roots-");
+    const extra = join(temp.path, "extra");
+    const shell = join(temp.path, "shell");
+    await mkdir(extra);
+    await mkdir(shell);
+    const windows = process.platform === "win32";
+    const result = await sandboxPatch(
+      [],
+      undefined,
+      { type: "workspaceWrite", networkAccess: true, writableRoots: [extra] },
+      undefined,
+      { [windows ? "TEMP" : "TMPDIR"]: shell },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const policy = result.request("command/exec").sandboxPolicy;
+    expect(policy).toMatchObject({
+      type: "workspaceWrite",
+      networkAccess: true,
+      excludeTmpdirEnvVar: true,
+    });
+    expect(policy.writableRoots).toEqual([extra]);
+    if (!windows) {
+      const slashTmp = await realpath("/tmp");
+      expect(policy.writableRoots).not.toContain(slashTmp);
+      expect(policy.excludeSlashTmp).toBe(extra.startsWith(slashTmp + sep));
+    }
+    expect(result.request("turn/start").sandboxPolicy).toEqual(policy);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "keeps shared /tmp implicit even with TMPDIR=/tmp",
+    async () => {
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite" },
+        undefined,
+        { TMPDIR: "/tmp" },
+      );
+      const policy = result.request("turn/start").sandboxPolicy;
+      expect(policy.writableRoots).toEqual([]);
+      expect(policy.excludeSlashTmp).toBe(
+        result.directory.startsWith((await realpath("/tmp")) + sep),
+      );
+    },
+  );
+
+  test.each(["user", "project", null] as const)(
+    "checks each configured workspace grant (second origin %p)",
+    async (origin) => {
+      await using temp = await scopedTemporaryDirectory("patch-origin-");
+      const writableRoots = [
+        join(temp.path, "first"),
+        join(temp.path, "second"),
+      ];
+      for (const root of writableRoots) await mkdir(root);
+      const configuration = workspaceGrants(writableRoots);
+      const second = "sandbox_workspace_write.writable_roots.1";
+      if (origin === "project") configuration.origins[second] = projectOrigin;
+      if (!origin) delete configuration.origins[second];
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite", excludeSlashTmp: true, writableRoots },
+        configuration,
+      );
+      if (origin === "user") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(
+          result.request("turn/start").sandboxPolicy.writableRoots,
+        ).toEqual(writableRoots);
+      } else {
+        expect(result.status, result.stderr).toBe(2);
+        expect(result.threads).toBe(0);
+        expect(result.request("command/exec")).toBeUndefined();
+        expect(result.request("turn/start")).toBeUndefined();
+        expect(result.source).toBe("original\n");
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "does not let a project enable shared temporary writes",
+    async () => {
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        { type: "workspaceWrite", excludeSlashTmp: false },
+        {
+          config: { sandbox_workspace_write: { exclude_slash_tmp: false } },
+          origins: {
+            "sandbox_workspace_write.exclude_slash_tmp": projectOrigin,
+          },
+        },
+      );
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.threads).toBe(0);
+      expect(result.request("command/exec")).toBeUndefined();
+      expect(result.request("turn/start")).toBeUndefined();
+    },
+  );
+
+  test.each(process.platform === "win32" ? ["root"] : ["root", "/tmp"])(
+    "declines a thread adding a %s grant after config/read",
+    async (grant) => {
+      await using temp = await scopedTemporaryDirectory("patch-policy-change-");
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        {
+          type: "workspaceWrite",
+          excludeSlashTmp: grant !== "/tmp",
+          writableRoots: grant === "root" ? [temp.path] : [],
+        },
+        {
+          config: { sandbox_workspace_write: { exclude_slash_tmp: true } },
+          origins: { "sandbox_workspace_write.exclude_slash_tmp": userOrigin },
+        },
+      );
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.threads).toBe(1);
+      expect(result.request("command/exec")).toBeUndefined();
+      expect(result.request("turn/start")).toBeUndefined();
+      expect(result.source).toBe("original\n");
+    },
+  );
+
+  const unix = process.platform !== "win32";
+  test.each([
+    "expand",
+    "narrow",
+    "restore in thread",
+    ...(unix ? ["enable /tmp"] : []),
+  ])("checks patch grants across both findings (%s)", async (change) => {
+    const sharedTmp = change === "enable /tmp";
+    await using fixture = await repositoryFixture();
+    const a = fixture.path("../a");
+    const b = fixture.path("../b");
+    await mkdir(a);
+    await mkdir(b);
+    const first = sharedTmp || change === "expand" ? [a] : [a, b];
+    const second = change === "expand" ? [a, b] : [a];
+    const outcome = await runSandboxPatch(
+      fixture,
+      ["--scan", "scan-1"],
+      (index) => {
+        const approved = index ? second : first;
+        const excludeSlashTmp = !sharedTmp || index === 0;
+        const configuration = workspaceGrants(approved);
+        Object.assign(configuration.config.sandbox_workspace_write, {
+          exclude_slash_tmp: excludeSlashTmp,
+        });
+        configuration.origins["sandbox_workspace_write.exclude_slash_tmp"] =
+          userOrigin;
+        return {
+          SYNTHETIC_CONFIG_RESPONSE: JSON.stringify(configuration),
+          SYNTHETIC_PATCH_POLICY: JSON.stringify({
+            type: "workspaceWrite",
+            excludeSlashTmp,
+            writableRoots: change === "restore in thread" ? first : approved,
+          }),
+        };
+      },
+    );
+    // A checkout under /tmp suppresses the implicit grant in both turns.
+    const allowed =
+      change === "narrow" ||
+      (sharedTmp &&
+        fixture.directory.startsWith((await realpath("/tmp")) + sep));
+    expect(outcome.status, outcome.stderr).toBe(allowed ? 0 : 2);
+    for (const method of ["command/exec", "turn/start"]) {
+      const grants = outcome.requests
+        .filter((request) => request.method === method)
+        .map((request) => {
+          expect(request.params.sandboxPolicy.excludeSlashTmp).toBe(true);
+          return request.params.sandboxPolicy.writableRoots;
+        });
+      expect(grants).toEqual(allowed ? [first, second] : [first]);
+    }
+    expect(outcome.source).toBe("fixed\n");
+  });
+
+  test.each([
+    "checkout",
+    "extra",
+    ...(unix ? ["linked config", "link traversal", "/tmp"] : []),
+  ])("checks operator configuration before patching (%s)", async (source) => {
+    await using fixture = await repositoryFixture();
+    const extra = fixture.path("../extra");
+    await mkdir(extra);
+    const config = workspaceGrants([extra]);
+    const layers: unknown[] = [];
+    if (source === "linked config" || source === "link traversal") {
+      const home = fixture.path("../home");
+      await mkdir(home);
+      const file = join(home, "operator.toml");
+      await writeFile(file, "");
+      // Both endpoints are protected, but the worker can replace the hop.
+      const data = "/System/Volumes/Data" + extra;
+      const hop = join(
+        process.platform === "darwin" && (await sameFile(data, extra))
+          ? data
+          : extra,
+        "hop",
+      );
+      if (source === "linked config") await symlink(file, hop);
+      else await mkdir(hop);
+      await symlink(
+        source === "linked config" ? hop : hop + "/../../home/operator.toml",
+        join(home, "config.toml"),
+      );
+    } else {
+      const root =
+        source === "checkout"
+          ? fixture.directory
+          : source === "extra"
+            ? extra
+            : await realpath("/tmp");
+      const layer = {
+        name: { type: "system", file: join(root, "operator.toml") },
+        version: "fixture",
+      };
+      if (source === "extra")
+        config.origins["sandbox_workspace_write.writable_roots.0"] = layer;
+      else layers.push(layer);
+    }
+    const outcome = await runSandboxPatch(fixture, [], () => ({
+      SYNTHETIC_CONFIG_RESPONSE: JSON.stringify({ ...config, layers }),
+      SYNTHETIC_PATCH_POLICY: JSON.stringify({
+        type: "workspaceWrite",
+        excludeSlashTmp: source !== "/tmp",
+        writableRoots: [extra],
+      }),
+    }));
+    if (
+      source === "/tmp" &&
+      fixture.directory.startsWith((await realpath("/tmp")) + sep)
+    ) {
+      expect(outcome.status, outcome.stderr).toBe(0);
+      expect(outcome.request("turn/start").sandboxPolicy.excludeSlashTmp).toBe(
+        true,
+      );
+      return;
+    }
+    expect(outcome.status, outcome.stderr).toBe(2);
+    expect(outcome.request("command/exec")).toBeUndefined();
+    expect(outcome.request("turn/start")).toBeUndefined();
+    expect(outcome.source).toBe("original\n");
+  });
+
+  test("compares only Windows drives and UNC servers case-insensitively", () => {
+    expect(windowsPathKey("D:\\Scratch")).toBe(windowsPathKey("d:/Scratch"));
+    const share = windowsPathKey("\\\\SERVER\\Share\\Scratch");
+    expect(share).toBe(windowsPathKey("//server/Share/Scratch"));
+    expect(share).not.toBe(windowsPathKey("//server/share/Scratch"));
+    expect(share).not.toBe(windowsPathKey("//server/Share/scratch"));
+    expect(share).not.toBe(windowsPathKey("//other/Share/Scratch"));
+  });
+
+  test.skipIf(process.platform !== "win32")(
+    "accepts a change in drive letter case between configuration and thread",
+    async () => {
+      await using temp = await scopedTemporaryDirectory("patch-drive-");
+      const actual = join(temp.path, "scratch");
+      await mkdir(actual);
+      const lower = actual.replace(/^[A-Z]:/u, (drive) => drive.toLowerCase());
+      const upper = actual.replace(/^[a-z]:/u, (drive) => drive.toUpperCase());
+      if (lower === upper) return; // UNC paths have no drive letter.
+      const result = await sandboxPatch(
+        [],
+        undefined,
+        {
+          type: "workspaceWrite",
+          excludeSlashTmp: true,
+          writableRoots: [upper],
+        },
+        workspaceGrants([lower]),
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.request("turn/start").sandboxPolicy.writableRoots).toEqual([
+        actual,
+      ]);
+    },
+  );
+
+  test("accepts a differently cased direct path on case-insensitive volumes", async () => {
+    await using temp = await scopedTemporaryDirectory("patch-case-");
+    const actual = join(temp.path, "scratch");
+    const requested = join(temp.path, "SCRATCH");
+    await mkdir(actual);
+    if (!(await sameFile(actual, requested))) return;
+    const result = await sandboxPatch([], undefined, {
+      type: "workspaceWrite",
+      excludeSlashTmp: true,
+      writableRoots: [requested],
+    });
+    expect(result.request("turn/start").sandboxPolicy.writableRoots).toContain(
+      actual,
+    );
+  });
+
+  test.each(process.platform === "win32" ? [""] : ["", "/../scratch"])(
+    "rejects a writable root through a directory link (%s)",
+    async (suffix) => {
+      await using temp = await scopedTemporaryDirectory("patch-traversal-");
+      const child = join(temp.path, "actual", "child");
+      const alias = join(temp.path, "alias");
+      await mkdir(child, { recursive: true });
+      await symlink(child, alias, "junction");
+      const result = await sandboxPatch([], undefined, {
+        type: "workspaceWrite",
+        excludeSlashTmp: true,
+        writableRoots: [alias + suffix],
+      });
+      expect(result.result.error.message).toContain("direct writable paths");
+      expect(result.request("turn/start")).toBeUndefined();
+    },
+  );
+
+  test("rejects nested workspace grants even through macOS firmlinks", async () => {
+    await using temp = await scopedTemporaryDirectory("patch-nested-");
+    const data = "/System/Volumes/Data" + temp.path;
+    const parent =
+      process.platform === "darwin" && (await sameFile(data, temp.path))
+        ? data
+        : temp.path;
+    const result = await sandboxPatch([], undefined, {
+      type: "workspaceWrite",
+      writableRoots: [parent, join(temp.path, "missing")],
+      excludeSlashTmp: true,
+    });
+    expect(result.result.error.message).toContain("separate writable roots");
+    expect(result.request("turn/start")).toBeUndefined();
+  });
+
+  test("does not promote shared or project-selected temporary paths to workspace grants", async () => {
+    const shared =
+      process.platform === "win32" ? process.env["TEMP"] : "/var/tmp";
+    const override = dirname(process.execPath);
+    const result = await sandboxPatch(
+      [],
+      undefined,
+      { type: "workspaceWrite", excludeSlashTmp: true },
+      {
+        config: {
+          shell_environment_policy: {
+            set: { TMPDIR: override, TEMP: override, TMP: override },
+          },
+        },
+      },
+      { TMPDIR: shared, TEMP: shared, TMP: shared },
+    );
+    expect(result.request("turn/start").sandboxPolicy).toMatchObject({
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: true,
+      writableRoots: [],
+    });
+  });
+
+  test.each(["readOnly", "dangerFullAccess"])(
+    "declines a %s native patch policy without overriding it",
+    async (type) => {
+      const result = await sandboxPatch([], undefined, { type });
+      expect(result.status).not.toBe(0);
+      expect(result.result.error.code).toBe("SANDBOX_UNAVAILABLE");
+      expect(result.result.error.message).toContain("workspace-write sandbox");
+      expect(result.request("command/exec")).toBeUndefined();
+      expect(result.request("turn/start")).toBeUndefined();
+      expect(result.source).toBe("original\n");
+    },
+  );
+
+  test.each([":workspace", "restricted"])(
+    "checks the active %s profile before applying a standard patch policy",
+    async (profile) => {
+      const custom = profile !== ":workspace";
+      const outcome = await sandboxPatch(
+        custom ? ["--scan", "scan-1"] : [],
+        undefined,
+        undefined,
+        undefined,
+        { SYNTHETIC_PATCH_PROFILE: profile },
+      );
+      expect(outcome.threads).toBe(1);
+      if (custom) {
+        expect(outcome.status).toBe(2);
+        expect(outcome.result.error.message).toContain(
+          "active permission profile",
+        );
+        expect(outcome.request("command/exec")).toBeUndefined();
+        expect(outcome.request("turn/start")).toBeUndefined();
+      } else expect(outcome.status).toBe(0);
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "stops a batch if a writable root cannot be inspected",
+    async () => {
+      const outcome = await sandboxPatch(["--scan", "scan-1"], undefined, {
+        type: "workspaceWrite",
+        writableRoots: ["app.ts/scratch"],
+      });
+      expect(outcome.threads).toBe(1);
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.filesChanged).toBe(0);
+      expect(outcome.result.error.message).toContain("ENOTDIR");
+      expect(outcome.request("turn/start")).toBeUndefined();
+    },
+  );
+
+  test.each([
+    [130, "app.ts"],
+    [143, "app.ts"],
+    [2, "app.ts"],
+    [130, "other.ts"],
+  ] as const)(
+    "checks edits in the unfinished turn (status %i, file %s)",
+    async (status, file) => {
+      await using fixture = await repositoryFixture();
+      let turn = 0;
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        ...patchBatch(fixture.directory),
+        onCodex: async (_args, output) => {
+          if (++turn === 1) {
+            await fixture.write("app.ts", "fixed\n");
+            completePatch(output, { files: ["app.ts"] });
+            return 0;
+          }
+          await fixture.write(file, "original\n");
+          if (status === 2) throw new ConfigurationError("Worker stopped");
+          return status;
+        },
+      });
+      expect(outcome.status).toBe(status);
+      if (status === 2)
+        expect(outcome.result.error.message).toContain("Worker stopped");
+      const [earlier] = outcome.result.patches;
+      if (file === "app.ts") {
+        expect(earlier.status).toBe("failed");
+        expect(earlier).not.toHaveProperty("verification");
+        expect(outcome.result.files).toEqual([]);
+      } else {
+        expect(earlier.status).toBe("verified");
+        expect(earlier).toHaveProperty("verification");
+        expect(outcome.result.files).toEqual(["app.ts", "other.ts"]);
+      }
+    },
+  );
+
+  test.each(["sandbox", "installation", "comparison"])(
+    "preserves earlier edits and diagnostics after %s failure",
+    async (failure) => {
+      await using fixture = await repositoryFixture();
+      let turns = 0;
+      const outcome = await fixture.patch(["--scan", "scan-1"], {
+        ...patchBatch(fixture.directory, 3),
+        onCodex: async (args, output, environment) => {
+          if (++turns < 3) {
+            await fixture.write("app.ts", `edit ${turns}\n`);
+            completePatch(output, { files: ["app.ts"] });
+            return 0;
+          }
+          if (failure === "comparison") fixture.git("init", "-q", "nested");
+          return runCodexSkillCommand(
+            [proxy, ...args],
+            output,
+            { command: process.execPath },
+            {
+              ...environment,
+              SYNTHETIC_PROVIDER_LOG: fixture.path("../requests.jsonl"),
+              SYNTHETIC_CONFIG_RESPONSE:
+                failure === "installation"
+                  ? JSON.stringify(workspaceGrants([dirname(process.execPath)]))
+                  : undefined,
+              SYNTHETIC_PATCH_POLICY: JSON.stringify(
+                failure === "installation"
+                  ? {
+                      type: "workspaceWrite",
+                      writableRoots: [dirname(process.execPath)],
+                    }
+                  : { type: "readOnly" },
+              ),
+            },
+            undefined,
+            proxyInvocation(),
+          );
+        },
+      });
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.patches).toMatchObject([
+        { status: "failed" },
+        { status: failure === "comparison" ? "failed" : "verified" },
+      ]);
+      expect(outcome.result.patches[0]).not.toHaveProperty("verification");
+      expect(outcome.result.error.code).toBe(
+        failure === "installation" ? "PATCH_FAILED" : "SANDBOX_UNAVAILABLE",
+      );
+      expect(outcome.result.error.message).toContain(
+        failure === "installation"
+          ? "outside the checkout"
+          : "workspace-write sandbox",
+      );
+      if (failure === "comparison") {
+        expect(outcome.result.error.message).toContain("nested");
+        expect(outcome.result).not.toHaveProperty("filesChanged");
+      } else {
+        expect(outcome.result).toMatchObject({
+          applied: true,
+          files: ["app.ts"],
+          filesChanged: 1,
+        });
+        expect(outcome.result.error.message).toContain("1 file changed.");
+      }
+      expect(outcome.stderr).not.toContain("0 files changed.");
+    },
+  );
+
+  test.each([false, true])(
+    "stops at the first unsafe patch policy (batch: %p)",
+    async (batch) => {
+      const result = await sandboxPatch(
+        batch ? ["--scan", "scan-1"] : [],
+        undefined,
+        {
+          type: "workspaceWrite",
+          writableRoots: [join(dirname(process.execPath), "resources")],
+        },
+      );
+      expect(result.threads).toBe(1);
+      expect(result.status).toBe(2);
+      if (batch)
+        expect(result.result).toMatchObject({
+          applied: false,
+          filesChanged: 0,
+          files: [],
+        });
+      expect(result.result.error.code).not.toBe("SANDBOX_UNAVAILABLE");
+      expect(result.result.error.message).toContain("outside the checkout");
+      expect(result.request("turn/start")).toBeUndefined();
+      expect(result.source).toBe("original\n");
+    },
+  );
+
+  test("pins the bundled executable across changes to the configured path", async () => {
+    await using fixture = await repositoryFixture();
+    const runner = nativeSkillRunner();
+    const bundled = resolveCodexCommand({}).command;
+    const data = "/System/Volumes/Data" + bundled;
+    const selected =
+      process.platform === "darwin" && (await sameFile(data, bundled))
+        ? data
+        : bundled;
+    for (const command of [selected, process.execPath]) {
+      const outcome = await fixture.patch(["issue"], {
+        onCodex: (args, output, env) =>
+          runner(args, output, {
+            ...env,
+            CODEX_CLI_PATH: command,
+            // Stop after command selection without starting a worker.
+            CODEX_HOME: fixture.directory,
+          }),
+      });
+      expect(outcome.result.error.message).toContain("Keep CODEX_HOME");
+    }
   });
 
   const diagnostic =
@@ -297,6 +1051,215 @@ describe("patch outcomes", () => {
     const updated = f.git("hash-object", "app.ts");
     expect(() => f.git("cat-file", "-e", updated)).toThrow();
   });
+
+  test.each([
+    ["project", true],
+    ["..", true],
+    ["project", false],
+  ] as const)(
+    "does not run a clean filter from tracked Git metadata (worktree=%s, objects=%p)",
+    async (worktree, objects) => {
+      await using f = await repositoryFixture("directory");
+      initGitFixture(f.directory, {
+        "nested/HEAD": "ref: refs/heads/main\n",
+        "nested/refs/.keep": "",
+        ...(objects && { "nested/objects/.keep": "" }),
+        "nested/project/.gitattributes": "app.ts filter=fixture\n",
+        "nested/project/app.ts": "original\n",
+        "nested/config": `[core]
+repositoryformatversion = 0
+bare = false
+worktree = ${worktree}
+[filter "fixture"]
+clean = "echo ran > filter-ran; cat"
+`,
+      });
+      const checkout = f.path("../checkout");
+      f.git("clone", "--quiet", "--no-local", ".", checkout);
+      const project = join(checkout, "nested", "project");
+      let started = false;
+      const outcome = await f.patch(["issue"], {
+        currentDirectory: project,
+        onCodex: async () => {
+          started = true;
+          await writeFile(join(project, "app.ts"), "fixed\n");
+          return 0;
+        },
+      });
+      for (const root of [checkout, project])
+        await expect(readFile(join(root, "filter-ran"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      if (!objects) {
+        // A private object directory must not turn ordinary files into a
+        // repository halfway through snapshotting.
+        expect(outcome.status, outcome.stdout).toBe(0);
+        expect(outcome.result.files).toEqual(["nested/project/app.ts"]);
+      } else {
+        expect(started).toBe(false);
+        expect(outcome.status).toBe(2);
+        expect(outcome.result.error.message).toMatch(
+          /Git metadata|Git worktree root|\.git marker/u,
+        );
+      }
+    },
+  );
+
+  function gitEnvironment(overrides: Record<string, string>) {
+    const previous = Object.keys(overrides).map(
+      (key) => [key, process.env[key]] as const,
+    );
+    Object.assign(process.env, overrides);
+    return {
+      [Symbol.dispose]() {
+        for (const [key, value] of previous) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      },
+    };
+  }
+
+  test("rejects another worktree's inherited GIT_DIR before publishing from the checkout root", async () => {
+    await using f = await repositoryFixture();
+    const linked = f.path("../linked");
+    f.git("worktree", "add", "--quiet", "--detach", linked);
+    const before = f.git("worktree", "list", "--porcelain");
+    {
+      using _env = gitEnvironment({
+        GIT_DIR: gitIn(linked, "rev-parse", "--absolute-git-dir"),
+      });
+      let started = false;
+      const outcome = await f.patch(["issue", "--create-pr"], {
+        onCodex: async () => {
+          started = true;
+          await f.write("app.ts");
+          return 0;
+        },
+      });
+      expect(started).toBe(false);
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain(".git marker");
+    }
+    expect(f.git("worktree", "list", "--porcelain")).toBe(before);
+    for (const root of [f.directory, linked])
+      expect(gitIn(root, "status", "--porcelain")).toBe("");
+  });
+
+  test.each(["outside", "metadata"])(
+    "rejects the %s path before staging despite inherited Git paths",
+    async (kind) => {
+      await using f = await repositoryFixture();
+      const outside = kind === "outside";
+      using _env = gitEnvironment({
+        GIT_WORK_TREE: f.directory,
+        ...(outside && { GIT_DIR: f.path(".git") }),
+      });
+      const outcome = await f.patch(["issue", "--create-pr"], {
+        currentDirectory: f.path(outside ? ".." : ".git/objects"),
+        onRepositoryCommand: () => {
+          throw new Error("Unexpected publication command");
+        },
+      });
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain(
+        outside ? ".git marker" : "inside Git metadata",
+      );
+    },
+  );
+
+  test.each([true, false])(
+    "does not commit to a redirected worktree (inherited GIT_DIR=%p)",
+    async (inherited) => {
+      await using f = await repositoryFixture();
+      const linked = f.path("../linked");
+      f.git("worktree", "add", "--quiet", "--detach", linked);
+      f.git("config", "user.name", "Fixture");
+      f.git("config", "user.email", "fixture@example.com");
+      f.git(
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/fixture.git",
+      );
+      const before = f.git("rev-parse", "HEAD");
+      const marker = join(linked, ".git");
+      const original = await readFile(marker);
+      {
+        using _env = inherited
+          ? gitEnvironment({
+              GIT_DIR: gitIn(linked, "rev-parse", "--absolute-git-dir"),
+            })
+          : undefined;
+        const outcome = await f.patch(["issue", "--create-pr"], {
+          currentDirectory: linked,
+          onCodex: async () => {
+            await writeFile(join(linked, "app.ts"), "fixed\n");
+            await writeFile(marker, `gitdir: ${f.path(".git")}\n`);
+            return 0;
+          },
+          onRepositoryCommand: async (command, args, repository, options) => {
+            if (command !== "git" || args[0] === "push")
+              throw new Error("Offline publication");
+            return runRepositoryCommand(command, args, repository, options);
+          },
+        });
+        expect(outcome.status).toBe(2);
+        expect(outcome.result.error.message).toContain(
+          inherited ? "Offline publication" : "changed during patching",
+        );
+      }
+      await writeFile(marker, original);
+      expect(f.git("rev-parse", "HEAD")).toBe(before);
+      expect(f.git("branch", "--show-current")).toBe("main");
+      expect(gitIn(linked, "rev-parse", "HEAD") !== before).toBe(inherited);
+    },
+  );
+
+  test.each([
+    ["main", false],
+    ["main", true],
+    ["linked", false],
+    ["linked", true],
+  ] as const)(
+    "patches a nested project in a %s Git worktree without changing its index (relative Git paths=%p)",
+    async (kind, relativePaths) => {
+      await using f = await repositoryFixture();
+      const source = "nested/app.ts";
+      await mkdir(f.path("nested"));
+      await f.write(source, "original\n");
+      f.git("add", source);
+      f.git("commit", "-qm", "nested project");
+      let root = f.directory;
+      if (kind === "linked") {
+        root = f.path("../linked worktree");
+        f.git("worktree", "add", "--quiet", "--detach", root);
+      }
+      const index = gitIn(
+        root,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+      );
+      const before = await readFile(index);
+      const project = join(root, "nested");
+      using _env = relativePaths
+        ? gitEnvironment({ GIT_DIR: "../.git", GIT_WORK_TREE: ".." })
+        : undefined;
+      const outcome = await f.patch(["issue"], {
+        currentDirectory: project,
+        onCodex: async (_args, output) => {
+          expect(output!.directory).toBe(project);
+          await writeFile(join(project, "app.ts"), "fixed\n");
+          return 0;
+        },
+      });
+      expect(outcome.status, outcome.stdout).toBe(0);
+      expect(outcome.result.files).toEqual([source]);
+      expect(await readFile(index)).toEqual(before);
+    },
+  );
 
   test("reports actual changed files in full output", async () => {
     await using f = await repositoryFixture();

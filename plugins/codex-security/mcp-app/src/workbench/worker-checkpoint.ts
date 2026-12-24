@@ -320,6 +320,6 @@ export function selectWorkerCheckpoint(
       warnings,
       true,
     );
-  const model = value && { source: selected!.path, value };
+  const model = value && { source: selected.path, value };
   return { hasResult: !!result && !stale, payload, model, history };
 }

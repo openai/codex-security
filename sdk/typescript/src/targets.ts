@@ -89,13 +89,11 @@ const GIT_REPOSITORY_ENVIRONMENT = new Set([
   "GIT_SHALLOW_FILE",
 ]);
 
-export type DiffTargetKind = "refs" | "working_tree";
+export type DiffTargetOptions =
+  | { kind: "refs"; base: string; head: string }
+  | { kind: "working_tree"; base: string; head?: never };
 
-export interface DiffTargetOptions {
-  kind: DiffTargetKind;
-  base: string;
-  head?: string;
-}
+export type DiffTargetKind = DiffTargetOptions["kind"];
 
 /** Git changes selected for a scan. */
 export class DiffTarget {
@@ -132,7 +130,7 @@ export class DiffTarget {
   }
 }
 
-function requireValidDiffTarget(target: DiffTargetOptions): void {
+function requireValidDiffTarget(target: DiffTarget): void {
   if (target.kind !== "refs" && target.kind !== "working_tree") {
     throw new InvalidTargetError(
       `Unsupported diff target kind: ${String(target.kind)}`,
@@ -292,6 +290,13 @@ type ReadWorktreeGit = (
 ) => Promise<string>;
 
 export async function enclosingGitWorktreeRoot(
+  ...args: Parameters<typeof inspectGitWorktree>
+) {
+  return (await inspectGitWorktree(...args))?.root ?? null;
+}
+
+/** Strict inspection returns the metadata paths that passed the binding checks. */
+export async function inspectGitWorktree(
   repository: string,
   signal?: AbortSignal,
   options: {
@@ -299,7 +304,7 @@ export async function enclosingGitWorktreeRoot(
     readGit?: ReadWorktreeGit;
     ancestor?: boolean;
   } = {},
-): Promise<string | null> {
+) {
   const strict = options.requireIfPresent === true;
   const readGit = options.readGit ?? gitOutput;
   const markerRoot = strict
@@ -349,9 +354,13 @@ export async function enclosingGitWorktreeRoot(
       "Git's worktree root does not match the selected checkout's .git marker. Select the intended checkout explicitly or fix its Git configuration.",
     );
   }
-  if (markerRoot !== null)
-    await requireGitWorktreeBinding(canonicalRoot, signal, readGit);
-  return canonicalRoot;
+  return {
+    root: canonicalRoot,
+    metadata:
+      markerRoot === null
+        ? null
+        : await requireGitWorktreeBinding(canonicalRoot, signal, readGit),
+  };
 }
 
 export async function enclosingGitWorktreeRoots(
@@ -635,7 +644,7 @@ async function requireGitWorktreeBinding(
   repository: string,
   signal: AbortSignal | undefined,
   readGit: ReadWorktreeGit,
-): Promise<void> {
+) {
   let cause: unknown;
   try {
     const [directory, commonDirectory] = await gitMetadataDirectories(
@@ -643,16 +652,17 @@ async function requireGitWorktreeBinding(
       signal,
       { readGit },
     );
+    const binding = { directory, commonDirectory };
     if (
       [directory, commonDirectory].every((path) => isWithin(repository, path))
     )
-      return;
+      return binding;
     if (relative(directory, commonDirectory) === "") {
       // The toplevel check already verified the configured worktree path.
       if (
         await readGit(repository, ["config", "--get", "core.worktree"], signal)
       )
-        return;
+        return binding;
     } else {
       // A copied backlink is not registration in the common Git directory.
       const worktreesDirectory = await abortable(
@@ -672,7 +682,7 @@ async function requireGitWorktreeBinding(
             await abortable(() => realpath(dirname(backlink)), signal),
           ) === ""
         )
-          return;
+          return binding;
       }
     }
   } catch (error) {
@@ -1491,7 +1501,7 @@ export async function gitOutput(
 
 export function unavailableGitMarkerPath(
   error: unknown,
-  search: "nearest" | "outermost",
+  search: "nearest" | "outermost" | "all",
 ): boolean {
   const code = nodeErrorCode(error);
   return (
@@ -1523,6 +1533,17 @@ const nativeSourcePaths: GitMarkerPaths = {
   encode: (path) => path,
   resolve: realpath,
 };
+
+/** A link can belong to the selected directory or any enclosing checkout. */
+export async function inputFileRoots(directory: string): Promise<string[]> {
+  const enclosing = await walkGitMarkers(
+    dirname(directory),
+    undefined,
+    "all",
+    nativeSourcePaths,
+  );
+  return [directory, ...enclosing];
+}
 
 export async function gitMarkerRoot(
   repository: string,
@@ -1582,7 +1603,7 @@ export async function gitProtectionRoots(
 async function walkGitMarkers(
   path: string,
   signal: AbortSignal | undefined,
-  search: "nearest" | "outermost",
+  search: "nearest" | "outermost" | "all",
   paths: GitMarkerPaths,
   skipEmptyAncestor = false,
 ): Promise<string[]> {
@@ -1606,7 +1627,9 @@ async function walkGitMarkers(
       if (!unavailableGitMarkerPath(error, search)) throw error;
     }
   }
-  return paths === nativeSourcePaths ? roots.slice(-1) : roots;
+  return search === "outermost" && paths === nativeSourcePaths
+    ? roots.slice(-1)
+    : roots;
 }
 
 function isolatedGitEnvironment(
