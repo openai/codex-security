@@ -1,3 +1,4 @@
+/.eval-types/
 /dist/
 /_bundled_plugin/
 /.plugin-build-*/
