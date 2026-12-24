@@ -247,112 +247,63 @@ for (const archived of [false, true]) {
   });
 }
 
-test("stopping keeps reports that the reducer separated at one location", async (t) => {
-  const { root, context } = await fixture(t, "deep");
-  const discovery = join(
-    root,
-    "artifacts/deep_discovery/workers/discovery-1/output",
-  );
-  const reduction = join(root, "artifacts/deep_discovery/dedup-1/output");
-  const reports = ["name", "sort"].map((parameter) =>
-    finding("SQL injection in search handler", {
-      identity: { anchor: `search-${parameter}` },
-      summary: "User input reaches the query.",
-      rootCause: { summary: `The ${parameter} parameter is concatenated.` },
-    }),
-  );
-  await writePrivateFile(
-    join(discovery, "result.json"),
-    JSON.stringify({
-      scanId: context.scanId,
-      complete: true,
-      findings: reports,
-      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-    }),
-  );
-  const reduced = reports.map((row, index) => {
-    const id = `one:${index}`;
-    const sourceFindings = [{ id, finding: row }];
-    const provenance = {
-      ...row.provenance,
-      sourceFindingIds: [id],
-      sourceFindings,
-    };
-    return { ...row, provenance };
-  });
-  await writePrivateFile(
-    join(reduction, "result.json"),
-    JSON.stringify({ scanId: context.scanId, findings: reduced }),
-  );
-  const merge = mergeFor(root, context.scanId, [
-    savedWorker(discovery, "one", "succeeded"),
-    { ...savedWorker(reduction, "two", "succeeded"), kind: "dedup" },
-  ]);
-  const live = await merge();
-  const { scan } = live[0];
-  const replay = await merge({
-    frozenSourceDigests: scan.preservedSources,
-    checkpointHeads: scan.preservedCheckpointHeads,
-  });
-  for (const [, { findings }] of [live, replay])
-    assert.deepEqual(
-      findings.map((row: { identity: unknown }) => row.identity),
-      reports.map((row) => row.identity),
-    );
-});
-
-test("stopping keeps a similar report from a worker that was never reduced", async (t) => {
-  const { root, context } = await fixture(t, "deep");
-  const [first, second, reduction] = [
-    "workers/discovery-1",
-    "workers/discovery-2",
-    "dedup-1",
-  ].map((label) => join(root, "artifacts/deep_discovery", label, "output"));
-  const [reduced, pending] = ["name", "sort"].map((parameter) =>
-    finding("SQL injection in search handler", {
-      identity: { anchor: `search-${parameter}` },
-      summary: "User input reaches the query.",
-      severity: { level: "critical" },
-      rootCause: { summary: `The ${parameter} parameter is concatenated.` },
-    }),
-  );
-  const reviewState = { surfaces: [], explicitExclusions: [], deferred: [] };
-  for (const [dir, row] of [
-    [first, reduced],
-    [second, pending],
-  ] as const)
-    await writePrivateFile(
-      join(dir, "result.json"),
-      JSON.stringify({
-        scanId: context.scanId,
-        complete: true,
-        findings: [row],
-        reviewState,
+for (const partial of [false, true]) {
+  test(`stopping keeps distinct reports at one location (partial parent: ${partial})`, async (t) => {
+    const { root, context, writeFindings } = await fixture(t, "deep");
+    const reports = ["name", "sort", "limit", "page"].map((argument) =>
+      finding("SQL injection in search handler", {
+        identity: { anchor: `search-${argument}` },
+        severity: { level: "critical" },
+        rootCause: { summary: `Unchecked ${argument} parameter.` },
       }),
     );
-  const provenance = {
-    ...reduced.provenance,
-    sourceFindingIds: ["one:0"],
-    sourceFindings: [{ id: "one:0", finding: reduced }],
-  };
-  await writePrivateFile(
-    join(reduction, "result.json"),
-    JSON.stringify({
-      scanId: context.scanId,
-      findings: [{ ...reduced, provenance }],
-    }),
-  );
-  const merge = mergeFor(root, context.scanId, [
-    savedWorker(first, "one", "succeeded"),
-    savedWorker(second, "two", "succeeded"),
-    { ...savedWorker(reduction, "three", "succeeded"), kind: "dedup" },
-  ]);
-  const [, { findings }] = await merge();
-  assert.deepEqual(
-    findings.map((row: { identity: unknown }) => row.identity),
-    [reduced.identity, pending.identity],
-  );
-});
+    const reduced = reports.slice(0, 2).map((row, index) => {
+      const id = `one:${index}`;
+      return {
+        ...row,
+        provenance: {
+          ...row.provenance,
+          sourceFindingIds: [id],
+          sourceFindings: [{ id, finding: row }],
+        },
+      };
+    });
+    if (partial) await writeFindings([reduced[0]], { complete: false });
+    const workers = [];
+    for (const [id, findings] of [
+      ["one", reports.slice(0, 3)],
+      ["two", reports.slice(3)],
+      ["dedup", reduced],
+    ] as const) {
+      const dir = join(root, "artifacts/deep_discovery", id, "output");
+      await writePrivateFile(
+        join(dir, "result.json"),
+        JSON.stringify({
+          scanId: context.scanId,
+          complete: true,
+          findings,
+          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+        }),
+      );
+      workers.push({
+        ...savedWorker(dir, id, "succeeded"),
+        kind: id === "dedup" ? "dedup" : "discovery",
+      });
+    }
+    const merge = mergeFor(root, context.scanId, workers);
+    const live = await merge();
+    const { scan } = live[0];
+    const replay = await merge({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+    });
+    for (const [, { findings }] of [live, replay])
+      assert.deepEqual(
+        findings.map((row: { identity: unknown }) => row.identity),
+        reports.map((row) => row.identity),
+      );
+  });
+}
 
 test("a legacy reducer may strengthen an identified report without duplicating it", async (t) => {
   const { normal, recovered, recover } = await recoveryPair(t, "deep");

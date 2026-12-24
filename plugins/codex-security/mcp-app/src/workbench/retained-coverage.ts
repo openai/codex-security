@@ -557,22 +557,42 @@ function retainParentReport(reports: Fields[], finding: Fields) {
   if (!superseded) reports.push(finding);
 }
 
-// Parent reports sometimes incorporate one worker observation in a larger
-// finding. Only the explicitly recorded source can be suppressed. A shared
-// candidate ID alone does not establish that two reports are the same.
-function incorporated(parent: Fields, workerId: string, report: Fields) {
-  const sources = provenance(parent).sourceFindings;
-  if (!Array.isArray(sources)) return false;
-  return sources.some(
-    (source) =>
-      isRecord(source) &&
-      typeof source.id === "string" &&
-      source.id.startsWith(workerId + ":") &&
-      isRecord(source.finding) &&
-      sameObservation(source.finding, report) &&
-      source.finding.summary === report.summary &&
-      isDeepStrictEqual(source.finding.severity, report.severity),
+// A published parent may have assigned an identity to an unnamed draft.
+function represents(parent: Fields, draft: Fields) {
+  return (
+    sameObservation(parent, draft) &&
+    (draft.identity === undefined ||
+      isDeepStrictEqual(parent.identity, draft.identity))
   );
+}
+
+// A reduction can change a report's description. When it lists its
+// sources, only the original worker observations establish coverage.
+function incorporated(
+  parent: Fields,
+  workerId: string,
+  report: Fields,
+  strengthened: boolean,
+) {
+  const { sourceFindings, workerId: owner } = provenance(parent);
+  const matches = (row: Fields) =>
+    represents(row, report) &&
+    row.summary === report.summary &&
+    isDeepStrictEqual(row.severity, report.severity) &&
+    isDeepStrictEqual(row.rootCause, report.rootCause);
+  if (Array.isArray(sourceFindings))
+    return sourceFindings.some(
+      (source) =>
+        isRecord(source) &&
+        typeof source.id === "string" &&
+        source.id.startsWith(workerId + ":") &&
+        isRecord(source.finding) &&
+        matches(source.finding),
+    );
+  if (owner !== undefined) return false;
+  return strengthened && report.identity !== undefined
+    ? represents(parent, report)
+    : matches(parent);
 }
 
 function combineReports(
@@ -586,21 +606,8 @@ function combineReports(
   const added: Fields[] = [];
   for (const observation of worker) {
     if (
-      parent.some(
-        (row) =>
-          incorporated(row, id, observation) ||
-          // A reduction that lists its sources covers only those reports.
-          (!(
-            reduced.has(row) && Array.isArray(provenance(row).sourceFindings)
-          ) &&
-            provenance(row).workerId === undefined &&
-            sameObservation(row, observation) &&
-            ((row.summary === observation.summary &&
-              isDeepStrictEqual(row.severity, observation.severity)) ||
-              (!latest &&
-                reduced.has(row) &&
-                row.identity !== undefined &&
-                isDeepStrictEqual(row.identity, observation.identity)))),
+      parent.some((row) =>
+        incorporated(row, id, observation, !latest && reduced.has(row)),
       )
     )
       continue;
@@ -608,6 +615,7 @@ function combineReports(
       (row, i) =>
         !claimed.has(i) &&
         provenance(row).workerId === id &&
+        !Array.isArray(provenance(row).sourceFindings) &&
         sameObservation(row, observation),
     );
     if (index === -1) {
@@ -931,12 +939,16 @@ export async function captureSavedResults(
       // The reduction already separated its own reports. Compare them only
       // with the parent draft, never with each other.
       const drafted = parent.slice();
-      for (const row of inScope(result.findings.filter(isRecord)))
-        if (!drafted.some((current) => sameObservation(current, row))) {
-          restorePublicationIdentity(row);
-          reduced.add(row);
-          parent.push(row);
+      for (const row of inScope(result.findings.filter(isRecord))) {
+        restorePublicationIdentity(row);
+        const index = drafted.findIndex((draft) => represents(draft, row));
+        if (index !== -1) {
+          drafted.splice(index, 1);
+          continue;
         }
+        reduced.add(row);
+        parent.push(row);
+      }
       parentTime = Math.max(
         parentTime,
         saved?.modifiedMs ?? observedMillis(bytes!.modified),
