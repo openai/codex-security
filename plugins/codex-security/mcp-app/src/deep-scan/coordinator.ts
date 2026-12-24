@@ -269,89 +269,71 @@ export class DeepScanCoordinator {
     persistCancellation: () => Promise<void>,
     readParentState: () => Promise<ParentScanState>,
   ): Promise<DeepScanRunState> {
-    const existing = this.cancellationPersistence;
-    if (existing) {
+    if (!this.cancellationPersistence && !this.canPersistCancellation())
+      return this.settled();
+
+    const cancelParent = async () => {
+      const parent = await readParentState();
+      if (parent.status === "failed")
+        return this.failExternallyPersisted(parent.failureMessage);
+      if (parent.status === "canceled") return this.cancel(reason);
+      if (parent.status !== "running" || !this.canPersistCancellation()) return;
+
+      // Stop observing a resumed owner before waiting for writer cleanup.
+      if (this.state.status === "running" || this.state.resumeAvailable)
+        this.cancel(reason);
+      await this.cancellationReady.promise;
+      if (this.failurePersisted) return;
       try {
-        await existing.promise;
+        await persistCancellation();
+        this.cancel(reason);
       } catch (error) {
-        if (existing.failure) await this.settled();
+        if (!(await this.parentFinished(readParentState)))
+          pending.failure = { error };
         throw error;
       }
-      return await this.settled();
-    }
-    if (!this.canPersistCancellation()) return await this.settled();
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    // Cancellation callers share operation errors; terminal waiters inspect only
-    // persistence failures below. Handle a rejection even with no joined caller.
-    void promise.catch(() => {});
-    const persistence: NonNullable<typeof this.cancellationPersistence> = {
-      promise,
     };
-    this.cancellationPersistence = persistence;
+
+    // All callers await the same operation. A failed admission can be retried.
+    this.cancellationPersistence ??= {
+      promise: Promise.resolve().then(cancelParent),
+    };
+    const pending = this.cancellationPersistence;
     try {
-      const parent = await readParentState();
-      const parentStatus = parent.status;
-      if (parentStatus === "failed")
-        this.failExternallyPersisted(parent.failureMessage);
-      if (parentStatus === "canceled") this.cancel(reason);
-      if (parentStatus === "running" && this.canPersistCancellation()) {
-        // A quota pause can have a live successor. Abort observation before
-        // waiting for cleanup, which may be waiting for that successor.
-        if (this.state.status === "running" || this.state.resumeAvailable)
-          this.cancel(reason);
-        await this.cancellationReady.promise;
-        if (!this.failurePersisted) {
-          try {
-            await persistCancellation();
-            this.cancel(reason);
-          } catch (error) {
-            let parentStopped = false;
-            const { threadId, store } = this.options;
-            if (
-              this.state.status === "succeeded" ||
-              (this.canceled && threadId)
-            ) {
-              try {
-                const { status } = await readParentState();
-                // Another process can seal the parent before our finish
-                // response arrives, even if that response is lost.
-                if (status === "complete" && this.canceled && threadId) {
-                  const saved = await store.get(this.state.scanId, threadId);
-                  if (
-                    saved.status === "succeeded" &&
-                    saved.coordinatorGeneration ===
-                      this.state.coordinatorGeneration
-                  ) {
-                    this.state = saved;
-                    this.canceled = false;
-                  }
-                }
-                parentStopped =
-                  this.state.status === "succeeded" &&
-                  (status === "complete" || status === "failed");
-              } catch {
-                // Preserve the cancellation diagnostic if reconciliation fails.
-              }
-            }
-            if (!parentStopped) persistence.failure = { error };
-            throw error;
-          }
+      await pending.promise;
+    } catch (error) {
+      if (pending.failure) await this.settled();
+      else if (this.cancellationPersistence === pending)
+        this.cancellationPersistence = undefined;
+      throw error;
+    }
+    return this.settled();
+  }
+
+  private async parentFinished(read: () => Promise<ParentScanState>) {
+    const { threadId, store } = this.options;
+    if (this.state.status !== "succeeded" && !(this.canceled && threadId))
+      return false;
+    try {
+      const { status } = await read();
+      // Another process can seal the parent before our finish response arrives.
+      if (status === "complete" && this.canceled && threadId) {
+        const saved = await store.get(this.state.scanId, threadId);
+        if (
+          saved.status === "succeeded" &&
+          saved.coordinatorGeneration === this.state.coordinatorGeneration
+        ) {
+          this.state = saved;
+          this.canceled = false;
         }
       }
-    } catch (error) {
-      reject(error);
-      if (!persistence.failure) {
-        this.cancellationPersistence = undefined;
-        throw error;
-      }
-    } finally {
-      // Cleanup still inspects durable state and preserves results when the
-      // process lost a committed response, then reports the persistence failure.
-      resolve();
+      return (
+        this.state.status === "succeeded" &&
+        (status === "complete" || status === "failed")
+      );
+    } catch {
+      return false;
     }
-    const settled = await this.settled();
-    if (persistence.failure) throw persistence.failure.error;
-    return settled;
   }
 
   failExternallyPersisted(reason: string | undefined): void {

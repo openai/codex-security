@@ -22,7 +22,7 @@ type RegistryOptions = Omit<CoordinatorOptions, "executor"> & {
 /** Owns the live coordinators in this MCP server process. */
 export class DeepScanCoordinatorRegistry {
   private readonly coordinators = new Map<string, DeepScanCoordinator>();
-  private readonly observers = new Set<DeepScanCoordinator>();
+  private readonly active = new Set<DeepScanCoordinator>();
   private closed = false;
 
   get(scan: string | DeepScanRunState): DeepScanCoordinator | undefined {
@@ -55,8 +55,7 @@ export class DeepScanCoordinatorRegistry {
       modelSettings,
       executor,
       observeReplacement: (run, signal) => {
-        removeCoordinator();
-        this.observers.add(coordinator);
+        releaseOwnership();
         return new DeepScanRemoteCoordinator({
           run,
           registry: this,
@@ -65,13 +64,15 @@ export class DeepScanCoordinatorRegistry {
       },
     });
     // Shutdown must reach superseded workers until cleanup settles.
-    if (owner) this.observers.add(owner);
+    this.active.add(coordinator);
     this.coordinators.set(run.scanId, coordinator);
-    const removeCoordinator = (): void => {
-      if (this.coordinators.get(run.scanId) === coordinator) {
+    const releaseOwnership = () => {
+      if (this.get(run.scanId) === coordinator)
         this.coordinators.delete(run.scanId);
-      }
-      this.observers.delete(coordinator);
+    };
+    const removeCoordinator = () => {
+      releaseOwnership();
+      this.active.delete(coordinator);
     };
     void coordinator.settled().then(removeCoordinator, removeCoordinator);
     options.onStart?.(coordinator);
@@ -81,9 +82,7 @@ export class DeepScanCoordinatorRegistry {
 
   shutdown(reason: string): void {
     this.closed = true;
-    for (const coordinator of this.coordinators.values())
-      coordinator.cancel(reason);
-    for (const coordinator of this.observers) coordinator.cancel(reason);
+    for (const coordinator of this.active) coordinator.cancel(reason);
   }
 }
 
