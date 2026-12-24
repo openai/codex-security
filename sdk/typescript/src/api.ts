@@ -891,7 +891,7 @@ export class CodexSecurity {
   public constructor(
     config: CodexSecurityConfig,
     dependencies: ClientDependencies | undefined,
-    runtimeOptions: CodexSecurityRuntimeOptions,
+    runtimeOptions?: CodexSecurityRuntimeOptions,
   );
   public constructor(
     config: CodexSecurityConfig = {},
