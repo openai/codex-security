@@ -516,7 +516,9 @@ export function createValidationSessionCli(
             const chunks: Buffer[] = [];
             for await (const data of context.recordsInput)
               chunks.push(Buffer.from(data));
-            input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const json = Buffer.concat(chunks).toString("utf8");
+            // PowerShell can prefix piped input with a BOM; 5.1 can add two.
+            input = JSON.parse(json.replace(/^\uFEFF+/u, ""));
           } else if (needsInput && tool.name !== "init") {
             throw new CodexSecurityError(
               "Use --json-stdin to provide input for " + tool.name + ".",
