@@ -38,7 +38,6 @@ import type {
   DeepScanRunState,
   DeepScanStore,
   DeepScanWorkerMutation,
-  DraftSubmissionFailure,
   PersistedDeepScanWorker,
   WorkerAttribution,
 } from "./types.js";
@@ -258,7 +257,7 @@ export class DeepScanWorkerRunner {
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
-      let retryKind: DraftSubmissionFailure | "validation" = "transport";
+      let failure: CodexWorkerResult["draftSubmissionFailure"] = "transport";
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
         ...worker,
@@ -412,19 +411,18 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
-        retryKind = result.diagnostics?.some(
-          (item) => item.code === "sandbox_namespace_exhausted",
-        )
-          ? "validation"
-          : (result.draftSubmissionFailure ?? "validation");
+        failure = result.draftSubmissionFailure;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
           artifacts,
           resultPath,
           scanId,
           run,
-        ).catch((validationError) => {
-          throw withWorkerDiagnostics(validationError, result, artifactDir);
+        ).catch((cause) => {
+          const error = withWorkerDiagnostics(cause, result, artifactDir);
+          // Namespace exhaustion takes precedence over the last tool failure.
+          if (error.code === "sandbox_namespace_exhausted") failure = undefined;
+          throw error;
         });
         if (signal.aborted) return await cancel(receipt.threadId);
         outcome = "validated";
@@ -442,10 +440,10 @@ export class DeepScanWorkerRunner {
           onNonRetryableError(error);
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
-        const validationStarted = retryKind !== "transport";
         const normalized = asError(error);
+        const validationFailure = failure !== "transport";
         if (attempt === maximumAttempts) {
-          const replaceableFailureKind = validationStarted
+          const replaceableFailureKind = validationFailure
             ? "invalid_discovery_artifacts"
             : "transient_error";
           await this.options.store.updateWorker({
@@ -468,21 +466,20 @@ export class DeepScanWorkerRunner {
         });
         if (
           receipt.threadId &&
-          (retryKind !== "validation" ||
-            isMissingWorkerResult(normalized, artifactDir))
+          (failure || isMissingWorkerResult(normalized, artifactDir))
         ) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
           resumableThreadId = receipt.threadId;
-          continuationPrompt = validationStarted
+          continuationPrompt = validationFailure
             ? standardScanCompletionContinuation(attempt)
             : transientExecutionContinuation(attempt);
-          if (retryKind === "rejected")
+          if (failure === "rejected")
             continuationPrompt += "\n" + validationFeedback(normalized);
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;
-          if (validationStarted) {
+          if (validationFailure) {
             executionPromptPath = await writeValidationRetryPrompt(
               promptPath,
               attempt,
@@ -497,7 +494,7 @@ export class DeepScanWorkerRunner {
         );
         await finishAttempt("failed");
         const delayMs =
-          retryKind === "rejected"
+          failure === "rejected"
             ? 0
             : Math.ceil(
                 this.options.retryDelaysMs[attempt - 1] *
@@ -556,7 +553,7 @@ function withWorkerDiagnostics(
   validationError: unknown,
   { diagnostics = [], draftCall }: CodexWorkerResult,
   artifactDir: string,
-): Error {
+): Error & { code?: string } {
   const normalized = asError(validationError);
   if (normalized instanceof DeepScanNonRetryableError) return normalized;
   if (draftCall && isMissingWorkerResult(normalized, artifactDir)) {
@@ -583,13 +580,10 @@ function withWorkerDiagnostics(
     `${diagnostics.map((item) => item.message).join(" ")} Deterministic artifact validation also reported: ${normalized.message}`,
     { cause: normalized },
   );
-  Object.defineProperty(combined, "code", {
+  return Object.defineProperty(combined, "code", {
     value: diagnostic.code,
     enumerable: true,
-    configurable: false,
-    writable: false,
   });
-  return combined;
 }
 
 function transientExecutionContinuation(attempt: number): string {
