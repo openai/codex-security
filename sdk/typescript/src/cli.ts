@@ -213,7 +213,7 @@ import {
   formatItemCount,
   type DeepScanProgress,
 } from "./scan-progress.js";
-import { asRecord, isRecord as isJsonObject } from "./record.js";
+import { asRecord, isArray, isRecord as isJsonObject } from "./record.js";
 import { suggestOwnersInternal } from "./suggest-owners.js";
 import { parseImportedFindings } from "./findings-import.js";
 import { publishScanToCustom } from "./custom-publish.js";
@@ -2552,9 +2552,13 @@ async function pinPatchCommand(command: CodexCommand, checkout: string) {
     );
   // A script can load mutable dependencies even when its path is pinned.
   // Only launch native binaries, including when npm metadata was present.
-  const file = await open(executable, "r");
   const header = Buffer.alloc(4);
-  await file.read(header).finally(() => file.close());
+  const file = await open(executable, "r");
+  try {
+    await file.read(header);
+  } finally {
+    await file.close();
+  }
   const magic = header.toString("hex");
   const supported =
     process.platform === "win32"
@@ -2577,7 +2581,7 @@ async function checkPatchConfigPaths(
   layers: unknown,
   origins: unknown,
 ) {
-  if (!Array.isArray(layers))
+  if (!isArray(layers))
     throw new ConfigurationError(
       "Codex did not provide the configuration layers required for Standard patching.",
     );
