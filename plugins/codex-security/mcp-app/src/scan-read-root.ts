@@ -401,15 +401,9 @@ function mutateFromDirectory(
   if (result.status === 75)
     throw new ScanOutputChanged("Scan file changed during publication.");
   const message = result.stderr?.toString().trim();
-  if (
-    result.error &&
-    !(
-      result.status === 1 &&
-      message &&
-      (result.error as NodeJS.ErrnoException).code === "EPIPE"
-    )
-  )
-    throw result.error;
+  const error: NodeJS.ErrnoException | undefined = result.error;
+  if (error && !(error.code === "EPIPE" && result.status === 1 && message))
+    throw error;
   if (result.status !== 0)
     throw new Error(
       `${parts.join("/")}: ${message || "could not publish the scan artifact"}`,
