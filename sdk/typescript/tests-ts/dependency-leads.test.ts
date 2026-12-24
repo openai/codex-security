@@ -246,7 +246,8 @@ test.each([
   ["reads the whole OSV archive if it is replaced midway", "replaced"],
   ["reads the whole OSV archive if a smaller one replaces it", "smaller"],
   ["reads the whole OSV archive if a proxy ignores a later range", "ignored"],
-  ["reads the whole OSV archive if a later range comes back short", "short"],
+  ["reads the whole OSV archive if a later range starts elsewhere", "shifted"],
+  ["reads the whole OSV archive if a later range is cut off", "cut off"],
   ["reads the whole OSV archive if a proxy rejects ranges", "rejected"],
 ])("%s", async (_, kind) => {
   const name = "codec";
@@ -279,13 +280,14 @@ test.each([
       return new Response(current, { headers: { etag } });
     }
     const [, from, to] = /^bytes=(\d*)-(\d+)$/.exec(range)!;
-    const start = from ? Number(from) : current.length - Number(to);
-    let end = from ? Number(to) + 1 : current.length;
-    if (kind === "short" && turn === 2) end -= 100;
+    const shift = kind === "shifted" && turn === 2 ? 10 : 0;
+    const start = (from ? Number(from) : current.length - Number(to)) + shift;
+    const end = (from ? Number(to) + 1 : current.length) + shift;
     sent.push(end - start);
     if (kind === "rejected" || start >= current.length)
       return new Response(null, { status: 416 });
-    return new Response(current.subarray(start, end), {
+    const missing = kind === "cut off" && turn === 2 ? 100 : 0;
+    return new Response(current.subarray(start, end - missing), {
       status: 206,
       headers: {
         etag,

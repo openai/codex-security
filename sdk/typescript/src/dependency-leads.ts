@@ -69,15 +69,15 @@ function* advisoryRanges(archive: Buffer) {
 // advisories and leave the rest empty. These parts are the same for every
 // project, so the requests reveal nothing about its packages.
 async function fetchArchive(get: (range: string) => Promise<Response>) {
-  const tail = await get("-65557");
-  const bytes = Buffer.from(await tail.arrayBuffer());
-  const size = Number(tail.headers.get("content-range")?.split("/")[1]);
+  // A ZIP archive ends with a 22-byte record and up to 65,535 bytes of comment.
+  const length = 65_557;
+  const tail = await get(`-${length}`);
   // A proxy can ignore the range and send the whole archive.
-  if (tail.status !== 206 || bytes.length === size) return bytes;
+  if (tail.status !== 206) return Buffer.from(await tail.arrayBuffer());
+  const size = Number(tail.headers.get("content-range")?.split("/")[1]);
   const archive = Buffer.alloc(size);
-  bytes.copy(archive, size - bytes.length);
-  for (const { start, end } of advisoryRanges(archive)) {
-    const part = await get(`${start}-${end - 1}`);
+  // Every part must be the exact range, from the same version of the archive.
+  const add = async (part: Response, start: number, end: number) => {
     if (
       part.headers.get("etag") !== tail.headers.get("etag") ||
       part.headers.get("content-range") !== `bytes ${start}-${end - 1}/${size}`
@@ -85,8 +85,13 @@ async function fetchArchive(get: (range: string) => Promise<Response>) {
       await part.body?.cancel();
       throw new Error("Unexpected range response.");
     }
-    Buffer.from(await part.arrayBuffer()).copy(archive, start);
-  }
+    const bytes = Buffer.from(await part.arrayBuffer());
+    if (bytes.length !== end - start) throw new Error("Incomplete range.");
+    bytes.copy(archive, start);
+  };
+  await add(tail, size - length, size);
+  for (const { start, end } of advisoryRanges(archive))
+    await add(await get(`${start}-${end - 1}`), start, end);
   return archive;
 }
 
