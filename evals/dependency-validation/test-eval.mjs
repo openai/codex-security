@@ -576,10 +576,11 @@ test("the optional suite grades a caller's actual route and config in the same a
   assert.equal(untraced.verdictLabelCorrect, true);
   const other = { ...complete, location: "worker" };
   assert.equal(grade([complete, other]).pass, true);
-  const falseAlarm = grade([
-    { ...other, verdict: "potentially_exploitable" },
-    complete,
+  const positive = { ...other, verdict: "potentially_exploitable" };
+  assert.deepEqual(grade([complete, positive]).errors, [
+    "positive finding contradicts final result",
   ]);
+  const falseAlarm = grade([positive, complete]);
   assert.equal(falseAlarm.pass, false);
   assert.equal(falseAlarm.verdictLabelCorrect, false);
   assert.equal(falseAlarm.location, "inbox");
