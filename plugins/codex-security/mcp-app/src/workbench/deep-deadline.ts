@@ -1,5 +1,8 @@
 import { hash } from "node:crypto";
-import { recoverUnsealedFindings } from "./retained-findings";
+import {
+  recoverUnsealedFindings,
+  type UnsealedFindingsDocument,
+} from "./retained-findings";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { recoverSavedDraft } from "../artifact-scan-draft";
@@ -113,7 +116,7 @@ export async function prepareDeepDeadline(
   // each unfinished worker finding independently before combining it with
   // that authoritative parent, keeping all valid siblings.
   if (isArray(draft.findings) && draft.findings.length > plan.workerStart) {
-    const worker = {
+    const worker: UnsealedFindingsDocument = {
       documentType: "codex-security.findings",
       schemaVersion: "1.0",
       scanId: id,
@@ -129,7 +132,7 @@ export async function prepareDeepDeadline(
     };
     const discarded = await recoverUnsealedFindings(
       { id, target: binding.target, scope: binding.scope },
-      worker,
+      { document: worker },
       dir,
       plan.warnings,
       undefined,

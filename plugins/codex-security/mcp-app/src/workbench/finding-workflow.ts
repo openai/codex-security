@@ -1,4 +1,9 @@
-import type { WorkflowSource } from "../finding-store";
+import {
+  workflowBinding,
+  type WorkflowBinding,
+  type WorkflowSource,
+} from "../finding-store";
+import { requireSqliteText } from "./database";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { lstatSync } from "node:fs";
@@ -29,7 +34,7 @@ const bindings = {
   scanDir: "scan_dir",
   artifactDigest: "artifact_digest",
   destination: "destination",
-} as const;
+} as const satisfies Record<Exclude<keyof WorkflowBinding, "scope">, string>;
 const stages = ["scan", "publish", "dedupe"] as const;
 type Stage = (typeof stages)[number];
 type RecordValue = Record<string, unknown>;
@@ -88,6 +93,7 @@ function initial(id: string): State {
   };
 }
 function read(db: DatabaseSync, id: string): State | null {
+  requireSqliteText([id]);
   const row = db
     .prepare(
       `SELECT json_object(${quoted},'cost',s.cost_json) AS data
@@ -281,12 +287,10 @@ function change(
   db: DatabaseSync,
   id: string,
   args: RecordValue,
-  binding: RecordValue,
+  binding: WorkflowBinding,
 ) {
   const state = read(db, id) ?? initial(id);
   for (const [field, value] of Object.entries(binding)) {
-    if (!Object.hasOwn(bindings, field) && field !== "scope")
-      throw new Error("Unknown workflow binding.");
     if (Object.hasOwn(state, field) && !isDeepStrictEqual(state[field], value))
       throw new Error(
         `Workflow ${id} is already bound to a different ${field}. Use another --workflow-id.`,
@@ -364,7 +368,11 @@ export async function findingWorkflow(db: DatabaseSync, payload: unknown) {
   )
     throw new Error("workflowId must be a nonempty string.");
   const { id } = payload;
-  const binding = isRecord(payload.binding) ? payload.binding : {};
+  const parsed = workflowBinding.safeParse(payload.binding ?? {});
+  if (!parsed.success) throw new Error("Unknown workflow binding.");
+  const binding = parsed.data;
+  const { scope, ...fields } = binding;
+  requireSqliteText([scope?.repositoryId, ...Object.values(fields)]);
   const recheck =
     payload.replay === true
       ? await verifyReplay(db, String(binding.scanId))

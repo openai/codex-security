@@ -1,3 +1,4 @@
+import type { Comparison } from "./comparison-schema";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hasRequiredFindingText } from "../contract-values";
@@ -5,22 +6,7 @@ import { parseJsonNumbers, rawJsonNumber } from "../helpers/json";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
 
-type Pair = {
-  beforeOccurrenceId: string;
-  afterOccurrenceId: string;
-  reason: string;
-};
-
-export type Comparison = {
-  matches: {
-    beforeOccurrenceIds: string[];
-    afterOccurrenceIds: string[];
-    reason: string;
-    confidence: "high";
-  }[];
-  uncertain: Pair[];
-  related?: Pair[];
-};
+export type { Comparison };
 
 export function parseComparisons(beforeScanId: string, matchesJson: string) {
   let payload: unknown;

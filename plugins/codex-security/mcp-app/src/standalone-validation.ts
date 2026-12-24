@@ -50,6 +50,7 @@ export async function savedValidationAssessments(
   _scanId: string,
   _repositoryPath: string,
   _occurrenceIds: readonly string[],
+  _sealManifestDigest?: string,
 ): Promise<Map<string, unknown[]>> {
   return new Map();
 }

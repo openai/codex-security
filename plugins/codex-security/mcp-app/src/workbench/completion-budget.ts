@@ -1,3 +1,4 @@
+import type { SQLOutputValue } from "node:sqlite";
 import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
@@ -21,6 +22,10 @@ import {
   scanRecipe,
 } from "./scan-contract";
 
+type Discovery = Record<
+  "status" | "terminal_reason" | "manifest_path",
+  SQLOutputValue
+>;
 type Row = Record<string, unknown>;
 const deferredReason =
   "Validation was deferred because the scan reached its cost limit";
@@ -112,7 +117,7 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
 /** Preserve terminal discovery in memory. Publish only after contract validation. */
 export function budgetDraft(
   scan: CompletionScan,
-  run: CompletionScan | undefined,
+  run: Discovery | undefined,
   measured: Row | undefined,
   message: string | undefined,
   manifest: Row | undefined,

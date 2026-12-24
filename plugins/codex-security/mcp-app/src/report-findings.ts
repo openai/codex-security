@@ -8,7 +8,7 @@ import {
   assessmentLines,
   evidenceCatalog,
 } from "./report-evidence";
-import { attackChains } from "./report-leads";
+import { linkedCveRows } from "./report-leads";
 import {
   blockText,
   bulletSection,
@@ -234,10 +234,7 @@ export function findingSection(
     `| Confidence rationale | ${cell(confidence.rationale)} |`,
     `| Category | ${cell(taxonomy.category)} |`,
     `| CWE | ${cell(taxonomy.cwe.join(", "))} |`,
-    ...attackChains([f]).map(
-      ({ cves }) =>
-        `| Linked CVEs | ${cves || "None"} · [How they link](#attack-chains) |`,
-    ),
+    ...linkedCveRows(f),
     `| Affected lines | ${paths.replaceAll("|", "\\|")} |`,
   ];
   function section(label: string, content: string) {

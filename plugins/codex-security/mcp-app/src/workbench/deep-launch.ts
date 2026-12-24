@@ -23,7 +23,7 @@ import {
 } from "./running-scan";
 import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
 import { deepSetup, inspectSetup } from "./setup-inspection";
-import { dataVersion, transaction } from "./transaction";
+import { dataVersion, transaction, type SyncValue } from "./transaction";
 
 export const launch = begin.omit({ scanId: true }).extend({
   targetPath: z.string(),
@@ -46,7 +46,7 @@ const terminal = `
     AND r.terminal_reason IN ('capped','saturated') AND r.manifest_path IS NOT NULL
     AND r.completed_at IS NOT NULL`;
 
-export async function launchDeepScan<T>(
+export async function launchDeepScan<T extends SyncValue>(
   db: DatabaseSync,
   decode: TextDecoder,
   args: z.infer<typeof launch>,
@@ -57,7 +57,7 @@ export async function launchDeepScan<T>(
   return retryScanStart(db, () => attemptLaunch(db, decode, args, result));
 }
 
-async function attemptLaunch<T>(
+async function attemptLaunch<T extends SyncValue>(
   db: DatabaseSync,
   decode: TextDecoder,
   args: z.infer<typeof launch>,

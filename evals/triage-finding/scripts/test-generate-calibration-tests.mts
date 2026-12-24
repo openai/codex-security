@@ -6,9 +6,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
-import { generateTests } from "./generate-calibration-tests.mts";
+import {
+  calibrationArgs,
+  generateTests,
+} from "./generate-calibration-tests.mts";
 import runtimeVars from "./runtime-vars.mts";
 import type { CalibrationCase } from "../types.ts";
+
+test("a missing hydration filter or path cannot broaden the command", () => {
+  for (const args of [["--case"], ["--variant"], ["--repo-root", "--dry-run"]])
+    assert.throws(() => calibrationArgs("hydrate", args), {
+      code: "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+    });
+});
 
 const evalDir = path.dirname(import.meta.dirname);
 const json = fs.readFileSync(

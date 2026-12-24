@@ -8,7 +8,12 @@ import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
 
-export function expectedCoverageMode(scan: Row) {
+export function expectedCoverageMode(
+  scan: Record<
+    "mode" | "diff_target_kind" | "recipe_json" | "scope",
+    SQLOutputValue
+  >,
+) {
   if (scan.mode === "diff") {
     switch (scan.diff_target_kind) {
       case "commit":
@@ -17,7 +22,6 @@ export function expectedCoverageMode(scan: Row) {
         return "branch_diff";
       case "working_tree":
         return "working_tree";
-      case null:
       default:
         throw new Error(
           "This migrated diff scan does not have a validated change set.",

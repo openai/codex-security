@@ -35,7 +35,7 @@ export const severityOrder: readonly string[] = lists.findingChoices.severity;
 const rank = (level: string) =>
   severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
 
-function readIndex<T>(
+function readIndex<T extends import("./transaction").SyncValue>(
   path: string,
   read: (database: DatabaseSync, decoder: TextDecoder) => T,
 ) {

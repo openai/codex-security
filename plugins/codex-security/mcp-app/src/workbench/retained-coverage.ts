@@ -22,7 +22,6 @@ import {
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
 import { receiptChecker } from "../coverage-publication";
-import type { FindingsDocument } from "../models";
 import { isArray, isRecord } from "../record";
 import type { CompletionBinding, FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
@@ -768,13 +767,13 @@ export async function captureSavedResults(
   const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
   const discarded: string[] = [];
   async function recoverParentFindings(document: Fields) {
-    const draft = { scanId, findings: document.findings } as FindingsDocument;
+    const draft = { scanId, findings: document.findings };
     const skipped = await recoverUnsealedFindings(
       { id: scanId, target: binding.target, scope },
-      draft,
+      { draft },
       dir,
       warnings,
-      { findingScope: stoppedDiff, beforeReconciliation: true },
+      { findingScope: stoppedDiff },
     );
     document.findings = draft.findings;
     discarded.push(...skipped);

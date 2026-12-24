@@ -6,7 +6,7 @@ import type {
   TraceObservation,
   TraceResult,
   TraceStep,
-  RuleExecution,
+  ReplayExecution,
   NativeMatch,
 } from "./types.ts";
 
@@ -84,7 +84,7 @@ interface ObservedCall {
   witnesses: Map<string, number[]>;
 }
 
-export interface ObservationSummary {
+export type ObservationSummary = {
   received: number;
   retained: number;
   already_recorded: number;
@@ -92,7 +92,7 @@ export interface ObservationSummary {
   witnesses_found: number;
   observed_calls_found: number;
   truncated?: true;
-}
+};
 
 function entityKey({ kind, name, scope }: TraceEntity) {
   return JSON.stringify([kind, name, scope]);
@@ -234,7 +234,7 @@ export class EvidenceGraph {
   private nodes = new Map<string, GraphNode>();
   private facts = new Map<string, Fact>();
   private paths = new Set<Fact>();
-  private ruleExecutions = new Map<string, RuleExecution>();
+  private ruleExecutions = new Map<string, ReplayExecution>();
   private witnesses = new Map<string, Witness>();
   private observedCalls = new Map<string, ObservedCall>();
   private runtimeNodes = new Set<GraphNode>();
@@ -460,7 +460,16 @@ export class EvidenceGraph {
     return fact;
   }
 
-  addTrace(result: TraceResult, queueServices = true) {
+  addTrace(
+    result: {
+      scopes: Array<
+        Pick<TraceResult["scopes"][number], "evidence" | "textMatches"> & {
+          ruleExecution?: ReplayExecution;
+        }
+      >;
+    },
+    queueServices = true,
+  ) {
     for (const { evidence, textMatches, ruleExecution } of result.scopes) {
       if (
         ruleExecution &&
