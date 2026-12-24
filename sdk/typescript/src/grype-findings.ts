@@ -42,22 +42,22 @@ function parseSource(source: unknown) {
   // Windows roots are case-insensitive. Preserve filename and member spelling.
   const fold = (s: string) => (windows ? s.toLowerCase() : s);
   const prefix = fold(checkout);
-  function location(value: unknown, virtual: string, java: boolean) {
+  function native(value: unknown, windowsNames: boolean, stripRoot = true) {
+    let name = text(value) ?? "";
+    if (windowsNames) name = name.replaceAll("\\", "/");
+    return stripRoot && fold(name.slice(0, checkout.length)) === prefix
+      ? name.slice(checkout.length)
+      : name;
+  }
+  function location(value: unknown, java: boolean) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
     // Backslashes can be literal POSIX characters.
     const windowsNames =
       windows ||
       (local && [path, fullPath].some((p) => windowsPath.test(text(p) ?? "")));
-    function native(value: unknown, stripRoot = true) {
-      let name = text(value) ?? "";
-      if (windowsNames) name = name.replaceAll("\\", "/");
-      return stripRoot && fold(name.slice(0, checkout.length)) === prefix
-        ? name.slice(checkout.length)
-        : name;
-    }
-    const raw = native(path);
-    const full = native(fullPath);
-    const access = native(accessPath, false);
+    const raw = native(path, windowsNames);
+    const full = native(fullPath, windowsNames);
+    const access = native(accessPath, windowsNames, false);
     const suffixOf = archivePaths(raw, access, java);
     const member = suffixOf(full);
     const tail = suffixOf(access, member, full);
@@ -75,18 +75,57 @@ function parseSource(source: unknown) {
     const outer =
       checkoutPath || raw || file || full.slice(0, full.length - member.length);
     if (!outer) return;
-    // Syft may name a parent archive in fullPath and a deeper member
-    // in accessPath or Java metadata. Extend only a matching parent.
-    let entry = "";
-    for (const name of [member, tail, suffixOf(native(virtual))]) {
-      const suffix = modernMember(name);
-      if (suffix.startsWith(entry + "!/")) entry = suffix;
-      else if (java && suffix.startsWith(entry + ":"))
-        entry += modernMember(suffix.slice(entry.length));
-    }
-    return { path: checkoutPath, outer, entry };
+    const entry = extendMember(modernMember(member), tail, java);
+    return { path: checkoutPath, outer, raw, file, windowsNames, entry };
   }
-  return { imageID, location };
+  function locations(values: unknown[], virtual: string, java: boolean) {
+    const rows = values
+      .map((value) => location(value, java))
+      .filter((v) => v !== undefined);
+    if (!virtual) return rows;
+    const name = (s: string) => s.replace(/^\.?\//u, "");
+    const windowsNames = rows.some((row) => row.windowsNames);
+    const path = name(native(virtual, windowsNames));
+    // Java metadata names one archive. Resolve the longest complete outer
+    // name (which may itself contain !/) before expanding the member once.
+    const unique = new Map<string, (typeof rows)[number]>();
+    const owners = new Set<string>();
+    let boundary = 0;
+    for (const row of rows) {
+      const key = JSON.stringify([row.outer, row.entry]);
+      if (row.path || !unique.has(key)) unique.set(key, row);
+      for (const alias of [row.outer, row.raw, row.file]) {
+        const parent = name(alias);
+        const end = parent.length;
+        if (!end || end < boundary || !path.startsWith(parent)) continue;
+        if (
+          end !== path.length &&
+          path[end] !== ":" &&
+          !path.startsWith("!/", end)
+        )
+          continue;
+        if (end > boundary) owners.clear();
+        boundary = end;
+        owners.add(key);
+      }
+    }
+    if (owners.size === 1) {
+      const [key] = owners;
+      const owner = unique.get(key!)!;
+      owner.entry = extendMember(owner.entry, path.slice(boundary), java);
+    }
+    return unique.values();
+  }
+  return { imageID, locations };
+}
+
+// Syft can identify a deeper member in accessPath or Java metadata.
+function extendMember(entry: string, tail: string, java: boolean) {
+  const suffix = modernMember(tail);
+  if (suffix.startsWith(entry + "!/")) return suffix;
+  if (java && suffix.startsWith(entry + ":"))
+    return entry + modernMember(suffix.slice(entry.length));
+  return entry;
 }
 
 type Source = ReturnType<typeof parseSource>;
@@ -208,10 +247,8 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const installed = text(artifact["version"]);
   const version = installed?.includes("\0") ? null : installed;
   const locationId = installationKey(artifactName, version);
-  for (const value of array(artifact["locations"] ?? [], "Grype locations")) {
-    const location = source.location(value, virtual, java);
-    if (!location) continue;
-    const { path, outer, entry } = location;
+  const all = array(artifact["locations"] ?? [], "Grype locations");
+  for (const { path, outer, entry } of source.locations(all, virtual, java)) {
     if (path) paths.add(path);
     const archive = locationId(outer);
     const chain = entry && entry.split("!/").map(locationId).join("!/");
@@ -348,7 +385,12 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
 // retain every occurrence ID, even when a finding has just one match.
 export function groupedGrypeMatches(input: ExternalFindings) {
   const { read, report, findings } = input;
-  if (report?.["format"] !== grypeReportFormat) return 0;
+  if (report?.["format"] !== grypeReportFormat) {
+    for (const { evidence } of findings)
+      if (evidence.source_data?.["format"] === grypeReportFormat)
+        throw new CodexSecurityError("Missing original Grype report header.");
+    return 0;
+  }
   if (report["native_match_count"] !== read)
     throw new CodexSecurityError("Inconsistent Grype native match count.");
   const source = parseSource(report["source"]);
