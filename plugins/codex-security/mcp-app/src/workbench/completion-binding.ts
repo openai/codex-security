@@ -18,6 +18,7 @@ import type {
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
 import {
+  expectedCoverageMode,
   registeredDiffPaths,
   registeredPathSelection,
   scanContract,
@@ -27,27 +28,6 @@ import { manifestBound } from "./scan-manifest";
 import { selectRow } from "./sqlite-rows";
 
 export type CompletionScan = Record<string, SQLOutputValue>;
-
-export function expectedCoverageMode(scan: CompletionScan) {
-  if (scan.mode === "diff") {
-    switch (scan.diff_target_kind) {
-      case "commit":
-        return "commit";
-      case "range":
-        return "branch_diff";
-      case "working_tree":
-        return "working_tree";
-      default:
-        throw new Error(
-          "This migrated diff scan does not have a validated change set.",
-        );
-    }
-  }
-  const target = scanRecipe(scan)?.target;
-  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
-    return "scoped_path";
-  return scan.mode === "deep" ? "deep_repository" : "repository";
-}
 
 export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = scanRecipe(scan);

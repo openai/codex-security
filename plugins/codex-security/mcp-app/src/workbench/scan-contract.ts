@@ -8,6 +8,27 @@ import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
 
+export function expectedCoverageMode(scan: Row) {
+  if (scan.mode === "diff") {
+    switch (scan.diff_target_kind) {
+      case "commit":
+        return "commit";
+      case "range":
+        return "branch_diff";
+      case "working_tree":
+        return "working_tree";
+      default:
+        throw new Error(
+          "This migrated diff scan does not have a validated change set.",
+        );
+    }
+  }
+  const target = scanRecipe(scan)?.target;
+  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
+    return "scoped_path";
+  return scan.mode === "deep" ? "deep_repository" : "repository";
+}
+
 export function storedDiffTarget(row: Row) {
   if (!row.diff_target_kind) return null;
   return {

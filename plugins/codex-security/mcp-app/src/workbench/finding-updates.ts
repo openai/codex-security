@@ -1,3 +1,4 @@
+import { expectedCoverageMode } from "./scan-contract";
 import { hash } from "node:crypto";
 import { join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -19,7 +20,6 @@ import type { PreparedScanFinalization } from "../scan-finalization";
 import { loadSealedContract } from "../sealed-contract";
 import {
   completionScan,
-  expectedCoverageMode,
   readCompletionFile,
   registeredFindings,
   verifyManifestBinding,

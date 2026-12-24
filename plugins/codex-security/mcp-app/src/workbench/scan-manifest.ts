@@ -1,7 +1,6 @@
 import type { CoverageDocument } from "../models";
 import { hash } from "node:crypto";
 import { posix, resolve } from "node:path";
-import { expectedCoverageMode } from "./completion-binding";
 import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { SealedContractError } from "../contract-values";
@@ -16,7 +15,12 @@ import {
   draftReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
-import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
+import {
+  expectedCoverageMode,
+  isPathList,
+  registeredPathParts,
+  scanContract,
+} from "./scan-contract";
 
 type Row = Record<string, SQLOutputValue>;
 type ObjectValue = Record<string, unknown>;
