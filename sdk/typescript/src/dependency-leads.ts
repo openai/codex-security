@@ -1,4 +1,5 @@
 import { unzipSync } from "fflate";
+import { fromBufferPromise } from "yauzl";
 import { z } from "zod";
 import { isExternalSource } from "./dependency-sources.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
@@ -29,25 +30,19 @@ export const sarifAlternative =
 const isAdvisory = (name: string) =>
   name.endsWith(".json") && !name.startsWith("MAL-");
 
-// fflate handles extraction but doesn't expose ZIP entry offsets. Read only
-// the directory and the runs of advisories, coalescing gaps under 1 MB.
-function* advisoryRanges(zip: Buffer) {
-  const end = zip.lastIndexOf("PK\x05\x06");
-  // npm uses ZIP64 for its record count. Entry offsets still fit in 32 bits.
-  const directory =
-    zip.readUInt32LE(end - 20) === 0x07064b50
-      ? zip.readUInt32LE(zip.readUInt32LE(end - 12) + 48)
-      : zip.readUInt32LE(end + 16);
-  yield { start: directory, end };
-
+// Read the directory before the advisory runs. Adjacent runs separated
+// by less than 1 MB are cheaper to fetch together.
+async function* advisoryRanges(bytes: Buffer, signal: AbortSignal) {
+  const zip = await fromBufferPromise(bytes);
+  // yauzl starts at the ZIP or ZIP64 central directory.
+  const directory = Number(zip.readEntryCursor);
+  yield { start: directory, end: bytes.length };
   const entries = [];
-  for (let at = directory; zip.readUInt32LE(at) === 0x02014b50;) {
-    const extra = at + 46 + zip.readUInt16LE(at + 28);
-    const start = zip.readUInt32LE(at + 42);
+  for await (const entry of zip.eachEntry()) {
+    signal.throwIfAborted();
+    const start = entry.relativeOffsetOfLocalHeader;
     if (start >= directory) throw new Error("Unsupported ZIP offset.");
-    const keep = isAdvisory(zip.toString("utf8", at + 46, extra));
-    entries.push({ start, keep });
-    at = extra + zip.readUInt16LE(at + 30) + zip.readUInt16LE(at + 32);
+    entries.push({ start, keep: isAdvisory(entry.fileName) });
   }
   entries.sort((a, b) => a.start - b.start);
   const runs: { start: number; end: number }[] = [];
@@ -61,7 +56,10 @@ function* advisoryRanges(zip: Buffer) {
   yield* runs;
 }
 
-async function fetchArchive(get: (range: string) => Promise<Response>) {
+async function fetchArchive(
+  get: (range: string) => Promise<Response>,
+  signal: AbortSignal,
+) {
   // ZIP end record plus the maximum comment length.
   const tail = await get("-65557");
   if (tail.status === 200) return tail.bytes();
@@ -84,8 +82,11 @@ async function fetchArchive(get: (range: string) => Promise<Response>) {
   if (suffix.length === size) return suffix;
   if (size > 0xffffffff) throw new Error("Unsupported ZIP size.");
   const zip = Buffer.alloc(size);
-  suffix.copy(zip, size - suffix.length);
-  for (const { start, end } of advisoryRanges(zip)) {
+  const tailStart = size - suffix.length;
+  suffix.copy(zip, tailStart);
+  for await (const { start, end: stop } of advisoryRanges(zip, signal)) {
+    const end = Math.min(stop, tailStart);
+    if (start >= end) continue;
     const part = await get(`${start}-${end - 1}`);
     if (part.status === 200) return part.bytes();
     (await read(part, start, end)).copy(zip, start);
@@ -116,12 +117,15 @@ async function* fetchAdvisories(
     unzipSync(archive, { filter: ({ name }) => isAdvisory(name) });
   try {
     let files;
-    try {
-      files = unzip(await fetchArchive(get));
-    } catch {
-      deadline.throwIfAborted();
-      files = unzip(await (await get()).bytes());
+    // Only these supported ecosystems have large runs of MAL records.
+    if (ecosystem === "npm" || ecosystem === "PyPI") {
+      try {
+        files = unzip(await fetchArchive(get, deadline));
+      } catch {
+        deadline.throwIfAborted();
+      }
     }
+    files ??= unzip(await (await get()).bytes());
     const names = Object.keys(files).sort();
     if (!names.length) throw new Error("Empty vulnerability archive.");
     // ZIP entry order can change between downloads of the same advisories.

@@ -61,8 +61,9 @@ test("matches active OSV advisories at every severity for affected releases only
   const { matches, alerts, advisories } = await matchDependencies(
     [pin, { ...pin, version: "v2.0.0" }],
     new AbortController().signal,
-    async () =>
-      osvArchive(
+    async (_, { headers }) => {
+      expect(new Headers(headers).has("range")).toBe(false);
+      return osvArchive(
         advisory,
         { ...advisory, id: "withdrawn", withdrawn: "2024-01-01" },
         ...["MODERATE", "LOW", "UNRATED"].map((severity) => ({
@@ -70,7 +71,8 @@ test("matches active OSV advisories at every severity for affected releases only
           database_specific: severity === "UNRATED" ? {} : { severity },
           affected: [{ package: pin, versions: [pin.version] }],
         })),
-      ),
+      );
+    },
   );
 
   expect(matches).toEqual([pin]);
@@ -274,7 +276,7 @@ test.each([
   const sent: number[] = [];
   const request: LeadRequest = async (_, { headers }) => {
     const turn = sent.length;
-    const current = turn < (kind === "smaller" ? 1 : 2) ? earlier : archive;
+    const current = turn === 0 ? earlier : archive;
     const etag = current === archive ? '"new"' : '"old"';
     const range = new Headers(headers).get("range");
     if (!range || (kind === "ignored" && turn === 1)) {
@@ -282,13 +284,13 @@ test.each([
       return new Response(current, { headers: { etag } });
     }
     const [, from, to] = /^bytes=(\d*)-(\d+)$/.exec(range)!;
-    const shift = kind === "shifted" && turn === 2 ? 10 : 0;
+    const shift = kind === "shifted" && turn === 1 ? 10 : 0;
     const start = (from ? Number(from) : current.length - Number(to)) + shift;
     const end = (from ? Number(to) + 1 : current.length) + shift;
     sent.push(end - start);
     if (kind === "rejected" || start >= current.length)
       return new Response(null, { status: 416 });
-    const missing = kind === "cut off" && turn === 2 ? 100 : 0;
+    const missing = kind === "cut off" && turn === 1 ? 100 : 0;
     return new Response(current.subarray(start, end - missing), {
       status: 206,
       headers: {
@@ -310,9 +312,9 @@ test.each([
     "PYSEC-1",
   ]);
   if (kind === "regular" || kind === "ZIP64") {
-    // The end, the directory, and one part on each side of MAL-large.
-    expect(sent).toHaveLength(4);
-    expect(Math.max(...sent)).toBeLessThan(2_000_000);
+    // The suffix already includes the directory and the last advisory.
+    expect(sent).toHaveLength(2);
+    expect(sent[0]! + sent[1]!).toBeLessThan(70_000);
   } else expect(sent.at(-1)).toBe(archive.length);
   if (["untagged", "weak", "ignored"].includes(kind))
     expect(sent).toHaveLength(2);
