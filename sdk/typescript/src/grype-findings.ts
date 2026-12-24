@@ -28,6 +28,8 @@ const registries = new Map([
   ["dart-pub", "pub"],
   ["dotnet", "nuget"],
   ["erlang-otp", "otp"],
+  ["github-action", "github"],
+  ["github-action-workflow", "github"],
   ["go-module", "golang"],
   ["java-archive", "maven"],
   ["jenkins-plugin", "maven"],
@@ -154,7 +156,9 @@ function parseMatch(value: unknown, source: Source) {
     source,
   );
   const fixed_versions = strings(asRecord(vulnerability["fix"])?.["versions"]);
-  const name = registry === "pypi" ? pythonName(pkg.name) : pkg.name;
+  let name = pkg.name;
+  if (registry === "pypi") name = pythonName(name);
+  if (registry === "nuget" || registry === "github") name = name.toLowerCase();
   const identity = [registry, advisory, name, members];
   if (arch) identity.push(arch);
   const aliases = new Set([advisory]);

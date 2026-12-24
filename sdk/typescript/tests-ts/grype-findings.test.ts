@@ -25,13 +25,8 @@ function project(fields: object, target = ".") {
 
 test("imports every installation of one vulnerable package, updates it in place and keeps it local", async () => {
   await using fixture = await local(remote);
-  const bundled = match({
-    ...first.artifact,
-    id: "bundled",
-    purl: "",
-    type: "npm",
-    language: "javascript",
-  });
+  const native = { type: "npm", language: "javascript", purl: "" };
+  const bundled = match({ ...first.artifact, ...native, id: "bundled" });
   const upgraded = structuredClone(first);
   upgraded.artifact.version = "2.0.0";
   upgraded.artifact.purl = "pkg:npm/%40example/parser@2.0.0";
@@ -527,21 +522,23 @@ test("Python metadata can change distribution spelling and drop files across ver
   ]);
 });
 
-test("egg metadata without a PURL or versioned path retains its Python identity", () => {
-  const base = {
-    name: "Parser",
-    type: "python",
-    purl: "",
-    locations: [{ path: "lib/parser.egg-info/PKG-INFO" }],
-  };
-  const id = (fields: object) =>
-    project({ ...base, ...fields }).source_finding_id;
-  const first = id({});
-  expect(id({ name: "parser" })).toBe(first);
-  expect(id({ purl: "pkg:pypi/parser@1.0.0" })).toBe(first);
-  base.locations.push({ path: "lib/parser.egg-info/requires.txt" });
-  expect(id({})).toBe(first);
-  expect(
-    id({ locations: [{ path: "src/parser.egg-info/PKG-INFO" }] }),
-  ).not.toBe(first);
+test("native Python and NuGet IDs survive adding a package URL", () => {
+  for (const [type, registry, path] of [
+    ["python", "pypi", "lib/parser.egg-info/PKG-INFO"],
+    ["dotnet", "nuget", "lib/Parser.dll"],
+  ] as const) {
+    const file = (path: string) => ({ path });
+    const base = { type, name: "Parser", purl: "", locations: [file(path)] };
+    const id = (fields: Partial<typeof base> = {}) =>
+      project({ ...base, ...fields }).source_finding_id;
+    const first = id();
+    expect(id({ name: "parser" })).toBe(first);
+    expect(id({ purl: `pkg:${registry}/parser@1.0.0` })).toBe(first);
+    const other = file(path.replace("lib/", "Lib/"));
+    expect(id({ locations: [other] })).not.toBe(first);
+    if (type === "python") {
+      base.locations.push(file("lib/parser.egg-info/requires.txt"));
+      expect(id()).toBe(first);
+    }
+  }
 });
