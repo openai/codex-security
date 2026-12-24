@@ -69,21 +69,24 @@ function* advisoryRanges(archive: Buffer) {
 // advisories and leave the rest empty. These parts are the same for every
 // project, so the requests reveal nothing about its packages.
 async function fetchArchive(get: (range: string) => Promise<Response>) {
+  const read = async (response: Response) =>
+    Buffer.from(await response.arrayBuffer());
   const tail = await get("-65557");
-  const bytes = Buffer.from(await tail.arrayBuffer());
+  const bytes = await read(tail);
   const size = Number(tail.headers.get("content-range")?.split("/")[1]);
-  // A proxy can ignore the range and send the whole archive.
+  // A proxy can ignore any of these ranges and send the whole archive.
   if (tail.status !== 206 || bytes.length === size) return bytes;
   const archive = Buffer.alloc(size);
   bytes.copy(archive, size - bytes.length);
   for (const { start, end } of advisoryRanges(archive)) {
     const part = await get(`${start}-${end - 1}`);
+    if (part.status !== 206) return read(part);
     // If OSV replaced the archive between requests, read the new one whole.
     if (part.headers.get("etag") !== tail.headers.get("etag")) {
       await part.body?.cancel();
-      return Buffer.from(await (await get("0-")).arrayBuffer());
+      return read(await get("0-"));
     }
-    Buffer.from(await part.arrayBuffer()).copy(archive, start);
+    (await read(part)).copy(archive, start);
   }
   return archive;
 }

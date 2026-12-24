@@ -241,10 +241,11 @@ function zip64(archive: Buffer) {
 }
 
 test.each([
-  ["skips malware records when it downloads an OSV archive", "regular"],
-  ["skips malware records when it downloads a ZIP64 OSV archive", "ZIP64"],
-  ["reads the whole OSV archive if it is replaced midway", "replaced"],
-])("%s", async (_, kind) => {
+  ["skips malware records when it downloads an OSV archive", "regular", 4],
+  ["skips malware records when it downloads a ZIP64 OSV archive", "ZIP64", 4],
+  ["reads the whole OSV archive if it is replaced midway", "replaced", 4],
+  ["uses the whole OSV archive if a proxy sends it midway", "whole", 2],
+])("%s", async (_, kind, requests) => {
   const name = "codec";
   const build = (...ids: string[]) => {
     const files = ids.map((id) => {
@@ -266,6 +267,11 @@ test.each([
   const sent: number[] = [];
   const request: LeadRequest = async (_, { headers }) => {
     const current = sent.length < 2 ? earlier : archive;
+    const etag = `"${current.length}"`;
+    if (kind === "whole" && sent.length === 1) {
+      sent.push(current.length);
+      return new Response(current, { headers: { etag } });
+    }
     const range = new Headers(headers).get("range") ?? "bytes=0-";
     const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(range)!;
     const start = from ? Number(from) : current.length - Number(to);
@@ -274,7 +280,7 @@ test.each([
     return new Response(current.subarray(start, end), {
       status: 206,
       headers: {
-        etag: `"${current.length}"`,
+        etag,
         "content-range": `bytes ${start}-${end - 1}/${current.length}`,
       },
     });
@@ -291,8 +297,10 @@ test.each([
   ]);
   // The end, the directory, and one part on each side of MAL-large. A
   // replaced archive is read whole instead of its second part.
-  expect(sent).toHaveLength(4);
-  expect(Math.max(...sent) < 2_000_000).toBe(kind !== "replaced");
+  expect(sent).toHaveLength(requests);
+  expect(Math.max(...sent) > 2_000_000).toBe(
+    kind === "replaced" || kind === "whole",
+  );
 });
 
 test("matches only installed copies and preserves every location for source review", async () => {
