@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
+import { installedPackages } from "../src/installed-packages.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -111,6 +112,13 @@ test("dependency alerts names uv releases it skipped until they are installed", 
     const { results } = JSON.parse(stdout.text()).runs[0];
     return { results, stderr: stderr.text() };
   }
+  const strict = () =>
+    installedPackages({
+      repository: tmp.path,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    });
+  await expect(strict()).rejects.toThrow("Skipped 1 Python release");
   const skipped = await alerts();
   expect(skipped.results).toEqual([]);
   expect(skipped.stderr).toContain(
@@ -120,6 +128,7 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   const installed = join(tmp.path, "api/.venv/codec-1.0.dist-info");
   await mkdir(installed, { recursive: true });
   await writeFile(join(installed, "METADATA"), "Name: codec\nVersion: 1.0\n");
+  expect(await strict()).toHaveLength(2);
   const found = await alerts();
   expect(found.results).toHaveLength(1);
   expect(found.stderr).not.toContain("Skipped");

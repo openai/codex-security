@@ -62,8 +62,9 @@ if any match lacks source.
 `uv.lock` records the index that each release came from. Only releases from PyPI
 are checked, because a private index can reuse a public package name. If your
 project locks through a mirror or a company index, a warning counts the skipped
-releases and names the index. Run `uv sync` in the checkout to check the
-installed versions instead.
+releases and names the index. With `--on-lead-resolution-failure=fail`, the
+scan stops if any of these releases remain unchecked. For a trusted project,
+run `uv sync` in the checkout to check the installed versions.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 

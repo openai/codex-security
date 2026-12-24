@@ -180,6 +180,10 @@ export async function installedPackages({
     (a, b) => Number(a.locked) - Number(b.locked) || inventoryOrder(a, b),
   );
 
+  function incomplete(message: string) {
+    if (!warn) throw new ConfigurationError(message);
+    warn(message);
+  }
   const malformed: string[] = [];
   async function read({ path, parse, locked }: MetadataFile) {
     const packages = await withRegularInputFile(
@@ -237,19 +241,19 @@ export async function installedPackages({
     for (const result of await readBatch(batch.map(read))) record(result);
   }
   if (malformed.length) {
-    const message = `Could not parse ${malformed.length} dependency lockfile${malformed.length === 1 ? "" : "s"}: ${malformed.sort().slice(0, 3).join(", ")}.`;
-    if (!warn) throw new ConfigurationError(message);
-    warn(message);
+    incomplete(
+      `Could not parse ${malformed.length} dependency lockfile${malformed.length === 1 ? "" : "s"}: ${malformed.sort().slice(0, 3).join(", ")}.`,
+    );
   }
   // An installed copy or another lockfile can still identify a skipped release.
   const unchecked = skipped.filter(({ key }) => !releases.has(key));
-  if (warn && unchecked.length) {
+  if (unchecked.length) {
     const count = new Set(unchecked.map(({ key }) => key)).size;
     const paths = examples(unchecked.map(({ path }) => path));
     const hosts = examples(
       unchecked.map(({ index }) => URL.parse(index)?.host || index),
     );
-    warn(
+    incomplete(
       `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${paths} because the index (${hosts}) is not PyPI. Install the project in the checkout to check ${count === 1 ? "it" : "them"}.`,
     );
   }
