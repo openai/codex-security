@@ -46,9 +46,10 @@ function configurationPath(scanId: string): string {
 }
 
 /** Called after get-scan authorizes the caller's remediation claim. */
-export async function withAssignedAssessment(
-  context: JsonObject,
-): Promise<JsonObject> {
+export async function withAssignedAssessment({
+  sealManifestDigest,
+  ...context
+}: JsonObject): Promise<JsonObject> {
   const scan = asRecord(context.scan);
   if (!Array.isArray(scan?.findings)) return context;
   // Only a protected host record can supply this field.
@@ -73,6 +74,7 @@ export async function withAssignedAssessment(
       scan.scanId,
       scan.targetPath,
       [finding.occurrenceId],
+      typeof sealManifestDigest === "string" ? sealManifestDigest : undefined,
     );
     const assessments = saved.get(finding.occurrenceId);
     if (assessments?.length) finding.validationAssessments = assessments;

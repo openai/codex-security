@@ -10927,7 +10927,7 @@ async function selectSavedFindings(
 
 /** Use the same host-only evidence for inline and reopened remediation. */
 async function remediationFindings(
-  { scanId, repository, findings }: SelectedFindings,
+  { scanId, repository, findings, sealManifestDigest }: SelectedFindings,
   dependencies: CliDependencies,
 ): Promise<Finding[]> {
   const assessments = await savedValidationAssessments(
@@ -10935,6 +10935,7 @@ async function remediationFindings(
     scanId,
     repository,
     findings.map((finding) => finding.occurrenceId),
+    sealManifestDigest,
   );
   return findings.map((item) => {
     const finding = withoutValidationAssessments(item);
