@@ -249,25 +249,35 @@ export async function installedPackages({
       `Could not parse ${malformed.size} dependency lockfile${malformed.size === 1 ? "" : "s"}: ${examples([...malformed])}.`,
     );
   }
-  // An installed copy or another lockfile can still identify a skipped release.
-  const missing = Map.groupBy(
-    skipped.filter(({ path }) => !malformed.has(path)),
-    ({ key }) => key,
-  );
-  for (const pin of releases.values()) {
-    if (!missing.size) break;
-    if (pin.ecosystem === "PyPI") missing.delete(uvKey(pin));
-  }
-  const count = missing.size;
-  if (count) {
-    const unchecked = [...missing.values()].flat();
-    const paths = examples(unchecked.map(({ path }) => path));
-    const hosts = examples(unchecked.map(({ host }) => host));
-    incomplete(
-      `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${paths} because the index (${hosts}) is not PyPI. Install the project in the checkout to check ${count === 1 ? "it" : "them"}.`,
-    );
-  }
   const packages = [...releases.values()];
+  if (skipped.length) {
+    // An installed copy belongs to the nearest uv project. A public pin
+    // in a different project can't account for a private index.
+    const installed = new Map<string, Set<string>>();
+    for (const { path } of files)
+      if (posix.basename(path) === "uv.lock")
+        installed.set(posix.dirname(path), new Set());
+    for (const pin of packages) {
+      if (pin.ecosystem !== "PyPI") continue;
+      for (const location of pin.locations) {
+        let dir = posix.dirname(location);
+        while (dir !== "." && !installed.has(dir)) dir = posix.dirname(dir);
+        installed.get(dir)?.add(uvKey(pin));
+      }
+    }
+    const unchecked = skipped.filter(
+      ({ path, key }) =>
+        !malformed.has(path) && !installed.get(posix.dirname(path))?.has(key),
+    );
+    const count = new Set(unchecked.map(({ key }) => key)).size;
+    if (count) {
+      const paths = examples(unchecked.map(({ path }) => path));
+      const hosts = examples(unchecked.map(({ host }) => host));
+      incomplete(
+        `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${paths} because the index (${hosts}) is not PyPI. Install the project in the checkout to check ${count === 1 ? "it" : "them"}.`,
+      );
+    }
+  }
   assignPythonSites(packages);
   return packages;
 }

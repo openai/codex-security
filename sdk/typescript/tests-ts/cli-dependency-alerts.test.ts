@@ -89,10 +89,10 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   const mirror = 'registry = "https://mirror.example/simple"';
   const pypi = 'registry = "https://pypi.org/simple"';
   const app = pin("app", 'editable = "."') + pin("codec", mirror);
-  // One lockfile gets "shared" from PyPI, so that release is checked.
+  // The nested project gets "shared" from PyPI. The app uses a mirror.
   const locks = {
     api: app + pin("shared", mirror),
-    worker:
+    "api/worker":
       pin("codec", 'registry = "broken:secret"', "1.0.0") +
       pin("shared", pypi, "1.0.0"),
   };
@@ -120,19 +120,28 @@ test("dependency alerts names uv releases it skipped until they are installed", 
       excludePaths: [],
       signal: new AbortController().signal,
     });
-  await expect(strict()).rejects.toThrow("Skipped 1 Python release");
+  await expect(strict()).rejects.toThrow("Skipped 2 Python releases");
   const skipped = await alerts();
   expect(skipped.results).toEqual([]);
   expect(skipped.stderr).toContain(
-    "Skipped 1 Python release in api/uv.lock, worker/uv.lock because the index (mirror.example, unknown) is not PyPI.",
+    "Skipped 2 Python releases in api/uv.lock, api/worker/uv.lock because the index (mirror.example, unknown) is not PyPI.",
   );
 
-  const installed = join(tmp.path, "api/.venv/codec-1.0.dist-info");
-  await mkdir(installed, { recursive: true });
-  const metadata = join(installed, "METADATA");
-  await writeFile(metadata, "Name: codec\nVersion: 1.0.0+vendor\n");
-  await expect(strict()).rejects.toThrow("Skipped 1 Python release");
-  await writeFile(metadata, "Name: codec\nVersion: 1.0.0\n");
+  async function install(dir: string, name: string, version = "1.0.0") {
+    const pkg = join(tmp.path, dir, ".venv", name + "-1.0.dist-info");
+    await mkdir(pkg, { recursive: true });
+    await writeFile(
+      join(pkg, "METADATA"),
+      `Name: ${name}\nVersion: ${version}\n`,
+    );
+  }
+  await install("api/worker", "codec");
+  await install("api", "shared");
+  await install("api", "codec", "1.0.0+vendor");
+  await expect(strict()).rejects.toThrow(
+    "Skipped 1 Python release in api/uv.lock because",
+  );
+  await install("api", "codec");
   expect(await strict()).toHaveLength(2);
   const found = await alerts();
   expect(found.results).toHaveLength(1);
