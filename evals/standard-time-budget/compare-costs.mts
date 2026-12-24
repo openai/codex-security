@@ -1,6 +1,6 @@
 import { readUsage } from "./usage.mts";
 import { readFile } from "node:fs/promises";
-import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
+import { normalizeTokenUsage } from "../../plugins/codex-security/mcp-app/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 import { isValidAttempt } from "./experiment.mts";
 

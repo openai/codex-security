@@ -1064,7 +1064,10 @@ async function testReceiptRepairSurvivesStoppedRecovery(
     beforeCancellation!.surfaces.map((s) => s.id).sort(),
   );
   assert.ok(surfaces.every((s) => s.disposition === "no_issue_found"));
-  assert.ok(coverage.deferred.every((row) => row.id === "scan-stopped"));
+  assert.deepEqual(
+    coverage.deferred.map((row) => row.id),
+    ["scan-stopped"],
+  );
   const evidence = new Set(
     await Promise.all(
       surfaces

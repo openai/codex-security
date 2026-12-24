@@ -616,6 +616,18 @@ describe("direct Linear API publication", () => {
     identifier: "SEC-1",
     url: "https://linear.app/example/issue/SEC-1",
   };
+  type Payload = Awaited<ReturnType<LinearClient["createIssue"]>>;
+  function recoveryClient(methods: {
+    createIssue?: (input: LinearIssueInput) => Promise<{
+      success: Payload["success"];
+      issueId?: Payload["issueId"];
+      readonly issue?: Promise<typeof issue | undefined> | undefined;
+    }>;
+    issue?: (id: string) => Promise<typeof issue>;
+  }) {
+    return () => methods as LinearClient;
+  }
+
   function checkHistory({
     environment,
     prepare,
@@ -632,7 +644,7 @@ describe("direct Linear API publication", () => {
     return mock(async () => ({
       success: true,
       issueId: issue.id,
-      get issue() {
+      get issue(): never {
         throw new Error("Synthetic readback denied");
       },
     }));
@@ -650,23 +662,21 @@ describe("direct Linear API publication", () => {
       ) {
         injected.environment!["CODEX_SECURITY_STATE_DIR"] =
           process.env["TEST_ACK_STATE"]!;
-        injected.linearClient = () =>
-          ({
-            createIssue: async () => ({
-              success: true,
-              issueId: hasId ? issue.id : undefined,
-              get issue() {
-                // Simulate an abrupt restart before the readback request.
-                return process.exit(0);
-              },
-            }),
-          }) as unknown as LinearClient;
+        injected.linearClient = recoveryClient({
+          createIssue: async () => ({
+            success: true,
+            issueId: hasId ? issue.id : undefined,
+            get issue() {
+              // Simulate an abrupt restart before the readback request.
+              return process.exit(0);
+            },
+          }),
+        });
         await publishScanInternal("scan", options, injected);
         throw new Error("Expected the subprocess to stop at readback.");
       }
       const lookup = mock(async (_id: string) => issue);
-      injected.linearClient = () =>
-        ({ issue: lookup }) as unknown as LinearClient;
+      injected.linearClient = recoveryClient({ issue: lookup });
       const retry = publishScanInternal("scan", options, injected);
       if (!hasId) {
         await expect(retry).rejects.toThrow("without a usable issue ID");
@@ -685,7 +695,7 @@ describe("direct Linear API publication", () => {
     if (runTestInSubprocess(import.meta.path, failedWrite)) return;
     const createIssue = interruptedCreate();
     const injected = dependencies(preparedPublication(), {
-      linearClient: () => ({ createIssue }) as unknown as LinearClient,
+      linearClient: recoveryClient({ createIssue }),
     });
     const { open } = filesystem;
     let failOnce = true;
@@ -721,8 +731,7 @@ describe("direct Linear API publication", () => {
             ]
           : [],
       writeReceipt: recordReceipts(receipts),
-      linearClient: () =>
-        ({ createIssue, issue: lookup }) as unknown as LinearClient,
+      linearClient: recoveryClient({ createIssue, issue: lookup }),
     });
     const run = () =>
       publishScanInternal("scan", { ...options, skipExisting: true }, injected);
@@ -764,8 +773,7 @@ describe("direct Linear API publication", () => {
     const createIssue = interruptedCreate();
     const lookup = mock(async (_id: string) => issue);
     const injected = dependencies(preparedPublication(), {
-      linearClient: () =>
-        ({ createIssue, issue: lookup }) as unknown as LinearClient,
+      linearClient: recoveryClient({ createIssue, issue: lookup }),
       writeReceipt: rejecting("Synthetic receipt storage failure"),
     });
     await expect(
@@ -784,11 +792,10 @@ describe("direct Linear API publication", () => {
         {
           ...injected,
           prepare: async () => another,
-          linearClient: () =>
-            ({
-              createIssue: createAnother,
-              issue: lookup,
-            }) as unknown as LinearClient,
+          linearClient: recoveryClient({
+            createIssue: createAnother,
+            issue: lookup,
+          }),
           writeReceipt: async () => {},
         },
       ),
@@ -820,7 +827,7 @@ describe("direct Linear API publication", () => {
       const receipts: PublishScanResult[] = [];
       const injected = dependencies(preparedPublication(), {
         writeReceipt: recordReceipts(receipts),
-        linearClient: () => ({ createIssue }) as unknown as LinearClient,
+        linearClient: recoveryClient({ createIssue }),
       });
       await expect(
         publishScanInternal("scan", options, injected),

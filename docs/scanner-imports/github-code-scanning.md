@@ -113,11 +113,12 @@ import {
   importGitHubCodeScanningAlerts,
 } from "@openai/codex-security";
 
+const githubToken = process.env["GH_TOKEN"];
 const findings = await importGitHubCodeScanningAlerts({
   repository: "example/repository",
   alertNumbers: [12, 18], // Omit for all open alerts on the default branch.
   githubHost: "github.com",
-  githubToken: process.env["GH_TOKEN"],
+  ...(githubToken ? { githubToken } : {}),
 });
 
 const security = new CodexSecurity();

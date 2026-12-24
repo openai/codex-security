@@ -263,6 +263,12 @@ test("direct completion retains the discovery worker and reducer usage", async (
   assert.equal((await events.next()).done, true);
 });
 
+test("rejects an incomplete session before reporting thread startup", async () => {
+  const request = await fixture();
+  const options = await request("scan", { ENGINE_MODE: "missing-profile" });
+  await assert.rejects(runDeepScan(options).next(), /permissionProfile/);
+});
+
 test("rejects invalid engine output and identifies silent exit failures", async () => {
   const request = await fixture();
   const invalid = "Deep Scan engine returned an invalid completion.";

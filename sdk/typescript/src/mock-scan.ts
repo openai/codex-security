@@ -1,12 +1,7 @@
 import { writeScanDraft } from "./runtime.js";
 import { createHash } from "node:crypto";
 import type { JsonObject } from "./config.js";
-import type { Finding } from "./models.js";
-
-type DraftFinding = Omit<
-  Finding,
-  "findingId" | "occurrenceId" | "fingerprints"
->;
+import type { DraftFinding } from "./lead-findings.js";
 
 // Entirely synthetic examples; the paths and snippets do not come from the target.
 const EXAMPLES = [
