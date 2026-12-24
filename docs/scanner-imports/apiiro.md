@@ -53,11 +53,11 @@ that key or end with `/` followed by the key. Reuse the same source key across
 categories and later exports. Each risk ID identifies one finding within the
 source. Repeat imports update matching findings and leave omitted ones in place.
 
-| Category | Finding kind | Evidence |
-| --- | --- | --- |
-| SAST | `sast` | Issue title, description, remediation, CWE IDs and scanner verdict. A missing title falls back to the finding or policy name. |
-| OSS | `advisory` | Dependency name and version, manifest path, advisory IDs, CWE IDs and nearest fixed versions. One finding covers the dependency’s vulnerabilities. No ecosystem is inferred. |
-| Secrets | `secret` | Secret type, validity and commit. Only listed metadata fields are retained, even when the secret type is missing. |
+| Category | Finding kind | Evidence                                                                                                                                                                     |
+| -------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SAST     | `sast`       | Issue title, description, remediation, CWE IDs and scanner verdict. A missing title falls back to the finding or policy name.                                                |
+| OSS      | `advisory`   | Dependency name and version, manifest path, advisory IDs, CWE IDs and nearest fixed versions. One finding covers the dependency’s vulnerabilities. No ecosystem is inferred. |
+| Secrets  | `secret`     | Secret type, validity and commit. Only listed metadata fields are retained, even when the secret type is missing.                                                            |
 
 Findings also carry the source status, policy, scanner names, repository, branch
 and available file and line. Critical, high, medium, low and informational risk
