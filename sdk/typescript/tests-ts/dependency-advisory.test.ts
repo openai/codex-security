@@ -620,6 +620,7 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
   expect(affected("0.8", names)).toBeUndefined();
   expect(affected("9.8.0", ["trunk"])).toBeUndefined();
   expect(affected("9.8.0", ["1", "9_8_0-git"])).toBeUndefined();
+  expect(affected("10.0", ["1", "9_8_0-git"])).toBe(false);
   expect(affected("1.0+", ["1.0"])).toBeUndefined();
   expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();
 });

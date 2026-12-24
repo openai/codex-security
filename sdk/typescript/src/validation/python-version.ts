@@ -129,9 +129,9 @@ export function pythonListMatches(version: string, listed: string[]) {
     const bound = parse(name);
     if (bound) return matches(candidate, "==", bound);
     // Keep malformed names that could denote this release inconclusive.
-    if (/\d_\d/u.test(name)) return undefined;
-    for (const n of name.match(/\d+(?:\.\d+)*/gu) ?? [])
-      if (comparePythonVersions(n, release) === 0) return undefined;
+    for (const label of new Set([name, name.replaceAll("_", ".")]))
+      for (const n of label.match(/\d+(?:\.\d+)*/gu) ?? [])
+        if (comparePythonVersions(n, release) === 0) return undefined;
     return [];
   });
   return listed.length && !results.length ? [undefined] : results;
