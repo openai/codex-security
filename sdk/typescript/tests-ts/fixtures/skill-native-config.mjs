@@ -125,6 +125,7 @@ await Promise.all([
             ...observations,
             inspection: response.result,
             config: initialConfig,
+            prompt: turnRequest.params.input[0].text,
             program: turnRequest.params.cyberAccessProgram ?? null,
             providerKey: process.env.SYNTHETIC_PROVIDER_KEY,
             providerHeader: process.env.SYNTHETIC_PROVIDER_HEADER,
