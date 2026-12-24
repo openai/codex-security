@@ -10,6 +10,7 @@ import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import * as childProcess from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
@@ -2129,6 +2130,29 @@ describe("connected Linear publication", () => {
         (error: NodeJS.ErrnoException) => error.code === "ENOENT",
       ),
     ).toBe(true);
+  });
+
+  test("preserves the spawn error and removes the handoff when no pipes were created", async () => {
+    const publication = preparedPublication();
+    const injected = dependencies(publication, { runCodex: undefined });
+    const error = Object.assign(new Error("spawn synthetic-codex EMFILE"), {
+      code: "EMFILE",
+      syscall: "spawn synthetic-codex",
+    });
+    // The typed spawn overload promises pipes even when Node cannot open them.
+    const failSpawn = () => {
+      const child = new childProcess.ChildProcess();
+      process.nextTick(() => child.emit("error", error));
+      return child;
+    };
+    using _spawn = spyOn(childProcess, "spawn").mockImplementationOnce(
+      failSpawn as typeof spawn,
+    );
+
+    await expect(
+      publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+    ).rejects.toMatchObject({ cause: error });
+    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
   });
 
   test.each(process.platform === "win32" ? ["ENOENT"] : ["ENOENT", "EACCES"])(

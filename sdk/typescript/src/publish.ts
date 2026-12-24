@@ -1504,7 +1504,6 @@ async function runPublicationCodex(
       windowsHide: true,
       detached: process.platform !== "win32" && signal !== undefined,
     });
-    if (signal !== undefined) activePublicationProcesses.add(child);
     let stdout = "";
     let stderr = "";
     let partialLine = "";
@@ -1526,6 +1525,20 @@ async function runPublicationCodex(
       clearTimeout(forcedTermination);
       forcedTermination = undefined;
     };
+    child.once("error", (error) => {
+      cleanup();
+      reject(
+        new CodexSecurityError(
+          `Could not start Codex for Linear publication: ${errorMessage(error)}`,
+          {
+            cause: error,
+          },
+        ),
+      );
+    });
+    // A failed spawn can have no pipes. Let its queued error reject the call.
+    if (child.pid === undefined) return;
+    if (signal !== undefined) activePublicationProcesses.add(child);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted === true) onAbort();
     child.stdout.setEncoding("utf8");
@@ -1549,17 +1562,6 @@ async function runPublicationCodex(
       stderr += chunk;
     });
     child.stdin.on("error", () => undefined);
-    child.once("error", (error) => {
-      cleanup();
-      reject(
-        new CodexSecurityError(
-          `Could not start Codex for Linear publication: ${errorMessage(error)}`,
-          {
-            cause: error,
-          },
-        ),
-      );
-    });
     child.once("close", (code, terminationSignal) => {
       void (termination ?? Promise.resolve()).finally(() => {
         if (cancellationRequested && process.platform !== "win32") {
