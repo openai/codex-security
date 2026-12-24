@@ -140,8 +140,9 @@ function buildDeclarations(
     const [word, ...args] = line.split(/[ \t]+/u);
     const instruction = word.toUpperCase();
     if (instruction === "FROM") {
+      // --platform selects an architecture, not a different base image.
       const from =
-        /^FROM[ \t]+[a-z0-9][a-z0-9._:/@-]*(?:[ \t]+AS[ \t]+([a-z][a-z0-9._-]*))?$/iu.exec(
+        /^FROM[ \t]+(?:--platform=[^\s]+[ \t]+)?[a-z0-9][a-z0-9._:/@-]*(?:[ \t]+AS[ \t]+([a-z][a-z0-9._-]*))?$/iu.exec(
           line,
         );
       stage = from

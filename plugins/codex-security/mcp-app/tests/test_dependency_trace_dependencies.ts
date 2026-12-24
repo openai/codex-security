@@ -148,6 +148,41 @@ test("leading install options and version pins keep the package name and RUN cit
   }
 });
 
+test("a stage that selects a platform keeps its name and install citations", () => {
+  const recipe = [
+    "FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build",
+    "RUN apk add --no-cache ffmpeg",
+    "FROM --platform=linux/arm64/v8 debian:stable",
+    "RUN apt-get install -y ffmpeg",
+    "from  --platform=${TARGETPLATFORM}  alpine",
+    "RUN apk add ffmpeg",
+  ].join("\n");
+  assert.deepEqual(
+    dependencyEvidence(recipe, "Dockerfile", "ffmpeg").map((fact) => [
+      fact.line,
+      fact.step.from?.name,
+      fact.step.from?.scope,
+    ]),
+    [
+      [2, "stage build", "Dockerfile#FROM line 1"],
+      [4, "stage at line 3", "Dockerfile#FROM line 3"],
+      [6, "stage at line 5", "Dockerfile#FROM line 5"],
+    ],
+  );
+  for (const from of [
+    "FROM --platform=$BUILDPLATFORM ${BASE}",
+    "FROM --platform= debian",
+    "FROM --platform linux/amd64 debian",
+    "FROM --platform=linux/amd64",
+    "FROM --example=1 debian",
+  ])
+    assert.deepEqual(
+      installLines(`${from}\nRUN apt-get install ffmpeg`),
+      [],
+      from,
+    );
+});
+
 test("a digest-pinned dockerfile:1 syntax directive keeps the recipe", () => {
   const digest = `sha256:${"a".repeat(64)}`;
   for (const [syntax, lines] of [
