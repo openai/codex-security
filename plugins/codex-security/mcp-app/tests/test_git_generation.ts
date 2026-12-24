@@ -495,7 +495,8 @@ test(
   async (t) => {
     // Homebrew installs Git and npm's global packages in its prefix, which is
     // a Git checkout. The Deep Scan engine starts in the loaded plugin.
-    const prefix = await temporary.create("homebrew-");
+    const outer = await temporary.create("homebrew-");
+    const prefix = join(outer, "brew");
     git("init", "-q", prefix);
     const plugin = join(prefix, "lib/node_modules/plugin");
     mkdirSync(join(plugin, "mcp"), { recursive: true });
@@ -564,6 +565,11 @@ test(
     mkdirSync(join(plugin, "bin"));
     symlinkSync("/usr/bin/git", join(plugin, "bin/git"));
     process.env.CODEX_SECURITY_GIT = join(plugin, "bin/git");
+    assert.throws(() => app.setupTools(repo), refused);
+
+    // A portable installation inside a project cannot exempt that project.
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    git("init", "-q", outer);
     assert.throws(() => app.setupTools(repo), refused);
   },
 );

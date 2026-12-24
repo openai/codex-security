@@ -82,7 +82,8 @@ function homebrewGitLaunch(cwd: string) {
     process.execPath,
   )?.[1];
   if (!prefix || !isWithin(join(prefix, "lib/node_modules"), cwd)) return false;
-  const binary = protectedHostPathResolver(cwd, [cwd])(git);
+  const roots = [...checkoutBoundaries(cwd)].filter((root) => root !== prefix);
+  const binary = protectedHostPathResolver(cwd, roots)(git);
   return (
     binary !== null &&
     (git === join(prefix, "bin/git") || git === binary) &&
