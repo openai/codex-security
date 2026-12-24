@@ -1,5 +1,4 @@
 import { isUtf8 } from "node:buffer";
-import { hash } from "node:crypto";
 import { constants, lstatSync, readlinkSync, symlinkSync } from "node:fs";
 import {
   copyFile,
@@ -14,10 +13,9 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { openScanReadRoot } from "../scan-read-root";
 import { decodeGitPath, encodeGitPath } from "../helpers/inventory-git";
+import { linkedParent } from "../helpers/inventory-paths";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
-import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
   type CheckoutReplay,
@@ -28,9 +26,11 @@ import {
   untrackedNames,
 } from "./checkout-digest";
 import {
+  type PatchCheck,
   prepareCheckoutSnapshot,
   readScan,
   remediationCheckoutSnapshot,
+  requireMatchingPatchDigest,
 } from "./remediation-checkout";
 import type { Attempt } from "./remediation-requests";
 import { checkPatchSections } from "./patch-sections";
@@ -78,7 +78,7 @@ export function validateNewPatch(
   scanId: string,
   patch: Buffer,
 ) {
-  const { path } = readScan(database, scanId);
+  const { path, revision } = readScan(database, scanId);
   const git = setupTools(path, database)?.git;
   if (!git)
     throw new Error(
@@ -91,18 +91,43 @@ export function validateNewPatch(
     const rules = paths.filter((name) => basename(name) === ".gitignore");
     if (!rules.length) return null;
     const retained = new Set(paths);
-    const roots = [""];
+    // The enclosing index can hide every untracked file and nested
+    // repository in a deinitialized gitlink. Use its snapshot inventory.
+    const selection =
+      revision === "unversioned" ? gitSelection(git, path) : undefined;
+    const gitlink = selection?.nested.has(".") ? selection : undefined;
+    const roots = new Set([""]);
     for (const prefix of roots) {
-      const names = untrackedNames(git, join(path, prefix), ["."]);
+      const root = join(path, prefix);
+      const direct = prefix ? undefined : gitlink;
+      const names = direct?.names ?? untrackedNames(git, root, ["."]);
       if (!names)
         throw new Error(
           "Could not inspect files in the selected Git working tree.",
         );
       for (const name of names) {
-        const entry = prefix + name;
+        const entry = prefix + name + (direct?.nested.has(name) ? "/" : "");
         retained.add(entry);
-        if (name.endsWith("/") && rules.some((rule) => rule.startsWith(entry)))
-          roots.push(entry);
+        if (entry.endsWith("/") && rules.some((rule) => rule.startsWith(entry)))
+          roots.add(entry);
+      }
+      // An initialized submodule is indexed, so it won't appear in the
+      // untracked listing. Follow only checkouts containing a reviewed rule.
+      if (gitlink && prefix) {
+        for (const name of gitSelection(git, root).names) {
+          const entry = prefix + name + "/";
+          if (roots.has(entry) || !rules.some((rule) => rule.startsWith(entry)))
+            continue;
+          const child = join(root, name);
+          if (
+            !linkedParent(root, child) &&
+            lstatSync(fsPath(child), {
+              throwIfNoEntry: false,
+            })?.isDirectory() &&
+            gitDirectory(git, child, true)
+          )
+            roots.add(entry);
+        }
       }
     }
     return JSON.stringify([...retained]);
@@ -136,23 +161,12 @@ function gitDirectory(git: string, source: string, nested = false) {
   return resolvedPathText(path);
 }
 
-export async function readPatch(
-  directory: string,
-  path: string,
-  digest: string | null,
-) {
-  const reader = openScanReadRoot(directory, true);
-  try {
-    const file = reader.openFile(portableRelativePath(path, "Patch path"));
-    if (!file)
-      throw new Error("Patch path must identify a scan-local regular file.");
-    const bytes = await file.readAndClose();
-    if ("sha256:" + hash("sha256", bytes) !== digest)
-      throw new Error("Patch digest does not match the scan-local patch file.");
-    return bytes;
-  } finally {
-    reader.close();
-  }
+export function applyNotRecorded(cause: unknown): never {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  throw new Error(
+    `Apply was not recorded. ${reason} The checkout may already contain the edit. Do not reapply it. Restore access to the original reviewed patch and retry recording the existing change.`,
+    { cause },
+  );
 }
 
 /** Prove that reversing exactly the reviewed bytes restores the recorded base.
@@ -161,14 +175,24 @@ export async function appliedDigest(
   database: DatabaseSync,
   scanId: string,
   current: Attempt,
+  check: PatchCheck = {},
 ) {
   const {
     base_revision: revision,
     base_content_digest: base,
     patch_path: path,
+    patch_digest: digest,
   } = current;
   if (!base || !path) return;
   const scan = readScan(database, scanId);
+  const bytes = await requireMatchingPatchDigest(
+    database,
+    scanId,
+    path,
+    digest,
+    check,
+  ).catch(applyNotRecorded);
+  if (!bytes) return;
   const snapshot = await prepareCheckoutSnapshot(
     database,
     scan,
@@ -200,7 +224,6 @@ export async function appliedDigest(
     if (isAbsolute(scope) || scope.split("/").includes("..")) return;
   }
 
-  const bytes = await readPatch(scan.directory, path, current.patch_digest);
   const retained = new Set<string>(
     JSON.parse(current.replay_paths_json ?? "[]"),
   );

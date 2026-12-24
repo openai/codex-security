@@ -1033,6 +1033,54 @@ describe("multiscan", () => {
     },
   );
 
+  test.each([false, true])(
+    "reuses the registered scope when its spelling differs from checkout preflight (interrupted=%p)",
+    async (interrupted) => {
+      const { paths, source } = await repositoryFixture("scope-spelling");
+      await writeFile(
+        paths.input,
+        `id,repository,revision,scope\nscope-spelling,${source.path},${source.revision},src\n`,
+      );
+      const run = mock<SecurityClient["run"]>(async (_checkout, scan = {}) => {
+        // Simulate a casefolded mount whose realpath echoes the input name.
+        const request = fixtureRequests.get(scan.outputDir!)!;
+        request.target = {
+          kind: "paths",
+          paths: ["SRC"],
+        };
+        if (interrupted) {
+          scan.onScanRegistrationStart?.(request.target.paths);
+          await recordFixtureAuthority(scan.outputDir!);
+          throw new Error("Interrupted after registration");
+        }
+        return completedScan(scan.outputDir!);
+      });
+      const configured = options(paths, client(run), { maxAttempts: 1 });
+      const first = await runMultiscan(configured);
+      expect(await results(first.resultsPath)).toMatchObject([
+        {
+          status: interrupted ? "failed" : "completed",
+          scope: "src",
+          resolvedScope: "SRC",
+        },
+      ]);
+      if (interrupted) {
+        const recoverScan = mock(async (scanDir: string) =>
+          completedScan(scanDir),
+        );
+        expect(
+          await runMultiscan({ ...configured, recoverScan }),
+        ).toMatchObject({ completed: 1, failed: 0 });
+        expect(recoverScan).toHaveBeenCalledTimes(1);
+      }
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 1,
+        skipped: 1,
+      });
+      expect(run).toHaveBeenCalledTimes(1);
+    },
+  );
+
   testPosix(
     "resumes a sealed scope reached through an in-repository symlink",
     async () => {

@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { open } from "./workbench-database-fixture.ts";
 
 const { findingRelations } = (await importSource(
   "src/workbench/finding-relations.ts",
 )) as typeof import("../src/workbench/finding-relations.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 test("paged relations follow recurring identities and confirmed links in both directions", async (t) => {
   const path = join(await temporary.create("relations-"), "workbench.sqlite3");

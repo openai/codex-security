@@ -4,6 +4,7 @@ import fs from "node:fs";
 import childProcess from "node:child_process";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveEnvironment } from "./support/environment.ts";
 import {
   createSourceSampler,
   PREVIEW_READ_BYTES,
@@ -80,6 +81,12 @@ test(
     assert.deepEqual(await inventory("src/routes.ts"), {
       path: "src/routes.ts",
     });
+    git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},Dep`);
+    fs.mkdirSync(join(repo, "dep"));
+    fs.mkdirSync(join(repo, "DEP"));
+    fs.writeFileSync(join(repo, ".git/info/exclude"), "ignored\n");
+    fs.writeFileSync(join(repo, "ignored"), "cache");
+    assert.deepEqual(await inventory(".", ["src", "dep", "DEP"]), expected);
     await assert.rejects(inventory("src"), /Ambiguous Git working tree path/);
     await assert.rejects(
       inventory(".", ["src/ROUTES.ts"]),
@@ -92,6 +99,161 @@ test(
     await assert.rejects(inventory("Src"), /Ambiguous Git working tree path/);
   },
 );
+
+test(
+  "a Unicode scope skips unreadable unrelated index paths",
+  posix,
+  async (t) => {
+    const { scopedGitListing } = await importSource(
+      "src/helpers/inventory-git.ts",
+      { define },
+    );
+    const root = directory(t);
+    const scope = "Équipe/src";
+    const target = join(root, scope);
+    fs.mkdirSync(target, { recursive: true });
+    const other = join(root, "private");
+    fs.mkdirSync(join(other, "lib"), { recursive: true });
+    const { selected } = scopedGitListing(
+      root,
+      target,
+      scope,
+      Buffer.from("false"),
+    );
+    fs.chmodSync(other, 0);
+    try {
+      assert.equal(selected("private/lib/file.ts"), undefined);
+      assert.deepEqual(selected(scope + "/file.ts"), ["file.ts"]);
+    } finally {
+      fs.chmodSync(other, 0o700);
+    }
+  },
+);
+
+test("root and scoped inventories preserve a Unicode gitlink renamed to ASCII", async (t) => {
+  const { directoryPaths } = await importSource(
+    "src/helpers/inventory-git.ts",
+    { define },
+  );
+  const root = directory(t);
+  const git = (...args: string[]) =>
+    childProcess.execFileSync("git", args, { cwd: root });
+  git("init", "-q");
+  git("config", "core.ignorecase", "true");
+  git(
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${"1".repeat(40)},Équipe/sd\u212a`,
+  );
+  const target = join(root, "Équipe", "sdk");
+  fs.mkdirSync(target, { recursive: true });
+  const file = join(target, "file.ts");
+  fs.writeFileSync(file, "source");
+  fs.writeFileSync(join(root, ".git/info/exclude"), "sdk/\n");
+  assert.ok((await directoryPaths(root)).includes(file));
+  assert.ok((await directoryPaths(target)).includes(file));
+});
+
+test("deep gitlink scopes fit the Windows command line", async (t) => {
+  const { gitlinkQuery } = await importSource("src/helpers/inventory-git.ts", {
+    define,
+  });
+  const root = directory(t);
+  const git = (...args: string[]) =>
+    childProcess.execFileSync("git", args, { cwd: root });
+  const name = "d/".repeat(200) + "dep";
+  git("init", "-q");
+  git("config", "core.longpaths", "true");
+  git(
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${"1".repeat(40)},${name}`,
+  );
+  const query = gitlinkQuery(root, name + "/src", () => Buffer.from("true"));
+  assert.ok(query.args.join(" ").length < 32_767);
+  assert.ok(
+    git(...query.args)
+      .toString()
+      .includes("\t" + name + "\0"),
+  );
+});
+
+test("scoped inventories include admitted gitlink descendants", async (t) => {
+  const { generateInventory } = await importSource(
+    "src/helpers/generate-inventory.ts",
+    { define },
+  );
+  const root = directory(t);
+  const repo = join(root, "repo");
+  const scopesFile = join(root, "scopes.json");
+  const out = join(root, "files.jsonl");
+  const git = (...args: string[]) =>
+    childProcess.execFileSync("git", args, { cwd: repo });
+  fs.mkdirSync(join(repo, "nested/src"), { recursive: true });
+  git("init", "-q");
+  git("config", "core.ignorecase", "true");
+  git(
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${"1".repeat(40)},nested`,
+  );
+  const path = "nested/src/file.ts";
+  fs.writeFileSync(join(repo, path), "source");
+  fs.mkdirSync(join(repo, "nested/src/.git"));
+  fs.writeFileSync(join(repo, ".git/info/exclude"), "nested/\n");
+  for (const scope of ["nested/src", "nested"]) {
+    fs.writeFileSync(scopesFile, JSON.stringify([scope]));
+    await generateInventory("make-repo-scope-input", { repo, scopesFile, out });
+    assert.equal(fs.readFileSync(out, "utf8").trim(), JSON.stringify({ path }));
+  }
+  git("init", "-q", "nested/src");
+  fs.writeFileSync(join(repo, "nested/src/.git/info/exclude"), "ignored\n");
+  fs.writeFileSync(join(repo, "nested/src/ignored"), "cache");
+  // A directory replacing an ordinary indexed file is still filtered.
+  fs.writeFileSync(join(repo, "item"), "");
+  git("add", "item");
+  fs.unlinkSync(join(repo, "item"));
+  fs.mkdirSync(join(repo, "item"));
+  fs.writeFileSync(join(repo, "item/ignored"), "cache");
+  fs.writeFileSync(join(repo, ".git/info/exclude"), "item/ignored\n");
+  const omitted = join(repo, "nested/omitted");
+  fs.mkdirSync(omitted);
+  fs.writeFileSync(join(omitted, "file"), "");
+  for (const scope of ["nested", "."]) {
+    fs.writeFileSync(scopesFile, JSON.stringify([scope]));
+    fs.chmodSync(omitted, 0o400);
+    try {
+      await generateInventory("make-repo-scope-input", {
+        repo,
+        scopesFile,
+        out,
+        excludePaths: ["nested/omitted"],
+      });
+    } finally {
+      fs.chmodSync(omitted, 0o700);
+    }
+    assert.equal(fs.readFileSync(out, "utf8").trim(), JSON.stringify({ path }));
+  }
+  const { checkoutSnapshot } = await importSource(
+    "src/workbench/registration-target.ts",
+  );
+  const { inspectTarget } = await importSource(
+    "src/workbench/setup-inspection.ts",
+  );
+  git("config", "core.ignorecase", "false");
+  const snapshot = checkoutSnapshot(inspectTarget(join(repo, "nested")));
+  assert.ok(await snapshot.digest());
+  fs.unlinkSync(join(repo, "nested/src/.git/HEAD"));
+  await assert.rejects(snapshot.digest(), /nested Git working tree/iu);
+  fs.writeFileSync(scopesFile, JSON.stringify(["nested/src"]));
+  await assert.rejects(
+    generateInventory("make-repo-scope-input", { repo, scopesFile, out }),
+    /nested Git working tree/iu,
+  );
+});
 
 test("inventory keeps a competing writer's temporary file", async (t) => {
   const { generateInventory } = await importSource(
@@ -206,7 +368,7 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const names = ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"];
-    const saved = names.map((name) => [name, process.env[name]] as const);
+    const restore = saveEnvironment(names);
     try {
       for (const name of names) process.env[name] = "/fixture/libraries";
       const argument = "raw-\udcff";
@@ -226,10 +388,7 @@ test(
           assert.equal(process.env[name], "/fixture/libraries");
       }
     } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+      restore();
     }
   },
 );

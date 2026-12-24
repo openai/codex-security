@@ -5,6 +5,7 @@ import { afterEach, expect, test, mock } from "bun:test";
 import type { ScanOptions } from "../src/index.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
+import { git } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
@@ -211,7 +212,25 @@ test("prompt files must be regular UTF-8 files and respect checkout boundaries",
       postScanPromptFile: join(linked, "prompt.md"),
     }),
   ).rejects.toThrow("repository directory links");
-  const result = await client.preflight(repository, {
+  git(repository, "init", "-q");
+  const nested = join(repository, "package");
+  await mkdir(nested);
+  const promptOptions = [
+    "scanPromptFile",
+    "validationPromptFile",
+    "postScanPromptFile",
+  ] as const;
+  for (const option of promptOptions) {
+    await expect(
+      client.run(nested, { [option]: join(linked, "prompt.md") }),
+    ).rejects.toThrow("repository directory links");
+  }
+  // A nearer Git marker must not hide the checkout that owns the link.
+  git(nested, "init", "-q");
+  await expect(
+    client.preflight(nested, { scanPromptFile: join(linked, "prompt.md") }),
+  ).rejects.toThrow("repository directory links");
+  const result = await client.preflight(nested, {
     scanPromptFile: file,
     validationPromptFile: file,
     postScanPromptFile: file,
@@ -220,14 +239,10 @@ test("prompt files must be regular UTF-8 files and respect checkout boundaries",
     "Synthetic private instructions.",
   );
   await writeFile(file, Buffer.from("Café", "latin1"));
-  for (const option of [
-    "scanPromptFile",
-    "validationPromptFile",
-    "postScanPromptFile",
-  ] as const) {
-    await expect(
-      client.preflight(repository, { [option]: file }),
-    ).rejects.toThrow("UTF-8");
+  for (const option of promptOptions) {
+    await expect(client.preflight(nested, { [option]: file })).rejects.toThrow(
+      "UTF-8",
+    );
   }
   const missing = join(external, "missing.md");
   await expect(

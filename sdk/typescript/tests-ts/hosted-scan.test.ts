@@ -1037,12 +1037,21 @@ test("hosted receipts preserve the session and hash MCP checkpoints as written",
 });
 
 test("hosted exclusions are normalized, sealed, and checked before dispatch", async () => {
-  const input = await fixture(["service-a/generated.ts"]);
+  // A case-insensitive checkout must not expand the host's frozen scope.
+  const input = await fixture(["service-a/Generated.ts"]);
+  const missing = Array.from(
+    { length: 500 },
+    (_, i) => `missing${i.toString().padStart(6, "0")}`,
+  );
+  const expected = ["missing", ...missing, "service-a/generated.ts"];
   const executor = draftExecutor((request) => {
-    expect(request.scope.excludePaths).toEqual([
-      "missing",
-      "service-a/generated.ts",
-    ]);
+    expect(
+      request.runtime.environment["CODEX_SECURITY_LITERAL_EXCLUSIONS"],
+    ).toBe("1");
+    expect(request.scope.excludePaths).toEqual(expected);
+    expect(
+      JSON.parse(request.runtime.environment["CODEX_SECURITY_EXCLUDE_PATHS"]!),
+    ).toEqual(expected);
     expect(request.prompt).toContain("service-a/generated.ts");
   });
   const result = await runHostedScan(
@@ -1050,16 +1059,18 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
       ...input,
       scope: {
         paths: ["service-a"],
-        excludePaths: ["service-a/generated.ts", "missing", "./missing"],
+        excludePaths: [
+          "service-a/generated.ts",
+          ...missing,
+          "missing",
+          "./missing",
+        ],
       },
     },
     { executor },
   );
   expect(result.status, JSON.stringify(result)).toBe("completed");
-  expect(result.scope.excludePaths).toEqual([
-    "missing",
-    "service-a/generated.ts",
-  ]);
+  expect(result.scope.excludePaths).toEqual(expected);
   const manifest = await readJson<ScanManifest>(
     join(result.outputDirectory, "scan-manifest.json"),
   );

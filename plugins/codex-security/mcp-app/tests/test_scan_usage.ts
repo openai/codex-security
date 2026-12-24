@@ -2,11 +2,11 @@ import { hash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
-import { after, test, type TestContext } from "node:test";
+import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { writeJson, writeJsonLine } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import {
   applyMigrations,
@@ -22,8 +22,7 @@ const { mergeScanUsageFields } = await importSource(
   "src/workbench/usage-merge.ts",
 );
 const { scanThreadFields } = await importSource("src/workbench/scan-thread.ts");
-const dirs = createTemporaryDirectories(true);
-after(() => dirs.cleanup());
+const dirs = testDirectories(test);
 
 const skip = process.platform !== "linux";
 const id = "abcdef01-0001-4000-8000-000000000001";

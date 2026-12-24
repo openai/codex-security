@@ -10,6 +10,7 @@ for (const module of [
   "cli-daybreak",
   "codex-prompt",
   "deduplication/refusal",
+  "exclusion-alias",
   "finding-prompt",
   "json-keys",
   "multi-pass/contracts",

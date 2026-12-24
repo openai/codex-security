@@ -176,7 +176,10 @@ describe("CodexSecurity policy API", () => {
           join(nativeRoot, "package.json"),
           JSON.stringify({ name: `@openai/${platformPackage}` }),
         );
-      const expected = [await realpath(selected), await realpath(native)];
+      const expected: [string, string] = [
+        await realpath(selected),
+        await realpath(native),
+      ];
       expect(await runtime.codexExecutableReadPaths(selected)).toEqual(
         expected,
       );

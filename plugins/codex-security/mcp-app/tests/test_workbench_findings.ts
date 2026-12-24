@@ -3,11 +3,11 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { parseJson, stringifyJson } from "../src/helpers/json.ts";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { open } from "./workbench-database-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import type * as Findings from "../src/workbench/findings.ts";
 
 const { indexFindings, storeFindings, listStoredFindings } =
@@ -15,8 +15,7 @@ const { indexFindings, storeFindings, listStoredFindings } =
 const { findPotentialDuplicates, listDedupeGroups } = (await importSource(
   "src/workbench/duplicates.ts",
 )) as typeof import("../src/workbench/duplicates.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 
 function entry(id: string): Findings.EmbeddedFinding {
   return {
