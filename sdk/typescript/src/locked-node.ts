@@ -47,6 +47,10 @@ export function npmPackages(text: string) {
   return distinctReleases(pins);
 }
 
+// Older IDs can have a registry host and +port. Exclude protocols and peer suffixes.
+export const pnpmPackageId =
+  /^(?:[a-zA-Z0-9][\w.-]*(?:\+\d+)?\/|\/)?((?:@[^/]+\/)?[^/@:]+)[@/]([^(_]+)/u;
+
 type Warn = (message: string) => void;
 
 export function pnpmPackages(text: string, shard = false, warn?: Warn) {
@@ -119,9 +123,8 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
       if (!registryResolution(asRecord(entry["resolution"]))) continue;
     }
-    // pnpm 5 used /name/version; newer releases use name@version. Before
-    // pnpm 9, an ID could start with the host of another registry.
-    const match = /^(?:[^/@]*\/)?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(id);
+    // pnpm 5 used /name/version; newer releases use name@version.
+    const match = pnpmPackageId.exec(id);
     if (match)
       pins.push(
         ...packageRelease("npm", { name: match[1], version: match[2] }),

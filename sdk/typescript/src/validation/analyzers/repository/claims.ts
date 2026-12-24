@@ -6,6 +6,7 @@ import {
 } from "../../advisory.js";
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
+import { pnpmPackageId } from "../../../locked-node.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
@@ -252,27 +253,22 @@ function identifier(value: string, pythonDistribution = false) {
   );
 }
 
-// pnpm puts the resolution in an importer field or in a package key. Before
-// pnpm 9, either could hold an ID that starts with the host of another registry.
-// Peer suffixes describe the parent package and can mention unrelated versions.
+// A package key holds an ID. An importer can also use a bare version.
 function pnpmVersions(name: string, excerpt: string) {
   const versions: string[] = [];
-  function pinned(id: string) {
-    const release = id.replace(/^[^/@]*\//u, "");
-    if (release.startsWith(name + "@") || release.startsWith(name + "/"))
-      return release.slice(name.length + 1);
-    return undefined;
-  }
   visit(parseDocument(excerpt), {
     Pair(_, { key, value }) {
-      if (!isScalar(key) || typeof key.value !== "string") return;
-      let version: unknown = pinned(key.value);
-      if (key.value === name) {
-        if (isMap(value)) version = value.get("version");
-        else if (isScalar(value)) version = value.value;
+      if (!isScalar(key)) return;
+      const importer = key.value === name;
+      let id = key.value;
+      if (importer) {
+        if (isMap(value)) id = value.get("version");
+        else if (isScalar(value)) id = value.value;
       }
-      if (typeof version === "string")
-        versions.push((pinned(version) ?? version).split(/[(_]/u)[0]!);
+      if (typeof id !== "string") return;
+      const match = pnpmPackageId.exec(id);
+      if (match?.[1] === name) versions.push(match[2]!);
+      else if (importer) versions.push(id.split(/[(_]/u)[0]!);
     },
   });
   return versions;

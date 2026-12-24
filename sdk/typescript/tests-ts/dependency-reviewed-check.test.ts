@@ -1392,8 +1392,16 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
-    "pnpm-lock.yaml":
-      "packages:\n  fixture-parser@4.0.0:\n  helper@1.0.0(fixture-parser@1.0.0):\n",
+    // Neither a peer nor the name of a linked directory proves version 1.0.0.
+    "pnpm-lock.yaml": `packages:
+  fixture-parser@4.0.0:
+  helper@1.0.0(fixture-parser@1.0.0):
+importers:
+  app:
+    dependencies:
+      fixture-parser:
+        version: link:../fixture-parser/1.0.0
+`,
     "packages.lock.json":
       '{"Fixture-Parser":{"type":"Direct","requested":"[1.0.0, )","resolved":"4.0.5"},"helper":{"type":"Transitive","resolved":"1.0.0"}}',
     "requirements.txt": "fixture-parser[fast]==4.0.9\nhelper[io]==1.0.0\n",
@@ -1444,7 +1452,7 @@ test("deployment and caller access must cover this workload and selected build",
     });
   }
   for (const [path, endLine, ecosystem, version, name] of [
-    ["pnpm-lock.yaml", 3, "npm", "4.0.0"],
+    ["pnpm-lock.yaml", 8, "npm", "4.0.0"],
     ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
     ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
     ["mirror/pnpm-lock.yaml", 2, "npm", "4.1.0"],
