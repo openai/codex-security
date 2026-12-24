@@ -25,6 +25,69 @@ export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 export const sarifAlternative =
   "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.";
 
+// MAL records describe malicious packages, outside the CVE review.
+const isAdvisory = (name: string) =>
+  name.endsWith(".json") && !name.startsWith("MAL-");
+
+// Yields the directory of a ZIP archive, then the parts that hold advisories.
+// The caller fills in each range before asking for the next.
+function* advisoryRanges(archive: Buffer) {
+  const end = archive.lastIndexOf("PK\x05\x06");
+  if (end < 0) return;
+  let directory = archive.readUInt32LE(end + 16);
+  // Archives with more than 65,535 records, such as npm's, use ZIP64.
+  if (archive.readUInt32LE(end - 20) === 0x07064b50) {
+    const record = Number(archive.readBigUInt64LE(end - 12));
+    directory = Number(archive.readBigUInt64LE(record + 48));
+  }
+  yield { start: directory, end };
+
+  const entries: { name: string; start: number }[] = [];
+  let at = directory;
+  while (archive.readUInt32LE(at) === 0x02014b50) {
+    const extra = at + 46 + archive.readUInt16LE(at + 28);
+    entries.push({
+      name: archive.toString("utf8", at + 46, extra),
+      start: archive.readUInt32LE(at + 42),
+    });
+    at = extra + archive.readUInt16LE(at + 30) + archive.readUInt16LE(at + 32);
+  }
+  entries.sort((a, b) => a.start - b.start);
+  const ranges: { start: number; end: number }[] = [];
+  for (const [i, { name, start }] of entries.entries()) {
+    if (!isAdvisory(name)) continue;
+    const end = entries[i + 1]?.start ?? directory;
+    const last = ranges.at(-1);
+    // Reading across a small gap is faster than another request.
+    if (last && start - last.end < 1_000_000) last.end = end;
+    else ranges.push({ start, end });
+  }
+  yield* ranges;
+}
+
+// Most of npm's archive is MAL records. Read only the parts that hold
+// advisories and leave the rest empty. These parts are the same for every
+// project, so the requests reveal nothing about its packages.
+async function fetchArchive(get: (range: string) => Promise<Response>) {
+  const tail = await get("-65557");
+  const bytes = Buffer.from(await tail.arrayBuffer());
+  const size = Number(tail.headers.get("content-range")?.split("/")[1]);
+  // A proxy can ignore the range and send the whole archive.
+  if (tail.status !== 206 || bytes.length === size) return bytes;
+  const archive = Buffer.alloc(size);
+  bytes.copy(archive, size - bytes.length);
+  for (const { start, end } of advisoryRanges(archive)) {
+    const part = await get(`${start}-${end - 1}`);
+    // If OSV replaced the archive between requests, read the new one whole.
+    if (part.headers.get("etag") !== tail.headers.get("etag")) {
+      await part.body?.cancel();
+      return Buffer.from(await (await get("0-")).arrayBuffer());
+    }
+    Buffer.from(await part.arrayBuffer()).copy(archive, start);
+  }
+  return archive;
+}
+
 // Download by ecosystem so private package names and versions stay local.
 async function* fetchAdvisories(
   ecosystem: string,
@@ -32,18 +95,22 @@ async function* fetchAdvisories(
   request: LeadRequest,
 ) {
   const url = `https://osv-vulnerabilities.storage.googleapis.com/${ecosystem}/all.zip`;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
   try {
-    const response = await request(url, {
-      redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+    const archive = await fetchArchive(async (range) => {
+      const response = await request(url, {
+        headers: { range: `bytes=${range}` },
+        redirect: "error",
+        signal: deadline,
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`HTTP ${response.status}`);
+      }
+      return response;
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`HTTP ${response.status}`);
-    }
-    // MAL records describe malicious packages, outside the CVE review.
-    const files = unzipSync(new Uint8Array(await response.arrayBuffer()), {
-      filter: ({ name }) => name.endsWith(".json") && !name.startsWith("MAL-"),
+    const files = unzipSync(archive, {
+      filter: ({ name }) => isAdvisory(name),
     });
     const names = Object.keys(files).sort();
     if (!names.length) throw new Error("Empty vulnerability archive.");

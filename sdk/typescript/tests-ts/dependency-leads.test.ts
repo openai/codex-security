@@ -1,4 +1,5 @@
 import { expect, mock, test } from "bun:test";
+import { zipSync } from "fflate";
 import {
   mkdir,
   readFile,
@@ -11,6 +12,7 @@ import { dirname, join, posix } from "node:path";
 import {
   matchDependencies,
   type InstalledPackage,
+  type LeadRequest,
 } from "../src/dependency-leads.js";
 import {
   ownsSource,
@@ -223,6 +225,74 @@ test("groups aliases only for the same resolved versions", async () => {
   sources.set(next, "vendor/v2/test_dep/main.py");
   const versions = alerts(sources).map((alert) => alert.versions);
   expect(versions.sort()).toEqual([["1.0"], ["1.0", "2.0"], ["2.0"]]);
+});
+
+// Archives with more than 65,535 records, such as npm's, end with ZIP64 records.
+function zip64(archive: Buffer) {
+  const end = archive.length - 22;
+  const records = Buffer.alloc(76);
+  records.write("PK\x06\x06");
+  records.writeUInt32LE(archive.readUInt16LE(end + 10), 32);
+  records.writeUInt32LE(archive.readUInt32LE(end + 16), 48);
+  records.write("PK\x06\x07", 56);
+  records.writeUInt32LE(end, 64);
+  const last = archive.subarray(end).fill(0xff, 8, 20);
+  return Buffer.concat([archive.subarray(0, end), records, last]);
+}
+
+test.each([
+  ["skips malware records when it downloads an OSV archive", "regular"],
+  ["skips malware records when it downloads a ZIP64 OSV archive", "ZIP64"],
+  ["reads the whole OSV archive if it is replaced midway", "replaced"],
+])("%s", async (_, kind) => {
+  const name = "codec";
+  const build = (...ids: string[]) => {
+    const files = ids.map((id) => {
+      const affected = [
+        { package: { ecosystem: "npm", name }, versions: ["1.0.0"] },
+      ];
+      // Only MAL-large leaves a gap worth another request.
+      const size = id === "MAL-large" ? 2_000_000 : 0;
+      const record = JSON.stringify({ id, affected }).padEnd(size);
+      return [id + ".json", Buffer.from(record)];
+    });
+    return Buffer.from(zipSync(Object.fromEntries(files), { level: 0 }));
+  };
+  const ids = ["GHSA-1", "MAL-small", "GHSA-2", "MAL-large"];
+  let archive = build(...ids, "PYSEC-1");
+  if (kind === "ZIP64") archive = zip64(archive);
+  // OSV replaces this archive after its directory is read.
+  const earlier = kind === "replaced" ? build(...ids) : archive;
+  const sent: number[] = [];
+  const request: LeadRequest = async (_, { headers }) => {
+    const current = sent.length < 2 ? earlier : archive;
+    const range = new Headers(headers).get("range") ?? "bytes=0-";
+    const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(range)!;
+    const start = from ? Number(from) : current.length - Number(to);
+    const end = from && to ? Number(to) + 1 : current.length;
+    sent.push(end - start);
+    return new Response(current.subarray(start, end), {
+      status: 206,
+      headers: {
+        etag: `"${current.length}"`,
+        "content-range": `bytes ${start}-${end - 1}/${current.length}`,
+      },
+    });
+  };
+  const { advisories } = await matchDependencies(
+    [{ ecosystem: "npm", name, version: "1.0.0", locations: [] }],
+    new AbortController().signal,
+    request,
+  );
+  expect(advisories.map((row) => row.record.id)).toEqual([
+    "GHSA-1",
+    "GHSA-2",
+    "PYSEC-1",
+  ]);
+  // The end, the directory, and one part on each side of MAL-large. A
+  // replaced archive is read whole instead of its second part.
+  expect(sent).toHaveLength(4);
+  expect(Math.max(...sent) < 2_000_000).toBe(kind !== "replaced");
 });
 
 test("matches only installed copies and preserves every location for source review", async () => {
