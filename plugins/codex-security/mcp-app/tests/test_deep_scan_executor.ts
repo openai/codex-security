@@ -1964,7 +1964,7 @@ async function testWindowsWorkerProfilePermissions() {
   assert.equal(await readFile(profile, "utf8"), content);
 }
 
-async function testWorkerRuntimeSettings() {
+async function testWorkerRuntimeSettings(t: TestContext) {
   if (process.platform === "win32") await testWindowsWorkerProfilePermissions();
   const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
     account: null,
@@ -2008,7 +2008,22 @@ async function testWorkerRuntimeSettings() {
       assert.doesNotMatch(JSON.stringify(launch.args), /private-input-/);
 
     const spawn = childProcess.spawn;
-    for (const crash of [false, true]) {
+    for (const [failure, expected] of [
+      ["launch", /synthetic worker launch failure/],
+      ["crash", /Codex Exec exited with/],
+      [
+        "cleanup",
+        { name: "DeepScanNonRetryableError", message: /locked marker/ },
+      ],
+    ] as const) {
+      if (failure === "cleanup") {
+        const rm = fs.rm;
+        t.mock.method(fs, "rm", async (...args: Parameters<typeof rm>) => {
+          if (path.basename(String(args[0])).startsWith("limits-"))
+            throw Object.assign(new Error("locked marker"), { code: "EACCES" });
+          return rm(...args);
+        });
+      }
       let temporaryProfile: string | undefined;
       childProcess.spawn = ((
         command: string,
@@ -2024,16 +2039,14 @@ async function testWorkerRuntimeSettings() {
         );
         if (process.platform !== "win32")
           assert.equal(statSync(temporaryProfile).mode & 0o777, 0o600);
-        if (!crash) throw new Error("synthetic worker launch failure");
+        if (failure !== "crash")
+          throw new Error("synthetic worker launch failure");
         const child = spawn(command, args, options);
         child.kill("SIGKILL");
         return child;
       }) as typeof childProcess.spawn;
       syncBuiltinESMExports();
-      await assert.rejects(
-        scans[1].run(true),
-        crash ? /Codex Exec exited with/ : /synthetic worker launch failure/,
-      );
+      await assert.rejects(scans[1].run(true), expected);
       assert.ok(temporaryProfile);
       await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
       assert.equal(await readFile(pinned, "utf8"), originalProfile);

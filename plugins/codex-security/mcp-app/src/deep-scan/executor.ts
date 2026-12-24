@@ -55,6 +55,7 @@ import {
   classifyCodexWorkerError,
   codexWorkerStartupError,
   codexWorkerTurnError,
+  deepScanErrorMessage,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import {
@@ -726,10 +727,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
-      if (deepConfigFile !== undefined)
-        await finishWorkerDrafts(deepConfigFile);
-      for (const path of [overlayPath, includePathsFile]) {
-        if (path !== undefined) await fs.rm(path, { force: true });
+      // A failed revocation must not leave provider credentials behind.
+      // Wait for every cleanup before the coordinator can reuse this output.
+      const cleanup = await Promise.allSettled([
+        overlayPath && fs.rm(overlayPath, { force: true }),
+        deepConfigFile && finishWorkerDrafts(deepConfigFile),
+        includePathsFile && fs.rm(includePathsFile, { force: true }),
+      ]);
+      for (const result of cleanup) {
+        if (result.status === "rejected")
+          throw new DeepScanNonRetryableError(
+            `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
+            { cause: result.reason },
+          );
       }
     }
   }
