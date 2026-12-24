@@ -31,6 +31,7 @@ assert.deepEqual(discoveryContext, {
 });
 
 const scoped = {
+  previousFindings: ["src/api/send.ts:12 Unchecked destination $&"],
   includePaths: ["src/api", "background jobs/worker.py"],
   userContext: "preserve literal {{DISCOVERY_CONTEXT_JSON}} and $&",
 };

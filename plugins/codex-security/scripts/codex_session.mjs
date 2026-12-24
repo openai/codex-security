@@ -53,7 +53,11 @@ function isRecord(value) {
 }
 
 // Codex exec exposes only the message. Commands quoting it must still be retryable.
+const DAYBREAK_REFUSAL =
+  "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
 const POLICY_REFUSAL_MESSAGES = new Set([
+  DAYBREAK_REFUSAL,
+  `stream disconnected before completion: ChatGPT: ${DAYBREAK_REFUSAL} (cyber_policy)`,
   "This content was flagged for possible biological risk.",
   "Request blocked by cyberPolicy.",
   "Request blocked by a safety policy violation.",

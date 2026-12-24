@@ -1675,14 +1675,90 @@ describe("live scan cost tracking", () => {
     expect(updates[0]).toHaveProperty("cacheWriteInputTokensReported", false);
     expect(updates[1]).not.toHaveProperty("cacheWriteInputTokensReported");
   });
+  test("checks spending while a session read is blocked and reconciles final usage once", async () => {
+    const home = await codexHome();
+    const path = await writeSession(home, scanThreadId, basicUsage(1_000, 0));
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const open = filesystem.open;
+    using blocked = spyOn(filesystem, "open").mockImplementation(
+      async (...args: Parameters<typeof open>) => {
+        if (args[0] === path) {
+          reading.resolve();
+          await release.promise;
+        }
+        return open(...args);
+      },
+    );
+    let indexed = basicUsage(1_000, 0);
+    const costs: number[] = [];
+    const tracker = costTracker(home, {
+      maxCostUsd: 0.01,
+      onProgress: () => {},
+      onCost: (cost) => costs.push(cost.estimatedUsd),
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(indexed),
+        complete: true,
+        threadCount: 1,
+        coverageScope: [`thread:${scanThreadId}`],
+      }),
+    });
+    let final: ReturnType<typeof tracker.stop> | undefined;
+    jest.useFakeTimers();
+    try {
+      tracker.start(scanThreadId);
+      await reading.promise;
+      await setImmediate();
+      expect(costs).toEqual([0.005]);
+
+      indexed = basicUsage(3_000, 0);
+      jest.advanceTimersByTime(1_000);
+      await setImmediate();
+      expect(costs).toEqual([0.005, 0.015]);
+
+      // Stop must bypass the throttle. The index and final receipt cover
+      // the same thread, so the final cost is the cumulative total once.
+      indexed = basicUsage(4_000, 0);
+      let stopped = false;
+      final = tracker.stop(indexed).then((snapshot) => {
+        stopped = true;
+        return snapshot;
+      });
+      await setImmediate();
+      expect(costs).toEqual([0.005, 0.015, 0.02]);
+      expect(stopped).toBe(false);
+      expect(blocked.mock.calls.filter(([file]) => file === path)).toHaveLength(
+        1,
+      );
+      release.resolve();
+      expect((await final).measurement).toMatchObject({
+        coverage: "complete",
+        threadCount: 1,
+        usage: { total_tokens: 4_000 },
+        cost: { estimatedUsd: 0.02 },
+      });
+      expect(costs).toEqual([0.005, 0.015, 0.02]);
+    } finally {
+      release.resolve();
+      jest.useRealTimers();
+      await (final ?? tracker.stop());
+    }
+  });
+
   test("retries a blocked budget read once and stops polling after a failed final read", async () => {
     const first = Promise.withResolvers<never>();
     const retry = Promise.withResolvers<never>();
     const failure = new Error("budget unavailable");
     const errors: unknown[] = [];
     let reads = 0;
-    const tracker = costTracker(await codexHome(), {
+    const home = await codexHome();
+    const archive = join(home, "archived_sessions");
+    using directories = spyOn(filesystem, "readdir").mockResolvedValue([]);
+    const walks = () =>
+      directories.mock.calls.filter(([path]) => path === archive).length;
+    const tracker = costTracker(home, {
       maxCostUsd: 1,
+      onProgress: () => {},
       async readBudgetUsage() {
         if (++reads === 1) return first.promise;
         if (reads === 2) return retry.promise;
@@ -1693,10 +1769,16 @@ describe("live scan cost tracking", () => {
     jest.useFakeTimers();
     try {
       tracker.start(scanThreadId);
+      await setImmediate();
       jest.advanceTimersByTime(1000);
+      await setImmediate();
+      // Progress continues during a slow indexed read. Catching up on that
+      // read must not add another archive walk between ticks.
+      expect(walks()).toBe(2);
       first.reject(failure);
       await setImmediate();
       expect(reads).toBe(2);
+      expect(walks()).toBe(2);
       jest.advanceTimersByTime(1000);
       const final = tracker.stop();
       retry.reject(failure);

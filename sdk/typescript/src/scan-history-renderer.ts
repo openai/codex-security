@@ -444,6 +444,41 @@ export function renderScanHistory(
       ["REMEDIATION", entry["remediation"]],
     ] as const)
       if (value) wrap(clean(value), 15, `  ${strong(label.padEnd(11))}  `);
+
+    const validation = asRecord(entry["validation"]);
+    lines.push("", `  ${strong("VALIDATION PREVIEW")}`);
+    for (const field of [
+      "method",
+      "status",
+      "disposition",
+      "result",
+      "conclusion",
+      "summary",
+      "rationale",
+      "detail",
+      "assertions",
+      "evidence",
+      "evidenceRefs",
+      "counterEvidence",
+      "limitations",
+    ]) {
+      const refs = field === "evidenceRefs";
+      const label = refs ? "EVIDENCE REFS" : field.toUpperCase();
+      const keys = refs
+        ? [field, "evidence_refs", "evidenceRef", "evidence_ref"]
+        : [field];
+      const items = keys
+        .flatMap((key) => validation?.[key])
+        .filter((item) => typeof item === "string")
+        .map((item) => clean(item).trim())
+        .filter(Boolean);
+      if (field === "method" && !items.length)
+        items.push("Unavailable in preview");
+      const values = refs ? [...new Set(items)] : items;
+      if (values.length)
+        wrap(values.join(" · "), 19, `  ${strong(label.padEnd(15))}  `);
+    }
+    wrap("Details may be shortened or omitted. See report.md if available.", 2);
   } else if (command === "findings") {
     const result = historyViews[command].parse(reply);
     const findings = result.findings;

@@ -543,7 +543,7 @@ export class DeepScanWorkerRunner {
     threadId: string | undefined,
   ) {
     const { reason } = this.options.signal;
-    const resumable =
+    const coordinatorShutdown =
       shouldPauseForUsageLimit(this.options.run, reason) ||
       reason === "mcp_transport_closed" ||
       reason === "cli_interrupted" ||
@@ -553,7 +553,8 @@ export class DeepScanWorkerRunner {
       status: "canceled",
       attempt,
       threadId,
-      ...(resumable && {
+      ...(coordinatorShutdown && {
+        coordinatorShutdown,
         error: `coordinator_shutdown: ${errorMessage(reason)}`,
       }),
     });

@@ -215,7 +215,7 @@ for (const failures of [
       failures.join(", "),
     async (t) => {
       const f = await createWorkbenchFixture(t);
-      const { expire, dispatch, claim, pause, start } = await launch(f);
+      const { expire, dispatch, claim, pause, start, db } = await launch(f);
       const workers = [await dispatch("first"), await dispatch("second")];
       for (const [i, errorMessage] of failures.entries())
         await workers[i].update("failed", {
@@ -234,6 +234,18 @@ for (const failures of [
         assert.deepEqual(await pause(final.coordinatorGeneration), final);
         const resumed = await start(final.coordinatorGeneration);
         assert.equal(resumed.deepScan.dispatchedCount, 0);
+        const recovered = db
+          .prepare(
+            `SELECT error_message FROM deep_scan_workers WHERE scan_id=?
+           AND stop_reason='coordinator_shutdown' AND recovered_at IS NOT NULL`,
+          )
+          .all(final.scanId);
+        assert.deepEqual(
+          recovered.map((worker) => worker.error_message).sort(),
+          [...failures].sort(),
+        );
+        expire();
+        assert.equal((await claim()).deepScan.dispatchedCount, 0);
       }
     },
   );

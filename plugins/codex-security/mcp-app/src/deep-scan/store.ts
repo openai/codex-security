@@ -316,6 +316,7 @@ export class WorkbenchDeepScanStore {
       sdkThreadId: update.threadId || undefined,
       errorMessage: update.error || undefined,
       terminalFailure: update.terminalFailure,
+      coordinatorShutdown: update.coordinatorShutdown,
       replaceableFailureKind: update.replaceableFailureKind,
     });
     return parseWorker(result, update.id);

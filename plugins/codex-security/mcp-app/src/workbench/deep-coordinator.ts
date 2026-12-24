@@ -126,15 +126,14 @@ export function cancelActiveWorkers(
   db: DatabaseSync,
   scanId: string,
   now: string,
+  reason: "canceled" | "coordinator_shutdown" = "canceled",
 ) {
   db.prepare(
-    `UPDATE deep_scan_workers SET status='canceled', completed_at=?, updated_at=?
+    `UPDATE deep_scan_workers SET status='canceled', stop_reason=?, completed_at=?, updated_at=?
     WHERE scan_id=? AND status IN ('queued','running')`,
-  ).run(now, now, scanId);
+  ).run(reason, now, now, scanId);
 }
 
-const replacedAttempt =
-  "coordinator_shutdown_recovered: replacement attempt required";
 const checkpointWorker = upsert
   .pick({ kind: true, artifactDir: true, attempt: true })
   .required();
@@ -149,9 +148,9 @@ export function warnAboutCheckpoints(
   const workers = db
     .prepare(
       `SELECT json_object('kind',kind,'attempt',attempt,'artifactDir',artifact_dir) AS worker
-       FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' AND error_message=?`,
+       FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' AND recovered_at IS NOT NULL`,
     )
-    .all(scanId, replacedAttempt);
+    .all(scanId);
   if (!workers.length) return;
   let warning;
   try {
@@ -186,25 +185,35 @@ function recover(
   now: string,
 ) {
   const restore = inspect(dir, (root) => ledgerRecovery(root, db, scanId, dir));
-  const stopped = `(status IN ('queued','running') OR (status='canceled' AND (error_message GLOB 'coordinator_shutdown:*'
-    OR (?=1 AND error_message IS NULL))))`;
+  cancelActiveWorkers(db, scanId, now, "coordinator_shutdown");
+  // Older workers only recorded a diagnosis. GLOB treats the underscore
+  // literally. Generation 1 could also stop a worker without a message.
+  const stopped = `(status='canceled' AND recovered_at IS NULL AND (
+    stop_reason='coordinator_shutdown' OR (stop_reason IS NULL AND (
+      error_message GLOB 'coordinator_shutdown:*' OR (:legacy AND error_message IS NULL)
+    ))))`;
+  const params = { now, scanId, legacy: Number(legacy) };
   db.prepare(
-    `UPDATE deep_scan_workers SET merge_state='buffered', updated_at=?
-    WHERE scan_id=? AND merge_state='merging' AND id IN (
+    `UPDATE deep_scan_workers SET merge_state='buffered', updated_at=:now
+    WHERE scan_id=:scanId AND merge_state='merging' AND id IN (
       SELECT discovery_worker_id FROM deep_scan_dedup_inputs i
       JOIN deep_scan_workers r ON r.id=i.dedup_worker_id
-      WHERE r.scan_id=? AND kind='dedup' AND (status='failed' OR ${stopped}))`,
-  ).run(now, scanId, scanId, Number(legacy));
-  // Count the same abandoned attempts before marking them recovered.
+      WHERE r.scan_id=:scanId AND kind='dedup' AND (status='failed' OR ${stopped}))`,
+  ).run(params);
+  // Refund only discovery attempts marked recovered by this update.
+  const interrupted = db
+    .prepare(
+      `UPDATE deep_scan_workers SET stop_reason='coordinator_shutdown', recovered_at=:now,
+      updated_at=:now, error_message=COALESCE(error_message,
+        CASE WHEN :legacy THEN 'coordinator_shutdown_recovered: replacement attempt required' END)
+      WHERE scan_id=:scanId AND ${stopped} RETURNING kind`,
+    )
+    .all(params)
+    .filter((worker) => worker.kind === "discovery").length;
   db.prepare(
-    `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-(
-      SELECT count(*) FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND ${stopped}),
-     phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
-  ).run(scanId, Number(legacy), scanId);
-  db.prepare(
-    `UPDATE deep_scan_workers SET status='canceled',error_message=?,
-    completed_at=COALESCE(completed_at,?),updated_at=? WHERE scan_id=? AND ${stopped}`,
-  ).run(replacedAttempt, now, now, scanId, Number(legacy));
+    `UPDATE deep_scan_runs SET discovery_runs_dispatched=discovery_runs_dispatched-?,
+    phase=CASE WHEN phase='setup' THEN 'setup' ELSE 'discovery' END WHERE scan_id=?`,
+  ).run(interrupted, scanId);
   return restore;
 }
 
@@ -461,11 +470,11 @@ export function failDeepScan(
     db.function("is_usage_limit", (value) =>
       Number(isSubscriptionLimit(value)),
     );
+    cancelActiveWorkers(db, scanId, now, "coordinator_shutdown");
     db.prepare(
-      `UPDATE deep_scan_workers SET status='canceled',
-      error_message='coordinator_shutdown: ' || COALESCE(error_message,?),completed_at=?,updated_at=?
-      WHERE scan_id=? AND (status IN ('queued','running') OR (status='failed' AND is_usage_limit(error_message)))`,
-    ).run(cause, now, now, scanId);
+      `UPDATE deep_scan_workers SET status='canceled',stop_reason='coordinator_shutdown',updated_at=?
+       WHERE scan_id=? AND status='failed' AND is_usage_limit(error_message)`,
+    ).run(now, scanId);
     db.prepare(
       `UPDATE scans SET source_scopes_json=json_insert(coalesce(source_scopes_json,'{}'),'$.quotaPausedAt',?),updated_at=? WHERE id=?`,
     ).run(now, now, scanId);

@@ -7,6 +7,7 @@ import {
   type AttackPathDataflow,
   type AttackPathReachability,
   CodexSecurity,
+  type ScanOptions,
 } from "../src/index.js";
 import { bashCommand, runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -22,6 +23,12 @@ describe("TypeScript package skeleton", () => {
   expectTypeOf<AttackPathReachability["attacker"]>().toEqualTypeOf<
     string | undefined
   >();
+
+  test("usage observer types expose asynchronous completion", () => {
+    type Name = "onMeasurement" | "onUsage" | "onUsageObservation";
+    type Results = { [K in Name]: ReturnType<NonNullable<ScanOptions[K]>> };
+    expectTypeOf<Results>().toEqualTypeOf<Record<Name, void | Promise<void>>>();
+  });
 
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
     for (const version of ["22.22.2", "24.15.0", "26.0.0"]) {

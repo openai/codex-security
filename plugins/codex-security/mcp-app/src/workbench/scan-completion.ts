@@ -29,6 +29,7 @@ import {
 } from "./completion-binding";
 import { budgetDraft } from "./completion-budget";
 import {
+  budgetStop,
   budgetStopRecord,
   budgetStopSources,
   pendingBudgetStop,
@@ -60,7 +61,8 @@ import {
   requireUuid,
   scanOwner,
 } from "./scan-owner";
-import { failScanLocked } from "./scan-stop";
+import { authorizeStop, parseStopRequest, recordStopLocked } from "./scan-stop";
+import { stoppedContext } from "./scan-retention";
 import { collectScanUsage } from "./scan-usage";
 import { resolveScanId } from "./scan-thread";
 import { unlinkedFollowUp, verifiedReviewUpdate } from "./scan-manifest";
@@ -207,17 +209,17 @@ async function measuredCost(
   return encodeScanCost(fields);
 }
 
-export async function completeLocked(
+async function sealScanLocked(
   db: DatabaseSync,
   state: string,
   command: CompletionCommand,
   req: Request,
+  scan = completionScan(db, req.scanId),
 ) {
   const id = req.scanId;
-  const prepare = command === "prepare-scan-completion",
-    exhausted = command === "complete-budget-exhausted-scan";
-  const scan = completionScan(db, id),
-    dir = String(scan.scan_dir);
+  const dir = String(scan.scan_dir);
+  const prepare = command === "prepare-scan-completion";
+  const exhausted = command === "complete-budget-exhausted-scan";
   if (exhausted && committedBudgetStop(scan)) {
     requireClaim(
       scanOwner(db, id),
@@ -266,8 +268,9 @@ export async function completeLocked(
     exhausted && !pending
       ? budgetDraft(scan, run, receipt.cost, req.message, manifest)
       : undefined;
-  const stop = pending?.warning ?? budget?.warning;
-  if (stop) warn(stop);
+  // A saved stop owns both the evidence and the outcome on every retry.
+  const stop = pending ?? budget;
+  if (stop) warn(stop.warning);
   if (!completed) warn(await targetWarning(db, scan));
   if (!stop && !completed && scan.recipe_json !== null) {
     const missing = [];
@@ -307,8 +310,7 @@ export async function completeLocked(
       scanMode: String(scan.mode),
       findingScope,
     });
-  const draftDocuments =
-    pending?.documents ?? budget?.documents ?? captured?.documents;
+  const draftDocuments = stop?.documents ?? captured?.documents;
   const selected = draftDocuments?.[0].scan ?? body;
   if (!completed && isRecord(selected) && selected.complete === false)
     throw new RecoverableContractError(
@@ -316,12 +318,13 @@ export async function completeLocked(
     );
   function fail(error: unknown) {
     draft.verify();
-    return failScanLocked(db, state, {
+    const failure = authorizeStop(db, {
       scanId: id,
       claimToken: req.claimToken,
       costJson: req.costJson,
       message: error instanceof Error ? error.message : String(error),
     });
+    return recordStopLocked(db, state, failure);
   }
   let prepared;
   try {
@@ -510,7 +513,7 @@ export async function completeLocked(
           name,
           prepared.findings,
           cost!,
-          stop,
+          stop.warning,
         );
         transaction(db, "BEGIN IMMEDIATE", () => {
           current();
@@ -602,7 +605,7 @@ export async function completeLocked(
         completed_scope_file_count=? WHERE id=?`,
       ).run(
         stop ? "failed" : "complete",
-        stop ?? null,
+        stop?.warning ?? null,
         when,
         when,
         timestamp(),
@@ -648,6 +651,36 @@ export function completionCommand(
   const req = schemas[command].parse(payload);
   req.scanId = requireUuid(req.scanId, "scan-id");
   return withScanCompletionLock(state, req.scanId, () =>
-    completeLocked(database, state, command, req),
+    sealScanLocked(database, state, command, req),
   );
+}
+
+export async function stopScan(
+  db: DatabaseSync,
+  state: string,
+  command: "cancel-scan" | "fail-scan",
+  payload: unknown,
+) {
+  const request = parseStopRequest(command, payload);
+  return withScanCompletionLock(state, request.scanId, async () => {
+    const stop = authorizeStop(db, request);
+    const scan = completionScan(db, request.scanId);
+    // Once pinned, only the saved checkpoint and original failure can be
+    // published. A late worker failure must never start ordinary retention.
+    if (budgetStop(scan)) {
+      if (!("message" in request))
+        throw new Error("This scan already stopped at its cost limit.");
+      const { scanId, claimToken, modelThreadId } = request;
+      return sealScanLocked(
+        db,
+        state,
+        "complete-scan",
+        { scanId, claimToken, modelThreadId },
+        scan,
+      );
+    }
+    if ("message" in request && committedBudgetStop(scan))
+      return stoppedContext(db, request.scanId);
+    return recordStopLocked(db, state, stop);
+  });
 }

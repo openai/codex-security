@@ -140,7 +140,7 @@ const definitions = {
   ),
   "upsert-deep-scan-worker": longCommand(
     "scan-id worker-id kind status prompt-path artifact-dir",
-    "result-manifest-path attempt sdk-thread-id error-message terminal-failure replaceable-failure-kind coordinator-generation",
+    "result-manifest-path attempt sdk-thread-id error-message terminal-failure coordinator-shutdown replaceable-failure-kind coordinator-generation",
     {
       choices: {
         kind: ["setup", "discovery", "dedup"],
