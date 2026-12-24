@@ -119,8 +119,9 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
       if (!registryResolution(asRecord(entry["resolution"]))) continue;
     }
-    // pnpm 5 used /name/version; newer releases use name@version.
-    const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(id);
+    // pnpm 5 used /name/version; newer releases use name@version. Before
+    // pnpm 9, an ID could start with the host of another registry.
+    const match = /^(?:[^/@]*\/)?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(id);
     if (match)
       pins.push(
         ...packageRelease("npm", { name: match[1], version: match[2] }),

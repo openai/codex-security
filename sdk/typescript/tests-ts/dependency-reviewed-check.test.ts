@@ -1407,6 +1407,8 @@ test("deployment and caller access must cover this workload and selected build",
       "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
     "v6/pnpm-lock.yaml":
       'packages:\n  /fixture-parser@4.0.1:\n  "/@other/fixture-parser@1.0.0":\n',
+    "mirror/pnpm-lock.yaml":
+      "dependencies:\n  fixture-parser: example.org/fixture-parser/4.1.0_helper@1.0.0\npackages:\n  example.org/fixture-parser@4.1.1(helper@1.0.0):\n",
     "yarn.lock":
       'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
     "Cargo.lock":
@@ -1445,6 +1447,8 @@ test("deployment and caller access must cover this workload and selected build",
     ["pnpm-lock.yaml", 3, "npm", "4.0.0"],
     ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
     ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
+    ["mirror/pnpm-lock.yaml", 2, "npm", "4.1.0"],
+    ["mirror/pnpm-lock.yaml", 4, "npm", "4.1.1"],
     ["yarn.lock", 4, "npm", "4.0.2"],
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
     ["packages.lock.json", 1, "NuGet", "4.0.5"],

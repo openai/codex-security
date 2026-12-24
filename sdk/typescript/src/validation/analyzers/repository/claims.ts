@@ -252,22 +252,27 @@ function identifier(value: string, pythonDistribution = false) {
   );
 }
 
-// pnpm puts the resolution in an importer field or in a package key.
+// pnpm puts the resolution in an importer field or in a package key. Before
+// pnpm 9, either could hold an ID that starts with the host of another registry.
 // Peer suffixes describe the parent package and can mention unrelated versions.
 function pnpmVersions(name: string, excerpt: string) {
   const versions: string[] = [];
+  function pinned(id: string) {
+    const release = id.replace(/^[^/@]*\//u, "");
+    if (release.startsWith(name + "@") || release.startsWith(name + "/"))
+      return release.slice(name.length + 1);
+    return undefined;
+  }
   visit(parseDocument(excerpt), {
     Pair(_, { key, value }) {
       if (!isScalar(key) || typeof key.value !== "string") return;
-      const id = key.value.replace(/^\//u, "");
-      let version: unknown;
-      if (id === name) {
+      let version: unknown = pinned(key.value);
+      if (key.value === name) {
         if (isMap(value)) version = value.get("version");
         else if (isScalar(value)) version = value.value;
-      } else if (id.startsWith(name + "@") || id.startsWith(name + "/"))
-        version = id.slice(name.length + 1);
+      }
       if (typeof version === "string")
-        versions.push(version.split(/[(_]/u)[0]!);
+        versions.push((pinned(version) ?? version).split(/[(_]/u)[0]!);
     },
   });
   return versions;
