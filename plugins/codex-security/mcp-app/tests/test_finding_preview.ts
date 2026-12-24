@@ -156,6 +156,21 @@ test("escaped byte budgets preserve evidence, ratings and both guidance lists", 
   );
 });
 
+test("a long attack summary leaves room for both ratings", () => {
+  const ratings = { impact: { level: "high" }, likelihood: { level: "low" } };
+  const { attackPath } = preview({
+    attackPath: { summary: "x".repeat(4500), ...ratings },
+  });
+  assert.match(attackPath.summary, /^x+$/);
+  assert.partialDeepStrictEqual(attackPath, ratings);
+});
+
+test("small previews keep the complete evidence excerpt and narrative", () => {
+  const text = "x".repeat(240) + "proof";
+  const details = { evidenceExcerpt: text, attackPath: { narrative: text } };
+  assert.deepEqual(preview(details), details);
+});
+
 test("legacy snake-case evidence and assessments survive projection", () => {
   const code_evidence = [rows[0]];
   assert.deepEqual(
