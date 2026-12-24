@@ -125,6 +125,20 @@ export function pythonVersionMatches(version: string, listed: string) {
   if (candidate && bound) return matches(candidate, "==", bound);
 }
 
+// OSV also lists names that PEP 440 can't read, such as 2.0.1rc2-git or trunk.
+// Skip those that don't contain this release's number.
+export function relevantPythonVersions(version: string, listed: string[]) {
+  const release = parse(version)?.release.join(".");
+  if (!release) return listed;
+  return listed.filter(
+    (name) =>
+      parse(name) ||
+      name
+        .match(/\d+(?:\.\d+)*/gu)
+        ?.some((number) => comparePythonVersions(number, release) === 0),
+  );
+}
+
 export function pythonRangeMatches(version: string, range: string) {
   const candidate = parse(version);
   if (!candidate) return;

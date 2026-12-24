@@ -13,6 +13,7 @@ import {
   comparePythonVersions,
   pythonRangeMatches,
   pythonVersionMatches,
+  relevantPythonVersions,
 } from "./python-version.js";
 import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions } from "./maven-version.js";
@@ -739,7 +740,10 @@ export function affectedByOsvEntry(
   query: "release" | "source" = "source",
 ) {
   if (entry.versions?.includes(version)) return true;
-  const matches = (entry.versions ?? []).map((listed) => {
+  let versions = entry.versions ?? [];
+  if (ecosystem === "PyPI")
+    versions = relevantPythonVersions(version, versions);
+  const matches = versions.map((listed) => {
     if (ecosystem === "Go" || ecosystem === "npm")
       return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
     if (ecosystem === "PyPI") return pythonVersionMatches(version, listed);

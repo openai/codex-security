@@ -122,6 +122,7 @@ test("matches declared PyPI releases in advisories with both Git and release ran
   const mixed = { package: pkg, versions: ["3"], ranges: [git, release] };
   for (const [entry, matches, inconclusive] of [
     [mixed, [pins[0], pins[2]], 1],
+    [{ ...mixed, versions: ["3", "0.1-git"] }, [pins[0], pins[2]], 1],
     [{ ...mixed, versions: [] }, [pins[0]], 3],
     [{ ...mixed, versions: ["unparseable"] }, [pins[0]], 3],
     [{ ...mixed, ranges: [git] }, [pins[2]], 3],
