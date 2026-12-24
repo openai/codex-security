@@ -612,15 +612,19 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
   expect(affected("2.1.0", partiallyComparable)).toBeUndefined();
   expect(affected("2.1+cu121", partiallyComparable)).toBe(true);
   expect(affected("2.1.0+CUDA_012", ["2.1.0+cuda.12"])).toBe(true);
-  // Real lists also hold names that are not PEP 440 versions.
-  const names = ["0.7.4", "0.7.1.fix1", "py3-0.8.0", "trunk"];
-  expect(affected("9.8.0", names)).toBe(false);
-  expect(affected("0.7.4", names)).toBe(true);
-  expect(affected("0.7.1", names)).toBeUndefined();
-  expect(affected("0.8", names)).toBeUndefined();
-  expect(affected("9.8.0", ["trunk"])).toBeUndefined();
-  expect(affected("9.8.0", ["1", "9_8_0-git"])).toBeUndefined();
-  expect(affected("10.0", ["1", "9_8_0-git"])).toBe(false);
+  const names = ["0.7.4", "0.7.1.fix1", "py3-0.8.0", "trunk", "2.0.1rc2-git"];
+  expect(affected("9.8.0", names)).toBeUndefined();
+  const ranges = [
+    { type: "ECOSYSTEM", events: [{ introduced: "0" }, { fixed: "0.6" }] },
+  ];
+  const ranged = (version: string, versions = names) =>
+    affectedByOsvEntry("PyPI", version, { ranges, versions });
+  expect(ranged("9.8.0")).toBe(false);
+  expect(ranged("0.7.4")).toBe(true);
+  expect(ranged("0.7.1")).toBeUndefined();
+  expect(ranged("0.8")).toBeUndefined();
+  for (const tag of ["py3_0_8_0", "0-8-0", "==0.8.*"])
+    expect(ranged("0.8.0", ["1", tag])).toBeUndefined();
   expect(affected("1.0+", ["1.0"])).toBeUndefined();
   expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();
 });

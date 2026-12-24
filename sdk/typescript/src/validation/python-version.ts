@@ -121,18 +121,27 @@ function matches(candidate: Version, operator: string, bound: Version) {
 
 export const isPythonVersion = (version: string) => !!parse(version);
 
-export function pythonListMatches(version: string, listed: string[]) {
+export function pythonListMatches(
+  version: string,
+  listed: string[],
+  publicRange: boolean,
+) {
   const candidate = parse(version);
   if (!candidate) return listed.length ? [undefined] : [];
   const release = candidate.release.join(".");
   const results = listed.flatMap((name) => {
     const bound = parse(name);
     if (bound) return matches(candidate, "==", bound);
-    // Keep malformed names that could denote this release inconclusive.
-    for (const label of new Set([name, name.replaceAll("_", ".")]))
-      for (const n of label.match(/\d+(?:\.\d+)*/gu) ?? [])
-        if (comparePythonVersions(n, release) === 0) return undefined;
-    return [];
+    // A mixed list with a public release range can also contain source tags
+    // like nltk's 2.0.1rc2-git. Never infer a release from arbitrary digits.
+    if (!publicRange) return undefined;
+    if (name === "trunk" || name === "nightly-binary") return [];
+    const tag = parse(
+      name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, ""),
+    );
+    if (tag && comparePythonVersions(tag.release.join("."), release) !== 0)
+      return [];
+    return undefined;
   });
   return listed.length && !results.length ? [undefined] : results;
 }
