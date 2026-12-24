@@ -426,14 +426,9 @@ async function publishScanAttempt(
           },
       options.signal,
     ).catch(async (error: unknown) => {
-      const cause =
-        error instanceof CodexSecurityError ? error.cause : undefined;
       if (
         dependencies.runCodex === undefined &&
-        error instanceof CodexSecurityError &&
-        isRecord(cause) &&
-        typeof cause["syscall"] === "string" &&
-        cause["syscall"].startsWith("spawn ")
+        error instanceof PublicationSpawnError
       ) {
         telemetry.outcome = "failed";
         telemetry.counts.created = 0;
@@ -1471,6 +1466,16 @@ function codexFailureMessage(stderr: string, exitCode: number): string {
 
 const activePublicationProcesses = new Set<ChildProcessWithoutNullStreams>();
 
+// Only a failure before launch proves that no issue could have been created.
+class PublicationSpawnError extends CodexSecurityError {
+  constructor(cause: unknown) {
+    super(
+      `Could not start Codex for Linear publication: ${errorMessage(cause)}`,
+      { cause },
+    );
+  }
+}
+
 interface ForceTerminationDependencies {
   platform?: NodeJS.Platform;
   systemRoot?: string;
@@ -1497,13 +1502,23 @@ async function runPublicationCodex(
   signal?: AbortSignal,
 ): Promise<PublicationCodexResult> {
   signal?.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const child = spawn(executablePathForSpawn(command.command), [...args], {
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(executablePathForSpawn(command.command), [...args], {
       env: environment,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32" && signal !== undefined,
     });
+  } catch (cause) {
+    throw new PublicationSpawnError(cause);
+  }
+  return new Promise((resolve, reject) => {
+    // Node may return a child with no pipes and queue the launch error.
+    if (child.pid === undefined) {
+      child.once("error", (cause) => reject(new PublicationSpawnError(cause)));
+      return;
+    }
     let stdout = "";
     let stderr = "";
     let partialLine = "";
@@ -1529,15 +1544,11 @@ async function runPublicationCodex(
       cleanup();
       reject(
         new CodexSecurityError(
-          `Could not start Codex for Linear publication: ${errorMessage(error)}`,
-          {
-            cause: error,
-          },
+          `Codex failed during Linear publication: ${errorMessage(error)}`,
+          { cause: error },
         ),
       );
     });
-    // A failed spawn can have no pipes. Let its queued error reject the call.
-    if (child.pid === undefined) return;
     if (signal !== undefined) activePublicationProcesses.add(child);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted === true) onAbort();

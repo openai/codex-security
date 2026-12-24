@@ -9,7 +9,6 @@ import {
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import * as childProcess from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
@@ -2139,28 +2138,44 @@ describe("connected Linear publication", () => {
     ).toBe(true);
   });
 
-  test("preserves the spawn error and removes the handoff when no pipes were created", async () => {
-    const publication = preparedPublication();
-    const injected = dependencies(publication, { runCodex: undefined });
-    const error = Object.assign(new Error("spawn synthetic-codex EMFILE"), {
-      code: "EMFILE",
-      syscall: "spawn synthetic-codex",
-    });
-    // The typed spawn overload promises pipes even when Node cannot open them.
-    const failSpawn = () => {
-      const child = new childProcess.ChildProcess();
-      process.nextTick(() => child.emit("error", error));
-      return child;
-    };
-    using _spawn = spyOn(childProcess, "spawn").mockImplementationOnce(
-      failSpawn as typeof spawn,
-    );
+  test.each(["synchronous", "queued"])(
+    "cleans up after a %s spawn failure without pipes",
+    async (mode) => {
+      const publication = preparedPublication();
+      const injected = dependencies(publication, { runCodex: undefined });
+      const options = {
+        ...OPTIONS,
+        signal: new AbortController().signal,
+        onTelemetry: mock(),
+      };
+      const error =
+        mode === "queued"
+          ? Object.assign(new Error("spawn synthetic-codex EMFILE"), {
+              code: "EMFILE",
+              syscall: "spawn synthetic-codex",
+            })
+          : new TypeError("Invalid spawn arguments");
+      // The typed spawn overload promises pipes even when Node cannot open them.
+      const failSpawn = () => {
+        if (mode === "synchronous") throw error;
+        const child = new childProcess.ChildProcess();
+        process.nextTick(() => child.emit("error", error));
+        return child;
+      };
+      using _spawn = spyOn(childProcess, "spawn").mockImplementationOnce(
+        failSpawn as typeof childProcess.spawn,
+      );
 
-    await expect(
-      publishScanInternal(publication.scanDirectory, OPTIONS, injected),
-    ).rejects.toMatchObject({ cause: error });
-    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
-  });
+      await expect(
+        publishScanInternal(publication.scanDirectory, options, injected),
+      ).rejects.toMatchObject({ cause: error });
+      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+      expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        outcome: "failed",
+        counts: { created: 0, acknowledged: 0, failed: 1 },
+      });
+    },
+  );
 
   test.each(process.platform === "win32" ? ["ENOENT"] : ["ENOENT", "EACCES"])(
     "removes source-bearing handoffs when Codex spawn fails with %s",
@@ -2375,7 +2390,10 @@ describe("connected Linear publication", () => {
   test.skipIf(process.platform === "win32")(
     "signals the direct publication child when it has no process group of its own",
     async () => {
-      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"]);
+      const child = childProcess.spawn(process.execPath, [
+        "-e",
+        "process.stdin.resume()",
+      ]);
       const closed = once(child, "close");
       try {
         terminatePublicationProcessGroup(child, "SIGTERM");
