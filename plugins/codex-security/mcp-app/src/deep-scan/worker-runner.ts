@@ -408,7 +408,7 @@ export class DeepScanWorkerRunner {
         receipt.threadId = result.threadId ?? receipt.threadId;
         receipt.turnId = result.turnId ?? receipt.turnId;
         if (result.usage !== undefined) receipt.usage = result.usage;
-        if (terminalFailure) return terminalFailure;
+        if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
         validationStarted = true;
@@ -435,7 +435,7 @@ export class DeepScanWorkerRunner {
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (error instanceof DeepScanNonRetryableError)
           onNonRetryableError(error);
-        if (terminalFailure) return terminalFailure;
+        if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         const normalized = asError(error);
         if (attempt === maximumAttempts) {
@@ -524,7 +524,7 @@ export class DeepScanWorkerRunner {
     attempt: number,
     threadId: string | undefined,
   ) {
-    const { reason } = this.options.signal;
+    const reason: unknown = this.options.signal.reason;
     // The plugin host and the direct CLI engine both stop coordinators this way.
     const coordinatorShutdown =
       reason === "mcp_transport_closed" ||
