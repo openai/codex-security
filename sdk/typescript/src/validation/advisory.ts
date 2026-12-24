@@ -12,8 +12,7 @@ import {
 import {
   comparePythonVersions,
   pythonRangeMatches,
-  pythonVersionMatches,
-  relevantPythonVersions,
+  pythonListMatches,
 } from "./python-version.js";
 import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions } from "./maven-version.js";
@@ -740,19 +739,20 @@ export function affectedByOsvEntry(
   query: "release" | "source" = "source",
 ) {
   if (entry.versions?.includes(version)) return true;
-  let versions = entry.versions ?? [];
-  if (ecosystem === "PyPI")
-    versions = relevantPythonVersions(version, versions);
-  const matches = versions.map((listed) => {
-    if (ecosystem === "Go" || ecosystem === "npm")
-      return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
-    if (ecosystem === "PyPI") return pythonVersionMatches(version, listed);
-    if (ecosystem === "NuGet") return nugetVersionMatches(version, listed);
-    const compare = releaseOrder.get(ecosystem);
-    if (!compare) return false;
-    const order = compare(version, listed);
-    return order === undefined ? undefined : order === 0;
-  });
+  const versions = entry.versions ?? [];
+  const matches =
+    ecosystem === "PyPI"
+      ? pythonListMatches(version, versions)
+      : versions.map((listed) => {
+          if (ecosystem === "Go" || ecosystem === "npm")
+            return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
+          if (ecosystem === "NuGet")
+            return nugetVersionMatches(version, listed);
+          const compare = releaseOrder.get(ecosystem);
+          if (!compare) return false;
+          const order = compare(version, listed);
+          return order === undefined ? undefined : order === 0;
+        });
   const ranges = entry.ranges ?? [];
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI
   // entry with both that list and a release range can answer a public version

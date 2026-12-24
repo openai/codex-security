@@ -119,24 +119,22 @@ function matches(candidate: Version, operator: string, bound: Version) {
   }
 }
 
-export function pythonVersionMatches(version: string, listed: string) {
-  const candidate = parse(version);
-  const bound = parse(listed);
-  if (candidate && bound) return matches(candidate, "==", bound);
-}
+export const isPythonVersion = (version: string) => !!parse(version);
 
-// OSV also lists names that PEP 440 can't read, such as 2.0.1rc2-git or trunk.
-// Skip those that don't contain this release's number.
-export function relevantPythonVersions(version: string, listed: string[]) {
-  const release = parse(version)?.release.join(".");
-  if (!release) return listed;
-  return listed.filter(
-    (name) =>
-      parse(name) ||
-      name
-        .match(/\d+(?:\.\d+)*/gu)
-        ?.some((number) => comparePythonVersions(number, release) === 0),
-  );
+export function pythonListMatches(version: string, listed: string[]) {
+  const candidate = parse(version);
+  if (!candidate) return listed.length ? [undefined] : [];
+  const release = candidate.release.join(".");
+  const results = listed.flatMap((name) => {
+    const bound = parse(name);
+    if (bound) return matches(candidate, "==", bound);
+    // Keep malformed names that could denote this release inconclusive.
+    if (/\d_\d/u.test(name)) return undefined;
+    for (const n of name.match(/\d+(?:\.\d+)*/gu) ?? [])
+      if (comparePythonVersions(n, release) === 0) return undefined;
+    return [];
+  });
+  return listed.length && !results.length ? [undefined] : results;
 }
 
 export function pythonRangeMatches(version: string, range: string) {

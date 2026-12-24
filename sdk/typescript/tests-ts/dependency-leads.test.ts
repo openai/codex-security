@@ -125,6 +125,7 @@ test("matches declared PyPI releases in advisories with both Git and release ran
     [{ ...mixed, versions: ["3", "0.1-git"] }, [pins[0], pins[2]], 1],
     [{ ...mixed, versions: [] }, [pins[0]], 3],
     [{ ...mixed, versions: ["unparseable"] }, [pins[0]], 3],
+    [{ ...mixed, versions: ["trunk"], ranges: [release] }, [pins[0]], 3],
     [{ ...mixed, ranges: [git] }, [pins[2]], 3],
   ] as const) {
     const result = await matchDependencies(
