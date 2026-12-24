@@ -14,7 +14,9 @@ export function discoveryCutoff(
   return start.second * 1000 + Math.ceil(micros / 1000 + timeoutMs);
 }
 
-export function discoveryDeadlineAt(createdAt?: string, maxTimeHours?: number) {
+export function discoveryDeadlineAt(createdAt?: string, maxTimeHours = 96) {
+  if (!Number.isFinite(maxTimeHours) || maxTimeHours <= 0 || maxTimeHours > 96)
+    return;
   return (
     new Date(discoveryCutoff(createdAt, maxTimeHours)).toJSON() ?? undefined
   );

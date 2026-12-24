@@ -177,6 +177,7 @@ test("progress and history show a quota pause until explicit resume", async (t) 
     [Buffer.alloc(1), 1],
     ["unknown", 1],
     ["2000-01-02T01:00:00Z", 97],
+    ["2000-01-02T01:00:00Z", Buffer.from([1])],
   ] as const) {
     setDeadline.run(startTime, hours);
     if (typeof startTime === "string")

@@ -265,9 +265,7 @@ export function claimCoordinator(
     if (!resume && coordinatorLeaseLive(db, dir, scanId, state, now))
       return "observing";
     if (resume || paused) {
-      const hours = state.config.maxTimeHours;
-      const deadline = discoveryDeadlineAt(state.createdAt, hours);
-      if (!deadline || hours <= 0 || hours > 96)
+      if (!discoveryDeadlineAt(state.createdAt, state.config.maxTimeHours))
         throw new Error(
           "Cannot verify the original discovery deadline. Cancel the scan and start a new one.",
         );
