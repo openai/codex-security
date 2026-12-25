@@ -29,6 +29,7 @@ int main(void) {
     // The fresh user and network namespaces grant CAP_NET_RAW locally.
     ALLOW(socket(AF_INET, SOCK_RAW, IPPROTO_ICMP));
     DENY(socket(AF_INET, SOCK_PACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    DENY(socket(AF_INET6, SOCK_PACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     DENY(socket(AF_PACKET, SOCK_DGRAM, 0));
     int pair[2];
     ALLOW(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
