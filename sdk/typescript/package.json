@@ -101,11 +101,11 @@
     "types": "node scripts/sync-patchflow.mjs && node scripts/generate-plugin-defaults.mjs --check && pnpm run generate:models:check && pnpm run generate:external-import-models:check && pnpm --dir ../../plugins/codex-security/mcp-app run typecheck && tsc -p tsconfig.packaged-plugin.json && tsc --noEmit"
   },
   "dependencies": {
-    "@inquirer/checkbox": "7.0.0",
-    "@inquirer/confirm": "8.0.0",
-    "@inquirer/input": "7.0.0",
-    "@inquirer/search": "6.0.0",
-    "@linear/sdk": "104.2.0",
+    "@inquirer/checkbox": "7.0.1",
+    "@inquirer/confirm": "8.0.1",
+    "@inquirer/input": "7.0.1",
+    "@inquirer/search": "6.0.1",
+    "@linear/sdk": "104.3.0",
     "@octokit/core": "7.0.8",
     "@openai/codex": "0.180.0",
     "@openai/codex-sdk": "0.180.0",
@@ -145,6 +145,6 @@
     "json-schema-to-typescript": "16.0.0",
     "json5": "2.2.3",
     "prettier": "3.10.3",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }
