@@ -177,6 +177,7 @@ function measuredReport() {
   };
   return {
     source: { updateValidation: { verified: true } },
+    sourceUpdateBytes: 20,
     updateMode: "measured",
     candidates: [candidate],
     selected: structuredClone(candidate),
@@ -243,6 +244,22 @@ test("a verified keep decision counts as a change, a failed reference does not",
   assert.equal(failed.status, "inconclusive");
   assert.equal(failed.releases[0].error, "missing migration");
   assert.equal(failed.releases[1].selected, 0);
+});
+
+test("retain the reference cost when no candidate is priced and stop on cleanup failure", async () => {
+  const result = await compareReleases(releases(), () => ({
+    ...measuredReport(),
+    selected: null,
+    candidates: [{ id: "app", compatible: false, error: "wrong platform" }],
+  }));
+  assert.equal(result.status, "stable");
+  assert.equal(result.releases[0].sourceUpdateBytes, 20);
+  const partial = await compareReleases(releases(), () => ({
+    ...measuredReport(),
+    cleanupFailed: true,
+  }));
+  assert.equal(partial.status, "inconclusive");
+  assert.equal(partial.releases.length, 1);
 });
 
 test("unknown costs and unverified rebuilds cannot establish a stable result", async () => {
@@ -381,6 +398,10 @@ test(
 case "$1" in
   image)
     if [ "$3" = "$MISSING_IMAGE" ]; then echo "missing rebuild" >&2; exit 1; fi
+    case "$BAD_INSPECT:$3" in
+      1:sha256:a*) echo '[]'; exit 0 ;;
+      1:sha256:b*) echo '{'; exit 0 ;;
+    esac
     printf '[{"Id":"%s","Os":"linux","Size":1,"Config":{"User":"1:1"}}]' "$3" ;;
   container)
     case "$4" in
@@ -488,6 +509,24 @@ esac
     assert.match(candidates[3].error, /Original image seed failed/);
     assert.equal(candidates[4].incomplete, true);
     assert.match(candidates[4].error, /137/);
+
+    const damaged = join(root, "damaged");
+    const malformed = spawnSync(
+      process.execPath,
+      [script, damaged, ...inputs],
+      {
+        ...options,
+        env: { ...options.env, BAD_INSPECT: "1" },
+      },
+    );
+    assert.equal(malformed.status, 1, malformed.stderr);
+    const untested = JSON.parse(
+      await readFile(join(damaged, "1-report.json"), "utf8"),
+    );
+    for (const index of [1, 2]) {
+      assert.equal(untested.candidates[index].incomplete, true);
+      assert.match(untested.candidates[index].error, /Docker image inspect/);
+    }
 
     const cleanup = join(root, "cleanup");
     const failed = spawnSync(process.execPath, [script, cleanup, ...inputs], {

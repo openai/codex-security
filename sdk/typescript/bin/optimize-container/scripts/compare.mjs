@@ -96,15 +96,15 @@ async function invokeDocker(args, input, readStdout = readOutput) {
   // Ctrl-C signals the whole foreground group. Let Docker return resource
   // IDs and finish removal even if the user interrupts again during cleanup.
   const finish = removing || operation === "create" || operation === "build";
-  const child = spawn(executable, args, {
-    env: environment,
-    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-    detached: finish && process.platform !== "win32",
-    signal: finish ? undefined : signal,
-    timeout: 180_000,
-    killSignal: "SIGKILL",
-  });
   try {
+    const child = spawn(executable, args, {
+      env: environment,
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+      detached: finish && process.platform !== "win32",
+      signal: finish ? undefined : signal,
+      timeout: 180_000,
+      killSignal: "SIGKILL",
+    });
     const [[code, termination], stdout, stderr] = await Promise.all([
       once(child, "close"),
       readStdout(child, child.stdout),
@@ -162,12 +162,29 @@ export async function withCleanup(action, cleanup) {
 }
 
 async function inspect(id) {
-  const [image] = JSON.parse(await docker("image", "inspect", id));
+  const raw = await docker("image", "inspect", id);
+  let images;
+  try {
+    images = JSON.parse(raw);
+  } catch (cause) {
+    throw new IncompleteTrial(
+      "Invalid Docker image inspect response: " + cause.message,
+      { cause },
+    );
+  }
+  const image = images?.[0];
+  if (
+    !Array.isArray(images) ||
+    images.length !== 1 ||
+    image?.Id !== id ||
+    typeof image.Os !== "string" ||
+    !Number.isSafeInteger(image.Size)
+  )
+    throw new IncompleteTrial(
+      "Docker image inspect did not identify and measure " + id,
+    );
   requireThat(
-    image.Id === id &&
-      image.Os === "linux" &&
-      Number.isSafeInteger(image.Size) &&
-      image.Size > 0,
+    image.Os === "linux" && image.Size > 0,
     "Expected a measurable Linux image",
   );
   return image;

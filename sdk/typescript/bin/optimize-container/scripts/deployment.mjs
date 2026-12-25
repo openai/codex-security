@@ -16,16 +16,30 @@ export function priceComparison(
   configurations,
 ) {
   // Return the cleanup error and resource IDs without further Docker calls.
-  if (services.at(-1).cleanupFailed) return;
-  const images = configurations
-    ? byId.values()
-    : [...prices.values()].flatMap((pricing) => pricing.images);
+  if (services.some((service) => service.cleanupFailed)) return;
+  const measured = services.filter(
+    ({ source }) => source.update && !source.error,
+  );
+  const images = new Set(configurations ? byId.values() : []);
+  for (const pricing of prices.values())
+    for (const image of pricing.images) images.add(image);
+  for (const { source } of measured) {
+    images.add(byId.get(source.id));
+    images.add(byId.get(source.update));
+  }
   return measureLayers(images, (meter) => {
+    // Keeping the original has a price even if no pair reached pricing.
+    for (const service of measured) {
+      service.sourceUpdateBytes = meter.additional(
+        [byId.get(service.source.update)],
+        [byId.get(service.source.id)],
+      );
+    }
     for (const service of services) {
       for (const candidate of service.candidates) {
         const pricing = prices.get(candidate);
         if (!pricing) continue;
-        candidate.layerCosts = pricing.price(meter);
+        candidate.layerCosts = pricing.price(meter, service.sourceUpdateBytes);
         if (candidate.compatible)
           candidate.savings = assessSavings(service.source.bytes, candidate);
       }

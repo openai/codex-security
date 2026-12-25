@@ -48,7 +48,8 @@ function summarize(name, report) {
   const services = report.services ?? [report];
   const error =
     report.error ?? services.find((s) => s.source.error)?.source.error;
-  if (error) return { name, error };
+  if (error || report.cleanupFailed)
+    return { name, error: error || "Docker cleanup failed" };
 
   for (const service of services) {
     assert.equal(service.updateMode, "measured");
@@ -88,10 +89,7 @@ function summarize(name, report) {
       : unknown || hasUnpricedTie(options, options[selected], services)
         ? "Missing costs for a compatible option"
         : undefined,
-    sourceUpdateBytes: report.configurations
-      ? report.sourceUpdateBytes
-      : options.find((p) => p.layerCosts?.update)?.layerCosts.update
-          .sourceBytes,
+    sourceUpdateBytes: report.sourceUpdateBytes,
     sourceGzipUpdateBytes: report.transfer?.sourceUpdateBytes,
     transferWarnings: report.transfer?.warnings,
     options: options.map(costs),

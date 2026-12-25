@@ -727,6 +727,23 @@ test("later candidate or deployment evidence invalidates an earlier selection", 
   }
 });
 
+test("price a verified reference even if no candidate reached pricing", async () => {
+  const source = version("source");
+  const rebuilt = version("rebuilt");
+  const byId = new Map([source, rebuilt].map((img) => [img.Id, img]));
+  for (const failed of [false, true]) {
+    const service = {
+      source: { id: source.Id, update: rebuilt.Id },
+      candidates: [{ compatible: false }],
+      selected: null,
+    };
+    const { meter } = configMeter({}, failed ? rebuilt.Id : undefined);
+    await priceComparison(meter, new Map(), [service], byId);
+    assert.equal(Reflect.get(service, "sourceUpdateBytes"), failed ? null : 30);
+    assert.equal(service.selected, null);
+  }
+});
+
 test("cleanup failure stops pricing for all services", async () => {
   const failed = { cleanupFailed: true, selected: null };
   const previous = { selected: null };

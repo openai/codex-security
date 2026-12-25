@@ -325,7 +325,11 @@ export function candidatePricing(
   const images = [source, app, dev, ...coInstalled];
   if (update) images.push(update.updatedSource, update.updatedApp);
   return { images, price };
-  function price(meter) {
+  function price(
+    meter,
+    sourceUpdateBytes = update &&
+      meter.additional([update.updatedSource], [source]),
+  ) {
     const { additional, last, warning } = meter;
     const warnings = [...new Set(images.map(warning).filter(Boolean))];
     const incremental = additional([app], [source]);
@@ -368,7 +372,7 @@ export function candidatePricing(
       update: {
         source: updatedSource.Id,
         app: updatedApp.Id,
-        sourceBytes: additional([updatedSource], [source]),
+        sourceBytes: sourceUpdateBytes,
         appBytes: additional([updatedApp], [app]),
       },
     };
