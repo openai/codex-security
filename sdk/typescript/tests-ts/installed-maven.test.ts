@@ -78,6 +78,20 @@ test("keeps packaged libraries beside broken nested archives", async () => {
   expect(await readArchive("app.ear", Buffer.alloc(0))).toEqual([]);
 });
 
+test("inventories web and EJB modules at the root of an EAR", async () => {
+  const jar = zipSync({ [descriptor]: metadata });
+  const war = zipSync({ "WEB-INF/lib/codec.jar": jar });
+  for (const module of [
+    zipSync({ "web.war": war }),
+    zipSync({ "ejb.jar": jar }),
+  ])
+    expect(await readArchive("app.ear", module)).toEqual([codec]);
+  // Only an EAR packages its modules this way.
+  const modules = zipSync({ "web.war": war, "ejb.jar": jar });
+  expect(await readArchive("app.jar", modules)).toEqual([]);
+  expect(await readArchive("app.war", modules)).toEqual([]);
+});
+
 test("skips corrupt metadata without losing other shaded artifacts", async () => {
   const jar = Buffer.from(
     zipSync(

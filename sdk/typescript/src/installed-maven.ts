@@ -158,7 +158,9 @@ export async function mavenPackages(
         if (
           !metadata &&
           !/^(BOOT|WEB)-INF\/lib\/[^/]+\.jar$/i.test(entry.fileName) &&
-          !(ear && /^lib\/[^/]+\.jar$/i.test(entry.fileName))
+          !(
+            ear && /^(?:(?:lib\/)?[^/]+\.jar|[^/]+\.war)$/i.test(entry.fileName)
+          )
         )
           continue;
         if (
