@@ -8,23 +8,24 @@ import { asRecord } from "./record.js";
 type Parser = (text: string) => PackagePin[];
 type Skip = (pin: PackagePin, host: string) => void;
 
+export const uvPackages = (text: string, skip?: Skip) =>
+  tomlPackages(text, "PyPI", skip);
+
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
   ["pnpm-lock.yaml", pnpmPackages],
+  ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
 ]);
-export const lockfileNames = [...parsers.keys(), "uv.lock"];
+export const lockfileNames = [...parsers.keys()];
 
 export function lockfileParser(
   path: string,
   warn?: (message: string) => void,
-  skip?: Skip,
 ): Parser | undefined {
-  const name = posix.basename(path);
-  if (name === "uv.lock") return (text) => tomlPackages(text, "PyPI", skip);
-  const parser = parsers.get(name);
+  const parser = parsers.get(posix.basename(path));
   const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
   if (!shard && parser !== pnpmPackages) return parser;
   const report = warn && ((message: string) => warn(`${path}: ${message}`));

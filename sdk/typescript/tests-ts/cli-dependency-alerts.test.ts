@@ -73,15 +73,6 @@ test("dependency alerts exports locked releases without inference or source gran
   ]);
 });
 
-test("dependency alerts emits an empty SARIF run offline for an empty repository", async () => {
-  await using tmp = await scopedTemporaryDirectory("no-dependencies-");
-  const deps = dependencies({ currentDirectory: tmp.path });
-  deps.requestLeadData = throwing("Unexpected OSV request");
-  const { runCli, stdout, stderr } = createCliTest(main);
-  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
-  expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
-});
-
 test("dependency alerts names uv releases it skipped until they are installed", async () => {
   await using tmp = await scopedTemporaryDirectory("uv-mirror-");
   const pin = (name: string, source: string, version = "1.0") =>
@@ -146,6 +137,15 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   const found = await alerts();
   expect(found.results).toHaveLength(1);
   expect(found.stderr).not.toContain("Skipped");
+});
+
+test("dependency alerts emits an empty SARIF run offline for an empty repository", async () => {
+  await using tmp = await scopedTemporaryDirectory("no-dependencies-");
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request");
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
 });
 
 test("dependency alerts reports an OSV outage instead of an empty report", async () => {

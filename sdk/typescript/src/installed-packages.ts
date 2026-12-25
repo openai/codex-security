@@ -10,7 +10,11 @@ import {
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
-import { lockfileNames, lockfileParser } from "./locked-packages.js";
+import {
+  lockfileNames,
+  lockfileParser,
+  uvPackages,
+} from "./locked-packages.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 import { pythonVersionKey } from "./validation/python-version.js";
@@ -111,9 +115,6 @@ export async function installedPackages({
 
   const directories = [""];
   const files: MetadataFile[] = [];
-  const uvKey = (pin: PackagePin) =>
-    packageKey(pin) + "@" + pythonVersionKey(pin.version);
-  const skipped: { key: string; path: string; host: string }[] = [];
   async function visit(directory: string) {
     const entries = await readdir(join(repository, directory), {
       withFileTypes: true,
@@ -138,11 +139,7 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const lock = external
-        ? undefined
-        : lockfileParser(path, warn, (pin, host) =>
-            skipped.push({ key: uvKey(pin), path, host }),
-          );
+      const lock = external ? undefined : lockfileParser(path, warn);
       if (
         lock &&
         /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(
@@ -188,8 +185,14 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
+  const uvKey = (pin: PackagePin) =>
+    packageKey(pin) + "@" + pythonVersionKey(pin.version);
+  const skipped: { key: string; path: string; host: string }[] = [];
+  const installed = new Map<string, Set<string>>();
   const malformed = new Set<string>();
   async function read({ path, parse, locked }: MetadataFile) {
+    const uv = parse === uvPackages;
+    if (uv) installed.set(posix.dirname(path), new Set());
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
@@ -199,7 +202,11 @@ export async function installedPackages({
         const bytes = await file.readFile({ signal });
         if (!parse) return mavenPackages(path, bytes, signal);
         try {
-          return parse(bytes.toString("utf8"));
+          const text = bytes.toString("utf8");
+          if (!uv) return parse(text);
+          return uvPackages(text, (pin, host) =>
+            skipped.push({ key: uvKey(pin), path, host }),
+          );
         } catch {
           if (locked) malformed.add(path);
           return [];
@@ -253,16 +260,13 @@ export async function installedPackages({
   if (skipped.length) {
     // An installed copy belongs to the nearest uv project. A public pin
     // in a different project can't account for a private index.
-    const installed = new Map<string, Set<string>>();
-    for (const { path } of files)
-      if (posix.basename(path) === "uv.lock")
-        installed.set(posix.dirname(path), new Set());
     for (const pin of packages) {
-      if (pin.ecosystem !== "PyPI") continue;
+      if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
+      const key = uvKey(pin);
       for (const location of pin.locations) {
         let dir = posix.dirname(location);
         while (dir !== "." && !installed.has(dir)) dir = posix.dirname(dir);
-        installed.get(dir)?.add(uvKey(pin));
+        installed.get(dir)?.add(key);
       }
     }
     const unchecked = skipped.filter(
