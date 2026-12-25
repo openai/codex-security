@@ -359,47 +359,37 @@ test("Git filename comparisons distinguish replacement characters from undecodab
   ).toBe("1: correct");
 });
 
-test.skipIf(process.platform === "win32")(
-  "owner lookup keeps provider and integration credentials out of local Git",
-  async () => {
-    const repo = await repository();
-    const tools = await temporaryDirectory();
-    const secrets = [
-      "OPENAI_API_KEY",
-      "gh_token",
-      "GITHUB_ENTERPRISE_TOKEN",
-      "AWS_SESSION_TOKEN",
-      "GOOGLE_APPLICATION_CREDENTIALS",
-      "CODEX_SECURITY_LINEAR_API_KEY",
-      "CX_CLIENT_SECRET",
-      "CHECKMARX_PASSWORD",
-    ];
-    await writeFile(
-      join(tools, "git"),
-      `#!/bin/sh
-for name in ${secrets.join(" ")}; do
-  if printenv "$name" >/dev/null; then echo "unexpected $name" >&2; exit 1; fi
-done
-exec "$REAL_GIT" "$@"
-`,
-      { mode: 0o700 },
-    );
-    const environment = {
-      ...process.env,
-      ...Object.fromEntries(secrets.map((name) => [name, "synthetic"])),
-      PATH: tools + delimiter + process.env["PATH"],
-      REAL_GIT: Bun.which("git")!,
-    };
-    const { codex } = ownerModel();
-    const result = await suggestOwners(repo.path, [finding], {
-      environment,
-      codex,
-    });
-    expect(result.results[0]!.status).toBe("identified");
-    for (const name of secrets)
-      expect(environment).toHaveProperty(name, "synthetic");
-  },
-);
+test("owner lookup keeps provider and integration credentials out of local Git", async () => {
+  const repo = await repository();
+  const trace = join(await temporaryDirectory(), "git-trace");
+  const secrets = [
+    "OPENAI_API_KEY",
+    "gh_token",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "AWS_SESSION_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CODEX_SECURITY_LINEAR_API_KEY",
+    "CX_CLIENT_SECRET",
+    "CHECKMARX_PASSWORD",
+  ];
+  const value = "synthetic-owner-secret";
+  const environment = {
+    ...process.env,
+    ...Object.fromEntries(secrets.map((name) => [name, value])),
+    GIT_TRACE2_EVENT: trace,
+    GIT_TRACE2_ENV_VARS: ["GIT_NO_LAZY_FETCH", ...secrets].join(","),
+  };
+  const { codex } = ownerModel();
+  const result = await suggestOwners(repo.path, [finding], {
+    environment,
+    codex,
+  });
+  expect(result.results[0]!.status).toBe("identified");
+  const traceData = await readFile(trace, "utf8");
+  expect(traceData).toContain("GIT_NO_LAZY_FETCH");
+  expect(traceData.includes(value)).toBe(false);
+  for (const name of secrets) expect(environment).toHaveProperty(name, value);
+});
 
 test.skipIf(process.platform === "win32")(
   "byte-preserving Git reads still decode failure diagnostics as UTF-8",

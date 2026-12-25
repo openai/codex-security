@@ -552,7 +552,6 @@ const providerCases: [
   header?: string,
 ][] = [
   ["deep", "gateway", customKey, "primary"],
-  ["deep", "gateway", "AWS_SESSION_TOKEN", "primary"],
   ["standard", "gateway", "OPENAI_API_KEY", "primary"],
   ["deep", "gateway", customKey, "header", "FIREWORKS_API_KEY"],
   ["standard", "gateway", customKey, "header", "CODEX_API_KEY"],
@@ -957,6 +956,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
   );
   const inference: (string | null)[] = [];
   const modes: (string | null)[] = [];
+  const sessions: (string | null)[] = [];
   const accountRequests: string[] = [];
   using server = Bun.serve({
     hostname: "127.0.0.1",
@@ -969,6 +969,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
       if (hasAccount) accountRequests.push(path);
       if (path !== "/v1/responses") return Response.json({});
       inference.push(request.headers.get("x-api-key"));
+      sessions.push(request.headers.get("x-session"));
       modes.push(searchParams.get("mode"));
       return new Response(
         'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
@@ -1013,7 +1014,10 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
             base_url: new URL("/v1", server.url).href,
             wire_api: "responses",
             requires_openai_auth: false,
-            env_http_headers: { "X-Api-Key": "CODEX_API_KEY" },
+            env_http_headers: {
+              "X-Api-Key": "CODEX_API_KEY",
+              "X-Session": "AWS_SESSION_TOKEN",
+            },
             supports_websockets: false,
           },
           unused: {
@@ -1029,6 +1033,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         CODEX_SECURITY_STATE_DIR: state,
         OPENAI_API_KEY: "synthetic-openai",
         CODEX_API_KEY: "synthetic-codex",
+        AWS_SESSION_TOKEN: "synthetic-session",
       },
       repositoryRevision: async () => "deadbeef",
       createCodex: async (options) => {
@@ -1070,6 +1075,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         process.env[header] = "synthetic-other";
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
         expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
+        expect(sessions).toEqual(["synthetic-session", "synthetic-session"]);
         expect(modes).toEqual(["cli", "cli"]);
         expect(options.env).not.toHaveProperty("CODEX_API_KEY");
         expect(Object.values(options.env!)).not.toContain("synthetic-openai");
