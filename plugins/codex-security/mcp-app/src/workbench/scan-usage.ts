@@ -9,7 +9,6 @@ import {
   discoverRollouts,
   usageRequest,
   usageScan,
-  type Session,
   type UsageRequest,
 } from "./usage-graph";
 import { compareTokenQuality } from "./usage-merge";
@@ -59,37 +58,23 @@ export async function collectScanUsage(
     scan.roots.add(id);
     scan.parents.add(id);
   }
-  let graph: string | undefined;
+  let index;
   try {
-    graph = stateDatabase(env);
+    const path = stateDatabase(env);
+    if (path) index = await discoverRollouts(path, scan, started, ended);
   } catch {
-    warnings.add("codex_state_unavailable");
+    // A missing or unreadable index cannot invalidate the SDK receipts.
   }
-  let sessions = new Map<string, Session>();
-  let missing = new Set(scan.roots);
-  if (graph) {
-    try {
-      ({ sessions, missing } = await discoverRollouts(
-        graph,
-        scan,
-        started,
-        ended,
-      ));
-    } catch {
-      warnings.add("codex_state_unavailable");
-    }
-  } else warnings.add("codex_state_unavailable");
-  if (!sessions.size && !runtime.receipts.size)
+  if (!index) warnings.add("codex_state_unavailable");
+  if (!index?.sessions.size && !runtime.receipts.size)
     return unavailable(
-      warnings.has("codex_state_unavailable")
-        ? "codex_state_unavailable"
-        : "scan_thread_unavailable",
+      index ? "scan_thread_unavailable" : "codex_state_unavailable",
       warnings,
     );
 
+  const missing = index?.missing ?? new Set(scan.roots);
   const excluded = new Set<string>();
-  const accepted = new Set<string>();
-  const complete = new Set<string>();
+  const accepted = new Map<string, "complete" | "partial">();
   const measured = new Map<string, Tokens>();
   const rates = new Map<string, RateLimit>();
   let updated: bigint | undefined;
@@ -98,7 +83,7 @@ export async function collectScanUsage(
     if (at !== undefined && (updated === undefined || updated < at))
       updated = at;
   }
-  for (const [id, session] of sessions) {
+  for (const [id, session] of index?.sessions ?? []) {
     const parent = session.parentThreadId;
     if (parent !== undefined && excluded.has(parent)) {
       excluded.add(id);
@@ -137,7 +122,7 @@ export async function collectScanUsage(
       missing.add(id);
       continue;
     }
-    accepted.add(id);
+    accepted.set(id, usage.warnings.size ? "partial" : "complete");
     for (const [key, rate] of usage.rateLimits)
       if (!rates.has(key) || rates.get(key)!.observedAt < rate.observedAt)
         rates.set(key, rate);
@@ -148,7 +133,6 @@ export async function collectScanUsage(
       missing.add(id);
       continue;
     }
-    if (!usage.warnings.size) complete.add(id);
     measure(id, usage.tokens, usage.tokensUpdatedAt);
   }
 
@@ -164,21 +148,21 @@ export async function collectScanUsage(
     const native = measured.get(id);
     if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
     usedReceipt = true;
-    accepted.add(id);
     measure(id, receipt.tokens, receipt.updated);
-    if (runtime.sessionIds.has(id)) {
-      // A completed SDK session can be ahead of its indexed rollout.
-      if (!native) {
-        missing.add(id);
-        warnings.add("session_rollout_usage_incomplete");
-      }
-    } else if (!native || native.totalTokens < receipt.tokens.totalTokens) {
-      complete.delete(id);
-      missing.add(id);
-      warnings.add("worker_rollout_usage_incomplete");
-    }
+    // A completed SDK session can be ahead of its indexed rollout.
+    const session = runtime.sessionIds.has(id);
+    if (native && (session || native.totalTokens >= receipt.tokens.totalTokens))
+      continue;
+    accepted.set(id, "partial");
+    missing.add(id);
+    warnings.add(
+      session
+        ? "session_rollout_usage_incomplete"
+        : "worker_rollout_usage_incomplete",
+    );
   }
-  for (const id of complete) runtime.missing.delete(`thread:${id}`);
+  for (const [id, coverage] of accepted)
+    if (coverage === "complete") runtime.missing.delete(`thread:${id}`);
   if (runtime.missing.size) warnings.add("worker_usage_unavailable");
   const accountRateLimits = [...rates.keys()]
     .sort(compareCodePoints)
