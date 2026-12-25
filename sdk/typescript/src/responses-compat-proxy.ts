@@ -68,6 +68,7 @@ async function* encodeEvents(events: AsyncIterable<Item | null>) {
 }
 
 const connectionHeaders = [
+  adapterHeader,
   "connection",
   "keep-alive",
   "proxy-authenticate",
@@ -164,7 +165,6 @@ export async function startResponsesCompatProxy(
         response.writeHead(404).end();
         return;
       }
-      delete request.headers[adapterHeader];
       // Native Codex can also enable the feature through its own config layers.
       const features = String(request.headers["x-codex-beta-features"] ?? "");
       if (

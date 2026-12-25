@@ -116,8 +116,7 @@ test("only requests addressed to this adapter with its token reach translation",
     const result = await fetch(proxy.baseUrl + "/responses", {
       method: "POST",
       headers,
-      // A valid route would parse this body and return 400.
-      body: "{",
+      body: "{}",
     });
     expect(result.status).toBe(404);
   }
