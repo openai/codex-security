@@ -6,7 +6,10 @@ import {
   readBlackDuckFindings,
 } from "../src/blackduck-findings.js";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
-import type { ExternalFinding } from "../src/external-findings.js";
+import type {
+  ExternalFinding,
+  ExternalSourceRepository,
+} from "../src/external-findings.js";
 import { readVendorFindings } from "../src/wiz-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
 import {
@@ -165,6 +168,19 @@ test("a retained Black Duck occurrence must still describe its original componen
   await expect(replay(summary)).rejects.toThrow(/retained Black Duck/);
 });
 
+function prepareRows(
+  { repository, environment }: Awaited<ReturnType<typeof localFindingsFixture>>,
+  provider: string,
+  findings: ExternalFinding[],
+  sourceRepositories?: ExternalSourceRepository[],
+) {
+  return prepareNormalizedLocalImport(
+    { read: findings.length, findings, excluded: [] },
+    { provider, sourceKey: "example", repository },
+    { environment, sourceRepositories },
+  );
+}
+
 test("Black Duck binds normalized summaries to native findings and comparable remotes", async () => {
   const source = "https://git.example.test/team/application";
   await using fixture = await localFindingsFixture({ remote: source });
@@ -176,16 +192,8 @@ test("Black Duck binds normalized summaries to native findings and comparable re
   );
   const native = report.findings[0]!;
   const sourceRepositories: { url: string; platform: "github" }[] = [];
-  const prepare = (...findings: typeof report.findings) =>
-    prepareNormalizedLocalImport(
-      { read: findings.length, findings, excluded: [] },
-      {
-        provider: "blackduck",
-        sourceKey: "example",
-        repository: fixture.repository,
-      },
-      { environment: fixture.environment, sourceRepositories },
-    );
+  const prepare = (...findings: ExternalFinding[]) =>
+    prepareRows(fixture, "blackduck", findings, sourceRepositories);
 
   fixture.git("remote", "add", "upstream", other + "?repo=different");
   const typed = (id: string, url: string) => ({
@@ -257,15 +265,7 @@ test("Black Duck binds normalized summaries to native findings and comparable re
   await expect(pending).rejects.toThrow(/same project version/);
 
   const projected = projection(source);
-  const prepareWiz = (findings: typeof report.findings, urls: string[]) =>
-    prepareNormalizedLocalImport(
-      { read: findings.length, findings, excluded: [] },
-      { provider: "wiz", sourceKey: "example", repository: fixture.repository },
-      {
-        environment: fixture.environment,
-        sourceRepositories: urls.map((url) => ({ url })),
-      },
-    );
+  const references = [{ url: source }, { url: other }];
   const second = typed("wiz-row", other);
   const unrelated = {
     row: {
@@ -274,7 +274,9 @@ test("Black Duck binds normalized summaries to native findings and comparable re
     },
   };
   await expect(
-    prepareWiz(
+    prepareRows(
+      fixture,
+      "wiz",
       [
         {
           ...projected,
@@ -284,15 +286,17 @@ test("Black Duck binds normalized summaries to native findings and comparable re
       [],
     ),
   ).rejects.toThrow(/retained scanner repository/i);
-  await expect(prepareWiz([projected], [source, other])).rejects.toThrow(
-    /reader repository/i,
-  );
-  await prepareWiz(
+  await expect(
+    prepareRows(fixture, "wiz", [projected], references),
+  ).rejects.toThrow(/reader repository/i);
+  await prepareRows(
+    fixture,
+    "wiz",
     [
       projected,
       { ...second, evidence: { ...second.evidence, source_data: unrelated } },
     ],
-    [source, other],
+    references,
   );
 });
 
@@ -320,13 +324,9 @@ test.each([
   "projected source %s cannot use checkout remote %s",
   async (source, remote) => {
     await using f = await localFindingsFixture({ remote });
-    await expect(
-      prepareNormalizedLocalImport(
-        { read: 1, findings: [projection(source)], excluded: [] },
-        { provider: "wiz", repository: f.repository, sourceKey: "example" },
-        { environment: f.environment },
-      ),
-    ).rejects.toThrow(/does not match a configured remote/);
+    await expect(prepareRows(f, "wiz", [projection(source)])).rejects.toThrow(
+      /does not match a configured remote/,
+    );
   },
 );
 
@@ -359,11 +359,9 @@ test("a Wiz file can combine projected and native package repositories", async (
     sourceRepositoryUrl: source,
   };
   const normalized = async () =>
-    prepareNormalizedLocalImport(
-      await readVendorFindings(f.file, "local"),
-      { provider: "wiz", sourceKey: f.sourceKey, repository: f.repository },
-      { environment: f.environment, sourceRepositories: [{ url: remote }] },
-    );
+    f.prepareNormalized(await readVendorFindings(f.file, "local"), {
+      sourceRepositories: [{ url: remote }],
+    });
   for (const prepare of [() => f.prepare(), normalized]) {
     await f.writeJson([
       { ...projected, vulnerableAsset: { id: "other-asset" } },
@@ -380,24 +378,12 @@ test("a Wiz file can combine projected and native package repositories", async (
 test("GitHub owns the casing of a projected Enterprise repository", async () => {
   const source = "https://git.example.test/Team/Project";
   await using f = await localFindingsFixture({ remote: source });
-  const report = { read: 1, findings: [projection(source)], excluded: [] };
-  const settings = { repository: f.repository, sourceKey: "example" };
-  const dependencies = {
-    environment: f.environment,
-    sourceRepositories: [{ url: source.toLowerCase() }],
-  };
-  await expect(
-    prepareNormalizedLocalImport(
-      report,
-      { ...settings, provider: "wiz" },
-      dependencies,
-    ),
-  ).rejects.toThrow(/reader repository/i);
-  await prepareNormalizedLocalImport(
-    report,
-    { ...settings, provider: "github" },
-    dependencies,
+  const rows = [projection(source)];
+  const references = [{ url: source.toLowerCase() }];
+  await expect(prepareRows(f, "wiz", rows, references)).rejects.toThrow(
+    /reader repository/i,
   );
+  await prepareRows(f, "github", rows, references);
 });
 
 test.each(["github", "inspector"] as const)(
@@ -418,14 +404,7 @@ test.each(["github", "inspector"] as const)(
       row.evidence.url = githubDependabotAlert().html_url;
       return [row];
     };
-    const prepare = (url: string) => {
-      const rows = findings(url);
-      return prepareNormalizedLocalImport(
-        { read: rows.length, findings: rows, excluded: [] },
-        { provider, sourceKey: "example", repository: f.repository },
-        { environment: f.environment },
-      );
-    };
+    const prepare = (url: string) => prepareRows(f, provider, findings(url));
     await prepare(inspectorRepositoryUrl);
     await expect(prepare("https://github.com/example/other")).rejects.toThrow(
       /repository|Dependabot alert/i,
@@ -446,17 +425,10 @@ test.each(["snyk", "endor"] as const)(
             collection: { target: { repository: b } },
           }
         : { runContext: { versionControlProvenance: [{ repositoryUri: b }] } };
-    const prepare = (findings: ExternalFinding[], urls: string[] = []) =>
-      prepareNormalizedLocalImport(
-        { read: findings.length, findings, excluded: [] },
-        { provider, repository: f.repository, sourceKey: "example" },
-        {
-          environment: f.environment,
-          sourceRepositories: urls.map((url) => ({ url })),
-        },
-      );
     const row = projection(a);
-    await prepare(
+    await prepareRows(
+      f,
+      provider,
       [
         row,
         {
@@ -468,9 +440,11 @@ test.each(["snyk", "endor"] as const)(
           evidence: { ...row.evidence, source_data: provenance },
         },
       ],
-      [a, b],
+      [{ url: a }, { url: b }],
     );
     row.evidence.source_data = { ...row.evidence.source_data, ...provenance };
-    await expect(prepare([row])).rejects.toThrow(/original provider finding/);
+    await expect(prepareRows(f, provider, [row], [])).rejects.toThrow(
+      /original provider finding/,
+    );
   },
 );
