@@ -138,6 +138,3 @@ Use **Cite this repository** on GitHub to copy an APA or BibTeX citation, or
 download [CITATION.cff](CITATION.cff). Match the citation’s version to
 `codex-security --version` and use the publication date from that version’s
 `npm-vX.Y.Z` entry in [GitHub Releases](https://github.com/openai/codex-security/releases).
-
-## HO HO HO! MERRY CHRISTMASS!
-<!-- advisory-L2 -->

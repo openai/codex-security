@@ -14,6 +14,7 @@ import { buildNodeModule } from "./support/test-subprocess.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
 import { resolveCodexProfile } from "../src/config.js";
+import { localToolEnvironment } from "../src/multi-pass/environment.js";
 import { translateXaiRequest } from "../src/provider-tools.js";
 import {
   startResponsesCompatProxy,
@@ -68,6 +69,9 @@ test("direct xAI refuses system proxy routing before starting a private route", 
   );
   await adapter?.close();
   expect(adapter).toBeDefined();
+  expect(localToolEnvironment(adapter!.environment)).not.toHaveProperty(
+    "CODEX_SECURITY_XAI_ADAPTER_TOKEN",
+  );
 });
 
 test("system proxy opt-in from native config never reaches the upstream", async () => {
@@ -83,12 +87,40 @@ test("system proxy opt-in from native config never reaches the upstream", async 
   await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
   const result = await fetch(proxy.baseUrl + "/responses", {
     method: "POST",
-    headers: { "x-codex-beta-features": "other, respect_system_proxy, more" },
+    headers: {
+      "x-codex-beta-features": "other, respect_system_proxy, more",
+      "x-codex-security-adapter-token": proxy.token,
+    },
     body: "{}",
   });
   expect(result.status).toBe(400);
   expect(await result.text()).toContain("features.respect_system_proxy");
   expect(requests).toBe(0);
+});
+
+test("only requests addressed to this adapter with its token reach translation", async () => {
+  await using upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(null, { status: 401 }),
+  });
+  await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
+  await using other = await startResponsesCompatProxy(upstream.url.href, {});
+  const header = "x-codex-security-adapter-token";
+  const rejected: Record<string, string>[] = [
+    {},
+    { [header]: other.token },
+    { [header]: proxy.token, host: "other.example.test" },
+  ];
+  for (const headers of rejected) {
+    const result = await fetch(proxy.baseUrl + "/responses", {
+      method: "POST",
+      headers,
+      // A valid route would parse this body and return 400.
+      body: "{",
+    });
+    expect(result.status).toBe(404);
+  }
 });
 
 const plain = { type: "function", name: "lookup" };
@@ -202,10 +234,16 @@ const request = {
   tools,
   tool_choice: { ...spawn, namespace: namespace.name },
 };
-function post(url: string, body = JSON.stringify(request)) {
-  return fetch(url + "/responses?route=a%20b%2fc", {
+function post(
+  { baseUrl, token }: { baseUrl: string; token: string },
+  body = JSON.stringify(request),
+) {
+  return fetch(baseUrl + "/responses?route=a%20b%2fc", {
     method: "POST",
-    headers: { authorization: "Bearer synthetic-key" },
+    headers: {
+      authorization: "Bearer synthetic-key",
+      "x-codex-security-adapter-token": token,
+    },
     body,
   });
 }
@@ -239,6 +277,7 @@ test("streaming preserves headers and restores empty, completed and repeated too
     port: 0,
     async fetch(request) {
       expect(request.headers.get("authorization")).toBe("Bearer synthetic-key");
+      expect(request.headers.has("x-codex-security-adapter-token")).toBe(false);
       expect(new URL(request.url).search).toBe("?route=a%20b%2fc");
       const body = await request.json();
       expect(body).toMatchObject({
@@ -266,7 +305,7 @@ test("streaming preserves headers and restores empty, completed and repeated too
     },
   });
   await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
-  const result = await post(proxy.baseUrl);
+  const result = await post(proxy);
   expect(result.headers.get("x-request-id")).toBe("synthetic");
   const events = await readEvents(result);
   expect(events[0].type).toBe("response.in_progress");
@@ -367,14 +406,16 @@ test("rejects invalid routes, redirects and conflicting completions before dispa
   });
   replies.unshift(Response.redirect(upstream.url.href, 307));
   await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
-  expect((await post(proxy.baseUrl + "/other")).status).toBe(404);
-  expect((await post(proxy.baseUrl, "{")).status).toBe(400);
-  expect((await post(proxy.baseUrl)).status).toBe(502);
-  const result = await post(proxy.baseUrl);
+  expect(
+    (await post({ ...proxy, baseUrl: proxy.baseUrl + "/other" })).status,
+  ).toBe(404);
+  expect((await post(proxy, "{")).status).toBe(400);
+  expect((await post(proxy)).status).toBe(502);
+  const result = await post(proxy);
   expect(result.status).toBe(429);
   expect(result.headers.get("retry-after")).toBe("7");
   expect(await result.text()).toBe("retry later");
-  expect(await readEvents(await post(proxy.baseUrl))).toMatchObject([
+  expect(await readEvents(await post(proxy))).toMatchObject([
     { type: "response.in_progress" },
     { type: "response.failed" },
   ]);
@@ -410,7 +451,7 @@ test.skipIf(!Bun.which("openssl"))(
         upstream.url.href,
         env,
       );
-      return (await post(proxy.baseUrl)).status;
+      return (await post(proxy)).status;
     }
     const env = {
       https_proxy: "127.0.0.1:1",
@@ -441,7 +482,7 @@ test.skipIf(!Bun.which("openssl"))(
       ALL_PROXY: socksUrl,
       CODEX_CA_CERTIFICATE: cert,
     });
-    expect((await post(adapter.baseUrl)).status).toBe(200);
+    expect((await post(adapter)).status).toBe(200);
 
     // Node 26 rejects IP addresses in SNI before sending CONNECT.
     const module = await buildNodeModule(
