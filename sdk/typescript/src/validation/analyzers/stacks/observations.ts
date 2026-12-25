@@ -44,28 +44,10 @@ export function firstPinnedCaller(
   }
 }
 
-type MatchedSink = IndexedObservation["sinkMatches"][number] & {
-  caller?: NonNullable<ReturnType<typeof firstPinnedCaller>>;
-};
-
-type ObservationSummary = Pick<
-  IndexedObservation,
-  "id" | "captureIndex" | "stackIndex" | "status"
-> & {
-  receiptId: string;
-  origin: IndexedObservation["origin"];
-  capturedFrameCount: number | undefined;
-  labels: StackObservation["labels"];
-  query: IndexedObservation["query"];
-  observedAt: StackObservation["observedAt"];
-  sinkMatches: MatchedSink[];
-  leads: MatchedSink[];
-};
-
 export function summarizeObservation(
   { item, receiptId }: Capture,
   revision?: string,
-): ObservationSummary {
+) {
   const { stack } = item;
   function withCallers(matches: IndexedObservation["sinkMatches"]) {
     if (!revision || !stack) return matches;
