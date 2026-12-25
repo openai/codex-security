@@ -251,6 +251,7 @@ test.each([
   ["reads the whole OSV archive if a later range starts elsewhere", "shifted"],
   ["reads the whole OSV archive if a later range is cut off", "cut off"],
   ["reads the whole OSV archive if a proxy rejects ranges", "rejected"],
+  ["reads the whole OSV archive for an unordered directory", "unordered"],
   ["does not combine ranges with no ETag", "untagged"],
   ["does not combine ranges with a weak ETag", "weak"],
 ])("%s", async (_, kind) => {
@@ -270,6 +271,16 @@ test.each([
   const ids = ["GHSA-1", "MAL-small", "GHSA-2", "MAL-large"];
   let archive = build(...ids, "PYSEC-1");
   if (kind === "ZIP64") archive = zip64(archive);
+  if (kind === "unordered") {
+    // Exchange the first two directory entries without moving their data.
+    const start = archive.readUInt32LE(archive.length - 6);
+    const second = start + 46 + "GHSA-1.json".length;
+    const third = second + 46 + "MAL-small.json".length;
+    Buffer.concat([
+      archive.subarray(second, third),
+      archive.subarray(start, second),
+    ]).copy(archive, start);
+  }
   if (kind === "smaller") archive = build("GHSA-1", "GHSA-2", "PYSEC-1");
   const replaced = kind === "replaced" || kind === "smaller";
   const earlier = replaced ? build(...ids, "PYSEC-0") : archive;

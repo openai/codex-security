@@ -37,23 +37,26 @@ async function* advisoryRanges(bytes: Buffer, signal: AbortSignal) {
   // yauzl starts at the ZIP or ZIP64 central directory.
   const directory = Number(zip.readEntryCursor);
   yield { start: directory, end: bytes.length };
-  const entries = [];
+  // OSV lists local records in file order. Keep only the current run,
+  // falling back to a full download for an unordered directory.
+  let previous = -1;
+  let run: { start: number; end: number } | undefined;
   for await (const entry of zip.eachEntry()) {
     signal.throwIfAborted();
     const start = entry.relativeOffsetOfLocalHeader;
-    if (start >= directory) throw new Error("Unsupported ZIP offset.");
-    entries.push({ start, keep: isAdvisory(entry.fileName) });
+    if (start <= previous || start >= directory)
+      throw new Error("Unsupported ZIP offset.");
+    previous = start;
+    if (!isAdvisory(entry.fileName)) {
+      if (run?.end === directory) run.end = start;
+    } else if (run && start - run.end < 1_000_000) {
+      run.end = directory;
+    } else {
+      if (run) yield run;
+      run = { start, end: directory };
+    }
   }
-  entries.sort((a, b) => a.start - b.start);
-  const runs: { start: number; end: number }[] = [];
-  for (const [i, { start, keep }] of entries.entries()) {
-    if (!keep) continue;
-    const end = entries[i + 1]?.start ?? directory;
-    const last = runs.at(-1);
-    if (last && start - last.end < 1_000_000) last.end = end;
-    else runs.push({ start, end });
-  }
-  yield* runs;
+  if (run) yield run;
 }
 
 async function fetchArchive(
@@ -61,7 +64,8 @@ async function fetchArchive(
   signal: AbortSignal,
 ) {
   // ZIP end record plus the maximum comment length.
-  const tail = await get("-65557");
+  const suffixSize = 22 + 0xffff;
+  const tail = await get(`-${suffixSize}`);
   if (tail.status === 200) return tail.bytes();
   const tag = tail.headers.get("etag") ?? "";
   const size = Number(tail.headers.get("content-range")?.split("/")[1]);
@@ -78,7 +82,7 @@ async function fetchArchive(
     if (bytes.length !== end - start) throw new Error("Incomplete range.");
     return bytes;
   };
-  const suffix = await read(tail, Math.max(0, size - 65557), size);
+  const suffix = await read(tail, Math.max(0, size - suffixSize), size);
   if (suffix.length === size) return suffix;
   if (size > 0xffffffff) throw new Error("Unsupported ZIP size.");
   const zip = Buffer.alloc(size);
