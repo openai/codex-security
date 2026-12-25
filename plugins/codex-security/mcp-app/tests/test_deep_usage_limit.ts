@@ -5,10 +5,9 @@ import { cp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { importPluginSource } from "./import-module.ts";
+import { begin, launchDeepScan, quota } from "./deep-usage-limit-fixture.ts";
 import {
   createWorkbenchFixture,
-  createWorkerFixture,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import {
@@ -16,9 +15,6 @@ import {
   gitPath,
 } from "./workbench-repository-fixture.ts";
 
-const { deepScanCommand } = await importPluginSource(
-  "src/workbench/deep-state.ts",
-);
 type Repository = Awaited<ReturnType<typeof createRepositoryHistory>>;
 type Fixture = Awaited<ReturnType<typeof createWorkbenchFixture>>;
 function gitTest(
@@ -29,67 +25,17 @@ function gitTest(
     body(await createRepositoryHistory(t), t),
   );
 }
-const quota = "You’ve hit your usage limit. Try again later.";
 const policy = "The input was rejected by the content policy.";
-
-const begin = (f: Fixture, fields: object = f.request) =>
-  deepScanCommand("begin-deep-scan", f.state, {
-    workflowVersion: "deep-scan-mcp/v1",
-    ...fields,
-  });
 
 const otherThread = (f: Fixture) =>
   f.command("begin-deep-scan", { ...f.request, threadId: "other" });
 
 async function launch(fixture: Fixture) {
-  const { state, request } = fixture;
-  const { deepScan: run } = await begin(fixture, {
-    ...request,
-    model: "original",
-    reasoningEffort: "high",
-  });
-  const { scanId } = run;
-  const owner = { scanId, threadId: request.threadId };
-  const start = (coordinatorGeneration?: number, fields = {}) =>
-    begin(fixture, {
-      ...owner,
-      model: "later",
-      reasoningEffort: "max",
-      coordinatorGeneration,
-      ...fields,
-    });
-  const claim = () =>
-    deepScanCommand("claim-deep-scan-coordinator", state, owner);
-  const pause = async (coordinatorGeneration = 2, message = quota) => {
-    const { deepScan } = await deepScanCommand("fail-deep-scan", state, {
-      scanId,
-      coordinatorGeneration,
-      message,
-      deepStatus: "usage_limit",
-    });
-    return deepScan;
-  };
-  const dispatch = async (label: string, coordinatorGeneration = 2) => {
-    const work = await createWorkerFixture(run, label, "discovery");
-    const { id: workerId, resultPath, ...worker } = work;
-    const update = (status: string, fields = {}) =>
-      deepScanCommand("upsert-deep-scan-worker", state, {
-        ...worker,
-        workerId,
-        status,
-        coordinatorGeneration,
-        ...fields,
-      });
-    await update("running");
-    const fail = (errorMessage: string) =>
-      update("failed", { terminalFailure: true, errorMessage });
-    return { update, resultPath, fail };
-  };
-  await claim();
+  const scan = await launchDeepScan(fixture);
   const db = fixture.openDatabase();
   const expire = () =>
     db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
-  return { start, claim, pause, dispatch, owner, db, expire };
+  return { ...scan, db, expire };
 }
 
 test("quota interruption requires the owning thread, claim, generation and concurrent launch consent", async (t) => {
