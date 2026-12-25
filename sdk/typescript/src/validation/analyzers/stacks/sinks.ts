@@ -16,9 +16,17 @@ import {
 } from "../../package.js";
 import type { StackPacket } from "./packet.js";
 
+export type ResolvedSink = {
+  definition: Sink;
+  pkg: { name: string; ecosystem: string | undefined };
+};
+
 // Keep the catalog entry intact for receipts and round-tripping through init.
 // A hypothesis or an unambiguous advisory can supply a missing ecosystem.
-export function resolveSink(definition: Sink, expected?: DependencyPackage) {
+export function resolveSink(
+  definition: Sink,
+  expected?: DependencyPackage,
+): ResolvedSink {
   const { ecosystem = expected?.ecosystem } = definition;
   const pkg = {
     name: definition.package,
@@ -33,7 +41,6 @@ export function resolveSink(definition: Sink, expected?: DependencyPackage) {
     );
   return { definition, pkg };
 }
-export type ResolvedSink = ReturnType<typeof resolveSink>;
 
 export function matchesSink(
   sink: ResolvedSink,
