@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +8,7 @@ import { importPluginSource, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
+  holdWriterUntilLaunch,
 } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,
@@ -25,7 +25,7 @@ test(
   "progress from another scan cannot starve prompt or Deep Scan launches",
   linux,
   async (t) => {
-    const { state, request, registerStandard, openDatabase } =
+    const { state, dbPath, request, registerStandard, openDatabase } =
       await createWorkbenchFixture(t);
     const { scanId } = await registerStandard("other");
     const writer = openDatabase();
@@ -41,11 +41,10 @@ test(
         return exec.call(this, sql);
       },
     );
-    await startScan(
-      join(state, "workbench.sqlite3"),
-      "start-prompt-only-scan",
-      { ...request, mode: "standard" },
-    );
+    await startScan(dbPath, "start-prompt-only-scan", {
+      ...request,
+      mode: "standard",
+    });
     const launch = () =>
       deepScanCommand("begin-deep-scan", state, {
         ...request,
@@ -68,9 +67,8 @@ test(
   "prompt and headless launches only join an existing scan for the same thread and selection",
   linux,
   async (t) => {
-    const { state, command, targetPath, scanRoot, openDatabase } =
+    const { dbPath, command, targetPath, scanRoot, openDatabase } =
       await createRepositoryHistory(t);
-    const dbPath = join(state, "workbench.sqlite3");
     const prompt = "start-prompt-only-scan",
       headless = "start-headless-standard-scan";
     const fields = {
@@ -137,11 +135,11 @@ for (const nested of [false, true])
     `rejoin an earlier Node scan with a ${nested ? "nested" : "new"} Git checkout`,
     linux,
     async (t) => {
-      const { state, request, openDatabase, legacy, file } =
+      const { dbPath, request, openDatabase, legacy, file } =
         await legacyCheckout(t, nested);
       const start = (joinOnly: boolean) =>
         startScan(
-          join(state, "workbench.sqlite3"),
+          dbPath,
           nested ? "start-prompt-only-scan" : "start-headless-standard-scan",
           {
             ...request,
@@ -207,26 +205,18 @@ test(
   "saved workspaces preserve pending handoff and configuration, and failures roll back",
   linux,
   async (t) => {
-    const { state, command, targetPath, scanRoot, openDatabase } =
+    const { dbPath, command, scanRoot, openDatabase, createSavedWorkspace } =
       await createWorkbenchFixture(t);
-    const fields = {
-      workspaceId: randomUUID(),
-      targetPath,
-      scope: ".",
-      mode: "standard",
-    };
     const validation = {
       provider: "continuum",
       continuum: { environment_id: "test" },
     };
-    await command("create-workspace", { ...fields, threadId: "thread" });
-    await command("save-workspace", {
-      ...fields,
-      validationProjectJson: JSON.stringify({ validation }),
-    });
-    const args = { workspaceId: fields.workspaceId, scanRoot };
-    const start = () =>
-      startScan(join(state, "workbench.sqlite3"), "start-scan", args);
+    const { workspaceId, targetPath } = await createSavedWorkspace(
+      { threadId: "thread" },
+      { validationProjectJson: JSON.stringify({ validation }) },
+    );
+    const args = { workspaceId, scanRoot };
+    const start = () => startScan(dbPath, "start-scan", args);
     const db = openDatabase();
     db.exec(
       "CREATE TRIGGER reject_start BEFORE INSERT ON scans BEGIN SELECT RAISE(ABORT, 'stop launch'); END",
@@ -242,12 +232,10 @@ test(
 );
 
 test("a saved scan keeps its dependency review choice on retry", async (t) => {
-  const { command, targetPath, scanRoot } = await createWorkbenchFixture(t);
+  const { command, createSavedWorkspace, scanRoot } =
+    await createWorkbenchFixture(t);
   for (const selected of [true, false]) {
-    const workspaceId = randomUUID();
-    const fields = { workspaceId, targetPath, scope: ".", mode: "standard" };
-    await command("create-workspace", fields);
-    await command("save-workspace", fields);
+    const { workspaceId } = await createSavedWorkspace();
     const launch = (includeDependencies: boolean) =>
       command("start-scan", { workspaceId, scanRoot, includeDependencies });
     const { results } = await launch(selected);
@@ -258,16 +246,14 @@ test("a saved scan keeps its dependency review choice on retry", async (t) => {
 });
 
 test("native dependency review requires full Standard scope", async (t) => {
-  const { command, targetPath, scanRoot } = await createWorkbenchFixture(t);
+  const { command, createSavedWorkspace, targetPath, scanRoot } =
+    await createWorkbenchFixture(t);
   await writePrivateFile(join(targetPath, "src", "fixture.ts"), "export {}");
   for (const [mode, scope] of [
     ["deep", "."],
     ["standard", "src"],
   ]) {
-    const workspaceId = randomUUID();
-    const fields = { workspaceId, targetPath, scope, mode };
-    await command("create-workspace", fields);
-    await command("save-workspace", fields);
+    const { workspaceId } = await createSavedWorkspace({ mode, scope });
     await assert.rejects(
       command("start-scan", {
         workspaceId,
@@ -283,19 +269,21 @@ test(
   "concurrent Deep admission binds consent to saved setup and live coordinator activity",
   linux,
   async (t) => {
-    const { state, request, command, targetPath, scanRoot, openDatabase } =
-      await createWorkbenchFixture(t);
+    const {
+      dbPath,
+      request,
+      command,
+      createSavedWorkspace,
+      scanRoot,
+      openDatabase,
+    } = await createWorkbenchFixture(t);
     const {
       deepScan: { scanId, scanDir },
     } = await command("begin-deep-scan", request);
-    const fields = {
-      workspaceId: randomUUID(),
-      targetPath,
-      scope: ".",
-      mode: "deep",
-    };
-    await command("create-workspace", { ...fields, threadId: "second" });
-    await command("save-workspace", { ...fields, userContext: "é 🏠" });
+    const fields = await createSavedWorkspace(
+      { mode: "deep", threadId: "second" },
+      { userContext: "é 🏠" },
+    );
     const db = openDatabase();
     db.exec(`UPDATE scans SET updated_at='2000-01-01T00:00:00Z';
    UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z',coordinator_generation=2`);
@@ -312,7 +300,7 @@ test(
     );
     const args = { workspaceId: fields.workspaceId, scanRoot };
     const start = (more: Record<string, unknown> = {}) =>
-      startScan(join(state, "workbench.sqlite3"), "start-scan", {
+      startScan(dbPath, "start-scan", {
         ...args,
         ...more,
       });
@@ -343,7 +331,7 @@ test(
   "Git submodules must match the recorded commit and have a clean worktree",
   linux,
   async (t) => {
-    const { git, commit, targetPath, request, command } =
+    const { git, commit, targetPath, request, command, createSavedWorkspace } =
       await createRepositoryHistory(t);
     commit("-qm", "test", "--allow-empty");
     git(
@@ -356,17 +344,9 @@ test(
       "vendor/dependency",
     );
     commit("-qm", "test", "-a");
-    const workspaceId = randomUUID();
-    const options = {
-      workspaceId,
-      targetPath,
-      scope: ".",
-      mode: "standard",
+    const { workspaceId } = await createSavedWorkspace({
       threadId: request.threadId,
-    };
-    await command("create-workspace", options);
-    const { threadId: _, ...save } = options;
-    await command("save-workspace", save);
+    });
     const start = () =>
       command("start-scan", { workspaceId, scanRoot: request.scanRoot });
     const submodule = join(targetPath, "vendor/dependency");
@@ -415,41 +395,19 @@ test(
   "saved working-tree launch rechecks edits made by the previous writer",
   linux,
   async (t) => {
-    const { state, command, targetPath, scanRoot, openDatabase } =
+    const { dbPath, targetPath, scanRoot, openDatabase, createSavedWorkspace } =
       await createRepositoryHistory(t);
-    const fields = {
-      workspaceId: randomUUID(),
-      targetPath,
-      scope: ".",
-      mode: "diff",
-      diffTargetKind: "working_tree",
-    };
     const file = join(targetPath, "fixture.py");
     await writeFile(file, "selected");
-    await command("create-workspace", { ...fields, threadId: "thread" });
-    await command("save-workspace", fields);
+    const { workspaceId } = await createSavedWorkspace({
+      mode: "diff",
+      diffTargetKind: "working_tree",
+      threadId: "thread",
+    });
     const db = openDatabase();
-    const { exec } = DatabaseSync.prototype;
-    db.exec("BEGIN IMMEDIATE");
-    let locked = true;
-    // Hand off the writer lock exactly when launch first asks for it.
-    t.mock.method(
-      DatabaseSync.prototype,
-      "exec",
-      function (this: DatabaseSync, sql: string) {
-        if (sql === "BEGIN IMMEDIATE" && locked) {
-          writeFileSync(file, "changed");
-          exec.call(db, "COMMIT");
-          locked = false;
-        }
-        return exec.call(this, sql);
-      },
-    );
+    holdWriterUntilLaunch(t, db, () => writeFileSync(file, "changed"));
     await assert.rejects(
-      startScan(join(state, "workbench.sqlite3"), "start-scan", {
-        workspaceId: fields.workspaceId,
-        scanRoot,
-      }),
+      startScan(dbPath, "start-scan", { workspaceId, scanRoot }),
       /changed/,
     );
     await assertNoLaunch(db, scanRoot, targetPath);
@@ -460,25 +418,19 @@ test(
   "invalid saved Deep Scan counts leave setup editable without launching",
   linux,
   async (t) => {
-    const { state, command, targetPath, scanRoot, openDatabase } =
+    const { dbPath, command, scanRoot, openDatabase, createSavedWorkspace } =
       await createWorkbenchFixture(t);
-    const fields = {
-      workspaceId: randomUUID(),
-      targetPath,
-      scope: ".",
+    const fields = await createSavedWorkspace({
       mode: "deep",
-    };
-    await command("create-workspace", { ...fields, threadId: "thread" });
-    await command("save-workspace", fields);
+      threadId: "thread",
+    });
+    const { workspaceId, targetPath } = fields;
     const db = openDatabase();
     const count = db.prepare(
       "UPDATE workspaces SET deep_scan_config_json=json_set(deep_scan_config_json,'$.settings.maxDiscoveryRuns',?)",
     );
     const start = () =>
-      startScan(join(state, "workbench.sqlite3"), "start-scan", {
-        workspaceId: fields.workspaceId,
-        scanRoot,
-      });
+      startScan(dbPath, "start-scan", { workspaceId, scanRoot });
     count.run(9007199254740992n);
     await assert.rejects(start(), /maxDiscoveryRuns/);
     await assertNoLaunch(db, scanRoot, targetPath);
@@ -495,12 +447,18 @@ test(
   "Deep Scan validates legacy settings before registration and allows project corrections",
   linux,
   async (t) => {
-    const { writeConfig, command, targetPath, scanRoot, openDatabase } =
-      await createWorkbenchFixture(t);
-    const workspaceId = randomUUID();
-    const fields = { workspaceId, targetPath, scope: ".", mode: "deep" };
-    await command("create-workspace", { ...fields, threadId: "thread" });
-    await command("save-workspace", fields);
+    const {
+      writeConfig,
+      command,
+      scanRoot,
+      openDatabase,
+      createSavedWorkspace,
+    } = await createWorkbenchFixture(t);
+    const fields = await createSavedWorkspace({
+      mode: "deep",
+      threadId: "thread",
+    });
+    const { workspaceId, targetPath } = fields;
     const db = openDatabase();
     // Migrated v53 workspaces have no settings snapshot until setup is saved.
     db.exec("UPDATE workspaces SET deep_scan_config_json=NULL");
