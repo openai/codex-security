@@ -238,10 +238,11 @@ test("scanner repository paths retain colons outside Windows drive prefixes", ()
     expect(relativePath(path)).toBeNull();
 });
 
-test("empty lists and property bags do not externalize SARIF data", () => {
+test("empty lists, property bags and taxonomies do not externalize SARIF data", () => {
   const inline = {
     artifacts: [],
     results: [],
+    taxonomies: [{ location: { uri: "https://example.com/CWE.sarif" } }],
     properties: { producer: "example" },
   };
   expect(hasSarifExternalPropertyReferences(inline)).toBe(false);

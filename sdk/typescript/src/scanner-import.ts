@@ -450,7 +450,11 @@ export async function readScannerJson(
   }
 }
 
-/** Empty reference containers and property-bag metadata do not externalize data. */
+/**
+ * Empty reference containers and property-bag metadata do not externalize data.
+ * Reports usually link to a public taxonomy such as CWE instead of copying it
+ * (SARIF 2.1.0 §3.19.25). Rules and results name its categories inline.
+ */
 export function hasSarifExternalPropertyReferences(value: unknown): boolean {
   if (value == null) return false;
   return Object.entries(
@@ -458,6 +462,7 @@ export function hasSarifExternalPropertyReferences(value: unknown): boolean {
   ).some(
     ([key, references]) =>
       key !== "properties" &&
+      key !== "taxonomies" &&
       (!Array.isArray(references) || references.length > 0),
   );
 }
