@@ -153,11 +153,6 @@ export interface ScanSessionEvent {
   event: Record<string, unknown>;
 }
 
-type ProgressOccurrenceQueues = Map<
-  string,
-  { indexes: number[]; next: number }
->;
-
 export type ParentProgressSource =
   | {
       event: Readonly<Record<string, unknown>>;
@@ -307,9 +302,12 @@ export class ScanCostTracker {
   #parentCompletionCursor = 0;
   #indexedParentCompletions = 0;
   #indexedParentItems = 0;
-  readonly #parentCompletionKeys: ProgressOccurrenceQueues = new Map();
-  readonly #parentItemKeys: ProgressOccurrenceQueues = new Map();
-  readonly #pendingParentMatches = new Set<number>();
+  readonly #parentCompletionKeys = new Map<
+    string,
+    { indexes: number[]; next: number }
+  >();
+  readonly #lastParentItem = new Map<string, number>();
+  readonly #matchingParentKeys = new Set<string>();
   #parentSession: SessionUsage | null = null;
   #parentTurnStartKnown = true;
   #parentFrontier = { position: 0, markerIndex: -1 };
@@ -383,8 +381,8 @@ export class ScanCostTracker {
     this.#indexedParentCompletions = 0;
     this.#indexedParentItems = 0;
     this.#parentCompletionKeys.clear();
-    this.#parentItemKeys.clear();
-    this.#pendingParentMatches.clear();
+    this.#lastParentItem.clear();
+    this.#matchingParentKeys.clear();
     this.#liveParentProgress.clear();
   }
 
@@ -1192,43 +1190,35 @@ export class ScanCostTracker {
     // Match ordered signatures, not list indexes. Identical output signatures
     // remain ambiguous; use the earliest compatible occurrence after our anchor.
     const items = this.#liveParentItems;
-    // Keep unmatched candidates across polls if a partial replay fails.
-    const pending = this.#pendingParentMatches;
+    // Walk live items in order only while a saved match exists. For each
+    // signature the last live index tells us when we've consumed every copy.
     const recorded = this.#parentCompletionKeys;
-    const streamed = this.#parentItemKeys;
-    function refresh(key: string) {
-      const queue = streamed.get(key);
-      if (!queue) return;
-      const index = queue.indexes[queue.next]!;
-      if (recorded.has(key)) pending.add(index);
-      else if (pending.has(index)) {
-        // A skipped signature may leave the full or truncated copy available.
-        const keys = progressItemKeys(items[index]!.item!);
-        if (!keys.some((other) => recorded.has(other))) pending.delete(index);
-      }
-    }
-    function add(index: number, key: string, queues: ProgressOccurrenceQueues) {
-      const queue = queues.get(key);
-      if (queue) queue.indexes.push(index);
-      else queues.set(key, { indexes: [index], next: 0 });
-      refresh(key);
-    }
+    const streamed = this.#lastParentItem;
+    const matching = this.#matchingParentKeys;
     while (this.#indexedParentCompletions < completions.length) {
       const index = this.#indexedParentCompletions++;
       const item = completions[index]!.item;
-      if (item !== null) add(index, progressItemKey(item), recorded);
+      if (item === null) continue;
+      const key = progressItemKey(item);
+      const queue = recorded.get(key);
+      if (queue) queue.indexes.push(index);
+      else recorded.set(key, { indexes: [index], next: 0 });
+      if (streamed.has(key)) matching.add(key);
     }
     while (this.#indexedParentItems < items.length) {
       const index = this.#indexedParentItems++;
       const item = items[index]!.item;
-      if (item !== null)
-        for (const key of progressItemKeys(item)) add(index, key, streamed);
+      if (item === null) continue;
+      for (const key of progressItemKeys(item)) {
+        streamed.set(key, index);
+        if (recorded.has(key)) matching.add(key);
+      }
     }
-    // Each pending index is the earliest live occurrence of a saved key.
-    // A match consumes every preceding item, so none are scanned twice.
-    const first = this.#matchedParentItems;
-    for (let index = first; pending.size && index < items.length; index++) {
-      if (!pending.delete(index)) continue;
+    for (
+      let index = this.#matchedParentItems;
+      matching.size && index < items.length;
+      index++
+    ) {
       const live = items[index]!;
       if (live.item === null) continue;
       let matched = Infinity;
@@ -1247,32 +1237,34 @@ export class ScanCostTracker {
         index + 1,
         this.#parentCompletionCursor,
       );
-      const changed = new Set<string>();
-      const remove = (key: string, queues: ProgressOccurrenceQueues) => {
-        const queue = queues.get(key)!;
-        if (++queue.next === queue.indexes.length) queues.delete(key);
-        changed.add(key);
-      };
       // A compatible later anchor lets both prefixes advance. Without an
       // anchor, retain compact unmatched signatures: reads can precede writes
       // or native persistence can fail and later retry. Neither blocks other
       // compatible signatures, and each occurrence is indexed/consumed once.
       while (this.#matchedParentItems <= index) {
-        const previous = items[this.#matchedParentItems++]!;
+        const consumed = this.#matchedParentItems++;
+        const previous = items[consumed]!;
         if (previous.position === null && previous.item?.kind !== "command")
           previous.after = Math.min(previous.after ?? Infinity, live.position);
         if (previous.item === null) continue;
-        for (const key of progressItemKeys(previous.item))
-          remove(key, streamed);
+        for (const key of progressItemKeys(previous.item)) {
+          if (streamed.get(key) !== consumed) continue;
+          streamed.delete(key);
+          matching.delete(key);
+        }
         if (previous.position !== null) previous.item = null;
       }
       while (this.#parentCompletionCursor <= matched) {
         const saved = completions[this.#parentCompletionCursor++]!;
         if (saved.item === null) continue;
-        remove(progressItemKey(saved.item), recorded);
+        const key = progressItemKey(saved.item);
+        const queue = recorded.get(key)!;
+        if (++queue.next === queue.indexes.length) {
+          recorded.delete(key);
+          matching.delete(key);
+        }
         if (saved.position === live.position) saved.item = null;
       }
-      for (const key of changed) refresh(key);
     }
   }
 
