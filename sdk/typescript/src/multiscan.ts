@@ -38,6 +38,7 @@ import Papa from "papaparse";
 import { z } from "zod";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
+import { localToolEnvironment } from "./codex-sdk-environment.js";
 import {
   ContractSchemaError,
   expectedCoverageMode,
@@ -2126,13 +2127,15 @@ function parseInventory(
   });
 }
 
+const scpRepository = /^[^@\s/\\:]+@[^:\s/\\]+:.+$/u;
+
 function normalizeRepository(repository: string, directory: string): string {
   if (!repository || repository.length > 4096 || repository.includes("\0")) {
     throw new Error(
       "Multiscan repositories must be safe local paths or Git URLs.",
     );
   }
-  if (/^[^@\s/:]+@[^:\s/]+:.+$/u.test(repository)) return repository;
+  if (scpRepository.test(repository)) return repository;
   if (!repository.includes("://")) {
     const path = resolveTargetPath(repository, directory);
     if (process.platform !== "win32") return path;
@@ -2170,9 +2173,13 @@ async function checkoutRevision(
   signal?: AbortSignal,
   githubHost?: string,
 ): Promise<void> {
-  const environment = { ...process.env };
-  for (const name of Object.keys(environment)) {
-    if (UNSUPPORTED_GIT_ENVIRONMENT.has(name.toUpperCase()))
+  const environment = localToolEnvironment(process.env);
+  const tokens: NodeJS.ProcessEnv = {};
+  for (const name of Object.keys(process.env)) {
+    if (/^(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN$/iu.test(name)) {
+      tokens[name] = process.env[name];
+      delete environment[name];
+    } else if (UNSUPPORTED_GIT_ENVIRONMENT.has(name.toUpperCase()))
       delete environment[name];
   }
   environment["GIT_TERMINAL_PROMPT"] = "0";
@@ -2187,7 +2194,11 @@ async function checkoutRevision(
   if (command === null) {
     throw new Error("Git is not available on a trusted PATH.");
   }
-  const git = async (...args: string[]): Promise<string> => {
+  const offline = { ...command.environment, GIT_ALLOW_PROTOCOL: "" };
+  const git = async (
+    args: string[],
+    env: NodeJS.ProcessEnv = offline,
+  ): Promise<string> => {
     signal?.throwIfAborted();
     // Use the resolved absolute path so Windows PATHEXT cannot prefer a
     // .bat/.cmd shim over the trusted executable selected above.
@@ -2196,27 +2207,62 @@ async function checkoutRevision(
       [
         "-c",
         "core.hooksPath=/dev/null",
-        ...buildGitHubCredentialArgs(githubHost),
+        "-c",
+        "core.fsmonitor=false",
         "-C",
         path,
         ...args,
       ],
-      { env: command.environment, signal },
+      { env, signal },
     );
-    return result.stdout.trim();
+    return result.stdout.replace(
+      process.platform === "win32" ? /\r?\n$/u : /\n$/u,
+      "",
+    );
   };
-  await git("init", "--quiet");
+  await git(["init", "--quiet"]);
+  // Inspect Git's rewrite without contacting the source. Setting an allowlist
+  // on fetch would override stricter protocol.*.allow settings from the host.
+  const source = await git(["ls-remote", "--get-url", "--", task.repository]);
+  if (isAbsolute(task.repository)) {
+    if (source !== task.repository)
+      throw new Error(
+        "Git redirected the selected local bulk-scan repository.",
+      );
+  } else if (
+    !/^(?:https|ssh):\/\//u.test(source) &&
+    !scpRepository.test(source)
+  ) {
+    throw new Error(
+      "Bulk-scan remote repositories must resolve to HTTPS or SSH.",
+    );
+  }
+  const host =
+    githubHost ||
+    process.env["CODEX_SECURITY_GIT_HOST"] ||
+    process.env["GH_HOST"] ||
+    "github.com";
+  const authority = /^https:\/\/([^/?#]+)/u.exec(source)?.[1];
+  const github =
+    authority?.replace(/:443$/u, "").toLowerCase() ===
+    host.replace(/:443$/u, "").toLowerCase();
+  // Fetch the original name so Git applies the rewrite exactly once.
   await git(
-    "fetch",
-    "--quiet",
-    "--no-tags",
-    "--depth=1",
-    "--",
-    task.repository,
-    task.revision,
+    [
+      ...(github ? buildGitHubCredentialArgs(githubHost) : []),
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--depth=1",
+      "--",
+      task.repository,
+      task.revision,
+    ],
+    github ? { ...command.environment, ...tokens } : command.environment,
   );
-  await git("checkout", "--quiet", "--detach", "FETCH_HEAD");
-  if ((await git("rev-parse", "HEAD")).toLowerCase() !== task.revision) {
+  await git(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+  if ((await git(["rev-parse", "HEAD"])).toLowerCase() !== task.revision) {
     throw new Error("Git checkout revision did not match the pinned SHA.");
   }
 }

@@ -1020,13 +1020,15 @@ describe("multiscan", () => {
       "Git_Index_File",
       "gIt_Object_Directory",
       "Git_Alternate_Object_Directories",
+      "OPENAI_API_KEY",
+      "GH_TOKEN",
     ];
     for (const name of repositoryVariables) {
       process.env[name] = join(paths.root, "missing-" + name);
     }
     process.env["GIT_TRACE2_EVENT"] = trace;
     process.env["GIT_TRACE2_ENV_VARS"] = repositoryVariables.join(",");
-    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "credential.*";
+    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "core.fsmonitor";
     const inherited = repositoryVariables.map((name) => process.env[name]);
     const configured = options(paths, client(completeRun), {
       githubHost: "github.acme.example",
@@ -1043,22 +1045,103 @@ describe("multiscan", () => {
 
     const traceEvents = await readJsonLines(trace);
     const params = traceEvents.filter(({ event }) => event === "def_param");
-    expect(params.filter(({ value }) => inherited.includes(value))).toEqual([]);
-    const fetch = traceEvents.find(
-      ({ event, name }) => event === "cmd_name" && name === "fetch",
-    );
-    const credentials = params.filter(
-      ({ sid, param, scope }) =>
-        sid === fetch.sid &&
-        param.startsWith("credential.") &&
-        (!scope || scope === "command"),
-    );
-    const param = "credential.https://github.acme.example.helper";
-    expect(credentials).toMatchObject([
-      { param, value: "" },
-      { param, value: "!gh auth git-credential" },
-    ]);
+    for (const stage of ["fetch", "checkout"]) {
+      const cmd = traceEvents.find(
+        ({ event, name }) => event === "cmd_name" && name === stage,
+      );
+      const settings = params.filter(({ sid }) => sid === cmd.sid);
+      expect(settings.some(({ value }) => inherited.includes(value))).toBe(
+        false,
+      );
+      expect(settings).toContainEqual(
+        expect.objectContaining({
+          param: "core.fsmonitor",
+          value: "false",
+        }),
+      );
+    }
   });
+
+  isolatedTest(
+    "only a fetch rewritten to the selected GitHub host gets GitHub credentials",
+    async () => {
+      const host = "github.example.test";
+      process.env["GH_TOKEN"] = "synthetic-checkout-token";
+      process.env["CODEX_API_KEY"] = "synthetic-model-key";
+      // Let Git reject the fetch before connecting, including after a rewrite.
+      process.env["GIT_ALLOW_PROTOCOL"] = "";
+      process.env["GIT_TRACE2_ENV_VARS"] = "GH_TOKEN,CODEX_API_KEY";
+      const param = `credential.https://${host}.helper`;
+      process.env["GIT_TRACE2_CONFIG_PARAMS"] = param;
+      process.env["GIT_CONFIG_COUNT"] = "1";
+      process.env["GIT_CONFIG_VALUE_0"] = `git@${host}:`;
+      for (const destination of [host, "mirror.example.test"]) {
+        const paths = await fixture();
+        const trace = join(paths.root, "git-events.jsonl");
+        process.env["GIT_TRACE2_EVENT"] = trace;
+        process.env["GIT_CONFIG_KEY_0"] =
+          `url.https://${destination}/.insteadOf`;
+        await writeFile(
+          paths.input,
+          `id,repository,revision\nrepo,git@${host}:sample.git,${"a".repeat(40)}\n`,
+        );
+        const summary = await runMultiscan(
+          options(paths, client(completeRun), {
+            githubHost: host,
+            maxAttempts: 1,
+          }),
+        );
+        expect(await results(summary.resultsPath)).toMatchObject([
+          {
+            status: "failed",
+            error: expect.stringContaining("transport 'https' not allowed"),
+          },
+        ]);
+        const events = await readJsonLines(trace);
+        const fetch = events.find(
+          ({ event, name }) => event === "cmd_name" && name === "fetch",
+        );
+        const settings = events.filter(
+          ({ sid, event }) => sid === fetch.sid && event === "def_param",
+        );
+        expect(
+          settings.some(({ value }) => value === process.env["CODEX_API_KEY"]),
+        ).toBe(false);
+        expect(
+          settings.some(({ value }) => value === process.env["GH_TOKEN"]),
+        ).toBe(destination === host);
+        expect(
+          settings
+            .filter(({ param: key }) => key === param)
+            .map(({ value }) => value),
+        ).toEqual(destination === host ? ["", "!gh auth git-credential"] : []);
+      }
+    },
+  );
+
+  isolatedTest(
+    "a Git rewrite cannot substitute an unselected local checkout",
+    async () => {
+      const { paths, source } = await repositoryFixture("selected");
+      const remote = "https://mirror.example.test/sample";
+      await writeFile(
+        paths.input,
+        `id,repository,revision\nrepo,${remote},${source.revision}\n`,
+      );
+      process.env["GIT_CONFIG_COUNT"] = "1";
+      process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}.insteadOf`;
+      process.env["GIT_CONFIG_VALUE_0"] = remote;
+      const summary = await runMultiscan(
+        options(paths, client(completeRun), { maxAttempts: 1 }),
+      );
+      expect(await results(summary.resultsPath)).toMatchObject([
+        {
+          status: "failed",
+          error: expect.stringContaining("must resolve to HTTPS or SSH"),
+        },
+      ]);
+    },
+  );
 
   test("rejects output-directory links before writing through them", async () => {
     for (const directory of ["", "checkouts", "artifacts"]) {
