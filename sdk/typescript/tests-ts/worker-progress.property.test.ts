@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { scanProgressFromEvent } from "../src/worker-progress.js";
 import { propertyOptions } from "./support/property.js";
 
@@ -27,7 +27,7 @@ const workerPhase = fc.constantFrom(
 );
 
 test("preserves ordered counts through maximum safe totals", () => {
-  fc.assert(
+  return fc.assert(
     fc.property(count, count, scanPhase, workerPhase, (a, b, phase, worker) => {
       const completed = Math.min(a, b);
       const total = Math.max(a, b);
@@ -43,7 +43,7 @@ test("preserves ordered counts through maximum safe totals", () => {
       ).toEqual({ kind: "dispatch", ...dispatch });
     }),
     {
-      ...propertyOptions,
+      ...propertyOptions(),
       examples: [
         [0, 0, "preflight", "ranking"],
         [

@@ -30,7 +30,10 @@ export class SealedContractError extends Error {
     super(message, options);
     this.name = new.target.name;
     if (options?.reason)
-      this.#rejection = { reason: options.reason, location: options.location };
+      this.#rejection = {
+        reason: options.reason,
+        ...(options.location !== undefined && { location: options.location }),
+      };
   }
 }
 

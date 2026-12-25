@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Codex, CodexOptions } from "@openai/codex-sdk";
+import type { CodexOptions } from "@openai/codex-sdk";
 import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
@@ -42,8 +42,8 @@ export interface ProviderProfile {
 }
 
 /** Keep the saved workspace login on its own route when inference uses separate credentials. */
-export function workspacePolicyConfig<T extends Record<string, unknown>>(
-  config: T,
+export function workspacePolicyConfig<Value>(
+  config: Record<string, Value>,
   projectKey: string | null | undefined,
   operation: "preflight" | "inference",
   providerManaged = false,
@@ -277,11 +277,12 @@ export async function restoreProviderProfile(
 }
 
 /** The pinned SDK lacks the native CLI's private profile-file option. */
+/** @internal */
 export async function createProfileCodex(
   options: CodexOptions,
   profileName: string,
   requestedPermissionProfile?: string,
-): Promise<Codex> {
+) {
   const { command, environment } = await nativeCodexLaunch(
     options.codexPathOverride ?? resolveCodexCommand(options.env).command,
     options.env,
@@ -293,7 +294,7 @@ export async function createProfileCodex(
     profileName,
     requestedPermissionProfile,
     env: environment,
-  }) as Codex;
+  });
 }
 
 /** Verify the effective helper policy before starting exec with a private profile. */
@@ -386,6 +387,11 @@ export function nativePermissionPreflight(root?: string) {
   return pluginModule("mcp/permission-profile-preflight.mjs", root);
 }
 
-export function nativeProfileClient(root?: string) {
+/** @internal */
+export function nativeProfileClient(
+  root?: string,
+): Promise<
+  typeof import("../../../plugins/codex-security/scripts/codex_profile.mjs")
+> {
   return pluginModule("scripts/codex_profile.mjs", root);
 }

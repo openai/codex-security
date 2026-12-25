@@ -5,6 +5,7 @@ import type { CalibrationCase, CalibrationVariant } from "../types.ts";
 import fs from "node:fs";
 import { hash } from "node:crypto";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { stringify } from "yaml";
 
 const DEFAULT_DATASET = path.join(
@@ -28,41 +29,39 @@ interface CalibrationOptions {
   variantId?: string | null;
 }
 
-export function calibrationArgs(command: "generate" | "hydrate") {
-  const argv = process.argv.slice(2);
+export function calibrationArgs(
+  command: "generate" | "hydrate",
+  args = process.argv.slice(2),
+) {
   const hydrate = command === "hydrate";
-  const filename = (value: string) => (hydrate ? path.resolve(value) : value);
-  const args = {
-    datasetPath: DEFAULT_DATASET,
-    output: DEFAULT_OUTPUT,
-    dryRun: false,
-    repoRoot: hydrate
+  const { values } = parseArgs({
+    args,
+    options: {
+      dataset: { type: "string", default: DEFAULT_DATASET },
+      "repo-root": { type: "string" },
+      case: { type: "string" },
+      variant: { type: "string" },
+      "dry-run": { type: "boolean" },
+      output: { type: "string" },
+    },
+  });
+  if (hydrate && values.output !== undefined)
+    throw new Error("--output is only available when generating tests");
+  if (!hydrate && values["dry-run"] !== undefined)
+    throw new Error("--dry-run is only available when hydrating repositories");
+  const root =
+    values["repo-root"] ??
+    (hydrate
       ? path.join(import.meta.dirname, "..", "artifacts", "calibration-repos")
-      : DEFAULT_REPO_ROOT,
-    caseId: null as string | null,
-    variantId: null as string | null,
+      : DEFAULT_REPO_ROOT);
+  return {
+    datasetPath: hydrate ? path.resolve(values.dataset) : values.dataset,
+    output: values.output ?? DEFAULT_OUTPUT,
+    dryRun: values["dry-run"] ?? false,
+    repoRoot: hydrate ? path.resolve(root) : root,
+    caseId: values.case ?? null,
+    variantId: values.variant ?? null,
   };
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--dataset") {
-      args.datasetPath = filename(argv[++index]);
-    } else if (hydrate && arg === "--dry-run") {
-      args.dryRun = true;
-    } else if (!hydrate && arg === "--output") {
-      args.output = argv[++index];
-    } else if (arg === "--repo-root") {
-      args.repoRoot = filename(argv[++index]);
-    } else if (arg === "--case") {
-      args.caseId = argv[++index];
-    } else if (arg === "--variant") {
-      args.variantId = argv[++index];
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
-
-  return args;
 }
 
 export function variantCaseId(
@@ -153,12 +152,12 @@ export function selectedVariants(args: CalibrationOptions) {
   );
   const variants = [];
   for (const testCase of dataset.cases) {
-    if (args.caseId && testCase.case_id !== args.caseId) {
+    if (args.caseId != null && testCase.case_id !== args.caseId) {
       continue;
     }
 
     for (const variant of testCase.variants) {
-      if (args.variantId && variant.variant_id !== args.variantId) {
+      if (args.variantId != null && variant.variant_id !== args.variantId) {
         continue;
       }
 
