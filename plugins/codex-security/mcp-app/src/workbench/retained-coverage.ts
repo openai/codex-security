@@ -557,12 +557,15 @@ function retainParentReport(reports: Fields[], finding: Fields) {
   if (!superseded) reports.push(finding);
 }
 
-// A parent can assign an identity to an unnamed draft. In that case
-// the root cause still distinguishes reports at the same location.
-function represents(parent: Fields, draft: Fields) {
-  const key = draft.identity === undefined ? "rootCause" : "identity";
+// Publication can assign an ID to an unnamed draft or rename a collision.
+// Only the owning worker can revise a report under its original ID.
+function represents(parent: Fields, draft: Fields, workerIdentity?: unknown) {
+  if (!sameObservation(parent, draft)) return false;
+  if (draft.identity === undefined)
+    return isDeepStrictEqual(parent.rootCause, draft.rootCause);
   return (
-    sameObservation(parent, draft) && isDeepStrictEqual(parent[key], draft[key])
+    isDeepStrictEqual(parent.identity, draft.identity) ||
+    isDeepStrictEqual(workerIdentity, draft.identity)
   );
 }
 
@@ -616,7 +619,7 @@ function combineReports(
         !claimed.has(i) &&
         provenance(row).workerId === id &&
         !Array.isArray(provenance(row).sourceFindings) &&
-        represents(row, observation),
+        represents(row, observation, provenance(row).preservedIdentity),
     );
     if (index === -1) {
       added.push(observation);
