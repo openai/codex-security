@@ -1674,6 +1674,32 @@ test("only safe Markdown links outside inline code and commands become clickable
   expect(t.raw()).not.toContain(pathToFileURL("/tmp/example.md").href);
 });
 
+test.each([false, true])(
+  "a wrapped link stays clickable only on its own text (color=%s)",
+  (color) => {
+    using t = terminal({ color }, 32);
+    record(
+      t.dashboard,
+      "links",
+      "See [artifact reference](https://example.test/a) and [next](https://example.test/b)",
+    );
+    const links = Array.from(
+      t
+        .raw()
+        .matchAll(
+          /\u001B\]8;;([^\u0007]+)\u0007([^\u001B]+)\u001B\]8;;\u0007/gu,
+        ),
+      (match) => [match[1], match[2]],
+    );
+    expect(links).toEqual([
+      ["https://example.test/a", "artifact"],
+      ["https://example.test/a", "reference"],
+      ["https://example.test/b", "next"],
+    ]);
+    fits(t.frame(), 32, 24);
+  },
+);
+
 test("link labels cannot select text inside an earlier hyperlink target", () => {
   using t = terminal({ color: true });
   record(

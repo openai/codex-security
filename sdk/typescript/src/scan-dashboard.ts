@@ -1490,8 +1490,17 @@ function inlineMarkup(source: string, view: "details" | "activity") {
       mark && mark.start < cursor;
       mark = marks[++next]
     ) {
-      if (mark.start >= start && mark.start + mark.text.length <= cursor)
-        row.push({ ...mark, start: prefix + mark.start - start });
+      const end = mark.start + mark.text.length;
+      const from = Math.max(start, mark.start);
+      const to = Math.min(cursor, end);
+      if (from < to)
+        row.push({
+          start: prefix + from - start,
+          text: mark.text.slice(from - mark.start, to - mark.start),
+          style: mark.style,
+        });
+      // Reopen a wrapped style or link after the next row's prefix.
+      if (end > cursor) break;
     }
     return row.length ? row : undefined;
   }
