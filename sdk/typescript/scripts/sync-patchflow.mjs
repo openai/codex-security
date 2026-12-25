@@ -50,6 +50,10 @@ for (const module of [
   await mkdir(dirname(destination), { recursive: true });
   await copyFile(join(plugin, "mcp-app/src", file), destination);
 }
+await copyFile(
+  join(plugin, "mcp-app/src/deep-scan-settings.ts"),
+  join(sdk, "src/deep-scan-defaults.ts"),
+);
 await cp(join(plugin, "multi-pass"), join(sdk, "multi-pass"), {
   recursive: true,
 });

@@ -33,6 +33,7 @@
 /src/xml-encoding.ts
 /src/cli-daybreak.ts
 /src/codex-prompt.ts
+/src/deep-scan-defaults.ts
 /src/deep-scan/session-schema.ts
 /src/deduplication/refusal.ts
 /src/exclusion-alias.ts
