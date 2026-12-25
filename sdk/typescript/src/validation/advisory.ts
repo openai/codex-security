@@ -786,7 +786,9 @@ export function affectedByFrozenVersion(
     else if (pkg.ecosystem === "PyPI") {
       // GitHub writes equality as `= 1.2.0`; PEP 440 spells it `==`.
       const spec = range.replace(/(^|,\s*)=(?!=)/gu, "$1==");
-      matches.push(versionInRange("pep440", version, spec));
+      // Like OSV events, these bounds follow release order. A release
+      // candidate of the first patched version is still affected.
+      matches.push(pythonRangeMatches(version, spec, true));
     } else if (pkg.ecosystem === "npm")
       matches.push(
         versionInRange("semver", version, range.replaceAll(",", " ")),

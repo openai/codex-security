@@ -90,7 +90,14 @@ export function comparePythonVersions(left: string, right: string) {
   return order(l.length, r.length);
 }
 
-function matches(candidate: Version, operator: string, bound: Version) {
+// A dependency specifier keeps prereleases of a bound out of `<` and its
+// post-releases out of `>`. An advisory range follows release order instead.
+function matches(
+  candidate: Version,
+  operator: string,
+  bound: Version,
+  releaseOrder = false,
+) {
   if (operator === "==" || operator === "!=") {
     // A public version matches every local build. An explicit label must match.
     const equal =
@@ -106,12 +113,16 @@ function matches(candidate: Version, operator: string, bound: Version) {
       return compare(candidate, bound) >= 0;
     case "<":
       // <1.0 excludes 1.0rc1, and <1.0.post1 excludes 1.0.post1.dev1.
-      if (bound.pre === undefined && bound.dev === undefined)
+      if (!releaseOrder && bound.pre === undefined && bound.dev === undefined)
         return compare(candidate, { ...bound, dev: 0n }) < 0;
       return compare(candidate, bound) < 0;
     case ">":
       // >1.0 excludes post-releases of 1.0.
-      if (candidate.post !== undefined && bound.post === undefined) {
+      if (
+        !releaseOrder &&
+        candidate.post !== undefined &&
+        bound.post === undefined
+      ) {
         const base = { ...candidate, post: undefined, dev: undefined };
         if (compare(base, bound) === 0) return false;
       }
@@ -125,7 +136,11 @@ export function pythonVersionMatches(version: string, listed: string) {
   if (candidate && bound) return matches(candidate, "==", bound);
 }
 
-export function pythonRangeMatches(version: string, range: string) {
+export function pythonRangeMatches(
+  version: string,
+  range: string,
+  releaseOrder = false,
+) {
   const candidate = parse(version);
   if (!candidate) return;
   let result: boolean | undefined = true;
@@ -133,7 +148,9 @@ export function pythonRangeMatches(version: string, range: string) {
   for (const term of range.replace(/,\s*$/u, "").split(",")) {
     const match = /^\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*$/u.exec(term);
     const bound = match && parse(match[2]!);
-    const included = bound ? matches(candidate, match[1]!, bound) : undefined;
+    const included = bound
+      ? matches(candidate, match[1]!, bound, releaseOrder)
+      : undefined;
     if (included === false) return false;
     if (included === undefined) result = undefined;
   }
