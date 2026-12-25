@@ -1917,13 +1917,13 @@ export class ScanCostTracker {
         await this.#refreshUsage(polling);
       } catch (error) {
         const previous = this.#measurement;
-        this.#setSnapshot(
+        this.#updateCost(
           {
             ...previous,
             complete: false,
             missingThreadCount: Math.max(1, previous.missingThreadCount),
           },
-          previous.cost,
+          false,
         );
         throw error;
       }
@@ -1985,28 +1985,27 @@ export class ScanCostTracker {
     }
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
-    if (subtotal === undefined) return this.#updateCost(measured);
-    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
-    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
+    const indexed = { ...measured, ...this.#price(measured.usage) };
+    if (subtotal === undefined) return this.#updateCost(indexed);
+    const receipt = { ...this.#price(subtotal), threadCount };
+    const receiptUsd = receipt.cost?.estimatedUsd ?? 0;
+    const indexedUsd = indexed.cost?.estimatedUsd ?? 0;
     if (
-      subtotal === null ||
-      subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
-      receiptUsd > indexedUsd
-    ) {
-      const useIndex = subtotal === null || indexedUsd > receiptUsd;
-      this.#updateCost({
-        usage: useIndex ? measured.usage : subtotal,
-        complete: false,
-        threadCount: useIndex ? measured.threadCount : threadCount,
-        missingThreadCount: measured.missingThreadCount,
-        warnings: [
-          ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
-        ],
-        coverageScope: [...scope].sort(),
-      });
-      return;
-    }
-    this.#updateCost(measured);
+      subtotal !== null &&
+      subtotal.total_tokens <= (indexed.usage?.total_tokens ?? 0) &&
+      receiptUsd <= indexedUsd
+    )
+      return this.#updateCost(indexed);
+
+    this.#updateCost({
+      ...(subtotal === null || indexedUsd > receiptUsd ? indexed : receipt),
+      complete: false,
+      missingThreadCount: measured.missingThreadCount,
+      warnings: [
+        ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
+      ],
+      coverageScope: [...scope].sort(),
+    });
   }
 
   public async stop(fallbackUsage?: unknown): Promise<ScanCostSnapshot> {
@@ -2027,7 +2026,7 @@ export class ScanCostTracker {
       return this.#snapshot;
     const usage = tokenUsage(fallbackUsage);
     this.#updateCost({
-      usage,
+      ...this.#price(usage),
       complete: usage !== null,
       missingThreadCount: 0,
     });
@@ -2376,7 +2375,7 @@ export class ScanCostTracker {
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(
         {
-          usage: usage ?? null,
+          ...this.#price(usage ?? null),
           complete,
           threadCount,
           missingThreadCount,
@@ -2406,36 +2405,16 @@ export class ScanCostTracker {
       );
   }
 
-  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
-    return estimateScanCost(
-      this.#options.model,
-      usage,
-      this.#options.pricingContext,
-    );
+  #price(usage: ScanTokenUsage | null) {
+    const { model, pricingContext } = this.#options;
+    return { usage, cost: estimateScanCost(model, usage, pricingContext) };
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = this.#estimateCost(usage);
-    this.#setSnapshot(measured, cost);
-    if (complete && usage !== null) {
-      const signature = JSON.stringify(usage);
-      if (signature !== this.#lastUsage) {
-        this.#lastUsage = signature;
-        this.#options.onUsage?.(usage);
-      }
-    }
-    if (reportCost && cost !== null) {
-      const signature = JSON.stringify([cost, complete]);
-      if (signature !== this.#lastCost) {
-        this.#lastCost = signature;
-        this.#options.onCost?.(cost, complete);
-      }
-    }
-  }
-
-  #setSnapshot(measured: MeasuredUsage, cost: ScanCost | null): void {
-    const { usage, complete, coverageScope, warnings } = measured;
+  #updateCost(
+    measured: MeasuredUsage & { cost: ScanCost | null },
+    reportCost = true,
+  ): void {
+    const { usage, cost, complete, coverageScope, warnings } = measured;
     const tokens: MeasuredTokens =
       usage === null
         ? { usage, cost: null, coverage: "unavailable" }
@@ -2451,9 +2430,24 @@ export class ScanCostTracker {
     const measurement = { ...data, observedAt: new Date().toISOString() };
     this.#measurement = measurement;
     const signature = JSON.stringify(data);
-    if (signature === this.#lastMeasurement) return;
-    this.#lastMeasurement = signature;
-    this.#options.onMeasurement?.(measurement);
+    if (signature !== this.#lastMeasurement) {
+      this.#lastMeasurement = signature;
+      this.#options.onMeasurement?.(measurement);
+    }
+    if (complete && usage !== null) {
+      const signature = JSON.stringify(usage);
+      if (signature !== this.#lastUsage) {
+        this.#lastUsage = signature;
+        this.#options.onUsage?.(usage);
+      }
+    }
+    if (reportCost && cost !== null) {
+      const signature = JSON.stringify([cost, complete]);
+      if (signature !== this.#lastCost) {
+        this.#lastCost = signature;
+        this.#options.onCost?.(cost, complete);
+      }
+    }
   }
 
   #reportUsageObservation(

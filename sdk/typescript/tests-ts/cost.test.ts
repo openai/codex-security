@@ -107,6 +107,7 @@ test.each(["index", "receipt"])(
     expect(observed.at(-1)).toEqual([0.065, false]);
     expect(measurement).toMatchObject({
       usage: mixed,
+      cost: { estimatedUsd: 0.065 },
       coverage: "partial",
       coverageScope: ["thread:leads", "thread:standard"],
       warnings: ["usage_scope_incomplete"],
