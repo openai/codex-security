@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { begin, launchDeepScan, quota } from "./deep-usage-limit-fixture.ts";
+import { importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
@@ -116,20 +117,22 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   );
   await check(false);
   db.exec("UPDATE deep_scan_runs SET coordinator_generation=2");
+  const { parseDeepScan } = await importSource("src/deep-scan/response.ts");
   const setDeadline = db.prepare(
     "UPDATE deep_scan_runs SET created_at=?,max_time_hours=?",
   );
   for (const [startTime, hours] of [
-    [Buffer.alloc(1), 1],
+    [Buffer.from([255]), 1],
     ["unknown", 1],
     ["2000-01-02T01:00:00Z", 97],
     ["2000-01-02T01:00:00Z", Buffer.from([1])],
   ] as const) {
     setDeadline.run(startTime, hours);
-    if (typeof startTime === "string") {
-      assert.equal((await start()).deepScan.usagePause?.resumeAvailable, false);
-      await assert.rejects(start(2), /original discovery deadline/);
-    }
+    assert.equal(
+      parseDeepScan(await start()).usagePause?.resumeAvailable,
+      false,
+    );
+    await assert.rejects(start(2), /original discovery deadline/);
     await check(true);
   }
   // An offset start and a fractional millisecond cutoff exercise UTC

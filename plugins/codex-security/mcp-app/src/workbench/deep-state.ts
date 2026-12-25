@@ -112,7 +112,8 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
       'status', status, 'phase', phase, 'manifestPath', manifest_path, 'terminalReason', terminal_reason,
       'dispatchedCount', discovery_runs_dispatched, 'completionSequence', completion_sequence,
       'noNewStreak', consecutive_no_new, 'consecutiveErrors', consecutive_errors,
-      'createdAt', created_at, 'updatedAt', updated_at, 'completedAt', completed_at,
+      'createdAt', CASE WHEN status!='interrupted' OR typeof(created_at)='text' THEN created_at END,
+      'updatedAt', updated_at, 'completedAt', completed_at,
       'config', json_object('workers', workers, 'subagents', subagents, 'stopAfterNoNew', stop_after_no_new,
          'stopAfterConsecutiveErrors', stop_after_consecutive_errors, 'maxDiscoveryRuns', max_discovery_runs)
     ) AS BLOB) AS state,
@@ -143,14 +144,22 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
   };
   const publication = savedText(decode, row.publication);
   const original = savedText(decode, row.original);
+  const usagePause = pausedProgress(row.pause);
   const errors = [publication, original].filter((value) => value !== null);
   return {
     original,
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
-      ...(row.pause && { usagePause: pausedProgress(row.pause) }),
-      config: { ...state.config, maxTimeHours: row.max_time_hours as number },
+      ...(usagePause && { usagePause }),
+      config: {
+        ...state.config,
+        // An unreadable deadline must still reach the owner as a blocked pause.
+        maxTimeHours:
+          usagePause?.resumeAvailable === false
+            ? undefined
+            : (row.max_time_hours as number),
+      },
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
         ? errors.join("\nOriginal Deep Scan failure:\n")
