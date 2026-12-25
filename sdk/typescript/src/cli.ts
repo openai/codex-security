@@ -306,7 +306,6 @@ import {
 import {
   publishFindingsCsvToCloud,
   publishScanToCloud,
-  type CloudPublicationResult,
 } from "./cloud-publish.js";
 import {
   createBulkScanDiscoveryDependencies,
@@ -947,6 +946,12 @@ function publicationDestination(
   };
 }
 
+function publicationLabel(value: string): string {
+  return stripVTControlCharacters(value)
+    .replaceAll(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/gu, " ")
+    .replace(/\s+/gu, " ");
+}
+
 function publicationScanAge(timestamp: string, now: number): string {
   const completedAt = Date.parse(timestamp);
   if (!Number.isFinite(completedAt)) return "unknown";
@@ -1180,10 +1185,7 @@ function renderPublicationSummary(
 
   for (const issue of result.created.slice(0, 5)) {
     const identifier =
-      stripVTControlCharacters(issue.issueIdentifier)
-        .replaceAll(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/gu, " ")
-        .replace(/\s+/gu, " ")
-        .trim() || "Unknown Linear issue";
+      publicationLabel(issue.issueIdentifier).trim() || "Unknown Linear issue";
     const url = publicationIssueUrl(issue.url);
     lines.push(`  ${identifier}${url === undefined ? "" : `  ${url}`}`);
   }
@@ -4920,13 +4922,6 @@ export async function main(
         let presentation: ReturnType<typeof publicationProgress> | undefined;
         let firstSignalAt = 0;
         let removeSignalListeners: (() => void) | undefined;
-        let cloudBatch:
-          | {
-              results: (CloudPublicationResult & { scanDir: string })[];
-              failed: { scanDir: string; scanId?: string; error: string }[];
-              notAttempted: string[];
-            }
-          | undefined;
         const cancel = (signal: SignalName): void => {
           presentation?.stop();
           if (controller.signal.aborted) {
@@ -5018,7 +5013,8 @@ export async function main(
               "--csv is only supported with --to cloud.",
             );
           }
-          if (new Set(options.scan).size > 1 && options.to !== "cloud") {
+          const requestedIds = new Set(options.scan);
+          if (requestedIds.size > 1 && options.to !== "cloud") {
             throw new CodexSecurityError(
               "Multiple scans are only supported with --to cloud.",
             );
@@ -5107,9 +5103,11 @@ export async function main(
               ),
             ),
           );
-          let selectedScans: { scanDir: string; scanId?: string }[] =
-            directories.map((scanDir) => ({ scanDir }));
-          for (const requestedId of new Set(options.scan)) {
+          type Selection = { scanDir: string; scanId?: string };
+          let selectedScans: Selection[] = directories.map((scanDir) => ({
+            scanDir,
+          }));
+          for (const requestedId of requestedIds) {
             controller.signal.throwIfAborted();
             selectedScans.push(
               await resolveCompletedScan(
@@ -5124,10 +5122,8 @@ export async function main(
               await resolveWorkflowScan(options.workflowId, scanDependencies),
             );
           }
-          let scanDir = selectedScans[0]?.scanDir;
-          let publicationRepository =
-            scanDir === undefined ? "scan" : basename(scanDir);
-          if (scanDir === undefined) {
+          let publicationRepository: string | undefined;
+          if (!selectedScans.length) {
             const prompt =
               dependencies.publishPrompt ?? createTerminalPrompt(errorOutput);
             if (!prompt.isInteractive()) {
@@ -5148,87 +5144,51 @@ export async function main(
               await Promise.all(
                 listedScans.map(async (scan) => {
                   if (!isJsonObject(scan)) return undefined;
-                  const directory = scan["scanDir"];
-                  if (!isNonEmptyString(directory)) {
-                    return undefined;
-                  }
-                  const metadata = await lstat(
-                    resolveCliPath(currentDirectory, directory),
-                  ).catch(() => undefined);
-                  return metadata?.isDirectory() === true ? scan : undefined;
+                  const { scanId, scanDir: path, progress } = scan;
+                  if (
+                    !isNonEmptyString(scanId) ||
+                    !isNonEmptyString(path) ||
+                    !isJsonObject(progress) ||
+                    progress["status"] !== "complete"
+                  )
+                    return;
+                  const scanDir = resolveCliPath(currentDirectory, path);
+                  const metadata = await lstat(scanDir).catch(() => undefined);
+                  if (metadata?.isDirectory()) return { scan, scanId, scanDir };
                 }),
               )
-            ).filter((scan): scan is JsonObject => scan !== undefined);
+            ).filter((entry) => entry !== undefined);
             const now = dependencies.now();
             const emphasizeRepository =
               errorOutput.isTTY === true &&
               supportsColor(dependencies.environment);
-            const repositories = new Map<string, string>();
-            const scansById = new Map<
-              string,
-              { scanId: string; scanDir: string }
-            >();
-            const rows = scans.flatMap((scan) => {
-              const progress = scan["progress"];
-              const scanId = scan["scanId"];
-              const directory = scan["scanDir"];
-              if (
-                !isNonEmptyString(scanId) ||
-                !isNonEmptyString(directory) ||
-                !isJsonObject(progress) ||
-                progress["status"] !== "complete"
-              ) {
-                return [];
-              }
+            const rows = scans.map(({ scan, scanId, scanDir }) => {
               const targetSummary = scan["targetSummary"];
               const targetPath = scan["targetPath"];
-              const repository = stripVTControlCharacters(
+              const repository = publicationLabel(
                 typeof targetSummary === "string" && targetSummary.trim()
                   ? targetSummary.trim()
                   : typeof targetPath === "string" && targetPath.trim()
                     ? basename(targetPath)
                     : "unknown repository",
-              )
-                .replaceAll(/[\u0000-\u001F\u007F-\u009F]/gu, " ")
-                .replace(/\s+/gu, " ")
-                .trim();
-              const completedAt = scan["completedAt"];
-              const startedAt = scan["startedAt"];
-              const updatedAt = scan["updatedAt"];
-              const timestamp =
-                typeof completedAt === "string" && completedAt
-                  ? completedAt
-                  : typeof startedAt === "string" && startedAt
-                    ? startedAt
-                    : typeof updatedAt === "string" && updatedAt
-                      ? updatedAt
-                      : "unknown date";
+              ).trim();
+              const timestamp = [
+                scan["completedAt"],
+                scan["startedAt"],
+                scan["updatedAt"],
+              ].find(isNonEmptyString);
               const findingCount = scan["findingCount"];
               const findings =
                 typeof findingCount === "number"
                   ? formatItemCount(findingCount, "finding")
                   : "unknown findings";
-              const shortScanId = `...${stripVTControlCharacters(scanId)
-                .replaceAll(/[\u0000-\u001F\u007F-\u009F]/gu, " ")
-                .replace(/\s+/gu, " ")
-                .slice(-6)}`;
-              repositories.set(
-                resolveCliPath(currentDirectory, directory),
+              return {
                 repository,
-              );
-              scansById.set(scanId, {
-                scanId,
-                scanDir: resolveCliPath(currentDirectory, directory),
-              });
-              return [
-                {
-                  repository,
-                  findings,
-                  age: publicationScanAge(timestamp, now),
-                  scanId: shortScanId,
-                  value: scanId,
-                },
-              ];
+                findings,
+                age: publicationScanAge(timestamp ?? "unknown date", now),
+                shortId: `...${publicationLabel(scanId).slice(-6)}`,
+                selection: { scanId, scanDir },
+              };
             });
             if (rows.length === 0) {
               throw new CodexSecurityError(
@@ -5237,7 +5197,7 @@ export async function main(
             }
             const columnWidth = (
               heading: string,
-              field: "repository" | "findings" | "age",
+              field: "repository" | "findings" | "age" | "shortId",
             ) =>
               Math.max(
                 stringWidth(heading),
@@ -5249,10 +5209,7 @@ export async function main(
               1,
               (errorOutput.columns ?? 80) - (options.to === "cloud" ? 5 : 3),
             );
-            const idWidth = Math.max(
-              ...rows.map((row) => stringWidth(row.scanId)),
-              "SCAN ID".length,
-            );
+            const idWidth = columnWidth("SCAN ID", "shortId");
             const findingsWidth = columnWidth("FINDINGS", "findings");
             const ageWidth = columnWidth("AGE", "age");
             const remaining = width - findingsWidth - ageWidth - idWidth - 6;
@@ -5261,14 +5218,20 @@ export async function main(
               columnWidth("REPOSITORY", "repository"),
               stacked ? Math.max(1, width - idWidth - 2) : remaining,
             );
-            const header = stacked
-              ? fitCell("REPOSITORY", repositoryWidth) + "  SCAN ID"
-              : [
-                  fitCell("REPOSITORY", repositoryWidth),
-                  fitCell("FINDINGS", findingsWidth),
-                  fitCell("AGE", ageWidth),
-                  "SCAN ID",
-                ].join("  ");
+            const cells = (
+              repository: string,
+              findings: string,
+              age: string,
+              id: string,
+            ) =>
+              [
+                fitCell(repository, repositoryWidth),
+                ...(stacked
+                  ? []
+                  : [fitCell(findings, findingsWidth), fitCell(age, ageWidth)]),
+                id,
+              ].join("  ");
+            const header = cells("REPOSITORY", "FINDINGS", "AGE", "SCAN ID");
             const choices = rows.map((row) => {
               const fitted = fitLine(row.repository, repositoryWidth);
               const repository = emphasizeRepository
@@ -5277,22 +5240,16 @@ export async function main(
 
               return {
                 searchText: row.repository,
-                label: stacked
-                  ? fitCell(repository, repositoryWidth) +
-                    "  " +
-                    row.scanId +
-                    "\n  " +
-                    fitLine(row.findings + " · " + row.age, width)
-                  : [
-                      fitCell(repository, repositoryWidth),
-                      fitCell(row.findings, findingsWidth),
-                      fitCell(row.age, ageWidth),
-                      row.scanId,
-                    ].join("  "),
-                short: `${repository} · ${row.scanId}`,
-                value: row.value,
+                label:
+                  cells(repository, row.findings, row.age, row.shortId) +
+                  (stacked
+                    ? "\n  " + fitLine(row.findings + " · " + row.age, width)
+                    : ""),
+                short: `${repository} · ${row.shortId}`,
+                value: row.selection.scanId,
               };
             });
+            let ids: string[];
             if (options.to === "cloud") {
               if (prompt.checkbox === undefined) {
                 throw new CodexSecurityError(
@@ -5300,35 +5257,40 @@ export async function main(
                 );
               }
               controller.signal.throwIfAborted();
-              const selected = await prompt.checkbox(
+              ids = await prompt.checkbox(
                 "Which completed scans would you like to publish?",
                 choices,
                 { header: "  " + header, required: true },
                 controller.signal,
               );
-              controller.signal.throwIfAborted();
-              selectedScans.push(
-                ...selected.map((scanId) => scansById.get(scanId)!),
-              );
-              scanDir = selectedScans[0]!.scanDir;
             } else {
               controller.signal.throwIfAborted();
-              const selectedId = await prompt.select(
-                "Which completed scan would you like to publish?",
-                choices,
-                { header },
-                controller.signal,
-              );
-              controller.signal.throwIfAborted();
-              selectedScans.push(scansById.get(selectedId)!);
-              scanDir = selectedScans[0]!.scanDir;
+              ids = [
+                await prompt.select(
+                  "Which completed scan would you like to publish?",
+                  choices,
+                  { header },
+                  controller.signal,
+                ),
+              ];
             }
-            publicationRepository =
-              repositories.get(scanDir) ?? basename(scanDir);
+            controller.signal.throwIfAborted();
+            const byId = new Map(
+              rows.map(({ selection }) => [selection.scanId, selection]),
+            );
+            selectedScans = ids.map((id) => byId.get(id)!);
+            publicationRepository = rows.findLast(
+              (row) => row.selection.scanDir === selectedScans[0]!.scanDir,
+            )?.repository;
           }
 
+          const publishOptions = ({ scanId }: Selection) => ({
+            dryRun: options.dryRun,
+            signal: controller.signal,
+            ...(scanId !== undefined && { expectedScanId: scanId }),
+          });
           if (options.to === "cloud") {
-            const unique = new Map<string, (typeof selectedScans)[number]>();
+            const unique = new Map<string, Selection>();
             for (const selected of selectedScans) {
               const canonical = await realpath(selected.scanDir).catch(
                 () => selected.scanDir,
@@ -5341,87 +5303,89 @@ export async function main(
                   ? canonical.toLowerCase()
                   : canonical);
               if (!unique.has(identity))
-                unique.set(identity, { ...selected, scanDir: canonical });
+                unique.set(identity, {
+                  scanDir: canonical,
+                  ...(selected.scanId !== undefined && {
+                    scanId: selected.scanId,
+                  }),
+                });
             }
-            selectedScans = [...unique.values()];
-            scanDir = selectedScans[0]!.scanDir;
+            const scans = [...unique.values()];
             controller.signal.throwIfAborted();
-            if (selectedScans.length > 1) {
-              cloudBatch = {
-                results: [],
-                failed: [],
-                notAttempted: selectedScans.map(
-                  ({ scanId, scanDir }) => scanId ?? scanDir,
-                ),
-              };
-              const attemptedPayloads = new Set<string>();
-              // Keep each scan's provenance and acceptance receipt separate. Never
-              // retry a failed POST: a lost response may still have been accepted.
-              for (const { scanDir: directory, scanId } of selectedScans) {
-                if (controller.signal.aborted) {
-                  finishCancellation();
-                  break;
-                }
-                cloudBatch.notAttempted.shift();
-                cloudRequestStarted = false;
-                try {
-                  const result = await (
-                    dependencies.publishScanToCloud ?? publishScanToCloud
-                  )(directory, {
-                    attemptedPayloads,
-                    environment: dependencies.environment,
-                    dryRun: options.dryRun,
-                    signal: controller.signal,
-                    fetch: cloudFetch,
-                    ...(scanId === undefined ? {} : { expectedScanId: scanId }),
-                  });
-                  cloudBatch.results.push({ scanDir: directory, ...result });
-                } catch (error) {
-                  const message = publicationErrorMessage(error);
-                  cloudBatch.failed.push({
-                    scanDir: directory,
-                    ...(scanId === undefined ? {} : { scanId }),
-                    error: message,
-                  });
-                  if (controller.signal.aborted) throw error;
-                  exitCode = 2;
-                  notify(() =>
-                    errorOutput.write(
-                      `${CLI_NAME}: ${diagnosticValue(scanId ?? directory)}: ${diagnosticValue(message)}\n`,
-                    ),
-                  );
-                }
-              }
-              return cloudBatch;
+            const publish = (
+              selection: Selection,
+              attemptedPayloads?: Set<string>,
+            ) =>
+              (dependencies.publishScanToCloud ?? publishScanToCloud)(
+                selection.scanDir,
+                {
+                  ...publishOptions(selection),
+                  ...(attemptedPayloads && { attemptedPayloads }),
+                  environment: dependencies.environment,
+                  fetch: cloudFetch,
+                },
+              );
+            if (scans.length === 1) {
+              const scan = scans[0]!;
+              singleCloudScanId = scan.scanId;
+              const result = await publish({
+                ...scan,
+                scanDir: resolveCliPath(currentDirectory, scan.scanDir),
+              });
+              return { ...result };
             }
-            singleCloudScanId = selectedScans[0]?.scanId;
-            const result = await (
-              dependencies.publishScanToCloud ?? publishScanToCloud
-            )(resolveCliPath(currentDirectory, scanDir), {
-              environment: dependencies.environment,
-              dryRun: options.dryRun,
-              signal: controller.signal,
-              fetch: cloudFetch,
-              ...(singleCloudScanId === undefined
-                ? {}
-                : { expectedScanId: singleCloudScanId }),
-            });
-            return { ...result };
+
+            const results = [];
+            const failed = [];
+            const attemptedPayloads = new Set<string>();
+            // Keep each scan's provenance and acceptance receipt separate. Never
+            // retry a failed POST: a lost response may still have been accepted.
+            for (const scan of scans) {
+              if (controller.signal.aborted) {
+                finishCancellation();
+                break;
+              }
+              cloudRequestStarted = false;
+              try {
+                const result = await publish(scan, attemptedPayloads);
+                results.push({ scanDir: scan.scanDir, ...result });
+              } catch (error) {
+                const message = publicationErrorMessage(error);
+                failed.push({ ...scan, error: message });
+                if (finishCancellation(error)) break;
+                exitCode = 2;
+                notify(() =>
+                  errorOutput.write(
+                    `${CLI_NAME}: ${diagnosticValue(scan.scanId ?? scan.scanDir)}: ${diagnosticValue(message)}\n`,
+                  ),
+                );
+              }
+            }
+            const notAttempted = scans
+              .slice(results.length + failed.length)
+              .map(({ scanId, scanDir }) => scanId ?? scanDir);
+            const batch = { results, failed, notAttempted };
+            if (exitCode !== 0)
+              recordBatchFailure(
+                format,
+                "PUBLICATION_FAILED",
+                `Cloud publication failed for ${failed.length} scans, with ${notAttempted.length} not attempted.`,
+                batch,
+              );
+            return batch;
           }
 
+          const scan = selectedScans[0]!;
+          const scanDir = resolveCliPath(currentDirectory, scan.scanDir);
           if (options.to === "custom") {
             const result = await (
               dependencies.publishScanToCustom ?? publishScanToCustom
-            )(resolveCliPath(currentDirectory, scanDir), {
+            )(scanDir, {
               findingsUrl: options.findingsUrl!,
               ...(options.workflowId === undefined
                 ? {}
                 : { workflowId: options.workflowId }),
-              dryRun: options.dryRun,
-              signal: controller.signal,
-              ...(selectedScans[0]?.scanId === undefined
-                ? {}
-                : { expectedScanId: selectedScans[0].scanId }),
+              ...publishOptions(scan),
             });
             controller.signal.throwIfAborted();
             return { ...result };
@@ -5430,7 +5394,7 @@ export async function main(
           const progress = publicationProgress(
             errorOutput,
             dependencies,
-            publicationRepository,
+            publicationRepository ?? basename(scan.scanDir),
           );
           presentation = progress;
           if (!options.dryRun) {
@@ -5442,16 +5406,12 @@ export async function main(
               dependencies.publishScan ??
               ((directory, options) =>
                 publishScanInternal(directory, options, { surface: "cli" }))
-            )(resolveCliPath(currentDirectory, scanDir), {
+            )(scanDir, {
               ...destination!,
               ...(options.findingId.length === 0
                 ? {}
                 : { findingIds: options.findingId }),
-              ...(selectedScans[0]?.scanId === undefined
-                ? {}
-                : { expectedScanId: selectedScans[0].scanId }),
-              dryRun: options.dryRun,
-              signal: controller.signal,
+              ...publishOptions(scan),
               ...(options.skipExisting ? { skipExisting: true } : {}),
               ...(options.dryRun
                 ? {}
@@ -5509,18 +5469,9 @@ export async function main(
             );
             exitCode = 2;
           }
-          if (cloudBatch === undefined) throw error;
-          return cloudBatch;
+          throw error;
         } finally {
           removeSignalListeners?.();
-          if (cloudBatch && exitCode !== 0) {
-            recordBatchFailure(
-              format,
-              "PUBLICATION_FAILED",
-              `Cloud publication failed for ${cloudBatch.failed.length} scans, with ${cloudBatch.notAttempted.length} not attempted.`,
-              cloudBatch,
-            );
-          }
         }
       });
     },
