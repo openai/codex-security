@@ -28,7 +28,7 @@ export function usageReceipts(
   scan: { id: string; mode: string; warnings: Set<string> },
   begin: bigint,
   end: bigint,
-  sessionsOnly = false,
+  idsOnly = false,
   sessionLinks?: SessionLinks,
 ) {
   const receipts = new Map<string, Receipt>();
@@ -67,7 +67,7 @@ export function usageReceipts(
     if (!file.endsWith(".json")) continue;
     const attempt = file.slice(0, -5);
     const session = attempt.startsWith("session-");
-    if (!session && (sessionsOnly || scan.mode !== "deep")) continue;
+    if (!session && scan.mode !== "deep") continue;
     try {
       const path = rolloutPath(join(directory, file));
       if (!path || !attempt || file.includes("\ufffd")) throw new UsageError();
@@ -103,7 +103,7 @@ export function usageReceipts(
       }
       if (session) sessionIds.add(id);
       sessionLinks?.set(id, null);
-      if (sessionsOnly) continue;
+      if (idsOnly) continue;
       const tokens = usageCounts(receipt.usage);
       if (!tokens) {
         if (!session) missing.add(`thread:${id}`);

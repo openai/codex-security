@@ -735,6 +735,14 @@ test("a coordinator failure saves worker descendants but excludes other Desktop 
       deepStatus: "interrupted",
     });
   await receipt("comparison", { kind: "compare" });
+  // History without a saved index can still name a comparison. It must
+  // not turn that receipt into a traversal root for automatic feedback.
+  const unindexed = scanThreadFields(db, scanId);
+  assert.deepEqual(unindexed.rolloutSessions.at(-1), {
+    threadId: "comparison",
+    parentThreadId: null,
+  });
+  assert.deepEqual(unindexed.executionThreadIds, ["worker"]);
   const saved = async () =>
     (await command("get-scan", { scanId })).scan.rolloutSessions;
   const initial = [

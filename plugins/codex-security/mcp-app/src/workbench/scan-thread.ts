@@ -169,6 +169,8 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
     FROM scans WHERE id=?`,
     )
     .get(scanId)!;
+  const links: SessionLinks = new Map();
+  for (const id of threads([...owners, ...workers])) links.set(id, null);
   if (row.file instanceof Uint8Array && row.file.length) {
     try {
       const begin = timestamp(row.started_at);
@@ -181,6 +183,7 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
           begin,
           end,
           true,
+          links,
         );
         workers.push(...[...sessionIds].sort(compareCodePoints));
       }
@@ -189,7 +192,6 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
     }
   }
   const threadIds = [...threads([...owners, ...workers])];
-  const links: SessionLinks = new Map(threadIds.map((id) => [id, null]));
   try {
     const read = scanTextReader(database);
     for (const row of database
