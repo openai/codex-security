@@ -552,6 +552,7 @@ const providerCases: [
   header?: string,
 ][] = [
   ["deep", "gateway", customKey, "primary"],
+  ["deep", "gateway", "AWS_SESSION_TOKEN", "primary"],
   ["standard", "gateway", "OPENAI_API_KEY", "primary"],
   ["deep", "gateway", customKey, "header", "FIREWORKS_API_KEY"],
   ["standard", "gateway", customKey, "header", "CODEX_API_KEY"],
