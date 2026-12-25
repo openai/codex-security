@@ -1,19 +1,22 @@
 import { rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { z } from "zod";
 import { sha256Text } from "../contract-values.js";
+import { hostedExecutionSchema } from "../scan-executor.js";
 import {
   checkout,
   type WorkspaceSource,
   type SubmoduleSnapshot,
 } from "./workspace.js";
 
-export interface SavedCheckout {
-  location: string;
-  dev: string;
-  ino: string;
-  tree: string;
-  patchDigest?: string;
-}
+export const savedCheckout = z.object({
+  location: z.string(),
+  dev: z.string(),
+  ino: z.string(),
+  tree: hostedExecutionSchema.shape.revision,
+  patchDigest: z.string().optional(),
+});
+export type SavedCheckout = z.infer<typeof savedCheckout>;
 
 export type StepSource = WorkspaceSource & { submodules: SubmoduleSnapshot };
 type Prepared = Awaited<ReturnType<typeof checkout>>;

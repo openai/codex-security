@@ -125,6 +125,7 @@ import {
   firstNonGlobal,
   isJsonFormat,
   selectCommand,
+  type CommandSchema,
   serveIntegration,
   supportsJsonOutput,
   FRAMEWORK_VALUE_OPTIONS,
@@ -212,7 +213,7 @@ import {
   formatItemCount,
   type DeepScanProgress,
 } from "./scan-progress.js";
-import { asRecord, isRecord as isJsonObject } from "./record.js";
+import { asRecord, isArray, isRecord as isJsonObject } from "./record.js";
 import { suggestOwnersInternal } from "./suggest-owners.js";
 import { parseImportedFindings } from "./findings-import.js";
 import { publishScanToCustom } from "./custom-publish.js";
@@ -1605,7 +1606,7 @@ function findingProgress(
 
   function errorStream(capture?: ReturnType<typeof captureOutput>["stream"]) {
     return new NodeWritable({
-      write(chunk, _encoding, callback) {
+      write(chunk: Buffer, _encoding, callback) {
         capture?.write(chunk);
         stop();
         void writeCliOutput(stream, chunk).then(() => callback(), callback);
@@ -2552,9 +2553,13 @@ async function pinPatchCommand(command: CodexCommand, checkout: string) {
     );
   // A script can load mutable dependencies even when its path is pinned.
   // Only launch native binaries, including when npm metadata was present.
-  const file = await open(executable, "r");
   const header = Buffer.alloc(4);
-  await file.read(header).finally(() => file.close());
+  const file = await open(executable, "r");
+  try {
+    await file.read(header);
+  } finally {
+    await file.close();
+  }
   const magic = header.toString("hex");
   const supported =
     process.platform === "win32"
@@ -2577,7 +2582,7 @@ async function checkPatchConfigPaths(
   layers: unknown,
   origins: unknown,
 ) {
-  if (!Array.isArray(layers))
+  if (!isArray(layers))
     throw new ConfigurationError(
       "Codex did not provide the configuration layers required for Standard patching.",
     );
@@ -3954,7 +3959,7 @@ export async function main(
       signal.throwIfAborted();
       return result;
     } catch (error) {
-      const interrupted = signal.reason;
+      const interrupted: unknown = signal.reason;
       exitCode = interruptedExitCode(signal) ?? 2;
       const message =
         interrupted === "SIGINT"
@@ -4954,7 +4959,7 @@ export async function main(
           controller.abort(signal);
         };
         const finishCancellation = (error?: unknown): boolean => {
-          const signal = controller.signal.reason;
+          const signal: unknown = controller.signal.reason;
           if (signal !== "SIGINT" && signal !== "SIGTERM") return false;
           const reason =
             signal === "SIGINT"
@@ -10199,23 +10204,24 @@ export async function main(
     // Incur's global flag extractor doesn't recognize --. Supply literal
     // arguments to the positional schema as inputs so its normal validation
     // still applies and no layer can reinterpret a value as a framework flag.
-    if (literalArgs.length && selected && "args" in selected && selected.args) {
+    const args =
+      selected && "args" in selected
+        ? (selected.args as CommandSchema | undefined)
+        : undefined;
+    if (literalArgs.length && args && selected && "args" in selected) {
       const shape: Record<string, z.ZodType> = {};
-      for (const [index, key] of Object.keys(selected.args.shape).entries()) {
+      for (const [index, [key, field]] of Object.entries(
+        args.shape,
+      ).entries()) {
         const literal = literalArgs[index - beforeDelimiter];
         if (literal !== undefined)
-          shape[key] = selected.args.shape[key].prefault(
-            variadic ? literalArgs : literal,
-          );
+          shape[key] = field.prefault(variadic ? literalArgs : literal);
       }
-      selected.args = selected.args.extend(shape);
+      selected.args = args.extend(shape);
     }
     if (
       !variadic &&
-      positionals.length >
-        (selected && "args" in selected && selected.args
-          ? Object.keys(selected.args.shape).length
-          : 0)
+      positionals.length > (args ? Object.keys(args.shape).length : 0)
     ) {
       const previous = argv[lastPositionalIndex - 1]?.split("=", 1)[0];
       const hint = previous?.startsWith("-")
@@ -10413,7 +10419,7 @@ export async function main(
         version: VERSION,
       });
     } else if (process.env["COMPLETE"]) {
-      return reportError(
+      return await reportError(
         "Unsupported shell in COMPLETE. Unset it to run commands.",
       );
     } else if (
@@ -10429,10 +10435,10 @@ export async function main(
       await cli.serve(frameworkArgv, serveOptions);
     }
     if (pendingUpdate !== undefined) {
-      notice = await Promise.race([pendingUpdate, undefined]);
+      notice = await Promise.race([pendingUpdate, Promise.resolve(undefined)]);
     }
   } catch (error) {
-    return reportError(errorMessage(error), "COMMAND_FAILED");
+    return await reportError(errorMessage(error), "COMMAND_FAILED");
   } finally {
     updateController.abort();
   }
@@ -10555,7 +10561,10 @@ export async function main(
   try {
     if (scanOutput) {
       const response = fullOutput
-        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+        ? scanEnvelope(
+            scanOutput,
+            asRecord(JSON.parse(frameworkOutput))?.["meta"],
+          )
         : { data: scanOutput.data };
       await writeCliOutput(
         output,
@@ -10574,7 +10583,9 @@ export async function main(
         ? undefined
         : scanLogsJson(
             streamedLogs,
-            frameworkOutput ? JSON.parse(frameworkOutput).cta : undefined,
+            frameworkOutput
+              ? asRecord(JSON.parse(frameworkOutput))?.["cta"]
+              : undefined,
           );
     if (failedResultOutput) {
       const { format, ...error } = failedResultOutput;
@@ -10589,7 +10600,7 @@ export async function main(
           frameworkOutput = header + frameworkOutput.slice(prefix.length);
         }
       } else {
-        const envelope: JsonValue = JSON.parse(frameworkOutput);
+        const envelope: unknown = JSON.parse(frameworkOutput);
         if (isJsonObject(envelope) && envelope["ok"] === true) {
           frameworkOutput = `${JSON.stringify(
             {
@@ -10989,7 +11000,7 @@ function prepareCliCommands(
       }
     }
     if (!("options" in command) || !command.options) continue;
-    const { options } = command;
+    const options = command.options as CommandSchema;
     if (describeInputs) {
       // Describe required inputs before applying the CLI defaults.
       const input = z.toJSONSchema(options, { io: "input" });
@@ -12128,6 +12139,14 @@ async function snapshotPatchState(
   return snapshotPatchTree(repository, dependencies);
 }
 
+async function fileSha256(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path) as AsyncIterable<Buffer>) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
+}
+
 // Literal patch inputs also work in directories without Git metadata.
 async function snapshotPatchDirectory(
   repository: string,
@@ -12145,13 +12164,8 @@ async function snapshotPatchDirectory(
       } else if (entry.isSymbolicLink()) {
         files.set(path, `link:${await readlink(absolute)}`);
       } else if (entry.isFile()) {
-        const hash = createHash("sha256");
-        for await (const chunk of createReadStream(absolute))
-          hash.update(chunk);
-        files.set(
-          path,
-          `${(await lstat(absolute)).mode & 0o111}:${hash.digest("hex")}`,
-        );
+        const digest = await fileSha256(absolute);
+        files.set(path, `${(await lstat(absolute)).mode & 0o111}:${digest}`);
       }
     }
   };
@@ -12167,9 +12181,9 @@ function safePatchReport(value: string): string {
 // Resolve them before a patch worker can edit an alias of the plugin files.
 async function preparePatchRiskReview() {
   const plugin = await bundledPluginRoot();
-  const { readSkillRuntimeInstructions } = await import(
+  const { readSkillRuntimeInstructions } = (await import(
     pathToFileURL(join(plugin, "scripts", "skill_instructions.mjs")).href
-  );
+  )) as typeof import("../../../plugins/codex-security/scripts/skill_instructions.mjs");
   const instructions: string = await readSkillRuntimeInstructions(
     plugin,
     "patch-risk-validation",
@@ -12287,17 +12301,13 @@ async function runPatchRiskAssessment(
       throw new CodexSecurityError("No completed patch changes to assess.");
     }
     await chmod(patchPath, 0o400);
-    const digest = createHash("sha256");
-    for await (const chunk of createReadStream(patchPath)) {
-      digest.update(chunk);
-    }
     const patch: PatchIdentity = {
       repository: basename(resolve(request.repository)),
       sourceType: "patch_file",
       base: request.base,
       head,
       changedFiles,
-      sha256: digest.digest("hex"),
+      sha256: await fileSha256(patchPath),
     };
     const report = captureOutput();
     const status = await runSkill(
@@ -16704,7 +16714,10 @@ function scanFailureMessage(
         );
       case "rate_limited":
         return `${detail}\nAmazon Bedrock throttled the request. Check the model quota in the configured AWS region and retry.`;
-      default:
+      case "network_error":
+      case "plugin_bootstrap":
+      case "timeout":
+      case "unknown":
         return detail;
     }
   }

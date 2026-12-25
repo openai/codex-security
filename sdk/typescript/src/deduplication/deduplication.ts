@@ -43,7 +43,7 @@ async function runQueued(
   // Pop the fixed batch in input order without shifting every remaining job.
   pending.reverse();
   let failure: { error: unknown } | undefined;
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let running = 0;
     async function run(job: Job): Promise<void> {
       try {
@@ -64,7 +64,7 @@ async function runQueued(
         const job = ready.shift() ?? pending.pop();
         if (job === undefined) break;
         running++;
-        void run(job);
+        void run(job).catch(reject);
       }
       // An active producer can still enqueue work. After failure, drain active
       // jobs so successful reviews can finish saving their checkpoints.

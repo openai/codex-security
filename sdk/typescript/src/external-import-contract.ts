@@ -10,7 +10,7 @@ import type {
   ExternalFindingContracts,
   FindingImportRequest,
 } from "./external-import-models.js";
-import { isRecord, wireJson } from "./record.js";
+import { isArray, isRecord, wireJson } from "./record.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
@@ -217,9 +217,10 @@ function validator<K extends keyof ImportModels>(
     else if (input && typeof input === "object") {
       if (model === "source_report" && "evidence" in input)
         normalizeEvidenceDetails(input.evidence, target);
-      if (model === "request" && "items" in input && Array.isArray(input.items))
+      if (model === "request" && "items" in input && isArray(input.items))
         for (const item of input.items)
-          normalizeEvidenceDetails(item?.evidence, target);
+          if (isRecord(item))
+            normalizeEvidenceDetails(item["evidence"], target);
     }
     if (!check(input))
       throw new Error(
@@ -506,7 +507,7 @@ function validateRawEvidence(
     ancestors.length = depth;
     if (ancestors.includes(value)) continue;
     ancestors[depth] = value;
-    for (const child of Object.values(value)) {
+    for (const child of Object.values(value) as unknown[]) {
       if (target === "cloud" && depth >= 20)
         throw new CloudEvidenceDepthError();
       if (typeof child === "number") evidenceNumber(child);
@@ -572,7 +573,7 @@ export function exportedGitHubRecord(
     },
     target === "cloud",
   );
-  const record: unknown = JSON.parse(text)[index];
+  const record = (JSON.parse(text) as Record<number, unknown>)[index];
   return { record, invalid };
 }
 

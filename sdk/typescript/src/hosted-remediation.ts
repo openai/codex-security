@@ -260,6 +260,7 @@ function parseHostedVerification(response: string, findingId: string) {
   const verification = parseFindingVerifications(response, [findingId])[0]!;
   if (verification.status !== "fixed") return verification;
   // Recognize SDK 0.6.0 checks in the original report without requiring them.
+  const original = JSON.parse(response) as { results: [{ checks?: unknown }] };
   const checks = z
     .array(
       z.object({
@@ -269,7 +270,7 @@ function parseHostedVerification(response: string, findingId: string) {
         command: z.string().trim().min(1).optional(),
       }),
     )
-    .safeParse(JSON.parse(response).results[0].checks);
+    .safeParse(original.results[0].checks);
   if (checks.success && checks.data.some(({ status }) => status !== "passed")) {
     throw new Error(
       "A fixed verification result contradicts a failed or unrun required check.",

@@ -268,7 +268,7 @@ async function lookupGithubAdvisories(
       throw new Error(
         `GitHub returned HTTP ${response.status}: ${await response.text()}`,
       );
-    const json = await response.json();
+    const json: unknown = await response.json();
     const records = z.array(githubAdvisory).parse(byCve ? json : [json]);
     const matches: Advisory[] = [];
     for (const record of records) {

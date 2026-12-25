@@ -191,13 +191,12 @@ export async function runHostProtocol(
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
     if (!canWrite || outputBlocked()) return stopOutput();
+    const finish = () => complete(2);
     void send({
       jsonrpc: "2.0",
       id: runId ?? null,
       error: { code, message, ...(data === undefined ? {} : { data }) },
-    })
-      .catch(() => undefined)
-      .then(() => complete(2));
+    }).then(finish, finish);
   };
   const disconnected = () => {
     // Stdin EOF does not close stdout. If a terminal response is already being

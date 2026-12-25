@@ -361,7 +361,7 @@ export function privateImportClient(
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (!response.ok) {
-      const payload = await response.json().catch(() => undefined);
+      const payload: unknown = await response.json().catch(() => undefined);
       const error = z
         .object({
           error: z.object({ code: z.string(), message: z.string().optional() }),

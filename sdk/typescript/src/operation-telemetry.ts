@@ -1,4 +1,4 @@
-import { nodeErrorCode } from "./record.js";
+import { isRecord, nodeErrorCode } from "./record.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -213,9 +213,11 @@ export class OperationTelemetry {
         data = await readFile(path, "utf8");
       }
     }
-    const binding = JSON.parse(data);
+    const binding: unknown = JSON.parse(data);
     // Native resume can still use either half of an incomplete binding.
     if (this.#options.resumeScanId !== undefined) {
+      if (!isRecord(binding))
+        throw new Error("Invalid scan telemetry binding.");
       const { operationId, usageScopeId } = binding;
       const hasOperation = typeof operationId === "string";
       const hasScope = isNonEmptyString(usageScopeId);

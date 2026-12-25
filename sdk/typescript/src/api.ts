@@ -203,6 +203,8 @@ export type { DeepScanOptions, ScanAuthMode } from "./scan-settings.js";
 import {
   expectedCoverageMode,
   loadContract,
+  draftObject,
+  parseDraftObject,
   readScanFile,
   requireScanFile,
   snapshotHostedSources,
@@ -4193,7 +4195,7 @@ export class CodexSecurity {
             );
           }
           scanThreadId = threadId;
-          void leadTeam?.start?.();
+          leadTeam?.start?.();
           if (resumeThreadId !== undefined) {
             return;
           }
@@ -4534,7 +4536,7 @@ export class CodexSecurity {
       const priorTurnFailure = callerCancellation
         ? nativeTurnFailure
         : undefined;
-      let failure =
+      let failure: unknown =
         aborted && callerCancellation === undefined ? signal.reason : error;
       const failureStatus =
         priorTurnFailure === undefined
@@ -5253,7 +5255,11 @@ export class CodexSecurity {
                       modelUpdate: true,
                     }),
                   ).catch(() => {});
-                  result = await execution.finally(() => dispatched);
+                  try {
+                    result = await execution;
+                  } finally {
+                    await dispatched;
+                  }
                 } catch (error) {
                   // Transport failure does not prove non-acceptance. Never resubmit.
                   throw new ScanExecutionError({
@@ -6585,26 +6591,9 @@ export async function runScanEvents(
     signal.throwIfAborted();
     const documents = ["scan-manifest.json", "findings.json"] as const;
     await requireScanArtifacts(scanDir, documents, signal);
-    function draftObject(value: unknown, context: string) {
-      if (!isRecord(value))
-        throw new IncompleteScanError(
-          `Expected a scan draft object at ${context}.`,
-        );
-      return value;
-    }
     const readDraft = async (name: string, context = name) => {
       const bytes = await readScanFile(scanDir, name, context, signal);
-      let value: unknown;
-      try {
-        value = JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-        );
-      } catch (cause) {
-        throw new IncompleteScanError(`Invalid JSON in scan draft ${name}.`, {
-          cause,
-        });
-      }
-      return draftObject(value, context);
+      return parseDraftObject(bytes, name, context);
     };
     const [manifest, findings] = await Promise.all([
       readDraft(documents[0]),
@@ -6690,12 +6679,11 @@ async function readCodexTurn(options: {
   onEvent: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
 }) {
-  const { readCodexSessionTurn, isPolicyRefusal }: typeof CodexSession =
-    await import(
-      pathToFileURL(
-        join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
-      ).href
-    );
+  const { readCodexSessionTurn, isPolicyRefusal } = (await import(
+    pathToFileURL(
+      join(await bundledPluginRoot(), "scripts", "codex_session.mjs"),
+    ).href
+  )) as typeof CodexSession;
   async function* transportEvents() {
     try {
       yield* options.events;

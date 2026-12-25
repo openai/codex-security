@@ -333,10 +333,13 @@ export async function prepareSonarImport(
         const savedId = await readFile(selectionPath, "utf8").catch(
           nullIfMissingFile,
         );
-        const previous =
-          savedId === null
-            ? undefined
-            : await storedPublication(JSON.parse(savedId), true);
+        let previous;
+        if (savedId !== null) {
+          const id: unknown = JSON.parse(savedId);
+          if (typeof id !== "string")
+            throw new Error("Invalid stored Sonar import ID.");
+          previous = await storedPublication(id, true);
+        }
         const prepared =
           previous ??
           (await prepareNormalizedPublication(

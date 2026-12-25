@@ -69,7 +69,7 @@ export function recoveredDependencyTurn(
   const turns = thread["turns"];
   if (!Array.isArray(turns))
     throw new Error("Codex did not return the saved investigation turns.");
-  const turn = recovery.turnId
+  const turn: unknown = recovery.turnId
     ? turns.find((value) => isRecord(value) && value["id"] === recovery.turnId)
     : turns.at(-1);
   if (!isRecord(turn)) {
@@ -86,7 +86,7 @@ export function recoveredDependencyTurn(
   if (!Array.isArray(items))
     throw new Error("Codex did not return the saved investigation items.");
   if (status === "completed") {
-    const answer = items.findLast(
+    const answer: unknown = items.findLast(
       (item) =>
         isRecord(item) &&
         item["type"] === "agentMessage" &&

@@ -127,6 +127,28 @@ async function standardDraft(
   };
 }
 
+test("lead review reports an invalid draft without replacing findings", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-alerts-");
+  const review = await standardDraft(tmp.path);
+  const manifest = join(review.scanDir, "scan-manifest.json");
+  const findings = join(review.scanDir, "findings.json");
+  const original = await readFile(findings);
+  for (const [bytes, message] of [
+    [Buffer.from([0xff]), /Invalid JSON in scan draft scan-manifest.json/u],
+    [
+      Buffer.from('{"scan":null}'),
+      /Expected a scan draft object at manifest.scan/u,
+    ],
+  ] as const) {
+    await writeFile(manifest, bytes);
+    await expect(appendLeadFindings(review, [review.distinct])).rejects.toThrow(
+      message,
+    );
+    expect(await readFile(manifest)).toEqual(bytes);
+    expect(await readFile(findings)).toEqual(original);
+  }
+});
+
 test("alert review appends distinct findings to Standard and seals both together", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-alerts-");
   const review = await standardDraft(tmp.path);

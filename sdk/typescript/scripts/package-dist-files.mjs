@@ -179,6 +179,7 @@ const distModules = [
   "project-config",
   "project-config-schema",
   "prompt-files",
+  "preflight-helpers",
   "provider-profile",
   "provider-tools",
   "responses-compat-proxy",

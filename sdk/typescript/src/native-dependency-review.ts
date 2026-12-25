@@ -1,6 +1,7 @@
 import { lstat, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { asRecord } from "./record.js";
 import { installedPackages } from "./installed-packages.js";
 import {
   matchDependencies,
@@ -47,10 +48,15 @@ export async function prepareDependencyReview(
       if (!existing.isDirectory())
         throw new Error("Dependency review must be a directory.");
       // Older launches wrote the index last, directly into the directory.
-      const summary = JSON.parse(
-        await readRegularInputFile(join(directory, "index.json"), scanDir),
+      const summary = asRecord(
+        JSON.parse(
+          await readRegularInputFile(join(directory, "index.json"), scanDir),
+        ),
       );
-      if (!Array.isArray(summary?.index) && typeof summary?.error !== "string")
+      if (
+        !Array.isArray(summary?.["index"]) &&
+        typeof summary?.["error"] !== "string"
+      )
         throw new Error("Incomplete dependency review index.");
       return;
     }
