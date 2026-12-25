@@ -17,6 +17,22 @@ const parsers = new Map<string, Parser>([
 ]);
 export const lockfileNames = [...parsers.keys()];
 
+// Lockfiles we recognize but can't read yet. Report them so that an empty
+// result doesn't look like a clean one.
+export const unsupportedLockfiles = new Set([
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "poetry.lock",
+  "Pipfile.lock",
+  "pdm.lock",
+  "pylock.toml",
+  "gradle.lockfile",
+  "Gemfile.lock",
+  "composer.lock",
+  "packages.lock.json",
+]);
+
 export function lockfileParser(
   path: string,
   warn?: (message: string) => void,

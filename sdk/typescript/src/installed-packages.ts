@@ -9,7 +9,11 @@ import {
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
-import { lockfileNames, lockfileParser } from "./locked-packages.js";
+import {
+  lockfileNames,
+  lockfileParser,
+  unsupportedLockfiles,
+} from "./locked-packages.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -33,6 +37,7 @@ const metadataNames = new Set([
   "pom.xml",
   "pom.properties",
   ...lockfileNames,
+  ...unsupportedLockfiles,
 ]);
 
 function isMetadataName(name: string) {
@@ -109,6 +114,7 @@ export async function installedPackages({
 
   const directories = [""];
   const files: MetadataFile[] = [];
+  const unsupported: string[] = [];
   async function visit(directory: string) {
     const entries = await readdir(join(repository, directory), {
       withFileTypes: true,
@@ -134,13 +140,18 @@ export async function installedPackages({
         continue;
       }
       const lock = external ? undefined : lockfileParser(path, warn);
+      const skip = !external && unsupportedLockfiles.has(name);
       if (
-        lock &&
+        (lock || skip) &&
         /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(
           path,
         )
       )
         continue;
+      if (skip) {
+        unsupported.push(path);
+        continue;
+      }
       const parse =
         lock ?? installedMetadata(path, external ? repository : undefined);
       if (!parse && (external || !isMavenArtifact(path))) continue;
@@ -236,6 +247,11 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
+  // Strict mode allows these, as it does a checkout with no known versions.
+  if (unsupported.length)
+    warn?.(
+      `Skipped ${unsupported.length} unsupported dependency lockfile${unsupported.length === 1 ? "" : "s"}: ${unsupported.sort().slice(0, 3).join(", ")}. Versions listed only there were not checked.`,
+    );
   const packages = [...releases.values()];
   assignPythonSites(packages);
   return packages;
