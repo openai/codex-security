@@ -2167,6 +2167,23 @@ function normalizeRepository(repository: string, directory: string): string {
   return repository;
 }
 
+// The AWS CLI CodeCommit helper signs HTTPS requests with session credentials.
+// Match regional endpoints, including FIPS and interface VPC endpoints.
+const codeCommitHost =
+  /^(?:vpce-[a-z0-9-]+\.)?git-codecommit(?:-fips)?\.[a-z]+(?:-[a-z]+)+-\d+\.(?:vpce\.)?amazonaws\.(?:com(?:\.cn)?|eu)$/u;
+const awsCredentialKeys = new Set([
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_SECURITY_TOKEN",
+  "AWS_SHARED_CREDENTIALS_FILE",
+  "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+  "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+]);
+
 async function checkoutRevision(
   task: MultiscanTask,
   path: string,
@@ -2174,13 +2191,16 @@ async function checkoutRevision(
   githubHost?: string,
 ): Promise<void> {
   const environment = localToolEnvironment(process.env);
-  const tokens: NodeJS.ProcessEnv = {};
+  const githubTokens: NodeJS.ProcessEnv = {};
+  const awsCredentials: NodeJS.ProcessEnv = {};
   for (const name of Object.keys(process.env)) {
-    if (/^(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN$/iu.test(name)) {
-      tokens[name] = process.env[name];
-      delete environment[name];
-    } else if (UNSUPPORTED_GIT_ENVIRONMENT.has(name.toUpperCase()))
-      delete environment[name];
+    const key = name.toUpperCase();
+    if (/^(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN$/u.test(key))
+      githubTokens[name] = process.env[name];
+    else if (awsCredentialKeys.has(key))
+      awsCredentials[name] = process.env[name];
+    else if (!UNSUPPORTED_GIT_ENVIRONMENT.has(key)) continue;
+    delete environment[name];
   }
   environment["GIT_TERMINAL_PROMPT"] = "0";
   environment["GIT_LFS_SKIP_SMUDGE"] = "1";
@@ -2242,10 +2262,15 @@ async function checkoutRevision(
     process.env["CODEX_SECURITY_GIT_HOST"] ||
     process.env["GH_HOST"]?.trim() ||
     "github.com";
-  const authority = /^https:\/\/([^/?#]+)/u.exec(source)?.[1];
-  const github =
-    authority !== undefined &&
-    httpsAuthority(authority) === httpsAuthority(host);
+  const authority = httpsAuthority(
+    /^https:\/\/([^/?#]+)/u.exec(source)?.[1] ?? "",
+  );
+  const github = authority !== "" && authority === httpsAuthority(host);
+  const credentials = github
+    ? githubTokens
+    : codeCommitHost.test(authority)
+      ? awsCredentials
+      : undefined;
   // Fetch the original name so Git applies the rewrite exactly once.
   await git(
     [
@@ -2259,7 +2284,7 @@ async function checkoutRevision(
       task.repository,
       task.revision,
     ],
-    github ? { ...command.environment, ...tokens } : command.environment,
+    { ...command.environment, ...credentials },
   );
   await git(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
   if ((await git(["rev-parse", "HEAD"])).toLowerCase() !== task.revision) {

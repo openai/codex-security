@@ -1025,6 +1025,7 @@ describe("multiscan", () => {
       "Git_Alternate_Object_Directories",
       "OPENAI_API_KEY",
       "GH_TOKEN",
+      "AWS_SESSION_TOKEN",
     ];
     for (const name of repositoryVariables) {
       process.env[name] = join(paths.root, "missing-" + name);
@@ -1066,19 +1067,40 @@ describe("multiscan", () => {
   });
 
   isolatedTest(
-    "only a fetch rewritten to the selected GitHub host gets GitHub credentials",
+    "bulk fetch credentials follow the rewritten HTTPS authority",
     async () => {
       const host = "github.example.test";
-      process.env["GH_TOKEN"] = "synthetic-checkout-token";
-      process.env["CODEX_API_KEY"] = "synthetic-model-key";
+      const codeCommit = "git-codecommit.us-east-1.amazonaws.com";
+      const aws = [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SHARED_CREDENTIALS_FILE",
+      ];
+      const keys = [
+        ...aws,
+        "GH_TOKEN",
+        "CODEX_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+      ];
+      for (const key of keys) process.env[key] = `synthetic-${key}`;
       // Let Git reject the fetch before connecting, including after a rewrite.
       process.env["GIT_ALLOW_PROTOCOL"] = "";
-      process.env["GIT_TRACE2_ENV_VARS"] = "GH_TOKEN,CODEX_API_KEY";
+      process.env["GIT_TRACE2_ENV_VARS"] = keys.join(",");
       const param = `credential.https://${host}.helper`;
       process.env["GIT_TRACE2_CONFIG_PARAMS"] = param;
       process.env["GIT_CONFIG_COUNT"] = "1";
       process.env["GIT_CONFIG_VALUE_0"] = `git@${host}:`;
-      for (const destination of [host, "mirror.example.test"]) {
+      for (const [destination, allowed] of [
+        [codeCommit, aws],
+        [
+          "vpce-example.git-codecommit-fips.us-east-1.vpce.amazonaws.com:443",
+          aws,
+        ],
+        [host, ["GH_TOKEN"]],
+        [`${codeCommit}.example.test`, []],
+        [`${codeCommit}:8443`, []],
+      ] as const) {
         const paths = await fixture();
         const trace = join(paths.root, "git-events.jsonl");
         process.env["GIT_TRACE2_EVENT"] = trace;
@@ -1107,12 +1129,15 @@ describe("multiscan", () => {
         const settings = events.filter(
           ({ sid, event }) => sid === fetch.sid && event === "def_param",
         );
-        expect(
-          settings.some(({ value }) => value === process.env["CODEX_API_KEY"]),
-        ).toBe(false);
-        expect(
-          settings.some(({ value }) => value === process.env["GH_TOKEN"]),
-        ).toBe(destination === host);
+        for (const key of keys) {
+          const received = events.filter(
+            ({ event, value }) =>
+              event === "def_param" && value === process.env[key],
+          );
+          expect(received.map(({ sid }) => sid)).toEqual(
+            allowed.some((name) => name === key) ? [fetch.sid] : [],
+          );
+        }
         expect(
           settings
             .filter(({ param: key }) => key === param)

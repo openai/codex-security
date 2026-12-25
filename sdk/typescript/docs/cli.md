@@ -2359,6 +2359,13 @@ from the selected GitHub host receive GitHub token environment variables.
 For CSV input this host defaults to `github.com`. Set `GH_HOST` for GitHub
 Enterprise or `CODEX_SECURITY_GIT_HOST` for a containerized scan.
 
+For an AWS CLI CodeCommit credential helper, bulk checkout passes AWS session
+credentials and credential file or container references only to HTTPS fetches
+on port 443 at regional CodeCommit hosts under `amazonaws.com`,
+`amazonaws.com.cn`, or `amazonaws.eu`. This includes FIPS and VPC endpoints.
+Git URL rewrites determine which host receives credentials. Custom hostnames
+and SSH fetches do not receive these AWS environment variables.
+
 Bulk checkout, scan, and recovery processes select host tools outside every local
 source and campaign checkout. If Git resolves a CSV entry `project` to
 `project.git`, the campaign excludes tools in `project.git`. For linked
