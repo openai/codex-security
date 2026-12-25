@@ -8,10 +8,13 @@ import { asRecord, isRecord } from "./record.js";
 function registryTarball(url: unknown, pin: PackagePin | undefined) {
   if (url === undefined) return true;
   if (typeof url !== "string") return false;
-  if (/^https?:\/\/[^/?#]+\/[^?#]+\/-\//u.test(url)) return true;
-  if (!pin) return false;
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
-  return path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`;
+  if (!path) return false;
+  // Standard registry paths have a /-/ after the package name.
+  if (path.includes("/-/", 1)) return true;
+  return (
+    !!pin && path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`
+  );
 }
 
 export function npmPackages(text: string) {
@@ -107,21 +110,21 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let skipped = 0;
   for (const [id, entry] of entries) {
     const pairs = groups?.get(id);
-    let pin: PackagePin | undefined;
     // pnpm 5 used /name/version; newer releases use name@version.
     const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(id);
-    if (match)
-      [pin] = packageRelease("npm", { name: match[1], version: match[2] });
-    if (!pairs || pairs.length === 1) {
-      if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
-      if (!registryResolution(asRecord(entry["resolution"]), pin)) continue;
-    } else {
+    const pin = match
+      ? packageRelease("npm", { name: match[1], version: match[2] })[0]
+      : undefined;
+    if (pairs && pairs.length > 1) {
       repeated++;
       const records = pairs.map((p) => p.value?.toJS(document, noAliases));
       if (!sameRegistrySource(records, pin)) {
         skipped++;
         continue;
       }
+    } else {
+      if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
+      if (!registryResolution(asRecord(entry["resolution"]), pin)) continue;
     }
     if (pin) pins.push(pin);
   }
