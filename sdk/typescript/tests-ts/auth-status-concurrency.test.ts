@@ -4,12 +4,11 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import * as timers from "node:timers/promises";
 import { expect, mock, spyOn, test } from "bun:test";
-import type { JsonObject } from "../src/index.js";
 import * as auth from "../src/auth.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import * as runtime from "../src/runtime.js";
 import * as targets from "../src/targets.js";
-import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies, fakeResult, savedScan } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { TestClient } from "./support/api-client.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -132,7 +131,7 @@ for (const surface of ["CLI", "SDK"] as const) {
 }
 
 test.each(["account", "logout", "loginChatGPT"] as const)(
-  "SDK close cancels %s waiting for the credential-home lock",
+  "SDK close cancels a waiting %s without releasing the credential-home lock",
   async (operation) => {
     await using root = await scopedTemporaryDirectory("auth-cancel-");
     const environment = credentialEnvironment(root.path);
@@ -143,18 +142,33 @@ test.each(["account", "logout", "loginChatGPT"] as const)(
       resolveCodexCommand: invoke,
     });
     const release = await runtime.acquireCodexSecurityCredentialHomeLock(home);
+    const guard = join(home, ".codex-security-scan.sqlite3");
+    const before = await fs.stat(guard, { bigint: true });
     const pending = client[operation]();
+    let next;
     try {
       const signal = await expectLockWait(pending);
+      next = runtime.acquireCodexSecurityCredentialHomeLock(
+        home,
+        AbortSignal.timeout(10_000),
+      );
       const closing = client.close();
       expect(signal?.aborted).toBe(true);
       await closing;
       await expect(pending).rejects.toHaveProperty("name", "AbortError");
       if (operation !== "loginChatGPT") expect(invoke).not.toHaveBeenCalled();
+
+      await expectLockWait(next);
     } finally {
       await release();
       await Promise.allSettled([pending]);
+      if (next) {
+        const releaseNext = await next;
+        await releaseNext();
+      }
     }
+    expect(existsSync(join(home, ".codex-security-scan.lock"))).toBe(false);
+    expect((await fs.stat(guard, { bigint: true })).ino).toBe(before.ino);
   },
 );
 
@@ -206,13 +220,7 @@ test(verificationAbort, async () => {
   const deps = dependencies({
     result,
     environment,
-    onWorkbench: () => ({
-      scan: {
-        scanId: "scan",
-        targetPath: directory,
-        findings: result.findings.findings as unknown as JsonObject[],
-      },
-    }),
+    onWorkbench: () => savedScan(result, "scan", directory),
     onCodex: (args, output) =>
       runCodexSkillCommand(
         args,

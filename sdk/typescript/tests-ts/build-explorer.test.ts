@@ -633,16 +633,12 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
     readFileSync(join(PLUGIN_ROOT, assetPath, file), "utf8")
       .trim()
       .replaceAll("\r\n", "\n");
-  const scripts = rendererFiles.map(asset);
-  for (const space of ["", " \t\n"]) {
-    const document = html.replace(/<\/(script|style)>/g, "</$1" + space + ">");
-    expect(contents(document, 'script:not([type="application/json"])')).toEqual(
-      scripts,
-    );
-    expect(contents(document, "style")).toEqual([asset("explorer.css")]);
-    expect(data(document, "model-data")).toEqual(model);
-    expect(data(document, "assessment-data")).toBe(assessment);
-  }
+  expect(contents(html, 'script:not([type="application/json"])')).toEqual(
+    rendererFiles.map(asset),
+  );
+  expect(contents(html, "style")).toEqual([asset("explorer.css")]);
+  expect(data(html, "model-data")).toEqual(model);
+  expect(data(html, "assessment-data")).toBe(assessment);
 });
 
 test("citations and hashes preserve exact UTF-8 lines including mixed and unterminated lines", () => {

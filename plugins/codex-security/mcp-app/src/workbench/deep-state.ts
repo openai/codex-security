@@ -153,6 +153,9 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
 export type DeepState = ReturnType<typeof runState>["state"];
 
 export type DeepScanCommand = keyof typeof requests;
+export type DeepScanInputs = {
+  [K in DeepScanCommand]: z.input<(typeof requests)[K]>;
+};
 
 export function isDeepScanCommand(command: string): command is DeepScanCommand {
   return Object.hasOwn(requests, command);

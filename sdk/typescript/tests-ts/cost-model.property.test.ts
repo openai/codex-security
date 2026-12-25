@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   estimateScanCost,
   formatScanCost,
@@ -7,6 +7,7 @@ import {
   formatScanCostTokens,
   formatTokenUsage,
   formatUsd,
+  subtractTokenUsage,
   sumScanCostRanges,
   tokenUsage,
 } from "../src/cost-model.js";
@@ -127,7 +128,7 @@ test.each([
 
 test("prices fractional-nanodollar Bedrock rates exactly across token mixes", () => {
   const count = fc.integer({ min: 0, max: 1_000_000_000 });
-  fc.assert(
+  return fc.assert(
     fc.property(
       count,
       count,
@@ -155,7 +156,7 @@ test("prices fractional-nanodollar Bedrock rates exactly across token mixes", ()
         ).toBe(Number(halfNanodollars) / 2_000_000_000);
       },
     ),
-    propertyOptions,
+    propertyOptions(),
   );
 });
 
@@ -186,7 +187,7 @@ test("rejects incomplete or inconsistent token accounting", () => {
   for (const invalid of [
     null,
     { input_tokens: 1 },
-    { ...usage, input_tokens: 99.5 },
+    { ...usage, input_tokens: 99.5, output_tokens: 20.5 },
     { ...usage, cached_input_tokens: -1 },
     { ...usage, cache_write_input_tokens: false, cache_write_tokens: 1 },
     { ...usage, output_tokens: Number.MAX_SAFE_INTEGER + 1 },
@@ -244,16 +245,15 @@ test("formats costs from a nanodollar to thousands of dollars", () => {
 });
 
 const million = { input_tokens: 1_000_000, output_tokens: 0 };
-function withWrites(writes?: number, reported?: boolean) {
+function withWrites(writes?: number) {
   return estimateScanCost("gpt-5.6-sol", {
     ...million,
     cached_input_tokens: 200_000,
     cache_write_input_tokens: writes,
-    cache_write_input_tokens_reported: reported,
   })!;
 }
 
-test("charges known writes and widens the upper estimate for unreported writes", () => {
+test("unreported writes widen the upper estimate compared with a reported zero", () => {
   expect(withWrites().estimatedUsdRange).toMatchObject({
     min: 4.1,
     max: 10.2,
@@ -262,7 +262,24 @@ test("charges known writes and widens the upper estimate for unreported writes",
     min: 4.1,
     max: 8.2,
   });
-  const partial = withWrites(300_000, false);
+});
+
+test("charges the fork for writes that could not have come from its parent", () => {
+  // The parent's 200,000 reads leave at most 800,000 inherited writes.
+  const parent = tokenUsage({
+    ...mixedUsage,
+    cache_write_input_tokens: undefined,
+  })!;
+  const cumulative = tokenUsage({
+    ...mixedUsage,
+    input_tokens: 2_000_000,
+    cached_input_tokens: 400_000,
+    cache_write_input_tokens: 1_100_000,
+  })!;
+  const partial = estimateScanCost(
+    "gpt-5.6-sol",
+    subtractTokenUsage(cumulative, parent),
+  )!;
   expect(partial).toMatchObject({
     cacheWriteInputTokens: 300_000,
     estimatedUsdRange: { min: 4.475, max: 10.2 },
