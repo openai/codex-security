@@ -208,25 +208,40 @@ test("a fresh history can register a checkout without rebinding unverified legac
     setDevice.run(1, legacy.scanId);
     setDevice.run(2, second.scanId);
     setDevice.run(3, third.scanId);
-    db.exec(`
+    db.prepare(
+      `
       INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-        SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans ORDER BY id LIMIT 1;
+        SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans WHERE id=?;
+    `,
+    ).run(legacy.scanId);
+    db.prepare(
+      `
       INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
-        SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans ORDER BY id LIMIT 1;
+        SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans WHERE id=?;
+    `,
+    ).run(legacy.scanId);
+    db.exec(`
       INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
         VALUES('occ','source.ts',1,1,0);
       INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
-        SELECT 'occ','closed','false_positive','reviewed',created_at FROM finding_occurrences;`);
+        SELECT 'occ','closed','false_positive','reviewed',created_at FROM finding_occurrences WHERE id='occ';`);
   } finally {
     db.close();
   }
-  await assert.rejects(start(repository, "refused"), /refusing to reuse/);
   const saved = readFileSync(path);
+  for (const key of ["refused", "refused-again"]) {
+    await assert.rejects(start(repository, key), /refusing to reuse/);
+    assert.deepEqual(readFileSync(path), saved);
+  }
   const fresh = join(dirname(path), "fresh", "workbench.sqlite3");
   const scan = await start(repository, "fresh", fresh);
-  const { scans } = await listScans(fresh, {});
-  assert.equal(scans.length, 1);
-  assert.equal(scans[0].scanId, scan.scanId);
+  for (const filters of [{}, { repository }]) {
+    const { scans } = await listScans(fresh, filters);
+    assert.deepEqual(
+      scans.map(({ scanId }: { scanId: string }) => scanId),
+      [scan.scanId],
+    );
+  }
   assert.deepEqual((await scanFeedback(fresh, scan.scanId)).falsePositives, []);
   await assert.rejects(
     compareScans(fresh, {

@@ -64,16 +64,14 @@ describe("CLI", () => {
       throw new Error("Synthetic workbench history is unavailable");
     });
 
-    const { stdout } = await expectCliExit(
-      0,
-      ["export", directory, "--export-format=json", "--output=-"],
-      deps,
-    );
-    expect(Buffer.from(stdout)).toEqual(
-      await readFile(join(directory, "findings.json")),
-    );
+    const findings = await readFile(join(directory, "findings.json"));
+    const args = ["export", directory, "--export-format=json", "--output=-"];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { stdout } = await expectCliExit(0, args, deps);
+      expect(Buffer.from(stdout)).toEqual(findings);
+      expect(await snapshot()).toEqual(before);
+    }
     expect(deps.runWorkbench).not.toHaveBeenCalled();
-    expect(await snapshot()).toEqual(before);
   });
 
   test.each([
