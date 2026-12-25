@@ -92,10 +92,10 @@ export const ScanExecutionEventSchema = z.discriminatedUnion("type", [
 export interface HostedExecutionOptions<Request, Event, Receipt> {
   executor: {
     /** Submit once. On abort, settle with the host's recorded outcome and usage. */
-    run(
+    run: (
       request: Request,
       options: { signal: AbortSignal; onEvent?: (event: Event) => void },
-    ): Promise<Receipt>;
+    ) => Promise<Receipt>;
   };
   signal?: AbortSignal;
   onEvent?: (event: Event) => void;

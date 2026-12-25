@@ -287,7 +287,7 @@ function assignedRow(
   const row = database
     .prepare(
       `
-      SELECT json_object(${occurrenceColumns}) AS occurrence, a.pending_action AS action,
+      SELECT json_object(${occurrenceColumns}) AS occurrence, a.pending_action AS action, s.seal_manifest_digest,
         json_object('scanId',s.id,'targetPath',s.target_path,'targetRevision',s.target_revision,
                     'scanDir',s.scan_dir) AS scan
       FROM finding_remediation_attempts a
@@ -353,5 +353,10 @@ function renderAssigned(
     targetPath: string;
     targetRevision: string;
   };
-  return { scan: { ...scan, findings } };
+  return {
+    ...(writtenVersion === undefined
+      ? { sealManifestDigest: row.seal_manifest_digest }
+      : {}),
+    scan: { ...scan, findings },
+  };
 }

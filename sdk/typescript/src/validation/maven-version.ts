@@ -2,6 +2,8 @@ import { comparePythonVersions } from "./python-version.js";
 
 // Dotted numeric core with at most one qualifier, such as Final, jre8 or M1.
 const release = /^([0-9]+(?:\.[0-9]+)*)(?:[.-]?([A-Za-z]+)([0-9]+)?)?$/u;
+// Maven gives 1.0-rc-1 and 1.0-rc1 the same order.
+const hyphenatedSerial = /(-(?:alpha|beta|milestone|rc|cr|sp))-(?=[0-9]+$)/iu;
 const qualifiers = ["alpha", "beta", "milestone", "rc", "snapshot", "", "sp"];
 const aliases = new Map([
   ["a", "alpha"],
@@ -14,7 +16,7 @@ const aliases = new Map([
 ]);
 
 function parse(version: string) {
-  const parts = release.exec(version);
+  const parts = release.exec(version.replace(hyphenatedSerial, "$1"));
   if (!parts) return;
   // Maven 3 switches integer types at ten digits. An all-zero component
   // can then sort above 1 even though its canonical value is 0.

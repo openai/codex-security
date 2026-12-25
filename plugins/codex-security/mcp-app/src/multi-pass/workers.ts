@@ -84,8 +84,8 @@ export function createBackend(
       context: { ...input, ...context },
       inline: !!dispatch,
       outputSchema,
-      instructions,
-      onCommandOutput,
+      ...(instructions !== undefined && { instructions }),
+      ...(onCommandOutput && { onCommandOutput }),
     });
   }
   return {

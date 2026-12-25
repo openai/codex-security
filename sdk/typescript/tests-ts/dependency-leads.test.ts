@@ -519,21 +519,15 @@ test("warns once for affected missing releases and fails before model work in st
       names.map((name) => ["node_modules/" + name, { version: "1.0.0" }]),
     ),
   });
+  const onSources = mock<DependencyResolution["onSources"]>();
+  const run = mock<DependencyResolution["run"]>();
   const options: DependencyResolution = {
     scanDir: tmp.path,
     repository: tmp.path,
     scope: "repository",
     excludePaths: [],
     signal: new AbortController().signal,
-    onSources(counts) {
-      expect(counts).toEqual({
-        installed: 0,
-        locked: 5,
-        external: 0,
-        matched: 4,
-        resolved: 0,
-      });
-    },
+    onSources,
     async request() {
       return osvArchive({
         id: "GHSA-test",
@@ -543,18 +537,21 @@ test("warns once for affected missing releases and fails before model work in st
         })),
       });
     },
-    async run() {
-      throw new Error("Unexpected model request");
-    },
+    run,
   };
   await expect(resolveDependencies(options)).rejects.toThrow(
     "--on-lead-resolution-failure=warn",
   );
+  expect(onSources).not.toHaveBeenCalled();
   const warnings: string[] = [];
   const alerts = await resolveDependencies({
     ...options,
     warn: (message) => warnings.push(message),
   });
+  expect(run).not.toHaveBeenCalled();
+  expect(onSources.mock.calls).toEqual([
+    [{ installed: 0, locked: 5, external: 0, matched: 4, resolved: 0 }],
+  ]);
   expect(alerts).toEqual([]);
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("4 matched dependency versions");
@@ -586,6 +583,7 @@ source = { registry = "https://pypi.org/simple" }
   await writeFile(join(extra, "METADATA"), "Name: unrelated\nVersion: 1.0\n");
   const prefix = "__dependency_sources__/1/";
   const warnings: string[] = [];
+  const onSources = mock<DependencyResolution["onSources"]>();
   const options: DependencyResolution = {
     repository,
     scanDir,
@@ -594,15 +592,7 @@ source = { registry = "https://pypi.org/simple" }
     dependencySources: [site],
     signal: new AbortController().signal,
     warn: (message) => warnings.push(message),
-    onSources(counts) {
-      expect(counts).toEqual({
-        installed: 0,
-        locked: 2,
-        matched: 2,
-        external: 1,
-        resolved: 1,
-      });
-    },
+    onSources,
     async request() {
       return osvArchive({
         id: "GHSA-test",
@@ -631,7 +621,16 @@ source = { registry = "https://pypi.org/simple" }
       });
     },
   };
+  const run = mock(options.run);
+  await expect(
+    resolveDependencies({ ...options, warn: undefined, run }),
+  ).rejects.toThrow("test-dep@2.0");
+  expect(run).not.toHaveBeenCalled();
+  expect(onSources).not.toHaveBeenCalled();
   const result = await resolveDependencies(options);
+  expect(onSources.mock.calls).toEqual([
+    [{ installed: 0, locked: 2, external: 1, matched: 2, resolved: 1 }],
+  ]);
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("test-dep@2.0");
   expect(result[0]?.copies[0]?.source).toBe(prefix + "decoder.py");
@@ -639,9 +638,6 @@ source = { registry = "https://pypi.org/simple" }
     { affected: [{ matches: [{ lockfiles: ["uv.lock"] }] }] },
   ]);
   expect(JSON.stringify(result)).not.toContain(site);
-  await expect(
-    resolveDependencies({ ...options, warn: undefined }),
-  ).rejects.toThrow("test-dep@2.0");
   expect(await readSource(options, prefix + "escape.py")).toBeUndefined();
   expect(await readSource(options, prefix + "../repo/uv.lock")).toBeUndefined();
   expect(

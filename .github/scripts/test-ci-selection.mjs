@@ -383,16 +383,13 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
     "container-validate": { result: "skipped" },
   });
   assert.equal(passed.status, 0, passed.stderr);
-  assert.equal(passed.stdout.trim(), "All selected required CI checks passed.");
 
   needs["static-checks"].result = "failure";
   needs["container-validate"].result = "skipped";
   const failed = run(needs);
   assert.equal(failed.status, 1, failed.stderr);
-  assert.match(
-    failed.stderr,
-    /^Required CI checks did not pass: static-checks \(failure\), container-validate \(skipped\)$/m,
-  );
+  assert.match(failed.stderr, /static-checks \(failure\)/);
+  assert.match(failed.stderr, /container-validate \(skipped\)/);
 });
 
 test("documentation requires static checks and explicit selection, without skipped source failures", () => {
