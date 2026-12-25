@@ -48,11 +48,13 @@ The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scri
 
 After changing a contract, run `node plugins/codex-security/mcp-app/scripts/generate-artifact-schemas.mjs`. MCP `typecheck` verifies that generated resources are current. SDK models are generated from the canonical JSON exports.
 
-`pnpm --dir sdk/typescript run generate:models` also copies workbench argument
-encoding and executable path handling from the plugin source into the SDK. Edit the
-plugin helper, then regenerate its SDK copy. The plugin normalizes historical
-findings in `mcp-app/src/finding-normalization.ts`.
-`pnpm --dir sdk/typescript run types` checks freshness.
+`pnpm --dir sdk/typescript run generate:models` updates the plugin's
+`mcp-app/src/models.ts` and stages the shared sources for the SDK.
+Edit shared helpers in the plugin. SDK prepare, build and test copy them
+via `sdk/typescript/scripts/sync-patchflow.mjs`. The GitHub Action reads the
+plugin's model types directly. The plugin normalizes historical findings in
+`mcp-app/src/finding-normalization.ts`. Run `pnpm --dir sdk/typescript run types`
+to check the generated models and helper contracts.
 
 The SDK build reads Deep Scan setting names from
 `plugins/codex-security/mcp-app/src/deep-scan-settings.ts`. If you build the

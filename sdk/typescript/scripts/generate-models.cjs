@@ -105,27 +105,12 @@ async function generate() {
 }
 
 generate().then((models) => {
-  const pluginSource = "../../plugins/codex-security/mcp-app/src";
-  // The standalone plugin typecheck reaches these before SDK prepare.
-  const shared = ["contract-values", "artifact-format", "windows-path"].map(
-    (name) => [
-      `src/${name}.ts`,
-      `/* Generated from plugin ${name}.ts. Run \`pnpm generate:models\`. */\n` +
-        readFileSync(join(packageRoot, pluginSource, `${name}.ts`), "utf8"),
-    ],
-  );
-  const outputs = [
-    [`${pluginSource}/models.ts`, models],
-    ["src/models.ts", models],
-    ...shared,
-  ];
-  for (const [name, content] of outputs) {
-    const output = join(packageRoot, name);
-    if (process.argv.includes("--check")) {
-      if (readFileSync(output, "utf8").replaceAll("\r\n", "\n") !== content) {
-        console.error(`${name} is out of date. Run \`pnpm generate:models\`.`);
-        process.exitCode = 1;
-      }
-    } else writeFileSync(output, content);
-  }
+  const path = "../../plugins/codex-security/mcp-app/src/models.ts";
+  const output = join(packageRoot, path);
+  if (process.argv.includes("--check")) {
+    if (readFileSync(output, "utf8").replaceAll("\r\n", "\n") !== models) {
+      console.error(`${path} is out of date. Run \`pnpm generate:models\`.`);
+      process.exitCode = 1;
+    }
+  } else writeFileSync(output, models);
 });
