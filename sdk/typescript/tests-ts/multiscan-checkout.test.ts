@@ -192,6 +192,9 @@ describe("multiscan", () => {
 
   test("requires a bare host when selecting GitHub credentials", () => {
     expect(buildGitHubCredentialArgs(undefined)).toEqual([]);
+    expect(buildGitHubCredentialArgs("GitHub.com:443")).toEqual(
+      buildGitHubCredentialArgs("github.com"),
+    );
     for (const host of [
       "github.com/another-owner",
       "user@github.com",

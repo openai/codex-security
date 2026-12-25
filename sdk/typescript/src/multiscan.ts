@@ -2240,12 +2240,12 @@ async function checkoutRevision(
   const host =
     githubHost ||
     process.env["CODEX_SECURITY_GIT_HOST"] ||
-    process.env["GH_HOST"] ||
+    process.env["GH_HOST"]?.trim() ||
     "github.com";
   const authority = /^https:\/\/([^/?#]+)/u.exec(source)?.[1];
   const github =
-    authority?.replace(/:443$/u, "").toLowerCase() ===
-    host.replace(/:443$/u, "").toLowerCase();
+    authority !== undefined &&
+    httpsAuthority(authority) === httpsAuthority(host);
   // Fetch the original name so Git applies the rewrite exactly once.
   await git(
     [
@@ -2267,6 +2267,10 @@ async function checkoutRevision(
   }
 }
 
+function httpsAuthority(host: string): string {
+  return host.toLowerCase().replace(/:443$/u, "");
+}
+
 export function buildGitHubCredentialArgs(host: string | undefined): string[] {
   if (host === undefined) return [];
   let url: URL;
@@ -2276,7 +2280,7 @@ export function buildGitHubCredentialArgs(host: string | undefined): string[] {
     throw new Error("GitHub credential host is invalid.");
   }
   if (
-    url.host !== host.toLowerCase() ||
+    url.host !== httpsAuthority(host) ||
     url.pathname !== "/" ||
     url.username ||
     url.password ||
