@@ -677,8 +677,14 @@ function inRange(
       beforeAnyLimit ||= order < 0;
       continue;
     }
-    // last_affected ends coverage just *after* the boundary release.
-    if (order < 0 || (order === 0 && name === "last_affected")) continue;
+    // last_affected ends coverage just *after* the boundary release. A local
+    // PyPI build such as 2.1.0+cpu is still that release.
+    const boundaryRelease =
+      order === 0 ||
+      (ecosystem === "PyPI" &&
+        range.type === "ECOSYSTEM" &&
+        pythonVersionMatches(version, boundary) === true);
+    if (order < 0 || (boundaryRelease && name === "last_affected")) continue;
     if (name === "introduced") start = later(start, boundary);
     else end = later(end, boundary);
   }
