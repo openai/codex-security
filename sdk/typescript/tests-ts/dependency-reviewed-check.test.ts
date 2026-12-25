@@ -1392,12 +1392,12 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
-    // Neither a peer nor the name of a linked directory proves version 1.0.0.
+    // Peers, workspace paths and linked directories cannot prove a version.
     "pnpm-lock.yaml": `packages:
   fixture-parser@4.0.0:
   helper@1.0.0(fixture-parser@1.0.0):
 importers:
-  app:
+  examples/fixture-parser/1.0.0:
     dependencies:
       fixture-parser:
         version: link:../fixture-parser/1.0.0
@@ -1415,6 +1415,8 @@ importers:
       "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
     "v6/pnpm-lock.yaml":
       'packages:\n  /fixture-parser@4.0.1:\n  "/@other/fixture-parser@1.0.0":\n',
+    "fragment/pnpm-lock.yaml":
+      "  example.org/fixture-parser/4.1.2:\n    resolution: {integrity: synthetic}\n",
     "mirror/pnpm-lock.yaml":
       "dependencies:\n  fixture-parser: example.org/fixture-parser/4.1.0_helper@1.0.0\npackages:\n  example.org/fixture-parser@4.1.1(helper@1.0.0):\n",
     "yarn.lock":
@@ -1455,6 +1457,7 @@ importers:
     ["pnpm-lock.yaml", 8, "npm", "4.0.0"],
     ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
     ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
+    ["fragment/pnpm-lock.yaml", 2, "npm", "4.1.2"],
     ["mirror/pnpm-lock.yaml", 2, "npm", "4.1.0"],
     ["mirror/pnpm-lock.yaml", 4, "npm", "4.1.1"],
     ["yarn.lock", 4, "npm", "4.0.2"],
@@ -1476,6 +1479,20 @@ importers:
       "version",
     );
   }
+  // Even when the citation omits "importers:", a path alone is ambiguous.
+  await expect(
+    verify(deployed, {
+      evidence: [
+        positive.evidence[0]!,
+        {
+          ...positive.evidence[1]!,
+          path: "pnpm-lock.yaml",
+          startLine: 5,
+          endLine: 5,
+        },
+      ],
+    }),
+  ).rejects.toThrow("version");
   await verify(deployed, {
     caller: `${deployed} accepts unauthenticated calls.`,
   });

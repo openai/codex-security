@@ -36,7 +36,7 @@ import {
 export type { Claim, VerifiedUse, VerifiedDisposition };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
-import { isMap, isScalar, parseDocument, visit } from "yaml";
+import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { dependencyRecordHash } from "../../record-hash.js";
 import {
@@ -257,14 +257,39 @@ function identifier(value: string, pythonDistribution = false) {
 function pnpmVersions(name: string, excerpt: string) {
   const versions: string[] = [];
   visit(parseDocument(excerpt), {
-    Pair(_, { key, value }) {
-      if (!isScalar(key)) return;
+    Pair(_, { key, value }, path) {
+      if (!isScalar(key) || typeof key.value !== "string") return;
+      const parent = path.at(-2);
+      const section =
+        isPair(parent) && isScalar(parent.key) ? parent.key.value : undefined;
+      const fragment = path.length === 2;
       const importer = key.value === name;
-      let id = key.value;
+      let id: unknown = key.value;
       if (importer) {
+        if (
+          !fragment &&
+          section !== "dependencies" &&
+          section !== "devDependencies" &&
+          section !== "optionalDependencies"
+        )
+          return;
         if (isMap(value)) id = value.get("version");
         else if (isScalar(value)) id = value.value;
-      }
+        else return;
+      } else if (fragment) {
+        // Without the section header, a registry-prefixed ID can also be
+        // a workspace path. Require the package's resolution in that case.
+        if (
+          !key.value.startsWith("/") &&
+          !key.value.startsWith(name + "@") &&
+          !(isMap(value) && isMap(value.get("resolution")))
+        )
+          return;
+      } else if (
+        path.length !== 4 ||
+        (section !== "packages" && section !== "snapshots")
+      )
+        return;
       if (typeof id !== "string") return;
       const match = pnpmPackageId.exec(id);
       if (match?.[1] === name) versions.push(match[2]!);
