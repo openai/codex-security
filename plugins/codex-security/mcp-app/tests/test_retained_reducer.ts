@@ -8,6 +8,7 @@ import { fixture } from "./scan-draft-recovery-fixture.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
+  type FixtureFinding,
   recoveryPair,
   savedWorker,
 } from "./scan-identity-recovery-fixture.ts";
@@ -247,6 +248,38 @@ for (const archived of [false, true]) {
   });
 }
 
+async function recoverReports(
+  root: string,
+  scanId: string | undefined,
+  results: Record<string, FixtureFinding[]>,
+): Promise<FixtureFinding[][]> {
+  const workers = [];
+  for (const [id, findings] of Object.entries(results)) {
+    const dir = join(root, "artifacts/deep_discovery", id, "output");
+    await writePrivateFile(
+      join(dir, "result.json"),
+      JSON.stringify({
+        scanId,
+        complete: true,
+        findings,
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      }),
+    );
+    workers.push({
+      ...savedWorker(dir, id, "succeeded"),
+      kind: id === "dedup" ? "dedup" : "discovery",
+    });
+  }
+  const merge = mergeFor(root, scanId, workers);
+  const live = await merge();
+  const { scan } = live[0];
+  const replay = await merge({
+    frozenSourceDigests: scan.preservedSources,
+    checkpointHeads: scan.preservedCheckpointHeads,
+  });
+  return [live[1].findings, replay[1].findings];
+}
+
 for (const partial of [false, true]) {
   test(`stopping keeps distinct reports at one location (partial parent: ${partial})`, async (t) => {
     const { root, context, writeFindings } = await fixture(t, "deep");
@@ -269,38 +302,41 @@ for (const partial of [false, true]) {
       };
     });
     if (partial) await writeFindings([reduced[0]], { complete: false });
-    const workers = [];
-    for (const [id, findings] of [
-      ["one", reports.slice(0, 3)],
-      ["two", reports.slice(3)],
-      ["dedup", reduced],
-    ] as const) {
-      const dir = join(root, "artifacts/deep_discovery", id, "output");
-      await writePrivateFile(
-        join(dir, "result.json"),
-        JSON.stringify({
-          scanId: context.scanId,
-          complete: true,
-          findings,
-          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-        }),
-      );
-      workers.push({
-        ...savedWorker(dir, id, "succeeded"),
-        kind: id === "dedup" ? "dedup" : "discovery",
-      });
-    }
-    const merge = mergeFor(root, context.scanId, workers);
-    const live = await merge();
-    const { scan } = live[0];
-    const replay = await merge({
-      frozenSourceDigests: scan.preservedSources,
-      checkpointHeads: scan.preservedCheckpointHeads,
+    const versions = await recoverReports(root, context.scanId, {
+      one: reports.slice(0, 3),
+      two: reports.slice(3),
+      dedup: reduced,
     });
-    for (const [, { findings }] of [live, replay])
+    for (const findings of versions)
       assert.deepEqual(
-        findings.map((row: { identity: unknown }) => row.identity),
+        findings.map((row) => row.identity),
         reports.map((row) => row.identity),
+      );
+  });
+}
+
+for (const id of ["worker", "dedup"] as const) {
+  const field = id === "worker" ? "identity" : "rootCause";
+  test(`a partial parent cannot absorb a ${id} report with a different ${field}`, async (t) => {
+    const { root, context, writeFindings } = await fixture(t, "deep");
+    const make = (value: string) =>
+      finding(
+        "Same location",
+        id === "worker"
+          ? { identity: { anchor: value } }
+          : { rootCause: { summary: value } },
+      );
+    const first = make("first");
+    const next = make("next");
+    if (id === "worker") first.provenance.workerId = id;
+    await writeFindings([first], { complete: false });
+    const versions = await recoverReports(root, context.scanId, {
+      [id]: [next],
+    });
+    for (const findings of versions)
+      assert.deepEqual(
+        findings.map((row) => row[field]),
+        [first[field], next[field]],
       );
   });
 }
