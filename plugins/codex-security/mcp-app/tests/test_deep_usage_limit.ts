@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { begin, launchDeepScan, quota } from "./deep-usage-limit-fixture.ts";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
@@ -95,10 +95,15 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   const f = await createWorkbenchFixture(t);
   const { pause, start, owner, db } = await launch(f);
   const { scanId } = owner;
+  const { dispatchWorkbench } = await importPluginSource(
+    "src/workbench/commands.ts",
+  );
   const check = async (paused: boolean, deadline?: string) => {
-    const { scan } = await f.command("get-scan", { scanId });
-    const { scans } = await f.command("list-scans", {});
-    const poll = await f.command("get-scan", { scanId, progressOnly: true });
+    const { scan } = await dispatchWorkbench("get-scan", f.state, { scanId });
+    const { scans } = await dispatchWorkbench("list-scans", f.state, {});
+    const poll = await dispatchWorkbench("get-scan-progress", f.state, {
+      scanId,
+    });
     assert.deepEqual(poll.scan.progress, scan.progress);
     assert.ok(scan.quotaPausedAt);
     assert.ok(!scan.threadIds.includes(owner.threadId));
