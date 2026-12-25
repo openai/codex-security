@@ -8,6 +8,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -29,6 +30,7 @@ const {
   listRepositories,
   scanLocalRegularFile,
   listUnmatchedScanPairs,
+  compareScans,
   listScans,
   checkoutFailure,
   directoryContentDigest,
@@ -41,7 +43,7 @@ const {
       export { scanFeedback } from "./scan-feedback";
       export { listRepositories } from "./finding-index";
       export { scanLocalRegularFile } from "./finding-artifacts";
-      export { listUnmatchedScanPairs } from "./scan-comparison";
+      export { compareScans, listUnmatchedScanPairs } from "./scan-comparison";
       export { listScans } from "./scan-list";
       export { checkoutFailure } from "./scan-target";
       export { directoryContentDigest, worktreeContentDigest } from "./checkout-digest";`,
@@ -186,8 +188,10 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
 });
 
 test("a fresh history can register a checkout without rebinding unverified legacy scans", async (t) => {
-  const { repository, path, start } = checkout(t);
-  await start(repository, "legacy");
+  const { repository, path, start, git } = checkout(t);
+  const legacy = await start(repository, "legacy");
+  const second = await start(repository, "legacy-second");
+  const third = await start(repository, "legacy-third");
   const db = new DatabaseSync(path);
   try {
     db.exec(`
@@ -196,11 +200,23 @@ test("a fresh history can register a checkout without rebinding unverified legac
         repository_generation=NULL, target_volume_uuid=NULL;`);
     // On macOS a remount can change just the device, leaving the inode intact.
     // On Linux a device change alone does not invalidate the checkout.
-    db.exec(
-      process.platform === "linux"
-        ? "UPDATE scans SET target_inode=0"
-        : "UPDATE scans SET target_device=target_device+1",
+    if (process.platform === "linux")
+      db.exec("UPDATE scans SET target_inode=0");
+    const setDevice = db.prepare(
+      "UPDATE scans SET target_device=target_device+? WHERE id=?",
     );
+    setDevice.run(1, legacy.scanId);
+    setDevice.run(2, second.scanId);
+    setDevice.run(3, third.scanId);
+    db.exec(`
+      INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+        SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans ORDER BY id LIMIT 1;
+      INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
+        SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans ORDER BY id LIMIT 1;
+      INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
+        VALUES('occ','source.ts',1,1,0);
+      INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+        SELECT 'occ','closed','false_positive','reviewed',created_at FROM finding_occurrences;`);
   } finally {
     db.close();
   }
@@ -208,9 +224,25 @@ test("a fresh history can register a checkout without rebinding unverified legac
   const saved = readFileSync(path);
   const fresh = join(dirname(path), "fresh", "workbench.sqlite3");
   const scan = await start(repository, "fresh", fresh);
-  const { scans } = await listScans(fresh, { repository });
+  const { scans } = await listScans(fresh, {});
   assert.equal(scans.length, 1);
   assert.equal(scans[0].scanId, scan.scanId);
+  assert.deepEqual((await scanFeedback(fresh, scan.scanId)).falsePositives, []);
+  await assert.rejects(
+    compareScans(fresh, {
+      beforeScanId: legacy.scanId,
+      afterScanId: scan.scanId,
+    }),
+    /scan not found/,
+  );
+
+  const original = join(dirname(path), "original-checkout");
+  renameSync(repository, original);
+  execFileSync(git, ["clone", "--quiet", "--no-local", original, repository]);
+  await assert.rejects(
+    start(repository, "replacement", fresh),
+    /refusing to reuse/,
+  );
   assert.deepEqual(readFileSync(path), saved);
 });
 

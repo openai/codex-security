@@ -9,6 +9,7 @@ import fs, {
   lstat,
   mkdir,
   readFile,
+  readdir,
   realpath,
   rm,
   stat,
@@ -47,6 +48,34 @@ const temporaryDirectory = useTestDirectory(
 );
 
 describe("CLI", () => {
+  test("exports a legacy scan directory without workbench access or artifact changes", async () => {
+    const directory = await copyCompletedScan(await temporaryDirectory());
+    const snapshot = async () =>
+      Promise.all(
+        (await readdir(directory))
+          .sort()
+          .map(async (file) => [file, await readFile(join(directory, file))]),
+      );
+    const before = await snapshot();
+    const deps = dependencies();
+    deps.createSecurity = mustNotInitializeCodex;
+    deps.exportFindings = runArtifactExport;
+    deps.runWorkbench = mock(async () => {
+      throw new Error("Synthetic workbench history is unavailable");
+    });
+
+    const { stdout } = await expectCliExit(
+      0,
+      ["export", directory, "--export-format=json", "--output=-"],
+      deps,
+    );
+    expect(Buffer.from(stdout)).toEqual(
+      await readFile(join(directory, "findings.json")),
+    );
+    expect(deps.runWorkbench).not.toHaveBeenCalled();
+    expect(await snapshot()).toEqual(before);
+  });
+
   test.each([
     ["unlisted, absent report", 0],
     ["sealed report", 0],
