@@ -677,14 +677,16 @@ function inRange(
       beforeAnyLimit ||= order < 0;
       continue;
     }
-    // last_affected ends coverage just *after* the boundary release. A local
-    // PyPI build such as 2.1.0+cpu is still that release.
-    const boundaryRelease =
-      order === 0 ||
-      (ecosystem === "PyPI" &&
-        range.type === "ECOSYSTEM" &&
-        pythonVersionMatches(version, boundary) === true);
-    if (order < 0 || (boundaryRelease && name === "last_affected")) continue;
+    if (order < 0 || (order === 0 && name === "last_affected")) continue;
+    // A public PyPI last_affected release also covers its local builds.
+    if (
+      name === "last_affected" &&
+      ecosystem === "PyPI" &&
+      range.type === "ECOSYSTEM" &&
+      version.includes("+") &&
+      compare(version.split("+", 1)[0]!, boundary) === 0
+    )
+      continue;
     if (name === "introduced") start = later(start, boundary);
     else end = later(end, boundary);
   }
