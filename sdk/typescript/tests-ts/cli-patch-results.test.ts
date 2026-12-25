@@ -176,19 +176,21 @@ async function runSandboxPatch(
   fixture: Awaited<ReturnType<typeof repositoryFixture>>,
   flags: string[],
   settings: (index: number) => NodeJS.ProcessEnv,
+  { probeGit = false } = {},
 ) {
   const log = fixture.path("../requests.jsonl");
   const batch = flags.includes("--scan");
   const invocation = proxyInvocation();
+  const probes: string[] = [];
   let index = 0;
   const outcome = await fixture.patch(batch ? flags : ["issue", ...flags], {
     ...(batch ? patchBatch(fixture.directory) : {}),
-    onCodex: (args, output, environment) => {
+    onCodex: async (args, output, environment) => {
       const file = index ? "second.ts" : "app.ts";
       const reply = capture();
       if (batch)
         completePatch({ ...output!, stdout: reply.stream }, { files: [file] });
-      return runCodexSkillCommand(
+      const status = await runCodexSkillCommand(
         [proxy, ...args],
         output,
         { command: process.execPath },
@@ -202,8 +204,22 @@ async function runSandboxPatch(
         undefined,
         invocation,
       );
+      // Exercise Git's helper lookup after the edit, inside the host patch scope.
+      if (probeGit && status === 0)
+        probes.push(
+          await runRepositoryCommand(
+            "git",
+            ["patch-probe", file],
+            fixture.directory,
+          ),
+        );
+      return status;
     },
   });
+  if (probeGit)
+    expect(probes, outcome.stderr).toEqual(
+      batch ? ["fixed", "fixed"] : ["fixed"],
+    );
   const requests = await readJsonLines(log);
   return {
     ...outcome,
@@ -513,6 +529,9 @@ describe("patch outcomes", () => {
   );
 
   const unix = process.platform !== "win32";
+  const gitProbe =
+    '#!/bin/sh\nif command -v synthetic-helper >&2; then exit 1; fi\ncat "$1"\n';
+
   test.each(["direct", "saved"])(
     "keeps granted tools out of host Git and its helper PATH (%s)",
     async (mode) => {
@@ -528,12 +547,9 @@ describe("patch outcomes", () => {
         // The PATH directory is safe, but this helper becomes executable
         // when the worker creates the missing link target.
         await symlink(shim, join(helpers, "synthetic-helper"));
-        await f.write(".gitattributes", "*.ts filter=probe\n");
-        f.git(
-          "config",
-          "filter.probe.clean",
-          "if command -v synthetic-helper >/dev/null; then synthetic-helper; fi; cat",
-        );
+        await writeFile(join(helpers, "git-patch-probe"), gitProbe, {
+          mode: 0o755,
+        });
       }
       const path = [alias, helpers, process.env["PATH"]].join(delimiter);
       using _env = gitEnvironment({ PATH: path });
@@ -544,6 +560,7 @@ describe("patch outcomes", () => {
           ...grantedPatch(index === 0 ? [grant] : []),
           SYNTHETIC_GIT_SHIM: index === 0 ? shim : undefined,
         }),
+        { probeGit: unix },
       );
       expect(result.status, result.stderr).toBe(0);
       expect(result.result.files).toEqual(
@@ -581,20 +598,21 @@ describe("patch outcomes", () => {
         await mkdir(grant);
         await symlink("/proc/self/cwd/../grant/shim", link);
       }
-      await f.write(".gitattributes", "*.ts filter=probe\n");
-      f.git(
-        "config",
-        "filter.probe.clean",
-        "if command -v synthetic-helper >/dev/null; then synthetic-helper; exit 1; fi; cat",
-      );
-      f.git("config", "filter.probe.required", "true");
+      await writeFile(join(tools, "git-patch-probe"), gitProbe, {
+        mode: 0o755,
+      });
       using _env = gitEnvironment({
         PATH: [tools, process.env["PATH"]].join(delimiter),
       });
-      const result = await runSandboxPatch(f, [], () => ({
-        ...grantedPatch([grant]),
-        SYNTHETIC_GIT_SHIM: shim,
-      }));
+      const result = await runSandboxPatch(
+        f,
+        [],
+        () => ({
+          ...grantedPatch([grant]),
+          SYNTHETIC_GIT_SHIM: shim,
+        }),
+        { probeGit: true },
+      );
       expect(result.status, result.stderr).toBe(0);
       expect(result.result.files).toEqual(["app.ts"]);
       expect(await readFile(shim, "utf8")).toContain("exit 99");
@@ -667,39 +685,27 @@ describe("patch outcomes", () => {
           expect(rejected.request("turn/start")).toBeUndefined();
         }
         if (hardLink) await link(grant, join(tools, "git"));
-        // Keep the trusted neighbor. Confirm Git looked up helpers after
-        // the worker wrote the shim and then edited app.ts.
-        await writeFile(
-          join(tools, "trusted-filter"),
-          [
-            "#!/bin/sh",
-            "if grep -q fixed app.ts; then",
-            "  if command -v synthetic-helper >/dev/null; then synthetic-helper; exit 1; fi",
-            "  echo checked > ../filter-ran",
-            "fi",
-            "cat",
-          ].join("\n"),
-          { mode: 0o755 },
-        );
-        await f.write(".gitattributes", "*.ts filter=probe\n");
-        f.git("config", "filter.probe.clean", "trusted-filter");
-        f.git("config", "filter.probe.required", "true");
+        await writeFile(join(tools, "git-patch-probe"), gitProbe, {
+          mode: 0o755,
+        });
         using _env = gitEnvironment({ PATH: path.join(delimiter) });
-        const result = await runSandboxPatch(f, [], () => ({
-          ...grantedPatch([grant]),
-          SYNTHETIC_GIT_SHIM: shim,
-        }));
+        const result = await runSandboxPatch(
+          f,
+          [],
+          () => ({
+            ...grantedPatch([grant]),
+            SYNTHETIC_GIT_SHIM: shim,
+          }),
+          { probeGit: true },
+        );
         expect(result.status, result.stderr).toBe(0);
         expect(result.result.files).toEqual(["app.ts"]);
-        // An unavailable alias would make the filter pass without exercising it.
+        // The unsafe helper must be live on the original PATH.
         expect(
           await sameFile(helper, shim),
           `Requires a live ${alias} alias`,
         ).toBe(true);
         expect(await readFile(helper, "utf8")).toContain("exit 99");
-        expect(await readFile(f.path("../filter-ran"), "utf8")).toBe(
-          "checked\n",
-        );
         await expect(readFile(f.path("shim-ran"))).rejects.toMatchObject({
           code: "ENOENT",
         });
@@ -718,13 +724,11 @@ describe("patch outcomes", () => {
       const tools = f.path("../tools");
       await mkdir(grant);
       await mkdir(tools);
-      const helper = join(tools, route === "Git" ? "git" : "trusted-filter");
+      const helper = join(tools, route === "Git" ? "git" : "git-patch-probe");
       const git = Bun.which("git")!.replaceAll("'", "'\\''");
       await writeFile(
         child,
-        route === "Git"
-          ? `#!/bin/sh\nexec '${git}' "$@"\n`
-          : "#!/bin/sh\necho checked > ../filter-ran\ncat\n",
+        route === "Git" ? `#!/bin/sh\nexec '${git}' "$@"\n` : gitProbe,
         { mode: 0o755 },
       );
       if (route === "interpreter") {
@@ -732,31 +736,24 @@ describe("patch outcomes", () => {
         await link(child, interpreter);
         await writeFile(helper, `#!${interpreter}\n`, { mode: 0o755 });
       } else await link(child, helper);
-      if (route !== "Git") {
-        await f.write(".gitattributes", "*.ts filter=probe\n");
-        f.git(
-          "config",
-          "filter.probe.clean",
-          "if grep -q fixed app.ts; then trusted-filter; else cat; fi",
-        );
-        f.git("config", "filter.probe.required", "true");
-      }
       using _env = gitEnvironment(
         route === "exec path"
           ? { GIT_EXEC_PATH: tools }
           : { PATH: [tools, process.env["PATH"]].join(delimiter) },
       );
-      const result = await runSandboxPatch(f, [], () => ({
-        ...grantedPatch([grant]),
-        SYNTHETIC_GIT_SHIM: route === "unchanged" ? undefined : child,
-        SYNTHETIC_EXIT_AFTER_PATCH: route === "PATH" ? "1" : undefined,
-      }));
+      const result = await runSandboxPatch(
+        f,
+        [],
+        () => ({
+          ...grantedPatch([grant]),
+          SYNTHETIC_GIT_SHIM: route === "unchanged" ? undefined : child,
+          SYNTHETIC_EXIT_AFTER_PATCH: route === "PATH" ? "1" : undefined,
+        }),
+        { probeGit: route === "unchanged" },
+      );
       expect(result.source, result.stderr).toBe("fixed\n");
       if (route === "unchanged") {
         expect(result.status, result.stderr).toBe(0);
-        expect(await readFile(f.path("../filter-ran"), "utf8")).toBe(
-          "checked\n",
-        );
       } else {
         expect(await readFile(child, "utf8")).toContain("exit 99");
         expect(result.status).not.toBe(0);
@@ -834,28 +831,30 @@ describe("patch outcomes", () => {
       await using f = await repositoryFixture();
       const tools = f.path("../tools");
       const override = f.path("../exec");
-      const grant = join(tools, "unsafe-filter");
+      const grant = join(tools, "synthetic-helper");
       await mkdir(tools);
       await mkdir(override);
-      await writeFile(join(tools, "trusted-neighbor"), "#!/bin/sh\ncat\n", {
+      await writeFile(join(tools, "trusted-neighbor"), gitProbe, {
         mode: 0o755,
       });
       await writeFile(
-        join(override, "trusted-filter"),
-        "#!/bin/sh\nif command -v unsafe-filter >/dev/null; then unsafe-filter; exit 1; fi\ntrusted-neighbor\n",
+        join(override, "git-patch-probe"),
+        '#!/bin/sh\nexec trusted-neighbor "$@"\n',
         { mode: 0o755 },
       );
-      await f.write(".gitattributes", "*.ts filter=probe\n");
-      f.git("config", "filter.probe.clean", "trusted-filter");
-      f.git("config", "filter.probe.required", "true");
       using _env = gitEnvironment({
         PATH: [tools, process.env["PATH"]].join(delimiter),
         GIT_EXEC_PATH: override,
       });
-      const result = await runSandboxPatch(f, [], () => ({
-        ...grantedPatch([grant]),
-        SYNTHETIC_GIT_SHIM: grant,
-      }));
+      const result = await runSandboxPatch(
+        f,
+        [],
+        () => ({
+          ...grantedPatch([grant]),
+          SYNTHETIC_GIT_SHIM: grant,
+        }),
+        { probeGit: true },
+      );
       expect(result.status, result.stderr).toBe(0);
       expect(result.result.files).toEqual(["app.ts"]);
       expect(await readFile(grant, "utf8")).toContain("exit 99");
