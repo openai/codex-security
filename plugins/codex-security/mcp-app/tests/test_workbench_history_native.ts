@@ -108,6 +108,19 @@ function checkout(t: TestContext, source?: string) {
   return { repository, linked, outputs, path, start, git: tools.git };
 }
 
+function completeFirstScanWithFeedback(db: DatabaseSync) {
+  db.exec(`
+    UPDATE scans SET status='complete', completed_at=started_at;
+    INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+      SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans;
+    INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
+      SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans;
+    INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
+      VALUES('occ','source.ts',1,1,0);
+    INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+      SELECT 'occ','closed','false_positive','reviewed',started_at FROM scans;`);
+}
+
 test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
   const { repository, linked, outputs, path, start } = checkout(t);
   const first = await start(repository, "first");
@@ -140,16 +153,7 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
     } else {
       assert.equal(row.target_volume_uuid, null);
     }
-    db.exec(`
-      UPDATE scans SET status='complete', completed_at=started_at;
-      INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-        SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans;
-      INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
-        SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans;
-      INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
-        VALUES('occ','source.ts',1,1,0);
-      INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
-        SELECT 'occ','closed','false_positive','reviewed',started_at FROM scans;`);
+    completeFirstScanWithFeedback(db);
     const current = await start(linked, "current");
     if (process.platform === "darwin") {
       // A remount changes the numeric device while preserving the UUID.
@@ -190,10 +194,11 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
 test("a fresh history can register a checkout without rebinding unverified legacy scans", async (t) => {
   const { repository, path, start, git } = checkout(t);
   const legacy = await start(repository, "legacy");
-  const second = await start(repository, "legacy-second");
-  const third = await start(repository, "legacy-third");
   const db = new DatabaseSync(path);
   try {
+    completeFirstScanWithFeedback(db);
+    const second = await start(repository, "legacy-second");
+    const third = await start(repository, "legacy-third");
     db.exec(`
       UPDATE security_targets SET repository_identity=NULL;
       UPDATE scans SET status='complete', completed_at=started_at,
@@ -208,23 +213,6 @@ test("a fresh history can register a checkout without rebinding unverified legac
     setDevice.run(1, legacy.scanId);
     setDevice.run(2, second.scanId);
     setDevice.run(3, third.scanId);
-    db.prepare(
-      `
-      INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-        SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans WHERE id=?;
-    `,
-    ).run(legacy.scanId);
-    db.prepare(
-      `
-      INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
-        SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans WHERE id=?;
-    `,
-    ).run(legacy.scanId);
-    db.exec(`
-      INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
-        VALUES('occ','source.ts',1,1,0);
-      INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
-        SELECT 'occ','closed','false_positive','reviewed',created_at FROM finding_occurrences WHERE id='occ';`);
   } finally {
     db.close();
   }
