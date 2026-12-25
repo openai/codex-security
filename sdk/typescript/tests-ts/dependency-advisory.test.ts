@@ -456,7 +456,24 @@ test("last_affected includes the padded release but only valid queries are compa
   expect(affectedByOsvEntry("crates.io", "0.4", entry)).toBeUndefined();
 });
 
-test("a SemVer boundary that is not a plain release stays undecided", () => {
+test("shortened boundaries also order repeated intervals and limits", () => {
+  const range = {
+    type: "SEMVER",
+    events: [
+      { introduced: "1.10" },
+      { fixed: "1.9.0" },
+      { introduced: "0" },
+      { limit: "2" },
+    ],
+  };
+  const affected = (version: string) =>
+    affectedByOsvEntry("npm", version, { ranges: [range] });
+  expect(affected("1.9.8")).toBe(false);
+  expect(affected("1.10.0")).toBe(true);
+  expect(affected("2.0.0")).toBe(false);
+});
+
+test("a malformed SemVer boundary stays undecided", () => {
   for (const fixed of ["1.0.25.1", "17.06.0-ce", "9.6.0b1", "1.x", "1."]) {
     const range = { type: "SEMVER", events: [{ introduced: "0" }, { fixed }] };
     const affected = affectedByOsvEntry("Go", "v1.0.0", { ranges: [range] });

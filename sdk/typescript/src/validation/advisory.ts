@@ -653,10 +653,10 @@ function inRange(
   range: Range,
   ecosystem: string,
 ): boolean | undefined {
+  if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
   const semver =
     range.type === "SEMVER" || ["npm", "Go", "crates.io"].includes(ecosystem);
   function compare(left: string, right: string) {
-    if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
     if (semver) return compareVersions("semver", left, right);
     if (ecosystem === "Maven") return compareMavenVersions(left, right);
     if (ecosystem === "PyPI") return comparePythonVersions(left, right);
