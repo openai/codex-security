@@ -81,28 +81,31 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
 });
 
-test.each([
-  "yarn.lock",
-  "bun.lock",
-  "bun.lockb",
-  "poetry.lock",
-  "Pipfile.lock",
-  "pdm.lock",
-  "pylock.toml",
-  "gradle.lockfile",
-  "Gemfile.lock",
-  "composer.lock",
-  "packages.lock.json",
-])("dependency alerts warns that it did not check %s", async (lockfile) => {
-  await using tmp = await scopedTemporaryDirectory("unsupported-lockfile-");
-  await mkdir(join(tmp.path, "app"));
-  await writeFile(join(tmp.path, "app", lockfile), "");
+test("dependency alerts summarizes unsupported lockfiles without changing SARIF", async () => {
+  await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
+  for (const lockfile of [
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "Pipfile.lock",
+    "pdm.lock",
+    "pylock.toml",
+    "gradle.lockfile",
+    "Gemfile.lock",
+    "composer.lock",
+    "packages.lock.json",
+  ])
+    await writeFile(join(tmp.path, lockfile), "");
   const deps = dependencies({ currentDirectory: tmp.path });
   deps.requestLeadData = throwing("Unexpected OSV request");
   const { runCli, stdout, stderr } = createCliTest(main);
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
-  expect(stderr.text()).toContain("app/" + lockfile);
+  expect(stderr.text()).toContain("11 unsupported dependency lockfiles");
+  expect(stderr.text()).toContain(
+    "Versions listed only there were not checked",
+  );
 });
 
 test("dependency alerts reports an OSV outage instead of an empty report", async () => {
