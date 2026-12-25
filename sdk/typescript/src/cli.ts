@@ -5571,7 +5571,7 @@ export async function main(
       options: commandOptions({
         to: z
           .enum(["cloud", "local"])
-          .describe("Import destination (required)."),
+          .describe("Destination (required). Grype requires --to local."),
         repository: optionValue("--repository").describe(
           "Local repository path for --to local; authorized repository ID or URL for --to cloud.",
         ),
@@ -5581,7 +5581,7 @@ export async function main(
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
           .describe(
-            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Grype requires --to local. Tenable requires --source-repository-url. Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable requires --source-repository-url. Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
