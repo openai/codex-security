@@ -122,6 +122,35 @@ test("finding helper help exits without reading stdin", async () => {
   for (const command of commands) assert.ok(usage.stderr.includes(command));
 });
 
+test("finding helpers ignore only leading UTF-8 BOMs on stdin", async () => {
+  const helper = fileURLToPath(bundledMcpUrl("helpers"));
+  const stateDirectory = await temporary.create("finding-helper-bom-");
+  const run = (command: string, input: string) =>
+    spawnSync(process.execPath, [helper, command], {
+      input,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+  const saved = entry("bom-finding");
+  saved.finding.title = "Synthetic\uFEFFfinding";
+  const store = JSON.stringify({
+    stateDirectory,
+    payload: { entries: [saved] },
+  });
+  const list = JSON.stringify({
+    stateDirectory,
+    payload: { limit: 1, offset: 0 },
+  });
+  for (const bom of ["\uFEFF", "\uFEFF\uFEFF"]) {
+    const stored = run("store-findings", bom + store);
+    assert.equal(stored.status, 0, stored.stderr);
+    const listed = run("list-stored-findings", bom + list);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(JSON.parse(listed.stdout).findings, [saved.finding]);
+  }
+  assert.notEqual(run("list-stored-findings", list + "\uFEFF").status, 0);
+});
+
 test("import batches preserve identity, repository memberships and stable pages", (t) => {
   const database = open(t);
   const [a, b, c] = ["a", "b", "c"].map(entry);
