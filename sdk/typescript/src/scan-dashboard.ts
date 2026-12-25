@@ -25,11 +25,11 @@ import {
   type ScanUsageObservation,
 } from "./cost.js";
 import {
-  estimateScanCost,
   formatScanCost,
   formatScanCosts,
   formatScanCostTokens,
   formatTokenUsage,
+  providerModelPricing,
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
@@ -1180,12 +1180,8 @@ export class ScanDashboard {
     if (!this.#showCost) return null;
     const { maxCostUsd: limit, model, pricingContext } = this.#options;
     if (this.#cost === null && limit === undefined) {
-      const price = estimateScanCost(
-        model?.model,
-        { input_tokens: 0, output_tokens: 0 },
-        pricingContext,
-      );
-      if (price === null) return null;
+      if (!model || !providerModelPricing(model.model, pricingContext))
+        return null;
       return this.#usageCoverage === null ? "waiting for usage" : "unavailable";
     }
     let cost = this.#cost === null ? "—" : formatScanCost(this.#cost);
