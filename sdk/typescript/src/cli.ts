@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
-import { lfsSnapshot } from "./git-worktree.js";
+import { lfsSnapshot, worktreeConfig } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
@@ -2033,7 +2033,7 @@ interface CliDependencies {
       trim?: boolean;
       environment?: NodeJS.ProcessEnv;
       input?: string;
-      disableGitHooks?: boolean;
+      lfsOptions?: readonly string[];
     },
   ): Promise<string>;
   bulkScan?: BulkScanDiscoveryDependencies;
@@ -2075,19 +2075,7 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     const childEnvironment = localGit
       ? localToolEnvironment
       : definedEnvironment;
-    const argv =
-      localGit && options?.disableGitHooks
-        ? [
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            ...args,
-          ]
-        : [...args];
-    // Never implicitly discover repository configuration in tracked files.
-    if (command === "git") argv.unshift("-c", "safe.bareRepository=explicit");
-    const result = execFile(executable.executable, argv, {
+    const child = {
       cwd: repository,
       env: childEnvironment({
         ...executable.environment,
@@ -2095,7 +2083,25 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
       }),
       windowsHide: true,
       maxBuffer: Infinity,
-    });
+    };
+    // Never implicitly discover repository configuration in tracked files.
+    const prefix =
+      command === "git" ? ["-c", "safe.bareRepository=explicit"] : [];
+    if (localGit) {
+      prefix.push("-c", "core.fsmonitor=false");
+      const config = worktreeConfig(args);
+      if (config) {
+        const { stdout } = await execFile(
+          executable.executable,
+          [...prefix, ...config.query],
+          { ...child, encoding: "buffer" },
+        );
+        args = config.command(stdout);
+      } else prefix.push("-c", "core.hooksPath=/dev/null");
+      // Private indexes can compare LFS pointers even without checkout config.
+      if (options?.lfsOptions) prefix.push(...options.lfsOptions);
+    }
+    const result = execFile(executable.executable, [...prefix, ...args], child);
     if (options?.input !== undefined) {
       result.child.stdin?.on("error", () => {});
       result.child.stdin?.end(options.input);
@@ -2114,7 +2120,6 @@ export async function patchGitBinding(repository: string) {
       args = ["rev-parse", "--path-format=absolute", ...args.slice(1)];
     const output = await runRepositoryCommand("git", args, repository, {
       trim: false,
-      disableGitHooks: true,
     });
     foundGit = true;
     return output.replace(
@@ -13668,11 +13673,9 @@ async function runMultiPassPatches(
         args[0] === "add" &&
         args[1] === "--update"
       )
-        args = [...snapshotOptions, ...args];
+        opts = { ...opts, lfsOptions: snapshotOptions };
       return dependencies.runRepositoryCommand(command, args, cwd, {
         ...opts,
-        // Even a temporary index can trigger post-index-change and fsmonitor.
-        disableGitHooks: true,
         environment: { ...opts?.environment, GIT_NO_REPLACE_OBJECTS: "1" },
       });
     },

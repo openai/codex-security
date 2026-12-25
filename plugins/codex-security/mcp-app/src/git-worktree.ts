@@ -5,7 +5,19 @@ export function worktreeConfig(args: readonly string[]) {
   let i = 0;
   while (args[i]?.startsWith("-"))
     i += ["-c", "-C", "--git-dir", "--work-tree"].includes(args[i]!) ? 2 : 1;
-  if (!["apply", "diff", "status", "update-index"].includes(args[i] ?? ""))
+  if (
+    ![
+      "add",
+      "apply",
+      "commit",
+      "diff",
+      "read-tree",
+      "status",
+      "switch",
+      "update-index",
+      "write-tree",
+    ].includes(args[i] ?? "")
+  )
     return;
   const prefix = args.slice(0, i);
   return {

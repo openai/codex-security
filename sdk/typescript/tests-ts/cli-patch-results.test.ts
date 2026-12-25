@@ -33,7 +33,11 @@ import {
   savedScan,
   resultWithFindings,
 } from "./cli-fixtures.js";
-import { git as gitIn, initGitFixture } from "./git-fixture.js";
+import {
+  git as gitIn,
+  initGitFixture,
+  trackLfsPointers,
+} from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
 import { proxyInvocation } from "./support/native-skill.js";
@@ -1039,6 +1043,48 @@ describe("patch outcomes", () => {
       expect(f.git("count-objects", "-v")).toBe(objects);
     },
   );
+
+  test("standard snapshots skip local hooks and recognize hydrated LFS assets", async () => {
+    await using f = await repositoryFixture();
+    const data = trackLfsPointers(f.directory);
+    await writeFile(f.path("asset.bin"), data);
+    f.git("config", "core.fsmonitor", "echo ran > .git/callback && false");
+    await mkdir(f.path(".git/hooks"), { recursive: true });
+    await writeFile(
+      f.path(".git/hooks/post-index-change"),
+      "#!/bin/sh\necho ran > .git/callback\n",
+      { mode: 0o755 },
+    );
+    await f.expectChanges(["app.ts"], () => f.write("app.ts"));
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(f.path("asset.bin"))).toEqual(data);
+  });
+
+  test("standard snapshots recheck filter configuration after patching", async () => {
+    await using f = await repositoryFixture();
+    const index = await readFile(f.path(".git/index"));
+    const outcome = await f.patch(["issue"], {
+      onCodex: async () => {
+        f.git(
+          "config",
+          "filter.fixture.clean",
+          "echo ran > .git/callback && cat",
+        );
+        await f.write(".gitattributes", "app.ts filter=fixture\n");
+        await f.write("app.ts");
+        return 0;
+      },
+    });
+    expect(outcome.status).not.toBe(0);
+    expect(outcome.result.error.message).toContain("filter");
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(f.path(".git/index"))).toEqual(index);
+    expect(await readFile(f.path("app.ts"), "utf8")).toBe("fixed\n");
+  });
 
   test("local patch snapshots leave untracked contents out of the Git object store", async () => {
     await using f = await repositoryFixture();

@@ -4391,8 +4391,14 @@ unrelated to the fix. Submodules remain uninitialized in the checkout.
 If the verifier cannot confirm every fix, the CLI keeps the local edits and
 stops before creating the commit.
 
-Multi-pass commits only accepted changes with `git commit-tree`, which skips
-local commit hooks. Run required checks separately before publishing.
+Both patch modes skip Git hooks and filesystem monitors during local snapshots
+and commits. Run required checks separately. If Git needs a custom clean
+filter, the local operation can fail. Standard Git LFS comparisons use pointer
+identities without running the configured filter. If you change an LFS asset,
+stage and upload it separately with Git LFS. A requested push still uses your
+normal authentication and pre-push hooks.
+
+Multi-pass commits only accepted changes with `git commit-tree`.
 
 Assessment and publication use the same Git tree. If selected files have
 prior edits or change during assessment, the CLI leaves the patch for review.
