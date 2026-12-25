@@ -584,6 +584,7 @@ test("a generic package URL keeps the native binary occurrence", () => {
     report(
       match(artifact),
       match({ ...artifact, purl: "pkg:generic/java@17" }),
+      match({ ...artifact, purl: "pkg:generic/vendor/java@17" }),
     ),
   );
   expect(findings).toHaveLength(1);

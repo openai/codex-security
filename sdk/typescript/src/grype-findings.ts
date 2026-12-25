@@ -267,11 +267,11 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const coordinate = parsePackageUrl(purl);
   const type = text(artifact["type"]) ?? text(artifact["language"]);
   const native = maven ? "maven" : type;
-  const ecosystem =
-    coordinate?.ecosystem === "generic"
-      ? (native ?? "generic")
-      : (coordinate?.ecosystem ?? native);
-  const key = ecosystem?.toLowerCase() ?? null;
+  // A generic URL may add a vendor namespace. Keep both parts of the
+  // native coordinate together so optional PURLs don't split occurrences.
+  const identity =
+    native && coordinate?.ecosystem === "generic" ? undefined : coordinate;
+  const key = (identity?.ecosystem ?? native)?.toLowerCase() ?? null;
   const registry = key && (registries.get(key) ?? key);
   const locationId = installationKey(artifactName, version, registry);
   const all = array(artifact["locations"] ?? [], "Grype locations");
@@ -284,7 +284,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const manifests = [...paths].filter(manifestPath);
   return {
     pkg: {
-      name: coordinate?.name ?? maven ?? artifactName,
+      name: identity?.name ?? maven ?? artifactName,
       ecosystem: registry,
       installed_version: version,
       manifest_path: manifests.length === 1 ? manifests[0]! : null,
