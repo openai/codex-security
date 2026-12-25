@@ -671,22 +671,23 @@ function inRange(
       beforeAnyLimit = true;
       continue;
     }
-    const order = compare(version, boundary);
+    // An inclusive public PyPI endpoint covers every local build of that
+    // release. An explicitly labeled endpoint retains normal build ordering.
+    const candidate =
+      name === "last_affected" &&
+      ecosystem === "PyPI" &&
+      range.type === "ECOSYSTEM" &&
+      !boundary.includes("+")
+        ? version.split("+", 1)[0]!
+        : version;
+    const order = compare(candidate, boundary);
     if (order === undefined) return;
     if (name === "limit") {
       beforeAnyLimit ||= order < 0;
       continue;
     }
+    // last_affected ends coverage just *after* the boundary release.
     if (order < 0 || (order === 0 && name === "last_affected")) continue;
-    // A public PyPI last_affected release also covers its local builds.
-    if (
-      name === "last_affected" &&
-      ecosystem === "PyPI" &&
-      range.type === "ECOSYSTEM" &&
-      version.includes("+") &&
-      compare(version.split("+", 1)[0]!, boundary) === 0
-    )
-      continue;
     if (name === "introduced") start = later(start, boundary);
     else end = later(end, boundary);
   }
