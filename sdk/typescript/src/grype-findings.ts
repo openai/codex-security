@@ -263,7 +263,7 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   // Binary metadata can include bytes past a NUL terminator.
   const installed = text(artifact["version"]);
   const version = installed?.includes("\0") ? null : installed;
-  const purl = text(artifact["purl"]);
+  const purl = text(artifact["purl"]) ?? "";
   const coordinate = parsePackageUrl(purl);
   const type = text(artifact["type"]) ?? text(artifact["language"]);
   const native = maven ? "maven" : type;
@@ -289,10 +289,11 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
       installed_version: version,
       manifest_path: manifests.length === 1 ? manifests[0]! : null,
     },
+    // Grype derives architecture from native metadata before consulting the PURL.
     arch:
       text(artifact["architecture"]) ??
-      URL.parse(purl ?? "")?.searchParams.get("arch") ??
-      text(metadata?.["architecture"]),
+      text(metadata?.["architecture"]) ??
+      (coordinate && text(URL.parse(purl)?.searchParams.get("arch"))),
     locations: [...paths].sort().map((path) => ({ path, line: null })),
     members: [...members].sort(),
   };

@@ -352,7 +352,18 @@ test("a Debian package keeps its architecture-specific identity across metadata 
       .source_finding_id;
   const amd64 = id({ architecture: "amd64" });
   expect(id({ architecture: "i386" })).not.toBe(amd64);
-  expect(id({ metadata: { architecture: "amd64" } })).toBe(amd64);
+  const metadata = { architecture: "amd64" };
+  const purl = "pkg:deb/debian/parser@2?arch=all";
+  expect(id({ metadata })).toBe(amd64);
+  expect(id({ metadata, purl })).toBe(amd64);
+  expect(id({ architecture: "i386", metadata, purl })).toBe(
+    id({ architecture: "i386" }),
+  );
+  for (const purl of [
+    "pkg:deb/debian/parser@2?arch=",
+    "other:parser?arch=i386",
+  ])
+    expect(id({ purl })).toBe(id({}));
   expect(id({ type: "", purl: "pkg:deb/debian/parser@2?arch=amd64" })).toBe(
     amd64,
   );
