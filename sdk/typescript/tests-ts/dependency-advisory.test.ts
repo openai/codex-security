@@ -625,6 +625,52 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
   expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();
 });
 
+test("a GitHub PyPI range and its OSV events agree on prereleases of the patched version", () => {
+  const pkg = { ecosystem: "PyPI", name: "example" };
+  const url = "https://example.invalid/advisory";
+  const osv = {
+    id: "test-osv",
+    url,
+    affected: [
+      {
+        package: pkg,
+        ...ecosystemRange([{ introduced: "1.0" }, { fixed: "2.0.0" }]),
+      },
+    ],
+  };
+  const github = {
+    id: "test-github",
+    url,
+    affected: [],
+    vulnerabilities: [
+      {
+        package: { ecosystem: "pip", name: "example" },
+        vulnerable_version_range: ">= 1.0, < 2.0.0",
+        first_patched_version: "2.0.0",
+      },
+    ],
+  };
+  for (const [version, affected] of [
+    ["1.0rc1", false],
+    ["1.0", true],
+    ["1.9.0", true],
+    ["2.0.0.dev1", true],
+    ["2.0.0a1", true],
+    ["2.0.0rc1", true],
+    ["2.0.0", false],
+    ["2.0.0.post1", false],
+  ] as const)
+    for (const advisory of [osv, github])
+      expect(affectedByFrozenVersion(pkg, version, [advisory])).toBe(affected);
+  const after = {
+    ...github.vulnerabilities[0]!,
+    vulnerable_version_range: "> 1.0",
+  };
+  const later = { ...github, vulnerabilities: [after] };
+  expect(affectedByFrozenVersion(pkg, "1.0.post1", [later])).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "1.0+cpu", [later])).toBe(false);
+});
+
 test("Python sink ranges respect release boundaries and local build labels", () => {
   function affected(version: string, range: string) {
     const sink = {
