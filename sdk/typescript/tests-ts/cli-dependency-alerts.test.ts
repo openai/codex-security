@@ -77,7 +77,7 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   await using tmp = await scopedTemporaryDirectory("uv-mirror-");
   const pin = (name: string, source: string, version = "1.0") =>
     `[[package]]\nname = "${name}"\nversion = "${version}"\nsource = { ${source} }\n`;
-  const mirror = 'registry = "https://mirror.example/simple"';
+  const mirror = 'registry = "https://user:secret@mirror.example/simple"';
   const pypi = 'registry = "https://pypi.org/simple"';
   const app = pin("app", 'editable = "."') + pin("codec", mirror);
   // The nested project gets "shared" from PyPI. The app uses a mirror.
@@ -114,6 +114,7 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   await expect(strict()).rejects.toThrow("Skipped 2 Python releases");
   const skipped = await alerts();
   expect(skipped.results).toEqual([]);
+  expect(skipped.stderr).not.toContain("secret");
   expect(skipped.stderr).toContain(
     "Skipped 2 Python releases in api/uv.lock, api/worker/uv.lock because the index (mirror.example, unknown) is not PyPI.",
   );
