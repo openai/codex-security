@@ -2953,6 +2953,56 @@ command="synthetic-auth"`,
     },
   );
 
+  test("online scan preflight emits structured access and never starts a scan", async () => {
+    const cyberAccess = {
+      model: "test",
+      program: "daybreak_blue",
+      source: "automatic",
+      status: "advertised",
+    } as const;
+    const onRun = mock();
+    const deps = dependencies({ onRun });
+    const preflight = mock(async () => ({ ...fakePreflight(), cyberAccess }));
+    const { stdout } = await launchScan(
+      [".", "--preflight", "--require-daybreak", "--json"],
+      {
+        ...deps,
+        createSecurity: (config) => ({
+          ...deps.createSecurity(config),
+          preflight,
+        }),
+      },
+    );
+    expect(preflight).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        checkCyberAccess: true,
+        requireDaybreak: true,
+      }),
+    );
+    expect(JSON.parse(stdout)).toMatchObject({ dryRun: true, cyberAccess });
+    expect(onRun).not.toHaveBeenCalled();
+
+    const onTurn = mock();
+    await launchScan([".", "--require-daybreak"], dependencies({ onTurn }));
+    expect(onTurn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ requireDaybreak: true }),
+    );
+  });
+
+  test.each(["--preflight", "--require-daybreak"])(
+    "%s cannot make an offline dry run go online",
+    async (flag) => {
+      const { stderr } = await launchScan(
+        [".", "--dry-run", flag],
+        dependencies(),
+        { status: 2 },
+      );
+      expect(stderr).toContain("--dry-run");
+    },
+  );
+
   test("explains unverified authentication and sandbox in a verbose Deep dry run", async () => {
     const onRun = mock();
     const preflight = {

@@ -118,6 +118,109 @@ async function scanFixture() {
   };
 }
 
+test("online preflight checks the API-key catalog without registration or inference", async () => {
+  const { root, ...dependencies } = await scanFixture();
+  const repository = join(root, "repo");
+  await mkdir(repository);
+  const outputDir = join(root, "existing");
+  await mkdir(outputDir);
+  const sentinel = join(outputDir, "keep.txt");
+  await writeFile(sentinel, "preserve");
+  const runWorkbench = mock(rejecting("unexpected registration"));
+  await using client = new TestClient(
+    {
+      codexOverrides: { model: "gpt-test", model_catalog_json: catalog },
+    },
+    { ...dependencies, runWorkbench },
+  );
+  const preview = await client.preflight(repository, {
+    auth: "api-key",
+    outputDir,
+    archiveExisting: true,
+    checkCyberAccess: true,
+  });
+  expect(preview.authentication.method).toBe("api_key");
+  expect(preview.cyberAccess).toEqual({
+    model: "gpt-test",
+    program: "daybreak_blue",
+    status: "advertised",
+    source: "automatic",
+  });
+  expect(JSON.stringify(preview)).not.toContain("synthetic-scan-key");
+  expect(await Bun.file(sentinel).text()).toBe("preserve");
+  expect(runWorkbench).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["standard", "advertised", "Standard"],
+  ["no-metadata", "unverified", "Could not verify"],
+  ["gpt-test", "disabled", "Daybreak is disabled"],
+] as const)(
+  "required scans stop before registration for %s",
+  async (slug, status, reason) => {
+    const repository = await temporaryDirectory();
+    const { root, ...dependencies } = await scanFixture();
+    const runWorkbench = mock(rejecting("unexpected registration"));
+    await using client = new TestClient(
+      {
+        codexOverrides: {
+          model: slug,
+          model_catalog_json: catalog,
+          ...(status === "disabled" && { daybreak: false }),
+        },
+      },
+      { ...dependencies, runWorkbench },
+    );
+    const preview = await client.preflight(repository, {
+      checkCyberAccess: true,
+    });
+    expect(preview.cyberAccess).toMatchObject({ program: "standard", status });
+    const onWarning = mock();
+    await expect(
+      client.run(repository, { requireDaybreak: true, onWarning }),
+    ).rejects.toThrow(reason);
+    expect(runWorkbench).not.toHaveBeenCalled();
+    expect(onWarning).not.toHaveBeenCalledWith(
+      expect.stringContaining("Requesting Standard"),
+    );
+  },
+);
+
+test("required preflight checks the exact explicit program and never selects Red automatically", async () => {
+  const repository = await temporaryDirectory();
+  const { root, ...dependencies } = await scanFixture();
+  await using client = new TestClient(
+    {
+      codexOverrides: { model: "red", model_catalog_json: catalog },
+    },
+    dependencies,
+  );
+  await expect(
+    client.preflight(repository, { requireDaybreak: true }),
+  ).rejects.toThrow("requires Daybreak Red");
+  await expect(
+    client.preflight(repository, {
+      requireDaybreak: true,
+      cyberAccessProgram: "daybreak_blue",
+    }),
+  ).rejects.toThrow("daybreak_blue is unavailable");
+  const preview = await client.preflight(repository, {
+    requireDaybreak: true,
+    cyberAccessProgram: "daybreak_red",
+  });
+  expect(preview.cyberAccess).toMatchObject({
+    source: "explicit",
+    status: "advertised",
+    program: "daybreak_red",
+  });
+  await expect(
+    client.run(repository, {
+      requireDaybreak: true,
+      cyberAccessProgram: "standard",
+    }),
+  ).rejects.toThrow("incompatible with Standard");
+});
+
 test("bundled scans use available model programs even with remote discovery disabled", async () => {
   const offline = {
     features: { api_key_model_discovery: false },
@@ -692,6 +795,9 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
       },
     },
   );
-  const result = await client.run(repository, { mode: "deep" });
+  const result = await client.run(repository, {
+    mode: "deep",
+    requireDaybreak: program === "daybreak_blue",
+  });
   expect(result.requestedCyberAccessProgram).toBe(program);
 }

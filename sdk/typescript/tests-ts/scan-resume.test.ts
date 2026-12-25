@@ -72,6 +72,7 @@ type ResumeOptions = {
     | "knowledgeBasePaths"
     | "excludePaths"
     | "cyberAccessProgram"
+    | "requireDaybreak"
     | "severityRubric"
   > & {
     config?: JsonObject;
@@ -993,6 +994,34 @@ test.each(["access", "local"])(
     expect(cli.stderr).not.toContain(`codex-security scans resume ${f.scanId}`);
   },
 );
+
+test("resume rechecks required Daybreak before launching saved work", async () => {
+  const f = await interruptedScan({
+    settings: {
+      requireDaybreak: true,
+      requestedCyberAccessProgram: "daybreak_blue",
+    },
+  });
+  const discover = mock(async () => "standard" as const);
+  const launch = mock(() => fail("unexpected worker launch"));
+  const result = await f.resume(
+    resumeDependencies(
+      f,
+      launch,
+      {},
+      { resolveScanCyberAccessProgram: discover },
+    ),
+  );
+  expect(result.code).toBe(2);
+  expect(result.error).toContain("required Daybreak program");
+  expect(discover).toHaveBeenCalledWith(
+    expect.objectContaining({
+      requireDaybreak: true,
+      requested: "daybreak_blue",
+    }),
+  );
+  expect(launch).not.toHaveBeenCalled();
+});
 
 test.each([
   [{ requestedCyberAccessProgram: "daybreak_blue" }, "daybreak_blue"],

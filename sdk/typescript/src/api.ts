@@ -54,7 +54,11 @@ import {
 import { z } from "zod";
 import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
-import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
+import {
+  inspectScanCyberAccess,
+  resolveScanCyberAccessProgram,
+  type ScanCyberAccess,
+} from "./scan-cyber-access.js";
 import { asRecord, isRecord } from "./record.js";
 import {
   FindingPatchSchema,
@@ -359,6 +363,7 @@ import {
   pluginCapabilities,
   pluginMetadata,
   planOutputArchive,
+  nearestOutputParent,
   prepareScanArtifactRestorer,
   prepareOutputDir,
   prepareScanRegistrationOutput,
@@ -481,6 +486,8 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings, ScanObservers {
+  /** Require the selected model to advertise Daybreak before starting any scan turns. */
+  requireDaybreak?: boolean;
   /** @internal Original checkout prefix for projecting exclusions after the CLI pins its target. */
   repositorySpelling?: string;
   /** @internal A bounded batch omits unmetered model calls after the scan. */
@@ -745,6 +752,8 @@ export interface ScanBudget {
 type ScanObserverName = keyof ScanObservers | "onScanRegistered" | "onStage";
 
 export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
+  /** Catalog prediction only. The server enforces access on each request. */
+  cyberAccess?: ScanCyberAccess;
   chaining?: boolean;
   maxTimeMinutes?: number;
   repository: string;
@@ -1793,10 +1802,10 @@ export class CodexSecurity {
     }
   }
 
-  /** Check local scan inputs and configuration without starting Codex or using the network. */
+  /** Check inputs offline by default. Opt into catalog discovery without starting a scan. */
   public async preflight(
     repository: string,
-    options: ScanOptions = {},
+    options: ScanOptions & { checkCyberAccess?: boolean } = {},
   ): Promise<ScanPreflight> {
     this.#requireOpen();
     const inputs = await this.#prepareLocalInputs(
@@ -1812,7 +1821,71 @@ export class CodexSecurity {
         : undefined,
     );
     const localScan = !options.mock && !this.#dependencies.hostedScan;
-    return await this.#preflightInputs(inputs, options, localScan);
+    const preview = await this.#preflightInputs(inputs, options, localScan);
+    if (!options.checkCyberAccess && !options.requireDaybreak) return preview;
+    if (!localScan || (preview.modelProvider ?? "openai") !== "openai")
+      throw new ConfigurationError(
+        "Cyber access preflight requires a local scan with the OpenAI provider.",
+      );
+    return this.#trackOperation(async () => {
+      const signal = this.#operationSignal(options.signal);
+      const session = await this.#prepareSession(
+        inputs,
+        options,
+        signal,
+        await checkedTemporaryRoot(inputs.protectedRoots),
+        inputs.mode,
+      );
+      // Match the future scan's project layers without registering, archiving or
+      // writing into its output. Discovery uses the scan's isolated credentials.
+      const root =
+        inputs.outputDir === null
+          ? await prepareDefaultArtifactRoot(inputs, "scans")
+          : await nearestOutputParent(inputs.outputDir);
+      const cwd = await prepareOutputDir(undefined, "catalog", root, (path) =>
+        requireOutputOutsideRepositories(
+          inputs.protectedRoots,
+          path,
+          "temporary",
+        ),
+      );
+      try {
+        const gitEnvironment = scanGitEnvironment(session, options.auth);
+        const environment = scanProviderEnvironment(session, gitEnvironment);
+        const git = await inspectTrustedExecutable("git", gitEnvironment, [
+          ...inputs.protectedRoots,
+          (await gitMarkerRoot(inputs.repository, signal, "outermost")) ??
+            inputs.repository,
+          inputs.outputDir ?? root,
+        ]);
+        const { config } = selectedWorkerRuntimeConfig(
+          session,
+          cwd,
+          environment,
+        );
+        const cyberAccess = await inspectScanCyberAccess({
+          command: this.#codexCommand(),
+          cwd,
+          nativeProfile: session.runtime.providerProfile !== undefined,
+          environment: definedEnvironment({
+            ...environmentWithGit(environment, git),
+            CODEX_HOME: session.runtimeHome,
+          }),
+          config,
+          model: scanModelConfiguration(session.effectiveConfig).model,
+          requested: options.cyberAccessProgram,
+          requireDaybreak: options.requireDaybreak,
+          signal,
+        });
+        return {
+          ...preview,
+          authentication: session.authentication,
+          cyberAccess,
+        };
+      } finally {
+        await cleanupSdkDirectory(cwd);
+      }
+    });
   }
 
   async #preflightInputs(
@@ -2538,12 +2611,10 @@ export class CodexSecurity {
       }
       checkOpen();
 
-      const workerProviderEnvironment = {
-        ...gitEnvironment,
-        ...(session.apiKey !== null && {
-          [session.providerEnvKey ?? "CODEX_API_KEY"]: session.apiKey,
-        }),
-      };
+      const workerProviderEnvironment = scanProviderEnvironment(
+        session,
+        gitEnvironment,
+      );
       const { configuredEnvironment, config: workerRuntimeConfig } =
         selectedWorkerRuntimeConfig(
           session,
@@ -2990,10 +3061,13 @@ export class CodexSecurity {
             ])
           : undefined;
       const discover = this.#dependencies.resolveScanCyberAccessProgram;
-      if (resumeRegistration || inputs.retryRecipe) {
-        const savedProgram = savedCyberAccessProgram(
-          resumeRegistration?.["recipe"] ?? inputs.retryRecipe,
-        );
+      const savedRecipe = resumeRegistration?.["recipe"] ?? inputs.retryRecipe;
+      const continuing = Boolean(resumeRegistration || inputs.retryRecipe);
+      const requireDaybreak =
+        options.requireDaybreak ||
+        (isRecord(savedRecipe) && savedRecipe["requireDaybreak"] === true);
+      if (continuing) {
+        const savedProgram = savedCyberAccessProgram(savedRecipe);
         if (cyberAccessProgram && cyberAccessProgram !== savedProgram) {
           throw new ConfigurationError(
             "The Cyber access program cannot change when continuing a saved scan.",
@@ -3001,10 +3075,21 @@ export class CodexSecurity {
         }
         validateScanCyberAccessProgram(modelProvider, savedProgram);
         cyberAccessProgram = savedProgram;
-      } else if (
-        cyberAccessProgram === undefined &&
-        discover &&
-        (modelProvider ?? "openai") === "openai"
+      }
+      const canDiscover =
+        (modelProvider ?? "openai") === "openai" && discover !== undefined;
+      if (
+        requireDaybreak &&
+        (!canDiscover ||
+          (continuing && !cyberAccessProgram) ||
+          cyberAccessProgram === "standard")
+      )
+        throw new ConfigurationError(
+          "This scan requires a verifiable Daybreak program with the OpenAI provider.",
+        );
+      if (
+        canDiscover &&
+        (requireDaybreak || (!continuing && cyberAccessProgram === undefined))
       ) {
         // An empty sibling inherits the replacement output's project layers.
         const archiveWorkspace =
@@ -3012,7 +3097,7 @@ export class CodexSecurity {
             ? await prepareOutputDir(undefined, "catalog", dirname(scanDir))
             : undefined;
         try {
-          cyberAccessProgram = await discover({
+          const selected = await discover({
             command: this.#codexCommand(),
             cwd: archiveWorkspace ?? scanDir,
             nativeProfile: runtime.providerProfile !== undefined,
@@ -3022,9 +3107,21 @@ export class CodexSecurity {
             }),
             config: workerRuntimeConfig,
             model,
+            ...(requireDaybreak && {
+              requireDaybreak: true,
+              requested: cyberAccessProgram,
+            }),
             signal,
             onWarning: notifyObserver(options, "onWarning"),
           });
+          if (
+            requireDaybreak &&
+            selected !== (cyberAccessProgram ?? "daybreak_blue")
+          )
+            throw new ConfigurationError(
+              "Could not confirm the required Daybreak program for this scan.",
+            );
+          cyberAccessProgram = selected;
         } finally {
           if (archiveWorkspace !== undefined)
             await cleanupSdkDirectory(archiveWorkspace);
@@ -6059,6 +6156,15 @@ export class CodexSecurity {
         "Mock scans support Standard mode without custom validation or post-scan prompts; those workflows require model calls.",
       );
     }
+    if (
+      options.requireDaybreak &&
+      (options.mock ||
+        options.cyberAccessProgram === "standard" ||
+        this.#dependencies.hostedScan)
+    )
+      throw new ConfigurationError(
+        "Requiring Daybreak is incompatible with Standard access, mock scans and hosted execution.",
+      );
     const deep = deepScanOptions(options);
     if (
       !ScanSettingsSchema.shape.cyberAccessProgram.safeParse(
@@ -7094,7 +7200,7 @@ async function scanKnowledgeSnapshot(
 
 function scanRecipe(
   expectation: ScanExpectation & Pick<LocalScanInputs, "target">,
-  options: ScanSettings,
+  options: ScanOptions,
   knowledge: KnowledgeBaseSnapshot | undefined,
 ) {
   const scanInputs = scanInputIdentity(options.scanPrompt, knowledge);
@@ -7108,6 +7214,7 @@ function scanRecipe(
     ownerSuggestions: options.ownerSuggestions,
     auth: options.auth,
     cyberAccessProgram: options.cyberAccessProgram,
+    ...(options.requireDaybreak && { requireDaybreak: true }),
     failOnSeverity: options.failureSeverity,
     maxCostUsd: options.maxCostUsd,
     maxTimeMinutes: options.maxTimeMinutes,
@@ -7303,6 +7410,18 @@ export async function withStoredCredentialType(
   }
 
   return authentication;
+}
+
+function scanProviderEnvironment(
+  session: PreparedSession,
+  environment: ProcessEnvironment,
+) {
+  return {
+    ...environment,
+    ...(session.apiKey !== null && {
+      [session.providerEnvKey ?? "CODEX_API_KEY"]: session.apiKey,
+    }),
+  };
 }
 
 function scanGitEnvironment(

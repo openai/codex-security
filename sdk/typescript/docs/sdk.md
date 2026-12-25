@@ -483,9 +483,23 @@ const plan = await security.preflight("/path/to/repository", {
 console.log(plan);
 ```
 
-`preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
+By default, `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
 It does not verify credentials, model access, or the plugin. The CLI
 equivalent is `scan --dry-run`.
+
+For an online catalog check, pass `checkCyberAccess: true` to `preflight()`.
+Use `requireDaybreak: true` on either `preflight()` or `run()` to require
+catalog verification of Blue or the explicitly requested Daybreak program.
+Both options start Codex and can use the network. A preview sends no scan
+prompt. The server can still decline a request. See the
+[status values and restrictions](cli.md#check-daybreak-before-scanning).
+
+```ts
+const options = { auth: "api-key", requireDaybreak: true } as const;
+const preview = await security.preflight(".", options);
+console.log(preview.cyberAccess);
+await security.run(".", options);
+```
 
 For local Standard scans, `configuredParentSessionThreadLimit` includes the parent.
 Use nested keys in `codexOverrides`. The preview omits invalid or ambiguous limits.

@@ -26,7 +26,7 @@ after the command to pass the remaining words as literal positional arguments,
 including file names that begin with a dash.
 
 Commands that select a single scan reject different `--scan` values in the
-same invocation. Conflicting values for `--dry-run`, `--mock`, `--create-pr`,
+same invocation. Conflicting values for `--dry-run`, `--preflight`, `--require-daybreak`, `--mock`, `--create-pr`,
 or `--external-sandbox` also stop the command before work starts. Options
 documented as lists still accept multiple values.
 
@@ -316,6 +316,45 @@ On Amazon Bedrock, set `AWS_REGION` and pass
 Bedrock selects Daybreak through the model ID. Scans reject
 `--cyber-access-program` with Bedrock, even for `standard`.
 See [Daybreak model IDs and Mantle regions](https://github.com/openai/codex-security/blob/main/docs/bedrock.md#daybreak-blue-and-red).
+
+### Check Daybreak before scanning
+
+Use `scan --preflight` with the same model, credentials and project settings
+you plan to scan with. It checks local inputs, starts Codex to inspect the
+selected model's catalog and may contact the configured services. It does
+not register a scan, archive existing results, start workers or send a model
+prompt. Use `--dry-run` for offline validation.
+
+```bash
+cs scan . --auth api-key --model "<model>" --preflight --json
+cs scan . --auth api-key --model "<model>" --require-daybreak
+```
+
+The preview includes `dryRun: true` and a `cyberAccess` object. Its `model`
+is the model checked. The `source` is `automatic`, `explicit` or `native`.
+The `program` is the predicted request field, omitted when native Codex
+chooses. Read `status` before starting work.
+
+| Status        | Meaning                                                                         |
+| ------------- | ------------------------------------------------------------------------------- |
+| `advertised`  | The catalog lists the predicted program. This can be Standard.                  |
+| `unavailable` | The catalog lists other programs but omits the explicit choice.                 |
+| `disabled`    | Daybreak is off and automatic selection requests Standard.                      |
+| `unverified`  | Discovery could not verify the choice. Automatic fallback can request Standard. |
+
+For CI, combine `--preflight --require-daybreak` to exit with code 2 if the
+check fails. Include `--require-daybreak` on the actual scan too. Each launch
+checks again before registration or inference. Automatic selection requires
+Blue. To require Red, also specify `--cyber-access-program daybreak_red`.
+An explicit Standard selection, disabled Daybreak, an unverifiable launcher,
+or a missing compatible catalog entry stops the required scan. The check
+requires the built-in OpenAI provider and bundled Codex. A local model catalog
+can be stale. The server still enforces access and safety policy on every turn.
+
+Both flags apply to local `scan` and are off by default. Neither combines
+with `--mock` or `--dry-run`. Run patching and validation separately from
+`--preflight`. Resumes recheck the saved program for required scans.
+A fresh rerun keeps the requirement and repeats selection.
 
 ### Daybreak Blue with an API key
 
