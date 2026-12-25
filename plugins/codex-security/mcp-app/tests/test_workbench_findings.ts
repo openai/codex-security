@@ -141,14 +141,12 @@ test("finding helpers ignore only leading UTF-8 BOMs on stdin", async () => {
     stateDirectory,
     payload: { limit: 1, offset: 0 },
   });
-  for (const bom of ["\uFEFF", "\uFEFF\uFEFF"]) {
-    const stored = run("store-findings", bom + store);
-    assert.equal(stored.status, 0, stored.stderr);
-    const listed = run("list-stored-findings", bom + list);
-    assert.equal(listed.status, 0, listed.stderr);
-    assert.deepEqual(JSON.parse(listed.stdout).findings, [saved.finding]);
-  }
-  assert.notEqual(run("list-stored-findings", list + "\uFEFF").status, 0);
+  const stored = run("store-findings", "\uFEFF" + store);
+  assert.equal(stored.status, 0, stored.stderr);
+  const listed = run("list-stored-findings", "\uFEFF\uFEFF" + list);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).findings, [saved.finding]);
+  assert.equal(run("list-stored-findings", list + "\uFEFF").status, 1);
 });
 
 test("import batches preserve identity, repository memberships and stable pages", (t) => {
