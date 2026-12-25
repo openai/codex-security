@@ -561,3 +561,20 @@ test("native Python and NuGet IDs survive adding a package URL", () => {
     }
   }
 });
+
+test("a generic package URL keeps the native binary occurrence", () => {
+  const artifact = {
+    type: "binary",
+    name: "java",
+    version: "17",
+    locations: [{ path: "bin/java" }],
+  };
+  const { findings } = normalizeGrypeFindings(
+    report(
+      match(artifact),
+      match({ ...artifact, purl: "pkg:generic/java@17" }),
+    ),
+  );
+  expect(findings).toHaveLength(1);
+  expect(findings[0]!.evidence.packages).toHaveLength(1);
+});

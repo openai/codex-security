@@ -266,7 +266,11 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const purl = text(artifact["purl"]);
   const coordinate = parsePackageUrl(purl);
   const type = text(artifact["type"]) ?? text(artifact["language"]);
-  const ecosystem = coordinate?.ecosystem ?? (maven ? "maven" : type);
+  const native = maven ? "maven" : type;
+  const ecosystem =
+    coordinate?.ecosystem === "generic"
+      ? (native ?? "generic")
+      : (coordinate?.ecosystem ?? native);
   const key = ecosystem?.toLowerCase() ?? null;
   const registry = key && (registries.get(key) ?? key);
   const locationId = installationKey(artifactName, version, registry);
