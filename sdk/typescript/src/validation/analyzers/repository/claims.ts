@@ -6,7 +6,7 @@ import {
 } from "../../advisory.js";
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
-import { pnpmPackageId } from "../../../locked-node.js";
+import { pnpmRelease } from "../../../locked-node.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
@@ -291,8 +291,8 @@ function pnpmVersions(name: string, excerpt: string) {
       )
         return;
       if (typeof id !== "string") return;
-      const match = pnpmPackageId.exec(id);
-      if (match?.[1] === name) versions.push(match[2]!);
+      const pin = pnpmRelease(id);
+      if (pin?.name === name) versions.push(pin.version);
       else if (importer) versions.push(id.split(/[(_]/u)[0]!);
     },
   });

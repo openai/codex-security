@@ -65,6 +65,7 @@ test("pnpm reads package releases once across peers, excluding local and Git sou
 /codec/2.0.0_peer@4: {}
 codec/2.0.1_peer@4.0.0: {}
 registry.example.org/codec/2.1.0_peer@4: {}
+registry.example.org/1.2.3-parser@2.1.1: {}
 localhost+4873/@lib/codec@2.2.0(peer@3): {}
 local@link:../local: {}
 archive@1.0.0: {resolution: {tarball: 'file:../local.tgz'}}
@@ -83,6 +84,7 @@ snapshots:
     { ecosystem: "npm", name: "codec", version: "2.0.0" },
     { ecosystem: "npm", name: "codec", version: "2.0.1" },
     { ecosystem: "npm", name: "codec", version: "2.1.0" },
+    { ecosystem: "npm", name: "1.2.3-parser", version: "2.1.1" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.2.0" },
   ];
   expect(lockfileParser("pnpm-lock.yaml")!(lock)).toEqual(expected);

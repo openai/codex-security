@@ -47,10 +47,18 @@ export function npmPackages(text: string) {
   return distinctReleases(pins);
 }
 
-// Older IDs can have a registry host and +port. In name/1.2.3_peer@4
-// the first segment is the package, even without a leading slash.
-export const pnpmPackageId =
-  /^(?:\/|[a-zA-Z0-9][\w.-]*(?:\+\d+)?\/(?!v?\d+\.\d+\.\d+[-+_(]))?((?:@[^/]+\/)?[^/@:]+)[@/]([^(_]+)/u;
+// Parse the bare ID first: in name/1.2.3_peer@4, name isn't a host.
+export function pnpmRelease(id: string) {
+  function release(key: string) {
+    const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(key);
+    if (match)
+      return packageRelease("npm", { name: match[1], version: match[2] })[0];
+  }
+  const pin = release(id);
+  if (pin) return pin;
+  const host = /^[a-zA-Z0-9][\w.-]*(?:\+\d+)?\//u.exec(id);
+  if (host) return release(id.slice(host[0].length));
+}
 
 type Warn = (message: string) => void;
 
@@ -124,12 +132,8 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
       if (!registryResolution(asRecord(entry["resolution"]))) continue;
     }
-    // pnpm 5 used /name/version; newer releases use name@version.
-    const match = pnpmPackageId.exec(id);
-    if (match)
-      pins.push(
-        ...packageRelease("npm", { name: match[1], version: match[2] }),
-      );
+    const pin = pnpmRelease(id);
+    if (pin) pins.push(pin);
   }
   if (repeated)
     warn?.(
