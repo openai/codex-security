@@ -716,6 +716,22 @@ describe("saved scan logs", () => {
     const logs = await read();
     expect(ids(logs)).toEqual(["child"]);
     expect(logs.events.slice(1)).toEqual([{ threadId: "child", event: audit }]);
+    // Restoring a native parent must not expose work that was out of scope
+    // when the child could only be found through the saved index.
+    const restored = await writeSession(home, "expired", [], {
+      parent: "worker",
+      timestamp: during,
+    });
+    await writeSession(home, "post-scan", [], {
+      parent: "child",
+      timestamp: later,
+    });
+    const withParent = await read();
+    expect(ids(withParent)).toEqual(["child", "expired"]);
+    expect(withParent.events.map(({ event }) => event)).not.toContainEqual(
+      followup,
+    );
+    unlinkSync(restored);
     await write("other");
     expect(ids(await read())).toEqual([]);
     await write("expired", before);

@@ -191,10 +191,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     );
   }
 
-  const startsAfterCompletion = (
-    timestamp: unknown,
-    end = options.logCompletedAt,
-  ) =>
+  const startsAfterCompletion = (timestamp: unknown, end: unknown) =>
     typeof end === "string" &&
     typeof timestamp === "string" &&
     compareTimestamps(timestamp, end) >= 0;
@@ -224,6 +221,18 @@ export async function readScanLogs(options: ScanLogOptions) {
     typeof startedAt === "string" &&
     compareTimestamps(timestamp, startedAt) >= 0 &&
     (windowEnd == null || compareTimestamps(timestamp, windowEnd) < 0);
+  // A worker can outlive its parent's file. Include saved IDs without
+  // widening traversal to other tasks in those threads.
+  const recovered = new Set<string>();
+  for (const link of options.rolloutSessions ?? []) {
+    if (included.has(link.threadId)) continue;
+    const session = logs.get(link.threadId)?.[0];
+    if (session?.parentThreadId === link.parentThreadId && inWindow(session))
+      recovered.add(link.threadId);
+  }
+  // An indexed worker keeps the same cutoff if a native parent log returns.
+  const endFor = (id: string) =>
+    recovered.has(id) ? windowEnd : options.logCompletedAt;
   if (
     options.scanDirectory &&
     typeof startedAt === "string" &&
@@ -286,22 +295,14 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   for (const parentId of traversed) {
     for (const session of children.get(parentId) ?? []) {
-      if (startsAfterCompletion(session.timestamp)) continue;
+      if (startsAfterCompletion(session.timestamp, endFor(parentId))) continue;
+      if (recovered.has(parentId) && !included.has(session.threadId))
+        recovered.add(session.threadId);
       included.add(session.threadId);
       traversed.add(session.threadId);
     }
   }
-  // A worker can outlive its parent's file. Include saved IDs without
-  // widening traversal to other tasks in those threads.
-  const recovered = new Set<string>();
-  for (const link of options.rolloutSessions ?? []) {
-    if (included.has(link.threadId)) continue;
-    const session = logs.get(link.threadId)?.[0];
-    if (session?.parentThreadId === link.parentThreadId && inWindow(session)) {
-      recovered.add(link.threadId);
-      included.add(link.threadId);
-    }
-  }
+  for (const id of recovered) included.add(id);
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
     throw damage.error;
@@ -327,7 +328,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     const { threadId } = session;
     // A legacy owner may have resumed after sealing. Bound newly recovered
     // workers by the same window that qualified them for this export.
-    const end = recovered.has(threadId) ? windowEnd : options.logCompletedAt;
+    const end = endFor(threadId);
     const logStart =
       options.completedAt === null || sessionStartedAt(end) !== null
         ? options.startedAt
