@@ -21,6 +21,7 @@ import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
 import { importModule, importPluginSource } from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
+import { open } from "./workbench-database-fixture.ts";
 
 const {
   setupTools,
@@ -105,6 +106,94 @@ function checkout(t: TestContext, source?: string) {
   }
   return { repository, linked, outputs, path, start, git: tools.git };
 }
+
+if (process.platform !== "win32")
+  test("Git beside the loaded plugin is trusted only for scans started there", async (t) => {
+    // Homebrew installs Git and npm's global packages in its prefix, which is
+    // a Git checkout. The Deep Scan engine starts in the loaded plugin.
+    const cwd = process.cwd();
+    t.after(() => process.chdir(cwd));
+    const { repository: repo, git } = checkout(t);
+    const outer = dirname(repo);
+    const prefix = join(outer, "brew");
+    execFileSync(git, ["init", "-q", prefix]);
+    const plugin = join(prefix, "lib/node_modules/plugin");
+    mkdirSync(join(plugin, "mcp"), { recursive: true });
+    mkdirSync(join(prefix, "Cellar/git/1/bin"), { recursive: true });
+    const cellarGit = join(prefix, "Cellar/git/1/bin/git");
+    copyFileSync("/usr/bin/git", cellarGit);
+    mkdirSync(join(prefix, "bin"));
+    symlinkSync("../Cellar/git/1/bin/git", join(prefix, "bin/git"));
+    const app = await importModule({
+      define: {
+        __dirname: JSON.stringify(join(plugin, "mcp")),
+        "process.execPath": JSON.stringify(
+          join(prefix, "Cellar/node/1/bin/node"),
+        ),
+      },
+      stdin: {
+        contents: `
+        export { applyMigrations } from "./migrations";
+        export { stableTargetId } from "./repository-migrations";
+        export { setupTools } from "./repository-scope";`,
+        resolveDir: resolve(import.meta.dirname, "../src/workbench"),
+      },
+    });
+    const brewGit = join(prefix, "bin/git");
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    const refused = /outside the protected repository/;
+
+    process.chdir(plugin);
+    assert.equal(app.setupTools(repo).git, cellarGit);
+    rmSync(brewGit);
+    assert.equal(app.setupTools(repo).git, "");
+    process.env.CODEX_SECURITY_GIT = cellarGit;
+    assert.equal(app.setupTools(repo).git, cellarGit);
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    symlinkSync("../Cellar/git/1/bin/git", brewGit);
+    for (const target of [prefix, join(prefix, "lib")])
+      assert.throws(() => app.setupTools(target), refused);
+    const database = open(t);
+    database
+      .prepare(
+        `INSERT INTO security_targets
+      (id,current_path,display_name,created_at,updated_at,git_checkout_root)
+      VALUES (?,?,'repo','created','updated',?)`,
+      )
+      .run(app.stableTargetId(repo), repo, repo);
+    database
+      .prepare(
+        "INSERT INTO workspaces (id,target_path,created_at,updated_at) VALUES ('ws',?,'created','updated')",
+      )
+      .run(repo);
+    database.exec("DROP INDEX scans_by_target");
+    app.applyMigrations(database);
+    const { identity } = database
+      .prepare("SELECT repository_identity AS identity FROM security_targets")
+      .get()!;
+    assert.equal(typeof identity, "string");
+
+    // The SDK may also select a project-local wrapper on PATH.
+    const bin = join(prefix, "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    const script = join(bin, "git");
+    writeFileSync(script, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    process.env.CODEX_SECURITY_GIT = script;
+    assert.throws(() => app.setupTools(repo), refused);
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    process.chdir(prefix);
+    assert.throws(() => app.setupTools(repo), refused);
+    process.chdir(plugin);
+    mkdirSync(join(plugin, "bin"));
+    symlinkSync("/usr/bin/git", join(plugin, "bin/git"));
+    process.env.CODEX_SECURITY_GIT = join(plugin, "bin/git");
+    assert.throws(() => app.setupTools(repo), refused);
+
+    // A portable installation inside a project cannot exempt that project.
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    execFileSync(git, ["init", "-q", outer]);
+    assert.throws(() => app.setupTools(repo), refused);
+  });
 
 test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
   const { repository, linked, outputs, path, start } = checkout(t);
