@@ -15,6 +15,7 @@
 # Staged by scripts/sync-patchflow.mjs from the standalone plugin.
 /multi-pass/
 /src/checkmarx-encoding.ts
+/src/contract-helpers.ts
 /src/executable-path.ts
 /src/finding-csv-rows.ts
 /src/finding-store.ts

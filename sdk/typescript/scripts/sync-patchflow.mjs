@@ -8,6 +8,7 @@ const sdk = resolve(import.meta.dirname, "..");
 const plugin = resolve(sdk, "../../plugins/codex-security");
 for (const module of [
   "checkmarx-encoding",
+  "contract-helpers",
   "executable-path",
   "finding-csv-rows",
   "finding-store",
