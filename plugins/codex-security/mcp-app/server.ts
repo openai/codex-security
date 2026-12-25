@@ -44,7 +44,8 @@ import {
   DeepScanCoordinatorRegistry,
   DeepScanCoordinator,
 } from "./src/deep-scan/registry.js";
-import { discoveryDeadlineAt } from "./src/deep-scan/deadline.js";
+import { invalidDeadline } from "./src/deep-scan/deadline.js";
+import { usagePauseSchema } from "./src/deep-scan/response.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
 import type { DeepScanParentTurn } from "./src/deep-scan/permission-profile-preflight.js";
 import {
@@ -1432,9 +1433,9 @@ export function createCodexSecurityServer(): McpServer {
           : "Loaded Codex Security scan context.";
       const progress = asRecord(scan?.progress);
       const running = !occurrenceId && progress?.status === "running";
-      const paused = running && progress.resumeAvailable === true;
+      const paused = running && progress.pauseReason === "usage_limit";
       if (paused)
-        guidance = pausedScanGuidance(scanId, pauseFields.parse(progress));
+        guidance = pausedScanGuidance(scanId, usagePauseSchema.parse(progress));
       else if (running && progress.independentReviews)
         guidance = deepScanWaitGuidance;
       if (running && !paused && scan?.includeDependencies === true) {
@@ -1992,22 +1993,18 @@ const deepScanWaitGuidance =
   "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
   "Never rejoin after cancellation, refusal or a terminal error.";
 
-const pauseFields = z.object({
-  resumeGeneration: positiveInteger,
-  discoveryDeadlineAt: z.iso.datetime().optional().catch(undefined),
-});
-
 function pausedScanGuidance(
   scanId: string,
-  pause: z.infer<typeof pauseFields>,
+  pause: z.infer<typeof usagePauseSchema>,
 ) {
+  const reason = `Deep Scan ${scanId} paused at a usage limit.`;
+  if (!pause.resumeAvailable) return `${reason} ${invalidDeadline}`;
   const { resumeGeneration: generation, discoveryDeadlineAt: deadline } = pause;
-  const recovery = !deadline
-    ? "The discovery deadline is unavailable. It is unclear whether time remains for new discovery."
-    : Date.now() >= Date.parse(deadline)
+  const recovery =
+    Date.now() >= Date.parse(deadline)
       ? `The discovery deadline expired at ${deadline} (UTC). Resume cannot start new discovery.`
       : `Until the deadline at ${deadline} (UTC), resume can continue discovery and reuse accepted reviews.`;
-  return `Deep Scan ${scanId} paused at a usage limit. ${recovery} After expiry, comparing and reporting saved evidence may still use tokens. Tell the user the scan ID, deadline and what resuming can do, then end this turn. After the allowance resets, call start_codex_security_deep_scan in the owning thread with this scanId, resumeGeneration ${generation} and any original handoffClaimToken.`;
+  return `${reason} ${recovery} After expiry, comparing and reporting saved evidence may still use tokens. Tell the user the scan ID, deadline and what resuming can do, then end this turn. After the allowance resets, call start_codex_security_deep_scan in the owning thread with this scanId, resumeGeneration ${generation} and any original handoffClaimToken.`;
 }
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
@@ -2274,27 +2271,18 @@ function deepScanTerminalResult(
       instructions + validationCompletionText(asRecord(completion?.validation)),
     );
   }
-  if (run.status === "canceled" || run.resumeAvailable) {
+  if (run.status === "canceled" || run.usagePause) {
     if (run.status === "canceled" && run.error?.trim())
       return toolErrorResult(deepScanFailureMessage(run));
-    const pause = run.resumeAvailable
-      ? pauseFields.parse({
-          resumeGeneration: run.coordinatorGeneration,
-          discoveryDeadlineAt: discoveryDeadlineAt(
-            run.createdAt,
-            run.config.maxTimeHours,
-          ),
-        })
-      : undefined;
-    const instructions = pause
-      ? `${run.error} ${pausedScanGuidance(run.scanId, pause)}`
+    const instructions = run.usagePause
+      ? `${run.error} ${pausedScanGuidance(run.scanId, run.usagePause)}`
       : `Deep Scan ${run.scanId} was canceled. Saved findings and pending candidates remain available in the scan's retained results. Do not start additional scan work or claim complete coverage.`;
     return scanActionResult(
       {
         status: run.status,
         scanId: run.scanId,
         scanDir: run.scanDir,
-        ...(pause && { resumeAvailable: true, ...pause }),
+        ...run.usagePause,
         instructions,
       },
       instructions,

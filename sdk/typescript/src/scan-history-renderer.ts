@@ -186,7 +186,8 @@ export function renderScanHistory(
   const now = options.now ?? Date.now();
   const pauseMessage = ({ discoveryDeadlineAt }: z.infer<typeof progress>) => {
     const label = "Usage limit reached. Discovery deadline";
-    if (!discoveryDeadlineAt) return `${label} unavailable.`;
+    if (!discoveryDeadlineAt)
+      return `${label} unavailable. Cancel the paused scan and start a new one after the allowance resets.`;
     const utc = discoveryDeadlineAt
       .replace("T", " ")
       .replace(/(?:\.000)?Z$/u, " UTC");
@@ -528,8 +529,10 @@ export function renderScanHistory(
       wrap(value, 11, `  ${label}  `);
     if (status === "paused") {
       message(
-        strong("RESUME"),
-        `${pauseMessage(result.progress)} After the allowance resets, ask Codex to resume this scan ID in the owning thread.`,
+        strong("PAUSE"),
+        result.progress.discoveryDeadlineAt
+          ? `${pauseMessage(result.progress)} After the allowance resets, ask Codex to resume this scan ID in the owning thread.`
+          : pauseMessage(result.progress),
       );
     }
     if (canonicalCoverage)

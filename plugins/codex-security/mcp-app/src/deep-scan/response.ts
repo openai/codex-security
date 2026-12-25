@@ -61,6 +61,15 @@ const configSchema = z
     ...(maxTimeHours === undefined ? {} : { maxTimeHours }),
   }));
 
+export const usagePauseSchema = z.discriminatedUnion("resumeAvailable", [
+  z.object({ resumeAvailable: z.literal(false) }),
+  z.object({
+    resumeAvailable: z.literal(true),
+    resumeGeneration: z.int().positive(),
+    discoveryDeadlineAt: z.iso.datetime(),
+  }),
+]);
+
 // Check the config object before status, then its fields before the run fields.
 const runSchema = z.looseObject({ config: z.looseObject({}) }).pipe(
   z.object({
@@ -79,7 +88,7 @@ const runSchema = z.looseObject({ config: z.looseObject({}) }).pipe(
     filePaths: z.array(z.string()).optional(),
     scanId: requiredString,
     sdkOwnsCompletion: z.boolean().optional(),
-    resumeAvailable: z.boolean().optional(),
+    usagePause: usagePauseSchema.optional(),
     quotaResumed: z.boolean().optional(),
     model: optionalString,
     reasoningEffort: optionalString,

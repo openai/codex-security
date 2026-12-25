@@ -790,6 +790,11 @@ lifecycle(
         createdAt,
         scanId,
       );
+    setStart("invalid");
+    const invalid = await next.success(startTool, { scanId }, later);
+    assert.equal(invalid.resumeAvailable, false);
+    assert.equal(invalid.resumeGeneration, undefined);
+    assert.match(invalid.instructions, /deadline.*Cancel the paused scan/);
     setStart("2000-01-01T00:00:00Z");
     const expired = await next.success(startTool, { scanId }, later);
     assert.match(
@@ -804,7 +809,7 @@ lifecycle(
       { scanId, phase: "validation" },
       later,
     );
-    assert.match(toolError(progress), /Resume the paused Deep Scan/);
+    assert.match(toolError(progress), /interrupted Deep Scan/);
     // Stop the resumed owner before another process joins the expired lease.
     const resuming = await fixture.connect();
     await resuming.start(resume, later);

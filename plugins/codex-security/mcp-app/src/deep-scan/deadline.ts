@@ -1,5 +1,8 @@
 import { completionTime } from "../workbench/completion-time.ts";
 
+export const invalidDeadline =
+  "Cannot verify the original discovery deadline. Cancel the paused scan and start a new one after the allowance resets.";
+
 // Saved runs have microsecond precision. Round up once, before adding
 // epoch seconds, so discovery, progress and finalization share a cutoff.
 export function discoveryCutoff(

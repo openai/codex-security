@@ -491,7 +491,7 @@ test("an interrupted publication can replay only the same reason and manifest", 
   const message = "Synthetic failure after publication";
   const failed = await store.fail(run.scanId, message, status);
   assert.equal(failed.status, status);
-  assert.equal(failed.resumeAvailable, undefined);
+  assert.equal(failed.usagePause, undefined);
   assert.equal(
     failed.manifestPath,
     path.join(run.scanDir, "scan-manifest.json"),

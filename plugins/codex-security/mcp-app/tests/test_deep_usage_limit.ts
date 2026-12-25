@@ -109,7 +109,7 @@ test("quota interruption requires the owning thread, claim, generation and concu
   await dispatch("pending");
   const paused = await pause();
   assert.equal(paused.status, "interrupted");
-  assert.equal(paused.resumeAvailable, true);
+  assert.equal(paused.usagePause?.resumeAvailable, true);
   await assert.rejects(claim(), /another continuation/);
   await assert.rejects(start(2), /another continuation/);
   await assert.rejects(
@@ -158,8 +158,8 @@ test("progress and history show a quota pause until explicit resume", async (t) 
     for (const p of [scan.progress, scans[0].progress]) {
       assert.equal(p.status, "running");
       assert.equal(p.pauseReason, paused ? "usage_limit" : undefined);
-      assert.equal(p.resumeGeneration, paused ? 2 : undefined);
-      assert.equal(p.resumeAvailable, paused ? true : undefined);
+      assert.equal(p.resumeGeneration, deadline ? 2 : undefined);
+      assert.equal(p.resumeAvailable, paused ? Boolean(deadline) : undefined);
       assert.equal(p.discoveryDeadlineAt, deadline);
     }
   };
@@ -180,8 +180,10 @@ test("progress and history show a quota pause until explicit resume", async (t) 
     ["2000-01-02T01:00:00Z", Buffer.from([1])],
   ] as const) {
     setDeadline.run(startTime, hours);
-    if (typeof startTime === "string")
+    if (typeof startTime === "string") {
+      assert.equal((await start()).deepScan.usagePause?.resumeAvailable, false);
       await assert.rejects(start(2), /original discovery deadline/);
+    }
     await check(true);
   }
   // An offset start and a fractional millisecond cutoff exercise UTC
@@ -198,7 +200,7 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   await check(false);
   // A later terminal interruption retains the historical pause marker.
   db.exec("UPDATE deep_scan_runs SET status='interrupted',phase='terminal'");
-  assert.equal((await start()).deepScan.resumeAvailable, undefined);
+  assert.equal((await start()).deepScan.usagePause, undefined);
 });
 
 for (const failures of [
@@ -221,9 +223,9 @@ for (const failures of [
     if (failures.includes(policy)) {
       assert.equal(final.error, policy);
       assert.equal(final.status, "failed");
-      assert.equal(final.resumeAvailable, undefined);
+      assert.equal(final.usagePause, undefined);
     } else {
-      assert.equal(final.resumeAvailable, true);
+      assert.equal(final.usagePause?.resumeAvailable, true);
       assert.deepEqual(await pause(final.coordinatorGeneration), final);
       const resumed = await start(final.coordinatorGeneration);
       assert.equal(resumed.deepScan.dispatchedCount, 0);
@@ -259,7 +261,7 @@ test("legacy interruptions cannot resume or bypass launch consent", async (t) =>
     "UPDATE deep_scan_runs SET status='interrupted',error_message=?",
   ).run(quota);
   await assert.rejects(pause(), /immutable/);
-  assert.equal((await start()).deepScan.resumeAvailable, undefined);
+  assert.equal((await start()).deepScan.usagePause, undefined);
   await assert.rejects(start(2), /Cannot verify/);
   assert.equal((await otherThread(f)).confirmationRequired, true);
 });
@@ -277,7 +279,7 @@ for (const sdk of [true, false]) {
     const final = await pause(2, message);
     assert.equal(final.status, "failed");
     assert.equal(final.error, message);
-    assert.equal(final.resumeAvailable, undefined);
+    assert.equal(final.usagePause, undefined);
     assert.deepEqual(await pause(2, message), final);
     if (sdk) {
       db.prepare("UPDATE scans SET failure_message=?").run(quota);
@@ -408,7 +410,7 @@ gitTest("a busy writer forces resume to recheck the checkout", async (f, t) => {
     },
   );
   await assert.rejects(start(2), /revision or contents changed/);
-  assert.equal((await start()).deepScan.resumeAvailable, true);
+  assert.equal((await start()).deepScan.usagePause?.resumeAvailable, true);
 });
 
 gitTest("replacing .git prevents takeover", async (f) => {
@@ -432,7 +434,7 @@ gitTest("a missing inventory prevents a pause", async (f) => {
   await worker.fail(quota);
   const stopped = await pause();
   assert.equal(stopped.status, "failed");
-  assert.equal(stopped.resumeAvailable, undefined);
+  assert.equal(stopped.usagePause, undefined);
   assert.match(stopped.error, /usage limit.*inventory is unavailable/);
   assert.deepEqual(await pause(), stopped);
 });

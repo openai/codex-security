@@ -1,4 +1,5 @@
-import { resumablePause } from "./quota-state";
+import { pausedProgress, pauseDetails } from "./quota-state";
+import { invalidDeadline } from "../deep-scan/deadline";
 import { concurrentConfirmation } from "./deep-admission";
 import { instructionDigest } from "./instruction-digest";
 import { requireClaim } from "./scan-owner";
@@ -116,7 +117,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
          'stopAfterConsecutiveErrors', stop_after_consecutive_errors, 'maxDiscoveryRuns', max_discovery_runs)
     ) AS BLOB) AS state,
     max_time_hours, cancel_requested, canonical_inventory_path,
-    CASE WHEN status='interrupted' THEN (SELECT 1 FROM scans WHERE scans.id=run.scan_id AND ${resumablePause}) END AS pause,
+    CASE WHEN status='interrupted' THEN (SELECT ${pauseDetails} FROM scans WHERE scans.id=run.scan_id) END AS pause,
     CAST(discovery_user_context_json AS BLOB) AS context,
     CAST(error_message AS BLOB) AS original, CAST(publication_error_message AS BLOB) AS publication
     FROM deep_scan_runs run WHERE scan_id = ?
@@ -148,7 +149,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
-      ...(row.pause ? { resumeAvailable: true } : {}),
+      ...(row.pause && { usagePause: pausedProgress(row.pause) }),
       config: { ...state.config, maxTimeHours: row.max_time_hours as number },
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
@@ -308,10 +309,12 @@ export async function deepScanCommand(
       ) {
         const lease: z.infer<typeof claim> = request;
         if (resume) {
-          if (!state.resumeAvailable)
+          if (!state.usagePause)
             throw new Error(
               "Cannot verify the usage-limit pause or original snapshot. Cancel the paused scan before starting a new one.",
             );
+          if (!state.usagePause.resumeAvailable)
+            throw new Error(invalidDeadline);
           const pending = concurrentConfirmation(
             db,
             request.confirmedConcurrentScanId,

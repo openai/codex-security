@@ -225,7 +225,7 @@ function authorize(
       )
       .get(args.scanId);
     if (coordinator?.status === "interrupted")
-      throw new Error("Resume the paused Deep Scan before updating progress.");
+      throw new Error("Cannot update progress for an interrupted Deep Scan.");
     const running = coordinator?.status === "running";
     if (running && args.modelUpdate && !scan.row.cli) {
       if (

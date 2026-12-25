@@ -51,7 +51,12 @@ describe("scan history renderer", () => {
         expect(text).not.toContain("RUNNING");
       }
     }
-    expect(show(paused)).toContain("deadline unavailable");
+    const invalid = show({
+      ...paused,
+      progress: { ...paused.progress, resumeAvailable: false },
+    }).replace(/\s+/gu, " ");
+    expect(invalid).toContain("deadline unavailable. Cancel the paused scan");
+    expect(invalid).not.toContain("ask Codex to resume");
     const resumed = show({
       ...paused,
       progress: { status: "running", discoveryDeadlineAt },

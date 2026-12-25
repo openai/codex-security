@@ -996,6 +996,7 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   const store = new FakeStore(run);
   const heartbeatCoordinator = mock.fn(async () => {});
   store.heartbeatCoordinator = heartbeatCoordinator;
+  const reported: DeepScanLogEvent["reason"][] = [];
   let reads = 0;
   store.get = async () => {
     reads += 1;
@@ -1019,9 +1020,13 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
     clock: immediateClock,
     threadId: "thread-fixture",
     heartbeatIntervalMs: 5,
+    log: ({ event, reason }: DeepScanLogEvent) => {
+      if (event === "coordinator_terminal") reported.push(reason);
+    },
   });
   coordinator.start();
   const current = await coordinator.wait(undefined, 2_000);
+  assert.deepEqual(reported, ["capped"]);
   await eventually(() => executor.runningDiscovery === 0);
   await new Promise((resolve) => setTimeout(resolve, 25));
 
@@ -1802,13 +1807,22 @@ async function pendingPause() {
       onStopped: async () => assert.fail("A pause cannot seal results"),
       ...options,
     });
-  return { store, run, start };
+  const paused: DeepScanRunState = {
+    ...run,
+    status: "interrupted",
+    usagePause: {
+      resumeAvailable: true,
+      resumeGeneration: 2,
+      discoveryDeadlineAt: "2000-01-01T00:00:00Z",
+    },
+  };
+  return { store, run, start, paused };
 }
 
 for (const reader of ["cleanup", "heartbeat"])
   test(`a delayed quota reply follows the resumed owner (${reader})`, async () => {
     const observed = Promise.withResolvers<void>();
-    const { store, run, start } = await pendingPause();
+    const { store, start, paused } = await pendingPause();
     store.fail = async () => {
       store.run.coordinatorGeneration = 3;
       if (reader === "heartbeat") {
@@ -1819,7 +1833,7 @@ for (const reader of ["cleanup", "heartbeat"])
           return get(...args);
         };
       }
-      return { ...run, status: "interrupted", resumeAvailable: true };
+      return paused;
     };
     const coordinator = start({
       heartbeatIntervalMs: reader === "heartbeat" ? 10 : 60000,
@@ -1832,12 +1846,12 @@ for (const reader of ["cleanup", "heartbeat"])
     const terminal = await coordinator.wait(undefined, 5_000);
     assert.equal(terminal?.status, "succeeded");
     assert.equal(terminal.coordinatorGeneration, 3);
-    assert.equal(terminal.resumeAvailable, undefined);
+    assert.equal(terminal.usagePause, undefined);
   });
 
 for (const outcome of ["takeover", "unavailable", "failed"])
   test(`a quota pause admits parent cancellation during cleanup (${outcome})`, async (t) => {
-    const { store, run, start } = await pendingPause();
+    const { store, run, start, paused } = await pendingPause();
     const reading = pausePoint();
     const takeover = outcome === "takeover";
     store.fail = async () => {
@@ -1852,7 +1866,7 @@ for (const outcome of ["takeover", "unavailable", "failed"])
         void coordinator.renewHeartbeat();
         await reading.entered;
       }
-      return { ...run, status: "interrupted", resumeAvailable: true };
+      return paused;
     };
     const observeReplacement = t.mock.fn(async () => run);
     const coordinator = start({ observeReplacement });
@@ -1879,7 +1893,7 @@ for (const outcome of ["takeover", "unavailable", "failed"])
       terminal.error ?? undefined,
       failed ? "parent failed" : undefined,
     );
-    assert.equal(terminal.resumeAvailable, undefined);
+    assert.equal(terminal.usagePause, undefined);
   });
 
 for (const confirmation of ["none", "retry", "cleanup"]) {

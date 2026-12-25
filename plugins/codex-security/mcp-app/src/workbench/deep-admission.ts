@@ -1,4 +1,4 @@
-import { resumablePause } from "./quota-state";
+import { usagePause } from "./quota-state";
 import type { DatabaseSync } from "node:sqlite";
 import { hash } from "node:crypto";
 import { coordinatorLeaseLive, DeepStateUnavailable } from "./deep-coordinator";
@@ -34,7 +34,7 @@ export function otherRunningDeepScans(
     SELECT json_object('scanId',id,'startedAt',started_at,'updatedAt',updated_at,
       'phase',phase,'targetPath',target_path) AS data
     FROM scans WHERE mode='deep' AND status='running' AND id IS NOT ?
-    AND NOT EXISTS (SELECT 1 FROM deep_scan_runs run WHERE scan_id=scans.id AND ${resumablePause})
+    AND NOT EXISTS (SELECT 1 FROM deep_scan_runs run WHERE scan_id=scans.id AND ${usagePause})
     ORDER BY updated_at DESC, started_at DESC, id
   `,
     )

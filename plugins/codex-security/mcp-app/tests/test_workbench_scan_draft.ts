@@ -356,7 +356,7 @@ test(
       );
       await assert.rejects(
         f.native(writeCommand, f.req),
-        /Resume the paused Deep Scan/,
+        /interrupted Deep Scan/,
       );
     }
     for (const name of [

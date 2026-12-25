@@ -125,7 +125,7 @@ function deepPublication(
     )
     .get(id);
   if (run?.status === "interrupted")
-    throw new Error("Resume the paused Deep Scan before writing a draft.");
+    throw new Error("Cannot write a draft for an interrupted Deep Scan.");
   const selected =
     run?.manifest_path === join(String(scan.scan_dir), manifestName);
   if (publication == null) {

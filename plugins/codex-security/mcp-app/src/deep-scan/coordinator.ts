@@ -233,8 +233,8 @@ export class DeepScanCoordinator {
 
   private markCanceled() {
     this.state = { ...this.state, status: "canceled" };
-    if (this.state.resumeAvailable) {
-      delete this.state.resumeAvailable;
+    if (this.state.usagePause) {
+      delete this.state.usagePause;
       delete this.state.error;
     }
   }
@@ -260,7 +260,7 @@ export class DeepScanCoordinator {
       !this.canceled &&
       !this.failurePersisted &&
       this.state.status !== "canceled" &&
-      (this.state.status !== "interrupted" || this.state.resumeAvailable)
+      (this.state.status !== "interrupted" || this.state.usagePause)
     );
   }
 
@@ -280,7 +280,7 @@ export class DeepScanCoordinator {
       if (parent.status !== "running" || !this.canPersistCancellation()) return;
 
       // Stop observing a resumed owner before waiting for writer cleanup.
-      if (this.state.status === "running" || this.state.resumeAvailable)
+      if (this.state.status === "running" || this.state.usagePause)
         this.cancel(reason);
       await this.cancellationReady.promise;
       if (this.failurePersisted) return;
@@ -337,12 +337,12 @@ export class DeepScanCoordinator {
   }
 
   failExternallyPersisted(reason: string | undefined): void {
-    if (this.terminal || (this.externallyFailed && !this.state.resumeAvailable))
+    if (this.terminal || (this.externallyFailed && !this.state.usagePause))
       return;
     this.externallyFailed = true;
     this.failurePersisted = true;
     this.state = { ...this.state, status: "failed", error: reason };
-    delete this.state.resumeAvailable;
+    delete this.state.usagePause;
     this.log({
       event: "coordinator_external_failure",
       scanId: this.state.scanId,
@@ -413,13 +413,7 @@ export class DeepScanCoordinator {
         manifestPath: join(this.state.scanDir, "scan-manifest.json"),
         omittedWorkerIds: [],
       });
-      if (this.canceled || this.externallyFailed) return;
-      this.state = completed;
-      this.log({
-        event: "coordinator_terminal",
-        scanId: this.state.scanId,
-        reason: loopResult.reason,
-      });
+      if (!this.canceled && !this.externallyFailed) this.state = completed;
     } catch (error) {
       if (this.canceled) return;
       const change = confirmedOwnershipChange(error, this.state.scanId);
@@ -467,7 +461,7 @@ export class DeepScanCoordinator {
           current &&
           !this.canceled &&
           ((unconfirmedPause && this.state.status === "running") ||
-            this.state.resumeAvailable)
+            this.state.usagePause)
         )
           await this.followOwner(current);
         const stopped =
@@ -525,6 +519,14 @@ export class DeepScanCoordinator {
       if (this.canceled && !this.failurePersisted) this.markCanceled();
       if (unconfirmedPause && this.state.status === "running")
         throw unconfirmedPause;
+      // A heartbeat can read the committed finish before finish() replies.
+      const { status, scanId, terminalReason } = this.state;
+      if (status === "succeeded")
+        this.log({
+          event: "coordinator_terminal",
+          scanId,
+          reason: terminalReason,
+        });
       if (this.stopLocally())
         this.terminalResult.resolve(cloneState(this.state));
     }
@@ -670,8 +672,7 @@ export class DeepScanCoordinator {
       this.state.coordinatorGeneration !== undefined &&
       current.coordinatorGeneration > this.state.coordinatorGeneration;
     if (!newer && current.status === "running") return false;
-    if (!newer && this.state.resumeAvailable && current.resumeAvailable)
-      return true;
+    if (!newer && this.state.usagePause && current.usagePause) return true;
 
     this.externallyFailed = true;
     this.state = current;
