@@ -746,8 +746,8 @@ export function affectedByOsvEntry(
     !version.includes("+") &&
     ranges.some((range) => range.type === "ECOSYSTEM");
   const matches =
-    ecosystem === "PyPI"
-      ? pythonListMatches(version, versions, publicRange)
+    ecosystem === "PyPI" && versions.length
+      ? [pythonListMatches(version, versions, publicRange)]
       : versions.map((listed) => {
           if (ecosystem === "Go" || ecosystem === "npm")
             return listed.replace(/^v/u, "") === version.replace(/^v/u, "");

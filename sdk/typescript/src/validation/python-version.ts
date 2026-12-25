@@ -53,14 +53,19 @@ function order(a: bigint | number, b: bigint | number) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compare(a: Version, b: Version) {
-  if (a.epoch !== b.epoch) return order(a.epoch, b.epoch);
+function compareRelease(a: Version, b: Version) {
   for (let i = 0; i < Math.max(a.release.length, b.release.length); i++) {
     const diff = order(a.release[i] ?? 0n, b.release[i] ?? 0n);
     if (diff) return diff;
   }
+  return 0;
+}
+
+function compare(a: Version, b: Version) {
   // A post-release follows its base. A dev build precedes its release.
   return (
+    order(a.epoch, b.epoch) ||
+    compareRelease(a, b) ||
     phase(a) - phase(b) ||
     order(a.serial, b.serial) ||
     order(a.post ?? -1n, b.post ?? -1n) ||
@@ -127,23 +132,27 @@ export function pythonListMatches(
   publicRange: boolean,
 ) {
   const candidate = parse(version);
-  if (!candidate) return listed.length ? [undefined] : [];
-  const release = candidate.release.join(".");
-  const results = listed.flatMap((name) => {
+  if (!candidate) return;
+  let comparable = false;
+  let unknown = false;
+  for (const name of listed) {
     const bound = parse(name);
-    if (bound) return matches(candidate, "==", bound);
-    // A mixed list with a public release range can also contain source tags
-    // like nltk's 2.0.1rc2-git. Never infer a release from arbitrary digits.
-    if (!publicRange) return undefined;
-    if (name === "trunk" || name === "nightly-binary") return [];
-    const tag = parse(
-      name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, ""),
-    );
-    if (tag && comparePythonVersions(tag.release.join("."), release) !== 0)
-      return [];
-    return undefined;
-  });
-  return listed.length && !results.length ? [undefined] : results;
+    if (bound) {
+      if (matches(candidate, "==", bound)) return true;
+      comparable = true;
+      continue;
+    }
+    // Ignore known source tags only alongside real versions and a public range.
+    if (publicRange) {
+      if (name === "trunk" || name === "nightly-binary") continue;
+      const tag = parse(
+        name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, ""),
+      );
+      if (tag && compareRelease(tag, candidate) !== 0) continue;
+    }
+    unknown = true;
+  }
+  if (comparable && !unknown) return false;
 }
 
 export function pythonRangeMatches(version: string, range: string) {
