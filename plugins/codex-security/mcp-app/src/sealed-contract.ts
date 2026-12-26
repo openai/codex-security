@@ -660,6 +660,8 @@ const inventoryStrategies = {
 // Interrupted drafts may lack an ID or scope paths. Leave defaults to the
 // recovery path and keep the original review evidence for final validation.
 const paths = z.array(z.string()).optional();
+type RawReview = NonNullable<Scan["reviewState"]> &
+  Partial<Record<"surfaces" | "deferred" | "explicitExclusions", unknown>>;
 const reviewInput = z.object({
   id: z.string().nullish(),
   mode: z
@@ -670,7 +672,7 @@ const reviewInput = z.object({
     .optional(),
   scope: z.object({ includePaths: paths, excludePaths: paths }),
   review: z.object({ excludedPaths: paths }).optional(),
-  reviewState: z.custom<NonNullable<Scan["reviewState"]>>(isRecord).optional(),
+  reviewState: z.custom<RawReview>(isRecord).optional(),
 });
 
 export function reviewSummary(

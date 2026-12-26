@@ -334,6 +334,8 @@ const coverageDocument = z.looseObject({
     .optional(),
 });
 
+// Generation only. Metadata adds conditions such as required target identity.
+// Validate sealed documents with the emitted JSON Schemas in sealed-contract.ts.
 export const canonicalSchemaDocuments = {
   "patch-risk-assessment": {
     title: "Patch risk assessment",

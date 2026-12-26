@@ -68,25 +68,33 @@ function identify(
   return { output: output.join(""), calls };
 }
 
-function completed(name: string, conclusion = "success") {
+function completed(name: string, conclusion: string | null = "success") {
   return { name, status: "completed", conclusion };
 }
 
-test("release verification reports a failed packaged macOS check when publication is skipped", () => {
-  const release = workflow("node-release");
-  const jobName = release.jobs["macos-review-items"]!.name!;
-  const progress = renderProgress(
-    { "node-release": { status: "completed", conclusion: "failure" } },
-    {
-      "node-release": [
-        completed("verify"),
-        completed(jobName, "failure"),
-        completed("Publish npm and container images", "skipped"),
-      ],
-    },
-    false,
-  );
-  expect(progress).toContain("| Release verification | Failed |");
+test("verification requires at least one success and no unverified jobs", () => {
+  const packaged = workflow("node-release").jobs["macos-review-items"]!.name!;
+  for (const [verify, conclusion, expected] of [
+    ["skipped", "success", "Passed"],
+    ["skipped", "skipped", "Skipped"],
+    ["success", "failure", "Failed"],
+    ["success", "neutral", "Neutral"],
+    ["success", "stale", "Stale"],
+    ["success", null, "Not recorded"],
+  ] as const) {
+    const body = renderProgress(
+      { "node-release": { status: "completed", conclusion: "success" } },
+      {
+        "node-release": [
+          completed("verify", verify),
+          completed(packaged, conclusion),
+          completed("Publish npm and container images", "skipped"),
+        ],
+      },
+      false,
+    );
+    expect(body).toContain(`| Release verification | ${expected} |`);
+  }
 });
 
 test("connects the coordinator's job names to their release stages", () => {
@@ -122,6 +130,8 @@ test("connects the coordinator's job names to their release stages", () => {
     "Final release status",
   ])
     expect(body).toContain(`| ${row} | Passed |`);
+  finished.push(completed(jobs["action-rebuild"]!.name!, null));
+  expect(render()).toContain("| GitHub Action | Not recorded |");
 });
 
 test("main CI completions report independently of cutting a release", () => {
