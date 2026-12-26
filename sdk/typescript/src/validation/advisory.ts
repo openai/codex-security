@@ -656,11 +656,19 @@ function inRange(
 ): boolean | undefined {
   if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
   const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
-  function compare(left: string, right: string) {
+  function releases(left: string, right: string) {
     if (semver) return compareVersions("semver", left, right);
     if (ecosystem === "Maven") return compareMavenVersions(left, right);
     if (ecosystem === "PyPI") return comparePythonVersions(left, right);
     return releaseOrder.get(ecosystem)?.(left, right);
+  }
+  // A Maven release can follow two boundaries that have no known order
+  // between them, such as 1184.v1a and 1184.v2b.
+  let unordered = false;
+  function compare(left: string, right: string) {
+    const order = releases(left, right);
+    unordered ||= order === undefined;
+    return order;
   }
   if (compare(version, version) === undefined) return;
   // A public PyPI last_affected endpoint follows every local build of
@@ -716,7 +724,7 @@ function inRange(
   if (start === undefined) return false;
   const order = compareBound(start, end, kinds.has("last_affected"))!;
   // OSV doesn't define the order of a fix and introduction at the same release.
-  if (order === 0 && kinds.has("fixed")) return;
+  if (unordered || (order === 0 && kinds.has("fixed"))) return;
   return order > 0;
 }
 
