@@ -1,5 +1,12 @@
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { parse } from "yaml";
@@ -42,7 +49,8 @@ const steps = job.steps.flatMap((step) =>
 ) as Step[];
 const scan = steps.find((step) => step.name === "runScan")!;
 const sarif = steps.find((step) => step.name === "exportSarif")!;
-const temporaryDirectories = createTemporaryDirectoriesSync();
+const collect = steps.find((step) => step.name === "stageReports")!;
+const temporaryDirectories = createTemporaryDirectoriesSync(true);
 
 afterEach(temporaryDirectories.cleanup);
 
@@ -198,8 +206,11 @@ test("exports fingerprints and only signals readiness after a successful export"
   );
 });
 
-test("retains selected reports without copying raw state or credentials", () => {
-  const collect = steps.find((step) => step.name === "stageReports")!;
+// The Ubuntu staging step uses POSIX directory descriptors.
+const stageTest = test.skipIf(process.platform === "win32");
+const reportsReady = "##vso[task.setvariable variable=reportsReady]true\n";
+
+stageTest("retains only the selected reports", () => {
   const reports = ["findings.json", "report.md", "scan-manifest.json"];
   const result = runStep(collect, {}, [
     ...reports,
@@ -212,6 +223,76 @@ test("retains selected reports without copying raw state or credentials", () => 
     reports,
   );
   expect(runStep(collect).status).toBe(0);
+  const missing = runStep(collect, {
+    SCAN_DIRECTORY: join(result.directory, "missing"),
+  });
+  expect(missing.status).toBe(0);
+  expect(missing.stdout).toBe(reportsReady);
+});
+
+stageTest("skips linked reports and retains valid partial scan output", () => {
+  const root = temporaryDirectories.create("azure partial ");
+  const scanDir = join(root, "scan");
+  mkdirSync(scanDir);
+  const marker = join(root, "outside");
+  writeFileSync(marker, "outside marker");
+  symlinkSync(marker, join(scanDir, "report.md"));
+  linkSync(marker, join(scanDir, "scan-manifest.json"));
+  writeFileSync(join(scanDir, "findings.json"), "[]");
+
+  const result = runStep(collect, { SCAN_DIRECTORY: scanDir });
+  expect(result.status, result.stderr).toBe(0);
+  const reports = join(result.directory, "reports");
+  const staged = readdirSync(reports).map((name) => [
+    name,
+    readFileSync(join(reports, name), "utf8"),
+  ]);
+  expect(staged).toEqual([["findings.json", "[]"]]);
+  expect(result.stdout).toBe(reportsReady);
+});
+
+stageTest.each(["scan directory", "parent directory"])(
+  "does not stage reports through a linked %s",
+  (component) => {
+    const root = temporaryDirectories.create("azure linked ");
+    const outside = join(root, "outside");
+    const scanDir = join(outside, "scan");
+    mkdirSync(scanDir, { recursive: true });
+    writeFileSync(join(scanDir, "report.md"), "outside marker");
+    const linked = join(root, "linked");
+    const parent = component === "parent directory";
+    symlinkSync(parent ? outside : scanDir, linked);
+    const result = runStep(collect, {
+      SCAN_DIRECTORY: parent ? join(linked, "scan") : linked,
+    });
+    expect(readdirSync(join(result.directory, "reports"))).toEqual([]);
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe("");
+  },
+);
+
+stageTest("refuses a linked artifact directory even without a scan", () => {
+  const root = temporaryDirectories.create("azure artifact ");
+  const linked = join(root, "reports");
+  symlinkSync(root, linked);
+  const result = runStep(collect, {
+    SCAN_DIRECTORY: join(root, "missing"),
+    REPORT_DIRECTORY: linked,
+  });
+  expect(result.status).not.toBe(0);
+  expect(result.stdout).toBe("");
+});
+
+test("publishes after a failed scan only if staging succeeds", () => {
+  expect(collect.condition).toBe(
+    "and(succeededOrFailed(), ne(variables['scanExitCode'], 'not-started'))",
+  );
+  const publish = steps.find(
+    (step) => step.task === "PublishPipelineArtifact@1",
+  )!;
+  expect(publish.condition).toBe(
+    "and(succeededOrFailed(), eq(variables['reportsReady'], 'true'))",
+  );
 });
 
 test("uses the explicit target resource and keeps setup separate from scanning", () => {
