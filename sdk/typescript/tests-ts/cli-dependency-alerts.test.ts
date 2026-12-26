@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
+import { installedPackages } from "../src/installed-packages.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
@@ -72,6 +73,80 @@ test("dependency alerts exports locked releases without inference or source gran
   ]);
 });
 
+test("dependency alerts names uv releases it skipped until they are installed", async () => {
+  await using tmp = await scopedTemporaryDirectory("uv-mirror-");
+  const pin = (name: string, source: string, version = "1.0") =>
+    `[[package]]\nname = "${name}"\nversion = "${version}"\nsource = { ${source} }\n`;
+  const mirror = 'registry = "https://user:secret@mirror.example/simple"';
+  const pypi = 'registry = "https://pypi.org/simple"';
+  const app = pin("app", 'editable = "."') + pin("codec", mirror);
+  // The nested project gets "shared" from PyPI. The app uses a mirror.
+  const locks = {
+    api: app + pin("shared", mirror),
+    "api/worker":
+      pin("codec", 'registry = "broken:secret"', "1.0.0") +
+      pin("shared", pypi, "1.0.0"),
+  };
+  for (const [directory, text] of Object.entries(locks)) {
+    await mkdir(join(tmp.path, directory));
+    await writeFile(join(tmp.path, directory, "uv.lock"), text);
+  }
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = async () =>
+    osvArchive({
+      id: "GHSA-example",
+      affected: [
+        { package: { name: "codec", ecosystem: "PyPI" }, versions: ["1.0"] },
+      ],
+    });
+  async function alerts() {
+    const { runCli, stdout, stderr } = createCliTest(main);
+    expect(await runCli(["dependency", "alerts"], deps)).toBe(0);
+    const { results } = JSON.parse(stdout.text()).runs[0];
+    return { results, stderr: stderr.text() };
+  }
+  const strict = () =>
+    installedPackages({
+      repository: tmp.path,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    });
+  await expect(strict()).rejects.toThrow("Skipped 2 Python releases");
+  const skipped = await alerts();
+  expect(skipped.results).toEqual([]);
+  expect(skipped.stderr).not.toContain("secret");
+  expect(skipped.stderr).toContain(
+    "Skipped 2 Python releases in api/uv.lock, api/worker/uv.lock because the index (mirror.example, unknown) is not PyPI.",
+  );
+
+  async function install(dir: string, name: string, version = "1.0.0") {
+    const pkg = join(tmp.path, dir, ".venv", name + "-1.0.dist-info");
+    await mkdir(pkg, { recursive: true });
+    await writeFile(
+      join(pkg, "METADATA"),
+      `Name: ${name}\nVersion: ${version}\n`,
+    );
+  }
+  // A project with only public pins is still a separate installation.
+  await mkdir(join(tmp.path, "api/public"));
+  await writeFile(
+    join(tmp.path, "api/public/uv.lock"),
+    pin("codec", pypi, "1.0.0"),
+  );
+  await install("api/public", "codec");
+  await install("api/worker", "codec");
+  await install("api", "shared");
+  await install("api", "codec", "1.0.0+vendor");
+  await expect(strict()).rejects.toThrow(
+    "Skipped 1 Python release in api/uv.lock because",
+  );
+  await install("api", "codec");
+  expect(await strict()).toHaveLength(2);
+  const found = await alerts();
+  expect(found.results).toHaveLength(1);
+  expect(found.stderr).not.toContain("Skipped");
+});
+
 test("dependency alerts emits an empty SARIF run offline for an empty repository", async () => {
   await using tmp = await scopedTemporaryDirectory("no-dependencies-");
   const deps = dependencies({ currentDirectory: tmp.path });
@@ -79,6 +154,35 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
   const { runCli, stdout, stderr } = createCliTest(main);
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
+});
+
+test("dependency alerts summarizes unsupported lockfiles without changing SARIF", async () => {
+  await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
+  for (const lockfile of [
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "Pipfile.lock",
+    "pdm.lock",
+    "pylock.toml",
+    "gradle.lockfile",
+    "Gemfile.lock",
+    "composer.lock",
+    "packages.lock.json",
+  ])
+    await writeFile(join(tmp.path, lockfile), "");
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request");
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
+  expect(stderr.text()).toContain(
+    "11 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
+  );
+  expect(stderr.text()).toContain(
+    "Versions listed only there were not checked",
+  );
 });
 
 test("dependency alerts reports an OSV outage instead of an empty report", async () => {
