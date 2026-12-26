@@ -46,6 +46,9 @@ import { investigationOptions } from "./validation/options.js";
 import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
 import { investigationSkill } from "./validation/instructions.js";
 import {
+  createProviderProfile,
+  hasPrivateSettings,
+  type ProviderProfile,
   nativePermissionPreflight,
   preflightConfigOverrides,
   providerPreflightCommand,
@@ -2758,6 +2761,8 @@ async function runCodexSkillProcess(
 ): Promise<number> {
   let releaseCredentialHome: (() => Promise<void>) | undefined;
   let isolatedHome: string | undefined;
+  let validationProfile: ProviderProfile | undefined;
+  let coordinatorProvider: JsonObject | undefined;
   let adapter: Awaited<ReturnType<typeof startXaiAdapter>>;
   try {
     let apiKey: string | undefined;
@@ -2873,6 +2878,10 @@ async function runCodexSkillProcess(
         (validationProvider ||
           output.stackTarget ||
           output.appServer?.linkedEvidence);
+      const launchRoot =
+        validation || isolated
+          ? await preparePrivateLaunchRoot(protectedRoots)
+          : undefined;
       const checkHome = (path: string) =>
         requireOutputOutsideRepositories(protectedRoots, path, "runtime");
       if (stored) {
@@ -2900,16 +2909,43 @@ async function runCodexSkillProcess(
           if (value === undefined) delete credentialConfig[key];
           else credentialConfig[key] = value;
         }
-        if (typeof provider === "string")
-          credentialConfig["model_provider"] = provider;
-        else delete credentialConfig["model_provider"];
         delete credentialConfig["profile"];
-        if (typeof provider !== "string" || providerConfiguration === undefined)
-          delete credentialConfig["model_providers"];
-        else
-          credentialConfig["model_providers"] = {
-            [provider]: providerConfiguration,
+        delete credentialConfig["model_provider"];
+        delete credentialConfig["model_providers"];
+        if (validationProvider && hasPrivateSettings(providerConfiguration)) {
+          const definitions = {
+            model_providers: { [provider]: providerConfiguration },
           };
+          if (output.appServer) {
+            // App-server cannot load a named profile. Start it with only
+            // provider metadata, then pass private settings over stdin.
+            coordinatorProvider = definitions;
+            const startup = await providerPreflightCommand(
+              { command: command.command },
+              { model_provider: provider, ...definitions },
+            );
+            args = [...args, ...(startup.args ?? [])];
+          } else {
+            validationProfile = await createProviderProfile(
+              codexHome,
+              definitions,
+              { launchRoot },
+            );
+            args = [
+              ...args,
+              "--profile",
+              validationProfile.name,
+              "--config",
+              `model_provider=${quoteTomlString(provider)}`,
+            ];
+          }
+        } else if (typeof provider === "string") {
+          credentialConfig["model_provider"] = provider;
+          if (providerConfiguration !== undefined)
+            credentialConfig["model_providers"] = {
+              [provider]: providerConfiguration,
+            };
+        }
         await writeCredentialHomeConfig(codexHome, credentialConfig);
         const credentialsAvailable = await initialCredentialsAvailable(
           selected,
@@ -2987,8 +3023,7 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
-      if (validation || isolated) {
-        const root = await preparePrivateLaunchRoot(protectedRoots);
+      if (launchRoot) {
         const permissions = dependencyAgentPermissions(
           output.stackTarget && !output.readOnly ? output.directory : undefined,
           [
@@ -2996,7 +3031,7 @@ async function runCodexSkillProcess(
             await canonicalConfigPath(
               codexSecurityCredentialHome(processEnvironment),
             ),
-            root,
+            launchRoot,
           ],
         );
         args = [
@@ -3004,7 +3039,8 @@ async function runCodexSkillProcess(
           "--config",
           `permissions.dependency_investigation=${inlineToml(permissions)}`,
         ];
-        if (isolated) isolatedHome = await createIsolatedHome(root, checkHome);
+        if (isolated)
+          isolatedHome = await createIsolatedHome(launchRoot, checkHome);
       }
       if (isolatedHome) {
         if (validationProvider) {
@@ -3025,7 +3061,6 @@ async function runCodexSkillProcess(
         selected = { ...selected, CODEX_HOME: isolatedHome };
       }
       if (validationProvider) {
-        // Stored account auth already wrote the provider to its locked home.
         args = [
           ...args.filter((arg) => arg !== "--ignore-user-config"),
           "--config",
@@ -3129,6 +3164,11 @@ async function runCodexSkillProcess(
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
+        if (coordinatorProvider)
+          coordinatorProvider = mergeCodexOverrides(
+            coordinatorProvider,
+            adapter.config,
+          );
         // Validation already loaded provider settings from the private
         // home. Pass only the loopback URL and header mapping for the adapter.
         const routed = validation
@@ -3291,6 +3331,7 @@ async function runCodexSkillProcess(
                       checkPatchAccount,
                       checkPatchInstall,
                       modelProvider,
+                      coordinatorProvider,
                       onThreadStarted: releaseCredentialHome,
                       recovery,
                       input: invocation.stdin!,
@@ -3414,7 +3455,11 @@ async function runCodexSkillProcess(
     try {
       await adapter?.close();
     } finally {
-      await releaseCredentialHome?.();
+      try {
+        await validationProfile?.cleanup();
+      } finally {
+        await releaseCredentialHome?.();
+      }
       if (isolatedHome)
         await rm(isolatedHome, { recursive: true, force: true });
     }
@@ -14499,6 +14544,7 @@ export async function readSkillCommandOutput(
   appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly checkPatchAccount?: boolean;
+    readonly coordinatorProvider?: JsonObject;
     readonly checkPatchInstall?: Awaited<ReturnType<typeof patchInstallCheck>>;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
@@ -14780,7 +14826,11 @@ export async function readSkillCommandOutput(
           ? `Repository-local MCP server ${JSON.stringify(conflict)} conflicts with a selected investigation source.`
           : `Repository-local MCP server ${JSON.stringify(conflict)} overrides a configured integration; remove the repository override before verifying fixes.`,
       );
-    startThread(overrides);
+    startThread(
+      appServer.coordinatorProvider
+        ? { ...overrides, ...appServer.coordinatorProvider }
+        : overrides,
+    );
   }
   if (appServer !== undefined) {
     sendRequest(1, "initialize", {

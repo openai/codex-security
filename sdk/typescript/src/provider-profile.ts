@@ -159,7 +159,7 @@ async function linkPrivateProfile(path: string, target: string) {
 }
 
 // Environment-only mappings contain names and work without symlink privileges.
-function hasPrivateSettings(settings: unknown): boolean {
+export function hasPrivateSettings(settings: unknown): boolean {
   if (!isRecord(settings)) return false;
   return Object.entries(settings).some(([name, value]) => {
     if (
