@@ -87,16 +87,16 @@ test.each([
 const openai = "https://developers.openai.com/api/docs";
 const bedrock =
   "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt";
-for (const [model, min, max, asOf, source = openai + "/models/" + model] of [
+test.each([
   ["gpt-6-astra", 13.95, 25.4, "2026-12-04", openai + "/pricing"],
-  ["gpt-6-sol", 2.79, 5.08, "2026-12-04"],
-  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06"],
-  ["gpt-6.2-astra", 11.08, 20.16, "2026-12-24"],
-  ["gpt-6.3-astra", 11.08, 20.16, "2026-12-24"],
-  ["gpt-6.1-terra", 1.385, 2.52, "2026-12-24"],
+  ["gpt-6-sol", 2.79, 5.08, "2026-12-04", undefined],
+  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06", undefined],
+  ["gpt-6.2-astra", 11.08, 20.16, "2026-12-24", undefined],
+  ["gpt-6.3-astra", 11.08, 20.16, "2026-12-24", undefined],
+  ["gpt-6.1-terra", 1.385, 2.52, "2026-12-24", undefined],
   ["gpt-5.6-cyber", 18.6875, null, "2026-12-04", openai + "/pricing"],
   ["gpt-6-cyber", 27.9, 50.8, "2026-12-04", openai + "/pricing"],
-  ["gpt-6.2-cyber", 55.4, 100.8, "2026-12-24"],
+  ["gpt-6.2-cyber", 55.4, 100.8, "2026-12-24", undefined],
   [
     "openai.gpt-daybreak-blue-5.6-sol",
     6.138,
@@ -118,8 +118,9 @@ for (const [model, min, max, asOf, source = openai + "/models/" + model] of [
     "2026-12-04",
     "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261203074512/index.json",
   ],
-] as const)
-  test(`bounds mixed token charges and cites the pricing source for ${model}`, () => {
+] as const)(
+  "bounds mixed token charges and cites the pricing source for %s",
+  (model, min, max, asOf, source = openai + "/models/" + model) => {
     expect(estimateScanCost(model, mixedUsage)).toMatchObject({
       model,
       inputTokens: 1_000_000,
@@ -130,7 +131,8 @@ for (const [model, min, max, asOf, source = openai + "/models/" + model] of [
       estimatedUsdRange: { min, max, context: "unknown" },
       pricing: { asOf, source, serviceTier: "standard", context: "short" },
     });
-  });
+  },
+);
 
 test("prices fractional-nanodollar Bedrock rates exactly across token mixes", () => {
   const count = fc.integer({ min: 0, max: 1_000_000_000 });

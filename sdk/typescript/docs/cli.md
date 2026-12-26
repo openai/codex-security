@@ -2163,8 +2163,9 @@ The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
 estimate. Models without known prices have no estimate. For direct OpenAI
 requests to GPT-6.2 Astra, GPT-6.3 Astra, GPT-6.1 Terra and GPT-6.2 Cyber,
-both estimates use the 30-minute cache write rate. A 12-hour cache write
-costs twice as much and can push charges above the displayed range.
+the cost range and `--max-cost` use the 30-minute cache write rate.
+A 12-hour write costs twice as much. Actual charges can exceed the
+displayed range and your spending limit.
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
