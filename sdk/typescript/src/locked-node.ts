@@ -215,16 +215,19 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
-// pnpm resolves a relative tarball against the configured registry.
+// pnpm resolves a relative tarball against the configured registry. A cnpm
+// registry has its own path and can add a query.
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
+  const path = url.split("?", 1)[0];
   const { name, version } = pin;
   const basename = name.slice(name.lastIndexOf("/") + 1);
   // pnpm can omit build metadata and can repeat the scope in the filename.
   const published = version.split("+", 1)[0];
   return (
-    url === `${name}/-/${basename}-${published}.tgz` ||
-    url === `${name}/-/${name}-${published}.tgz`
+    path === `${name}/-/${basename}-${published}.tgz` ||
+    path === `${name}/-/${name}-${published}.tgz` ||
+    path === `${name}/download/${name}-${version}.tgz`
   );
 }
 

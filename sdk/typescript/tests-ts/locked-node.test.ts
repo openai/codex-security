@@ -165,8 +165,11 @@ test.each(["codec", "@lib/codec"])(
   '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@3.0.0': {resolution: {tarball: '../${name}/-/codec-3.0.0.tgz'}}
   '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz'}}
+  '${name}@5.0.0': {resolution: {tarball: '${name}/download/${name}-5.0.0.tgz'}}
+  '${name}@6.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz?cache=0'}}
+  '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
 `;
-    const expected = ["1.0.0", "4.0.0+build"];
+    const expected = ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"];
     expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(expected);
     expect(pnpmVersions(name, lock)).toEqual(expected);
   },
