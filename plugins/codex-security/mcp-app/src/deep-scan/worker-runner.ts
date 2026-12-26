@@ -257,7 +257,7 @@ export class DeepScanWorkerRunner {
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
-      let failure: CodexWorkerResult["draftSubmissionFailure"] = "transport";
+      let validating: CodexWorkerResult | undefined;
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
         ...worker,
@@ -411,7 +411,7 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
-        failure = result.draftSubmissionFailure;
+        validating = result;
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
           artifacts,
@@ -419,10 +419,7 @@ export class DeepScanWorkerRunner {
           scanId,
           run,
         ).catch((cause) => {
-          const error = withWorkerDiagnostics(cause, result, artifactDir);
-          // Namespace exhaustion takes precedence over the last tool failure.
-          if (error.code === "sandbox_namespace_exhausted") failure = undefined;
-          throw error;
+          throw withWorkerDiagnostics(cause, result, artifactDir);
         });
         if (signal.aborted) return await cancel(receipt.threadId);
         outcome = "validated";
@@ -441,6 +438,7 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         const normalized = asError(error);
+        const failure = retryReason(normalized, validating);
         const validationFailure = failure !== "transport";
         if (attempt === maximumAttempts) {
           const replaceableFailureKind = validationFailure
@@ -466,7 +464,8 @@ export class DeepScanWorkerRunner {
         });
         if (
           receipt.threadId &&
-          (failure || isMissingWorkerResult(normalized, artifactDir))
+          (failure !== "artifacts" ||
+            isMissingWorkerResult(normalized, artifactDir))
         ) {
           // A missing result does not establish whether source review finished.
           // Resume the conversation to finish review or save blocked progress.
@@ -584,6 +583,16 @@ function withWorkerDiagnostics(
     value: diagnostic.code,
     enumerable: true,
   });
+}
+
+function retryReason(
+  error: Error & { code?: string },
+  result?: CodexWorkerResult,
+) {
+  if (!result) return "transport";
+  // Namespace exhaustion needs a fresh worker even after an input rejection.
+  if (error.code === "sandbox_namespace_exhausted") return "artifacts";
+  return result.draftSubmissionFailure ?? "artifacts";
 }
 
 function transientExecutionContinuation(attempt: number): string {
