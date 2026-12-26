@@ -1,4 +1,12 @@
 {
   "private": true,
-  "packageManager": "pnpm@11.29.1+sha512.c13adfdbf6ba9addb9714ca4dc9538819d49c16ed3f142ff1d509c259df825378f6884aa6c673b0c67ded5d08e7ca5e052393a4d638f72ef3981472989836c73"
+  "packageManager": "pnpm@11.29.1+sha512.c13adfdbf6ba9addb9714ca4dc9538819d49c16ed3f142ff1d509c259df825378f6884aa6c673b0c67ded5d08e7ca5e052393a4d638f72ef3981472989836c73",
+  "scripts": {
+    "lint": "oxlint --type-aware sdk/typescript/src plugins/codex-security/mcp-app/src plugins/codex-security/mcp-app/*.ts",
+    "lint:action": "oxlint --type-aware github-action/src"
+  },
+  "devDependencies": {
+    "oxlint": "1.98.0",
+    "oxlint-tsgolint": "7.1.2000"
+  }
 }

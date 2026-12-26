@@ -20,8 +20,10 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 root=$(cd "$(dirname "$0")" && pwd -P)
 out=${1:-"$root/build"}
 apko=${APKO:-apko}; melange=${MELANGE:-melange}
-"$apko" version | grep -Eq '^GitVersion:[[:space:]]+v1\.5\.15$' || die 'Expected apko 1.5.15'
-"$melange" version | grep -Eq '^GitVersion:[[:space:]]+v0\.66\.3$' || die 'Expected melange 0.66.3'
+apko_version=$("$apko" version) &&
+  grep -Eq '^GitVersion:[[:space:]]+v1\.5\.15$' <<< "$apko_version" || die 'Expected apko 1.5.15'
+melange_version=$("$melange" version) &&
+  grep -Eq '^GitVersion:[[:space:]]+v0\.66\.3$' <<< "$melange_version" || die 'Expected melange 0.66.3'
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 24 || (major === 24 && minor < 15)) throw Error("Node 24.15+ required")'
 if [[ -n ${STAGED_PAYLOAD:-} ]]; then
   : "${SCANNER_TARBALL:?Missing scanner release for OS update}"

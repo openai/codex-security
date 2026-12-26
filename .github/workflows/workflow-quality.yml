@@ -33,13 +33,15 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
           printf '%s\n' "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
       - name: Check workflow syntax and shell scripts
+        shell: bash
         env:
           # Enforce correctness diagnostics without changing existing shell style.
           SHELLCHECK_OPTS: --severity=warning
         run: |
           actionlint -color
           actionlint -color github-action/examples/*.yml
-          shellcheck .github/scripts/*.sh docker/verify-container-{compose,entrypoint}.sh github-action/scripts/setup-ubuntu-sandbox.sh
+          git ls-files -z -- '.devcontainer/*.sh' '.github/*.sh' 'docker/*.sh' 'github-action/*.sh' |
+            xargs -0 shellcheck
       - uses: ./.github/actions/setup-tools
       - name: Test release progress reporting
         run: node --test .github/scripts/test_release_progress.mjs

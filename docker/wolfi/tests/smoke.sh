@@ -18,10 +18,10 @@ echo "Image: $image"
 flags=(--rm --pull=never --network=none --read-only --cap-drop=ALL
   --security-opt=no-new-privileges --security-opt=apparmor=codex-security-container
   --security-opt="seccomp=$docker_dir/codex-security-seccomp.json"
-  --tmpfs /tmp:rw,nodev,nosuid,mode=1777
-  --tmpfs /input:rw,nodev,nosuid,uid=10001,gid=10001,mode=0755
-  --tmpfs /output:rw,nodev,nosuid,uid=10001,gid=10001
-  --tmpfs /state:rw,nodev,nosuid,uid=10001,gid=10001)
+  --tmpfs '/tmp:rw,nodev,nosuid,mode=1777'
+  --tmpfs '/input:rw,nodev,nosuid,uid=10001,gid=10001,mode=0755'
+  --tmpfs '/output:rw,nodev,nosuid,uid=10001,gid=10001'
+  --tmpfs '/state:rw,nodev,nosuid,uid=10001,gid=10001')
 
 # Exercise the image's configured entrypoint & CMD before using Node as a harness.
 help=$(docker run "${flags[@]}" "$image")

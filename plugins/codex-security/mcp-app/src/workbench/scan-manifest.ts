@@ -7,7 +7,6 @@ import {
   type CompletionScan,
 } from "./completion-binding";
 import type { SQLOutputValue } from "node:sqlite";
-import { isDeepStrictEqual } from "node:util";
 import { SealedContractError } from "../contract-values";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
@@ -20,7 +19,7 @@ import {
   draftReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
-import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
+import { isPathList, manifestBound } from "./scan-contract";
 
 type Row = Record<string, SQLOutputValue>;
 type ObjectValue = Record<string, unknown>;
@@ -34,68 +33,6 @@ async function readDocument(reader: Reader, name: string) {
     new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
   );
   if (isRecord(value)) return { value, digest: hash("sha256", bytes) };
-}
-
-export function manifestBound(scan: Row, saved: ObjectValue) {
-  const { target, scope } = saved;
-  if (saved.id !== scan.id || !isRecord(target) || !isRecord(scope))
-    return false;
-  const expected = scanContract(scan);
-  if (
-    target.targetId !== expected.target.targetId ||
-    target.displayName !== expected.target.displayName ||
-    !expected.target.allowedKinds.some((kind) => kind === target.kind)
-  )
-    return false;
-  if (scan.mode === "diff") {
-    if (
-      !scan.diff_target_kind ||
-      target.baseRevision !== scan.diff_base_revision ||
-      target.headRevision !== scan.diff_head_revision ||
-      (scan.diff_target_kind === "working_tree" &&
-        target.snapshotDigest !== scan.diff_content_digest)
-    )
-      return false;
-  } else {
-    if (
-      scan.target_revision !== "unversioned" &&
-      target.revision !== scan.target_revision
-    )
-      return false;
-    if (
-      scan.target_snapshot_digest !== null &&
-      target.kind !== "git_revision" &&
-      target.snapshotDigest !== scan.target_snapshot_digest
-    )
-      return false;
-    if (
-      !isDeepStrictEqual(
-        scope.includePaths,
-        expected.scope.requiredIncludePaths,
-      )
-    )
-      return false;
-  }
-  if (
-    !isDeepStrictEqual(
-      scope.excludePaths,
-      expected.scope.requiredExcludePaths,
-    ) ||
-    !isPathList(scope.includePaths)
-  )
-    return false;
-  const prefix = registeredPathParts(String(scan.scope));
-  return (
-    !String(scan.scope).startsWith("/") &&
-    scope.includePaths.every((path) => {
-      const names = registeredPathParts(path);
-      return (
-        !path.startsWith("/") &&
-        !names.includes("..") &&
-        prefix.every((part, i) => part === names[i])
-      );
-    })
-  );
 }
 
 // A lost report can be reproduced from an intact seal without a new draft.

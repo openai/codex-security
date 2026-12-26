@@ -5,13 +5,13 @@ import { completionScan, expectedCoverageMode } from "./completion-binding";
 import {
   deferredFields,
   finalizedReview,
-  manifestBound,
   unlinkedFollowUp,
 } from "./scan-manifest";
 import { leadsOnly, parseRecipe } from "./scan-metadata";
 import { cleanWorktreeDigest, sourceForScan } from "./scan-source";
 import { findingPathMatcher } from "../finding-scope";
 import {
+  manifestBound,
   registeredDiffPaths,
   registeredPathSelection,
   registeredScope,
