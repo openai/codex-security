@@ -93,9 +93,6 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
     devDependencies:
-      '@types/bun':
-        specifier: 1.5.0
-        version: 1.5.0
       '@types/node':
         specifier: 26.6.12
         version: 26.6.12
@@ -114,6 +111,9 @@ importers:
       '@types/yauzl':
         specifier: 3.4.0
         version: 3.4.0
+      bun-types:
+        specifier: 1.5.0
+        version: 1.5.0
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
@@ -552,9 +552,6 @@ packages:
 
   '@toon-format/toon@2.3.1':
     resolution: {integrity: sha512-sWqEMeAJGMda9qRrfPKrX3C4c33CO9SJuvJzzrcBEn5sbDB+k6pSLkDsfN0rVnLQwR97MV3sDgVbcxQNsq8xVw==}
-
-  '@types/bun@1.5.0':
-    resolution: {integrity: sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ==}
 
   '@types/json-schema@7.0.15':
     resolution: {integrity: sha512-5+fP8P8MFNC+AyZCDxrB2pkZFPGzqQWUzpSeuuVLvm8VMcorNYavBqoFcxK8bQz4Qsbn4oUEEem4wDLfcysGHA==}
@@ -1406,10 +1403,6 @@ snapshots:
   '@scalar/openapi-types@0.8.0': {}
 
   '@toon-format/toon@2.3.1': {}
-
-  '@types/bun@1.5.0':
-    dependencies:
-      bun-types: 1.5.0
 
   '@types/json-schema@7.0.15': {}
 
