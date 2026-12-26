@@ -79,12 +79,23 @@ function rootKey(path: string, windows: boolean) {
     : path;
 }
 
+function archiveBoundary(path: string, end: number) {
+  return !path[end] || path[end] === ":" || path.startsWith("!/", end);
+}
+
 function namesArchive(path: string, outer: string) {
-  const end = outer.length;
-  return (
-    path.startsWith(outer) &&
-    (!path[end] || path[end] === ":" || path.startsWith("!/", end))
-  );
+  return path.startsWith(outer) && archiveBoundary(path, outer.length);
+}
+
+// A relative outer can itself contain "!/", but it must begin before
+// the first possible member to avoid matching a file inside another archive.
+function relativeArchiveEnd(path: string, outer: string, first: number) {
+  if (first < 0) return 0;
+  const parent = "/" + outer;
+  const start = path.lastIndexOf(parent, first);
+  if (start < 0) return 0;
+  const end = start + parent.length;
+  return archiveBoundary(path, end) ? end : 0;
 }
 
 function parseSource(source: unknown) {
@@ -151,7 +162,8 @@ function parseSource(source: unknown) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
     const raw = unroot(native(path, windowsNames));
     const boundary = java ? javaBoundary : memberBoundary;
-    const full = unroot(native(fullPath, windowsNames, boundary));
+    const fullName = native(fullPath, windowsNames, boundary);
+    const full = unroot(fullName);
     let access = native(accessPath, windowsNames, boundary);
     // Drive and UNC paths are absolute, even for symlinks. A single "/"
     // may be scan-relative, so strip it only with resolved-path evidence.
@@ -173,22 +185,32 @@ function parseSource(source: unknown) {
         return;
       if (namesArchive(key, declaredFile))
         return key.slice(declaredFile.length);
+      if (!fileTarget && (key.startsWith("/") || windowsPath.test(key))) {
+        const end = relativeArchiveEnd(key, declaredFile, key.search(boundary));
+        if (end) return key.slice(end);
+      }
     }
     const member = targetMember(full) ?? suffixOf(full);
     const tail = targetMember(access) ?? suffixOf(access, member, full);
-    const file = access.slice(0, access.length - tail.length);
+    // Without accessPath, fullPath can name the symlink's outer file.
+    const file = access
+      ? access.slice(0, access.length - tail.length)
+      : full.slice(0, full.length - member.length);
+    // Only a full path under the declared checkout proves a repository
+    // location. A leading slash on accessPath can be scan-relative.
+    const candidate = access
+      ? file.replace(/^\//u, "")
+      : !resolved && full !== fullName
+        ? file
+        : "";
     // A colon at the root can introduce a URI or SCP address instead of a Java member.
-    const candidate = file.replace(/^\//u, "");
     const ambiguous =
-      tail.startsWith(":") &&
+      (access ? tail : member).startsWith(":") &&
       !candidate.includes("/") &&
       !/^[^@]+\.(?:jar|war|ear|zip)$/iu.test(candidate);
     const checkoutPath =
       directory && ((!ambiguous && relative(candidate)) || relative(raw));
-    const outer = rootKey(
-      checkoutPath || raw || file || full.slice(0, full.length - member.length),
-      windowsNames,
-    );
+    const outer = rootKey(checkoutPath || raw || file, windowsNames);
     if (!outer) return;
     const entry = extendMember(modernMember(member), tail, java);
     return { path: checkoutPath, outer, raw: raw || outer, file, entry };
@@ -292,11 +314,8 @@ function parseSource(source: unknown) {
         if (!outer) continue;
         // An observed absolute spelling outranks a suffix from another root.
         if (outer === file && candidates.size) continue;
-        const parent = "/" + name(outer);
-        const start = path.lastIndexOf(parent, first);
-        if (start < 0) continue;
-        const end = start + parent.length;
-        if (path[end] !== ":" && !path.startsWith("!/", end)) continue;
+        const end = relativeArchiveEnd(path, name(outer), first);
+        if (!end || end === path.length) continue;
         if (owner && owner !== row.outer) return rows;
         owner = row.outer;
         boundary = end;

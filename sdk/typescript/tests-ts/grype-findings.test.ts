@@ -485,6 +485,65 @@ test.each([
   },
 );
 
+test.each([
+  ["/checkout/dist/app.war", "/checkout/dist/app.war"],
+  ["dist/app.war", "/checkout/dist/app.war"],
+  ["dist!/app.war", "dist!/app.war"],
+  ["dist!/app.war", "/checkout/dist!/app.war"],
+  ["c:\\checkout\\app.war", "C:/checkout/app.war"],
+  ["//host/share/dist!/app.war", "//HOST/SHARE/dist!/app.war"],
+] as const)("full paths bind nested members of %s", (target, outer) => {
+  const fullPath = outer + "!/lib/parent.jar";
+  const linked = { path: "/cache/linked.war", fullPath };
+  const ids = (...locations: object[]) =>
+    normalizeGrypeFindings({
+      source: { type: "file", target },
+      matches: ["a.jar", "A.jar"].map((member) =>
+        match({
+          name: "parser",
+          locations,
+          metadata: { virtualPath: fullPath + "!/" + member },
+        }),
+      ),
+    }).findings.map((row) => row.source_finding_id);
+  const expected = ids({ path: outer, fullPath });
+  expect(expected).toHaveLength(2);
+  expect(ids(linked)).toEqual(expected);
+  expect(ids({ path: linked.path }, linked, { path: outer })).toEqual(expected);
+  const sibling = { path: linked.path, fullPath: outer + "!/sibling.jar" };
+  expect(ids(sibling, linked)).toEqual(ids(linked, sibling));
+  expect(ids(sibling, linked)).not.toEqual(expected);
+  expect(ids({ ...linked, accessPath: "/elsewhere/other.war" })).not.toEqual(
+    expected,
+  );
+  const competing = { path: "/cache/other.war", fullPath };
+  expect(ids(competing, linked)).toHaveLength(1);
+  expect(ids(linked, competing)).toEqual(ids(competing, linked));
+});
+
+test("directory scans can locate a symlink via fullPath without exposing outside paths", () => {
+  const path = "/cache/linked.war";
+  const at = (fullPath: string, accessPath?: string) =>
+    project(
+      {
+        locations: [{ path, fullPath, accessPath }],
+        metadata: { virtualPath: fullPath + "!/inner.jar" },
+      },
+      "/checkout",
+    );
+  const full = "/checkout/dist/app.war!/lib/parent.jar";
+  expect(at(full).source_finding_id).toBe(
+    at(full, "/dist/app.war").source_finding_id,
+  );
+  expect(at(full).evidence.locations).toEqual([
+    { path: "dist/app.war", line: null },
+  ]);
+  expect(at(full, "/other.war").evidence.locations).toEqual([
+    { path: "other.war", line: null },
+  ]);
+  expect(at("/elsewhere/app.war!/lib/a.jar").evidence.locations).toEqual([]);
+});
+
 test("relative file targets bind absolute aliases only when access paths agree", () => {
   const target = "dist/app.war";
   const path = "/checkout/" + target;
@@ -731,6 +790,7 @@ test("absolute and scan-relative access paths preserve the checkout file and its
     for (const location of [
       { path: absolute, accessPath: absolute },
       { path: absolute, accessPath: "/" + path },
+      { path: absolute, fullPath: "/" + path },
       { path: "./" + path, accessPath: absolute },
     ]) {
       const row = project({ locations: [location] }, root);
