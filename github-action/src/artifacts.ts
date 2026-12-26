@@ -2,14 +2,14 @@ import { mkdtemp, chmod, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { asRecord } from './json.ts';
-import { type Finding, readFinding, readReportFile, type ScanResults } from './results.ts';
+import { type Finding, type ReportName, readFinding, readReportFile, type ScanResults } from './results.ts';
 import type { Inputs } from './inputs.ts';
 
 // Compare the locations and severities shown by the Action without rewriting report text.
 const annotation = ({severity, path, startLine, endLine}: Finding) => [severity, path, startLine, endLine];
 
-export async function collectReports(result: ScanResults): Promise<Map<string, Buffer>> {
-  const reports = new Map<string, Buffer>();
+export async function collectReports(result: ScanResults): Promise<Map<ReportName, Buffer>> {
+  const reports = new Map<ReportName, Buffer>();
   const expected = result.reportIdentity;
   for (const [name, path] of [
     ['scan-manifest.json', result.paths.manifestPath], ['findings.json', result.paths.jsonPath],
@@ -41,7 +41,7 @@ export async function collectReports(result: ScanResults): Promise<Map<string, B
   if (result.sarifBytes) reports.set('exports/results.sarif', result.sarifBytes);
   return reports;
 }
-export async function uploadReports(reports: Map<string, Buffer>, inputs: Inputs, tempRoot: string): Promise<number | undefined> {
+export async function uploadReports(reports: ReadonlyMap<ReportName, Buffer>, inputs: Inputs, tempRoot: string): Promise<number | undefined> {
   if (!reports.size) throw new Error('Artifact upload requested, but no validated reports are available.');
   const staging = await mkdtemp(join(tempRoot, 'codex-security-upload-'));
   try {

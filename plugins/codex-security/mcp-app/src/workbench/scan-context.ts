@@ -10,6 +10,7 @@ import { isRecord } from "../record";
 import { readHistory } from "./database";
 import { scanFindingLimit, scanFindings } from "./finding-page";
 import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
+import { scanReader } from "./completion-binding";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
 import { latestActivity, storedCost } from "./scan-summary";
@@ -21,15 +22,20 @@ import {
 
 type Row = Record<string, SQLOutputValue>;
 
-const scanColumns = selectRow(`
-  id workspace_id parent_scan_id target_path target_id target_revision target_summary target_snapshot_digest
-  target_device target_inode target_volume_uuid repository_generation mode scope diff_target_kind diff_base_revision
-  diff_head_revision diff_content_digest scan_dir status updated_at started_at completed_at
-  canceled_at log_completed_at cost_json continuation_thread_id failure_message seal_manifest_digest
-  handoff_claimed_at handoff_claim_token handoff_status model name reasoning_effort user_context include_dependencies
-  investigation_policy completion_warnings_json recipe_json completed_scope_file_count
-  finalized_review_json retained_source_digests_json retained_checkpoint_heads_json
-`);
+const readContext = scanReader([
+  "parent_scan_id",
+  "target_summary",
+  "updated_at",
+  "log_completed_at",
+  "continuation_thread_id",
+  "handoff_claimed_at",
+  "model",
+  "name",
+  "reasoning_effort",
+  "user_context",
+  "investigation_policy",
+  "completed_scope_file_count",
+]);
 
 const workspaceColumns = selectRow(`
   id target_path target_title target_summary default_scope default_mode user_context
@@ -117,11 +123,7 @@ export function scanResult(
   occurrenceId?: string,
   includeCoverageDetails?: boolean,
 ) {
-  const row = database
-    .prepare(`SELECT ${scanColumns} FROM scans WHERE id=?`)
-    .get(scanId);
-  if (!row) throw new Error("Codex Security scan not found.");
-  const scan = parseJson(String(row.data)) as Row;
+  const scan = readContext(database, scanId);
   const findings = scanFindings(database, scanId, occurrenceId);
   if (!findings) return;
   const lifecycle = database

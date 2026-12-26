@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import { Codex } from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
 import {
   codexSettings,

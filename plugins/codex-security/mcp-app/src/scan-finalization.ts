@@ -432,7 +432,7 @@ export async function prepareScanFinalization(
           await import("./workbench/retained-findings");
         discarded = await recoverUnsealedFindings(
           scan,
-          findings,
+          { document: findings },
           scanDir,
           warnings,
           options,

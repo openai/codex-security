@@ -3,6 +3,7 @@ import { format, resolveConfig } from "prettier";
 import { SaxesParser } from "saxes";
 import { isMain } from "./is-main.mjs";
 import type { TestTimings } from "./test-shards.mts";
+import previousTimings from "./test-timings.json" with { type: "json" };
 
 export function updateTestTimings(
   previous: TestTimings,
@@ -84,11 +85,12 @@ if (isMain(import.meta.url)) {
     );
   }
   const target = new URL("./test-timings.json", import.meta.url);
-  const previous = JSON.parse(await readFile(target, "utf8")) as TestTimings;
   const reports = await Promise.all(
     paths.map((path) => readFile(path, "utf8")),
   );
-  const json = JSON.stringify(updateTestTimings(previous, platform, reports));
+  const json = JSON.stringify(
+    updateTestTimings(previousTimings, platform, reports),
+  );
   const options = await resolveConfig(target);
   await writeFile(target, await format(json, { ...options, parser: "json" }));
 }

@@ -53,14 +53,19 @@ function order(a: bigint | number, b: bigint | number) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compare(a: Version, b: Version) {
-  if (a.epoch !== b.epoch) return order(a.epoch, b.epoch);
+function compareRelease(a: Version, b: Version) {
   for (let i = 0; i < Math.max(a.release.length, b.release.length); i++) {
     const diff = order(a.release[i] ?? 0n, b.release[i] ?? 0n);
     if (diff) return diff;
   }
+  return 0;
+}
+
+function compare(a: Version, b: Version) {
   // A post-release follows its base. A dev build precedes its release.
   return (
+    order(a.epoch, b.epoch) ||
+    compareRelease(a, b) ||
     phase(a) - phase(b) ||
     order(a.serial, b.serial) ||
     order(a.post ?? -1n, b.post ?? -1n) ||
@@ -90,7 +95,14 @@ export function comparePythonVersions(left: string, right: string) {
   return order(l.length, r.length);
 }
 
-function matches(candidate: Version, operator: string, bound: Version) {
+// A dependency specifier keeps prereleases of a bound out of `<` and its
+// post-releases out of `>`. An advisory range follows release order instead.
+function matches(
+  candidate: Version,
+  operator: string,
+  bound: Version,
+  mode?: "advisory",
+) {
   if (operator === "==" || operator === "!=") {
     // A public version matches every local build. An explicit label must match.
     const equal =
@@ -99,6 +111,10 @@ function matches(candidate: Version, operator: string, bound: Version) {
     return operator === "==" ? equal : !equal;
   }
   if (bound.local !== undefined) return;
+  if (mode === "advisory") {
+    if (operator === "<") return compare(candidate, bound) < 0;
+    if (operator === ">") return compare(candidate, bound) > 0;
+  }
   switch (operator) {
     case "<=":
       return compare(candidate, bound) <= 0;
@@ -119,13 +135,43 @@ function matches(candidate: Version, operator: string, bound: Version) {
   }
 }
 
-export function pythonVersionMatches(version: string, listed: string) {
-  const candidate = parse(version);
-  const bound = parse(listed);
-  if (candidate && bound) return matches(candidate, "==", bound);
+export const isPythonVersion = (version: string) => !!parse(version);
+
+function unrelatedSourceTag(name: string, candidate: Version) {
+  if (name === "trunk" || name === "nightly-binary") return true;
+  const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
+  if (core === name) return false;
+  const tag = parse(core);
+  return !!tag && compareRelease(tag, candidate) !== 0;
 }
 
-export function pythonRangeMatches(version: string, range: string) {
+export function pythonListMatches(
+  version: string,
+  listed: string[],
+  publicRange: boolean,
+) {
+  const candidate = parse(version);
+  if (!candidate) return;
+  let comparable = false;
+  let unknown = false;
+  for (const name of listed) {
+    const bound = parse(name);
+    if (bound) {
+      if (matches(candidate, "==", bound)) return true;
+      comparable = true;
+    } else if (!publicRange || !unrelatedSourceTag(name, candidate)) {
+      unknown = true;
+    }
+  }
+  // Source tags alone can never rule out a match.
+  if (comparable && !unknown) return false;
+}
+
+export function pythonRangeMatches(
+  version: string,
+  range: string,
+  mode?: "advisory",
+) {
   const candidate = parse(version);
   if (!candidate) return;
   let result: boolean | undefined = true;
@@ -133,7 +179,9 @@ export function pythonRangeMatches(version: string, range: string) {
   for (const term of range.replace(/,\s*$/u, "").split(",")) {
     const match = /^\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*$/u.exec(term);
     const bound = match && parse(match[2]!);
-    const included = bound ? matches(candidate, match[1]!, bound) : undefined;
+    const included = bound
+      ? matches(candidate, match[1]!, bound, mode)
+      : undefined;
     if (included === false) return false;
     if (included === undefined) result = undefined;
   }
