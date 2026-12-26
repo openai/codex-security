@@ -331,6 +331,27 @@ test("an interrupted source write leaves the same import retryable", async () =>
   ).toHaveLength(1);
 });
 
+const privateSourceTest =
+  "import keeps the source private without changing the existing output directory";
+test.skipIf(process.platform === "win32")(privateSourceTest, async () => {
+  if (isolated(privateSourceTest)) return;
+  const context = await fixture();
+  const outputDir = join(context.root, "output");
+  const previous = process.umask(0o022);
+  try {
+    await mkdir(outputDir, { mode: 0o755 });
+    await context.save({ outputDir });
+  } finally {
+    process.umask(previous);
+  }
+  const importDir = join(outputDir, "artifacts", "import");
+  const source = join(importDir, "source.csv");
+  expect(await readFile(source, "utf8")).toBe(context.source);
+  expect((await stat(outputDir)).mode & 0o777).toBe(0o755);
+  expect((await stat(source)).mode & 0o777).toBe(0o600);
+  expect((await stat(importDir)).mode & 0o777).toBe(0o700);
+});
+
 test.each(["csv", "json"] as const)(
   "%s import seals every source occurrence and indexes a separate dataset scan",
   async (format) => {
