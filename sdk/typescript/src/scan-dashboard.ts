@@ -1453,13 +1453,18 @@ function inlineMarkup(source: string, view: "details" | "activity") {
   const pattern =
     view === "details"
       ? /`([^`\r\n]+)`|\*\*([^*\r\n]+)\*\*/gu
-      : /`([^`\r\n]+)`|\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu;
+      : /`([^`\r\n]+)`|(?<!\u001B)\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu;
   const marks: InlineMark[] = [];
+  const controls = /[\u001B\u0080-\u009F]/gu;
+  const hasControls = source.search(controls) >= 0;
   let text = "";
+  let strippedByPart = "";
   let offset = 0;
   for (const match of source.matchAll(pattern)) {
     const [raw, code, label = "", target] = match;
-    text += stripAnsi(source.slice(offset, match.index));
+    const preceding = stripAnsi(source.slice(offset, match.index));
+    text += hasControls ? preceding.replaceAll(controls, " ") : preceding;
+    if (hasControls) strippedByPart += preceding + stripAnsi(raw);
     const value = terminalText(code ?? label);
     const href = target && safeHyperlinkTarget(target);
     if (code || view === "details" || href)
@@ -1471,7 +1476,15 @@ function inlineMarkup(source: string, view: "details" | "activity") {
     text += value;
     offset = match.index + raw.length;
   }
-  text += source.slice(offset);
+  const tail = source.slice(offset);
+  // A control spanning Markdown boundaries can hide a label or move its link.
+  if (
+    hasControls &&
+    offset > 0 &&
+    strippedByPart + stripAnsi(tail) !== stripAnsi(source)
+  )
+    return { text: source };
+  text += tail;
   if (!marks.length) return { text };
 
   // Wrapping can drop whitespace between rows. Locate the next row in source
