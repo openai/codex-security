@@ -772,6 +772,7 @@ export function anyAffected(values: (boolean | undefined)[]) {
 
 // GitHub and OSV use different ecosystem labels. Keep the original records intact.
 const githubEcosystems = new Map([
+  ["actions", "GitHub Actions"],
   ["pip", "PyPI"],
   ["go", "Go"],
   ["maven", "Maven"],
