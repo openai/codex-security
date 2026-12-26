@@ -111,6 +111,43 @@ test("modules inherit versions from parents inside the checkout", async () => {
   expect(warnings).toEqual([]);
 });
 
+test("resolves every spelling of a project's coordinates", async () => {
+  const own = pom("codec", "").replace("com.acme", "org.example");
+  const { pins, warnings } = await inventory({
+    "pom.xml": own.replace(
+      "</project>",
+      parent(undefined, "2.0") +
+        dependencies(
+          dependency("version", "${version}"),
+          dependency("parent-version", "${parent.version}"),
+          dependency("${artifactId}-api", "3.0"),
+          dependency("${project.parent.artifactId}-api", "4.0"),
+          "<dependency><groupId>${groupId}</groupId><artifactId>group</artifactId><version>5.0</version></dependency>",
+        ) +
+        "</project>",
+    ),
+    // A property named version overrides the form without a prefix.
+    "other/pom.xml": pom(
+      "other",
+      "<properties><version>6.0</version></properties>" +
+        dependencies(
+          dependency("property", "${version}"),
+          dependency("project", "${project.version}"),
+        ),
+    ),
+  });
+  expect(pins).toEqual([
+    "org.example:codec-api@3.0",
+    "org.example:group@5.0",
+    "org.example:parent-version@2.0",
+    "org.example:project@1.0",
+    "org.example:property@6.0",
+    "org.example:root-api@4.0",
+    "org.example:version@1.0",
+  ]);
+  expect(warnings).toEqual([]);
+});
+
 test("resolves inherited dependencies in each child's context", async () => {
   const { packages, warnings } = await inventory({
     "pom.xml": pom(

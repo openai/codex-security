@@ -145,12 +145,18 @@ function interpolator(chain: readonly Project[]) {
     for (const [name, value] of properties)
       if (!values.has(name)) values.set(name, value);
   const { group, artifact, version, parent } = project!;
-  for (const prefix of ["project.", "pom."]) {
-    values.set(prefix + "groupId", group);
-    values.set(prefix + "artifactId", artifact);
-    values.set(prefix + "version", version);
-    values.set(prefix + "parent.groupId", field(parent, "groupId"));
-    values.set(prefix + "parent.version", field(parent, "version"));
+  for (const [name, value] of [
+    ["groupId", group],
+    ["artifactId", artifact],
+    ["version", version],
+    ["parent.groupId", field(parent, "groupId")],
+    ["parent.artifactId", field(parent, "artifactId")],
+    ["parent.version", field(parent, "version")],
+  ] as const) {
+    values.set("project." + name, value);
+    values.set("pom." + name, value);
+    // Maven still accepts the bare name, but a property overrides it.
+    if (!values.has(name)) values.set(name, value);
   }
 
   const expanded = new Map<string, string | undefined>();
