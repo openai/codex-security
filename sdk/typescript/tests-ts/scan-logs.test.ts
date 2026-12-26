@@ -696,6 +696,10 @@ describe("saved scan logs", () => {
     await writeSession(home, "owner", [legacyMessage("private")], {
       timestamp: start,
     });
+    await writeSession(home, "unrelated", [], {
+      parent: "owner",
+      timestamp: during,
+    });
     const scan = {
       ...desktop,
       continuationThreadId: "owner",
@@ -706,8 +710,13 @@ describe("saved scan logs", () => {
         { threadId: "child", parentThreadId: "expired" },
         { threadId: "expired", parentThreadId: "worker" },
         { threadId: "owner", parentThreadId: null },
+        { threadId: "unrelated", parentThreadId: "owner" },
       ],
     };
+    // Feedback does not recover indexed sessions, even for a paused scan.
+    expect(ids(await readSavedScanLogs(scan, home, allowMissingRoot))).toEqual(
+      [],
+    );
     const read = () =>
       readSavedScanLogs(scan, home, {
         ...allowMissingRoot,

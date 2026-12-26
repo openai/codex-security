@@ -112,19 +112,19 @@ export function readSavedScanLogs(
   return readScanLogs({
     scanId: scan.scanId,
     // A shared Desktop continuation can contain unrelated turns during a pause.
-    threadId: scan.quotaPausedAt
-      ? undefined
-      : (threadId ?? scan.threadIds?.[0]),
-    threadIds: scan.quotaPausedAt ? scan.executionThreadIds : scan.threadIds,
+    ...(!scan.quotaPausedAt && {
+      threadId: threadId ?? scan.threadIds?.[0],
+      threadIds: scan.threadIds,
+    }),
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
     allowMissingRoot: options.allowMissingRoot,
-    rolloutSessions: options.includeSavedSessions
-      ? savedSessions(scan)
-      : undefined,
     scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
     startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
+    rolloutSessions: options.includeSavedSessions
+      ? savedSessions(scan)
+      : undefined,
   });
 }
 
