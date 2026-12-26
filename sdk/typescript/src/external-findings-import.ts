@@ -27,6 +27,31 @@ export interface LocalExternalImportOptions
     Omit<NormalizedLocalImportOptions, "provider">,
     ExternalFindingsReaderOptions {}
 
+/** @internal Capture the checkout before reading any report bytes. */
+export async function selectLocalImportRepository(
+  requested: string,
+  signal?: AbortSignal,
+) {
+  const selected = await abortable(
+    () => stat(requested, { bigint: true }).catch(() => null),
+    signal,
+  );
+  return async (repository: string) => {
+    const destination = await abortable(
+      () => stat(repository, { bigint: true }),
+      signal,
+    );
+    if (
+      !selected ||
+      selected.dev !== destination.dev ||
+      selected.ino !== destination.ino
+    )
+      throw new InvalidTargetError(
+        `Repository path changed while reading external findings: ${requested}`,
+      );
+  };
+}
+
 /** Read an installed vendor format and prepare it for the local workbench. */
 export async function prepareLocalExternalImport(
   path: string,
@@ -44,10 +69,7 @@ export async function prepareLocalExternalImport(
     process.cwd(),
     environment,
   );
-  const selected = await abortable(
-    () => stat(requested, { bigint: true }).catch(() => null),
-    signal,
-  );
+  const verifyRepository = await selectLocalImportRepository(requested, signal);
   const local = { repository: requested, references: readerSources, signal };
   const parsed = await abortable(
     () => readExternalFindings(path, settings, "local", local),
@@ -95,17 +117,6 @@ export async function prepareLocalExternalImport(
     readerSources,
     sourceRepositories,
   );
-  const destination = await abortable(
-    () => stat(prepared.preview.repository, { bigint: true }),
-    signal,
-  );
-  if (
-    !selected ||
-    selected.dev !== destination.dev ||
-    selected.ino !== destination.ino
-  )
-    throw new InvalidTargetError(
-      `Repository path changed while reading external findings: ${requested}`,
-    );
+  await verifyRepository(prepared.preview.repository);
   return prepared;
 }

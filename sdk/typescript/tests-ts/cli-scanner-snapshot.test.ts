@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { $ } from "bun";
+import * as fs from "node:fs/promises";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -74,6 +75,55 @@ test("replacing an export after scanner detection cannot change the previewed ev
     "github.com/example/project/code-scanning/12/",
   );
   expect(await preview()).toMatchObject(dependabotPreview);
+});
+
+test("auto-detection keeps a local import bound to the checkout selected before the read", async () => {
+  await using local = await fixture(remote);
+  await using other = await fixture(remote);
+  const link = join(local.root, "selected");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await fs.symlink(local.repository, link, linkType);
+  const file = join(link, "report.json");
+  await writeFile(file, dependabotReport);
+  const args = [
+    "publish",
+    "findings",
+    file,
+    "--to",
+    "local",
+    "--repository",
+    link,
+    "--source-key",
+    sourceKey,
+  ];
+  const preview = await expectCliExit(
+    0,
+    [...args, "--dry-run", "--json"],
+    local.deps,
+  );
+  expect(JSON.parse(preview.stdout)).toMatchObject({
+    ...dependabotPreview,
+    repository: local.repository,
+  });
+
+  const read = fs.readFile;
+  using _read = spyOn(fs, "readFile").mockImplementation((async (
+    ...args: Parameters<typeof read>
+  ) => {
+    const bytes = await read(...args);
+    if (args[0] === file) {
+      await fs.unlink(link);
+      await fs.symlink(other.repository, link, linkType);
+    }
+    return bytes;
+  }) as typeof read);
+  const result = await expectCliExit(2, [...args, "--yes"], local.deps);
+  expect(result.stderr).toContain(
+    "Repository path changed while reading external findings",
+  );
+  await expect(fs.access(local.stateDirectory)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
 });
 
 test("reusing a path for another Tenable asset never reuses the previous source key", async () => {

@@ -226,7 +226,10 @@ import {
 import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { detectScannerProvider } from "./scanner-detection.js";
 import { withScannerInput } from "./scanner-import.js";
-import { prepareLocalExternalImport } from "./external-findings-import.js";
+import {
+  prepareLocalExternalImport,
+  selectLocalImportRepository,
+} from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
   collectContinuumFinding,
@@ -5726,6 +5729,11 @@ export async function main(
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
+            // Auto-detection reads the report before the local reader selects its checkout.
+            const verifyRepository =
+              options.to === "local" && options.provider === undefined
+                ? await selectLocalImportRepository(repository, signal)
+                : undefined;
             const prepareFile = async (report: string, sourceKey: string) => {
               const provider =
                 options.provider ??
@@ -5758,6 +5766,8 @@ export async function main(
                   environment: dependencies.environment,
                   signal,
                 });
+                if (verifyRepository)
+                  await verifyRepository(prepared.preview.repository);
                 return { to: "local" as const, provider, prepared, report };
               }
               requireCloudReader(publicationOptions);
