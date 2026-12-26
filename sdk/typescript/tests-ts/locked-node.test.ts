@@ -294,3 +294,82 @@ snapshots:
   expect(parse(environment)).toHaveLength(1);
   expect(() => parse(environment + extra)).toThrow();
 });
+
+test.each([
+  [
+    "Yarn 1",
+    "yarn.lock",
+    `# yarn lockfile v1
+
+
+"@lib/codec@^2.0.0", "@lib/codec@^2.1.0":
+  version "2.1.0-beta.1"
+  resolved "https://registry.yarnpkg.com/@lib/codec/-/codec-2.1.0-beta.1.tgz#abc"
+  dependencies:
+    codec "^1.0.0"
+
+"alias@npm:codec@^1.0.0":
+  version "1.2.3"
+  resolved "https://registry.npmjs.org/codec/-/codec-1.2.3.tgz#abc"
+
+"fork@github:example/fork#1.2.3":
+  version "1.2.3"
+  resolved "https://codeload.github.com/example/fork/tar.gz/abc"
+
+"local@file:./local":
+  version "1.2.3"
+`,
+  ],
+  [
+    "Yarn 2+",
+    "yarn.lock",
+    `__metadata:
+  version: 8
+
+"@lib/codec@npm:^2.0.0, @lib/codec@npm:^2.1.0":
+  version: 2.1.0-beta.1
+  resolution: "@lib/codec@npm:2.1.0-beta.1"
+
+"alias@npm:codec@^1.0.0":
+  version: 1.2.3
+  resolution: "codec@npm:1.2.3::__archiveUrl=https%3A%2F%2Fnpm.example.org%2Fcodec.tgz"
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+
+"codec@patch:codec@npm%3A1.2.3#~/codec.patch":
+  version: 1.2.3
+  resolution: "codec@patch:codec@npm%3A1.2.3#~/codec.patch::version=1.2.3&hash=abc"
+
+"fork@https://github.com/example/fork.git":
+  version: 1.2.3
+  resolution: "fork@https://github.com/example/fork.git#commit=abc"
+`,
+  ],
+  [
+    "Bun",
+    "bun.lock",
+    `{
+  "packages": {
+    "@lib/codec": ["@lib/codec@2.1.0-beta.1", "", {}, "sha512-test"],
+    "alias": ["codec@1.2.3", "", {}, "sha512-test"],
+    "app": ["app@workspace:packages/app"],
+    "archive": ["archive@https://example.org/archive-1.2.3.tgz", {}],
+    "codec": ["codec@1.2.3", "", {}, "sha512-test"],
+    "fork": ["fork@github:example/fork#abc", {}, "example-fork-abc"],
+    "local": ["local@file:local", {}],
+  }
+}
+`,
+  ],
+])(
+  "%s lockfiles list npm releases, excluding local, Git and patched sources",
+  (_, path, lock) => {
+    for (const text of [lock, lock.replaceAll("\n", "\r\n")])
+      expect(lockfileParser(path)!(text)).toEqual([
+        { ecosystem: "npm", name: "@lib/codec", version: "2.1.0-beta.1" },
+        { ecosystem: "npm", name: "codec", version: "1.2.3" },
+      ]);
+  },
+);

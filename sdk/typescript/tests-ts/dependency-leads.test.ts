@@ -507,8 +507,8 @@ test("warns once about unsupported lockfiles that belong to the checkout", async
   for (const path of [
     "api/poetry.lock",
     "excluded/Gemfile.lock",
-    "node_modules/codec/yarn.lock",
-    "web/yarn.lock",
+    "node_modules/codec/bun.lockb",
+    "web/composer.lock",
   ])
     await writeFixture(tmp.path, path, "");
   const warnings: string[] = [];
@@ -520,7 +520,7 @@ test("warns once about unsupported lockfiles that belong to the checkout", async
   };
   expect(await installedPackages(options)).toEqual([]);
   expect(warnings).toEqual([
-    expect.stringContaining("api/poetry.lock, web/yarn.lock"),
+    expect.stringContaining("api/poetry.lock, web/composer.lock"),
   ]);
 
   // External directories supply source, never additional versions.

@@ -159,8 +159,6 @@ test("dependency alerts emits an empty SARIF run offline for an empty repository
 test("dependency alerts summarizes unsupported lockfiles without changing SARIF", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
   for (const lockfile of [
-    "yarn.lock",
-    "bun.lock",
     "bun.lockb",
     "poetry.lock",
     "Pipfile.lock",
@@ -178,7 +176,7 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
   expect(stderr.text()).toContain(
-    "11 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
+    "9 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lockb.",
   );
   expect(stderr.text()).toContain(
     "Versions listed only there were not checked",

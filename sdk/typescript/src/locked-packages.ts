@@ -2,7 +2,12 @@ import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { PackagePin } from "./dependency-leads.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
-import { npmPackages, pnpmPackages } from "./locked-node.js";
+import {
+  bunPackages,
+  npmPackages,
+  pnpmPackages,
+  yarnPackages,
+} from "./locked-node.js";
 import { asRecord } from "./record.js";
 
 type Parser = (text: string) => PackagePin[];
@@ -15,6 +20,8 @@ const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
   ["pnpm-lock.yaml", pnpmPackages],
+  ["yarn.lock", yarnPackages],
+  ["bun.lock", bunPackages],
   ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
@@ -24,8 +31,6 @@ const parsers = new Map<string, Parser>([
 // can report which lockfiles it skipped.
 export const lockfileNames = new Set([
   ...parsers.keys(),
-  "yarn.lock",
-  "bun.lock",
   "bun.lockb",
   "poetry.lock",
   "Pipfile.lock",

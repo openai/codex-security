@@ -27,7 +27,7 @@ it saves the version and advisory together so you can check that comparison.
 ## Export matches for review
 
 If the checkout contains a recognized but unsupported lockfile such as
-`poetry.lock` or `yarn.lock`, `cs dependency alerts` warns on stderr. An
+`poetry.lock` or `composer.lock`, `cs dependency alerts` warns on stderr. An
 empty SARIF report does not rule out vulnerabilities in releases listed only
 in those files.
 

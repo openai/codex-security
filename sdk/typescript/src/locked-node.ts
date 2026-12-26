@@ -1,4 +1,4 @@
-import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
+import { isMap, isPair, isScalar, parse, parseDocument, visit } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
@@ -121,6 +121,48 @@ export function pnpmVersions(name: string, excerpt: string) {
   for (const { pin, records } of packages.values())
     if (sameRegistrySource(records, pin)) versions.add(pin.version);
   return [...versions];
+}
+
+export function yarnPackages(text: string) {
+  // Yarn 2 and later write YAML. As for pnpm, skip its quadratic key check.
+  if (/^__metadata:/mu.test(text)) {
+    const { __metadata: _, ...entries } = parse(text, { uniqueKeys: false });
+    return resolvedReleases(
+      Object.values<{ resolution: string }>(entries).map(
+        (entry) => entry.resolution,
+      ),
+    );
+  }
+  const pins: PackagePin[] = [];
+  for (const entry of text.split(/\n(?=\S)/u)) {
+    if (entry.startsWith("#")) continue;
+    // An alias is written as alias@npm:name@range.
+    const name = /^"?(?:.+@npm:)?(@?[^@"\n]+)(?:@.*)?:$/mu.exec(entry)?.[1];
+    const version = /^ {2}version "(.+)"$/mu.exec(entry)?.[1];
+    if (!name || !version) throw new Error("Expected a Yarn package entry.");
+    const [pin] = packageRelease("npm", { name, version });
+    // Unlike npm, Yarn records a local directory by leaving out its URL.
+    const url = /^ {2}resolved "(.+)"$/mu.exec(entry)?.[1];
+    if (pin && url && registryTarball(url, pin)) pins.push(pin);
+  }
+  return pins;
+}
+
+export function bunPackages(text: string) {
+  // Bun writes JSON with trailing commas, which YAML accepts.
+  const { packages } = parse(text, { uniqueKeys: false });
+  return resolvedReleases(Object.values<[string]>(packages).map(([id]) => id));
+}
+
+// Yarn writes name@npm:version and Bun writes name@version. Local, Git and
+// tarball packages have a path or URL there, which isn't a valid version.
+function resolvedReleases(ids: string[]) {
+  return distinctReleases(
+    ids.flatMap((id) => {
+      const [, name, version] = id.match(/^(.+)@(?:npm:)?([^:]+)/u) ?? [];
+      return packageRelease("npm", { name, version });
+    }),
+  );
 }
 
 type Warn = (message: string) => void;
