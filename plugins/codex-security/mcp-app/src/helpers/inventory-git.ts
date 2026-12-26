@@ -1,5 +1,6 @@
 import { unicodeEscape } from "./json.ts";
 import { isWithin } from "../trusted-executable.ts";
+import { sameVersion } from "../scan-read-root.ts";
 import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,
@@ -17,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+  type BigIntStats,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -353,6 +355,7 @@ function scriptPathDirectory(
   temporary: string[],
   scripts: ReadonlyMap<string, string>,
   allows: (path: string, link: boolean) => boolean,
+  containsGrant = false,
 ): string {
   const entries = readdirSync(fsPath(directory), {
     withFileTypes: true,
@@ -363,11 +366,13 @@ function scriptPathDirectory(
     decodePosixBytes(Buffer.isBuffer(entry) ? entry : entry.name);
   const allowed = entries.filter((entry) => {
     const path = append(directory, nameOf(entry));
+    if (containsGrant && isProtected(path)) return false;
     const kind = Buffer.isBuffer(entry) ? lstat(path) : entry;
     const link = kind.isSymbolicLink();
     return (!link && !kind.isFile()) || allows(path, link);
   });
-  if (allowed.length === entries.length) return directory;
+  // Even if a granted child is still missing, expose only checked names.
+  if (!containsGrant && allowed.length === entries.length) return directory;
   // Keep safe neighbors in their original PATH position. env and the kernel
   // then handle lookup, argument splitting and missing interpreters normally.
   let copy: string | undefined;
@@ -426,13 +431,78 @@ function scriptPathDirectory(
   return view;
 }
 
-function protectedPathBoundary(roots: readonly string[]) {
+// A direct file grant can have hard links outside its directory. Firmlinks
+// and bind mounts can also give the same directory multiple real paths.
+// For missing grants, reserve unresolved children of the nearest existing
+// ancestor without assuming how the filesystem compares names.
+function patchGrantAliases(roots: readonly string[]) {
+  const identities = new Map<string, string | null>();
+  // An external tool may also have a name *inside* a directory grant.
+  // Watch each multiply linked inode once, including resolved interpreters.
+  const linked = new Map<string, { path: string; info: BigIntStats }>();
+  function identity(path: string) {
+    const cached = identities.get(path);
+    if (cached !== undefined) return cached;
+    const info = lstatSync(fsPath(path), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    const id = info ? `${info.dev}:${info.ino}` : null;
+    if (id && info?.isFile() && info.nlink > 1n && !linked.has(id))
+      linked.set(id, { path, info });
+    identities.set(path, id);
+    return id;
+  }
+  const existing = new Set<string>();
+  const missingUnder = new Set<string>();
+  const parents = new Set<string>();
+  for (const root of roots) {
+    const parent = identity(dirname(root));
+    if (parent) parents.add(parent);
+    for (const path of ancestors(root)) {
+      const id = identity(path);
+      if (!id) continue;
+      (path === root ? existing : missingUnder).add(id);
+      break;
+    }
+  }
+  return {
+    protects(path: string) {
+      const id = identity(path);
+      if (id) return existing.has(id);
+      const parent = identity(dirname(path));
+      return parent !== null && missingUnder.has(parent);
+    },
+    verifyLinkedTools() {
+      for (const [id, { path, info }] of linked) {
+        if (existing.has(id)) continue; // Direct file grants were excluded.
+        const now = lstatSync(fsPath(path), {
+          bigint: true,
+          throwIfNoEntry: false,
+        });
+        if (!sameVersion(info, now))
+          throw new Error(
+            `Hard-linked host tool changed during patching: ${path}`,
+          );
+      }
+    },
+    containsGrant(path: string) {
+      const id = identity(path);
+      return id !== null && parents.has(id);
+    },
+  };
+}
+
+function protectedPathBoundary(
+  roots: readonly string[],
+  aliases?: ReturnType<typeof patchGrantAliases>,
+) {
   const key = (path: string) =>
     sep === "\\" ? windowsLinkPath(path).toLowerCase() : path;
   const boundaries = new Set(roots.map(key));
   return (entry: string) => {
     for (const parent of ancestors(entry))
-      if (boundaries.has(key(parent))) return true;
+      if (boundaries.has(key(parent)) || aliases?.protects(parent)) return true;
     return false;
   };
 }
@@ -448,18 +518,41 @@ export function inventoryToolPath(
   path: string,
   cwd: string,
   roots: readonly string[],
-  mode: "native" | "script" | "campaign",
+  mode: "native" | "script" | "campaign" | "patch",
 ) {
   const temporary: string[] = [];
-  const isProtected = protectedPathBoundary(roots);
-  const pathAllowed = campaignPathCheck(isProtected, cwd);
+  const patch = mode === "patch";
+  const shared = patch || mode === "campaign";
+  const aliases = patch ? patchGrantAliases(roots) : undefined;
+  const isProtected = protectedPathBoundary(roots, aliases);
+  // Creating a missing grant in path/../tool can expose an unseen helper
+  // or interpreter. Reject even traversal back out of a patch grant.
+  const checked = campaignPathResolver(isProtected, cwd, patch);
+  const pathAllowed = (path: string) => checked(path) !== null;
+  // A direct file grant can supply a helper in an otherwise safe directory.
+  function allowsDirectory(path: string) {
+    const directory = checked(path);
+    return (
+      directory !== null &&
+      (!aliases ||
+        (directory.isWellFormed() && !aliases.containsGrant(directory)))
+    );
+  }
+  const verifyLinkedTools = () => aliases?.verifyLinkedTools();
   // Windows removes unsafe search entries in the SDK, before CreateProcess.
-  if (windows) return { path, allows: pathAllowed, cleanup() {} };
+  if (windows)
+    return {
+      path,
+      allows: pathAllowed,
+      allowsDirectory,
+      verifyLinkedTools,
+      cleanup() {},
+    };
   const scripts = new Map<string, string>();
   const interpreterAllowed = interpreterCheck(
     cwd,
     pathAllowed,
-    mode === "campaign",
+    shared,
     scripts,
   );
   const allows = (file: string) =>
@@ -467,16 +560,21 @@ export function inventoryToolPath(
   const directories = path.split(delimiter).flatMap((entry) => {
     try {
       const lookup = isAbsolute(entry) ? entry : append(cwd, entry);
-      if (mode === "campaign" && !pathAllowed(lookup)) return [];
+      if (shared && !pathAllowed(lookup)) return [];
       let directory = canonical(lookup);
-      if (isProtected(directory)) return [];
+      if (isProtected(directory) || (patch && !directory.isWellFormed()))
+        return [];
       if (mode !== "native")
         directory = scriptPathDirectory(
           directory,
           isProtected,
           temporary,
           scripts,
-          (file, link) => (link ? allows(file) : interpreterAllowed(file)),
+          (file, link) =>
+            link
+              ? allows(file)
+              : !aliases?.protects(file) && interpreterAllowed(file),
+          aliases?.containsGrant(directory),
         );
       // A directory containing ":" can be on PATH through an external alias.
       if (directory.includes(delimiter))
@@ -494,6 +592,8 @@ export function inventoryToolPath(
   return {
     path: directories.join(delimiter) || "/dev/null",
     allows,
+    allowsDirectory,
+    verifyLinkedTools,
     cleanup() {
       for (const directory of temporary) {
         try {
