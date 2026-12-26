@@ -45,9 +45,14 @@ const registries = new Map([
 ]);
 const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/iu;
 
-// Use the same drive spelling for archive ownership and occurrence identity.
-function driveKey(path: string, windows: boolean) {
-  return windows && /^[a-z]:\//u.test(path)
+// Archive ownership and occurrence identity use the same drive or UNC root.
+function rootKey(path: string, windows: boolean) {
+  if (!windows) return path;
+  if (path.startsWith("//"))
+    return path.replace(/^\/\/[^/]+\/[^/]+(?=\/)/u, (root) =>
+      root.toLowerCase(),
+    );
+  return /^[a-z]:\//u.test(path)
     ? path[0]!.toUpperCase() + path.slice(1)
     : path;
 }
@@ -100,7 +105,7 @@ function parseSource(source: unknown) {
       !/^[^@]+\.(?:jar|war|ear|zip)$/iu.test(candidate);
     const checkoutPath =
       directory && ((!ambiguous && relative(candidate)) || relative(raw));
-    const outer = driveKey(
+    const outer = rootKey(
       checkoutPath || raw || file || full.slice(0, full.length - member.length),
       windowsNames,
     );
@@ -116,12 +121,8 @@ function parseSource(source: unknown) {
     if (!virtual) return rows;
     const windowsNames = rows.some((row) => row.windowsNames);
     function name(s: string) {
-      // Only owner matching ignores the case of a UNC server and share.
-      if (windowsNames && s.startsWith("//"))
-        return s.replace(/^\/\/[^/]+\/[^/]+(?=\/)/u, (root) =>
-          root.toLowerCase(),
-        );
-      return driveKey(s.replace(/^\.?\//u, ""), windowsNames);
+      const unc = windowsNames && s.startsWith("//");
+      return rootKey(unc ? s : s.replace(/^\.?\//u, ""), windowsNames);
     }
     const path = name(native(virtual, windowsNames));
     // Java metadata names one archive. Resolve the longest complete outer

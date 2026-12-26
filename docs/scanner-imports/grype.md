@@ -25,7 +25,9 @@ Counts and one-based exclusion positions refer to `matches`. The importer skips
 suppressed entries in `ignoredMatches`.
 
 Matches share a finding by advisory, ecosystem, package, architecture and
-location, including archive members. The importer recognizes the package's
+location, including archive members. On Windows, drive letters and UNC server
+and share names are case-insensitive. File and member names keep their case.
+The importer recognizes the package's
 own version in `name-version` filenames, `name.version` NuGet archives and
 Python `.dist-info` or `.egg-info` directories. Other filename conventions
 can create a separate finding on upgrade. The most severe match supplies
