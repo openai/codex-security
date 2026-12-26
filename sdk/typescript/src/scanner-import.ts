@@ -192,11 +192,11 @@ export function text(value: unknown): string | null {
 
 export const isGuid = z.guid().validate;
 
-/** Check the source calendar day before an offset can move it across midnight. */
-export function calendarTimestampSeconds(value: string): number {
-  const day = /^\s*(\d{4}-\d{2}-\d{2})/u.exec(value)?.[1];
-  if (day && !z.regexes.date.test(day)) return NaN;
-  return Date.parse(value) / 1000;
+/** Check the source day before Date.parse can roll it over or apply an offset. */
+export function calendarTimestampSeconds(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  const day = value.trimStart().slice(0, 10);
+  return z.regexes.date.test(day) ? Date.parse(value) / 1000 : NaN;
 }
 
 const awsTimestamp = z.iso.datetime({ offset: true });
