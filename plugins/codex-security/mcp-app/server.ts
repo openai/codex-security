@@ -38,6 +38,7 @@ import {
   type WorkspaceState,
 } from "./src/server/handoff-tools.js";
 import { registerCompactArtifactTools } from "./src/server/compact-artifact-tools.js";
+import { registerLocalUi } from "./src/server/local-ui.js";
 import { registerFindingIssueTools } from "./src/server/finding-issue-tools.js";
 import { AsyncLock } from "./src/async-lock.js";
 import {
@@ -495,6 +496,7 @@ export function createCodexSecurityServer(): McpServer {
       },
     },
   );
+  registerLocalUi(server, __dirname);
   const deepScanCoordinators = new DeepScanCoordinatorRegistry();
   const deepScanHost = new AbortController();
   type DeepScanCompletion = Promise<ReturnType<typeof deepScanTerminalResult>>;

@@ -306,7 +306,12 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     initialized.serverInfo.version,
     (await readJson(mcpAppRoot, "package.json")).version,
   );
-  assert.equal(initialized.capabilities.resources, undefined);
+  assert.deepEqual(
+    initialized.capabilities.resources,
+    existsSync(path.join(pluginRoot, "mcp", "local.html"))
+      ? { listChanged: true }
+      : undefined,
+  );
   assert.deepEqual(
     initialized.capabilities.experimental["codex/sandbox-state-meta"],
     {},
@@ -388,7 +393,14 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     }
     assert.equal(tool._meta?.["openai/outputTemplate"], undefined);
     assert.equal(tool._meta?.["ui/resourceUri"], undefined);
-    assert.equal(tool._meta?.ui?.resourceUri, undefined);
+    if (tool.name === "open_codex_security_local") {
+      assert.deepEqual(tool._meta.ui, {
+        resourceUri: "ui://codex-security/local.html",
+        visibility: ["app"],
+      });
+    } else {
+      assert.equal(tool._meta?.ui?.resourceUri, undefined);
+    }
   }
   await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
     code: "ENOENT",
