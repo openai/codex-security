@@ -445,7 +445,9 @@ See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents
 ### xAI Responses API
 
 For streaming requests to `https://api.x.ai/v1`, the SDK starts a temporary
-adapter on `127.0.0.1`. It exposes the collaboration and Codex Security MCP
+adapter on `127.0.0.1`. Codex sends a per-adapter token from its process
+environment in a header that the adapter removes before forwarding to xAI.
+The adapter exposes the collaboration and Codex Security MCP
 tools as functions and replays plaintext subagent messages with their sender
 and recipient. The adapter sets `features.incremental_tools=false` so each
 request includes the current tool catalog, including when a worker resumes.

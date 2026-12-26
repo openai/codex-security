@@ -1,3 +1,5 @@
+export const XAI_ADAPTER_TOKEN_ENV = "CODEX_SECURITY_XAI_ADAPTER_TOKEN";
+
 /** These credentials are consumed by the host, never by child processes. */
 export function isHostCredential(name: string): boolean {
   const key = name.toUpperCase();
@@ -33,6 +35,7 @@ const MODEL_CREDENTIAL_VARIABLES = new Set([
   "API_ROUTE_API_KEY",
   "STANDARD_COMPUTE_API_KEY",
   "XAI_API_KEY",
+  XAI_ADAPTER_TOKEN_ENV,
   "MARTLLM_API_KEY",
   "MORSE_API_KEY",
   // Existing installations may still export the retired provider's key.
