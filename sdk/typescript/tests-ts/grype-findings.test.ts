@@ -300,6 +300,34 @@ test("Windows file scans match virtual drive letters without folding member name
   expect(ids("C:/checkout/App.war")).toHaveLength(1);
 });
 
+test("replaying a Windows file scan updates drive spelling without duplicating the finding", async () => {
+  await using fixture = await local();
+  const scan = (path: string) => ({
+    source: { type: "file", target: path },
+    matches: [
+      match({
+        name: "parser",
+        type: "java-archive",
+        locations: [{ path }],
+        metadata: { virtualPath: path + "!/lib/Parser.jar" },
+      }),
+    ],
+  });
+  const before = scan("C:\\checkout\\App.war");
+  await fixture.writeJson(before);
+  const saved = await createAndReplayFinding(fixture);
+  expect(saved.evidence.source_data?.["match"]).toEqual(before.matches[0]);
+
+  const after = scan("c:\\checkout\\App.war");
+  await fixture.writeJson(after);
+  const updated = await updateStoredFinding(fixture, saved);
+  expect(updated.evidence.source_data?.["match"]).toEqual(after.matches[0]);
+  for (const path of ["D:\\checkout\\App.war", "C:\\checkout\\app.war"])
+    expect(
+      normalizeGrypeFindings(scan(path)).findings[0]!.source_finding_id,
+    ).not.toBe(saved.sourceFindingId);
+});
+
 test("the declared checkout disambiguates an archive named like its member", () => {
   const target = "/app.jar!";
   const path = "app.jar!/app.jar";

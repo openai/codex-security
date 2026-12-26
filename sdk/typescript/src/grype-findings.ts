@@ -45,6 +45,13 @@ const registries = new Map([
 ]);
 const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/iu;
 
+// Use the same drive spelling for archive ownership and occurrence identity.
+function driveKey(path: string, windows: boolean) {
+  return windows && /^[a-z]:\//u.test(path)
+    ? path[0]!.toUpperCase() + path.slice(1)
+    : path;
+}
+
 function parseSource(source: unknown) {
   const { type, target } = asRecord(source) ?? {};
   const directory = type === "directory";
@@ -93,8 +100,10 @@ function parseSource(source: unknown) {
       !/^[^@]+\.(?:jar|war|ear|zip)$/iu.test(candidate);
     const checkoutPath =
       directory && ((!ambiguous && relative(candidate)) || relative(raw));
-    const outer =
-      checkoutPath || raw || file || full.slice(0, full.length - member.length);
+    const outer = driveKey(
+      checkoutPath || raw || file || full.slice(0, full.length - member.length),
+      windowsNames,
+    );
     if (!outer) return;
     const entry = extendMember(modernMember(member), tail, java);
     return { path: checkoutPath, outer, raw, file, windowsNames, entry };
@@ -106,12 +115,8 @@ function parseSource(source: unknown) {
       .filter((v) => v !== undefined);
     if (!virtual) return rows;
     const windowsNames = rows.some((row) => row.windowsNames);
-    function name(s: string) {
-      const path = s.replace(/^\.?\//u, "");
-      return windowsNames && /^[A-Z]:\//u.test(path)
-        ? path[0]!.toLowerCase() + path.slice(1)
-        : path;
-    }
+    const name = (s: string) =>
+      driveKey(s.replace(/^\.?\//u, ""), windowsNames);
     const path = name(native(virtual, windowsNames));
     // Java metadata names one archive. Resolve the longest complete outer
     // name (which may itself contain !/) before expanding the member once.
