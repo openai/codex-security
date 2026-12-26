@@ -6,6 +6,7 @@ import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
 import {
   configuredDaybreakFeatures,
+  ScanCyberAccessSchema,
   resolveScanCyberAccessProgram,
   skillAccessProgram,
 } from "./scan-cyber-access.js";
@@ -770,6 +771,8 @@ const SHOW_COST_OPTION = optInFlag(
 );
 const EXECUTION_FLAGS = new Set([
   "--dry-run",
+  "--preflight",
+  "--require-daybreak",
   "--mock",
   "--external-sandbox",
   "--create-pr",
@@ -1673,6 +1676,8 @@ interface ScanArguments extends ResolvedScanSettings {
   showCost?: boolean;
   headless?: boolean;
   dryRun: boolean;
+  checkCyberAccess?: boolean;
+  requireDaybreak?: boolean;
   defaultPreview?: boolean;
   parentScanId?: string;
   expectedPluginVersion?: string;
@@ -1782,6 +1787,7 @@ const scanPreflightOutput = z.looseObject({
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
   postScanPromptFile: ScanSettingsSchema.shape.postScanPromptFile,
   cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
+  cyberAccess: ScanCyberAccessSchema.optional(),
   failOnSeverity: FailureSeveritySchema.optional(),
   projectConfig: jsonDocument.optional(),
   deepScanSources: jsonDocument.optional(),
@@ -6989,6 +6995,12 @@ export async function main(
         dryRun: optInFlag(
           "Validate local scan inputs without starting a scan.",
         ),
+        preflight: optInFlag(
+          "Check scan inputs and the selected model's Cyber access programs online without starting a scan.",
+        ),
+        requireDaybreak: optInFlag(
+          "Stop unless the model advertises Daybreak Blue or the explicitly selected Daybreak program. Also works with --preflight.",
+        ),
         mock: optInFlag(
           "Save synthetic Standard scan findings without calling an LLM.",
         ),
@@ -7011,6 +7023,22 @@ export async function main(
         .refine(
           (options) => !options.createPr || options.patch,
           "--create-pr requires --patch.",
+        )
+        .refine(
+          (options) =>
+            !options.preflight ||
+            !(
+              options.dryRun ||
+              options.mock ||
+              options.patch ||
+              options.validate
+            ),
+          "--preflight cannot be combined with --dry-run, --mock, --patch, or --validate.",
+        )
+        .refine(
+          (options) =>
+            !options.requireDaybreak || !(options.dryRun || options.mock),
+          "--require-daybreak needs a live scan or --preflight. Remove --dry-run or --mock.",
         )
         .refine(
           (options) => !options.patch || !options.dryRun,
@@ -7121,7 +7149,9 @@ export async function main(
             createPr: options.createPr,
             showCost: options.showCost,
             headless: options.headless,
-            dryRun: options.dryRun,
+            dryRun: options.dryRun || options.preflight,
+            checkCyberAccess: options.preflight,
+            requireDaybreak: options.requireDaybreak,
             defaultPreview: useDefaultOutput(format),
             mock: options.mock,
           });
@@ -7131,7 +7161,7 @@ export async function main(
           outcome = { exitCode: 2, error: message };
         }
 
-        return options.dryRun
+        return options.dryRun || options.preflight
           ? finishScan(outcome, format, incurError)
           : finishScanCommand(outcome, format, incurError);
       },
@@ -15541,6 +15571,7 @@ async function executeScan(
     );
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
+      ...(arguments_.requireDaybreak && { requireDaybreak: true }),
       ...(repositorySpelling && { repositorySpelling }),
       ...(arguments_.rubricPath === undefined
         ? {}
@@ -15658,11 +15689,13 @@ async function executeScan(
       onScanRegistered: (scan) => {
         registeredScan = scan;
         scanDir = scan.scanDir;
-        if (
-          arguments_.cyberAccessProgram === undefined &&
-          scan.cyberAccessProgram === "daybreak_blue"
-        ) {
-          const message = "Requesting Daybreak Blue for this scan.";
+        if (scan.cyberAccessProgram) {
+          const program = {
+            standard: "Standard",
+            daybreak_blue: "Daybreak Blue",
+            daybreak_red: "Daybreak Red",
+          }[scan.cyberAccessProgram];
+          const message = `Requesting ${program} for this scan.`;
           if (dashboard !== null) dashboard.note(message);
           else writeAboveProgress(() => progress?.stage(message));
         }
@@ -15730,7 +15763,11 @@ async function executeScan(
             "To use your ChatGPT sign-in, retry with --auth chatgpt.",
           );
         if (bedrock) progress?.stage(bedrockNote);
-        progress?.startTimer("Preparing scan");
+        progress?.startTimer(
+          arguments_.checkCyberAccess
+            ? "Checking Cyber access"
+            : "Preparing scan",
+        );
       },
       onTrustedAccessStatus: (status) => {
         if (status === "granted") {
@@ -15928,7 +15965,12 @@ async function executeScan(
       }
     }
     if (arguments_.dryRun) {
-      preflight = await security.preflight(repository, options);
+      preflight = await security.preflight(
+        repository,
+        arguments_.checkCyberAccess
+          ? { ...options, checkCyberAccess: true }
+          : options,
+      );
     } else {
       runningMockScan = arguments_.mock === true;
       result = await security.run(repository, options);

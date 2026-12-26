@@ -1,6 +1,8 @@
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
+import { z } from "zod";
+import { ScanSettingsSchema } from "./scan-settings.js";
 import {
   configuredCodexHome,
   environmentEntry,
@@ -41,7 +43,17 @@ import {
 } from "./runtime.js";
 import { notify } from "./value.js";
 
+export const ScanCyberAccessSchema = z.object({
+  model: z.string(),
+  program: ScanSettingsSchema.shape.cyberAccessProgram,
+  source: z.enum(["automatic", "explicit", "native"]),
+  status: z.enum(["advertised", "unavailable", "disabled", "unverified"]),
+});
+export type ScanCyberAccess = z.infer<typeof ScanCyberAccessSchema>;
+
 interface ScanCyberAccessOptions {
+  requested?: CyberAccessProgram;
+  requireDaybreak?: boolean;
   command: CodexCommand;
   cwd: string;
   environment: Record<string, string>;
@@ -155,39 +167,82 @@ function hasManagedRoute(policy: JsonObject, layers: ConfigLayer[]) {
   });
 }
 
-// An omitted program can default to Red. Make a conservative fallback visible
-// because it also overrides server-side Blue defaults on some models.
-function fallbackProgram(
+type Selection = Pick<
+  ScanCyberAccessOptions,
+  "requested" | "requireDaybreak" | "workflow" | "onWarning"
+>;
+
+function selection(
   model: string,
-  warn: ScanCyberAccessOptions["onWarning"],
-  workflow: ScanCyberAccessOptions["workflow"] = "scan",
-): CyberAccessProgram {
-  const advice =
-    workflow === "scan"
-      ? " To require Daybreak Blue, select it explicitly."
-      : "";
-  const message = `Could not verify Cyber access programs for ${model}. Requesting Standard.${advice}`;
-  notify(() => warn?.(message));
-  return "standard";
+  { requested, requireDaybreak, workflow = "scan", onWarning }: Selection,
+  programs?: unknown[],
+): ScanCyberAccess {
+  if (requested) {
+    const name = {
+      standard: "standard",
+      daybreak_blue: "daybreakBlue",
+      daybreak_red: "daybreakRed",
+    }[requested];
+    return {
+      model,
+      program: requested,
+      source: "explicit",
+      status: !programs?.length
+        ? "unverified"
+        : programs.includes(name)
+          ? "advertised"
+          : "unavailable",
+    };
+  }
+  if (programs?.includes("daybreakBlue"))
+    return {
+      model,
+      program: "daybreak_blue",
+      source: "automatic",
+      status: "advertised",
+    };
+  if (programs?.includes("standard"))
+    return {
+      model,
+      program: "standard",
+      source: "automatic",
+      status: "advertised",
+    };
+  if (programs?.includes("daybreakRed"))
+    throw new ConfigurationError(
+      `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select ${workflow === "skill" ? "--codex daybreak=true" : "--cyber-access-program daybreak_red"}.`,
+    );
+
+  // An omitted program can default to Red. Make the Standard fallback visible.
+  if (!requireDaybreak) {
+    const advice =
+      workflow === "scan"
+        ? " Use --require-daybreak to stop instead of falling back."
+        : "";
+    notify(() =>
+      onWarning?.(
+        `Could not verify Cyber access programs for ${model}. Requesting Standard.${advice}`,
+      ),
+    );
+  }
+  return {
+    model,
+    program: "standard",
+    source: "automatic",
+    status: "unverified",
+  };
 }
 
 async function catalogProgram(
   model: string,
   request: AppServerRequest,
-  warn: ScanCyberAccessOptions["onWarning"],
-  workflow: ScanCyberAccessOptions["workflow"] = "scan",
-): Promise<CyberAccessProgram> {
+  options: Selection,
+) {
   const lookup = modelCyberAccessPrograms(model, request);
-  const programs = await (workflow === "skill"
+  const programs = await (options.workflow === "skill"
     ? lookup.catch(() => undefined)
     : lookup);
-  if (programs?.includes("daybreakBlue")) return "daybreak_blue";
-  if (programs?.includes("standard")) return "standard";
-  if (programs?.includes("daybreakRed"))
-    throw new ConfigurationError(
-      `Model ${model} requires Daybreak Red. Choose a model that supports Standard or Daybreak Blue, or explicitly select ${workflow === "skill" ? "--codex daybreak=true" : "--cyber-access-program daybreak_red"}.`,
-    );
-  return fallbackProgram(model, warn, workflow);
+  return selection(model, options, programs);
 }
 
 /** Discover the configured model's programs on the authenticated skill connection. */
@@ -205,7 +260,12 @@ export async function skillAccessProgram(
   const enabled = (name: string) =>
     features?.[name] === false ? false : flags.get(name);
   if (requiresStandard(account, config, enabled)) return "standard" as const;
-  return catalogProgram(String(config["model"]), request, warn, "skill");
+  return (
+    await catalogProgram(String(config["model"]), request, {
+      onWarning: warn,
+      workflow: "skill",
+    })
+  ).program;
 }
 
 // The API key must forward the selected program even when the operator opts out.
@@ -225,14 +285,7 @@ function requiresStandard(
 // to reopen the catalog after the workspace policy client has closed.
 async function readWorkspaceCatalog(
   request: AppServerRequest,
-  {
-    cwd,
-    model,
-    onWarning,
-    environment,
-    config,
-    workflow,
-  }: ScanCyberAccessOptions,
+  options: ScanCyberAccessOptions,
   route: {
     apiKey?: string;
     url?: string;
@@ -240,19 +293,23 @@ async function readWorkspaceCatalog(
     privateRoute: boolean;
   },
 ) {
+  const { cwd, environment, config } = options;
+  let { model } = options;
   const { apiKey, masked } = route;
   const response = await request("config/read", { cwd, includeLayers: masked });
   const settings = response["config"];
   if (
     !isRecord(settings) ||
-    settings["daybreak"] === true ||
+    (settings["daybreak"] === true &&
+      !options.requested &&
+      !options.requireDaybreak) ||
     (settings["model_provider"] ?? "openai") !== "openai"
   )
-    return { program: undefined };
+    return { decision: undefined };
   const { requirements } = await request("configRequirements/read", {});
   const policy = isRecord(requirements) ? requirements : {};
   if ((policy["modelProvider"] ?? "openai") !== "openai")
-    return { program: undefined };
+    return { decision: undefined };
   const features = {
     ...pickSettings(settings["features"], catalogFeatures),
     ...pickSettings(policy["featureRequirements"], catalogFeatures),
@@ -265,15 +322,25 @@ async function readWorkspaceCatalog(
       Array.isArray(policy["allowedLoginMethods"]) &&
       !policy["allowedLoginMethods"].includes("api")
     )
-      return { program: undefined };
-  } else if (accountType !== "chatgpt") return { program: undefined };
+      return { decision: undefined };
+  } else if (accountType !== "chatgpt") return { decision: undefined };
 
-  if (requiresStandard(accountType, settings, enabled))
-    return { program: "standard" as const };
   if (typeof settings["model"] === "string") model = settings["model"];
+  if (
+    requiresStandard(accountType, settings, enabled) &&
+    (!options.requested || options.requireDaybreak)
+  )
+    return {
+      decision: {
+        model,
+        program: "standard",
+        source: "automatic",
+        status: "disabled",
+      } as const,
+    };
   if (!apiKey && !masked)
     return {
-      program: await catalogProgram(model, request, onWarning, workflow),
+      decision: await catalogProgram(model, request, options),
     };
 
   const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
@@ -300,7 +367,7 @@ async function readWorkspaceCatalog(
   if (!apiKey) {
     // A private provider URL cannot be passed through app-server argv.
     if (!catalogFile && (route.privateRoute || catalogUrl !== nativeUrl))
-      return { program: fallbackProgram(model, onWarning, workflow) };
+      return { decision: selection(model, options) };
     return { model, catalogFile };
   }
   const store = policy["cliAuthCredentialsStore"];
@@ -310,7 +377,7 @@ async function readWorkspaceCatalog(
       (enabled("api_key_model_discovery") === false ||
         hasManagedRoute(policy, layers)))
   )
-    return { program: fallbackProgram(model, onWarning, workflow) };
+    return { decision: selection(model, options) };
 
   const projectConfig: JsonObject = {
     ...pickSettings(settings, [
@@ -336,6 +403,42 @@ async function readWorkspaceCatalog(
 export async function resolveScanCyberAccessProgram(
   options: ScanCyberAccessOptions,
 ): Promise<CyberAccessProgram | undefined> {
+  return (await inspectScanCyberAccess(options)).program;
+}
+
+export async function inspectScanCyberAccess(
+  options: ScanCyberAccessOptions,
+): Promise<ScanCyberAccess> {
+  const decision: ScanCyberAccess = (await discover(options)) ?? {
+    model: options.model,
+    program: options.requested,
+    source: options.requested ? "explicit" : "native",
+    status: "unverified",
+  };
+  if (
+    options.requireDaybreak &&
+    (decision.status !== "advertised" ||
+      decision.program === "standard" ||
+      !decision.program)
+  ) {
+    const reason =
+      decision.status === "disabled"
+        ? "Daybreak is disabled"
+        : decision.status === "unverified"
+          ? "Could not verify Daybreak support"
+          : decision.status === "unavailable"
+            ? `The requested program ${decision.program} is unavailable`
+            : "Automatic selection would request Standard";
+    throw new ConfigurationError(
+      `${reason} for ${decision.model}. This scan requires Daybreak. Check the selected credentials and model, or choose a compatible program.`,
+    );
+  }
+  return decision;
+}
+
+async function discover(
+  options: ScanCyberAccessOptions,
+): Promise<ScanCyberAccess | undefined> {
   const { command, cwd, environment, config: resolved, signal } = options;
   const provider = openAiProvider(resolved["model_providers"]);
   // The launcher has already resolved its profile. Re-serializing into TOML
@@ -343,7 +446,9 @@ export async function resolveScanCyberAccessProgram(
   if (
     command.args?.length ||
     !isBundledExecutable(command.command) ||
-    resolved["daybreak"] === true ||
+    (resolved["daybreak"] === true &&
+      !options.requested &&
+      !options.requireDaybreak) ||
     (resolved["model_provider"] ?? "openai") !== "openai" ||
     provider?.["auth"] != null ||
     environmentEntry(environment, "OPENAI_FEDERATION_RULE_ID") !== undefined ||
@@ -444,14 +549,9 @@ export async function resolveScanCyberAccessProgram(
         privateRoute,
       }),
     );
-    if ("program" in workspace) return workspace.program;
+    if ("decision" in workspace) return workspace.decision;
     const readProgram = (request: AppServerRequest) =>
-      catalogProgram(
-        workspace.model,
-        request,
-        options.onWarning,
-        options.workflow,
-      );
+      catalogProgram(workspace.model, request, options);
     if ("catalogFile" in workspace) {
       if (workspace.catalogFile)
         policyOverrides.push(

@@ -25,10 +25,11 @@ const COMMAND_GROUPS = {
 const SCAN_GROUPS = {
   "Scope (at most one: --path, --diff, --working-tree)":
     "path diff head working-tree base",
-  Configuration: "config mode chaining knowledge-base dry-run",
+  Configuration: "config mode chaining knowledge-base dry-run preflight",
   "Dependencies and leads (local scans)":
     "include-dependencies dependency-source dependency-workers leads lead-workers on-lead-resolution-failure",
-  "Model and authentication": "auth model effort provider",
+  "Model and authentication":
+    "auth model effort provider cyber-access-program require-daybreak",
   "Deep Scan (deep mode only)": DEEP_SCAN_SETTINGS.flatMap(([, , , flag]) =>
     flag === null ? [] : [flag.slice(2)],
   ),
