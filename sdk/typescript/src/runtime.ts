@@ -72,7 +72,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { openSqliteDatabase, sqliteBusy } from "./sqlite.js";
 import {
   unsupportedWorkbenchResponse,
@@ -1890,6 +1890,41 @@ async function removeEmptyDirectories(
     }
     if (current === root) return;
   }
+}
+
+/** Mask real targets too when an operator links a credential file into the home.
+ * Missing exact deny paths can become directories in the Windows sandbox. */
+export async function credentialFilePaths(
+  home: string,
+  profile?: unknown,
+): Promise<string[]> {
+  const files = ["auth.json", "config.toml"];
+  if (typeof profile === "string" && /^[A-Za-z0-9_-]+$/u.test(profile))
+    files.push(`${profile}.config.toml`);
+  const paths = await Promise.all(
+    files.map((name) => realpath(join(home, name)).catch(nullIfMissingFile)),
+  );
+  return paths.filter((path) => path !== null);
+}
+
+/** Every local model shell masks the same parent, even across different homes and TMPDIRs. */
+export async function preparePrivateLaunchRoot(
+  protectedRoots: readonly string[],
+): Promise<string> {
+  const path =
+    process.platform === "win32"
+      ? join(userInfo().homedir, ".codex-security-launches")
+      : join(
+          await realpath("/tmp"),
+          `codex-security-launches-${process.geteuid!()}`,
+        );
+  requireOutputOutsideRepositories(protectedRoots, path, "runtime");
+  const created = await mkdir(path, { recursive: true, mode: 0o700 });
+  if (created && (process.umask() & 0o700) !== 0) await chmod(path, 0o700);
+  await requireSecureCredentialHome(path);
+  const root = await realpath(path);
+  requireOutputOutsideRepositories(protectedRoots, root, "runtime");
+  return root;
 }
 
 export async function createIsolatedHome(

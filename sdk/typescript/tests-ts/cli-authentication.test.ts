@@ -2079,6 +2079,9 @@ describe("skill authentication", () => {
           'forced_login_method = "chatgpt"',
           'forced_chatgpt_workspace_id = "synthetic-workspace"',
           'model = "unrelated-model"',
+          authSource === "shared"
+            ? 'windows.sandbox = "unelevated"'
+            : "features.elevated_windows_sandbox = false",
         ].join("\n"),
       );
       await writeFile(join(sourceHome, "auth.json"), STORED_KEY_JSON, {
@@ -2121,6 +2124,7 @@ describe("skill authentication", () => {
         'forced_chatgpt_workspace_id="synthetic-workspace"',
       );
       expect(args).not.toContain('model="unrelated-model"');
+      expect(args).toContain('windows={"sandbox"="unelevated"}');
       expect(
         parseToml(await readFile(join(runtimeHome, "config.toml"), "utf8")),
       ).toMatchObject({
@@ -2143,6 +2147,8 @@ describe("skill authentication", () => {
         expect.stringMatching(
           /^responses_api_metadata\.codex_security_attempt_id="[^"]+"$/u,
         ),
+        "--config",
+        'windows={"sandbox"="elevated"}',
         "--config",
         expect.stringMatching(/^permissions\.dependency_investigation=/u),
       ]);

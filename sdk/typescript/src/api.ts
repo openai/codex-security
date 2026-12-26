@@ -351,6 +351,8 @@ import {
   expandHomeForLookup,
   importManagedAmbientAuth,
   prepareCodexSecurityCredentialHome,
+  preparePrivateLaunchRoot,
+  credentialFilePaths,
   preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
   SDK_NODE_SEARCH_PATH,
@@ -449,6 +451,7 @@ interface PreparedSession {
   safetyIdentifier?: string;
   runtime: PreparedRuntime;
   runtimeHome: string;
+  credentialPaths: string[];
   effectiveConfig: JsonObject;
   preflightConfig: JsonObject;
   sessionConfig: JsonObject;
@@ -2074,26 +2077,12 @@ export class CodexSecurity {
               configuredCodexHome(this.#dependencies.environment),
             )
           : undefined;
-      const ambientCredentials =
-        ambientHome === undefined
-          ? []
-          : await Promise.all(
-              ["auth.json", "config.toml"].map((name) =>
-                realpath(join(ambientHome, name)).catch(
-                  (error: NodeJS.ErrnoException) => {
-                    if (error.code === "ENOENT") return null;
-                    throw error;
-                  },
-                ),
-              ),
-            );
       // The Windows sandbox creates directories for missing exact deny paths.
       if (runtime.configPath !== undefined)
         await writeCodexConfig(runtime.configPath, session.preflightConfig);
       const policyFilesystem = policyFilesystemPermissions(
         [
-          session.runtimeHome,
-          ...ambientCredentials.filter((path) => path !== null),
+          ...session.credentialPaths,
           ...(runtime.configPath === undefined ? [] : [runtime.configPath]),
           ...(runtime.deepScanConfigPath === undefined ||
           runtime.deepScanConfigDirectory !== undefined
@@ -5352,24 +5341,22 @@ export class CodexSecurity {
       runtimePaths["CODEX_SECURITY_LEAD_INDEX"],
       pluginReadRoot,
     ].filter((root) => root !== undefined);
-    // This snapshot outlives a Deep Scan when the client reuses its runtime.
-    if (runtime.deepScanConfigPath !== undefined || readRoots.length) {
-      configOverrides = [
-        `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml({
-          ":root": "read",
-          ":workspace_roots": "write",
-          ...Object.fromEntries(
-            readRoots.map((root) => [root, { ".": "read" }]),
-          ),
-          [runtimeHome]: { ".": "deny" },
-          ...(runtime.deepScanConfigPath !== undefined &&
-          runtime.deepScanConfigDirectory === undefined
-            ? { [runtime.deepScanConfigPath]: { ".": "deny" } }
-            : {}),
-        })}`,
-        ...configOverrides,
-      ];
-    }
+    // Apply credential masks even when this session stages no credentials.
+    configOverrides = [
+      `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml({
+        ":root": "read",
+        ":workspace_roots": "write",
+        ...Object.fromEntries(readRoots.map((root) => [root, { ".": "read" }])),
+        ...Object.fromEntries(
+          session.credentialPaths.map((path) => [path, { ".": "deny" }]),
+        ),
+        ...(runtime.deepScanConfigPath !== undefined &&
+        runtime.deepScanConfigDirectory === undefined
+          ? { [runtime.deepScanConfigPath]: { ".": "deny" } }
+          : {}),
+      })}`,
+      ...configOverrides,
+    ];
     delete sdkCodexConfig["responses_api_metadata"];
     const configuredCodexPath = environmentValue(
       this.#dependencies.environment,
@@ -5501,6 +5488,7 @@ export class CodexSecurity {
         effectiveConfig,
         preflightConfig,
         sessionConfig: preflightConfig,
+        credentialPaths: [],
         modelProvider: "host",
         apiKey: null,
         scanEnvironment: environment,
@@ -5546,6 +5534,7 @@ export class CodexSecurity {
         modelProvider,
         providerEnvKey,
       );
+      const launchRoot = await preparePrivateLaunchRoot(protectedRoots);
       if (this.#dependencies.prepareRuntime) {
         this.#requireOpen();
         this.#runtime ??= await this.#dependencies.prepareRuntime(
@@ -5584,6 +5573,12 @@ export class CodexSecurity {
       }
       this.#requireOpen();
       const runtime = this.#runtime;
+      if (!this.#dependencies.prepareRuntime)
+        await configureDeepScanWorker(
+          runtime,
+          runtime.plugin.pluginRoot,
+          launchRoot,
+        );
       if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
@@ -5616,9 +5611,18 @@ export class CodexSecurity {
       } else {
         delete runtime.providerProfile;
       }
+      const credentialPaths = [
+        runtimeHome,
+        launchRoot,
+        ...(
+          await credentialFilePaths(ambientHome, effectiveConfig["profile"])
+        ).filter(
+          (path) => !isWithin(runtimeHome, path) && !isWithin(launchRoot, path),
+        ),
+      ];
       const sessionConfig = scanRuntimeCodexConfig(
         effectiveConfig,
-        runtimeHome,
+        ...credentialPaths,
       );
       if (
         options.expectedPluginVersion !== undefined &&
@@ -5687,6 +5691,7 @@ export class CodexSecurity {
         safetyIdentifier: options.safetyIdentifier,
         toolRoots: protectedRoots,
         runtimeHome,
+        credentialPaths,
         effectiveConfig,
         preflightConfig,
         sessionConfig,
@@ -5775,7 +5780,6 @@ export class CodexSecurity {
       CODEX_HOME: runtime.codexHome,
       CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(environment),
     };
-    await configureDeepScanWorker(runtime, runtime.plugin.pluginRoot);
   }
 
   async #validatePolicyInputs(
@@ -6241,7 +6245,6 @@ export class CodexSecurity {
         environment: withoutCodexHome(processEnvironment),
         signal,
       });
-      await configureDeepScanWorker(paths, plugin.pluginRoot);
       const credentialsAvailable =
         authentication.method === "stored_credentials"
           ? await initialCredentialsAvailable(
@@ -7661,7 +7664,7 @@ export function classifyConnectionFailure(
 
 export function scanRuntimeCodexConfig(
   config: JsonObject,
-  protectedCredentialHome?: string,
+  ...deniedPaths: string[]
 ): JsonObject {
   const approvalPolicy = scanApprovalPolicy(config);
   const hardened = structuredClone(config);
@@ -7691,17 +7694,13 @@ export function scanRuntimeCodexConfig(
         filesystem: {
           ":root": "read",
           ":workspace_roots": "write",
-          ...(protectedCredentialHome === undefined
-            ? {}
-            : { [protectedCredentialHome]: { ".": "deny" } }),
+          ...Object.fromEntries(
+            deniedPaths.map((path) => [path, { ".": "deny" }]),
+          ),
         },
       },
       [POLICY_PERMISSION_PROFILE]: {
-        filesystem: policyFilesystemPermissions(
-          protectedCredentialHome === undefined
-            ? []
-            : [protectedCredentialHome],
-        ),
+        filesystem: policyFilesystemPermissions(deniedPaths),
         network: { enabled: false },
       },
     },
@@ -8103,6 +8102,7 @@ async function pluginSupportsIsolatedDeepScanConfig(pluginRoot: string) {
 async function configureDeepScanWorker(
   paths: RuntimePaths,
   pluginRoot: string,
+  launchRoot: string,
 ) {
   // Keep ownership across refreshes even if the plugin drops support.
   if (
@@ -8112,9 +8112,7 @@ async function configureDeepScanWorker(
     paths.deepScanConfigPath = undefined;
     return;
   }
-  paths.deepScanConfigDirectory ??= await mkdtemp(
-    join(paths.codexHome, "codex-security-worker-"),
-  );
+  paths.deepScanConfigDirectory ??= await mkdtemp(join(launchRoot, "worker-"));
   paths.deepScanConfigPath = join(
     paths.deepScanConfigDirectory,
     "deep-scan-config.toml",

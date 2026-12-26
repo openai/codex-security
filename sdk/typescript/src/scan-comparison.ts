@@ -76,6 +76,7 @@ import {
   environmentWithGit,
   executablePathForSpawn,
   prepareCodexSecurityCredentialHome,
+  preparePrivateLaunchRoot,
   requireOutputOutsideRepository,
   resolveCodexCommand,
   runCodexCommand,
@@ -792,6 +793,9 @@ export async function withReadOnlyCodex<T>(
     if (profile !== undefined) {
       configOverrides.push(...(profile.configOverrides ?? []));
       delete threadOptions.sandboxMode;
+      const launchRoot = await preparePrivateLaunchRoot(
+        componentRoot ? [componentRoot] : [],
+      );
       const permissions = await preflightReadOnlyProfileCodex(
         {
           ...codexOptions,
@@ -811,6 +815,7 @@ export async function withReadOnlyCodex<T>(
           filesystem: {
             ":root": "read",
             [dirname(profile.path)]: { ".": "deny" },
+            [launchRoot]: { ".": "deny" },
           },
           network: { enabled: false },
         },

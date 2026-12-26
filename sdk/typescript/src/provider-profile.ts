@@ -169,8 +169,10 @@ export async function createProviderProfile(
       ? definitions[selected]
       : undefined;
   const headers = isRecord(provider) ? provider["env_http_headers"] : undefined;
-  // Keep provider headers independent of workspace login and shell policy.
-  // Only the private launch profile needs the resolved values.
+  const headerEnvironment: Record<string, string> = {};
+  // Native exec needs the header but its original name selects workspace
+  // API-key auth. Keep values out of the profile and clear just the aliases
+  // in tool shells, including those that explicitly inherit everything.
   if (options.headerEnvironment && isRecord(provider) && isRecord(headers)) {
     for (const [header, key] of Object.entries(headers)) {
       if (
@@ -186,13 +188,23 @@ export async function createProviderProfile(
       for (const existing of Object.keys(httpHeaders))
         if (existing.toLowerCase() === header.toLowerCase())
           delete httpHeaders[existing];
-      httpHeaders[header] = value;
-      delete headers[header];
+      const alias = `${name.replaceAll("-", "_")}_${key}`;
+      headers[header] = alias;
+      headerEnvironment[alias] = value;
     }
   }
+  const keys = Object.keys(headerEnvironment);
+  const shell: JsonObject = keys.length
+    ? {
+        shell_environment_policy: {
+          set: Object.fromEntries(keys.map((key) => [key, ""])),
+        },
+      }
+    : {};
   const adapter = await startXaiAdapter(settings, options.environment);
   try {
     const config = {
+      ...shell,
       model_providers: isRecord(definitions) ? definitions : {},
     };
     await writeCodexConfig(path, deepMerge(config, adapter?.config ?? {}));
@@ -203,8 +215,8 @@ export async function createProviderProfile(
   return {
     name,
     path,
-    environment: adapter?.environment,
-    configOverrides: adapter && sdkConfigFlags(adapter.overrides),
+    environment: { ...adapter?.environment, ...headerEnvironment },
+    configOverrides: sdkConfigFlags(deepMerge(shell, adapter?.overrides ?? {})),
     cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
   };
 }

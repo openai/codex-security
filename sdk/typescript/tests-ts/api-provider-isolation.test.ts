@@ -423,14 +423,18 @@ test.each([
               ready[index].resolve();
               // Read the first worker's profile after the second client has updated the shared home.
               await ready[1].promise;
-              expect(dirname(dirname(snapshot))).toBe(sharedHome);
+              const launchRoot = dirname(dirname(snapshot));
+              expect(launchRoot).not.toBe(sharedHome);
               const permissions = options.configOverrides!.find((flag) =>
                 flag.startsWith("permissions.codex_security_scan.filesystem="),
               )!;
               expect(parseToml(permissions)).toMatchObject({
                 permissions: {
                   codex_security_scan: {
-                    filesystem: { [sharedHome]: { ".": "deny" } },
+                    filesystem: {
+                      [sharedHome]: { ".": "deny" },
+                      [launchRoot]: { ".": "deny" },
+                    },
                   },
                 },
               });
@@ -1198,11 +1202,19 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         Object.assign(process.env, options.env, {
           CODEX_CLI_PATH: resolveCodexCommand({}).command,
         });
-        expect(Object.values(options.env!)).not.toContain("synthetic-codex");
         const snapshot = await workerRuntimeSettings(options.env!);
-        expect(Object.values(snapshot.environment ?? {})).not.toContain(
-          "synthetic-codex",
+        const profile = await readProviderProfile(
+          options.env!["CODEX_HOME"]!,
+          snapshot.nativeProfile!,
         );
+        expect(JSON.stringify(profile)).not.toContain("synthetic-codex");
+        const alias = Object.keys(snapshot.environment!).find(
+          (name) => snapshot.environment![name] === "synthetic-codex",
+        )!;
+        expect(profile).toMatchObject({
+          shell_environment_policy: { set: { [alias]: "" } },
+        });
+        delete process.env[alias];
         const worker = new CodexSdkWorkerExecutor({
           model: "gpt-test",
           parentSandbox: { filesystemDenies: [] },
@@ -1218,7 +1230,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
           });
         const first = await run();
         expect(first.threadId).toBeTruthy();
-        process.env["CODEX_API_KEY"] = "synthetic-other";
+        process.env[alias] = "synthetic-other";
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
         expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
         expect(sessions).toEqual(["synthetic-session", "synthetic-session"]);

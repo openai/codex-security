@@ -453,9 +453,10 @@ test.each(["ready", "denied", "canceled"])(
             expect(options.env!["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"]).toBe(
               operation === "deep" ? workerFile : undefined,
             );
-            expect(dirname(dirname(workerFile!))).toBe(
-              options.env!["CODEX_HOME"]!,
-            );
+            const launchRoot = dirname(dirname(workerFile!));
+            expect(filesystem(options.configOverrides!)[launchRoot]).toEqual({
+              ".": "deny",
+            });
             expect(await readFile(workerFile!, "utf8")).not.toContain(
               "synthetic-client-secret",
             );
@@ -600,7 +601,7 @@ test.each(["directory", "zip"])(
             TMP: temporary,
           },
           repositoryRevision: async () => "deadbeef",
-          createCodex: (options) => {
+          createCodex: async (options) => {
             const environment = options.env!;
             expect(environment["TEMP"]).toBe(temporary);
             expect(environment["TMP"]).toBe(temporary);
@@ -649,6 +650,7 @@ test.each(["directory", "zip"])(
                 ":workspace_roots": "write",
                 [repository]: { ".": "read" },
                 [environment["CODEX_HOME"]!]: { ".": "deny" },
+                [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
                 ...(movedArchive ? {} : { [plugin]: { ".": "read" } }),
               });
             }

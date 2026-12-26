@@ -203,10 +203,26 @@ configuration. Model requests need no OpenAI key or saved sign-in. Codex
 can still use the saved workspace login and its endpoint for workspace policy.
 The SDK reports this as `authentication.method = "host"`.
 
-In host mode, if `env_http_headers` uses `CODEX_API_KEY` or `OPENAI_API_KEY`,
-the SDK writes the header value to a temporary profile in the private credential
-home. The scan shell does not inherit the key. Closing the SDK client removes
-the launch profile. Set the variable again when resuming a saved scan.
+In host mode, `env_http_headers` can use `CODEX_API_KEY` or
+`OPENAI_API_KEY`. The SDK passes these values to native Codex under
+per-launch variable names and clears them in tool shells. The provider
+profile and saved recipe contain variable names. Set the original variables
+again to use their current values when resuming.
+
+Deep worker snapshots and temporary validation homes can contain credentials.
+Local scans and validation deny shell access to their shared per-user directory.
+On Unix this requires a writable `/tmp/codex-security-launches-<uid>`,
+independent of `TMPDIR`. On Windows the directory is `.codex-security-launches`
+under the user profile. Validation defaults to the elevated Windows sandbox
+because the unelevated backend cannot enforce read restrictions. Temporary
+files are removed when validation exits or the SDK client closes. An abrupt
+exit can leave files behind.
+
+Shells retain read access outside the checkout. Each run protects its own
+credential files, but a run using another home can still read persistent
+credentials stored outside the shared directory. Prefer environment-backed
+credentials. Use separate OS accounts or containers to isolate unrelated
+configurations.
 
 Automatic component planning and finding comparison follow the same provider
 selection. With `auto`, they use the selected provider's `env_key` or its native

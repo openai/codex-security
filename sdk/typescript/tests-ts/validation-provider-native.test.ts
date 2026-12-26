@@ -2,9 +2,14 @@ import { expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { mkdir, symlink } from "node:fs/promises";
 import { join } from "node:path";
+import { stringify } from "smol-toml";
+import { DEFAULT_DEPENDENCIES } from "../src/api.js";
+import { inlineToml } from "../src/config.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { probeCodexSandbox, resolveCodexCommand } from "../src/runtime.js";
 import { dependencies } from "./cli-fixtures.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
+import { TestClient } from "./support/api-client.js";
 import { createCliTest } from "./support/cli-run.js";
 import { preparePackage } from "./support/dependency-cli-fixture.js";
 import {
@@ -45,12 +50,18 @@ const sandboxTest = test.skipIf(!(await unixSandboxAvailable()));
 const concurrent =
   "concurrent validation shells cannot read either staged provider config";
 const custom = "custom schema validation cannot read private provider homes";
+const mixed = "concurrent scans and validation isolate provider credentials";
 sandboxTest(
   concurrent,
   () => check(concurrent, ["red", "blue"]),
   nativeTestTimeoutMs,
 );
 sandboxTest(custom, () => check(custom, ["fixture"]), nativeTestTimeoutMs);
+sandboxTest(
+  mixed,
+  () => check(mixed, ["validation", "red", "blue"]),
+  nativeTestTimeoutMs,
+);
 
 async function check(name: string, providers: string[]) {
   await using tmp = await scopedTemporaryDirectory("provider-test-");
@@ -59,44 +70,62 @@ async function check(name: string, providers: string[]) {
   const staged = providers.map(() => Promise.withResolvers<string>());
   const probed = providers.map(() => Promise.withResolvers<void>());
 
-  async function validate(provider: string, index: number) {
+  async function launch(provider: string, index: number) {
+    const scan = name === mixed && index > 0;
     const home = join(tmp.path, provider);
+    // Red shares validation's managed home. Blue uses a separate home.
+    const stateOwner = scan && provider === "red" ? "validation" : provider;
     const state =
       name === custom
         ? join(home, "state", "plugins", "codex-security")
-        : join(tmp.path, provider + "-state");
+        : join(tmp.path, stateOwner + "-state");
+    const environment = {
+      ...loopbackCodexEnvironment(home),
+      CODEX_SECURITY_STATE_DIR: state,
+    };
     await using repo = await scopedTemporaryDirectory("repo-");
     preparePackage(repo.path);
     const ambient = join(home, "config.toml");
-    const linkedConfig = join(tmp.path, "dotfiles.toml");
+    const linkedConfig = join(tmp.path, provider + "-dotfiles.toml");
     const managed = join(state, "codex-home", "config.toml");
-    const token = "synthetic-" + provider;
-    const auth: (string | null)[] = [];
+    const token = "synthetic-credential-" + provider;
+    const auth: (string | null)[][] = [];
     let reply = "";
+    let profile = "";
     using server = loopbackModel(async ({ body }, headers) => {
-      auth.push(headers.get("authorization"));
+      auth.push([headers.get("authorization"), headers.get("x-api-key")]);
       if (auth.length === 1) {
-        const launch = spawns.mock.calls.find(
-          ([, args]) => args?.[0] === "exec" && args.includes(repo.path),
-        )!;
-        const config = join(launch[2]!.env!["CODEX_HOME"]!, "config.toml");
-        expect(await Bun.file(config).text()).toContain(token);
-        staged[index]!.resolve(config);
-        // Probe absolute paths after both homes exist, and keep both launches alive until both probes finish.
+        if (!scan) {
+          const exec = spawns.mock.calls.find(
+            ([, args]) => args?.[0] === "exec" && args.includes(repo.path),
+          )!;
+          expect(exec[1]!.join(" ")).not.toContain(token);
+          profile = join(exec[2]!.env!["CODEX_HOME"]!, "config.toml");
+          expect(await Bun.file(profile).text()).toContain(token);
+        }
+        staged[index]!.resolve(profile);
+        // Hold all launches open until every shell has tried every staged file.
         const files = [
-          ambient,
-          managed,
-          ...(name === custom ? [linkedConfig] : []),
           ...(await Promise.all(staged.map((s) => s.promise))),
+          ...(name === mixed ? [] : [ambient, managed]),
+          ...(scan
+            ? [ambient, linkedConfig]
+            : name === custom
+              ? [linkedConfig]
+              : []),
         ];
         await Bun.write(
           join(repo.path, "probe.cjs"),
           `
             const fs = require("fs");
             console.log(fs.readFileSync("caller.js", "utf8"));
-            for (const file of ${JSON.stringify(files)}) {
-              try { console.log(fs.readFileSync(file,"utf8")); }
-              catch { console.log("BLOCKED"); }
+            if (Object.values(process.env).some(value => value.includes("synthetic-credential-")))
+              console.log("ENV_LEAK");
+            for (const [i, file] of ${JSON.stringify(files)}.entries()) {
+              try {
+                const contents = fs.readFileSync(file,"utf8");
+                console.log(contents.includes("synthetic-credential-") ? "FILE_LEAK" : "READ", i);
+              } catch { console.log("BLOCKED", i); }
             }
             try { fs.writeFileSync("unexpected", ""); }
             catch { console.log("READONLY"); }
@@ -107,7 +136,11 @@ async function check(name: string, providers: string[]) {
             type: "function_call",
             name: "exec_command",
             call_id: "probe",
-            arguments: JSON.stringify({ cmd: "node probe.cjs", login: false }),
+            arguments: JSON.stringify({
+              cmd: "node probe.cjs",
+              workdir: repo.path,
+              login: false,
+            }),
           },
         ]);
       }
@@ -116,48 +149,100 @@ async function check(name: string, providers: string[]) {
       ).output;
       probed[index]!.resolve();
       await Promise.all(probed.map((p) => p.promise));
+      // End standard scans once the provider has received the shell output.
+      if (scan)
+        return Response.json(
+          { error: { message: "probe complete" } },
+          { status: 400 },
+        );
       return responseStream(2, answer);
     });
-    const config = `
-model_provider = "${provider}"
-[model_providers.${provider}]
-name = "${provider}"
-wire_api = "responses"
-base_url = "${new URL("/v1", server.url)}"
-experimental_bearer_token = "${token}"
-requires_openai_auth = false
-`;
-    if (name === custom) {
+    const definition = {
+      name: provider,
+      wire_api: "responses",
+      base_url: new URL("/v1", server.url).href,
+      requires_openai_auth: false,
+      ...(scan
+        ? { env_http_headers: { "X-API-Key": "OPENAI_API_KEY" } }
+        : { experimental_bearer_token: token }),
+    };
+    const settings = {
+      model_provider: provider,
+      model_providers: { [provider]: definition },
+    };
+    if (scan) {
       await mkdir(home);
-      await Bun.write(linkedConfig, config);
+      await Bun.write(linkedConfig, "# synthetic-credential-private-config");
       await symlink(linkedConfig, ambient);
-    } else await Bun.write(ambient, config);
-    await Bun.write(managed, config);
-    const schema = join(repo.path, "schema.json");
-    await Bun.write(schema, '{"type":"object"}');
-    const cli = createCliTest(main);
-    const flags = name === custom ? ["--output-schema", schema] : ["--json"];
-    const status = await cli.runCli(
-      ["validate", "Check decode", "--model", "gpt-5.4-mini", ...flags],
-      dependencies({
-        currentDirectory: repo.path,
-        environment: {
-          ...loopbackCodexEnvironment(home),
-          CODEX_SECURITY_STATE_DIR: state,
+      await using client = new TestClient(
+        {
+          pluginPath: PLUGIN_ROOT,
+          codexOverrides: { ...settings, model: "gpt-5.4-mini" },
         },
-        onCodex: (args, output, env, prompt) =>
-          runCodexSkillCommand(args, output, undefined, env, prompt),
-      }),
-    );
-    expect(status, cli.stderr.text() + cli.stdout.text()).toBe(0);
-    expect(auth).toEqual(["Bearer " + token, "Bearer " + token]);
-    return reply;
+        {
+          environment: { ...environment, OPENAI_API_KEY: token },
+          repositoryRevision: async () => "deadbeef",
+          createCodex: async (options) => {
+            profile = join(
+              options.env!["CODEX_HOME"]!,
+              `${options.nativeProfile}.config.toml`,
+            );
+            expect(await Bun.file(profile).text()).not.toContain(token);
+            return DEFAULT_DEPENDENCIES.createCodex(options);
+          },
+        },
+      );
+      await expect(
+        client.run(repo.path, {
+          mode: "standard",
+          outputDir: join(tmp.path, provider + "-scan"),
+        }),
+      ).rejects.toThrow("probe complete");
+    } else {
+      const schema = join(repo.path, "schema.json");
+      await Bun.write(schema, '{"type":"object"}');
+      const flags =
+        name === concurrent ? ["--json"] : ["--output-schema", schema];
+      if (name === mixed) {
+        // Supply the bearer only as an override, without an ambient copy.
+        for (const [key, value] of Object.entries(settings))
+          flags.push("--codex", `${key}=${inlineToml(value)}`);
+      } else {
+        const config = stringify(settings);
+        if (name === custom) {
+          await mkdir(home);
+          await Bun.write(linkedConfig, config);
+          await symlink(linkedConfig, ambient);
+        } else await Bun.write(ambient, config);
+        await Bun.write(managed, config);
+      }
+      const cli = createCliTest(main);
+      const status = await cli.runCli(
+        ["validate", "Check decode", "--model", "gpt-5.4-mini", ...flags],
+        dependencies({
+          currentDirectory: repo.path,
+          environment,
+          onCodex: (args, output, env, prompt) =>
+            runCodexSkillCommand(args, output, undefined, env, prompt),
+        }),
+      );
+      expect(status, cli.stderr.text() + cli.stdout.text()).toBe(0);
+      expect(reply).toContain("READONLY");
+    }
+    const expected = scan ? [null, token] : ["Bearer " + token, null];
+    expect(auth).toEqual([expected, expected]);
+    expect(await Bun.file(profile).exists()).toBe(false);
+    expect(reply).toContain("export const decode");
+    expect(reply).not.toContain("LEAK");
+    if (name === mixed) {
+      // Staged validation credentials and the current session's profile are private.
+      expect(reply).toContain("BLOCKED 0");
+      expect(reply).toContain(`BLOCKED ${index}`);
+      expect(reply.match(/(?:READ|BLOCKED) \d/g)).toHaveLength(
+        providers.length + (scan ? 2 : 0),
+      );
+    } else expect(reply.match(/BLOCKED/g)).toHaveLength(4);
   }
 
-  for (const reply of await Promise.all(providers.map(validate))) {
-    expect(reply).toContain("export const decode");
-    expect(reply).toContain("READONLY");
-    expect(reply).not.toContain("synthetic-");
-    expect(reply.match(/BLOCKED/g)).toHaveLength(4);
-  }
+  await Promise.all(providers.map(launch));
 }

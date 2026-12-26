@@ -82,7 +82,6 @@ import {
 import {
   chmod,
   lstat,
-  mkdir,
   mkdtemp,
   open,
   readFile,
@@ -93,7 +92,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir, userInfo } from "node:os";
+import { tmpdir } from "node:os";
 import {
   basename,
   delimiter,
@@ -331,6 +330,7 @@ import {
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
+  normalizeLegacyWindowsSandboxOverride,
   resolveCommandAuthConfig,
   resolveCodexProfile,
   selectedScanProfile,
@@ -460,7 +460,8 @@ import {
   preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
-  requireSecureCredentialHome,
+  preparePrivateLaunchRoot,
+  credentialFilePaths,
   requireWorkbenchCli,
   canonicalConfigPath,
   validateDirectoryLinks,
@@ -2484,6 +2485,7 @@ async function pinValidationHelper(
 async function checkSkillHome(
   environment: NodeJS.ProcessEnv,
   protectedRoots: readonly string[],
+  profile?: unknown,
 ) {
   // A checkout must not choose the endpoint for a provider credential.
   const home = configuredCodexHome(environment);
@@ -2497,7 +2499,12 @@ async function checkSkillHome(
     throw new ConfigurationError(
       "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
     );
-  return isWithin(directory, config) ? [directory] : [directory, config];
+  return [
+    directory,
+    ...(await credentialFilePaths(directory, profile)).filter(
+      (path) => !isWithin(directory, path),
+    ),
+  ];
 }
 
 // realpath keeps both spellings of a macOS Data volume firmlink.
@@ -2810,6 +2817,7 @@ async function runCodexSkillProcess(
       const ambientPaths = await checkSkillHome(
         processEnvironment,
         protectedRoots,
+        output.codexOverrides?.["profile"],
       );
       const ambientAuthConfig = await readCodexHomeConfig(
         processEnvironment,
@@ -2835,6 +2843,16 @@ async function runCodexSkillProcess(
       const validation =
         output.investigationServers !== undefined ||
         output.command === "validate";
+      if (validation) {
+        // Validation ignores or replaces the user config. Preserve its Windows
+        // backend and default to the one that supports credential read denials.
+        normalizeLegacyWindowsSandboxOverride(resolved.config);
+        const { windows } = mergeCodexOverrides(
+          { windows: DEFAULT_CODEX_CONFIG["windows"]! },
+          { windows: resolved.config["windows"] ?? {} },
+        );
+        args = [...args, "--config", `windows=${inlineToml(windows!)}`];
+      }
       const validationProvider =
         validation &&
         typeof provider === "string" &&
@@ -2970,20 +2988,7 @@ async function runCodexSkillProcess(
         }
       }
       if (validation || isolated) {
-        // Mask a stable parent even when this launch doesn't stage credentials.
-        // A concurrent process can use a different CODEX_HOME, state or TMPDIR.
-        const root =
-          process.platform === "win32"
-            ? join(userInfo().homedir, ".codex-security-validation")
-            : join(
-                await realpath("/tmp"),
-                `codex-security-validation-${process.geteuid!()}`,
-              );
-        checkHome(root);
-        const created = await mkdir(root, { recursive: true, mode: 0o700 });
-        if (created && (process.umask() & 0o700) !== 0)
-          await chmod(root, 0o700);
-        await requireSecureCredentialHome(root);
+        const root = await preparePrivateLaunchRoot(protectedRoots);
         const permissions = dependencyAgentPermissions(
           output.stackTarget && !output.readOnly ? output.directory : undefined,
           [

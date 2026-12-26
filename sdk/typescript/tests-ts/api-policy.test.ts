@@ -228,6 +228,7 @@ describe("CodexSecurity policy API", () => {
           ":root": "read",
           ":workspace_roots": "write",
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
+          [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
           [f.runtime.deepScanConfigPath!]: { ".": "deny" },
         },
       },
@@ -245,6 +246,7 @@ describe("CodexSecurity policy API", () => {
             : {}),
           [executable]: { ".": "read" },
           [await realpath(f.runtime.codexHome)]: { ".": "deny" },
+          [await runtime.preparePrivateLaunchRoot([])]: { ".": "deny" },
           ...(process.platform === "win32"
             ? { [f.ambientCredentialsGlob]: "deny" }
             : {}),
