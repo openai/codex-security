@@ -192,6 +192,13 @@ export function text(value: unknown): string | null {
 
 export const isGuid = z.guid().validate;
 
+/** Check the source calendar day before an offset can move it across midnight. */
+export function calendarTimestampSeconds(value: string): number {
+  const day = /^\s*(\d{4}-\d{2}-\d{2})/u.exec(value)?.[1];
+  if (day && !z.regexes.date.test(day)) return NaN;
+  return Date.parse(value) / 1000;
+}
+
 const awsTimestamp = z.iso.datetime({ offset: true });
 
 /** AWS APIs use epoch seconds and AWS CLI exports use timezone-qualified ISO dates. */

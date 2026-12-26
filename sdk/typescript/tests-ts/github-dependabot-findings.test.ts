@@ -308,6 +308,7 @@ test("rejects incomplete alerts before admitting a page", () => {
       "identifier",
     ],
     [{ updated_at: "invalid" }, "valid timestamp"],
+    [{ updated_at: "2026-04-31T00:30:00+02:00" }, "valid timestamp"],
     [{ state: "closed" }, "alert state"],
   ] as const)
     expect(() => normalize({ ...raw, ...change })).toThrow(error);
