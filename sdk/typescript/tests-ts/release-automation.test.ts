@@ -15,7 +15,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 // after npm verifies the signature, using a small local tarball stand-in.
 import release from "./fixtures/npm-release-0.1.2.json" with { type: "json" };
 import { git, initGitFixture } from "./git-fixture.js";
-import { releaseRunner } from "./support/release-runner.js";
+import { releaseRunner, sha256 } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import {
   gitText,
@@ -1553,6 +1553,7 @@ ${script}`,
       "Verify recovered npm release provenance",
     );
     expect(archive.if).toBe("needs.eligibility.outputs.mode == 'recover'");
+    expect(archive["continue-on-error"]).toBeFalsy();
     expect(recover).toMatchObject({
       needs: ["verify", "smoke", "test"],
       name: recoveryPublisher,
@@ -1588,6 +1589,8 @@ ${script}`,
       expect(guard.name).toBe(check);
       expect(guard.if).toBe(download.if);
       expect(guard["continue-on-error"]).toBeFalsy();
+      expect(download.uses).toStartWith("actions/download-artifact@");
+      expect(download["continue-on-error"]).toBeFalsy();
       expect(download.with).toMatchObject({
         "artifact-ids": "${{ needs.verify.outputs." + key + " }}",
         "digest-mismatch": "error",
@@ -1641,11 +1644,16 @@ ${script}`,
   });
 
   test("uses the inspected archives throughout the release workflow", () => {
-    const { verify, smoke, publish } = protectedReleaseWorkflow.jobs;
+    const { verify, smoke, publish, recover } = protectedReleaseWorkflow.jobs;
     const build = verify!.steps!;
     const inspect = namedStep(build, "Inspect package");
     const checksums = namedStep(build, "Record inspected archive checksums");
-    expect(build.indexOf(inspect)).toBeLessThan(build.indexOf(checksums));
+    const restore = namedStep(
+      build,
+      "Recover the published npm release archive",
+    );
+    expect(build.indexOf(inspect)).toBeLessThan(build.indexOf(restore));
+    expect(build.indexOf(restore)).toBeLessThan(build.indexOf(checksums));
     for (const label of ["package", "Daybreak package"]) {
       expect(
         build.indexOf(namedStep(build, "Upload verified " + label)),
@@ -1653,24 +1661,52 @@ ${script}`,
     }
     expect(smoke!.needs).toBe("verify");
     expect(smoke!.permissions).toEqual({ contents: "read" });
+    expect(smoke!.environment).toBeUndefined();
+    expect(smoke!.if).toBeUndefined();
     expect(smoke!.outputs).toBeUndefined();
     expect(smoke!["continue-on-error"]).toBeFalsy();
+    const installed = smoke!.steps!;
     expect(
-      smoke!.steps!.some((step) =>
+      installed.some((step) =>
         step.uses?.startsWith("actions/upload-artifact@"),
       ),
     ).toBe(false);
+    const steps = publish!.steps!;
+    const compare = namedStep(steps, "Check inspected archive checksums");
+    const isGuard = (step: WorkflowStep) => step.name === compare.name;
+    expect(installed.filter(isGuard)).toEqual([compare, compare]);
+    const before = installed.findIndex(isGuard);
+    const after = installed.findLastIndex(isGuard);
+    const paired = "Verify Daybreak and side-by-side installation";
+    const daybreak = namedStep(installed, "Download verified Daybreak package");
     for (const name of [
       "Check installed SDK",
       "Smoke test package",
       "Check Action against the release candidate",
-      "Verify Daybreak and side-by-side installation",
+      paired,
     ]) {
-      expect(namedStep(smoke!.steps!, name)["continue-on-error"]).toBeFalsy();
-      expect(build.some((step) => step.name === name)).toBe(false);
+      const check = namedStep(installed, name);
+      expect(check.if).toBe(name === paired ? daybreak.if : undefined);
+      expect(check["continue-on-error"]).toBeFalsy();
+      expect(installed.indexOf(check)).toBeGreaterThan(before);
+      expect(installed.indexOf(check)).toBeLessThan(after);
+      for (const job of [verify!, publish!, recover!]) {
+        expect(job.steps!.some((step) => step.name === name)).toBe(false);
+      }
     }
-    const steps = publish!.steps!;
-    const compare = namedStep(steps, "Check inspected archive checksums");
+    const recovery = recover!.steps!;
+    const audit = namedStep(
+      recovery,
+      "Verify recovered npm release provenance",
+    );
+    expect(recovery.filter(isGuard)).toEqual([compare]);
+    expect(recovery.findIndex(isGuard)).toBeLessThan(recovery.indexOf(audit));
+    for (const jobSteps of [installed, steps, recovery]) {
+      const lastDownload = jobSteps.findLastIndex((step) =>
+        step.uses?.startsWith("actions/download-artifact@"),
+      );
+      expect(lastDownload).toBeLessThan(jobSteps.findIndex(isGuard));
+    }
     const reinspect = namedStep(
       steps,
       "Reinspect release archives without executing them",
@@ -1704,8 +1740,6 @@ ${script}`,
         vars: { PUBLISH_DAYBREAK: String(paired) },
         needs: { eligibility: { outputs: { mode: "publish" } } },
       });
-      const sha256 =
-        'if ! command -v sha256sum >/dev/null; then sha256sum() { shasum -a 256 "$@"; }; fi';
       const recorded = run(
         protectedReleaseWorkflow,
         "verify",
