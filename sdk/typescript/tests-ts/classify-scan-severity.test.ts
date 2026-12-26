@@ -25,6 +25,7 @@ import { classifySeverity } from "../src/classify-severity.js";
 import { Database } from "bun:sqlite";
 import { loadContract } from "../src/contract.js";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import type { JsonObject } from "../src/config.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
 import {
@@ -741,7 +742,7 @@ test("default rubric replaces legacy inherited assessments and respects custom p
   const result = await classify(options);
   expect(calls).toHaveLength(6);
   expect(result.rubricSha256).toBe(sha256(defaultSeverityRubric));
-  expect(result.rubricRevision).toBe(1);
+  expect(result.rubricRevision).toBe(bundledSeverityRubric.revision);
   expect(result.assessments).toMatchObject([
     { source: "rubric", level: "medium" },
     { source: "rubric", level: "medium" },

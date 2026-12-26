@@ -13,6 +13,12 @@ Each match with readable source becomes a [lead](lead-scans.md). An extra
 reviewer traces calls from your application to the affected code and adds
 findings to your Standard scan report.
 
+Under the [bundled severity rubric](cli.md#choose-a-severity-rubric), a crash
+in a dependency alone does not establish control of the calling service.
+Evidence of that control can support High on the tested build. Critical also
+requires evidence that an external attacker can achieve the same result on
+a reachable deployment.
+
 With a resolved dependency and a second distinct lead, the CLI saves both reviews and starts one
 fresh reviewer to check for [attack chains](lead-scans.md#check-for-chains).
 This uses more of the scan's time and cost budget.
