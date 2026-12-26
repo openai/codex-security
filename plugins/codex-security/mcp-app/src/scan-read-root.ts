@@ -329,7 +329,7 @@ function mutateFromDirectory(
     }
     if (op.type === "rename") {
       const from = stat(op.source);
-      if (!from?.isFile()) throw Error("expected a regular non-symlink source: " + op.source);
+      if (!from?.isFile()) throw Error("expected a regular non-symlink source: " + [...parts, op.source].join("/"));
       fs.renameSync(op.source, leaf);
       check(from, stat(leaf));
       return;
@@ -397,6 +397,7 @@ function mutateFromDirectory(
       stdio: [copy?.descriptor ?? "pipe", "pipe", "pipe", fd],
     },
   );
+  if (result.status === 0 && !result.error) return result.stdout.toString();
   // Early refusal may also break a large stdin write.
   if (result.status === 75)
     throw new ScanOutputChanged("Scan file changed during publication.");
@@ -404,11 +405,9 @@ function mutateFromDirectory(
   const error: NodeJS.ErrnoException | undefined = result.error;
   if (error && !(error.code === "EPIPE" && result.status === 1 && message))
     throw error;
-  if (result.status !== 0)
-    throw new Error(
-      `${parts.join("/")}: ${message || "could not publish the scan artifact"}`,
-    );
-  return result.stdout.toString();
+  throw new Error(
+    `${parts.join("/")}: ${message || "could not publish the scan artifact"}`,
+  );
 }
 
 export type FileVersions = Map<string, BigIntStats | undefined>;

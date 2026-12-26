@@ -83,6 +83,9 @@ test("publication errors name the blocked file without internal details", async 
   if (process.platform === "darwin")
     assert.throws(
       () => reader.renameFile("artifacts/report.html", "artifacts/backup"),
-      /source: report\.html/u,
+      {
+        message:
+          "artifacts/backup: expected a regular non-symlink source: artifacts/report.html",
+      },
     );
 });
