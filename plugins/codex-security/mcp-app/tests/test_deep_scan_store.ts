@@ -182,6 +182,29 @@ test("a failed write releases queued progress and begin calls with the original 
   assert.equal(calls[1]![calls[1]!.indexOf("--phase") + 1], "discovery");
 });
 
+test("an adopting continuation must reconfirm its generation before starting", async () => {
+  const store = new WorkbenchDeepScanStore(
+    async (command: string, fields: Record<string, unknown>) => {
+      if (command === "claim-deep-scan-coordinator") {
+        assert.equal(fields.coordinatorGeneration, 3);
+        throw new Error("lease belongs to a newer generation");
+      }
+      return {
+        ...state({ coordinatorGeneration: 3 }),
+        startDisposition: "joined",
+        coordinatorDisposition: "adopted",
+      };
+    },
+  );
+  await store.begin(begin);
+  for (const other of [{ threadId: "other" }, { handoffClaimToken: "other" }])
+    await assert.rejects(
+      store.claimCoordinator({ ...lease, ...other }),
+      /another continuation/,
+    );
+  await assert.rejects(store.claimCoordinator(lease), /newer generation/);
+});
+
 test(
   "an owner can renew its file lease while a store mutation is blocked",
   { timeout: 5_000 },

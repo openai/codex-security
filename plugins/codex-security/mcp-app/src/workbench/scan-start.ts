@@ -90,6 +90,7 @@ export async function launchTarget(
   db: DatabaseSync,
   inspected: Awaited<ReturnType<typeof inspectSetup>>,
   before: ReturnType<typeof dataVersion>,
+  saveInventory = false,
 ) {
   const {
     setup: { target, scope, diffTarget },
@@ -111,6 +112,7 @@ export async function launchTarget(
     checkout,
     [scope],
     diffTarget ?? undefined,
+    saveInventory,
   );
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
@@ -149,15 +151,23 @@ function sameTarget(first: Selection, second: Selection) {
 
 // Recheck the checkout after waiting for writers. Never hold the write
 // lock while hashing or wait on it after the final snapshot.
+export async function inspectAfterWriters<T>(
+  db: DatabaseSync,
+  inspect: () => Promise<T>,
+) {
+  transaction(db, "BEGIN IMMEDIATE", () => {});
+  const current = await inspect();
+  db.exec("PRAGMA busy_timeout=0");
+  return current;
+}
+
 export async function recheckScanTarget<T extends Selection>(
   db: DatabaseSync,
   selected: T,
   inspect: () => Promise<T>,
 ) {
-  transaction(db, "BEGIN IMMEDIATE", () => {});
-  const current = await inspect();
+  const current = await inspectAfterWriters(db, inspect);
   if (!sameTarget(selected, current)) throw new Error(targetChanged);
-  db.exec("PRAGMA busy_timeout=0");
   return current;
 }
 
@@ -377,10 +387,10 @@ async function start(
       newScanTarget: inspectTarget(setup.targetPath, db).target.targetPath,
     };
   }
-  const inspect = async () =>
-    launchTarget(db, await inspectSetup(setup, db), before);
+  const inspect = async (saveInventory = false) =>
+    launchTarget(db, await inspectSetup(setup, db), before, saveInventory);
   const selected = await inspect();
-  const { binding, scope, identity } = selected;
+  const { binding, scope } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
       "The saved workspace no longer matches the selected repository target.",
@@ -401,7 +411,9 @@ async function start(
         )
       : undefined;
   const instructions = instructionDigest();
-  await recheckScanTarget(db, selected, inspect);
+  const { identity } = await recheckScanTarget(db, selected, () =>
+    inspect(mode === "deep"),
+  );
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

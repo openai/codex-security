@@ -40,6 +40,9 @@ import {
   errorMessage,
   deepScanErrorMessage,
   DeepScanNonRetryableError,
+  shouldPauseForUsageLimit,
+  supersedesUsageLimit,
+  codexWorkerTurnError,
 } from "./errors.js";
 import type {
   CodexWorkerExecutor,
@@ -52,12 +55,12 @@ import type {
   PersistedDeepScanWorker,
 } from "./types.js";
 import { replaceableFailureKinds } from "./types.js";
+import { discoveryCutoff } from "./deadline.js";
 
 const RETRY_DELAYS_MS = [60_000, 180_000, 540_000] as const;
 // Native Codex user-message limit, also used in sdk/typescript/src/codex-prompt.ts.
 const MAX_CODEX_INPUT_CHARACTERS = 1 << 20;
 const COORDINATOR_HEARTBEAT_INTERVAL_MS = 5_000;
-const DEFAULT_DISCOVERY_TIMEOUT_HOURS = 96;
 const NO_REVIEW_BEFORE_DEADLINE =
   "The configured discovery time limit elapsed before any source review completed.";
 
@@ -77,6 +80,7 @@ export interface CoordinatorOptions {
   workbenchDatabasePath?: string;
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
+  modelSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">;
   pluginRoot: string;
   clock?: DeepScanClock;
   random?: () => number;
@@ -114,6 +118,7 @@ export class DeepScanCoordinator {
     this.abortController.signal,
     this.discoveryDeadline.signal,
   ]);
+  private readonly refusalStop = new AbortController();
   private readonly observationAbortController = new AbortController();
   private readonly clock: DeepScanClock;
   private readonly log: DeepScanLogger;
@@ -157,9 +162,13 @@ export class DeepScanCoordinator {
       random: options.random ?? Math.random,
       log: this.log,
       retryDelaysMs: options.retryDelaysMs ?? RETRY_DELAYS_MS,
-      onNonRetryableError: (error) => this.abortController.abort(error),
+      onNonRetryableError: (error) => this.stopWorkers(error),
       signal: this.discoverySignal,
       scanSignal: this.abortController.signal,
+      refusalSignal: AbortSignal.any([
+        this.refusalStop.signal,
+        this.discoveryDeadline.signal,
+      ]),
     });
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
@@ -174,6 +183,10 @@ export class DeepScanCoordinator {
       this.logFailure("coordinator_unhandled_error", error);
       if (this.stopLocally()) this.terminalResult.reject(error);
     });
+  }
+
+  get generation(): number | undefined {
+    return this.options.run.coordinatorGeneration;
   }
 
   settled(): Promise<DeepScanRunState> {
@@ -210,19 +223,45 @@ export class DeepScanCoordinator {
     }
   }
 
+  private stopWorkers(reason: unknown) {
+    this.abortController.abort(reason);
+    // Quota waits for native refusal checks. A later terminal stop must
+    // reach them even when the worker signal has already aborted.
+    // Do not attribute a sibling's denial to the worker whose probe stopped.
+    if (!shouldPauseForUsageLimit(this.state, reason)) this.refusalStop.abort();
+  }
+
+  private markCanceled() {
+    this.state = { ...this.state, status: "canceled" };
+    if (this.state.usagePause) {
+      delete this.state.usagePause;
+      delete this.state.error;
+    }
+  }
+
   cancel(reason: string): void {
     if (this.canceled || this.terminal) return;
     this.canceled = true;
-    this.state = { ...this.state, status: "canceled" };
+    this.markCanceled();
     this.log({
       event: "coordinator_cancel_requested",
       scanId: this.state.scanId,
       reason,
     });
-    this.abortController.abort(reason);
+    this.stopWorkers(reason);
     this.observationAbortController.abort(reason);
     // The cancel operation returns promptly. Terminal waiters remain attached
     // until worker cleanup and stopped-result publication settle.
+  }
+
+  private canPersistCancellation() {
+    return (
+      !this.terminal &&
+      !this.canceled &&
+      !this.failurePersisted &&
+      this.state.status !== "canceled" &&
+      (this.state.status !== "interrupted" || this.state.usagePause)
+    );
   }
 
   async cancelAfterPersistence(
@@ -230,120 +269,95 @@ export class DeepScanCoordinator {
     persistCancellation: () => Promise<void>,
     readParentState: () => Promise<ParentScanState>,
   ): Promise<DeepScanRunState> {
-    const existing = this.cancellationPersistence;
-    if (existing) {
+    if (!this.cancellationPersistence && !this.canPersistCancellation())
+      return this.settled();
+
+    const cancelParent = async () => {
+      const parent = await readParentState();
+      if (parent.status === "failed")
+        return this.failExternallyPersisted(parent.failureMessage);
+      if (parent.status === "canceled") return this.cancel(reason);
+      if (parent.status !== "running" || !this.canPersistCancellation()) return;
+
+      // Stop observing a resumed owner before waiting for writer cleanup.
+      if (this.state.status === "running" || this.state.usagePause)
+        this.cancel(reason);
+      await this.cancellationReady.promise;
+      if (this.failurePersisted) return;
       try {
-        await existing.promise;
+        await persistCancellation();
+        this.cancel(reason);
       } catch (error) {
-        if (existing.failure) await this.settled();
+        if (!(await this.parentFinished(readParentState)))
+          pending.failure = { error };
         throw error;
       }
-      return await this.settled();
-    }
-    if (
-      this.terminal ||
-      this.canceled ||
-      this.failurePersisted ||
-      this.state.status === "canceled" ||
-      this.state.status === "interrupted"
-    )
-      return await this.settled();
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    // Cancellation callers share operation errors; terminal waiters inspect only
-    // persistence failures below. Handle a rejection even with no joined caller.
-    void promise.catch(() => {});
-    const persistence: NonNullable<typeof this.cancellationPersistence> = {
-      promise,
     };
-    this.cancellationPersistence = persistence;
+
+    // All callers await the same operation. A failed admission can be retried.
+    this.cancellationPersistence ??= {
+      promise: Promise.resolve().then(cancelParent),
+    };
+    const pending = this.cancellationPersistence;
     try {
-      const parent = await readParentState();
-      const parentStatus = parent.status;
-      if (parentStatus === "failed")
-        this.failExternallyPersisted(parent.failureMessage);
-      if (parentStatus === "canceled") this.cancel(reason);
-      if (
-        parentStatus === "running" &&
-        !this.failurePersisted &&
-        !["canceled", "interrupted"].includes(this.state.status)
-      ) {
-        // Terminal discovery has no active writers to stop. Keep its outcome
-        // until the parent actually accepts cancellation.
-        if (this.state.status === "running") this.cancel(reason);
-        await this.cancellationReady.promise;
-        if (!this.failurePersisted) {
-          try {
-            await persistCancellation();
-            this.cancel(reason);
-          } catch (error) {
-            let parentStopped = false;
-            const { threadId, store } = this.options;
-            if (
-              this.state.status === "succeeded" ||
-              (this.canceled && threadId)
-            ) {
-              try {
-                const { status } = await readParentState();
-                // Another process can seal the parent before our finish
-                // response arrives, even if that response is lost.
-                if (status === "complete" && this.canceled && threadId) {
-                  const saved = await store.get(this.state.scanId, threadId);
-                  if (
-                    saved.status === "succeeded" &&
-                    saved.coordinatorGeneration ===
-                      this.state.coordinatorGeneration
-                  ) {
-                    this.state = saved;
-                    this.canceled = false;
-                  }
-                }
-                parentStopped =
-                  this.state.status === "succeeded" &&
-                  (status === "complete" || status === "failed");
-              } catch {
-                // Preserve the cancellation diagnostic if reconciliation fails.
-              }
-            }
-            if (!parentStopped) persistence.failure = { error };
-            throw error;
-          }
+      await pending.promise;
+    } catch (error) {
+      if (pending.failure) await this.settled();
+      else if (this.cancellationPersistence === pending)
+        this.cancellationPersistence = undefined;
+      throw error;
+    }
+    return this.settled();
+  }
+
+  private async parentFinished(read: () => Promise<ParentScanState>) {
+    const { threadId, store } = this.options;
+    if (this.state.status !== "succeeded" && !(this.canceled && threadId))
+      return false;
+    try {
+      const { status } = await read();
+      // Another process can seal the parent before our finish response arrives.
+      if (status === "complete" && this.canceled && threadId) {
+        const saved = await store.get(this.state.scanId, threadId);
+        if (
+          saved.status === "succeeded" &&
+          saved.coordinatorGeneration === this.state.coordinatorGeneration
+        ) {
+          this.state = saved;
+          this.canceled = false;
         }
       }
-    } catch (error) {
-      reject(error);
-      if (!persistence.failure) {
-        this.cancellationPersistence = undefined;
-        throw error;
-      }
-    } finally {
-      // Cleanup still inspects durable state and preserves results when the
-      // process lost a committed response, then reports the persistence failure.
-      resolve();
+      return (
+        this.state.status === "succeeded" &&
+        (status === "complete" || status === "failed")
+      );
+    } catch {
+      return false;
     }
-    const settled = await this.settled();
-    if (persistence.failure) throw persistence.failure.error;
-    return settled;
   }
 
   failExternallyPersisted(reason: string | undefined): void {
-    if (this.externallyFailed || this.terminal) return;
+    if (this.terminal || (this.externallyFailed && !this.state.usagePause))
+      return;
     this.externallyFailed = true;
     this.failurePersisted = true;
     this.state = { ...this.state, status: "failed", error: reason };
+    delete this.state.usagePause;
     this.log({
       event: "coordinator_external_failure",
       scanId: this.state.scanId,
       reason,
     });
-    this.abortController.abort(reason);
+    this.stopWorkers(reason);
     // The caller already persisted this failure. Keep that stable state while
     // run() waits for workers instead of rewriting it as cancellation.
   }
 
   private async run(): Promise<void> {
+    let unconfirmedPause: Error | undefined;
     try {
       // A replacement coordinator must honor a worker failure committed before handoff.
-      if (this.state.error) throw new Error(this.state.error);
+      if (this.state.error) throw codexWorkerTurnError(this.state.error);
       await ensureDeepScanDirectories(this.artifacts);
       if (this.canceled || this.externallyFailed) return;
 
@@ -399,58 +413,29 @@ export class DeepScanCoordinator {
         manifestPath: join(this.state.scanDir, "scan-manifest.json"),
         omittedWorkerIds: [],
       });
-      if (this.canceled || this.externallyFailed) return;
-      this.state = completed;
-      this.log({
-        event: "coordinator_terminal",
-        scanId: this.state.scanId,
-        reason: loopResult.reason,
-      });
+      if (!this.canceled && !this.externallyFailed) this.state = completed;
     } catch (error) {
-      if (this.canceled || this.externallyFailed) {
-        return;
-      }
-      if (await this.stopAfterOwnershipChange(this.options.threadId, error)) {
-        return;
-      }
+      if (this.canceled) return;
+      const change = confirmedOwnershipChange(error, this.state.scanId);
+      if (await this.lostOwnership(change?.run)) return;
+      const stop = this.abortController.signal.reason;
       if (
-        this.abortController.signal.reason instanceof DeepScanNonRetryableError
-      ) {
-        error = this.abortController.signal.reason;
+        stop instanceof DeepScanNonRetryableError &&
+        !supersedesUsageLimit(this.state, stop, error)
+      )
+        error = stop;
+      // The native parent may have refused while quota stopped discovery.
+      if (shouldPauseForUsageLimit(this.state, error)) {
+        const refusal = await this.options.executor.readParentRefusal?.();
+        if (refusal) error = new DeepScanNonRetryableError(refusal);
       }
-      const message = errorMessage(error);
-      const persistedMessage = deepScanErrorMessage(error);
       if (!this.setupComplete && !this.state.error) {
         this.logFailure("setup_failed", error);
       }
-      this.abortController.abort(message);
+      this.stopWorkers(errorMessage(error));
       if (this.canceled || this.externallyFailed) return;
-      try {
-        const failed = await this.options.store.fail(
-          this.state.scanId,
-          persistedMessage,
-          "failed",
-        );
-        if (this.canceled || this.externallyFailed) return;
-        this.state = failed;
-        this.failurePersisted ||= this.state.status === "failed";
-      } catch (persistError) {
-        if (this.canceled || this.externallyFailed) return;
-        if (
-          confirmedOwnershipChange(persistError, this.state.scanId) &&
-          (await this.stopAfterOwnershipChange(
-            this.options.threadId,
-            persistError,
-          ))
-        )
-          return;
-        this.state = {
-          ...this.state,
-          status: "failed",
-          error: persistedMessage,
-        };
-        this.logFailure("coordinator_failure_persistence_error", persistError);
-      }
+      unconfirmedPause = await this.persistFailure(error);
+      if (this.canceled || this.externallyFailed) return;
       this.logFailure("coordinator_failed", error);
     } finally {
       // A worker can finish an atomic draft write while cancellation is being
@@ -472,16 +457,27 @@ export class DeepScanCoordinator {
           } catch (error) {
             this.logFailure("coordinator_terminal_state_read_failed", error);
           }
+          // A heartbeat may have begun observing a successor during get().
+          await this.ownershipCheck;
         } while (persistence !== this.cancellationPersistence?.promise);
-        if (current?.status === "failed" || current?.status === "canceled") {
+        // The owner can resume from progress before the pause reply arrives.
+        if (
+          current &&
+          !this.canceled &&
+          ((unconfirmedPause && this.state.status === "running") ||
+            this.state.usagePause)
+        )
+          await this.followOwner(current);
+        const stopped =
+          current?.status === "failed" || current?.status === "canceled";
+        if (current && stopped) {
           this.state = current;
           this.failurePersisted = current.status === "failed";
         }
         if (
           current &&
-          (current.status === "failed" || current.status === "canceled") &&
-          current.coordinatorGeneration ===
-            this.options.run.coordinatorGeneration
+          stopped &&
+          current.coordinatorGeneration === this.generation
         ) {
           try {
             await this.options.onStopped(current);
@@ -524,10 +520,52 @@ export class DeepScanCoordinator {
       if (this.cancellationPersistence?.failure && !this.failurePersisted) {
         throw this.cancellationPersistence.failure.error;
       }
-      if (this.canceled && !this.failurePersisted)
-        this.state = { ...this.state, status: "canceled" };
+      if (this.canceled && !this.failurePersisted) this.markCanceled();
+      if (unconfirmedPause && this.state.status === "running")
+        throw unconfirmedPause;
+      // A heartbeat can read the committed finish before finish() replies.
+      const { status, scanId, terminalReason } = this.state;
+      if (status === "succeeded")
+        this.log({
+          event: "coordinator_terminal",
+          scanId,
+          reason: terminalReason,
+        });
       if (this.stopLocally())
         this.terminalResult.resolve(cloneState(this.state));
+    }
+  }
+
+  private async persistFailure(failure: unknown) {
+    const message = deepScanErrorMessage(failure);
+    const pause = shouldPauseForUsageLimit(this.state, failure);
+    const reason = pause ? "usage_limit" : "failed";
+    const { scanId } = this.state;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const state = await this.options.store.fail(scanId, message, reason);
+        if (this.canceled || this.externallyFailed) return;
+        this.state = state;
+        this.failurePersisted ||= state.status === "failed";
+        return;
+      } catch (error) {
+        if (this.canceled || this.externallyFailed) return;
+        const change = confirmedOwnershipChange(error, scanId);
+        if ((pause || change) && (await this.lostOwnership(change?.run)))
+          return;
+        if (this.canceled) return;
+        // A pause may have succeeded even if its reply was lost. Retry once
+        // only after checking for a saved pause or coordinator takeover.
+        if (pause && attempt === 1) continue;
+        this.logFailure("coordinator_failure_persistence_error", error);
+        if (pause)
+          return new Error(
+            `Could not confirm a usage limit pause for Deep Scan ${scanId}: ${deepScanErrorMessage(error)}\n${message}`,
+            { cause: error },
+          );
+        this.state = { ...this.state, status: "failed", error: message };
+        return;
+      }
     }
   }
 
@@ -543,18 +581,13 @@ export class DeepScanCoordinator {
 
   private scheduleDiscoveryDeadline(): void {
     const now = this.clock.now();
-    const createdAt =
-      this.state.createdAt === undefined
-        ? now
-        : Date.parse(this.state.createdAt);
-    const startedAt = Number.isFinite(createdAt) ? createdAt : now;
-    const discoveryTimeoutMs =
-      this.options.discoveryTimeoutMs ??
-      (this.state.config.maxTimeHours ?? DEFAULT_DISCOVERY_TIMEOUT_HOURS) *
-        60 *
-        60 *
-        1_000;
-    const remainingMs = startedAt + discoveryTimeoutMs - now;
+    const remainingMs =
+      discoveryCutoff(
+        this.state.createdAt,
+        this.state.config.maxTimeHours,
+        this.options.discoveryTimeoutMs,
+        now,
+      ) - now;
     if (remainingMs <= 0) {
       this.stopDiscoveryAtDeadline();
       return;
@@ -595,7 +628,7 @@ export class DeepScanCoordinator {
     const refusal = await this.options.executor.readParentRefusal?.();
     if (!refusal || this.terminal || this.abortController.signal.aborted)
       return;
-    this.abortController.abort(new DeepScanNonRetryableError(refusal));
+    this.stopWorkers(new DeepScanNonRetryableError(refusal));
   }
 
   private async renewHeartbeat(): Promise<void> {
@@ -612,7 +645,7 @@ export class DeepScanCoordinator {
     }
     this.scheduleHeartbeat();
     if (this.terminal || this.ownershipCheck) return;
-    const ownershipCheck = this.stopAfterOwnershipChange(threadId);
+    const ownershipCheck = this.lostOwnership();
     this.ownershipCheck = ownershipCheck;
     try {
       if (!(await ownershipCheck)) await this.checkParentRefusal();
@@ -622,13 +655,10 @@ export class DeepScanCoordinator {
     }
   }
 
-  private async stopAfterOwnershipChange(
-    threadId: string | undefined,
-    error?: unknown,
-  ): Promise<boolean> {
+  private async lostOwnership(current?: DeepScanRunState): Promise<boolean> {
+    const { threadId } = this.options;
     if (this.externallyFailed || this.terminal || !threadId)
       return this.externallyFailed;
-    let current = confirmedOwnershipChange(error, this.state.scanId)?.run;
     try {
       current ??= await this.options.store.get(this.state.scanId, threadId);
       this.failurePersisted ||= current.status === "failed";
@@ -637,19 +667,27 @@ export class DeepScanCoordinator {
       return this.externallyFailed;
     }
     if (this.externallyFailed || this.terminal) return this.externallyFailed;
-    const replacementConfirmed =
-      current.status === "running" &&
+    return this.followOwner(current);
+  }
+
+  private async followOwner(current: DeepScanRunState) {
+    const newer =
       current.coordinatorGeneration !== undefined &&
       this.state.coordinatorGeneration !== undefined &&
       current.coordinatorGeneration > this.state.coordinatorGeneration;
-    if (current.status === "running" && !replacementConfirmed) return false;
+    if (!newer && current.status === "running") return false;
+    if (!newer && this.state.usagePause && current.usagePause) return true;
 
     this.externallyFailed = true;
     this.state = current;
     clearTimeout(this.heartbeatTimeout);
     this.heartbeatTimeout = undefined;
-    this.abortController.abort("deep_scan_coordinator_lease_lost");
-    if (replacementConfirmed && this.options.observeReplacement) {
+    this.stopWorkers("deep_scan_coordinator_lease_lost");
+    if (
+      !this.canceled &&
+      current.status === "running" &&
+      this.options.observeReplacement
+    ) {
       try {
         this.state = await this.options.observeReplacement(
           current,
@@ -657,6 +695,7 @@ export class DeepScanCoordinator {
         );
         this.failurePersisted ||= this.state.status === "failed";
       } catch (observeError) {
+        if (this.observationAbortController.signal.aborted) return true;
         this.logFailure(
           "coordinator_replacement_observation_failed",
           observeError,
@@ -667,8 +706,6 @@ export class DeepScanCoordinator {
           error: `Deep Scan replacement observation failed: ${errorMessage(observeError)}`,
         };
       }
-    } else {
-      this.state = current;
     }
     return true;
   }
@@ -761,6 +798,7 @@ export class DeepScanCoordinator {
     await this.options.store.startDiscovery(
       scanId,
       this.options.handoffClaimToken,
+      this.options.modelSettings,
     );
 
     this.logProgress(acceptedCount);
@@ -884,8 +922,11 @@ export class DeepScanCoordinator {
         try {
           return await this.compareReports(prompt, schema, read);
         } catch (error) {
-          // Finish checkpointing accepted workers before stopping discovery.
-          if (error instanceof DeepScanNonRetryableError) stop = error;
+          if (
+            error instanceof DeepScanNonRetryableError &&
+            (!stop || supersedesUsageLimit(this.state, stop, error))
+          )
+            stop = error;
           throw error;
         }
       },
@@ -898,6 +939,12 @@ export class DeepScanCoordinator {
         });
       },
     );
+    // Wait for all comparisons before pausing. At the deadline publish the
+    // separate reports with the comparison limitation recorded by mergeBatch.
+    if (shouldPauseForUsageLimit(this.state, stop)) {
+      if (!this.discoveryDeadline.signal.aborted) throw stop;
+      stop = undefined;
+    }
     return { counts, stop };
   }
 
@@ -1018,23 +1065,26 @@ export class DeepScanCoordinator {
           previousFindings,
         );
       } catch (error) {
-        this.abortController.abort(error);
+        if (!this.abortController.signal.aborted) this.stopWorkers(error);
         throw error;
       }
     });
     // Wait for sibling cleanup before publishing a failure or starting another batch.
     const settled = await Promise.allSettled(scans);
+    const { signal } = this.abortController;
+    let stop: unknown = signal.reason;
+    const outcomes: DiscoveryOutcome[] = [];
     for (const scan of settled) {
-      if (
-        scan.status === "rejected" &&
-        confirmedOwnershipChange(scan.reason, this.state.scanId)
-      )
+      if (scan.status === "fulfilled") outcomes.push(scan.value);
+      else if (confirmedOwnershipChange(scan.reason, this.state.scanId))
         throw scan.reason;
+      else if (supersedesUsageLimit(this.state, stop, scan.reason))
+        stop = scan.reason;
     }
-    return settled.map((scan) => {
-      if (scan.status === "rejected") throw scan.reason;
-      return scan.value;
-    });
+    // Every rejected worker aborts the batch. A later quota error cannot
+    // replace the persistence or execution error that actually stopped it.
+    if (signal.aborted) throw stop;
+    return outcomes;
   }
 
   private async recoverAcceptedDiscoveries(): Promise<AcceptedDiscovery[]> {

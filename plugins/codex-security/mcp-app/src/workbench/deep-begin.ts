@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { checkoutSnapshot } from "./registration-target";
+import { checkoutFailure, savedVolume } from "./scan-target";
 import { optionalText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -14,6 +17,7 @@ import { requireClaim, requireModelOwner, scanOwner } from "./scan-owner";
 const text = z.string().optional();
 export const begin = z.strictObject({
   scanId: upsert.shape.scanId,
+  coordinatorGeneration: upsert.shape.coordinatorGeneration,
   threadId: z.string(),
   modelThreadId: text,
   workflowVersion: z.enum(["deep-security-scan/v1", "deep-scan-mcp/v1"]),
@@ -40,25 +44,11 @@ export const deepSettings = z.strictObject({
   maxTimeHours: z.number().positive().max(96),
 });
 
-// Use the stored registration snapshot for the lifetime of a run. In particular,
-// a rejoin must not depend on the current home or project configuration.
-export function beginRegistered(
+function registeredCheckout(
   db: DatabaseSync,
   decode: TextDecoder,
-  request: z.infer<typeof begin>,
+  scanId: string,
 ) {
-  const { scanId, modelThreadId } = request;
-  if (
-    request.userContext !== undefined ||
-    request.userContextStdin ||
-    (request.scope ?? ".") !== "." ||
-    request.confirmedConcurrentScanId?.length
-  )
-    throw new Error("scan-id cannot be combined with target setup fields.");
-  const caller = optionalText(request.threadId, 512);
-  if (!caller) throw new Error("thread-id is required.");
-  const scan = scanOwner(db, scanId);
-  const { row, token: claim, continuation: thread } = scan;
   const stored = db
     .prepare(
       `
@@ -84,7 +74,7 @@ export function beginRegistered(
     owner: string | null;
     workspace: string | null;
   };
-  const { path, generation, owner, workspace } = registration;
+  const { path, generation } = registration;
   if (generation) {
     const live = repositoryScope(db, path, decode);
     if (live?.path !== path || !matchesGeneration(live, generation))
@@ -96,6 +86,31 @@ export function beginRegistered(
     )
       throw new Error(mismatch);
   }
+  return { stored, registration };
+}
+
+// Use the stored registration snapshot for the lifetime of a run. In particular,
+// a rejoin must not depend on the current home or project configuration.
+export function beginRegistered(
+  db: DatabaseSync,
+  decode: TextDecoder,
+  request: z.infer<typeof begin>,
+) {
+  const { scanId, modelThreadId } = request;
+  if (
+    request.userContext !== undefined ||
+    request.userContextStdin ||
+    (request.scope ?? ".") !== "." ||
+    (request.confirmedConcurrentScanId?.length &&
+      request.coordinatorGeneration === undefined)
+  )
+    throw new Error("scan-id cannot be combined with target setup fields.");
+  const caller = optionalText(request.threadId, 512);
+  if (!caller) throw new Error("thread-id is required.");
+  const scan = scanOwner(db, scanId);
+  const { row, token: claim, continuation: thread } = scan;
+  const { stored, registration } = registeredCheckout(db, decode, scanId);
+  const { path, owner, workspace } = registration;
   requireModelOwner(scan, modelThreadId);
   const now = timestamp();
   const adopting =
@@ -123,11 +138,6 @@ export function beginRegistered(
     throw new Error("Deep Scan orchestration requires a scan in deep mode.");
   if (request.joinOnly && stored.existing === null && stored.config === null)
     return { newScanTarget: path };
-  const model = optionalText(request.model, 200);
-  if (model || request.reasoningEffort !== undefined)
-    db.prepare(
-      "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
-    ).run(model, request.reasoningEffort ?? null, scanId);
   const config =
     stored.config === null
       ? stored.existing === null
@@ -137,6 +147,13 @@ export function beginRegistered(
   if (!isRecord(config))
     throw new Error("The saved Deep Scan configuration is invalid.");
   if (stored.existing === null) {
+    if (request.coordinatorGeneration !== undefined)
+      throw new Error("This scan has no paused Deep Scan to resume.");
+    const model = optionalText(request.model, 200);
+    if (model || request.reasoningEffort !== undefined)
+      db.prepare(
+        "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
+      ).run(model, request.reasoningEffort ?? null, scanId);
     if (row.status !== "running")
       throw new Error("Only a running Deep Scan can start orchestration.");
     const parsed = deepSettings.safeParse(config.settings);
@@ -193,4 +210,52 @@ export function insertDeepRun(
     request.serviceTier ?? null,
     projectPath,
   );
+}
+
+// Hold the completion lock, but release the SQLite writer while hashing.
+// Both explicit resume and takeover must use the original checkout.
+export async function verifyRecoveryCheckout(
+  db: DatabaseSync,
+  scanId: string,
+  decode: TextDecoder,
+  takeover: boolean,
+) {
+  const query = db.prepare(`SELECT target_path, target_revision AS revision,
+      target_snapshot_digest AS snapshot,target_inode AS inode,target_device AS device,
+      target_volume_uuid AS uuid,scan_dir,repository_generation,
+      json_extract(source_scopes_json,'$.deepScanGitInventory') AS inventory
+    FROM scans WHERE id=?`);
+  query.setReadBigInts(true);
+  const scan = query.get(scanId)!;
+  const path = String(scan.target_path);
+  const { revision, snapshot, inode, device, uuid, inventory } = scan;
+  const volume = savedVolume(db, path, uuid, revision);
+  function verifyDirectory() {
+    // Explicit resumes already validate registration in beginRegistered.
+    if (takeover) registeredCheckout(db, decode, scanId);
+    if (checkoutFailure(path, inode, device, volume, true) !== null)
+      throw new Error(
+        "Cannot resume: the original checkout is missing or was replaced.",
+      );
+  }
+  verifyDirectory();
+  const checkout = checkoutSnapshot(inspectTarget(path, db));
+  // Clean filters can hide edits or modify other files. Check raw bytes last.
+  if (
+    !checkout ||
+    checkout.revision !== revision ||
+    !snapshot ||
+    (await checkout.digest(String(snapshot))) !== snapshot ||
+    (checkout.root &&
+      (!inventory || (await checkout.inventory()) !== inventory)) ||
+    !checkout.current()
+  )
+    throw new Error(
+      "Cannot resume: the original checkout revision or contents changed. Restore the checkout or cancel the scan.",
+    );
+  return () => {
+    verifyDirectory();
+    if (!isDeepStrictEqual(query.get(scanId), scan))
+      throw new Error("The saved scan changed. Rejoin before resuming.");
+  };
 }

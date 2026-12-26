@@ -139,6 +139,7 @@ export class WorkbenchDeepScanStore {
     targetPath?: string;
     scope?: string;
     confirmedConcurrentScanIds?: string[];
+    resumeGeneration?: number;
     userContext?: string;
     projectConfigPath?: string;
     handoffClaimToken?: string;
@@ -157,6 +158,7 @@ export class WorkbenchDeepScanStore {
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
       confirmedConcurrentScanId: input.confirmedConcurrentScanIds?.slice(),
+      coordinatorGeneration: input.resumeGeneration,
       userContext: input.userContext || undefined,
       claimToken: input.handoffClaimToken || undefined,
       model: input.model || undefined,
@@ -198,6 +200,8 @@ export class WorkbenchDeepScanStore {
         "Codex Security workbench returned an invalid Deep Scan start disposition.",
       );
     }
+    if (result.coordinatorDisposition === "adopted")
+      this.rememberLease(input, run);
     if (result.validationProviderConfiguration !== undefined) {
       const validationNotice = await bindValidationProviderConfiguration(
         run.scanId,
@@ -232,7 +236,7 @@ export class WorkbenchDeepScanStore {
     const result = await this.enqueueWrite("claim-deep-scan-coordinator", {
       scanId,
       threadId,
-      coordinatorGeneration: this.coordinatorGeneration(scanId),
+      coordinatorGeneration: this.leaseFor(input)?.generation,
       claimToken: handoffClaimToken || undefined,
     });
     const run = parseDeepScan(result);
@@ -242,11 +246,6 @@ export class WorkbenchDeepScanStore {
       throw new Error(
         "Codex Security workbench returned an invalid coordinator disposition.",
       );
-    const { scanDir, coordinatorGeneration: generation } = run;
-    if (!generation || generation <= 1)
-      throw new Error(
-        "Codex Security workbench returned an invalid coordinator lease.",
-      );
     const { workbenchDatabasePath } = result;
     if (
       workbenchDatabasePath !== undefined &&
@@ -255,30 +254,49 @@ export class WorkbenchDeepScanStore {
       throw new Error(
         "Codex Security workbench returned an invalid database path.",
       );
-    this.coordinatorLeases.set(scanId, {
-      scanId,
+    this.rememberLease(input, run);
+    return { run, acquired: true, workbenchDatabasePath };
+  }
+
+  private leaseFor(input: DeepScanCoordinatorLeaseInput) {
+    const lease = this.coordinatorLeases.get(input.scanId);
+    if (
+      lease &&
+      (input.threadId !== lease.threadId ||
+        input.handoffClaimToken !== lease.handoffClaimToken)
+    )
+      throw new Error(
+        "Deep Scan coordinator lease belongs to another continuation.",
+      );
+    return lease;
+  }
+
+  private rememberLease(
+    owner: Omit<DeepScanCoordinatorLeaseInput, "scanId">,
+    run: DeepScanRunState,
+  ): void {
+    if (!run.coordinatorGeneration || run.coordinatorGeneration <= 1) {
+      throw new Error(
+        "Codex Security workbench returned an invalid coordinator lease.",
+      );
+    }
+    const { threadId, handoffClaimToken } = owner;
+    this.coordinatorLeases.set(run.scanId, {
       threadId,
       handoffClaimToken,
-      scanDir,
-      generation,
+      scanId: run.scanId,
+      scanDir: run.scanDir,
+      generation: run.coordinatorGeneration,
     });
-    return { run, acquired: true, workbenchDatabasePath };
   }
 
   async heartbeatCoordinator(
     input: DeepScanCoordinatorLeaseInput,
   ): Promise<void> {
-    const lease = this.coordinatorLeases.get(input.scanId);
+    const lease = this.leaseFor(input);
     if (!lease)
       throw new Error(
         "A coordinator heartbeat requires a claimed Deep Scan lease.",
-      );
-    if (
-      input.threadId !== lease.threadId ||
-      input.handoffClaimToken !== lease.handoffClaimToken
-    )
-      throw new Error(
-        "Deep Scan coordinator lease belongs to another continuation.",
       );
     await writeJsonAtomic(
       join(
@@ -359,7 +377,7 @@ export class WorkbenchDeepScanStore {
   async fail(
     scanId: string,
     message: string,
-    status: "failed" | "interrupted" = "failed",
+    status: "failed" | "interrupted" | "usage_limit" = "failed",
     manifestPath?: string,
   ): Promise<DeepScanRunState> {
     return parseDeepScan(
@@ -368,7 +386,7 @@ export class WorkbenchDeepScanStore {
         coordinatorGeneration: this.coordinatorGeneration(scanId),
         message,
         manifestPath: manifestPath || undefined,
-        deepStatus: status === "interrupted" ? status : undefined,
+        deepStatus: status === "failed" ? undefined : status,
       }),
     );
   }
@@ -391,8 +409,10 @@ export class WorkbenchDeepScanStore {
   async startDiscovery(
     scanId: string,
     handoffClaimToken?: string,
+    modelSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">,
   ): Promise<void> {
     await this.enqueueWrite("update-progress", {
+      ...modelSettings,
       scanId,
       coordinatorGeneration: this.coordinatorGeneration(scanId),
       claimToken: handoffClaimToken || undefined,

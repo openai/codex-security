@@ -39,23 +39,27 @@ export function startDeepScanEngine(options: {
     registry: options.registry,
     options: {
       store: options.store,
-      executor: new CodexSdkWorkerExecutor({
+      modelSettings: {
         model: options.model,
         reasoningEffort: options.reasoningEffort,
-        serviceTier: run.serviceTier,
-        deepScanConfig: run.config,
-        parentSandbox: options.parentSandbox,
-        parentTurn: options.parentTurn,
-        artifactContext: {
-          pluginRoot,
-          repoRoot: run.targetPath,
-          scanId: run.scanId,
-          scope: run.scope,
-          includePaths: run.includePaths,
-          excludePaths: run.excludePaths,
-          filePaths: run.filePaths,
-        },
-      }),
+      },
+      executor: (settings) =>
+        new CodexSdkWorkerExecutor({
+          ...settings,
+          serviceTier: run.serviceTier,
+          deepScanConfig: run.config,
+          parentSandbox: options.parentSandbox,
+          parentTurn: options.parentTurn,
+          artifactContext: {
+            pluginRoot,
+            repoRoot: run.targetPath,
+            scanId: run.scanId,
+            scope: run.scope,
+            includePaths: run.includePaths,
+            excludePaths: run.excludePaths,
+            filePaths: run.filePaths,
+          },
+        }),
       pluginRoot,
       log: options.log,
       onStart: options.onStart,

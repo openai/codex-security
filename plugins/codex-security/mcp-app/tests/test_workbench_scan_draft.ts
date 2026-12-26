@@ -337,3 +337,33 @@ test(
     );
   },
 );
+
+test(
+  "a paused Deep Scan rejects drafts and checkpoints until resumed",
+  linux,
+  async (t) => {
+    const f = await fixture(t, true);
+    await f.command("fail-deep-scan", {
+      scanId: f.scanId,
+      coordinatorGeneration: 2,
+      deepStatus: "usage_limit",
+      message: "You’ve hit your usage limit.",
+    });
+    for (const complete of [false, true]) {
+      await writeFile(
+        f.req.checkpointPath,
+        JSON.stringify({ ...f.input, complete }),
+      );
+      await assert.rejects(
+        f.native(writeCommand, f.req),
+        /interrupted Deep Scan/,
+      );
+    }
+    for (const name of [
+      "checkpoint-head.json",
+      "scan-manifest.json",
+      "findings.json",
+    ])
+      await assert.rejects(f.read(name), { code: "ENOENT" });
+  },
+);

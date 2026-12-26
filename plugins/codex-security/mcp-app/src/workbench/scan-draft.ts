@@ -124,6 +124,8 @@ function deepPublication(
       "SELECT status,manifest_path,coordinator_generation,workflow_version FROM deep_scan_runs WHERE scan_id=?",
     )
     .get(id);
+  if (run?.status === "interrupted")
+    throw new Error("Cannot write a draft for an interrupted Deep Scan.");
   const selected =
     run?.manifest_path === join(String(scan.scan_dir), manifestName);
   if (publication == null) {

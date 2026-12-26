@@ -321,6 +321,12 @@ describe("saved scan logs", () => {
     );
     expect(result.threadId).toBe("owner");
     expect(ids(result)).toEqual(["child", "owner", "worker"]);
+    const resumed = await readSavedScanLogs(
+      { ...desktop, continuationThreadId: "owner", quotaPausedAt: during },
+      [old, cli],
+      allowMissingRoot,
+    );
+    expect(ids(resumed)).toEqual(["child", "worker"]);
     expect(result.events).toEqual([
       expect.objectContaining({ threadId: "owner" }),
       { threadId: "owner", event: legacyMessage("desktop") },

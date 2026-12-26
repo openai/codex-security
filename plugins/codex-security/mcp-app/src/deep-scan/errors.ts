@@ -16,6 +16,28 @@ export class DeepScanNonRetryableError extends Error {
 /** Writer absence confirmed while discovery was active, before optional diagnostics. */
 export class ConfirmedWriterUnavailableError extends DeepScanNonRetryableError {}
 
+export class DeepScanUsageLimitError extends DeepScanNonRetryableError {}
+
+export function shouldPauseForUsageLimit(
+  run: DeepScanRunState,
+  error: unknown,
+) {
+  return !run.sdkOwnsCompletion && error instanceof DeepScanUsageLimitError;
+}
+
+// Keep the first stop unless a sibling denial rules out a quota pause.
+export function supersedesUsageLimit(
+  run: DeepScanRunState,
+  stop: unknown,
+  error: unknown,
+) {
+  return (
+    shouldPauseForUsageLimit(run, stop) &&
+    error instanceof DeepScanNonRetryableError &&
+    !(error instanceof DeepScanUsageLimitError)
+  );
+}
+
 const USAGE_LIMIT_MESSAGES = new Set([
   "Quota exceeded. Check your plan and billing details.",
   "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
@@ -25,18 +47,25 @@ const USAGE_LIMIT_MESSAGES = new Set([
   "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
 ]);
 
+export function isSubscriptionLimit(message: unknown) {
+  return (
+    typeof message === "string" &&
+    /^(?:Error running remote compact task: )?You’ve hit your usage limit(?:\.| for )/u.test(
+      message,
+    )
+  );
+}
+
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
+  if (isSubscriptionLimit(message)) return new DeepScanUsageLimitError(message);
   if (
     isPolicyRefusal(message) ||
     isAccessDenied(reason) ||
-    USAGE_LIMIT_MESSAGES.has(reason) ||
-    reason.startsWith("You’ve hit your usage limit.") ||
-    reason.startsWith("You’ve hit your usage limit for ")
-  ) {
+    USAGE_LIMIT_MESSAGES.has(reason)
+  )
     return new DeepScanNonRetryableError(message);
-  }
   return new Error(message);
 }
 

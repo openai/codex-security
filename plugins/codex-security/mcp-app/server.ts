@@ -44,6 +44,8 @@ import {
   DeepScanCoordinatorRegistry,
   DeepScanCoordinator,
 } from "./src/deep-scan/registry.js";
+import { invalidDeadline } from "./src/deep-scan/deadline.js";
+import { usagePauseSchema } from "./src/deep-scan/response.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
 import type { DeepScanParentTurn } from "./src/deep-scan/permission-profile-preflight.js";
 import {
@@ -333,6 +335,11 @@ const optionalClaimToken = handoffClaimTokenSchema.optional();
 const startDeepScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
+  resumeGeneration: positiveInteger
+    .optional()
+    .describe(
+      "To resume after a usage limit resets, pass the resumeGeneration returned for this scanId.",
+    ),
   returnScanIdEarly: z
     .boolean()
     .optional()
@@ -505,7 +512,6 @@ export function createCodexSecurityServer(): McpServer {
   const deepScanPublications = new Map<string, DeepScanCompletion>();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
-  const deepScanStore = new WorkbenchDeepScanStore(workbench);
   const authenticatedArtifactClaims = new Map<
     string,
     {
@@ -931,6 +937,7 @@ export function createCodexSecurityServer(): McpServer {
         scope,
         confirmedConcurrentScanIds,
         returnScanIdEarly,
+        resumeGeneration,
         userContext,
         handoffClaimToken,
         projectConfigPath,
@@ -949,12 +956,11 @@ export function createCodexSecurityServer(): McpServer {
         hasScanId &&
         (scope !== undefined ||
           normalizedUserContext !== undefined ||
-          confirmedConcurrentScanIds !== undefined ||
           returnScanIdEarly !== undefined ||
           projectConfigPath !== undefined)
       ) {
         return toolErrorResult(
-          "When scanId is present, omit targetPath, scope, userContext, confirmedConcurrentScanIds, returnScanIdEarly, and projectConfigPath. The persisted scan is authoritative.",
+          "When scanId is present, omit targetPath, scope, userContext, returnScanIdEarly, and projectConfigPath. The persisted scan is authoritative.",
         );
       }
       if (hasTarget && !wholeTargetScope(scope, targetPath)) {
@@ -962,6 +968,8 @@ export function createCodexSecurityServer(): McpServer {
           "Deep Scan currently requires the whole target; use scope '.'.",
         );
       }
+      if (hasTarget && resumeGeneration !== undefined)
+        return toolErrorResult("resumeGeneration requires the paused scanId.");
       if (hasTarget && handoffClaimToken !== undefined) {
         return toolErrorResult(
           "handoffClaimToken is only valid with an existing Deep Scan ID.",
@@ -991,10 +999,11 @@ export function createCodexSecurityServer(): McpServer {
             turnId: securityScanTurnId(extra),
           });
           // Full findings and workspace history can exceed the host's tool-result limit.
-          const { progress, reportAvailable, usage, cost } =
+          const { progress, reportAvailable, usage, cost, warnings } =
             completion.scan as {
               progress: { status: string };
               reportAvailable: boolean;
+              warnings?: string[];
               usage?: JsonObject;
               cost?: { model: string; estimatedUsd: number };
             };
@@ -1010,6 +1019,7 @@ export function createCodexSecurityServer(): McpServer {
             scan: {
               progress: { status: progress.status },
               reportAvailable,
+              ...(warnings?.length && { warnings }),
               ...(usage && { usage: scanUsage }),
               ...(cost && {
                 cost: { model: cost.model, estimatedUsd: cost.estimatedUsd },
@@ -1047,11 +1057,14 @@ export function createCodexSecurityServer(): McpServer {
       let registeredScanId: string | undefined;
       let completion: DeepScanCompletion | undefined;
       const preparing = deepScanStartLock.run(async () => {
-        const begun = await deepScanStore.begin({
+        // Keep cached lease generations local to one coordinator invocation.
+        const store = new WorkbenchDeepScanStore(workbench);
+        const begun = await store.begin({
           scanId,
           targetPath,
           scope: hasTarget ? (scope ?? ".") : undefined,
           confirmedConcurrentScanIds,
+          resumeGeneration,
           userContext: normalizedUserContext,
           handoffClaimToken,
           threadId,
@@ -1071,7 +1084,7 @@ export function createCodexSecurityServer(): McpServer {
         }
         const immediate = deepScanTerminalResult(begun);
         if (immediate) {
-          const coordinator = deepScanCoordinators.get(begun.scanId);
+          const coordinator = deepScanCoordinators.get(begun);
           completion =
             (coordinator && deepScanCompletions.get(coordinator)) ??
             completeDeepScan(begun);
@@ -1080,7 +1093,7 @@ export function createCodexSecurityServer(): McpServer {
         const started = await startDeepScanEngine({
           run: begun,
           registry: deepScanCoordinators,
-          store: deepScanStore,
+          store,
           runWorkbench,
           ...modelSettings,
           parentSandbox,
@@ -1196,7 +1209,7 @@ export function createCodexSecurityServer(): McpServer {
     const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
     let workspace: JsonObject | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
-      await deepScanStore.get(scanId, threadId);
+      await new WorkbenchDeepScanStore(workbench).get(scanId, threadId);
     }
     const coordinator = deepScanCoordinators.get(scanId);
     await coordinator?.cancelAfterPersistence(
@@ -1422,9 +1435,12 @@ export function createCodexSecurityServer(): McpServer {
           : "Loaded Codex Security scan context.";
       const progress = asRecord(scan?.progress);
       const running = !occurrenceId && progress?.status === "running";
-      if (running && progress.independentReviews)
+      const paused = running && progress.pauseReason === "usage_limit";
+      if (paused)
+        guidance = pausedScanGuidance(scanId, usagePauseSchema.parse(progress));
+      else if (running && progress.independentReviews)
         guidance = deepScanWaitGuidance;
-      if (running && scan?.includeDependencies === true) {
+      if (running && !paused && scan?.includeDependencies === true) {
         scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
       }
@@ -1519,7 +1535,7 @@ export function createCodexSecurityServer(): McpServer {
         ...progress,
         modelUpdate: true,
         modelThreadId: threadIdFromExtra(extra) ?? "",
-        coordinatorGeneration: deepScanStore.coordinatorGeneration(scanId),
+        coordinatorGeneration: deepScanCoordinators.get(scanId)?.generation,
         ...modelSettings,
         claimToken: handoffClaimToken,
       });
@@ -1981,6 +1997,20 @@ const deepScanWaitGuidance =
   "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
   "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
   "Never rejoin after cancellation, refusal or a terminal error.";
+
+function pausedScanGuidance(
+  scanId: string,
+  pause: z.infer<typeof usagePauseSchema>,
+) {
+  const reason = `Deep Scan ${scanId} paused at a usage limit.`;
+  if (!pause.resumeAvailable) return `${reason} ${invalidDeadline}`;
+  const { resumeGeneration: generation, discoveryDeadlineAt: deadline } = pause;
+  const recovery =
+    Date.now() >= Date.parse(deadline)
+      ? `The discovery deadline expired at ${deadline} (UTC). Resume cannot start new discovery.`
+      : `Until the deadline at ${deadline} (UTC), resume can continue discovery and reuse accepted reviews.`;
+  return `${reason} ${recovery} After expiry, comparing and reporting saved evidence may still use tokens. Tell the user the scan ID, deadline and what resuming can do, then end this turn. After the allowance resets, call start_codex_security_deep_scan in the owning thread with this scanId, resumeGeneration ${generation} and any original handoffClaimToken.`;
+}
 const dependencyReviewGuidance =
   "During discovery, read dependency-review/index.json under scanDir. Start with the libraries used at application trust boundaries. " +
   "For each, page through its catalog to find advisories relevant to those calls. Each catalog row gives the line of the full advisory in the package's evidence file. " +
@@ -2246,14 +2276,18 @@ function deepScanTerminalResult(
       instructions + validationCompletionText(asRecord(completion?.validation)),
     );
   }
-  if (run.status === "canceled") {
-    if (run.error?.trim()) return toolErrorResult(deepScanFailureMessage(run));
-    const instructions = `Deep Scan ${run.scanId} was canceled. Saved findings and pending candidates remain available in the scan's retained results. Do not start additional scan work or claim complete coverage.`;
+  if (run.status === "canceled" || run.usagePause) {
+    if (run.status === "canceled" && run.error?.trim())
+      return toolErrorResult(deepScanFailureMessage(run));
+    const instructions = run.usagePause
+      ? `${run.error} ${pausedScanGuidance(run.scanId, run.usagePause)}`
+      : `Deep Scan ${run.scanId} was canceled. Saved findings and pending candidates remain available in the scan's retained results. Do not start additional scan work or claim complete coverage.`;
     return scanActionResult(
       {
-        status: "canceled",
+        status: run.status,
         scanId: run.scanId,
         scanDir: run.scanDir,
+        ...run.usagePause,
         instructions,
       },
       instructions,

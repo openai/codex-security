@@ -20,6 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
+import { launchDeepScan } from "./deep-usage-limit-fixture.ts";
 import { importModule, importPluginSource } from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
 
@@ -490,4 +491,31 @@ test("completion accepts trusted local files and refuses redirected directories"
   symlinkSync(dir, alias, process.platform === "win32" ? "junction" : "dir");
   assert.ok(!scanLocalRegularFile(alias, artifact, true));
   assert.ok(!scanLocalRegularFile(dir, "../scan/findings.json", true));
+});
+
+test("a usage-limited Deep Scan resumes only after a hidden edit is restored", async (t) => {
+  const { repository, git, path, outputs } = checkout(t, "source.txt");
+  const { pause, start } = await launchDeepScan({
+    state: dirname(path),
+    request: {
+      threadId: "owner",
+      scope: ".",
+      targetPath: repository,
+      scanRoot: outputs,
+    },
+  });
+  const { usagePause } = await pause();
+  assert.equal(usagePause?.resumeAvailable, true);
+  const resume = () => start(usagePause.resumeGeneration);
+
+  const source = join(repository, "source.txt");
+  const original = readFileSync(source);
+  const runGit = (...args: string[]) =>
+    execFileSync(git, args, { cwd: repository });
+  runGit("update-index", "--assume-unchanged", "source.txt");
+  writeFileSync(source, "changed");
+  assert.equal(runGit("status", "--porcelain").length, 0);
+  await assert.rejects(resume(), /contents changed/);
+  writeFileSync(source, original);
+  assert.equal((await resume()).coordinatorDisposition, "adopted");
 });

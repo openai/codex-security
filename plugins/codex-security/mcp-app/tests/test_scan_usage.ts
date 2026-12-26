@@ -248,6 +248,19 @@ test(
     const earlier = "2026-05-01T00:00:00.099999Z";
     await rollout("outside", 5, { cwd, at: earlier });
     await compare(completeRollout);
+    // The shared conversation and its children may contain unrelated turns
+    // during a usage pause. Independent comparisons and validation still count.
+    db.prepare("UPDATE scans SET source_scopes_json=?").run(
+      JSON.stringify({ quotaPausedAt: begin }),
+    );
+    const paused = await collect();
+    assert.equal(paused.coverage, "partial");
+    assert.deepEqual(paused.coverageScope, [
+      "thread:comparison",
+      "thread:validation",
+    ]);
+    assert.equal(paused.totalTokens, 10);
+    db.exec("UPDATE scans SET source_scopes_json=NULL");
     // Live reads include validation after completion, retries do not.
     assert.equal((await collect(begin)).totalTokens, 15);
     // Session discovery and accounting must use the same identity fallback.

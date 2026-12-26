@@ -17,6 +17,54 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test("quota pauses show the reason and how to resume in the owning thread", () => {
+    const paused = {
+      ...scan,
+      mode: "deep",
+      progress: {
+        status: "running",
+        resumeAvailable: true,
+        resumeGeneration: 2,
+        pauseReason: "usage_limit",
+      },
+    };
+    const discoveryDeadlineAt = "2026-12-22T16:30:00.125Z";
+    const deadline = Date.parse(discoveryDeadlineAt);
+    const timed = {
+      ...paused,
+      progress: { ...paused.progress, discoveryDeadlineAt },
+    };
+    for (const now of [deadline - 1, deadline]) {
+      const options = { ...plain, now, columns: 48 };
+      const details = renderScanHistory(timed, "show", options);
+      expect(details).toMatch(/owning\s+thread/);
+      const history = renderScanHistory({ scans: [timed] }, "list", options);
+      for (const output of [details, history]) {
+        const text = output.replace(/\s+/gu, " ");
+        expect(text).toContain("PAUSED");
+        expect(text).toContain("Usage limit");
+        expect(text).toContain("2026-12-22 16:30:00.125 UTC");
+        expect(text).toContain(
+          now < deadline ? "continue discovery" : "No new discovery",
+        );
+        if (now >= deadline) expect(text).toContain("may still use tokens");
+        expect(text).not.toContain("RUNNING");
+      }
+    }
+    const invalid = show({
+      ...paused,
+      progress: { ...paused.progress, resumeAvailable: false },
+    }).replace(/\s+/gu, " ");
+    expect(invalid).toContain("deadline unavailable. Cancel the paused scan");
+    expect(invalid).not.toContain("ask Codex to resume");
+    const resumed = show({
+      ...paused,
+      progress: { status: "running", discoveryDeadlineAt },
+    });
+    expect(resumed).toContain("RUNNING");
+    expect(resumed).not.toContain("deadline");
+  });
+
   const showFinding = (validation?: unknown) =>
     renderScanHistory(
       { finding: { severity: "high", title: "Example", validation } },

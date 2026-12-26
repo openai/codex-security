@@ -259,9 +259,10 @@ test(
   },
 );
 
-for (const failure of [false, true]) {
+for (const outcome of ["deadline", "failure", "usage_limit"]) {
+  const failure = outcome !== "deadline";
   test(
-    `Staged ${failure ? "failure" : "deadline"} manifests are confined, transactional and replayable`,
+    `Staged ${outcome} manifests are confined, transactional and replayable`,
     linux,
     async (t) => {
       const { db, cmd, read, dir } = await fixture(t);
@@ -274,6 +275,10 @@ for (const failure of [false, true]) {
           manifestPath,
           stagedManifestPath,
           ...(failure ? { message: "Failure" } : { terminalReason: "capped" }),
+          ...(outcome === "usage_limit" && {
+            deepStatus: outcome,
+            message: "You’ve hit your usage limit.",
+          }),
           ...options,
         });
       await writeFile(manifestPath, "original");

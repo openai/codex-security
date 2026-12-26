@@ -385,10 +385,11 @@ test(
   "Deep admissions publish only the selected valid cumulative reduction",
   linux,
   async (t) => {
-    const { db, state, scanId, scanDir } = await createDeepScan(t);
+    const { db, state, scanId, scanDir, request } = await createDeepScan(t);
     const run = (name: string, fields = {}) =>
       dispatchWorkbench(name, state, { scanId, ...fields });
     const feed = (afterCursor = 0) => run(list, { afterCursor });
+    let generation = 2;
     db.exec("UPDATE deep_scan_runs SET coordinator_generation=2");
     db.exec("UPDATE scans SET scope='fixture.py'");
     const first = finding("first", path);
@@ -409,7 +410,7 @@ test(
         JSON.stringify({ scanId, findings, complete }),
       );
       const workerId = randomUUID();
-      return (coordinatorGeneration = 2) =>
+      return (coordinatorGeneration = generation) =>
         run("record-deep-scan-iteration", {
           workerId,
           resultManifestPath,
@@ -433,6 +434,23 @@ test(
       updates.map((row: { title: string }) => row.title),
       [first.title, sibling.title],
     );
+    // A quota pause keeps prior reviews visible. Resuming cannot publish
+    // them twice, and the old coordinator cannot add to the feed.
+    await run("fail-deep-scan", {
+      coordinatorGeneration: generation,
+      deepStatus: "usage_limit",
+      message: "You’ve hit your usage limit.",
+    });
+    assert.deepEqual((await feed()).updates, updates);
+    await assert.rejects(firstPass(), /Only a running Deep Scan/);
+    const { deepScan } = await run("begin-deep-scan", {
+      threadId: request.threadId,
+      workflowVersion: "deep-scan-mcp/v1",
+      coordinatorGeneration: generation,
+    });
+    generation = deepScan.coordinatorGeneration;
+    await assert.rejects(firstPass(2), /newer generation/);
+    await firstPass();
     await (
       await stage(1, [])
     )();

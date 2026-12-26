@@ -642,6 +642,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
     try {
       const terminal = await coordinator.wait(undefined, 5_000);
       assert.equal(terminal?.status, "canceled");
+      assert.equal(terminal.error ?? undefined, undefined);
     } finally {
       // Release a detached observer even if shutdown failed.
       store.run.status = "succeeded";

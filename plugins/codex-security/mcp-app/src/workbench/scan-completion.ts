@@ -5,7 +5,8 @@ import * as z from "zod/v4";
 import { recordSealedFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
-import { isRecord } from "../record";
+import { parseJson } from "../helpers/json";
+import { asRecord, isRecord } from "../record";
 import {
   bindFinalizationInputs,
   prepareScanFinalization,
@@ -169,16 +170,24 @@ async function measuredCost(
   if (!isRecord(value)) throw new Error("Invalid saved scan usage.");
   const stored =
     "usage" in value ? value : Object.keys(value).length ? { cost: value } : {};
+  // The shared conversation is excluded after a quota pause. Its completion
+  // turn can never finalize worker-only usage.
+  const caller =
+    scan.mode === "deep" &&
+    asRecord(parseJson(String(scan.source_scopes_json ?? "null")))
+      ?.quotaPausedAt
+      ? undefined
+      : req.threadId;
   const completion = completed
     ? isRecord(value.usage) && isRecord(value.usage.completion)
       ? value.usage.completion
       : undefined
-    : req.threadId !== undefined && req.turnId !== undefined
-      ? { threadId: req.threadId, turnId: req.turnId, finalized: false }
+    : caller !== undefined && req.turnId !== undefined
+      ? { threadId: caller, turnId: req.turnId, finalized: false }
       : undefined;
   const threadId = completed
     ? String(completion?.threadId ?? "")
-    : (req.threadId ?? "");
+    : (caller ?? "");
   const measured = await collectScanUsage(
     db,
     state,

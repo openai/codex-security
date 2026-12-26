@@ -99,7 +99,7 @@ function transition(
     ).run(scanId);
     db.prepare(
       `UPDATE deep_scan_runs SET status='failed',phase='terminal',cancel_requested=1,
-      error_message=?,completed_at=?,updated_at=? WHERE scan_id=? AND status='running'`,
+      error_message=?,completed_at=?,updated_at=? WHERE scan_id=? AND status IN ('running','interrupted')`,
     ).run(message, now, now, scanId);
   } else {
     const updated = db
@@ -112,7 +112,7 @@ function transition(
       throw new Error("Only a running scan can be canceled.");
     db.prepare(
       `UPDATE deep_scan_runs SET status='canceled',phase='terminal',cancel_requested=1,error_message=NULL,
-      terminal_reviewed_surface_count=NULL,completed_at=?,updated_at=? WHERE scan_id=? AND status IN ('running','succeeded')`,
+      terminal_reviewed_surface_count=NULL,completed_at=?,updated_at=? WHERE scan_id=? AND status IN ('running','succeeded','interrupted')`,
     ).run(now, now, scanId);
   }
   cancelActiveWorkers(db, scanId, now);

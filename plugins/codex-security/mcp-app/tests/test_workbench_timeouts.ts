@@ -37,6 +37,8 @@ test("workbench publication gets five minutes and timeout errors retain the help
   });
 
   const publication = [
+    ["begin-deep-scan"],
+    ["claim-deep-scan-coordinator"],
     ["cancel-scan"],
     ["fail-scan"],
     ["preserve-scan-results"],

@@ -4,6 +4,7 @@ import {
   requireClaim,
   requireUuid,
 } from "./scan-owner";
+import { pausedProgress, pauseDetails } from "./quota-state";
 import { sqliteBusy } from "../sqlite";
 import { reviewedFileCount } from "./scan-summary";
 import { tableColumns } from "./sqlite-rows";
@@ -17,6 +18,7 @@ import { resolveScanId } from "./scan-thread";
 import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases";
 import { transaction } from "./transaction";
 
+const phases = phaseSchema.options;
 const count = z.int().nonnegative().optional();
 const update = z.strictObject({
   scanId: z.string(),
@@ -55,6 +57,9 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
   const fileCount = tableColumns(database, "standard_reviewed_files").size
     ? reviewedFileCount
     : "0";
+  const pause = tableColumns(database, "scans").has("source_scopes_json")
+    ? pauseDetails
+    : "NULL";
   const observedPhase = tableColumns(database, "scan_progress").has(
     "last_observed_phase_json",
   )
@@ -64,6 +69,7 @@ export function scanProgressResult(database: DatabaseSync, scanId: string) {
     .prepare(
       `
 SELECT coalesce(run.updated_at, '') AS review_updated_at,
+       ${pause} AS pause,
        json_patch(
            json_object(
                'candidates', json_object('reportable', p.reportable_findings_count),
@@ -91,7 +97,7 @@ SELECT coalesce(run.updated_at, '') AS review_updated_at,
                    'active', active,
                    'completed', run.completion_sequence,
                    'maximum', run.max_discovery_runs,
-                   'consolidating', json(CASE WHEN scans.status = 'running' AND (
+                   'consolidating', json(CASE WHEN scans.status = 'running' AND run.status!='interrupted' AND (
                        run.phase IN ('reducing', 'terminal') OR (active = 0 AND buffered > 0)
                    ) THEN 'true' ELSE 'false' END)
                ))
@@ -110,13 +116,16 @@ WHERE scans.id = ?`,
   if (!row) throw new Error("Codex Security scan not found.");
   return {
     reviewUpdatedAt: String(row.review_updated_at),
-    progress: parseJson(String(row.progress_json)) as {
-      updatedAt: string;
-      status: string;
-      coverage: {
-        filesTotal: number | bigint | null;
-        filesReviewed?: number | bigint;
-      };
+    progress: {
+      ...pausedProgress(row.pause),
+      ...(parseJson(String(row.progress_json)) as {
+        updatedAt: string;
+        status: string;
+        coverage: {
+          filesTotal: number | bigint | null;
+          filesReviewed?: number | bigint;
+        };
+      }),
     },
   };
 }
@@ -217,11 +226,21 @@ function authorize(
         "SELECT coordinator_generation,status FROM deep_scan_runs WHERE scan_id=?",
       )
       .get(args.scanId);
-    if (
-      coordinator &&
-      (coordinator.status === "running" ||
-        args.coordinatorGeneration !== undefined)
-    ) {
+    if (coordinator?.status === "interrupted")
+      throw new Error("Cannot update progress for an interrupted Deep Scan.");
+    const running = coordinator?.status === "running";
+    if (running && args.modelUpdate && !scan.row.cli) {
+      if (
+        args.phase &&
+        phases.indexOf(args.phase) > phases.indexOf("discovery")
+      )
+        throw new Error(
+          "Wait for Deep Scan discovery to finish before advancing.",
+        );
+      args.model = undefined;
+      args.reasoningEffort = undefined;
+    }
+    if (coordinator && (running || args.coordinatorGeneration !== undefined)) {
       requireGeneration(
         Number(coordinator.coordinator_generation),
         args.coordinatorGeneration,
@@ -240,7 +259,6 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   const { scanId } = args;
   if (args.refreshScopeFileCount)
     return refreshScopeFileCount(database, scanId, args.claimToken);
-  const model = optionalText(args.model, 200);
 
   // A model preflight observes the committed state even while the
   // coordinator holds the writer lock. All updates reread under that lock.
@@ -256,10 +274,10 @@ export function updateProgress(database: DatabaseSync, payload: unknown) {
   return transaction(database, "BEGIN IMMEDIATE", () => {
     const result = authorize(database, args);
     if (result) return result;
+    const model = optionalText(args.model, 200);
     const row = current(database, scanId);
     const old = phaseSchema.parse(row.phase);
     const phase = args.phase ?? old;
-    const phases = phaseSchema.options;
     if (phases.indexOf(phase) < phases.indexOf(old))
       throw new Error("Scan progress cannot move to an earlier phase.");
     const changed = phase !== old;

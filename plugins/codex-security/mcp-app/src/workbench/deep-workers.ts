@@ -1,3 +1,5 @@
+import { isSubscriptionLimit } from "../deep-scan/errors";
+import { pluginRunning } from "./quota-state";
 import { recordDeepIterationUpdates } from "./finding-updates";
 import { workerKindSchema, workerStatusSchema } from "../deep-scan/response.js";
 import {
@@ -319,10 +321,15 @@ export function upsertWorker(
     now,
     workerId,
   );
-  if (terminalFailure)
+  if (terminalFailure) {
+    // Preserve a permanent denial even if a sibling hit its allowance first.
+    const supersedes =
+      isSubscriptionLimit(run.error) && !isSubscriptionLimit(error);
     db.prepare(
-      "UPDATE deep_scan_runs SET error_message = ? WHERE scan_id = ? AND error_message IS NULL",
-    ).run(error, scanId);
+      `UPDATE deep_scan_runs SET error_message = ? WHERE scan_id = ? AND
+      (error_message IS NULL OR (? AND EXISTS(SELECT 1 FROM scans WHERE id=? AND ${pluginRunning})))`,
+    ).run(error, scanId, Number(supersedes), scanId);
+  }
 }
 
 export function recordIteration(

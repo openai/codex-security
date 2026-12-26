@@ -1174,6 +1174,17 @@ model responds or uses a tool, the CLI may already have listed the files
 in scope. File review hasn't started, so there's no review checkpoint or
 report to recover. A scan marked `failed` can't resume.
 
+History shows `PAUSED` when a plugin Deep Scan pauses at a renewable usage
+limit. JSON retains `progress.status: "running"` and sets
+`progress.pauseReason: "usage_limit"`. If the original deadline is invalid,
+`progress.resumeAvailable` is false. Cancel the scan and start a new one
+after the allowance resets. Otherwise history includes `progress.resumeGeneration`
+and the UTC `progress.discoveryDeadlineAt`. After the allowance resets, ask
+Codex in the original thread to resume the scan by ID with the original checkout.
+The discovery deadline continues during the pause. After expiry, resuming
+starts no new discovery workers. Comparing saved reviews for the report
+can still use tokens.
+
 If the scan saved results, look for these files in the directory returned
 by `scans show`.
 

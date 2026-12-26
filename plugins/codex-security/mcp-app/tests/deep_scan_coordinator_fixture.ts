@@ -29,6 +29,7 @@ export const {
   DeepScanNonRetryableError,
   DeepScanRemoteCoordinator,
   codexWorkerTurnError,
+  ConfirmedWriterUnavailableError,
   startOrJoinDeepScanCoordinator,
   recordCodexSecurityWorkerScanDraft,
 } = await importModule({
@@ -37,7 +38,7 @@ export const {
       export * from "./registry.ts";
       export { CodexSdkWorkerExecutor } from "./executor.ts";
       export { WorkbenchDeepScanStore } from "./store.ts";
-      export { codexWorkerTurnError } from "./errors.ts";
+      export { codexWorkerTurnError, ConfirmedWriterUnavailableError } from "./errors.ts";
       export { recordCodexSecurityWorkerScanDraft } from "../artifact-scan-draft.ts";
     `,
     resolveDir: path.join(import.meta.dirname, "../src/deep-scan/"),
@@ -252,7 +253,7 @@ export class FakeStore {
   async fail(
     _scanId: string,
     message: string,
-    status: "failed" | "interrupted" = "failed",
+    status: "failed" | "interrupted" | "usage_limit" = "failed",
     manifestPath?: string,
   ) {
     this.failureMessages.push(message);
@@ -261,7 +262,7 @@ export class FakeStore {
         "fixture rejected stale failure persistence",
       );
     }
-    this.run.status = status;
+    this.run.status = status === "usage_limit" ? "interrupted" : status;
     this.run.error = message;
     this.run.manifestPath = manifestPath;
     return structuredClone(this.run);

@@ -30,6 +30,7 @@ const findingView = z.looseObject({
 const historyFindings = z.array(findingView);
 const progress = z.looseObject({
   status: z.string(),
+  discoveryDeadlineAt: z.iso.datetime().optional().catch(undefined),
   coverage: record.nullish(),
   lastObservedPhase: z
     .object({ phase: z.string(), observedAt: z.string() })
@@ -166,6 +167,12 @@ export function savedScanTimestamps(scan: Record<string, unknown>) {
   return times;
 }
 
+function historyStatus(value: z.infer<typeof progress>) {
+  return value.status === "running" && value["pauseReason"] === "usage_limit"
+    ? "paused"
+    : clean(value.status);
+}
+
 export function renderScanHistory(
   reply: unknown,
   command: HistoryCommand,
@@ -181,11 +188,29 @@ export function renderScanHistory(
   const dim = (value: string): string => paint(value, 90);
   const strong = (value: string): string => paint(value, 1);
   const accent = (value: string): string => paint(value, 36);
+  const now = options.now ?? Date.now();
+  const pauseMessage = ({ discoveryDeadlineAt }: z.infer<typeof progress>) => {
+    const label = "Usage limit reached. Discovery deadline";
+    if (!discoveryDeadlineAt)
+      return `${label} unavailable. Cancel the paused scan and start a new one after the allowance resets.`;
+    const utc = discoveryDeadlineAt
+      .replace("T", " ")
+      .replace(/(?:\.000)?Z$/u, " UTC");
+    return now >= Date.parse(discoveryDeadlineAt)
+      ? `${label} passed (${utc}). No new discovery. Comparing saved reviews for the report may still use tokens.`
+      : `${label} ${utc}. Resume before then to continue discovery.`;
+  };
   const separator = `  ${accent("·")}  `;
   const scanStatusLabel = (status: string) =>
     paint(
       `${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`,
-      status === "complete" ? 32 : status === "running" ? 36 : 31,
+      status === "complete"
+        ? 32
+        : status === "running"
+          ? 36
+          : status === "paused"
+            ? 33
+            : 31,
     );
   const labels: Record<HistoryCommand, string> = {
     list: "SCAN HISTORY",
@@ -357,7 +382,7 @@ export function renderScanHistory(
       );
     }
     for (const scan of scans) {
-      const status = clean(scan.progress.status);
+      const status = historyStatus(scan.progress);
       const statusLabel = scanStatusLabel(status);
       const start = clean(scan["startedAt"]);
       const started = start.slice(0, /^\d{8}/u.test(start) ? 8 : 10);
@@ -384,12 +409,12 @@ export function renderScanHistory(
           lines.push(display(line));
         }
       }
+      if (status === "paused") wrap(pauseMessage(scan.progress), 4);
       const updatedAt = scan["updatedAt"];
       if (
         status === "running" &&
         typeof updatedAt === "string" &&
-        savedScanElapsedMs(updatedAt, options.now ?? Date.now()) >=
-          STALE_SCAN_MILLISECONDS
+        savedScanElapsedMs(updatedAt, now) >= STALE_SCAN_MILLISECONDS
       ) {
         lines.push(display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`));
         if (
@@ -497,7 +522,7 @@ export function renderScanHistory(
       );
   } else if (command === "show") {
     const result = historyViews[command].parse(reply);
-    const status = clean(result.progress.status);
+    const status = historyStatus(result.progress);
     lines.push(
       `  ${strong(clean(basename(result.targetPath)))}${separator}${clean(result["scanId"])}`,
       `  ${scanStatusLabel(status)}${separator}${clean(result["mode"])}`,
@@ -507,6 +532,14 @@ export function renderScanHistory(
     const canonicalCoverage = result.coverage;
     const message = (label: string, value: string | readonly string[]) =>
       wrap(value, 11, `  ${label}  `);
+    if (status === "paused") {
+      message(
+        strong("PAUSE"),
+        result.progress.discoveryDeadlineAt
+          ? `${pauseMessage(result.progress)} After the allowance resets, ask Codex to resume this scan ID in the owning thread.`
+          : pauseMessage(result.progress),
+      );
+    }
     if (canonicalCoverage)
       message(strong("SCOPE"), formatCoverageScopeParts(canonicalCoverage));
     if (result.failureMessage)

@@ -1,3 +1,4 @@
+import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
 import { testSharedReceiptSurvivesWorkerRetry } from "./deep_scan_receipt_cases.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import {
@@ -9,12 +10,14 @@ import {
   workerUsage,
 } from "./deep_scan_worker_usage_assertions.ts";
 import type {
+  CodexWorkerExecutor,
   DeepScanConfig,
   DeepScanRunState,
   DeepScanLogEvent,
 } from "../src/deep-scan/types.js";
 import { after, mock, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { hash, randomUUID } from "node:crypto";
 import {
   mkdir,
@@ -33,6 +36,7 @@ import {
   captureDrafts,
   startCoordinator,
   codexWorkerTurnError,
+  ConfirmedWriterUnavailableError,
   startOrJoinDeepScanCoordinator,
   iterationInputs,
   temporaryDirectories,
@@ -876,6 +880,31 @@ async function testCancellationDuringDiscoveryAcceptanceRejectsLateSuccess() {
   );
 }
 
+test("shutdown reaches both generations when a replacement starts before cleanup", async () => {
+  const { fixture, store } = await coordinatorFixture();
+  const registry = new DeepScanCoordinatorRegistry();
+  const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+  const start = (coordinatorGeneration: number) =>
+    registry.start({
+      ...fixture,
+      run: { ...fixture.run, coordinatorGeneration },
+      store,
+      executor,
+    });
+  const first = start(2);
+  await executor.discoveryStarted.promise;
+  const replacement = start(3);
+  assert.equal(start(2), replacement);
+  registry.shutdown("mcp_transport_closed");
+  try {
+    assert.equal((await first.wait(undefined, 5000))?.status, "canceled");
+    assert.equal((await replacement.settled()).status, "canceled");
+  } finally {
+    first.cancel("test cleanup");
+    await first.settled();
+  }
+});
+
 test("external failure stops the worker and evicts its coordinator without repeating the write", async () => {
   const { fixture, store } = await coordinatorFixture();
   const registry = new DeepScanCoordinatorRegistry();
@@ -967,6 +996,7 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   const store = new FakeStore(run);
   const heartbeatCoordinator = mock.fn(async () => {});
   store.heartbeatCoordinator = heartbeatCoordinator;
+  const reported: DeepScanLogEvent["reason"][] = [];
   let reads = 0;
   store.get = async () => {
     reads += 1;
@@ -990,9 +1020,13 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
     clock: immediateClock,
     threadId: "thread-fixture",
     heartbeatIntervalMs: 5,
+    log: ({ event, reason }: DeepScanLogEvent) => {
+      if (event === "coordinator_terminal") reported.push(reason);
+    },
   });
   coordinator.start();
   const current = await coordinator.wait(undefined, 2_000);
+  assert.deepEqual(reported, ["capped"]);
   await eventually(() => executor.runningDiscovery === 0);
   await new Promise((resolve) => setTimeout(resolve, 25));
 
@@ -1050,7 +1084,10 @@ async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   }
 }
 
-async function expiredObserver(t: TestContext) {
+async function expiredObserver(
+  t: TestContext,
+  checkFreshTarget?: CoordinatorOptions["checkFreshTarget"],
+) {
   const { fixture, store } = await coordinatorFixture();
   store.run.updatedAt = "2000-01-01T00:00:00Z";
   const observer = new DeepScanRemoteCoordinator({
@@ -1059,6 +1096,7 @@ async function expiredObserver(t: TestContext) {
     options: {
       store,
       executor: new FakeExecutor(),
+      checkFreshTarget,
       pluginRoot: fixture.pluginRoot,
       threadId: "owner",
     },
@@ -1067,6 +1105,28 @@ async function expiredObserver(t: TestContext) {
   t.mock.method(Date, "now", () => expired);
   return { store, observer };
 }
+
+test("a remote takeover checks the selected target against the claimed workbench", async (t) => {
+  let database: string | undefined;
+  const { store, observer } = await expiredObserver(
+    t,
+    async (_run, _signal, file) => {
+      database = file;
+    },
+  );
+  const workbenchDatabasePath = path.join(
+    store.run.scanDir,
+    "workbench.sqlite3",
+  );
+  store.claimCoordinator = async () => ({
+    acquired: true,
+    run: { ...store.run, quotaResumed: true },
+    workbenchDatabasePath,
+  });
+  const result = await observer.wait(AbortSignal.timeout(10_000));
+  assert.equal(result.status, "succeeded", result.error);
+  assert.equal(database, workbenchDatabasePath);
+});
 
 test("a remote waiter survives a locked poll, a locked claim, and a lost race with cancellation", async (t) => {
   const { store, observer } = await expiredObserver(t);
@@ -1492,42 +1552,199 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
   assert.equal(executor.discoveryCalls, 0);
 }
 
-async function testComparisonStopCondition(
-  t: TestContext,
-  mode: "quota" | "deadline",
-) {
-  const { fixture, store } = await coordinatorFixture({
-    workers: 2,
-    stopAfterNoNew: 3,
-    maxDiscoveryRuns: 6,
-  });
-  const worker = new FakeExecutor({ discoveryCandidateId: "candidate-1" });
-  if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
-  let comparisons = 0;
-  const terminal = await runCoordinator(
-    fixture,
-    store,
-    {
-      async run(request) {
-        const result = await worker.run(request);
-        const resultPath = path.join(
-          request.artifactContext!.root,
-          "result.json",
-        );
-        const draft = await readJson(resultPath);
-        draft.findings[0].title = (
-          await promptContext(request.promptPath)
-        ).workerLabel;
-        await writeJson(resultPath, draft);
-        return result;
+const usageLimit = "You’ve hit your usage limit. Try again later.";
+const policy = "The input was rejected by the content policy.";
+const billing = "Quota exceeded. Check your plan and billing details.";
+
+for (const status of ["canceled", "failed", "replaced"] as const)
+  test(`a ${status} coordinator stops pending refusal checks after quota`, async () => {
+    const { fixture, store } = await coordinatorFixture({ workers: 1 });
+    store.run.coordinatorGeneration = 2;
+    const lookup = Promise.withResolvers<AbortSignal>();
+    const coordinator = startCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          const quota = codexWorkerTurnError(usageLimit);
+          request.onNonRetryableError?.(quota);
+          lookup.resolve(request.refusalSignal!);
+          await once(request.refusalSignal!, "abort");
+          throw quota;
+        },
       },
+      {
+        run: store.run,
+        threadId: "owner",
+        observeReplacement: async (next, signal) => {
+          signal.throwIfAborted();
+          return { ...next, status: "succeeded" };
+        },
+      },
+    );
+    const signal = await lookup.promise;
+    assert.equal(signal.aborted, false);
+    if (status === "canceled") coordinator.cancel("stop");
+    if (status === "failed") {
+      store.run.status = status;
+      store.run.error = "stop";
+      coordinator.failExternallyPersisted("stop");
+    }
+    if (status === "replaced") {
+      store.run.coordinatorGeneration++;
+      await coordinator.renewHeartbeat();
+    }
+    assert.equal(signal.aborted, true);
+    const terminal = await coordinator.settled();
+    assert.equal(terminal.status, status === "replaced" ? "succeeded" : status);
+    if (status === "failed") assert.equal(terminal.error, "stop");
+    assert.deepEqual(store.failureMessages, []);
+  });
+
+for (const source of [
+  "callback",
+  "exception",
+  "parent",
+  "writer",
+  "failed write",
+]) {
+  test(`a permanent denial beats a usage-limit stop (${source})`, async () => {
+    const { fixture, store } = await coordinatorFixture({
+      workers: 2,
+      maxDiscoveryRuns: 2,
+    });
+    const siblingReady = Promise.withResolvers<void>();
+    const permanent =
+      source === "writer"
+        ? new ConfirmedWriterUnavailableError("Draft writer denied.")
+        : codexWorkerTurnError(policy);
+    if (source === "failed write") {
+      const update = store.updateWorker.bind(store);
+      store.updateWorker = async (worker) => {
+        if (worker.terminalFailure && worker.error === permanent.message)
+          throw new Error("worker state unavailable");
+        return update(worker);
+      };
+    }
+    const terminal = await runCoordinator(fixture, store, {
+      async readParentRefusal() {
+        return source === "parent" ? permanent.message : undefined;
+      },
+      async run(request) {
+        const { workerLabel } = await promptContext(request.promptPath);
+        if (workerLabel === "discovery-0001") {
+          await siblingReady.promise;
+          const quota = codexWorkerTurnError(usageLimit);
+          request.onNonRetryableError?.(quota);
+          throw quota;
+        }
+        siblingReady.resolve();
+        await once(request.signal, "abort");
+        if (source === "parent") request.signal.throwIfAborted();
+        if (source === "callback" || source === "failed write")
+          request.onNonRetryableError?.(permanent);
+        throw permanent;
+      },
+    });
+    assert.equal(terminal?.status, "failed", terminal?.error);
+    if (source === "failed write")
+      assert.match(
+        terminal.error ?? "",
+        /content policy.*worker state unavailable/s,
+      );
+    else assert.equal(terminal.error, permanent.message);
+  });
+}
+
+const submitReview: CodexWorkerExecutor["run"] = async ({
+  promptPath,
+  workingDirectory,
+}) => {
+  const { scanId, workerLabel } = await promptContext(promptPath);
+  const draft = standardScanDraft(scanId, "candidate-1", workerLabel);
+  draft.findings[0].title = workerLabel;
+  draft.findings[0].codeEvidence = [
+    {
+      id: "lookup",
+      label: "Lookup",
+      explanation: "Lookup site",
+      path: "fixture.py",
+      startLine: 1,
+      code: "lookup(id)",
+    },
+  ];
+  await writeJson(path.join(workingDirectory, "result.json"), draft);
+  return { threadId: randomUUID() };
+};
+
+for (const [first, second, expected] of [
+  [usageLimit, policy, policy],
+  [policy, usageLimit, policy],
+  [usageLimit, billing, billing],
+  [policy, billing, policy],
+  [usageLimit, "You’ve hit your usage limit for this model.", usageLimit],
+]) {
+  test(`concurrent comparison failures preserve the first terminal cause: ${first} / ${second}`, async () => {
+    const { fixture, store } = await coordinatorFixture({
+      workers: 3,
+      maxDiscoveryRuns: 3,
+    });
+    const failures = [first, second];
+    const ready = Promise.withResolvers<void>();
+    // Keep receipt I/O from reordering the two concurrent responses.
+    store.run.workerUsageDirectory = undefined;
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        run: submitReview,
+        async compareFindings(_prompt, _cwd, _signal, schema) {
+          if (!("reviews" in (schema.properties as object)))
+            return JSON.stringify({ uncertain: [0, 1, 2], defects: [] });
+          const reason = failures.shift()!;
+          if (!failures.length) ready.resolve();
+          await ready.promise;
+          throw codexWorkerTurnError(reason);
+        },
+      },
+      { run: store.run },
+    );
+    const pause = expected === usageLimit;
+    assert.equal(terminal?.status, pause ? "interrupted" : "failed");
+    assert.equal(terminal.error, expected);
+    assert.deepEqual(
+      store.iterations.map((row) => row.workerIds.length),
+      pause ? [] : [3],
+    );
+  });
+}
+
+for (const mode of [
+  "quota",
+  "deadline",
+  "expired-quota",
+  "sdk-quota",
+  "billing",
+] as const)
+  test(`${mode} during comparison preserves accepted reviews`, async (t) => {
+    const { fixture, store } = await coordinatorFixture(
+      twoRunConfig({ workers: 2 }),
+    );
+    const { drafts, onComplete } = captureDrafts();
+    const expired = mode === "expired-quota";
+    const fatal = mode === "sdk-quota" || mode === "billing";
+    const message = mode === "billing" ? billing : usageLimit;
+    if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
+    let comparisons = 0;
+    store.run.sdkOwnsCompletion = mode === "sdk-quota";
+    store.run.createdAt = new Date(immediateClock.now()).toISOString();
+    const executor: CodexWorkerExecutor = {
+      run: submitReview,
       async compareFindings(_prompt, _cwd, signal) {
         comparisons++;
-        if (mode === "quota")
-          throw codexWorkerTurnError(
-            "Quota exceeded. Check your plan and billing details.",
-          );
-        t.mock.timers.tick(500);
+        if (expired || (mode !== "deadline" && comparisons === 1))
+          throw codexWorkerTurnError(message);
+        if (mode === "deadline") t.mock.timers.tick(500);
         signal.throwIfAborted();
         return JSON.stringify({
           uncertain: [],
@@ -1541,23 +1758,172 @@ async function testComparisonStopCondition(
           ],
         });
       },
-    },
-    {
+    };
+    let terminal = await runCoordinator(fixture, store, executor, {
+      run: store.run,
+      onComplete,
       ...(mode === "deadline" && { discoveryTimeoutMs: 500 }),
+    });
+    const resume = mode === "quota" || expired;
+    if (resume) {
+      assert.equal(terminal?.status, "interrupted");
+      assert.equal(store.iterations.length, 0);
+      assert.equal(drafts.length, 0);
+      await store.reopen();
+      store.run.error = undefined;
+      terminal = await runCoordinator(fixture, store, executor, {
+        run: store.run,
+        onComplete,
+        ...(expired && { discoveryTimeoutMs: 0 }),
+      });
+    }
+    assert.equal(comparisons, resume ? 2 : 1);
+    assert.equal(discoveries(store).length, 2);
+    assert.equal(store.iterations.length, 1);
+    assert.equal(store.iterations[0].workerIds.length, 2);
+    assert.equal(
+      terminal?.status,
+      fatal ? "failed" : "succeeded",
+      terminal?.error,
+    );
+    const checkpoint = await readJson(store.iterations[0].resultPath);
+    assert.equal(checkpoint.findings.length, fatal || expired ? 2 : 1);
+    if (fatal) assert.equal(terminal.error, message);
+    if (expired) {
+      assert.equal(terminal.terminalReason, "capped");
+      assert.equal(drafts[0].findings.length, 2);
+      assert.match(
+        drafts[0].scope?.limitations?.join(" ") ?? "",
+        /usage limit/,
+      );
+    }
+  });
+
+async function pendingPause() {
+  const { fixture, store } = await coordinatorFixture();
+  const run = { ...store.run, error: usageLimit, coordinatorGeneration: 2 };
+  const start = (options: Partial<CoordinatorOptions> = {}) =>
+    startCoordinator(fixture, store, new FakeExecutor(), {
+      run,
+      threadId: "owner",
+      onStopped: async () => assert.fail("A pause cannot seal results"),
+      ...options,
+    });
+  const paused: DeepScanRunState = {
+    ...run,
+    status: "interrupted",
+    usagePause: {
+      resumeAvailable: true,
+      resumeGeneration: 2,
+      discoveryDeadlineAt: "2000-01-01T00:00:00Z",
     },
-  );
-  assert.equal(comparisons, 1);
-  assert.equal(worker.discoveryCalls, 2);
-  assert.equal(store.iterations.length, 1);
-  assert.equal(store.iterations[0].workerIds.length, 2);
-  assert.equal(
-    terminal?.status,
-    mode === "quota" ? "failed" : "succeeded",
-    terminal?.error,
-  );
-  const checkpoint = await readJson(store.iterations[0].resultPath);
-  assert.equal(checkpoint.findings.length, mode === "quota" ? 2 : 1);
-  if (mode === "quota") assert.match(terminal.error ?? "", /Quota exceeded/);
+  };
+  return { store, run, start, paused };
+}
+
+for (const reader of ["cleanup", "heartbeat"])
+  test(`a delayed quota reply follows the resumed owner (${reader})`, async () => {
+    const observed = Promise.withResolvers<void>();
+    const { store, start, paused } = await pendingPause();
+    store.fail = async () => {
+      store.run.coordinatorGeneration = 3;
+      if (reader === "heartbeat") {
+        const get = store.get.bind(store);
+        store.get = async (...args) => {
+          store.get = get;
+          await observed.promise;
+          return get(...args);
+        };
+      }
+      return paused;
+    };
+    const coordinator = start({
+      heartbeatIntervalMs: reader === "heartbeat" ? 10 : 60000,
+      observeReplacement: async (next) => {
+        observed.resolve();
+        await new Promise((resolve) => setImmediate(resolve));
+        return { ...next, status: "succeeded" };
+      },
+    });
+    const terminal = await coordinator.wait(undefined, 5_000);
+    assert.equal(terminal?.status, "succeeded");
+    assert.equal(terminal.coordinatorGeneration, 3);
+    assert.equal(terminal.usagePause, undefined);
+  });
+
+for (const outcome of ["takeover", "unavailable", "failed"])
+  test(`a quota pause admits parent cancellation during cleanup (${outcome})`, async (t) => {
+    const { store, run, start, paused } = await pendingPause();
+    const reading = pausePoint();
+    const takeover = outcome === "takeover";
+    store.fail = async () => {
+      store.run.coordinatorGeneration = 3;
+      const get = store.get.bind(store);
+      store.get = async (...args) => {
+        await reading.pause();
+        if (!takeover) throw new Error("cleanup unavailable");
+        return get(...args);
+      };
+      if (takeover) {
+        void coordinator.renewHeartbeat();
+        await reading.entered;
+      }
+      return paused;
+    };
+    const observeReplacement = t.mock.fn(async () => run);
+    const coordinator = start({ observeReplacement });
+    await reading.entered;
+    await new Promise((resolve) => setImmediate(resolve));
+    const failed = outcome === "failed";
+    const cancel = coordinator.cancelAfterPersistence(
+      "stop",
+      async () => {
+        store.run.status = "canceled";
+      },
+      async () => ({
+        status: failed ? "failed" : "running",
+        failureMessage: "parent failed",
+      }),
+    );
+    reading.release();
+    const terminal = await cancel;
+    assert.equal(observeReplacement.mock.callCount(), 0);
+    assert.equal(store.run.status, failed ? "running" : "canceled");
+    assert.equal(terminal.status, failed ? "failed" : "canceled");
+    if (takeover) assert.equal(terminal.coordinatorGeneration, 3);
+    assert.equal(
+      terminal.error ?? undefined,
+      failed ? "parent failed" : undefined,
+    );
+    assert.equal(terminal.usagePause, undefined);
+  });
+
+for (const confirmation of ["none", "retry", "cleanup"]) {
+  test(`a pause retry must confirm the durable state (${confirmation})`, async () => {
+    const { store, start } = await pendingPause();
+    const persist = store.fail.bind(store);
+    let attempts = 0;
+    store.fail = async (...args) => {
+      attempts++;
+      if (
+        confirmation === "cleanup" ||
+        (confirmation === "retry" && attempts === 2)
+      ) {
+        await persist(...args);
+        store.failNextTerminalGet = confirmation === "cleanup";
+      }
+      throw new Error("workbench unavailable");
+    };
+    const result = start().wait(undefined, 5_000);
+    if (confirmation !== "none")
+      assert.equal((await result)?.status, "interrupted");
+    else
+      await assert.rejects(
+        result,
+        new RegExp(`${store.run.scanId}.*workbench unavailable`),
+      );
+    assert.equal(attempts, 2);
+  });
 }
 
 test("a result committed just before the deadline is included even when acceptance returns after it", async (t) => {
@@ -1653,7 +2019,7 @@ async function testDiscoveryDeadlineWithoutAcceptedWorkersReturnsPartialEvidence
 
 test("a sub-millisecond limit can expire before the first dispatch", async () => {
   const { fixture, store } = await coordinatorFixture({ maxTimeHours: 1e-12 });
-  fixture.run.createdAt = new Date(immediateClock.now()).toISOString();
+  fixture.run.createdAt = new Date(immediateClock.now() - 1).toISOString();
   const { drafts, onComplete } = captureDrafts();
   const terminal = await runCoordinator(fixture, store, new FakeExecutor(), {
     onComplete,
@@ -1759,9 +2125,6 @@ after(() => temporaryDirectories.cleanup());
 test("Deep Scan lifecycle", testDeepScanLifecycle);
 test(testWorkerUsageWithoutHostDirectory);
 test(testSharedReceiptSurvivesWorkerRetry);
-for (const mode of ["quota", "deadline"] as const)
-  test(`${mode} during comparison preserves the committed checkpoint`, (t) =>
-    testComparisonStopCondition(t, mode));
 for (const limit of [1, 2])
   test(`restart replays mixed outcomes in dispatch order with error limit ${limit}`, () =>
     testRestartRestoresDispatchOrderAfterMixedResults(limit));

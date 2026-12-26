@@ -141,6 +141,11 @@ export function checkoutSnapshot(inspected: Inspection, order?: "component") {
   return {
     revision,
     root: location?.root,
+    // Keep the quota baseline in its original component order across upgrades.
+    inventory: () =>
+      directoryContentDigest(targetPath, [], "checkout", git, {
+        order: "component",
+      }),
     current: () =>
       (inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned") ===
       revision,
@@ -165,6 +170,7 @@ export async function captureTarget(
   inspected: Inspection,
   paths: string[],
   diff?: Diff,
+  saveInventory = false,
 ) {
   const checkout = checkoutSnapshot(inspected);
   if (!checkout) return;
@@ -200,6 +206,14 @@ export async function captureTarget(
     } catch {
       return;
     }
+  }
+  if (saveInventory && root && !diff) {
+    // Capture the resume baseline only on the final inspection before launch.
+    // Git diffs alone omit filtered bytes and files hidden by index flags.
+    // Unreadable files prevent later resumption, not the first launch.
+    scopes.deepScanGitInventory = await checkout
+      .inventory()
+      .catch(() => undefined);
   }
   if (
     live &&

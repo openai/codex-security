@@ -25,6 +25,7 @@ import { deepSetup, inspectSetup } from "./setup-inspection";
 import { dataVersion, transaction, type SyncValue } from "./transaction";
 
 export const launch = begin.omit({ scanId: true }).extend({
+  coordinatorGeneration: z.never().optional(),
   targetPath: z.string(),
   scanRoot: upsert.shape.promptPath,
 });
@@ -105,11 +106,11 @@ async function attemptLaunch<T extends SyncValue>(
     return admission;
 
   const selected = await launchTarget(db, inspected, before);
-  const { binding, identity } = selected;
+  const { binding } = selected;
   const previousSnapshot = await selected.previousDigest(terminal, ...match);
   const instructions = instructionDigest();
-  await recheckScanTarget(db, selected, async () =>
-    launchTarget(db, await inspect(), before),
+  const { identity } = await recheckScanTarget(db, selected, async () =>
+    launchTarget(db, await inspect(), before, true),
   );
   let scanDir: string | undefined;
   try {
@@ -123,6 +124,8 @@ async function attemptLaunch<T extends SyncValue>(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
         AND s.target_revision=?
         AND s.target_snapshot_digest IN (?,?)
+        AND (json_extract(s.source_scopes_json,'$.deepScanGitInventory') IS NULL
+             OR json_extract(s.source_scopes_json,'$.deepScanGitInventory')=?)
         AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
               (same_device(s.target_device,?) OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
         ORDER BY (coalesce(s.deep_scan_owner_thread_id,w.thread_id)=?) DESC,
@@ -133,6 +136,7 @@ async function attemptLaunch<T extends SyncValue>(
           identity.revision,
           identity.snapshot,
           previousSnapshot ?? null,
+          identity.scopes.deepScanGitInventory ?? null,
           binding.volume,
           binding.device,
           binding.volume,

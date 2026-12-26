@@ -130,12 +130,12 @@ export const commands = {
   ...scanStarts,
   "begin-deep-scan": longCommand(
     "thread-id",
-    "model-thread-id scan-id target-path scope user-context user-context-stdin scan-root claim-token model reasoning-effort service-tier available-parallelism deep-scan-project-json project-config-path confirmed-concurrent-scan-id join-only workflow-version",
+    "model-thread-id scan-id target-path scope user-context user-context-stdin scan-root claim-token model reasoning-effort service-tier available-parallelism deep-scan-project-json project-config-path confirmed-concurrent-scan-id join-only workflow-version coordinator-generation",
     { exclusive: [["scan-id target-path", true], userContext] },
   ),
   "get-deep-scan": longCommand("scan-id thread-id"),
   "acknowledge-deep-scan-result": command("scan-id"),
-  "claim-deep-scan-coordinator": command(
+  "claim-deep-scan-coordinator": longCommand(
     "scan-id thread-id",
     "claim-token coordinator-generation",
   ),
@@ -162,7 +162,7 @@ export const commands = {
   "fail-deep-scan": command(
     "scan-id message",
     "manifest-path staged-manifest-path deep-status coordinator-generation",
-    { choices: { "deep-status": ["failed", "interrupted"] } },
+    { choices: { "deep-status": ["failed", "interrupted", "usage_limit"] } },
   ),
   "record-deep-scan-publication-failure": command(
     "scan-id message",
