@@ -38,7 +38,6 @@ import type {
   DeepScanRunState,
   DeepScanStore,
   DeepScanWorkerMutation,
-  PersistedDeepScanWorker,
   WorkerAttribution,
 } from "./types.js";
 
@@ -75,15 +74,8 @@ export interface DeepScanWorkerRunnerOptions {
   onNonRetryableError: (error: Error) => void;
 }
 
-type FinalAttemptStatus = "succeeded" | "failed" | "canceled";
 type WorkerAttemptOutcome =
-  | {
-      status: "validated";
-      result: ScanDraftInput;
-      attempt: number;
-      threadId?: string;
-      finish: (status: FinalAttemptStatus) => Promise<void>;
-    }
+  | { status: "succeeded"; worker: AcceptedDiscovery }
   | { status: "failed"; error: Error; kind?: DeepScanReplaceableFailureKind }
   | { status: "canceled"; validated: boolean };
 
@@ -161,7 +153,7 @@ export class DeepScanWorkerRunner {
       resultPath,
       feedback,
     );
-    if (outcome.status !== "validated") {
+    if (outcome.status !== "succeeded") {
       // Cancellation can arrive after validation. Preserve that completed artifact.
       const preserve =
         outcome.status === "canceled" &&
@@ -179,59 +171,19 @@ export class DeepScanWorkerRunner {
       return { status: "failed", workerId, kind, error };
     }
 
-    let finalStatus: FinalAttemptStatus = "failed";
-    let persisted: PersistedDeepScanWorker;
-    try {
-      if (this.options.signal.aborted) {
-        finalStatus = "canceled";
-        await this.cancelAttempt(worker, outcome.attempt, outcome.threadId);
-        return { status: "canceled", workerId };
-      }
-      persisted = await this.options.store.updateWorker({
-        ...worker,
-        status: "succeeded",
-        attempt: outcome.attempt,
-        threadId: outcome.threadId,
-        resultManifestPath: resultPath,
-      });
-      if (!persisted.completionSequence) {
-        throw new Error(
-          `Discovery worker ${workerId} did not receive a completion sequence.`,
-        );
-      }
-      finalStatus = "succeeded";
-    } catch (error) {
-      if (confirmedOwnershipChange(error, run.scanId)) throw error;
-      if (!this.options.signal.aborted) throw error;
-      finalStatus = "canceled";
-      return { status: "canceled", workerId };
-    } finally {
-      await outcome.finish(finalStatus);
-    }
-
-    // A validation success can still race with cancellation or a lease change.
-    // Report worker success only once SQLite accepts the result.
     this.options.log({
       event: "worker_succeeded",
       scanId: run.scanId,
       workerId,
       kind: "discovery",
-      attempt: persisted.attempt,
+      attempt: outcome.worker.attempt,
     });
     this.options.log({
       event: "discovery_accepted",
       scanId: run.scanId,
       workerId,
     });
-    return {
-      status: "succeeded",
-      worker: {
-        id: workerId,
-        resultPath,
-        result: outcome.result,
-        attempt: persisted.attempt,
-      },
-    };
+    return outcome;
   }
 
   private async runAttempts(
@@ -257,7 +209,7 @@ export class DeepScanWorkerRunner {
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
       if (signal.aborted) return await cancel(lastThreadId);
-      let validationStarted = false;
+      let phase: "execution" | "validation" | "acceptance" = "execution";
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
         ...worker,
@@ -330,10 +282,10 @@ export class DeepScanWorkerRunner {
           });
         }
       };
-      const finishAttempt = async (status: FinalAttemptStatus) => {
+      const finishAttempt = async () => {
         if (receipt.outcome !== "running") return;
         logStarted();
-        receipt.outcome = status;
+        receipt.outcome = outcome;
         await persistUsage();
         const finished = finishedAt ?? this.options.clock.now();
         this.options.log({
@@ -344,7 +296,7 @@ export class DeepScanWorkerRunner {
           ...(receipt.threadId ? { threadId: receipt.threadId } : {}),
           timestamp: new Date(finished).toISOString(),
           durationMs: finished - started,
-          outcome: status,
+          outcome,
           retry: attempt > 1,
           resumed: receipt.resumed,
         });
@@ -411,7 +363,7 @@ export class DeepScanWorkerRunner {
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
-        validationStarted = true;
+        phase = "validation";
         // Keep the validation promise boundary so a pending abort can precede acceptance.
         draft = await validateDiscoveryArtifacts(
           artifacts,
@@ -422,21 +374,46 @@ export class DeepScanWorkerRunner {
           throw withWorkerDiagnostics(validationError, result, artifactDir);
         });
         if (signal.aborted) return await cancel(receipt.threadId);
-        outcome = "validated";
-        return {
-          status: "validated",
-          result: draft,
-          finish: finishAttempt,
-          attempt,
+        phase = "acceptance";
+
+        // Give pending cancellation a turn after validation. Once acceptance
+        // begins, a failed write must not dispatch a replacement worker.
+        await Promise.resolve();
+        if (signal.aborted) return await cancel(receipt.threadId);
+        const persisted = await this.options.store.updateWorker({
+          ...baseMutation,
+          status: "succeeded",
           threadId: receipt.threadId,
+          resultManifestPath: resultPath,
+        });
+        if (!persisted.completionSequence)
+          throw new Error(
+            `Discovery worker ${workerId} did not receive a completion sequence.`,
+          );
+        outcome = "succeeded";
+        return {
+          status: "succeeded",
+          worker: {
+            id: workerId,
+            resultPath,
+            result: draft,
+            attempt: persisted.attempt,
+          },
         };
       } catch (error) {
+        if (phase === "acceptance") {
+          if (confirmedOwnershipChange(error, scanId) || !signal.aborted)
+            throw error;
+          outcome = "canceled";
+          return { status: "canceled", validated: true };
+        }
         finishedAt = this.options.clock.now();
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (error instanceof DeepScanNonRetryableError)
           onNonRetryableError(error);
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
+        const validationStarted = phase === "validation";
         const normalized = asError(error);
         if (attempt === maximumAttempts) {
           const replaceableFailureKind = validationStarted
@@ -495,7 +472,7 @@ export class DeepScanWorkerRunner {
           ),
           !!resumableThreadId,
         );
-        await finishAttempt("failed");
+        await finishAttempt();
         const delayMs = Math.ceil(
           this.options.retryDelaysMs[attempt - 1] *
             (1 + 0.3 * this.options.random()),
@@ -514,7 +491,7 @@ export class DeepScanWorkerRunner {
           throw sleepError;
         }
       } finally {
-        if (outcome !== "validated") await finishAttempt(outcome);
+        await finishAttempt();
       }
     }
   }
