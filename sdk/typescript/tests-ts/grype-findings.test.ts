@@ -791,6 +791,8 @@ test("absolute and scan-relative access paths preserve the checkout file and its
       { path: absolute, accessPath: absolute },
       { path: absolute, accessPath: "/" + path },
       { path: absolute, fullPath: "/" + path },
+      { path: "/cache/linked", fullPath: absolute, accessPath: absolute },
+      { path: "/cache/linked", fullPath: absolute, accessPath: "/" + path },
       { path: "./" + path, accessPath: absolute },
     ]) {
       const row = project({ locations: [location] }, root);
@@ -806,6 +808,20 @@ test("absolute and scan-relative access paths preserve the checkout file and its
   expect(id("/checkout/app.war!/a.jar")).not.toBe(
     id("/checkout/app.war!/b.jar"),
   );
+});
+
+test("an absolute symlink full path confirms the Unix checkout even with deeper access members", () => {
+  const root = "/checkout";
+  const path = "/cache/app.war";
+  const fullPath = root + "/dist/app.war!/lib/parent.jar";
+  const id = (accessPath: string) =>
+    project({ locations: [{ path, fullPath, accessPath }] }, root)
+      .source_finding_id;
+  expect(id(fullPath + "!/a.jar")).toBe(
+    id("/dist/app.war!/lib/parent.jar!/a.jar"),
+  );
+  expect(id(fullPath + "!/b.jar")).not.toBe(id(fullPath + "!/a.jar"));
+  expect(id(root + "/other.war")).not.toBe(id("/other.war"));
 });
 
 test("directory locations resolve relative to the scan root and identify the lockfile across reordering", () => {
@@ -909,6 +925,53 @@ test("a Debian package keeps its architecture-specific identity across metadata 
   expect(id({ type: "", purl: "pkg:deb/debian/parser@2?arch=amd64" })).toBe(
     amd64,
   );
+});
+
+test("known Java members retain literal colons when access or metadata uses legacy separators", () => {
+  const path = "dist/app.war";
+  const modern = path + "!/lib/a:b.jar";
+  const legacy = path + ":lib/a:b.jar";
+  const ids = ["one.jar", "two.jar"].map((child) => {
+    const fullPath = modern + "!/" + child;
+    const expected = jar({ path, fullPath }).source_finding_id;
+    expect(
+      jar(
+        { path, fullPath: legacy, accessPath: legacy + ":" + child },
+        fullPath,
+      ).source_finding_id,
+    ).toBe(expected);
+    for (const [parent, longer] of [
+      [modern, legacy + ":" + child],
+      [modern, legacy + "!/" + child],
+      [legacy, fullPath],
+    ] as const) {
+      expect(jar({ path, fullPath: parent }, longer).source_finding_id).toBe(
+        expected,
+      );
+      expect(
+        jar({ path, fullPath: parent, accessPath: longer }).source_finding_id,
+      ).toBe(expected);
+      expect(
+        jar({ path, fullPath: parent, accessPath: parent }, longer)
+          .source_finding_id,
+      ).toBe(expected);
+      expect(
+        jar({ path: "/cache/alias", fullPath: parent, accessPath: longer })
+          .source_finding_id,
+      ).toBe(expected);
+    }
+    return expected;
+  });
+  expect(ids[0]).not.toBe(ids[1]);
+  const parents = [modern, path + "!/lib/a!/b.jar"].map((fullPath) => ({
+    path,
+    fullPath,
+  }));
+  const id = (locations: object[], virtualPath?: string) =>
+    project({ type: "java-archive", locations, metadata: { virtualPath } })
+      .source_finding_id;
+  expect(id(parents, legacy + ":one.jar")).toBe(id(parents));
+  expect(id(parents.toReversed(), legacy + ":one.jar")).toBe(id(parents));
 });
 
 test("nested Java members keep their identity across Syft path formats and point to the outer archive", () => {

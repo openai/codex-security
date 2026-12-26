@@ -191,11 +191,21 @@ function parseSource(source: unknown) {
       }
     }
     const member = targetMember(full) ?? suffixOf(full);
+    const fullOuter = full.slice(0, full.length - member.length);
+    // For a Unix symlink, the resolved path can be outside the checkout.
+    // The full name can independently confirm the access path's outer file.
+    if (
+      full !== fullName &&
+      fullOuter &&
+      !(resolved && namesArchive(access, "/" + resolved)) &&
+      namesArchive(unroot(access), fullOuter)
+    )
+      access = unroot(access);
     const tail = targetMember(access) ?? suffixOf(access, member, full);
     // Without accessPath, fullPath can name the symlink's outer file.
     const file = access
       ? access.slice(0, access.length - tail.length)
-      : full.slice(0, full.length - member.length);
+      : fullOuter;
     // Only a full path under the declared checkout proves a repository
     // location. A leading slash on accessPath can be scan-relative.
     const candidate = access
@@ -212,7 +222,7 @@ function parseSource(source: unknown) {
       directory && ((!ambiguous && relative(candidate)) || relative(raw));
     const outer = rootKey(checkoutPath || raw || file, windowsNames);
     if (!outer) return;
-    const entry = extendMember(modernMember(member), tail, java);
+    const entry = extendMember(member, tail, java);
     return { path: checkoutPath, outer, raw: raw || outer, file, entry };
   }
   function locations(values: unknown[], virtual: string, java: boolean) {
@@ -325,20 +335,31 @@ function parseSource(source: unknown) {
       // Redundant outer rows and known parents describe the same member.
       // Keep unrelated siblings, and interpret legacy separators only after
       // the longest known prefix (which can contain a literal colon).
-      const tail = modernMember(path.slice(boundary));
+      const tail = path.slice(boundary);
       const others: typeof rows = [];
       let selected: (typeof rows)[number] | undefined;
-      let parent = "";
+      let best = { parent: "", end: 0 };
       for (const row of rows) {
-        if (row.outer !== owner || !namesArchive(tail, row.entry)) {
+        const prefix =
+          row.outer === owner && memberPrefix(row.entry, tail, java);
+        if (!prefix) {
           others.push(row);
           continue;
         }
+        // A legacy spelling can match different modern parents. Do not
+        // choose between a literal colon and a nested archive by row order.
+        const [shorter, longer] =
+          prefix.end > best.end ? [best, prefix] : [prefix, best];
+        if (
+          shorter.parent !== longer.parent &&
+          !longer.parent.startsWith(shorter.parent + "!/")
+        )
+          return rows;
         if (!selected || row.path) selected = row;
-        if (row.entry.length > parent.length) parent = row.entry;
+        best = longer;
       }
       if (selected) {
-        selected.entry = extendMember(parent, tail, java);
+        selected.entry = best.parent + modernMember(tail.slice(best.end));
         others.push(selected);
       }
       return others;
@@ -348,13 +369,40 @@ function parseSource(source: unknown) {
   return { imageID, locations };
 }
 
-// Syft can identify a deeper member in accessPath or Java metadata.
-function extendMember(entry: string, tail: string, java: boolean) {
-  const suffix = modernMember(tail);
-  if (suffix.startsWith(entry + "!/")) return suffix;
-  if (java && suffix.startsWith(entry + ":"))
-    return entry + modernMember(suffix.slice(entry.length));
-  return entry;
+// Keep legacy spelling until metadata has a chance to disambiguate it.
+function extendMember(member: string, tail: string, java: boolean) {
+  if (!member || !tail || member === tail) return member || tail;
+  if (java && !member.includes("!/") && namesArchive(tail, member)) return tail;
+  const prefix = memberPrefix(member, tail, java);
+  return prefix ? prefix.parent + modernMember(tail.slice(prefix.end)) : member;
+}
+
+// Match a known parent before converting the remaining legacy suffix.
+// A colon after a modern delimiter in either spelling can be literal.
+function memberPrefix(entry: string, tail: string, java: boolean) {
+  if (namesArchive(tail, entry) && (java || tail[entry.length] !== ":"))
+    return { parent: modernMember(entry), end: entry.length };
+  if (!java || !(entry.startsWith(":") || tail.startsWith(":"))) return;
+  let end = 0;
+  let parent = "";
+  let modernEntry = false;
+  let modernTail = false;
+  for (const part of entry.split(/(!\/|:)/u)) {
+    if (part !== "!/" && part !== ":") {
+      if (!tail.startsWith(part, end)) return;
+      parent += part;
+      end += part.length;
+      continue;
+    }
+    const next = tail.startsWith("!/", end) ? "!/" : tail[end];
+    if (next !== "!/" && next !== ":") return;
+    if (part !== next && (part === ":" ? modernEntry : modernTail)) return;
+    modernEntry ||= part === "!/";
+    modernTail ||= next === "!/";
+    parent += part === next && (modernEntry || modernTail) ? part : "!/";
+    end += next.length;
+  }
+  if (archiveBoundary(tail, end)) return { parent, end };
 }
 
 type Source = ReturnType<typeof parseSource>;
@@ -423,6 +471,7 @@ function archivePaths(raw: string, access: string, java: boolean) {
         return member;
       const parent = sameTail ? member : member + "!/";
       const outer = nameOf(full).slice(0, -member.length);
+      if (namesArchive(name, outer)) return name.slice(outer.length);
       for (const prefix of [outer, outer.slice(outer.lastIndexOf("/"))]) {
         const start = name.indexOf(prefix + parent);
         if (start >= 0) return name.slice(start + prefix.length);
@@ -491,7 +540,8 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   for (const { path, outer, entry } of source.locations(all, virtual, java)) {
     if (path) paths.add(path);
     const archive = locationId(outer);
-    const chain = entry && entry.split("!/").map(locationId).join("!/");
+    const chain =
+      entry && modernMember(entry).split("!/").map(locationId).join("!/");
     members.add(chain ? archive + "\0" + chain : archive);
   }
   const manifests = [...paths].filter(manifestPath);
