@@ -115,8 +115,14 @@ function parseSource(source: unknown) {
       .filter((v) => v !== undefined);
     if (!virtual) return rows;
     const windowsNames = rows.some((row) => row.windowsNames);
-    const name = (s: string) =>
-      driveKey(s.replace(/^\.?\//u, ""), windowsNames);
+    function name(s: string) {
+      // Only owner matching ignores the case of a UNC server and share.
+      if (windowsNames && s.startsWith("//"))
+        return s.replace(/^\/\/[^/]+\/[^/]+(?=\/)/u, (root) =>
+          root.toLowerCase(),
+        );
+      return driveKey(s.replace(/^\.?\//u, ""), windowsNames);
+    }
     const path = name(native(virtual, windowsNames));
     // Java metadata names one archive. Resolve the longest complete outer
     // name (which may itself contain !/) before expanding the member once.

@@ -279,26 +279,43 @@ test("absolute Java metadata keeps nested JARs distinct in a relative checkout",
     expect(ids(prefix)[0]).toBe(jar({ path }).source_finding_id);
 });
 
-test("Windows file scans match virtual drive letters without folding member names", () => {
-  const path = "c:\\checkout\\app.war";
-  const ids = (outer: string) =>
-    normalizeGrypeFindings({
-      source: { type: "file", target: path },
-      matches: ["A.jar", "a.jar"].map((member) =>
-        match({
-          ...first.artifact,
-          type: "java-archive",
-          locations: [{ path }],
-          metadata: { virtualPath: outer + "!/lib/" + member },
-        }),
-      ),
-    }).findings.map((row) => row.source_finding_id);
-  const expected = ids(path);
-  expect(expected).toHaveLength(2);
-  expect(ids("C:/checkout/app.war")).toEqual(expected);
-  expect(ids("D:/checkout/app.war")).toHaveLength(1);
-  expect(ids("C:/checkout/App.war")).toHaveLength(1);
-});
+test.each([
+  [
+    "c:\\checkout\\app.war",
+    "C:/checkout/app.war",
+    ["D:/checkout/app.war", "C:/checkout/App.war"],
+  ],
+  [
+    "//host/share/dir/app.war",
+    "\\\\HOST\\SHARE\\dir\\app.war",
+    [
+      "//other/share/dir/app.war",
+      "//host/other/dir/app.war",
+      "//host/share/Dir/app.war",
+      "//host/share/dir/App.war",
+    ],
+  ],
+] as const)(
+  "Windows file scans match the root of %s without folding member names",
+  (path, equivalent, others) => {
+    const ids = (outer: string) =>
+      normalizeGrypeFindings({
+        source: { type: "file", target: path },
+        matches: ["A.jar", "a.jar"].map((member) =>
+          match({
+            ...first.artifact,
+            type: "java-archive",
+            locations: [{ path }],
+            metadata: { virtualPath: outer + "!/lib/" + member },
+          }),
+        ),
+      }).findings.map((row) => row.source_finding_id);
+    const expected = ids(path);
+    expect(expected).toHaveLength(2);
+    expect(ids(equivalent)).toEqual(expected);
+    for (const other of others) expect(ids(other)).toHaveLength(1);
+  },
+);
 
 test("replaying a Windows file scan updates drive spelling without duplicating the finding", async () => {
   await using fixture = await local();
