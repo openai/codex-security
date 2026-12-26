@@ -439,6 +439,7 @@ test.each([
   ["Go", "SEMVER", "19.03.0", "v23.0.15", "v23.0.14", "v19.2.1"],
   ["Go", "ECOSYSTEM", "4.0", "136", "v135.9.9", "v3.9.9"],
   ["npm", "SEMVER", "0", "1.10", "1.10.0-rc.1", "1.10.0"],
+  ["npm", "SEMVER", "00", "v001.002.003", "0.0.0", "0.0.0-rc.1"],
 ] as const)(
   "%s %s range from %s to %s includes %s but not %s",
   (ecosystem, type, introduced, fixed, inside, outside) => {

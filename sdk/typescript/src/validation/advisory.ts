@@ -639,11 +639,10 @@ const releaseOrder = new Map([
 // GitHub advisories can shorten or zero-pad a boundary, such as 0.62 or 19.03.9.
 // Like OSV, fill missing parts with zero and drop the padding.
 function semverBoundary(boundary: string) {
-  const parts = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/u.exec(boundary)?.slice(1);
-  return (
-    parts?.map((part = "0") => part.replace(/^0+(?=\d)/u, "")).join(".") ??
-    boundary
-  );
+  const parts = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/u.exec(boundary);
+  if (!parts) return boundary;
+  const [, major, minor = "0", patch = "0"] = parts;
+  return `${major}.${minor}.${patch}`.replace(/\b0+(?=\d)/gu, "");
 }
 
 // OSV events may arrive in any order. The latest transition reached by this
@@ -677,11 +676,11 @@ function inRange(
       affectedFromBeginning = true;
       continue;
     }
-    if (name === "limit" && value.includes("*")) {
+    const boundary = semver ? semverBoundary(value) : value;
+    if (name === "limit" && boundary.includes("*")) {
       beforeAnyLimit = true;
       continue;
     }
-    const boundary = semver ? semverBoundary(value) : value;
     const order = compare(version, boundary);
     if (order === undefined) return;
     if (name === "limit") {
