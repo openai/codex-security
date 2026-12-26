@@ -1369,20 +1369,17 @@ describe("live scan cost tracking", () => {
       const home = await codexHome();
       const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      // After the 1,100-token parent snapshot, replay a smaller total
-      // immediately before the worker's first turn.
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        ...(newReplay
-          ? [{ type: "session_meta", payload: { id: "other" } }]
-          : []),
-        legacyUsageRecord(basicUsage(500, 50)),
-      );
-      // The worker omits writes from its cumulative snapshot.
-      rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        inherited: [
+          legacyUsageRecord(parent),
+          ...(newReplay
+            ? [{ type: "session_meta", payload: { id: "other" } }]
+            : []),
+          legacyUsageRecord(basicUsage(500, 50)),
+        ],
+        // The worker omits writes from its cumulative snapshot.
+        owned: legacyUsageRecord(basicUsage(1100, 110)),
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       expect((await tracker.stop()).usage).toMatchObject({
@@ -1402,21 +1399,16 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: writes,
       };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        legacyUsageRecord(basicUsage(1000, 100)),
-      );
-      rollout.splice(
-        -2,
-        1,
-        legacyUsageRecord({
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        inherited: [
+          legacyUsageRecord(parent),
+          legacyUsageRecord(basicUsage(1000, 100)),
+        ],
+        owned: legacyUsageRecord({
           ...basicUsage(1100, 110),
           cache_write_input_tokens: 20,
         }),
-      );
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       const snapshot = await tracker.stop();
