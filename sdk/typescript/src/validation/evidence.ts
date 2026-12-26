@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { JsonValue } from "../config.js";
 import { filePath } from "./schemas.js";
 import type { DependencyAttemptStore } from "./attempt-store.js";
 import { dependencyRecordHash } from "./record-hash.js";
@@ -17,7 +18,7 @@ export type { BoundReceiptSelection } from "./analyzers/repository/claim-schemas
 
 // z.json() validates all JSON types, but its parsed records drop the literal
 // "__proto__" key. Keep the original JSON when recording immutable evidence.
-export const evidenceJsonValue = z
+export const evidenceJsonValue: z.ZodType<JsonValue> = z
   .unknown()
   .refine(z.json().validate, "Expected a JSON value.");
 
