@@ -163,12 +163,12 @@ export function projectDependencies(
   const packages = new Map<string, PackagePin[]>();
   const unresolved = new Set<string>();
   for (const { project, chain, expand } of contexts) {
-    // Maven also matches managed versions on type and classifier.
-    const key = (element: Element) =>
+    // Both inheritance and version management distinguish type and classifier.
+    const key = (element: Element, resolve = expand) =>
       JSON.stringify([
-        name(element, expand),
-        expand(field(element, "type")) ?? "jar",
-        expand(field(element, "classifier")),
+        name(element, resolve),
+        resolve(field(element, "type")) ?? "jar",
+        resolve(field(element, "classifier")),
       ]);
     const managed = new Map<string, string>();
     for (const { managed: entries } of chain)
@@ -176,8 +176,16 @@ export function projectDependencies(
         if (!managed.has(key(entry)))
           managed.set(key(entry), field(entry, "version"));
 
+    // Maven merges direct dependencies before expanding properties. The
+    // nearest POM wins, and within a POM the last declaration wins.
+    const literal = (value: string | undefined) => value || undefined;
+    const dependencies = new Map<string, Element>();
+    for (const pom of chain.toReversed())
+      for (const entry of pom.dependencies)
+        dependencies.set(key(entry, literal), entry);
+
     const pins: PackagePin[] = [];
-    for (const dependency of project.dependencies) {
+    for (const dependency of dependencies.values()) {
       const dependencyName = name(dependency, expand);
       if (!dependencyName) {
         unresolved.add(

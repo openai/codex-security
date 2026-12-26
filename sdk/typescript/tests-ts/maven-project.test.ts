@@ -108,6 +108,70 @@ test("modules inherit versions from parents inside the checkout", async () => {
   expect(warnings).toEqual([]);
 });
 
+test("resolves inherited dependencies in each child's context", async () => {
+  const { packages, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      "<packaging>pom</packaging><properties><v>1.0</v></properties>" +
+        managed(dependency("data", "3.0")) +
+        dependencies(
+          dependency("codec", "${v}"),
+          dependency("codec", "5.0", "<classifier>tests</classifier>"),
+          dependency("data"),
+        ),
+    ),
+    "api/pom.xml": pom(
+      "api",
+      parent() +
+        "<properties><v>2.0</v></properties>" +
+        managed(dependency("data", "4.0")) +
+        dependencies(
+          dependency("codec", "6.0", "<classifier>tests</classifier>"),
+        ),
+    ),
+  });
+  const at = (path: string) =>
+    packages
+      .filter((pin) => pin.lockfiles?.includes(path))
+      .map(({ name, version }) => `${name}@${version}`)
+      .sort();
+  expect(at("pom.xml")).toEqual([
+    "org.example:codec@1.0",
+    "org.example:codec@5.0",
+    "org.example:data@3.0",
+  ]);
+  expect(at("api/pom.xml")).toEqual([
+    "org.example:codec@2.0",
+    "org.example:codec@6.0",
+    "org.example:data@4.0",
+  ]);
+  expect(warnings).toEqual([]);
+});
+
+test("a redeclared dependency gets its missing version from management", async () => {
+  const { packages, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      "<packaging>pom</packaging>" + dependencies(dependency("codec", "1.0")),
+    ),
+    "api/pom.xml": pom(
+      "api",
+      parent() +
+        managed(dependency("codec", "2.0")) +
+        dependencies(dependency("codec", "3.0"), dependency("codec")),
+    ),
+    "web/pom.xml": pom("web", parent() + dependencies(dependency("codec"))),
+  });
+  expect(
+    packages.map(({ version, lockfiles }) => [version, lockfiles]).sort(),
+  ).toEqual([
+    ["1.0", ["pom.xml"]],
+    ["2.0", ["api/pom.xml"]],
+  ]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("org.example:codec");
+});
+
 test("a local module does not hide another release of the same artifact", async () => {
   const { pins, warnings } = await inventory({
     "lib/pom.xml":
