@@ -359,6 +359,8 @@ const scanMutationSchema = {
     "Opaque continuation token returned by the native launcher. Pass it on every progress, completion, or failure update after a resume.",
   ),
 };
+const contextTiming =
+  "Standard and diff scans use the new context in the next phase. A Deep Scan coordinator keeps the context it started with.";
 const scanContextUpdateSchema = {
   ...scanMutationSchema,
   maxTimeMinutes: z
@@ -369,7 +371,7 @@ const scanContextUpdateSchema = {
       "Investigation minutes explicitly requested by the user for a native Standard or diff scan. The first allowance is retained across retries and resumes.",
     ),
   userContext: optionalText.describe(
-    "Complete replacement context for the running scan. Pass an empty string to clear it. Omit it when setting only the investigation allowance.",
+    "Context to save. Pass an empty string to clear it. Omit it when setting only the investigation allowance.",
   ),
 };
 const appScanContextUpdateSchema = {
@@ -1450,9 +1452,12 @@ export function createCodexSecurityServer(): McpServer {
     workspaceId?: string;
   }) => {
     const updated = await workbench("update-scan-context", input);
+    const context = input.threadId ? modelScanContext(updated) : updated;
     return scanActionResult(
-      input.threadId ? modelScanContext(updated) : updated,
-      "Updated Codex Security scan context.",
+      context,
+      typeof context.instructions === "string"
+        ? context.instructions
+        : "Updated Codex Security scan context.",
     );
   };
 
@@ -1460,7 +1465,7 @@ export function createCodexSecurityServer(): McpServer {
     "update_codex_security_scan_context",
     scanContextUpdateSchema,
     "Update Codex Security Scan Context",
-    "Update the context for a running scan or set its native investigation allowance. Context replacements apply to the next phase.",
+    `Save context for a running scan or set its native investigation allowance. ${contextTiming}`,
     async (
       { scanId, userContext, handoffClaimToken, maxTimeMinutes },
       extra,
@@ -1485,7 +1490,7 @@ export function createCodexSecurityServer(): McpServer {
     "update_codex_security_scan_context_from_app",
     appScanContextUpdateSchema,
     "Update Codex Security Scan Context From App",
-    "App-only. Replace the context for the running scan attached to this workspace.",
+    `App-only. Save context for this workspace and its running scan. ${contextTiming}`,
     async ({ scanId, userContext }) => {
       const current = await workbench("get-scan", { scanId });
       const workspace = asRecord(current.workspace);
