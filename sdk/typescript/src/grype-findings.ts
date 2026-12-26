@@ -147,32 +147,54 @@ function parseSource(source: unknown) {
       ? name.slice(prefix.length)
       : name;
   }
-  const declared = prefix || fileTarget;
-  const javaLiterals = declared.match(javaBoundary)?.length ?? 0;
-  const modernLiterals = declared.match(memberBoundary)?.length ?? 0;
-  function native(value: unknown, windowsNames: boolean, boundary?: RegExp) {
+  function native(
+    value: unknown,
+    windowsNames: boolean,
+    boundary?: RegExp,
+    known: string[] = [],
+  ) {
     let name = text(value) ?? "";
     if (windowsNames) name = name.replaceAll("\\", "/");
     if (!local) return name;
     // Full, access and virtual paths can include literal archive members.
     if (!boundary) return filesystemPath(name);
-    const end = name.search(boundary);
+    let end = name.search(boundary);
     if (end < 0) return filesystemPath(name);
-    // A directory ending in "!" can occur in the declared target. Skip
-    // those delimiters only when the cleaned prefix confirms that target.
-    let literals = boundary === javaBoundary ? javaLiterals : modernLiterals;
-    if (literals) {
-      let next = name.length;
-      for (const marker of name.matchAll(boundary)) {
-        if (literals-- > 0) continue;
-        next = marker.index;
-        break;
+    // A normalized view can establish a longer literal outer. Count its
+    // markers, then splice the unchanged member from the original spelling.
+    if (/\/(?:\.\/|\/)/u.test(name.slice(end))) {
+      const clean = filesystemPath(name);
+      const localName = unroot(clean);
+      const key = rootKey(localName, windowsNames);
+      const absolute = windowsPath.test(key) || key.startsWith("/");
+      const first = key.search(boundary);
+      let longest =
+        fileTarget && namesArchive(key, fileTarget) ? fileTarget.length : 0;
+      for (const outer of known) {
+        if (!outer) continue;
+        const parent = rootKey(outer, windowsNames);
+        if (namesArchive(key, parent))
+          longest = Math.max(longest, parent.length);
+        else if (namesArchive(key, "/" + parent))
+          longest = Math.max(longest, parent.length + 1);
+        else if (!checkout && parent.search(boundary) >= 0) {
+          const rooted = windowsPath.test(parent) || parent.startsWith("/");
+          if (rooted && !absolute)
+            longest = Math.max(longest, relativeVirtualEnd(key, parent));
+          if (!rooted && absolute)
+            longest = Math.max(longest, relativeArchiveEnd(key, parent, first));
+        }
       }
-      const file = filesystemPath(name.slice(0, next));
-      if (
-        checkout ? unroot(file) !== file : rootKey(file, windows) === fileTarget
-      )
-        return file + name.slice(next);
+      const stop = clean.length - localName.length + longest;
+      let literals = clean.slice(0, stop).match(boundary)?.length ?? 0;
+      if (literals) {
+        end = name.length;
+        for (const marker of name.matchAll(boundary)) {
+          if (literals-- > 0) continue;
+          end = marker.index;
+          break;
+        }
+      }
     }
     return filesystemPath(name.slice(0, end)) + name.slice(end);
   }
@@ -181,13 +203,15 @@ function parseSource(source: unknown) {
     java: boolean,
     windowsNames: boolean,
     declaredFile: string | null,
+    metadata: string,
   ) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
     const raw = unroot(native(path, windowsNames));
     const boundary = java ? javaBoundary : memberBoundary;
-    const fullName = native(fullPath, windowsNames, boundary);
+    const known = [raw, declaredFile ?? ""];
+    const fullName = native(fullPath, windowsNames, boundary, known);
     const full = unroot(fullName);
-    let access = native(accessPath, windowsNames, boundary);
+    let access = native(accessPath, windowsNames, boundary, known);
     // Drive and UNC paths are absolute, even for symlinks. A single "/"
     // may be scan-relative, so strip it only with resolved-path evidence.
     const resolved = checkout && relative(raw);
@@ -226,9 +250,19 @@ function parseSource(source: unknown) {
       access = unroot(access);
     const tail = targetMember(access) ?? suffixOf(access, member, full);
     // Without accessPath, fullPath can name the symlink's outer file.
-    const file = access
+    let file = access
       ? access.slice(0, access.length - tail.length)
       : fullOuter;
+    // Rooted Java metadata can also confirm an absolute access path,
+    // unless another location field proves a repeated checkout folder.
+    if (
+      checkout &&
+      access &&
+      (!resolved || file !== "/" + resolved) &&
+      file !== "/" + fullOuter &&
+      namesArchive(metadata, file)
+    )
+      file = unroot(file);
     // Only a full path under the declared checkout proves a repository
     // location. A leading slash on accessPath can be scan-relative.
     const candidate = access
@@ -248,7 +282,12 @@ function parseSource(source: unknown) {
     const entry = extendMember(member, tail, java);
     return { path: checkoutPath, outer, raw: raw || outer, file, entry };
   }
-  function locations(values: unknown[], virtual: string, java: boolean) {
+  function locations(
+    values: unknown[],
+    virtual: string,
+    java: boolean,
+    paths: Set<string>,
+  ) {
     // With no absolute root, a drive or UNC path establishes the syntax
     // for this artifact. Other matches may be excluded or replayed alone.
     const windowsNames =
@@ -260,9 +299,24 @@ function parseSource(source: unknown) {
       type === "file"
         ? fileTarget || relative(native(root, windowsNames))
         : null;
+    const metadata = native(virtual, windowsNames, javaBoundary);
     const rows = values
-      .map((value) => location(value, java, windowsNames, file))
+      .map((value) => location(value, java, windowsNames, file, metadata))
       .filter((v) => v !== undefined);
+    if (directory) {
+      // Checkout aliases of the same resolved file share an archive.
+      // Keep each location, but expand a shared virtual member only once.
+      const aliases = new Map<string, string>();
+      for (const row of rows) {
+        if (!row.path) continue;
+        paths.add(row.path);
+        const raw = rootKey(row.raw, windowsNames);
+        const previous = aliases.get(raw);
+        if (!previous || row.outer < previous) aliases.set(raw, row.outer);
+      }
+      for (const row of rows)
+        row.outer = aliases.get(rootKey(row.raw, windowsNames)) ?? row.outer;
+    }
     const candidates = new Set<string>();
     if (file) {
       // The complete relative name must match exactly one absolute file
@@ -303,7 +357,10 @@ function parseSource(source: unknown) {
       const unc = windowsNames && s.startsWith("//");
       return rootKey(unc ? s : s.replace(/^\.?\//u, ""), windowsNames);
     }
-    const path = name(unroot(native(virtual, windowsNames, javaBoundary)));
+    const known = rows.flatMap((row) => [row.outer, row.raw, row.file]);
+    const path = name(
+      unroot(native(virtual, windowsNames, javaBoundary, known)),
+    );
     const absolute =
       windowsPath.test(virtual) ||
       virtual.startsWith("/") ||
@@ -565,13 +622,16 @@ function parseArtifact(artifact: Record<string, unknown>, source: Source) {
   const registry = key && (registries.get(key) ?? key);
   const locationId = installationKey(artifactName, version, registry);
   const all = array(artifact["locations"] ?? [], "Grype locations");
-  for (const { path, outer, entry } of source.locations(all, virtual, java)) {
-    if (path) paths.add(path);
+  const rows = source.locations(all, virtual, java, paths);
+  const aliases = new Set(paths);
+  for (const { outer, entry } of rows) {
+    aliases.delete(outer);
     const archive = locationId(outer);
     const chain =
       entry && modernMember(entry).split("!/").map(locationId).join("!/");
     members.add(chain ? archive + "\0" + chain : archive);
   }
+  for (const alias of aliases) members.add(locationId(alias));
   const manifests = [...paths].filter(manifestPath);
   return {
     pkg: {

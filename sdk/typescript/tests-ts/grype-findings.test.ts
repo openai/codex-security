@@ -260,6 +260,75 @@ test("a shared virtual member extends only its own archive", () => {
   );
 });
 
+test("symlink aliases of one resolved archive retain their paths and share one member", () => {
+  const path = "C:/cache/app.war";
+  const root = "C:/checkout";
+  const locations = ["a.war", "b.war"].map((name) => ({
+    path,
+    fullPath: path,
+    accessPath: root + "/" + name,
+  }));
+  const ids = ["one.jar", "two.jar"].map((child) => {
+    const metadata = { virtualPath: path + "!/lib/" + child };
+    const at = (rows: object[]) => project({ locations: rows, metadata }, root);
+    const row = at(locations);
+    expect(row.evidence.locations).toEqual([
+      { path: "a.war", line: null },
+      { path: "b.war", line: null },
+    ]);
+    expect(
+      at([...locations.toReversed(), ...locations]).source_finding_id,
+    ).toBe(row.source_finding_id);
+    expect(
+      project(
+        {
+          locations: locations.map((location) => ({
+            ...location,
+            fullPath: metadata.virtualPath,
+          })),
+        },
+        root,
+      ).source_finding_id,
+    ).toBe(row.source_finding_id);
+    return row.source_finding_id;
+  });
+  expect(ids[0]).not.toBe(ids[1]);
+});
+
+test.each(["C:/checkout", "/checkout", "//host/share/checkout"])(
+  "known outer filenames under %s normalize across literal archive markers",
+  (root) => {
+    const outer = "dist!/app.war";
+    const path = root + "/" + outer;
+    const dirty = root + "/dist!/.//app.war";
+    const id = (location: object, virtualPath?: string) =>
+      project(
+        {
+          locations: [location],
+          type: "java-archive",
+          metadata: { virtualPath },
+        },
+        root,
+      ).source_finding_id;
+    const ids = ["one.jar", "two.jar", "./one.jar", "/one.jar"].map((child) => {
+      const tail = "!/lib/" + child;
+      const expected = id({ path }, path + tail);
+      expect(id({ path }, dirty + tail)).toBe(expected);
+      expect(id({ path, fullPath: dirty + tail })).toBe(expected);
+      expect(id({ path, accessPath: dirty + tail })).toBe(expected);
+      expect(id({ path: dirty }, "dist!/./app.war" + tail)).toBe(expected);
+      expect(jar({ path }, "dist!/./app.war" + tail).source_finding_id).toBe(
+        jar({ path }, path + tail).source_finding_id,
+      );
+      expect(jar({ path: outer }, dirty + tail).source_finding_id).toBe(
+        jar({ path: outer }, outer + tail).source_finding_id,
+      );
+      return expected;
+    });
+    expect(new Set(ids).size).toBe(4);
+  },
+);
+
 test("absolute Java metadata keeps nested JARs distinct in a relative checkout", () => {
   const path = "dist/app.war";
   const ids = (prefix: string, location = path) =>
@@ -876,6 +945,29 @@ test("an absolute symlink full path confirms the Unix checkout even with deeper 
   );
   expect(id(fullPath + "!/b.jar")).not.toBe(id(fullPath + "!/a.jar"));
   expect(id(root + "/other.war")).not.toBe(id("/other.war"));
+});
+
+test("rooted Java metadata confirms a Unix symlink access path without fullPath", () => {
+  const path = "/cache/linked.war";
+  const root = "/repo";
+  const at = (accessPath: string, member: string) =>
+    project(
+      {
+        locations: [{ path, accessPath }],
+        metadata: { virtualPath: root + "/dist/app.war!/" + member },
+      },
+      root,
+    );
+  const one = at(root + "/dist/app.war", "one.jar");
+  expect(one.evidence.locations).toEqual([
+    { path: "dist/app.war", line: null },
+  ]);
+  expect(one.source_finding_id).toBe(
+    at("/dist/app.war", "one.jar").source_finding_id,
+  );
+  expect(one.source_finding_id).not.toBe(
+    at(root + "/dist/app.war", "two.jar").source_finding_id,
+  );
 });
 
 test("directory locations resolve relative to the scan root and identify the lockfile across reordering", () => {
