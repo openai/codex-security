@@ -47,6 +47,13 @@ const windowsPath = /^(?:[a-z]:[\\/]|\\\\|\/\/[^/]+\/+[^/])/iu;
 const javaBoundary = /!\/|:(?![\\/])/gu;
 const memberBoundary = /!\//gu;
 
+function windowsLocation(value: unknown) {
+  const { path, accessPath, fullPath } = record(value, "Grype location");
+  return [path, accessPath, fullPath].some((p) =>
+    windowsPath.test(text(p) ?? ""),
+  );
+}
+
 // Keep UNC roots and never collapse parent steps across a possible symlink.
 function filesystemPath(path: string) {
   const prefix = path.startsWith("//") ? "//" : path.startsWith("/") ? "/" : "";
@@ -135,16 +142,13 @@ function parseSource(source: unknown) {
     }
     return filesystemPath(name.slice(0, end)) + name.slice(end);
   }
-  function location(value: unknown, java: boolean, windowsVirtual: boolean) {
+  function location(
+    value: unknown,
+    java: boolean,
+    windowsNames: boolean,
+    declaredFile: string | null,
+  ) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
-    // Backslashes can be literal POSIX characters.
-    const windowsNames =
-      windows ||
-      windowsVirtual ||
-      (local &&
-        [path, accessPath, fullPath].some((p) =>
-          windowsPath.test(text(p) ?? ""),
-        ));
     const raw = unroot(native(path, windowsNames));
     const boundary = java ? javaBoundary : memberBoundary;
     const full = unroot(native(fullPath, windowsNames, boundary));
@@ -160,14 +164,15 @@ function parseSource(source: unknown) {
     const suffixOf = archivePaths(raw, access, java);
     // A symlink's declared name can itself contain a literal "!/".
     function targetMember(value: string) {
-      if (!fileTarget) return;
-      const key = rootKey(value, windows);
+      if (!declaredFile) return;
+      const key = rootKey(value, windowsNames);
       if (
-        raw.length > fileTarget.length &&
-        namesArchive(key, rootKey(raw, windows))
+        raw.length > declaredFile.length &&
+        namesArchive(key, rootKey(raw, windowsNames))
       )
         return;
-      if (namesArchive(key, fileTarget)) return key.slice(fileTarget.length);
+      if (namesArchive(key, declaredFile))
+        return key.slice(declaredFile.length);
     }
     const member = targetMember(full) ?? suffixOf(full);
     const tail = targetMember(access) ?? suffixOf(access, member, full);
@@ -186,41 +191,59 @@ function parseSource(source: unknown) {
     );
     if (!outer) return;
     const entry = extendMember(modernMember(member), tail, java);
-    return { path: checkoutPath, outer, raw, file, windowsNames, entry };
+    return { path: checkoutPath, outer, raw: raw || outer, file, entry };
   }
   function locations(values: unknown[], virtual: string, java: boolean) {
-    const windowsVirtual = local && !absoluteRoot && windowsPath.test(virtual);
+    // With no absolute root, a drive or UNC path establishes the syntax
+    // for this artifact. Other matches may be excluded or replayed alone.
+    const windowsNames =
+      windows ||
+      (local &&
+        !absoluteRoot &&
+        (windowsPath.test(virtual) || values.some(windowsLocation)));
+    const file =
+      type === "file"
+        ? fileTarget || relative(native(root, windowsNames))
+        : null;
     const rows = values
-      .map((value) => location(value, java, windowsVirtual))
+      .map((value) => location(value, java, windowsNames, file))
       .filter((v) => v !== undefined);
-    if (fileTarget) {
-      // A symlink can resolve anywhere. Only an exact access path binds it;
-      // metadata alone may bind one relative suffix of the declared file.
-      const aliases = new Map<string, boolean>();
-      const suffixes = new Set<string>();
-      const linked = new Set<string>();
-      for (const { outer, file } of rows) {
-        if (outer.includes("\0")) continue;
-        const suffix = relativeFileAlias(outer);
-        if (suffix) suffixes.add(suffix);
-        const key = suffix ?? outer;
-        const access = rootKey(file, windows);
-        if (!file || access === key || relative(file) === key) continue;
-        if (!suffix && access === fileTarget) linked.add(key);
-        if (aliases.get(key) !== false) aliases.set(key, access === fileTarget);
-      }
-      const metadata = rootKey(native(virtual, windows, javaBoundary), windows);
-      const exact = suffixes.size === 1 && namesArchive(metadata, fileTarget);
+    const candidates = new Set<string>();
+    if (file) {
+      // The complete relative name must match exactly one absolute file
+      // (or vice versa). Bind aliases before comparing archive owners.
       for (const row of rows) {
-        const suffix = relativeFileAlias(row.outer);
+        for (const key of [row.outer, rootKey(row.file, windowsNames)]) {
+          if (key.includes("\0") || key.split("/").includes("..")) continue;
+          if (
+            fileTarget
+              ? relativeFileAlias(key)
+              : (key.startsWith("/") || windowsPath.test(key)) &&
+                key.endsWith("/" + file)
+          )
+            candidates.add(key);
+        }
+      }
+      const alias =
+        candidates.size === 1 ? candidates.values().next().value : undefined;
+      const bindings = new Map<string, boolean>();
+      const linked = new Set<string>();
+      for (const row of rows) {
+        const key = row.outer;
+        const access = rootKey(row.file, windowsNames);
+        if (!access || access === key || key === file || key.includes("\0"))
+          continue;
+        const bound = access === file || (!fileTarget && access === alias);
+        if (bound && key !== alias) linked.add(key);
+        if (bindings.get(key) !== false) bindings.set(key, bound);
+      }
+      for (const row of rows) {
         // A single access path cannot identify two different symlink targets.
-        if (!suffix && linked.size > 1) continue;
-        if (aliases.get(suffix ?? row.outer) ?? (exact && !!suffix))
-          row.outer = fileTarget;
+        if (row.outer !== alias && linked.size > 1) continue;
+        if (bindings.get(row.outer) ?? row.outer === alias) row.outer = file;
       }
     }
     if (!virtual) return rows;
-    const windowsNames = rows.some((row) => row.windowsNames);
     function name(s: string) {
       const unc = windowsNames && s.startsWith("//");
       return rootKey(unc ? s : s.replace(/^\.?\//u, ""), windowsNames);
@@ -230,25 +253,12 @@ function parseSource(source: unknown) {
       windowsPath.test(virtual) ||
       virtual.startsWith("/") ||
       (windowsNames && virtual.startsWith("\\"));
-    const relativeTarget =
-      type === "file" && !absoluteRoot && !absolute
-        ? relative(native(root, windowsNames))
-        : null;
     // Java metadata names one archive. Resolve the longest complete outer
     // name (which may itself contain !/) before expanding the member once.
     let owner: string | undefined;
     let boundary = 0;
     for (const row of rows) {
-      const aliases = [row.outer, row.raw, row.file];
-      // A relative file target can name an absolute outer location. Match
-      // its entire path and let competing locations tie instead of guessing.
-      if (
-        relativeTarget &&
-        (row.outer.startsWith("/") || windowsPath.test(row.outer)) &&
-        row.outer.endsWith("/" + relativeTarget)
-      )
-        aliases.push(relativeTarget);
-      for (const alias of aliases) {
+      for (const alias of [row.outer, row.raw, row.file]) {
         const parent = name(alias);
         const end = parent.length;
         if (!end || end < boundary || !namesArchive(path, parent)) continue;
@@ -280,6 +290,8 @@ function parseSource(source: unknown) {
       for (const row of rows) {
         const outer = directory ? row.path : relative(row.outer);
         if (!outer) continue;
+        // An observed absolute spelling outranks a suffix from another root.
+        if (outer === file && candidates.size) continue;
         const parent = "/" + name(outer);
         const start = path.lastIndexOf(parent, first);
         if (start < 0) continue;

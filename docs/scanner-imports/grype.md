@@ -27,6 +27,12 @@ suppressed entries in `ignoredMatches`.
 Matches share a finding by advisory, ecosystem, package, architecture and
 location, including archive members. On Windows, drive letters and UNC server
 and share names are case-insensitive. File and member names keep their case.
+An absolute scan target determines the path syntax. With a relative target,
+a drive or UNC path in an artifact's locations or Java metadata identifies
+Windows syntax for that artifact only. Without that signal, the importer
+treats backslashes as literal characters and omits those paths from checkout
+locations. For file scans, the importer uses the declared target to identify
+equivalent absolute and relative names when the artifact's paths agree.
 The importer recognizes the package's
 own version in `name-version` filenames, `name.version` NuGet archives and
 Python `.dist-info` or `.egg-info` directories. Other filename conventions

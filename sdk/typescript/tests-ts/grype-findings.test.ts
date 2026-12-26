@@ -363,6 +363,13 @@ test.each([
       }).findings.map((row) => row.source_finding_id);
     const expected = ids(path);
     expect(expected).toHaveLength(2);
+    const relative = target.replaceAll("\\", "/");
+    expect(ids(relative, [relative])).toEqual(expected);
+    for (const outer of [path, target]) {
+      expect(ids(outer, [target, path])).toEqual(expected);
+      expect(ids(outer, [path, target, path])).toEqual(expected);
+    }
+    expect(ids(path.replace("dist", "other/dist"))).toHaveLength(1);
     expect(ids(target, [path, path])).toEqual(expected);
     expect(ids("app.war")).toHaveLength(1);
     expect(
@@ -477,6 +484,50 @@ test.each([
     ).toHaveLength(1);
   },
 );
+
+test("relative file targets bind absolute aliases only when access paths agree", () => {
+  const target = "dist/app.war";
+  const path = "/checkout/" + target;
+  const locations = [{ path }, { path: target }];
+  const id = (locations: object[], virtualPath?: string) =>
+    normalizeGrypeFindings({
+      source: { type: "file", target },
+      matches: [
+        match({ name: "parser", locations, metadata: { virtualPath } }),
+      ],
+    }).findings[0]!.source_finding_id;
+  const plain = id([{ path: target }]);
+  expect(id([{ path }])).toBe(plain);
+  expect(id(locations)).toBe(plain);
+  const member = "!/lib/nested.jar!/a.jar";
+  const nested = id([{ path: target }], target + member);
+  expect(nested).not.toBe(plain);
+  const linked = { path: "/cache/other.war", accessPath: path };
+  expect(id([linked, ...locations], path + member)).toBe(nested);
+  expect(id([...locations, { fullPath: path + member }], target + member)).toBe(
+    nested,
+  );
+  expect(id(locations, "/other/" + target + member)).toBe(plain);
+  const conflict = [...locations, { path, accessPath: "/elsewhere/other.war" }];
+  expect(id(conflict)).not.toBe(plain);
+  expect(id(conflict.toReversed())).toBe(id(conflict));
+  expect(id([{ path: "/other/../" + target }])).not.toBe(plain);
+});
+
+test("the relative file target can name a literal directory before a symlink's archive member", () => {
+  const target = "dir!/app.war";
+  const id = (path: string) =>
+    normalizeGrypeFindings({
+      source: { type: "file", target },
+      matches: [
+        match({
+          name: "parser",
+          locations: [{ path, accessPath: target + "!/a.jar" }],
+        }),
+      ],
+    }).findings[0]!.source_finding_id;
+  expect(id("/cache/other.war")).toBe(id(target));
+});
 
 test.each(["/checkout/", "C:/checkout/", "//host/share/checkout/", "C:/dir!/"])(
   "file scans normalize filesystem spellings under %s but preserve member names",
@@ -744,6 +795,37 @@ test("directory locations resolve relative to the scan root and identify the loc
   expect(multiple.evidence.packages![0]!.manifest_path).toBeNull();
   for (const accessPath of [undefined, "//host/file", "/../outside"])
     expect(files({ path: "/file", accessPath }).evidence.locations).toEqual([]);
+});
+
+test("Windows syntax applies to sibling locations only within the same artifact", () => {
+  const path = "nested/package-lock.json";
+  const lock = { path: path.replace("/", "\\") };
+  for (const signal of [
+    { path: "C:\\checkout\\bin\\parser" },
+    { fullPath: "\\\\host\\share\\bin\\parser" },
+    { accessPath: "C:/checkout/bin/parser" },
+  ]) {
+    const expected = project({ locations: [{ path }, signal] });
+    for (const locations of [
+      [signal, lock],
+      [lock, signal],
+    ]) {
+      const row = project({ locations });
+      expect(row.source_finding_id).toBe(expected.source_finding_id);
+      expect(row.evidence.packages![0]!.manifest_path).toBe(path);
+      expect(row.evidence.locations).toEqual([{ path, line: null }]);
+      expect(project({ locations }, "/checkout").evidence.locations).toEqual(
+        [],
+      );
+    }
+    const rows = normalizeGrypeFindings({
+      source: { type: "directory", target: "." },
+      matches: [lock, signal].map((location) =>
+        match({ ...first.artifact, locations: [location] }),
+      ),
+    }).findings;
+    expect(rows[0]!.evidence.locations).toEqual([]);
+  }
 });
 
 test("a Debian package keeps its architecture-specific identity across metadata and PURL formats", () => {
