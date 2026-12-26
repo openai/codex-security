@@ -11943,8 +11943,20 @@ async function prepareSavedPatchPublication(
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
-      // Snapshots compare LFS pointers without storing or uploading payloads.
-      if (await git(lfsDiff(parent, tree, "--diff-filter=AMT")))
+      // Local attributes can differ from those in the selected tree. Check
+      // the actual blobs: snapshots never store or upload LFS payloads.
+      const selected = await diff(parent, tree);
+      const blobs = [...selected.values()]
+        .filter((entry) => entry.startsWith("100"))
+        .map((entry) => entry.split(" ")[1]!);
+      const pointers = await lfsPointers(
+        (args, input) => git(args, { input, trim: false }),
+        blobs,
+      );
+      if (
+        pointers.size ||
+        (await git(lfsDiff(parent, tree, "--diff-filter=AMT")))
+      )
         throw new CodexSecurityError(
           "The patch changes Git LFS files. Local edits were kept. Review, stage and publish them manually with Git LFS.",
         );
@@ -11954,7 +11966,6 @@ async function prepareSavedPatchPublication(
         );
       signal?.throwIfAborted();
       await git(["switch", "-c", branch]);
-      const selected = await diff(parent, tree);
       const later = await diff(
         tree,
         await snapshotPatchTree(repository, dependencies, privateGit),
@@ -12540,6 +12551,25 @@ function lfsDiff(...args: string[]) {
   ];
 }
 
+async function lfsPointers(run: PatchIndexGit, blobs: string[]) {
+  const pointers = new Map<string, RegExpExecArray>();
+  if (!blobs.length) return pointers;
+  const sizes = await run(
+    ["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+    [...new Set(blobs)].join("\n") + "\n",
+  );
+  for (const line of sizes.trim().split("\n")) {
+    const [oid, size] = line.split(" ");
+    // A pointer contains a 64-byte hex digest and is shorter than 1024 bytes.
+    if (!(Number(size) >= 64 && Number(size) < 1024)) continue;
+    const pointer = lfsSnapshot.pointer.exec(
+      await run(["cat-file", "blob", oid!], undefined, false),
+    );
+    if (pointer) pointers.set(oid!, pointer);
+  }
+  return pointers;
+}
+
 // The first LFS extension records the hash of the original working bytes.
 // If those bytes still match, retain HEAD's transformed pointer in the
 // snapshot without executing the extension. Keep any file mode change.
@@ -12556,22 +12586,13 @@ async function preserveLfsExtensions(run: PatchIndexGit) {
     if (!match) continue;
     const [, mode, before, after, path] = match;
     if (before === after) continue;
-    // A file can gain LFS attributes after an ordinary blob was committed.
-    const sizes = await run(
-      ["cat-file", "--batch-check=%(objectsize)"],
-      `${before}\n${after}\n`,
-    );
-    if (!sizes.split("\n").every((size) => Number(size) < 1024)) continue;
-    const pointer = async (oid: string) =>
-      lfsSnapshot.pointer.exec(
-        await run(["cat-file", "blob", oid], undefined, false),
-      );
-    const extensions = (await pointer(before!))?.[1];
+    const pointers = await lfsPointers(run, [before!, after!]);
+    const extensions = pointers.get(before!)?.[1];
     const hash = /^ext-\d+-\S+ sha256:([a-f0-9]{64})\r?\n/u.exec(
       extensions ?? "",
     )?.[1];
     if (!hash) continue;
-    const current = await pointer(after!);
+    const current = pointers.get(after!);
     if (current?.[1] === "" && current[2] === hash)
       await run(
         ["update-index", "--index-info"],
