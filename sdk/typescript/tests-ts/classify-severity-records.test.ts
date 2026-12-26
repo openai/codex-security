@@ -2,6 +2,7 @@ import type { HostDiagnosticBatch } from "../src/host-protocol.js";
 import * as severityDiagnostics from "../src/classify-severity-diagnostics.js";
 import { runCommand } from "./support/shell.js";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { expect, spyOn, test } from "bun:test";
 import { sha256 as hash } from "./support/finding-identity.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -383,7 +384,10 @@ test.each([
       result: {
         status: "completed",
         classificationRuns: runs,
-        rubric: { revision: 1, sha256: hash(defaultSeverityRubric) },
+        rubric: {
+          revision: bundledSeverityRubric.revision,
+          sha256: hash(defaultSeverityRubric),
+        },
         assessments: [{ id: "canonical-one", level: "high" }],
       },
     });

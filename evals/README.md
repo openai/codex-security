@@ -16,6 +16,7 @@ Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/
 
 - [Container optimization](optimize-container/README.md) checks workload preservation, rebuild costs and shared layer selection. It includes an optional model comparison.
 - [Lead scans](lead-scan/README.md) compare Standard and SARIF-only review on two applications using the same dependency.
+- [Dependency severity](records/dependency-severity.mts) checks how the bundled rubric grades synthetic reports as attacker access, impact and deployment evidence change. To run it, [install the SDK and MCP dependencies](../sdk/typescript/TESTING.md#install-dependencies), run `pnpm --dir sdk/typescript run build` and `pnpm --dir sdk/typescript run build:plugin`, then run `node evals/records/dependency-severity.mts`. It uses one authenticated model review per report and disables remote rubric lookup.
 - [Chain findings](chain-findings/README.md) checks whether a leaked token lets a customer perform a protected action in one service and why the same token fails in another.
 - [Finding chains](finding-chains/README.md) compares Standard scans on cross-team payroll access and checks whether a browser frame that deletes a private note can also read it.
 - [Triage finding](triage-finding/README.md) tests supported inputs, OSS calibration cases, and SastBench. It has its own package and lockfile.
