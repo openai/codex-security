@@ -139,14 +139,19 @@ function quantity(count: unknown, noun: string, suffix = "s") {
 
 const shortId = (value: unknown) => clean(value).slice(0, 8);
 
-export function savedMilliseconds(value: string, rounding: "floor" | "ceil") {
+function savedMilliseconds(value: string, rounding: "floor" | "ceil") {
   const time = historicalTime(value);
   if (!time) return Date.parse(value);
   const millis = Number(time.fraction.slice(0, 3).padEnd(3, "0"));
   // The workbench strips trailing zeros. Any remaining digits put activity
-  // strictly after that millisecond, even at the exact 24-hour cutoff.
+  // strictly after that millisecond.
   const roundUp = rounding === "ceil" && time.fraction.length > 3;
   return time.second * 1000 + millis + (roundUp ? 1 : 0);
+}
+
+export function savedScanElapsedMs(timestamp: string, now: number) {
+  // Count only whole milliseconds that have elapsed since the saved time.
+  return Math.max(0, now - savedMilliseconds(timestamp, "ceil"));
 }
 
 export function savedScanTimestamps(scan: Record<string, unknown>) {
@@ -383,8 +388,8 @@ export function renderScanHistory(
       if (
         status === "running" &&
         typeof updatedAt === "string" &&
-        savedMilliseconds(updatedAt, "ceil") <=
-          (options.now ?? Date.now()) - STALE_SCAN_MILLISECONDS
+        savedScanElapsedMs(updatedAt, options.now ?? Date.now()) >=
+          STALE_SCAN_MILLISECONDS
       ) {
         lines.push(display(`    ${dim(`Last activity: ${clean(updatedAt)}`)}`));
         if (
