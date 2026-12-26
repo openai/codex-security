@@ -83,12 +83,25 @@ function daybreak6(short: Prices, longOutput: number) {
   };
 }
 
+function astra(slug: string) {
+  return {
+    ...card(
+      slug,
+      offer(usEast1AndGeo, [8.8, 0.44, 11, 44], 66),
+      offer({ global: gpt6Global }, [8, 0.4, 10, 40], 60),
+    ),
+    asOf: "2026-12-26",
+  };
+}
+
 // Prefer AWS's route-specific model card, including its GovCloud prices.
 // GPT-5.4 and GPT-5.5 list no separate write fee for their implicit cache.
 // Their cards publish regional rates. AWS prices geographic inference at the
 // source region's Standard rate, and does not specify the Global rate here:
 // https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html
-const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
+const cards: Readonly<
+  Record<string, ReturnType<typeof card> & { asOf?: string }>
+> = {
   "openai.gpt-5.4": card(
     "54",
     offer({ regional: usMantle, us: usGeo }, [2.75, 0.275, 2.75, 16.5], 24.75),
@@ -172,6 +185,24 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
     offer(usEast1AndGeo, [1.1, 0.055, 1.375, 5.5], 8.25),
     offer({ global: gpt6Global }, [1, 0.05, 1.25, 5], 7.5),
   ),
+  "openai.gpt-6.2-sol": {
+    ...card(
+      "6-2-sol",
+      offer(usEast1AndGeo, [2.2, 0.11, 2.75, 11], 16.5),
+      offer({ global: gpt6Global }, [2, 0.1, 2.5, 10], 15),
+    ),
+    asOf: "2026-12-26",
+  },
+  "openai.gpt-6.2-astra": astra("6-2-astra"),
+  "openai.gpt-6.3-astra": astra("6-3-astra"),
+  "openai.gpt-6.2-cyber": {
+    ...card(
+      "6-2-cyber",
+      offer(usEast1AndGeo, [44, 2.2, 55, 220], 330),
+      offer({ global: gpt6Global }, [40, 2, 50, 200], 300),
+    ),
+    asOf: "2026-12-26",
+  },
 };
 
 function frontierPricing(model: string, region?: string | null) {
@@ -195,12 +226,13 @@ function frontierPricing(model: string, region?: string | null) {
     short: rate.short,
     long: rate.long,
     source: rate.source ?? modelCard.source,
+    asOf: modelCard.asOf,
   };
 }
 
 export function bedrockModelPricing(model: string, region?: string | null) {
-  const rate =
-    frontierPricing(model, region) ?? bedrockOssPricing(model, region);
+  const frontier = frontierPricing(model, region);
+  const rate = frontier ?? bedrockOssPricing(model, region);
   if (!rate) return undefined;
 
   // Keep nanodollar arithmetic where possible. GovCloud Cyber cache writes
@@ -215,6 +247,6 @@ export function bedrockModelPricing(model: string, region?: string | null) {
     long: rate.long && perToken(rate.long, scale),
     unitsPerUsd: scale * 1_000_000,
     source: rate.source,
-    asOf: "2026-12-04",
+    asOf: frontier?.asOf ?? "2026-12-04",
   };
 }
