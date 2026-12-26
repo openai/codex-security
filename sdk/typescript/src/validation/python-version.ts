@@ -90,7 +90,14 @@ export function comparePythonVersions(left: string, right: string) {
   return order(l.length, r.length);
 }
 
-function matches(candidate: Version, operator: string, bound: Version) {
+// A dependency specifier keeps prereleases of a bound out of `<` and its
+// post-releases out of `>`. An advisory range follows release order instead.
+function matches(
+  candidate: Version,
+  operator: string,
+  bound: Version,
+  mode?: "advisory",
+) {
   if (operator === "==" || operator === "!=") {
     // A public version matches every local build. An explicit label must match.
     const equal =
@@ -99,6 +106,10 @@ function matches(candidate: Version, operator: string, bound: Version) {
     return operator === "==" ? equal : !equal;
   }
   if (bound.local !== undefined) return;
+  if (mode === "advisory") {
+    if (operator === "<") return compare(candidate, bound) < 0;
+    if (operator === ">") return compare(candidate, bound) > 0;
+  }
   switch (operator) {
     case "<=":
       return compare(candidate, bound) <= 0;
@@ -125,7 +136,11 @@ export function pythonVersionMatches(version: string, listed: string) {
   if (candidate && bound) return matches(candidate, "==", bound);
 }
 
-export function pythonRangeMatches(version: string, range: string) {
+export function pythonRangeMatches(
+  version: string,
+  range: string,
+  mode?: "advisory",
+) {
   const candidate = parse(version);
   if (!candidate) return;
   let result: boolean | undefined = true;
@@ -133,7 +148,9 @@ export function pythonRangeMatches(version: string, range: string) {
   for (const term of range.replace(/,\s*$/u, "").split(",")) {
     const match = /^\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*$/u.exec(term);
     const bound = match && parse(match[2]!);
-    const included = bound ? matches(candidate, match[1]!, bound) : undefined;
+    const included = bound
+      ? matches(candidate, match[1]!, bound, mode)
+      : undefined;
     if (included === false) return false;
     if (included === undefined) result = undefined;
   }
