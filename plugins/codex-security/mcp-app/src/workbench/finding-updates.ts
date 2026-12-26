@@ -10,6 +10,11 @@ import {
 import { contractJson, parseContractJson } from "../contract-json";
 import { deriveFindingIdentity, safeRelativePath } from "../contract-values";
 import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
+import {
+  changedFieldsSchema,
+  findingPreviewSchema,
+  type findingUpdateSchema,
+} from "../finding-update-schema";
 import { hasFindingLocations } from "../finding-scope";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
@@ -54,12 +59,10 @@ function supportsFeed(scan: CompletionScan, checkpoint = false) {
   return recipe._codexSecurityHostedScanId == null;
 }
 
-function preview(
-  finding: Pick<
-    Finding,
-    "title" | "summary" | "severity" | "validation" | "locations"
-  >,
-) {
+type Preview = z.infer<typeof findingPreviewSchema>;
+type Update = z.infer<typeof findingUpdateSchema>;
+
+function preview(finding: Pick<Finding, keyof Preview>): Preview {
   return {
     title: truncateUtf8(finding.title, 512),
     summary: truncateUtf8(finding.summary, 2000),
@@ -78,7 +81,7 @@ type Entry = {
   cursor: number;
   finding_id: string;
   candidate_id: string | null;
-  kind: "reviewed" | "updated" | "withdrawn" | "finalized";
+  kind: Update["kind"];
   preview_json: string;
   fields_json: string;
   changed_json: string | null;
@@ -353,15 +356,17 @@ function update(
     "cursor" | "finding_id" | "kind" | "preview_json" | "changed_json"
   >,
 ) {
-  return {
+  const event: Update = {
     cursor: row.cursor,
     findingId: row.finding_id,
     kind: row.kind,
-    ...JSON.parse(row.preview_json),
-    ...(row.changed_json
-      ? { changedFields: JSON.parse(row.changed_json) }
-      : {}),
+    ...findingPreviewSchema.parse(JSON.parse(row.preview_json)),
   };
+  if (row.changed_json)
+    event.changedFields = changedFieldsSchema.parse(
+      JSON.parse(row.changed_json),
+    );
+  return event;
 }
 
 // Pre-journal scans lack a record of validation status. A pinned digest is

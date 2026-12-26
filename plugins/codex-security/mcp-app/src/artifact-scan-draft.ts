@@ -3539,6 +3539,7 @@ export async function getCodexSecurityCompletedScan(
 
   const { contract } = await loadSealedContract(context.root, {
     expectedScanId: parsed.scanId,
+    expectedManifestDigest: context.sealManifestDigest,
     pluginRoot: context.pluginRoot,
   });
   if (contract.manifest.scan.status !== "completed") {
