@@ -1768,19 +1768,48 @@ test.each(["submodule", "untracked repository"])(
     else await rename(source, nested);
     await writeFile(join(nested, "ignored.ts"), "export {};\n");
 
-    let planned = "";
     const plan = await planComponents(repository, {
       codex: codexWithRun(async (prompt) => {
-        planned = prompt;
+        const { directories } = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(directories).toContainEqual({
+          path: "libs/payments",
+          fileCount: 2,
+        });
         return { finalResponse: JSON.stringify({ components: pair }) };
       }),
     });
-    const { directories } = JSON.parse(planned.split("\n").at(-1)!);
-    expect(directories).toContainEqual({ path: "libs/payments", fileCount: 2 });
     expect(plan.components.at(-1)).toMatchObject({ name: "Other files" });
     expect(plan.components.at(-1)!.paths).toContain("libs");
   },
 );
+
+test("rejects a linked parent before reading a nested Git index", async () => {
+  const { root, repository } = await fixture();
+  git(repository, "init", "-q");
+  const revision = commit(repository);
+  git(
+    repository,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${revision},libs/payments`,
+  );
+  const outside = join(root, "outside", "payments");
+  await mkdir(outside, { recursive: true });
+  git(outside, "init", "-q");
+  // Reading this index would fail with a Git error instead of rejecting the link.
+  await writeFile(join(outside, ".git", "index"), "broken index");
+  await symlink(
+    dirname(outside),
+    join(repository, "libs"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await expect(
+    planComponents(repository, {
+      codex: fakeCodex(() => ({ components: pair })),
+    }),
+  ).rejects.toThrow("submodule path is linked");
+});
 
 test.each(["Git", "plain directory"])(
   "preserves exact UTF-8 paths in a %s inventory",

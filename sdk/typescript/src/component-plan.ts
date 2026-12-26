@@ -10,6 +10,7 @@ import {
 } from "./scan-comparison.js";
 import { CODEX_SECURITY_THREAD_SOURCES } from "./thread-source.js";
 import {
+  directGitChild,
   nullIfMissingFile,
   enclosingGitWorktreeRoot,
   gitOutput,
@@ -76,7 +77,7 @@ export async function planComponents(
   options: ComponentPlanningOptions = {},
 ): Promise<ComponentPlan> {
   repository = await normalizeRepository(repository, options.signal);
-  const files = await inventoryFiles(repository, options.signal);
+  const files = (await inventoryFiles(repository, options.signal)).sort();
   if (files.length === 0)
     throw new Error("No files found to divide into components.");
   return withReadOnlyCodex(
@@ -310,28 +311,31 @@ async function inventoryFiles(
       { encoding: "buffer" },
     );
     const files: string[] = [];
+    const rootBytes = Buffer.from(repository).toString("latin1");
     for (const path of stdout.toString("latin1").split("\0").filter(Boolean)) {
       signal?.throwIfAborted();
-      const bytes = Buffer.from(path, "latin1");
       const metadata = await lstat(
-        Buffer.from(
-          join(Buffer.from(repository).toString("latin1"), path),
-          "latin1",
-        ),
+        Buffer.from(join(rootBytes, path), "latin1"),
       ).catch(nullIfMissingFile);
-      if (metadata?.isFile()) files.push(join(repository, utf8.decode(bytes)));
-      // Git lists a submodule or nested repository as one directory. Read its
-      // files with its own index and ignore rules, as scans do.
-      if (metadata?.isDirectory()) {
-        const nested = join(repository, utf8.decode(bytes));
-        if (await lstat(join(nested, ".git")).catch(nullIfMissingFile))
-          for (const file of await inventoryFiles(nested, signal))
-            files.push(join(nested, file));
+      if (!metadata?.isFile() && !metadata?.isDirectory()) continue;
+      const name = utf8.decode(Buffer.from(path, "latin1"));
+      if (metadata.isFile()) {
+        files.push(join(repository, name));
+        continue;
       }
+      // Git lists nested repositories as directories. Use their own ignore rules.
+      const nested = await directGitChild(repository, name);
+      if (
+        !nested ||
+        !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
+      )
+        continue;
+      for (const file of await inventoryFiles(nested, signal))
+        files.push(join(nested, file));
     }
     return files.length === 0
       ? []
-      : [...(await normalizeTarget(repository, files, signal)).paths].sort();
+      : [...(await normalizeTarget(repository, files, signal)).paths];
   }
   const files: string[] = [];
   const pending = [""];
@@ -349,5 +353,5 @@ async function inventoryFiles(
       else files.push(path);
     }
   }
-  return files.sort();
+  return files;
 }
