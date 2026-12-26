@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempDisposableSync,
@@ -525,6 +526,44 @@ describe("npm package tar listings", () => {
       );
     },
   );
+
+  test("checks compressed archive bytes after the installed package check", async () => {
+    using directory = temporaryDirectory("codex-package-smoke-");
+    const root = directory.path;
+    const scripts = join(root, "sdk", "typescript", "scripts");
+    cpSync(new URL("../scripts", import.meta.url), scripts, {
+      recursive: true,
+    });
+    const plugin = join(root, "plugins", "codex-security");
+    mkdirSync(plugin, { recursive: true });
+    copyFileSync(writeContract(root), join(plugin, "plugin-files.json"));
+    const path = join(root, "package.tgz");
+    const original = gzipSync(packageTar());
+    writeFileSync(path, original);
+    const env = { ...process.env };
+    delete env["CODEX_SECURITY_EXPECTED_GIT_HEAD"];
+    const check = () =>
+      runPackageCommand(
+        root,
+        node,
+        [join(scripts, "check-package.mjs"), path],
+        env,
+      );
+    const smoke = join(scripts, "smoke-package.mjs");
+    writeFileSync(smoke, "process.exit(0);");
+    expectCheck(await check());
+
+    // Changing only the gzip timestamp preserves the complete tar inventory.
+    const dated = Buffer.from(original);
+    dated[4] = 1;
+    writeFileSync(join(root, "dated.tgz"), dated);
+    writeFileSync(
+      smoke,
+      'import { renameSync } from "node:fs"; renameSync("dated.tgz", process.argv[2]);',
+    );
+    expectCheck(await check(), "npm tarball changed during validation");
+    expect(readFileSync(path).equals(dated)).toBe(true);
+  });
 
   test("streams an archive with read-only directories without running the adjacent tar", async () => {
     using directory = temporaryDirectory("codex-package-tar-test-");

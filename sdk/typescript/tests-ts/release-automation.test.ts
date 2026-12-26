@@ -1149,6 +1149,7 @@ describe("GitHub release workflow safeguards", () => {
   test("uses the supported minimum Node runtime for verification and the release runtime for cutting", () => {
     for (const [job, expected] of [
       [protectedReleaseWorkflow.jobs["verify"], "22.22.2"],
+      [protectedReleaseWorkflow.jobs["smoke"], "22.22.2"],
       [releaseCutWorkflow.jobs["cut"], "24.15.0"],
     ] as const) {
       const setup = job!.steps!.find((step) =>
@@ -1553,7 +1554,7 @@ ${script}`,
     );
     expect(archive.if).toBe("needs.eligibility.outputs.mode == 'recover'");
     expect(recover).toMatchObject({
-      needs: ["verify", "test"],
+      needs: ["verify", "smoke", "test"],
       name: recoveryPublisher,
       environment: "npm",
     });
@@ -1573,6 +1574,8 @@ ${script}`,
     const outputs = { "artifact-id": "", "daybreak-artifact-id": "" };
     const run = releaseRunner(root, { needs: { verify: { outputs } } });
     for (const [job, label, key] of [
+      ["smoke", "package", "artifact-id"],
+      ["smoke", "Daybreak package", "daybreak-artifact-id"],
       ["macos-review-items", "package", "artifact-id"],
       ["publish", "package", "artifact-id"],
       ["recover", "package", "artifact-id"],
@@ -1600,8 +1603,8 @@ ${script}`,
   test("only prepares the Daybreak artifact for opted-in new releases", () => {
     const verify = protectedReleaseWorkflow.jobs["verify"]!;
     const steps = verify.steps!;
-    const pack = namedStep(
-      steps,
+    const pairedSmoke = namedStep(
+      protectedReleaseWorkflow.jobs["smoke"]!.steps!,
       "Verify Daybreak and side-by-side installation",
     );
     const upload = namedStep(steps, "Upload verified Daybreak package");
@@ -1615,12 +1618,16 @@ ${script}`,
         vars: { PUBLISH_DAYBREAK: flag },
         needs: { eligibility: { outputs: { mode } } },
       };
-      expect(expression(pack.if!, context)).toBe(enabled);
       expect(expression(upload.if!, context)).toBe(enabled);
+      expect(
+        expression(pairedSmoke.if!, {
+          needs: { verify: { outputs: { paired: String(enabled) } } },
+        }),
+      ).toBe(enabled);
     }
     const inspect = namedStep(steps, "Inspect package");
-    expect(inspect.env?.["PACK_DAYBREAK"]).toBe(pack.if);
-    expect(pack.run).toContain("smoke-daybreak.mjs --audit");
+    expect(inspect.env?.["PACK_DAYBREAK"]).toBe(upload.if);
+    expect(pairedSmoke.run).toContain("smoke-daybreak.mjs --audit");
     expect(upload.with).toMatchObject({
       path: "dist/daybreak/*.tgz",
       "if-no-files-found": "error",
@@ -1632,6 +1639,112 @@ ${script}`,
       `\${{ steps.${upload.id}.outputs.artifact-id }}`,
     );
   });
+
+  test("uses the inspected archives throughout the release workflow", () => {
+    const { verify, smoke, publish } = protectedReleaseWorkflow.jobs;
+    const build = verify!.steps!;
+    const inspect = namedStep(build, "Inspect package");
+    const checksums = namedStep(build, "Record inspected archive checksums");
+    expect(build.indexOf(inspect)).toBeLessThan(build.indexOf(checksums));
+    for (const label of ["package", "Daybreak package"]) {
+      expect(
+        build.indexOf(namedStep(build, "Upload verified " + label)),
+      ).toBeGreaterThan(build.indexOf(checksums));
+    }
+    expect(smoke!.needs).toBe("verify");
+    expect(smoke!.permissions).toEqual({ contents: "read" });
+    expect(smoke!.outputs).toBeUndefined();
+    expect(smoke!["continue-on-error"]).toBeFalsy();
+    expect(
+      smoke!.steps!.some((step) =>
+        step.uses?.startsWith("actions/upload-artifact@"),
+      ),
+    ).toBe(false);
+    for (const name of [
+      "Check installed SDK",
+      "Smoke test package",
+      "Check Action against the release candidate",
+      "Verify Daybreak and side-by-side installation",
+    ]) {
+      expect(namedStep(smoke!.steps!, name)["continue-on-error"]).toBeFalsy();
+      expect(build.some((step) => step.name === name)).toBe(false);
+    }
+    const steps = publish!.steps!;
+    const compare = namedStep(steps, "Check inspected archive checksums");
+    const reinspect = namedStep(
+      steps,
+      "Reinspect release archives without executing them",
+    );
+    expect(steps.indexOf(compare)).toBeLessThan(steps.indexOf(reinspect));
+    expect(steps.indexOf(reinspect)).toBeLessThan(
+      steps.findIndex((step) => step.run?.startsWith("npm publish ")),
+    );
+    for (const guard of [inspect, checksums, compare, reinspect]) {
+      expect(guard.if).toBeUndefined();
+      expect(guard["continue-on-error"]).toBeFalsy();
+    }
+    // Both inspection steps use the plugin contract.
+    for (const step of [inspect, reinspect]) {
+      const commands = step
+        .run!.split("\n")
+        .filter((line) => line.includes("check-package.mjs"));
+      expect(commands).toHaveLength(2);
+      expect(commands.every((line) => line.endsWith('"$contract"'))).toBe(true);
+    }
+  });
+
+  test.each([false, true])(
+    "checks release archive checksums (paired=%s)",
+    (paired) => {
+      const root = directories.create("release copies ");
+      const paths = ["dist/sdk.tgz"];
+      if (paired) paths.push("dist/daybreak/paired.tgz");
+      for (const path of paths) writeSource(root, path, "original");
+      const run = releaseRunner(root, {
+        vars: { PUBLISH_DAYBREAK: String(paired) },
+        needs: { eligibility: { outputs: { mode: "publish" } } },
+      });
+      const sha256 =
+        'if ! command -v sha256sum >/dev/null; then sha256sum() { shasum -a 256 "$@"; }; fi';
+      const recorded = run(
+        protectedReleaseWorkflow,
+        "verify",
+        "checksums",
+        {},
+        sha256,
+      );
+      expect(recorded.status, recorded.stderr).toBe(0);
+      const verify = protectedReleaseWorkflow.jobs["verify"]!;
+      const outputs = bindValues(
+        {
+          checksum: verify.outputs!["checksum"],
+          "daybreak-checksum": verify.outputs!["daybreak-checksum"],
+        },
+        { steps: { checksums: { outputs: recorded.outputs } } },
+      );
+      const publish = releaseRunner(root, {
+        needs: { verify: { outputs: { ...outputs, paired: String(paired) } } },
+      });
+      const check = (overrides = {}) =>
+        publish(
+          protectedReleaseWorkflow,
+          "publish",
+          "Check inspected archive checksums",
+          overrides,
+          sha256,
+        );
+      expect(check().status).toBe(0);
+      expect(check({ CHECKSUM: "" }).status).not.toBe(0);
+      if (paired) expect(check({ DAYBREAK_CHECKSUM: "" }).status).not.toBe(0);
+      for (const path of paths) {
+        writeSource(root, path, "replaced");
+        expect(check().status).not.toBe(0);
+        writeSource(root, path, "original");
+      }
+      writeSource(root, "dist/extra.tgz", "original");
+      expect(check().status).not.toBe(0);
+    },
+  );
 
   test("revalidates the protected tag before each npm publish and verifies Daybreak first when paired", () => {
     const steps = protectedReleaseWorkflow.jobs["publish"]!.steps!;
@@ -1741,6 +1854,7 @@ npm() {
     expect(jobs["test"]?.env).toEqual(jobs["verify"]?.env);
     expect(jobs["publish"]?.needs).toEqual([
       "verify",
+      "smoke",
       "test",
       "macos-review-items",
     ]);
