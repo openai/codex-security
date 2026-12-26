@@ -9,7 +9,7 @@ import {
 import {
   daybreakAccountType,
   daybreakFeatures,
-  modelCyberAccessPrograms,
+  modelCyberAccess,
   type AppServerRequest,
 } from "./cli-daybreak.js";
 import {
@@ -176,11 +176,31 @@ async function catalogProgram(
   request: AppServerRequest,
   warn: ScanCyberAccessOptions["onWarning"],
   workflow: ScanCyberAccessOptions["workflow"] = "scan",
+  retryMissing = false,
 ): Promise<CyberAccessProgram> {
-  const lookup = modelCyberAccessPrograms(model, request);
-  const programs = await (workflow === "skill"
+  const lookup = modelCyberAccess(model, request);
+  let access = await (workflow === "skill"
     ? lookup.catch(() => undefined)
     : lookup);
+  // A failed refresh can return bundled models without program metadata.
+  // Reuse this authenticated connection so an uncached catalog can recover
+  // before the scan pins Standard for all workers.
+  if (
+    workflow === "scan" &&
+    retryMissing &&
+    !access?.programs?.length &&
+    !access?.modelReadRequired
+  )
+    access = await modelCyberAccess(model, request);
+  if (access?.modelReadRequired) {
+    notify(() =>
+      warn?.(
+        "The API key lacks api.model.read. Requesting Standard. To let Codex discover available Daybreak programs, enable Models read permission for this key.",
+      ),
+    );
+    return "standard";
+  }
+  const programs = access?.programs;
   if (programs?.includes("daybreakBlue")) return "daybreak_blue";
   if (programs?.includes("standard")) return "standard";
   if (programs?.includes("daybreakRed"))
@@ -273,7 +293,16 @@ async function readWorkspaceCatalog(
   if (typeof settings["model"] === "string") model = settings["model"];
   if (!apiKey && !masked)
     return {
-      program: await catalogProgram(model, request, onWarning, workflow),
+      program: await catalogProgram(
+        model,
+        request,
+        onWarning,
+        workflow,
+        !settings["model_catalog_json"] &&
+          !policy["modelCatalogJson"] &&
+          (accountType !== "apiKey" ||
+            enabled("api_key_model_discovery") !== false),
+      ),
     };
 
   const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
@@ -451,6 +480,9 @@ export async function resolveScanCyberAccessProgram(
         request,
         options.onWarning,
         options.workflow,
+        "catalogFile" in workspace
+          ? !workspace.catalogFile
+          : !workspace.projectConfig["model_catalog_json"],
       );
     if ("catalogFile" in workspace) {
       if (workspace.catalogFile)

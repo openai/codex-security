@@ -65,13 +65,17 @@ async function findModel(
   return undefined;
 }
 
-export async function modelCyberAccessPrograms(
+export async function modelCyberAccess(
   model: string,
   request: AppServerRequest,
 ) {
   const entry = await findModel(request, model, true);
-  const programs = asRecord(entry?.["availableAccessPrograms"])?.["cyber"];
-  return Array.isArray(programs) ? programs : undefined;
+  const access = asRecord(entry?.["availableAccessPrograms"]);
+  const programs = access?.["cyber"];
+  return {
+    programs: Array.isArray(programs) ? programs : undefined,
+    modelReadRequired: access?.["daybreakAvailability"] === "modelReadRequired",
+  };
 }
 
 export async function daybreakAccountType(request: AppServerRequest) {
@@ -124,7 +128,8 @@ export async function appServerCyberAccessProgram(
   const programs =
     patchModel?.["model"] === model
       ? asRecord(patchModel?.["availableAccessPrograms"])?.["cyber"]
-      : await modelCyberAccessPrograms(model, request).catch(() => undefined);
+      : (await modelCyberAccess(model, request).catch(() => undefined))
+          ?.programs;
   if (!Array.isArray(programs) || !programs.length) return undefined;
   if (enabled) {
     const program = daybreakProgram(programs);
