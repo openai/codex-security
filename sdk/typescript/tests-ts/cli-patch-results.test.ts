@@ -1063,9 +1063,9 @@ describe("patch outcomes", () => {
     expect(await readFile(f.path("asset.bin"))).toEqual(data);
   });
 
-  test.each([false, true])(
-    "publication preserves unchanged LFS extensions and stops before committing new LFS content (pointer=%p)",
-    async (literal) => {
+  test.each(["hydrated", "pointer", "raw"])(
+    "publication preserves unchanged LFS extensions and stops before committing new LFS content (%s)",
+    async (kind) => {
       await using f = await repositoryFixture();
       const content = "original";
       const pointer = [
@@ -1075,6 +1075,8 @@ describe("patch outcomes", () => {
         `size ${content.length}\n`,
       ].join("\n");
       await f.write("extended.bin", pointer);
+      const readable = pointer.replace("size ", "\nsize +") + "\n";
+      await f.write("readable.bin", readable);
       trackLfsPointers(f.directory);
       await f.write("extended.bin", content);
       f.git(
@@ -1085,11 +1087,35 @@ describe("patch outcomes", () => {
       );
       const head = f.git("rev-parse", "HEAD");
       const index = await readFile(f.path(".git/index"));
-      const changed = literal ? pointer : "changed";
-      const outcome = await f.patch(["issue", "--create-pr"], {
-        onCodex: async () => {
+      const changed = kind === "pointer" ? readable : "changed";
+      const saved = kind === "raw";
+      if (saved)
+        await f.write(
+          ".gitattributes",
+          "*.bin filter=lfs -text\nasset.bin -filter\n",
+        );
+      const args = saved ? ["--scan", "scan-1"] : ["issue"];
+      const outcome = await f.patch([...args, "--create-pr"], {
+        ...(saved ? patchBatch(f.directory, 1) : {}),
+        onCodex: async (_args, output) => {
+          if (output?.command === "verify-fix") {
+            output.stdout.write(
+              JSON.stringify({
+                results: [
+                  {
+                    id: "occ_1",
+                    status: "fixed",
+                    evidence: "Checked selected tree.",
+                  },
+                ],
+              }),
+            );
+            return 0;
+          }
           // A local override need not match the attributes in the published tree.
-          if (literal) {
+          if (saved) {
+            completePatch(output, { files: ["asset.bin"] });
+          } else if (kind === "pointer") {
             await mkdir(f.path(".git/info"), { recursive: true });
             await f.write(".git/info/attributes", "asset.bin -filter\n");
           }

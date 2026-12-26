@@ -11955,7 +11955,11 @@ async function prepareSavedPatchPublication(
       );
       if (
         pointers.size ||
-        (await git(lfsDiff(parent, tree, "--diff-filter=AMT")))
+        (await git([
+          "-c",
+          `attr.tree=${tree}`,
+          ...lfsDiff(parent, tree, "--diff-filter=AMT"),
+        ]))
       )
         throw new CodexSecurityError(
           "The patch changes Git LFS files. Local edits were kept. Review, stage and publish them manually with Git LFS.",

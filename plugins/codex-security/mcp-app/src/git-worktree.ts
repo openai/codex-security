@@ -42,7 +42,7 @@ function configQuery(pattern: string) {
 }
 
 const lfsPointer =
-  /^version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)\r?\n((?:ext-[ -~]+\r?\n)*)oid sha256:([0-9a-f]{64})\r?\nsize [0-9]+(?:\r?\n)?$/;
+  /^[ \t\r\n]*version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)(?:\r?\n)+((?:ext-[ -~]+(?:\r?\n)+)*)oid sha256:([0-9a-f]{64})(?:\r?\n)+size \+?[0-9]+[ \t\r\n]*$/;
 
 export const lfsSnapshot = {
   pointer: lfsPointer,
