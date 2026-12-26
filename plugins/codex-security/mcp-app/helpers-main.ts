@@ -1,5 +1,6 @@
 import {
   commands,
+  isCommand,
   payloadKey,
   workbenchHelpers,
 } from "./src/workbench/cli-options";
@@ -135,6 +136,7 @@ function workbenchHelp(command: string) {
   if (Object.hasOwn(directHelp, command)) return directHelp[command];
   if (command === "database-info")
     return "Usage: database-info (reads a JSON absolute state-directory string from stdin)";
+  if (!isCommand(command)) throw new Error(`Unknown command: ${command}`);
   const spec = commands[command];
   const required = spec.required.map(payloadKey);
   if (command === "save-artifact" || command === "save-scan-artifact")

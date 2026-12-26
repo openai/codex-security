@@ -629,6 +629,8 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
+const semverEcosystems = new Set(["npm", "Go", "crates.io", "Hex", "SwiftURL"]);
+
 // Ecosystem release order. Some ecosystems have separate equality rules for lists.
 const releaseOrder = new Map([
   ["NuGet", compareNugetVersions],
@@ -653,8 +655,7 @@ function inRange(
   ecosystem: string,
 ): boolean | undefined {
   if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
-  const semver =
-    range.type === "SEMVER" || ["npm", "Go", "crates.io"].includes(ecosystem);
+  const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
   function compare(left: string, right: string) {
     if (semver) return compareVersions("semver", left, right);
     if (ecosystem === "Maven") return compareMavenVersions(left, right);

@@ -2044,9 +2044,14 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   const projection = path.join(scanDir, "validation.json");
   const writePrivate = (file: string, value: object) =>
     writeFile(file, JSON.stringify(value), { mode: 0o600 });
-  const save = (record: object) =>
+  assert.equal(typeof results.sealManifestDigest, "string");
+  const save = (
+    record: object,
+    sealManifestDigest = results.sealManifestDigest,
+  ) =>
     writePrivate(configFile + ".result", {
       schemaVersion: continuumAssessmentVersion,
+      sealManifestDigest,
       configuration,
       repositoryPath: results.targetPath,
       result: { provider: "continuum" },
@@ -2085,6 +2090,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     claimMatch: "unknown",
     freshness: { stale: false },
   };
+  await save(assessment, "another-seal");
+  assert.equal(
+    (await context(generationClaim)).scan.findings[0].validationAssessments,
+    undefined,
+  );
   await save(assessment);
 
   const unauthorized =
@@ -2206,6 +2216,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     statusMessage: "Synthetic validation failed during setup.",
     freshness: { stale: true, reasons: ["Synthetic stale evidence"] },
   };
+  await save(revised, "another-seal");
+  assert.equal(
+    (await context(verify)).scan.findings[0].validationAssessments,
+    undefined,
+  );
   await save(revised);
 
   const refreshed = (await context(verify)).scan.findings[0];

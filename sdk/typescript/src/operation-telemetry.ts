@@ -258,8 +258,8 @@ export class OperationTelemetry {
     const pluginVersion = metadata["codex_security_plugin_version"];
     const providerFamily = metadata["codex_security_provider"];
     this.#runtime = {
-      ...(pluginVersion !== undefined && { pluginVersion }),
-      ...(providerFamily !== undefined && { providerFamily }),
+      ...(typeof pluginVersion === "string" && { pluginVersion }),
+      ...(typeof providerFamily === "string" && { providerFamily }),
     };
   }
 
