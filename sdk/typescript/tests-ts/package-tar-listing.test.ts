@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempDisposableSync,
@@ -27,17 +28,21 @@ import { verifiedTarListing } from "../scripts/package-tar-entries.mjs";
 import { resolveNpm } from "../scripts/package-smoke-npm.mjs";
 import { packageDistFiles } from "../scripts/package-dist-files.mjs";
 import { MAX_EXPANDED_ASSET_BYTES } from "../scripts/package-public-content.mjs";
-import { nodeCommand, runCommand } from "./support/shell.js";
+import { nodeCommand, runCommand, writeSource } from "./support/shell.js";
+import { releaseRunner } from "./support/release-runner.js";
+import { interpolate, workflow } from "./support/workflow.js";
 
 function temporaryDirectory(prefix: string) {
   return mkdtempDisposableSync(join(tmpdir(), prefix));
 }
 
 function packageTar({
+  gitHead,
   compatibleLayout = false,
   additionalRecords = [],
   overrides = {},
 }: {
+  gitHead?: string;
   compatibleLayout?: boolean;
   additionalRecords?: Buffer[];
   overrides?: Record<string, Buffer>;
@@ -70,6 +75,7 @@ function packageTar({
       path === "package/package.json"
         ? Buffer.from(
             JSON.stringify({
+              gitHead,
               license: "Apache-2.0",
               name: "@openai/codex-security",
             }),
@@ -229,6 +235,72 @@ function expectCheck(
     expect(result.stderr).toContain(error);
   }
 }
+
+test("a successful installed smoke cannot replace the npm release tarball", () => {
+  using directory = temporaryDirectory("release-tarball-");
+  const release = workflow("node-release");
+  const sha = "a".repeat(40);
+  const outputs: Record<string, string> = { paired: "false" };
+  const context = { github: { sha }, vars: {}, needs: { verify: { outputs } } };
+  const root = directory.path;
+  const archive = "dist/candidate.tgz";
+  const original = gzipSync(packageTar({ gitHead: sha }));
+  const name = "package/dist/index.js";
+  const overrides = {
+    [name]: tarRecord(Buffer.from("export default 42;"), { name }),
+  };
+  const replacement = gzipSync(packageTar({ gitHead: sha, overrides }));
+
+  const source = join(root, "verify");
+  cpSync(
+    fileURLToPath(new URL("../scripts", import.meta.url)),
+    join(source, "sdk/typescript/scripts"),
+    { recursive: true },
+  );
+  writeSource(
+    source,
+    "plugins/codex-security/plugin-files.json",
+    readFileSync(writeContract(root)),
+  );
+  writeSource(source, archive, original);
+  writeSource(source, "replacement.tgz", replacement);
+  // Run the real checker with a smoke child that swaps its input and exits zero.
+  writeSource(
+    source,
+    "sdk/typescript/scripts/smoke-package.mjs",
+    'import { copyFileSync } from "node:fs"; copyFileSync("replacement.tgz", process.argv[2]);',
+  );
+  function run(job: string, step: string, status = 0) {
+    const result = releaseRunner(join(root, job), context)(
+      release,
+      job,
+      step,
+      {},
+      'if ! command -v sha256sum >/dev/null; then sha256sum() { shasum -a 256 "$@"; }; fi',
+    );
+    expect(result.status, result.stderr).toBe(status);
+    return result;
+  }
+  run("verify", "Inspect package");
+  const checksums = run("verify", "Record tarball checksums");
+  outputs["checksum"] = interpolate(
+    release.jobs["verify"]!.outputs!["checksum"]!,
+    { steps: { checksums } },
+  );
+  expect(readFileSync(join(source, archive))).toEqual(original);
+
+  cpSync(source, join(root, "smoke"), { recursive: true });
+  run("smoke", "Check installed package");
+  expect(readFileSync(join(root, "smoke", archive))).toEqual(replacement);
+
+  cpSync(source, join(root, "publish"), { recursive: true });
+  const candidate = join(root, "publish", archive);
+  run("publish", "Recheck release tarballs");
+  expect(readFileSync(candidate)).toEqual(original);
+  copyFileSync(join(root, "smoke", archive), candidate);
+  run("publish", "Recheck release tarballs", 1);
+});
+
 describe("npm package tar listings", () => {
   const prefix = join(realpathSync(tmpdir()), "p");
   const shortestManifest = join(`${prefix}XXXXXX`, "p", "package.json");

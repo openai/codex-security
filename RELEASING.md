@@ -303,13 +303,16 @@ for that exact commit:
 1. `node-release-cut` verifies that the version increased, checks the reviewed
    summary, and creates the exact `npm-vX.Y.Z` tag.
 2. For a new npm version, `node-release` packs the SDK and plugin from the tagged source.
+   It inspects each tarball, records its SHA-256 checksum, and uploads it.
+   The Linux smoke tests run on downloaded copies in a separate read-only job.
    An arm64 macOS runner extracts the packed npm archive and prepares a
    diff inventory with a released desktop Node that enforces library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
    After every shard and package check passes, approve the **npm** deployment
    for **Publish npm and container images**. This authorizes the npm archive
-   and the matching container images built from the tagged release. The job
-   publishes the verified archive to npm with signed provenance.
+   and the matching container images built from the tagged release. The publisher
+   downloads the original artifacts by ID, verifies their checksums, and repeats
+   inspection without running package code before publishing with signed provenance.
 3. `node-github-release` verifies the public package, provenance, tag, and
    archive before publishing the GitHub release. It prepends the reviewed
    summary to GitHub's categorized notes.

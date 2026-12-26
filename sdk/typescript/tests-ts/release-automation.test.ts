@@ -1553,7 +1553,7 @@ ${script}`,
     );
     expect(archive.if).toBe("needs.eligibility.outputs.mode == 'recover'");
     expect(recover).toMatchObject({
-      needs: ["verify", "test"],
+      needs: ["verify", "test", "smoke"],
       name: recoveryPublisher,
       environment: "npm",
     });
@@ -1574,6 +1574,8 @@ ${script}`,
     const run = releaseRunner(root, { needs: { verify: { outputs } } });
     for (const [job, label, key] of [
       ["macos-review-items", "package", "artifact-id"],
+      ["smoke", "package", "artifact-id"],
+      ["smoke", "Daybreak package", "daybreak-artifact-id"],
       ["publish", "package", "artifact-id"],
       ["recover", "package", "artifact-id"],
       ["publish", "Daybreak package", "daybreak-artifact-id"],
@@ -1597,13 +1599,41 @@ ${script}`,
     }
   });
 
+  test("runs installed release checks only on downloaded copies", () => {
+    const { verify, smoke, publish } = protectedReleaseWorkflow.jobs;
+    expect(smoke!.needs).toBe("verify");
+    expect(smoke!.permissions).toEqual({ contents: "read" });
+    expect(smoke!.environment).toBeUndefined();
+    expect(smoke!.outputs).toBeUndefined();
+    const checks = [
+      "Check installed package",
+      "Smoke test package",
+      "Check Action against the release candidate",
+      "Verify Daybreak and side-by-side installation",
+    ];
+    const steps = smoke!.steps!;
+    const download = namedStep(steps, "Download verified Daybreak package");
+    for (const name of checks) {
+      const check = namedStep(steps, name);
+      expect(steps.indexOf(check)).toBeGreaterThan(steps.indexOf(download));
+      expect(check["continue-on-error"]).toBeFalsy();
+      expect(check.if).toBe(name === checks[3] ? download.if : undefined);
+    }
+    expect(namedStep(steps, checks[3]!).run).toContain(
+      "smoke-daybreak.mjs --audit",
+    );
+    expect(
+      steps.some((s) => s.uses?.startsWith("actions/upload-artifact@")),
+    ).toBe(false);
+    for (const job of [verify!, publish!]) {
+      expect(job.steps!.some((s) => checks.includes(s.name!))).toBe(false);
+    }
+  });
+
   test("only prepares the Daybreak artifact for opted-in new releases", () => {
     const verify = protectedReleaseWorkflow.jobs["verify"]!;
     const steps = verify.steps!;
-    const pack = namedStep(
-      steps,
-      "Verify Daybreak and side-by-side installation",
-    );
+    const pack = namedStep(steps, "Inspect Daybreak package");
     const upload = namedStep(steps, "Upload verified Daybreak package");
     for (const [flag, mode, enabled] of [
       ["", "publish", false],
@@ -1620,7 +1650,9 @@ ${script}`,
     }
     const inspect = namedStep(steps, "Inspect package");
     expect(inspect.env?.["PACK_DAYBREAK"]).toBe(pack.if);
-    expect(pack.run).toContain("smoke-daybreak.mjs --audit");
+    expect(pack.run).toContain(
+      "dist/daybreak/*.tgz plugins/codex-security/plugin-files.json",
+    );
     expect(upload.with).toMatchObject({
       path: "dist/daybreak/*.tgz",
       "if-no-files-found": "error",
@@ -1661,6 +1693,11 @@ ${script}`,
     expect(publish.run).toContain(
       'npm publish "./dist/daybreak/openai-daybreak-$RELEASE_VERSION.tgz" --provenance --access public --tag latest',
     );
+    const recheck = namedStep(steps, "Recheck release tarballs");
+    expect(recheck.if).toBeUndefined();
+    expect(recheck["continue-on-error"]).toBeFalsy();
+    expect(steps.indexOf(recheck)).toBeGreaterThan(steps.indexOf(download));
+    expect(steps.indexOf(recheck)).toBeLessThan(steps.indexOf(publish));
     const sequence = [download, history, publish, verify, legacy];
     expect(steps.filter((step) => sequence.includes(step))).toEqual(sequence);
     for (const [flag, mode, enabled] of [
@@ -1742,6 +1779,7 @@ npm() {
     expect(jobs["publish"]?.needs).toEqual([
       "verify",
       "test",
+      "smoke",
       "macos-review-items",
     ]);
     expect(jobs["publish"]?.name).toBe(combinedPublisher);
