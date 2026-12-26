@@ -6,7 +6,7 @@ import {
 import { findingEntry } from "./value.js";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
-import { workflowDigest } from "./finding-workflow.js";
+import { canonicalDigest as workflowDigest } from "./record.js";
 import { readKnowledgeBaseSnapshot } from "./knowledge-base.js";
 import type { DocumentRoots } from "./prompt-files.js";
 import type { Finding } from "./models.js";
