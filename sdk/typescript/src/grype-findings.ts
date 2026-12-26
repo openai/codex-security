@@ -43,7 +43,12 @@ const registries = new Map([
   ["r-package", "cran"],
   ["rust-crate", "cargo"],
 ]);
-const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/iu;
+const windowsPath = /^(?:[a-z]:[\\/]|\\\\|\/\/[^/]+\/[^/])/iu;
+
+// Backslashes left after Windows normalization are literal POSIX characters.
+function relative(path: string) {
+  return path.includes("\\") ? null : repositoryFilePath(path);
+}
 
 // Archive ownership and occurrence identity use the same drive or UNC root.
 function rootKey(path: string, windows: boolean) {
@@ -62,12 +67,10 @@ function parseSource(source: unknown) {
   const directory = type === "directory";
   const local = directory || type === "file";
   let root = local ? (text(target) ?? "") : "";
-  const windows = windowsPath.test(root) || /^\/\/[^/]+\/[^/]/u.test(root);
+  const windows = windowsPath.test(root);
+  const absoluteRoot = windows || root.startsWith("/");
   if (windows) root = root.replaceAll("\\", "/");
-  const checkout =
-    directory && (windows || root.startsWith("/"))
-      ? root.replace(/\/?$/u, "/")
-      : "";
+  const checkout = directory && absoluteRoot ? root.replace(/\/?$/u, "/") : "";
   const id = type === "image" && asRecord(target)?.["imageID"];
   const imageID =
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
@@ -95,8 +98,6 @@ function parseSource(source: unknown) {
     const member = suffixOf(full);
     const tail = suffixOf(access, member, full);
     const file = access.slice(0, access.length - tail.length);
-    const relative = (p: string) =>
-      p.includes("\\") ? null : repositoryFilePath(p);
     // A colon at the root can introduce a URI or SCP address instead of a Java member.
     const candidate = file.replace(/^\//u, "");
     const ambiguous =
@@ -114,7 +115,7 @@ function parseSource(source: unknown) {
     return { path: checkoutPath, outer, raw, file, windowsNames, entry };
   }
   function locations(values: unknown[], virtual: string, java: boolean) {
-    const windowsVirtual = directory && !checkout && windowsPath.test(virtual);
+    const windowsVirtual = local && !absoluteRoot && windowsPath.test(virtual);
     const rows = values
       .map((value) => location(value, java, windowsVirtual))
       .filter((v) => v !== undefined);
@@ -145,19 +146,21 @@ function parseSource(source: unknown) {
         boundary = end;
       }
     }
-    // A relative scan root cannot strip Syft's absolute checkout prefix.
-    // Match a complete checkout path, never a name inside another archive.
-    const absolute = windowsVirtual || virtual.startsWith("/");
-    if (!boundary && directory && !checkout && absolute) {
+    // With no checkout prefix, match a complete relative outer path before
+    // the first member. An absolute file target must also match exactly.
+    const absolute = windowsPath.test(virtual) || virtual.startsWith("/");
+    if (!boundary && local && !checkout && absolute) {
       const first = path.search(/!\/|:(?!\/)/u);
       if (first < 0) return unique.values();
       for (const [key, row] of unique) {
-        if (!row.path) continue;
-        const parent = "/" + name(row.path);
+        const outer = directory ? row.path : relative(row.outer);
+        if (!outer) continue;
+        const parent = "/" + name(outer);
         const start = path.lastIndexOf(parent, first);
         if (start < 0) continue;
         const end = start + parent.length;
         if (path[end] !== ":" && !path.startsWith("!/", end)) continue;
+        if (absoluteRoot && path.slice(0, end) !== name(root)) continue;
         if (owner) return unique.values(); // More than one possible checkout.
         owner = key;
         boundary = end;

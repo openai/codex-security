@@ -262,10 +262,10 @@ test("a shared virtual member extends only its own archive", () => {
 
 test("absolute Java metadata keeps nested JARs distinct in a relative checkout", () => {
   const path = "dist/app.war";
-  const ids = (prefix: string) =>
+  const ids = (prefix: string, location = path) =>
     ["a", "b"].map(
       (member) =>
-        jar({ path }, prefix + path + "!/lib/" + member + ".jar")
+        jar({ path: location }, prefix + path + "!/lib/" + member + ".jar")
           .source_finding_id,
     );
   const expected = ids("");
@@ -275,8 +275,42 @@ test("absolute Java metadata keeps nested JARs distinct in a relative checkout",
     jar({ path: "dist\\app.war" }, "C:\\checkout\\dist\\app.war:lib/a.jar")
       .source_finding_id,
   ).toBe(expected[0]!);
+  for (const prefix of [
+    "//host/share/checkout/",
+    "\\\\host\\share\\checkout\\",
+  ])
+    expect(ids(prefix, "dist\\app.war")).toEqual(expected);
   for (const prefix of ["/checkout/other", "/other.war!/", "other/"])
     expect(ids(prefix)[0]).toBe(jar({ path }).source_finding_id);
+});
+
+test("absolute Java metadata identifies the complete relative file without inventing checkout paths", () => {
+  const path = "dist/app.war";
+  const ids = (prefix: string, paths = [path], target = path) => {
+    const { findings } = normalizeGrypeFindings({
+      source: { type: "file", target },
+      matches: ["a.jar", "b.jar"].map((member) =>
+        match({
+          type: "java-archive",
+          name: "parser",
+          locations: paths.map((path) => ({ path })),
+          metadata: { virtualPath: prefix + path + "!/lib/" + member },
+        }),
+      ),
+    });
+    for (const row of findings) expect(row.evidence.locations).toEqual([]);
+    return findings.map((row) => row.source_finding_id);
+  };
+  const expected = ids("");
+  expect(expected).toHaveLength(2);
+  expect(ids("/checkout/")).toEqual(expected);
+  expect(ids("//host/share/checkout/", ["dist\\app.war"])).toEqual(expected);
+  expect(ids("c:/checkout/", [path], "C:/checkout/" + path)).toEqual(expected);
+  expect(ids("/checkout/", ["app.war", path])).toHaveLength(1);
+  expect(ids("/other.war!/")).toHaveLength(1);
+  expect(ids("/checkout/other")).toHaveLength(1);
+  expect(ids("D:/checkout/", [path], "C:/checkout/" + path)).toHaveLength(1);
+  expect(ids("//other/share/", [path], "//host/share/" + path)).toHaveLength(1);
 });
 
 const windowsArchives = [
