@@ -705,9 +705,10 @@ test("session JSON input ignores only leading UTF-8 BOMs", async () => {
     const input = Readable.from([bytes.subarray(0, 1), bytes.subarray(1)]);
     expect(await run(["update-plan"], input)).toEqual({ plan });
   }
-  await expect(
-    run(["update-plan"], Readable.from([json + "\uFEFF"])),
-  ).rejects.toThrow();
+  for (const invalid of [" \uFEFF" + json, json + "\uFEFF"])
+    await expect(
+      run(["update-plan"], Readable.from([invalid])),
+    ).rejects.toThrow();
 });
 
 test("deprecated exploitability run shares state with validate session and warns on stderr", async () => {
