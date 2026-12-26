@@ -1,4 +1,5 @@
 import { expect, mock, test } from "bun:test";
+import { zipSync } from "fflate";
 import {
   mkdir,
   readFile,
@@ -11,6 +12,7 @@ import { dirname, join, posix } from "node:path";
 import {
   matchDependencies,
   type InstalledPackage,
+  type LeadRequest,
 } from "../src/dependency-leads.js";
 import {
   ownsSource,
@@ -59,8 +61,9 @@ test("matches active OSV advisories at every severity for affected releases only
   const { matches, alerts, advisories } = await matchDependencies(
     [pin, { ...pin, version: "v2.0.0" }],
     new AbortController().signal,
-    async () =>
-      osvArchive(
+    async (_, { headers }) => {
+      expect(new Headers(headers).has("range")).toBe(false);
+      return osvArchive(
         advisory,
         { ...advisory, id: "withdrawn", withdrawn: "2024-01-01" },
         ...["MODERATE", "LOW", "UNRATED"].map((severity) => ({
@@ -68,7 +71,8 @@ test("matches active OSV advisories at every severity for affected releases only
           database_specific: severity === "UNRATED" ? {} : { severity },
           affected: [{ package: pin, versions: [pin.version] }],
         })),
-      ),
+      );
+    },
   );
 
   expect(matches).toEqual([pin]);
@@ -122,8 +126,10 @@ test("matches declared PyPI releases in advisories with both Git and release ran
   const mixed = { package: pkg, versions: ["3"], ranges: [git, release] };
   for (const [entry, matches, inconclusive] of [
     [mixed, [pins[0], pins[2]], 1],
+    [{ ...mixed, versions: ["3", "0.1-git"] }, [pins[0], pins[2]], 1],
     [{ ...mixed, versions: [] }, [pins[0]], 3],
     [{ ...mixed, versions: ["unparseable"] }, [pins[0]], 3],
+    [{ ...mixed, versions: ["trunk"], ranges: [release] }, [pins[0]], 3],
     [{ ...mixed, ranges: [git] }, [pins[2]], 3],
   ] as const) {
     const result = await matchDependencies(
@@ -178,6 +184,42 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
   }
 });
 
+test("matches a crate whose advisory uses another spelling of its name", async () => {
+  const pin: InstalledPackage = {
+    ecosystem: "crates.io",
+    name: "Sample-codec",
+    version: "0.12.0",
+    locations: [],
+    lockfiles: ["Cargo.lock"],
+  };
+  const alias = {
+    ...pin,
+    name: "sample_codec",
+    locations: ["vendor/Cargo.toml"],
+    lockfiles: [],
+  };
+  const fixed = { ...pin, name: "sample-codec", version: "0.12.1" };
+  const { matches, versionAlerts } = await matchDependencies(
+    [fixed, pin, alias, { ...pin, name: "sample-codec-core" }],
+    new AbortController().signal,
+    async () =>
+      osvArchive({
+        id: "GHSA-1",
+        affected: [
+          {
+            package: { ecosystem: "crates.io", name: "sample_codec" },
+            versions: [pin.version],
+          },
+        ],
+      }),
+  );
+  expect(matches).toEqual([pin, alias]);
+  expect(versionAlerts()).toMatchObject([
+    { copies: [pin], properties: { package: "crates.io:Sample-codec" } },
+    { copies: [alias], properties: { package: "crates.io:sample_codec" } },
+  ]);
+});
+
 test("groups aliases only for the same resolved versions", async () => {
   const old: InstalledPackage = {
     ecosystem: "PyPI",
@@ -223,6 +265,120 @@ test("groups aliases only for the same resolved versions", async () => {
   sources.set(next, "vendor/v2/test_dep/main.py");
   const versions = alerts(sources).map((alert) => alert.versions);
   expect(versions.sort()).toEqual([["1.0"], ["1.0", "2.0"], ["2.0"]]);
+});
+
+// Archives with more than 65,535 records, such as npm's, end with ZIP64 records.
+function zip64(archive: Buffer) {
+  const end = archive.length - 22;
+  const records = Buffer.alloc(76);
+  records.write("PK\x06\x06");
+  records.writeUInt32LE(archive.readUInt16LE(end + 10), 32);
+  records.writeUInt32LE(archive.readUInt32LE(end + 16), 48);
+  records.write("PK\x06\x07", 56);
+  records.writeUInt32LE(end, 64);
+  const last = archive.subarray(end).fill(0xff, 8, 20);
+  return Buffer.concat([archive.subarray(0, end), records, last]);
+}
+
+test.each([
+  ["skips malware records when it downloads an OSV archive", "regular"],
+  ["skips malware records when it downloads a ZIP64 OSV archive", "ZIP64"],
+  [
+    "downloads the missing ZIP64 directory before both advisory runs",
+    "large directory",
+  ],
+  ["reads the whole OSV archive if it is replaced midway", "replaced"],
+  ["reads the whole OSV archive if a smaller one replaces it", "smaller"],
+  ["reads the whole OSV archive if a proxy ignores a later range", "ignored"],
+  ["reads the whole OSV archive if a later range starts elsewhere", "shifted"],
+  ["reads the whole OSV archive if a later range is cut off", "cut off"],
+  ["reads the whole OSV archive if a proxy rejects ranges", "rejected"],
+  ["reads the whole OSV archive for an unordered directory", "unordered"],
+  ["does not combine ranges with no ETag", "untagged"],
+  ["does not combine ranges with a weak ETag", "weak"],
+])("%s", async (_, kind) => {
+  const name = "codec";
+  const build = (...ids: string[]) => {
+    const files = ids.map((id) => {
+      const affected = [
+        { package: { ecosystem: "npm", name }, versions: ["1.0.0"] },
+      ];
+      // Only MAL-large leaves a gap worth another request.
+      const size = id === "MAL-large" ? 2_000_000 : 0;
+      const record = JSON.stringify({ id, affected }).padEnd(size);
+      return [id + ".json", Buffer.from(record)];
+    });
+    return Buffer.from(zipSync(Object.fromEntries(files), { level: 0 }));
+  };
+  const ids = ["GHSA-1", "MAL-small", "GHSA-2", "MAL-large"];
+  if (kind === "large directory") {
+    // Each directory entry adds a 46-byte header and the file name.
+    for (let i = 0; i < 1200; i++) ids.push(`MAL-${i}`);
+  }
+  let archive = build(...ids, "PYSEC-1");
+  if (kind === "ZIP64" || kind === "large directory") archive = zip64(archive);
+  if (kind === "unordered") {
+    // Exchange the first two directory entries without moving their data.
+    const start = archive.readUInt32LE(archive.length - 6);
+    const second = start + 46 + "GHSA-1.json".length;
+    const third = second + 46 + "MAL-small.json".length;
+    Buffer.concat([
+      archive.subarray(second, third),
+      archive.subarray(start, second),
+    ]).copy(archive, start);
+  }
+  if (kind === "smaller") archive = build("GHSA-1", "GHSA-2", "PYSEC-1");
+  const replaced = kind === "replaced" || kind === "smaller";
+  const earlier = replaced ? build(...ids, "PYSEC-0") : archive;
+  const sent: number[] = [];
+  const request: LeadRequest = async (_, { headers }) => {
+    const turn = sent.length;
+    const current = turn === 0 ? earlier : archive;
+    const etag = current === archive ? '"new"' : '"old"';
+    const range = new Headers(headers).get("range");
+    if (!range || (kind === "ignored" && turn === 1)) {
+      sent.push(current.length);
+      return new Response(current, { headers: { etag } });
+    }
+    const [, from, to] = /^bytes=(\d*)-(\d+)$/.exec(range)!;
+    const shift = kind === "shifted" && turn === 1 ? 10 : 0;
+    const start = (from ? Number(from) : current.length - Number(to)) + shift;
+    const end = (from ? Number(to) + 1 : current.length) + shift;
+    sent.push(end - start);
+    if (kind === "rejected" || start >= current.length)
+      return new Response(null, { status: 416 });
+    const missing = kind === "cut off" && turn === 1 ? 100 : 0;
+    return new Response(current.subarray(start, end - missing), {
+      status: 206,
+      headers: {
+        ...(kind !== "untagged" && {
+          etag: kind === "weak" ? "W/" + etag : etag,
+        }),
+        "content-range": `bytes ${start}-${end - 1}/${current.length}`,
+      },
+    });
+  };
+  const { advisories } = await matchDependencies(
+    [{ ecosystem: "npm", name, version: "1.0.0", locations: [] }],
+    new AbortController().signal,
+    request,
+  );
+  expect(advisories.map((row) => row.record.id)).toEqual([
+    "GHSA-1",
+    "GHSA-2",
+    "PYSEC-1",
+  ]);
+  if (kind === "regular" || kind === "ZIP64") {
+    // The suffix already includes the directory and the last advisory.
+    expect(sent).toHaveLength(2);
+    expect(sent[0]! + sent[1]!).toBeLessThan(70_000);
+  } else if (kind === "large directory") {
+    // Suffix, remaining directory, then one request on each side of MAL-large.
+    expect(sent).toHaveLength(4);
+    expect(sent.reduce((sum, size) => sum + size, 0)).toBeLessThan(80_000);
+  } else expect(sent.at(-1)).toBe(archive.length);
+  if (["untagged", "weak", "ignored"].includes(kind))
+    expect(sent).toHaveLength(2);
 });
 
 test("matches only installed copies and preserves every location for source review", async () => {
@@ -344,6 +500,35 @@ test("keeps duplicate installations in stable order across directory and metadat
       locations: copies.map((dir) => dir + "/" + manifest),
     },
   ]);
+});
+
+test("warns once about unsupported lockfiles that belong to the checkout", async () => {
+  await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
+  for (const path of [
+    "api/poetry.lock",
+    "excluded/Gemfile.lock",
+    "node_modules/codec/yarn.lock",
+    "web/yarn.lock",
+  ])
+    await writeFixture(tmp.path, path, "");
+  const warnings: string[] = [];
+  const options = {
+    repository: tmp.path,
+    excludePaths: ["excluded"],
+    signal: new AbortController().signal,
+    warn: (message: string) => void warnings.push(message),
+  };
+  expect(await installedPackages(options)).toEqual([]);
+  expect(warnings).toEqual([
+    expect.stringContaining("api/poetry.lock, web/yarn.lock"),
+  ]);
+
+  // External directories supply source, never additional versions.
+  await installedPackages({ ...options, external: true });
+  expect(warnings).toHaveLength(1);
+  // Strict mode allows a checkout with no identified versions.
+  const { warn: _, ...strict } = options;
+  expect(await installedPackages(strict)).toEqual([]);
 });
 
 test("resolves an installed wheel from its own file list before delegating", async () => {
