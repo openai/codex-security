@@ -11,6 +11,7 @@ import { isRecord } from "./record.js";
 import { REPORTABLE_SEVERITIES } from "./scan-settings.js";
 import {
   appendFinding,
+  calendarTimestampSeconds,
   record,
   relativePath,
   requiredText,
@@ -278,9 +279,9 @@ function evidence(alert: Record<string, unknown>, url: string) {
     throw new Error(
       "Dependabot alert state must be open, dismissed, auto_dismissed or fixed.",
     );
-  const updated =
-    Date.parse(requiredText(alert["updated_at"], "Dependabot updated_at")) /
-    1000;
+  const updated = calendarTimestampSeconds(
+    requiredText(alert["updated_at"], "Dependabot updated_at"),
+  );
   if (!Number.isFinite(updated) || updated < 0)
     throw new Error("Dependabot updated_at must be a valid timestamp.");
   const advisoryIds = new Set([ghsa]);

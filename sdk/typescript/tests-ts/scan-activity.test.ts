@@ -586,6 +586,27 @@ describe("scan activity", () => {
       { task: "fallback", message: task + "ab" },
       "spawn_agent · " + task + "…",
     );
+
+    const prefix = "x".repeat(998);
+    for (const cluster of ["e\u0301", "👩‍💻", "🇨🇦"]) {
+      check(
+        "spawn_agent",
+        { task: prefix + cluster + " rest" },
+        "spawn_agent · " + prefix + "…",
+      );
+    }
+    const exact = prefix + "e\u0301";
+    check("spawn_agent", { task: exact }, "spawn_agent · " + exact);
+    check(
+      "followup_task",
+      { recipient: "worker-2", text: exact + "x" },
+      "followup_task → worker-2: " + prefix + "…",
+    );
+    check(
+      "send_message",
+      { target: "worker-4", message: "e" + "\u0301".repeat(1_000) },
+      "send_message → worker-4: …",
+    );
   });
 
   test("malformed arguments reveal only the tool name", () => {

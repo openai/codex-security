@@ -37,6 +37,9 @@ test.each([
   ["gpt-6.1-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
   ["gpt-6.2-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
   ["gpt-6-astra", [10, 1, 12.5, 50], [20, 2, 25, 75]],
+  ["gpt-6.2-astra", [8, 0.4, 10, 40], [16, 0.8, 20, 60]],
+  ["gpt-6.3-astra", [8, 0.4, 10, 40], [16, 0.8, 20, 60]],
+  ["gpt-6.1-terra", [1, 0.05, 1.25, 5], [2, 0.1, 2.5, 7.5]],
   ["gpt-6-luna", [0.1, 0.01, 0.125, 0.5], [0.2, 0.02, 0.25, 0.75]],
   ["gpt-5.6", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
   ["gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
@@ -44,6 +47,7 @@ test.each([
   ["gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2], [0.4, 0.04, 0.5, 1.8]],
   ["gpt-5.6-cyber", [12.5, 1.25, 15.625, 75], null],
   ["gpt-6-cyber", [20, 2, 25, 100], [40, 4, 50, 150]],
+  ["gpt-6.2-cyber", [40, 2, 50, 200], [80, 4, 100, 300]],
   ["openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
   ["us.openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
   ["global.openai.gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
@@ -85,10 +89,14 @@ const bedrock =
   "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt";
 test.each([
   ["gpt-6-astra", 13.95, 25.4, "2026-12-04", openai + "/pricing"],
-  ["gpt-6-sol", 2.79, 5.08, "2026-12-04", openai + "/models/gpt-6-sol"],
-  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06", openai + "/models/gpt-6.2-sol"],
+  ["gpt-6-sol", 2.79, 5.08, "2026-12-04", undefined],
+  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06", undefined],
+  ["gpt-6.2-astra", 11.08, 20.16, "2026-12-24", undefined],
+  ["gpt-6.3-astra", 11.08, 20.16, "2026-12-24", undefined],
+  ["gpt-6.1-terra", 1.385, 2.52, "2026-12-24", undefined],
   ["gpt-5.6-cyber", 18.6875, null, "2026-12-04", openai + "/pricing"],
   ["gpt-6-cyber", 27.9, 50.8, "2026-12-04", openai + "/pricing"],
+  ["gpt-6.2-cyber", 55.4, 100.8, "2026-12-24", undefined],
   [
     "openai.gpt-daybreak-blue-5.6-sol",
     6.138,
@@ -112,7 +120,7 @@ test.each([
   ],
 ] as const)(
   "bounds mixed token charges and cites the pricing source for %s",
-  (model, min, max, asOf, source) => {
+  (model, min, max, asOf, source = openai + "/models/" + model) => {
     expect(estimateScanCost(model, mixedUsage)).toMatchObject({
       model,
       inputTokens: 1_000_000,
