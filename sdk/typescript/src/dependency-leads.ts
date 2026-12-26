@@ -69,9 +69,12 @@ async function fetchArchive(
   if (tail.status === 200) return tail.bytes();
   const tag = tail.headers.get("etag") ?? "";
   const size = Number(tail.headers.get("content-range")?.split("/")[1]);
+  if (!/^"[^"]+"$/u.test(tag) || size > 0xffffffff) {
+    await tail.body?.cancel();
+    throw new Error("Unsupported archive range.");
+  }
   const read = async (part: Response, start: number, end: number) => {
     if (
-      !/^"[^"]+"$/u.test(tag) ||
       part.headers.get("etag") !== tag ||
       part.headers.get("content-range") !== `bytes ${start}-${end - 1}/${size}`
     ) {
@@ -82,11 +85,10 @@ async function fetchArchive(
     if (bytes.length !== end - start) throw new Error("Incomplete range.");
     return bytes;
   };
-  const suffix = await read(tail, Math.max(0, size - suffixSize), size);
-  if (suffix.length === size) return suffix;
-  if (size > 0xffffffff) throw new Error("Unsupported ZIP size.");
+  const tailStart = Math.max(0, size - suffixSize);
+  const suffix = await read(tail, tailStart, size);
+  if (tailStart === 0) return suffix;
   const zip = Buffer.alloc(size);
-  const tailStart = size - suffix.length;
   suffix.copy(zip, tailStart);
   for await (const { start, end: stop } of advisoryRanges(zip, signal)) {
     const end = Math.min(stop, tailStart);

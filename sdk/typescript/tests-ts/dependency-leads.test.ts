@@ -245,6 +245,10 @@ function zip64(archive: Buffer) {
 test.each([
   ["skips malware records when it downloads an OSV archive", "regular"],
   ["skips malware records when it downloads a ZIP64 OSV archive", "ZIP64"],
+  [
+    "downloads the missing ZIP64 directory before both advisory runs",
+    "large directory",
+  ],
   ["reads the whole OSV archive if it is replaced midway", "replaced"],
   ["reads the whole OSV archive if a smaller one replaces it", "smaller"],
   ["reads the whole OSV archive if a proxy ignores a later range", "ignored"],
@@ -269,8 +273,12 @@ test.each([
     return Buffer.from(zipSync(Object.fromEntries(files), { level: 0 }));
   };
   const ids = ["GHSA-1", "MAL-small", "GHSA-2", "MAL-large"];
+  if (kind === "large directory") {
+    // Each directory entry adds a 46-byte header and the file name.
+    for (let i = 0; i < 1200; i++) ids.push(`MAL-${i}`);
+  }
   let archive = build(...ids, "PYSEC-1");
-  if (kind === "ZIP64") archive = zip64(archive);
+  if (kind === "ZIP64" || kind === "large directory") archive = zip64(archive);
   if (kind === "unordered") {
     // Exchange the first two directory entries without moving their data.
     const start = archive.readUInt32LE(archive.length - 6);
@@ -326,6 +334,10 @@ test.each([
     // The suffix already includes the directory and the last advisory.
     expect(sent).toHaveLength(2);
     expect(sent[0]! + sent[1]!).toBeLessThan(70_000);
+  } else if (kind === "large directory") {
+    // Suffix, remaining directory, then one request on each side of MAL-large.
+    expect(sent).toHaveLength(4);
+    expect(sent.reduce((sum, size) => sum + size, 0)).toBeLessThan(80_000);
   } else expect(sent.at(-1)).toBe(archive.length);
   if (["untagged", "weak", "ignored"].includes(kind))
     expect(sent).toHaveLength(2);
