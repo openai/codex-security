@@ -2359,10 +2359,11 @@ are identical. That command requires two completed scans of the same repository
 target. Recreating a checkout at the same path does not restore its identity.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
-Local paths must resolve to the same path after Git URL rewrites. Remote
-repositories must use HTTPS or SSH after rewrites. Git's transport restrictions
-still apply. Bulk checkout commands omit the model API key variables recognized
-by the CLI. The Git fetch process receives `GH_TOKEN`, `GITHUB_TOKEN`,
+Rewritten paths and URLs must be valid UTF-8. Local paths must resolve to the
+same path after Git URL rewrites. Remote repositories must use HTTPS or SSH
+after rewrites. Git's transport restrictions still apply. Bulk checkout commands
+omit the model API key variables recognized by the CLI. The Git fetch process
+receives `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN` only when Git resolves the
 repository to HTTPS on the selected GitHub host. For CSV input this host defaults
 to `github.com`. Set `GH_HOST` for GitHub Enterprise or `CODEX_SECURITY_GIT_HOST`

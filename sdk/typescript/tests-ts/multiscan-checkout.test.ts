@@ -1287,6 +1287,66 @@ describe("multiscan", () => {
     },
   );
 
+  isolatedTest("a Git rewrite retains a trailing carriage return", async () => {
+    const { paths, source } = await repositoryFixture("selected");
+    process.env["GIT_CONFIG_COUNT"] = "1";
+    process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}\r.insteadOf`;
+    process.env["GIT_CONFIG_VALUE_0"] = source.path;
+    const summary = await runMultiscan(
+      options(paths, client(completeRun), { maxAttempts: 1 }),
+    );
+    expect(await results(summary.resultsPath)).toMatchObject([
+      {
+        status: "failed",
+        error: expect.stringContaining("redirected the selected local"),
+      },
+    ]);
+  });
+
+  const invalidRewrite =
+    "a non-UTF-8 Git rewrite cannot substitute an unselected local checkout";
+  testPosix(invalidRewrite, async () => {
+    if (runTestInSubprocess(import.meta.path, invalidRewrite)) return;
+    const { paths, source } = await repositoryFixture("repo-\uFFFD");
+    const unselected = await repository(paths.root, "unselected");
+    const prefix = join(paths.root, "repo-");
+    const raw = Buffer.concat([Buffer.from(prefix), Buffer.of(0xff)]);
+    // Linux also exercises a real checkout at the byte-distinct path.
+    if (process.platform === "linux") await rename(unselected.path, raw);
+    const config = join(paths.root, "gitconfig");
+    // Place the raw byte before the escaped path's closing quote.
+    await writeFile(
+      config,
+      Buffer.concat([
+        Buffer.from(`[url ${JSON.stringify(prefix).slice(0, -1)}`),
+        Buffer.of(0xff),
+        Buffer.from(`"]\n\tinsteadOf = ${JSON.stringify(source.path)}\n`),
+      ]),
+    );
+    process.env["GIT_CONFIG_GLOBAL"] = config;
+    const trace = join(paths.root, "git-events.jsonl");
+    process.env["GIT_TRACE2_EVENT"] = trace;
+    await writeFile(
+      paths.input,
+      `id,repository,revision\nrepo,${source.path},${unselected.revision}\n`,
+    );
+
+    const scans = mock(completeRun);
+    const summary = await runMultiscan(
+      options(paths, client(scans), { maxAttempts: 1 }),
+    );
+    expect(await results(summary.resultsPath)).toMatchObject([
+      {
+        status: "failed",
+        error: expect.stringContaining("valid UTF-8"),
+      },
+    ]);
+    expect(scans).not.toHaveBeenCalled();
+    expect(await readJsonLines(trace)).not.toContainEqual(
+      expect.objectContaining({ event: "cmd_name", name: "fetch" }),
+    );
+  });
+
   test("rejects output-directory links before writing through them", async () => {
     for (const directory of ["", "checkouts", "artifacts"]) {
       const { paths } = await repositoryFixture("victim");

@@ -4,6 +4,7 @@ import {
   notify,
   parseJson,
 } from "./value.js";
+import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { type BigIntStats, constants, realpathSync } from "node:fs";
@@ -2247,7 +2248,7 @@ async function checkoutRevision(
   const git = async (
     args: string[],
     env: NodeJS.ProcessEnv = offline,
-  ): Promise<string> => {
+  ): Promise<Buffer> => {
     signal?.throwIfAborted();
     // Use the resolved absolute path so Windows PATHEXT cannot prefer a
     // .bat/.cmd shim over the trusted executable selected above.
@@ -2262,17 +2263,25 @@ async function checkoutRevision(
         path,
         ...args,
       ],
-      { env, signal },
+      { env, signal, encoding: "buffer" },
     );
-    return result.stdout.replace(
-      process.platform === "win32" ? /\r?\n$/u : /\n$/u,
-      "",
-    );
+    return result.stdout;
   };
   await git(["init", "--quiet"]);
   // Inspect Git's rewrite without contacting the source. Setting an allowlist
   // on fetch would override stricter protocol.*.allow settings from the host.
-  const source = await git(["ls-remote", "--get-url", "--", task.repository]);
+  const sourceBytes = await git([
+    "ls-remote",
+    "--get-url",
+    "--",
+    task.repository,
+  ]);
+  if (!isUtf8(sourceBytes))
+    throw new Error(
+      "Git's rewritten repository path or URL must be valid UTF-8.",
+    );
+  // Git emits LF even on Windows. A preceding CR belongs to the URL.
+  const source = sourceBytes.toString("utf8").replace(/\n$/u, "");
   const authority = fetchAuthority(task.repository, source);
   const github = authority === httpsAuthority(host);
   const credentials = github
@@ -2312,7 +2321,10 @@ async function checkoutRevision(
     },
   );
   await git(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
-  if ((await git(["rev-parse", "HEAD"])).toLowerCase() !== task.revision) {
+  const head = (await git(["rev-parse", "HEAD"]))
+    .toString("utf8")
+    .replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
+  if (head.toLowerCase() !== task.revision) {
     throw new Error("Git checkout revision did not match the pinned SHA.");
   }
 }
