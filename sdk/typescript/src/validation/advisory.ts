@@ -793,6 +793,27 @@ export function affectedByOsvEntry(
   return matches.length ? anyAffected(matches) : undefined;
 }
 
+// Read GitHub's range, such as `>= 2.13.0, < 2.15.0`, as OSV events so both
+// sources use the same release order.
+function githubEvents(range: string): Range["events"] | undefined {
+  const bounds = new Map<string, string>();
+  for (const term of range.split(",")) {
+    const [, operator, version] =
+      /^\s*(>=|<=|<|=)\s*([^\s<>=]+)\s*$/u.exec(term) ?? [];
+    if (!operator || !version || bounds.has(operator)) return;
+    bounds.set(operator, version);
+  }
+  const exact = bounds.get("=");
+  if (exact && bounds.size > 1) return;
+  const fixed = bounds.get("<");
+  const last = exact ?? bounds.get("<=");
+  return [
+    { introduced: exact ?? bounds.get(">=") ?? "0" },
+    ...(fixed ? [{ fixed }] : []),
+    ...(last ? [{ last_affected: last }] : []),
+  ];
+}
+
 export function affectedByFrozenVersion(
   pkg: DependencyPackage,
   version: string,
@@ -818,7 +839,13 @@ export function affectedByFrozenVersion(
       matches.push(
         versionInRange("semver", version, range.replaceAll(",", " ")),
       );
-    else matches.push(undefined);
+    else {
+      const events = githubEvents(range);
+      matches.push(
+        events &&
+          inRange(version, { type: "ECOSYSTEM", events }, pkg.ecosystem),
+      );
+    }
   }
   return matches.length ? anyAffected(matches) : undefined;
 }

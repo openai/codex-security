@@ -802,6 +802,44 @@ test("a GitHub PyPI range and its OSV events agree on prereleases of the patched
   expect(affectedByFrozenVersion(pkg, "1.0+cpu", [github("= 1.0")])).toBe(true);
 });
 
+test.each([
+  ["maven", "Maven", ">= 2.13.0, < 2.15.0", "2.14.1", "2.15.0"],
+  ["maven", "Maven", ">= 2.0-beta9, < 2.3.1", "2.0-rc1", "2.0-beta8"],
+  ["nuget", "NuGet", "< 13.0.1", "12.0.3", "13.0.1"],
+  ["rubygems", "RubyGems", ">= 7.0.0.0, <= 7.0.2.1", "7.0.2.1", "7.0.2.2"],
+  ["composer", "Packagist", "< 1.9.1", "1.9.1-RC1", "v1.9.1"],
+  ["go", "Go", "< 0.17.0", "v0.16.0", "v0.17.0"],
+  ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
+  ["erlang", "Hex", ">= 1.2.0", "1.2.0", "1.2.0-rc.1"],
+  ["swift", "SwiftURL", "<= 1.4", "1.4.0", "1.4.1"],
+])(
+  "reads the GitHub %s range %s %s",
+  (githubName, ecosystem, range, vulnerable, safe) => {
+    const pkg = { ecosystem, name: "example" };
+    const affected = (version: string, vulnerable_version_range: string) =>
+      affectedByFrozenVersion(pkg, version, [
+        {
+          id: "test-github",
+          url: "https://example.invalid/advisory",
+          affected: [],
+          vulnerabilities: [
+            {
+              package: { ecosystem: githubName, name: "example" },
+              vulnerable_version_range,
+            },
+          ],
+        },
+      ]);
+    expect(affected(vulnerable, range)).toBe(true);
+    expect(affected(safe, range)).toBe(false);
+    expect(affected("unknown", range)).toBeUndefined();
+    for (const unclear of ["> 0", "< 99 || > 100", "< 99,", "< unknown"])
+      expect(affected(vulnerable, unclear)).toBeUndefined();
+    for (const unclear of [">= 0, >= 1", "< 99, <= 99", "= 1, < 99"])
+      expect(affected(vulnerable, unclear)).toBeUndefined();
+  },
+);
+
 test("Python sink ranges respect release boundaries and local build labels", () => {
   function affected(version: string, range: string) {
     const sink = {
