@@ -13,7 +13,7 @@ pnpm --dir sdk/typescript install --frozen-lockfile
 pnpm --dir evals/triage-finding run setup
 ```
 
-The eval lockfile omits unused provider SDKs, document and image readers, and packages for SQL and natural-language assertions. To enable one for a new case, check how Promptfoo declares the package.
+The runner builds the repository’s MCP app in its own workspace. The eval lockfile omits Promptfoo’s optional MCP integration, unused provider SDKs, document and image readers, and packages for SQL and natural-language assertions. To enable one for a new case, check how Promptfoo declares the package.
 
 - For an excluded optional dependency such as `sharp`, remove its matching exclusion from `ignoredOptionalDependencies` in `pnpm-workspace.yaml`.
 - For an optional peer dependency such as `playwright`, add a pinned version to `dependencies` in this eval workspace’s `package.json`.

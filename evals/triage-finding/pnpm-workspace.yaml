@@ -22,8 +22,11 @@ allowBuilds:
 ignoredOptionalDependencies:
   - "@aws-sdk/*"
   - "@aws/bedrock-token-generator"
-  - "@azure/*"
   - "@azure-rest/core-client"
+  - "@azure/*"
+  - "@fal-ai/client"
+  - "@modelcontextprotocol/*"
+  - "@smithy/node-http-handler"
   - natural
   - node-sql-parser
   - pdf-parse
