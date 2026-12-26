@@ -207,13 +207,6 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
     `\${{ steps.${artifacts[0]!.id}.outputs.artifact-id }}`,
   );
   expect(
-    step("action-rebuild", "Download verified CLI runtime lock").with,
-  ).toMatchObject({
-    "artifact-ids": "${{ needs.action-verify.outputs.runtime-lock-artifact }}",
-    path: "${{ runner.temp }}/action-runtime-lock",
-    "digest-mismatch": "error",
-  });
-  expect(
     step(
       "action-rebuild",
       "Check Action distribution before publication",
@@ -223,13 +216,6 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
     step("action-rebuild", "Save independently rebuilt Action distribution")
       .with,
   ).toMatchObject({ archive: false });
-  expect(
-    step("action", "Download independently rebuilt Action distribution").with,
-  ).toMatchObject({
-    "artifact-ids": "${{ needs.action-rebuild.outputs.distribution-artifact }}",
-    "skip-decompress": true,
-    "digest-mismatch": "error",
-  });
   const publicationCommands = publication
     .steps!.map((step) => step.run ?? "")
     .join("\n");
@@ -240,18 +226,34 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
 
 test("rejects empty, multiple or nonnumeric Action artifact identifiers before downloading", () => {
   const release = fixture();
-  const lock = "Require the verified runtime lock artifact ID";
-  const handoff = "Require the exact Action handoff artifact and digest";
-  for (const id of ["", "1,2", "invalid", "0"]) {
-    const rebuild = release.run("action-rebuild", lock, { ARTIFACT_ID: id });
-    const publish = release.run("action", handoff, { REBUILT_ARTIFACT_ID: id });
-    expect(rebuild.status).not.toBe(0);
-    expect(publish.status).not.toBe(0);
+  const { needs } = release.context;
+  for (const [job, upstream, key] of [
+    ["action-rebuild", "action-verify", "runtime-lock-artifact"],
+    ["action", "action-rebuild", "distribution-artifact"],
+  ] as const) {
+    const steps = jobs[job]!.steps!;
+    const download = steps.find((step) =>
+      step.uses?.startsWith("actions/download-artifact@"),
+    )!;
+    const source = "${{ needs." + upstream + ".outputs." + key + " }}";
+    const options = download.with!;
+    expect(options["artifact-ids"]).toBe(source);
+    expect(options["digest-mismatch"]).toBe("error");
+    const guard = steps[steps.indexOf(download) - 1]!;
+    expect(Object.values(guard.env!)).toContain(source);
+    expect(guard.if).toBeUndefined();
+    expect(guard["continue-on-error"]).toBeFalsy();
+    for (const id of ["", "1,2", "invalid", "0", "12"]) {
+      Object.assign(needs[upstream].outputs, { [key]: id });
+      expect(release.run(job, guard.name!).status).toBe(id === "12" ? 0 : 1);
+    }
+    if (job === "action") {
+      expect(options["skip-decompress"]).toBe(true);
+      needs["action-verify"].outputs["distribution-digest"] = "";
+      expect(release.run(job, guard.name!).status).toBe(1);
+    } else
+      expect(options["path"]).toBe("${{ runner.temp }}/action-runtime-lock");
   }
-  const missing = release.run("action", handoff, { VERIFIED_DIGEST: "" });
-  expect(missing.status).not.toBe(0);
-  release.runSuccessfully("action-rebuild", lock);
-  release.runSuccessfully("action", handoff);
 });
 
 test.each([0, 42])(

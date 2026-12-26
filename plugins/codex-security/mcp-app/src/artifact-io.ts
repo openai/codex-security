@@ -31,6 +31,7 @@ interface ArtifactContextBase extends WorkerFindingScope {
   pluginRoot?: string;
   targetContract?: Readonly<Record<string, unknown>>;
   targetRevision?: string;
+  sealManifestDigest?: string;
   handoffClaimToken?: string;
   modelThreadId?: string;
   status?: string;

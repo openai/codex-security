@@ -1,3 +1,4 @@
+import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
@@ -63,10 +64,9 @@ export function matchesPendingDraft(
 // Old preparations with separate coverage recorded only the surface count.
 // Check it before a resume or direct completion pins a manifest digest.
 export function verifyLegacySurfaceCount(
-  run: CompletionScan,
+  count: SQLOutputValue,
   surfaces: number,
 ) {
-  const count = run.terminal_reviewed_surface_count;
   if (count !== null && Number(count) !== surfaces)
     throw new Error("Prepared Deep Scan surface count changed.");
 }

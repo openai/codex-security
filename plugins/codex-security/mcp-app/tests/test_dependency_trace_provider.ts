@@ -35,6 +35,30 @@ const file: TraceScope = {
 };
 const search: TraceScope = { ...file, kind: "search", path: "." };
 
+test("malformed native diagnostics cannot certify a complete trace", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX fixture");
+  const dirs = testDirectories(t);
+  const root = await dirs.create("native-source-");
+  const bin = await dirs.create("native-tool-");
+  await writeFile(join(root, "example.py"), "print(1)");
+  const reply = {
+    results: [],
+    errors: { diagnostic: "incomplete" },
+    paths: { scanned: ["input-0.py"] },
+  };
+  await writeFile(
+    join(bin, "opengrep"),
+    `#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; else echo '${JSON.stringify(reply)}'; fi
+`,
+    { mode: 0o700 },
+  );
+  t.after(replaceEnvironment({ PATH: bin }));
+  const result = await localProvider(root).run(file, signal);
+  assert.equal(result.complete, false);
+  assert.match(result.reason ?? "", /Invalid OpenGrep result/);
+});
+
 test("project references cite launch and CI records without assigning ownership", async (t) => {
   if (!rg) return t.skip("rg required");
   const dirs = testDirectories(t);

@@ -70,3 +70,22 @@ test("artifact reads and writes hold the selected directory through file lookup"
   assert.deepEqual(fs.readdirSync(nested), []);
   fs.renameSync(parent, parent + ".moved");
 });
+
+test("publication errors name the blocked file without internal details", async (t) => {
+  const root = await testDirectories(t).create("publication-error-");
+  fs.mkdirSync(join(root, "artifacts", "report.html"), { recursive: true });
+  const reader = openArtifactRoot(root);
+  t.after(() => reader.close());
+  for (const contents of [Buffer.alloc(4 << 20), null])
+    assert.throws(() => reader.publishFile("artifacts/report.html", contents), {
+      message: "artifacts/report.html: expected a regular non-symlink file",
+    });
+  if (process.platform === "darwin")
+    assert.throws(
+      () => reader.renameFile("artifacts/report.html", "artifacts/backup"),
+      {
+        message:
+          "artifacts/backup: expected a regular non-symlink source: artifacts/report.html",
+      },
+    );
+});

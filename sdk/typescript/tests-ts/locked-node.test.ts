@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { PackagePin } from "../src/dependency-leads.js";
+import { pnpmPackages, pnpmVersions } from "../src/locked-node.js";
 import { lockfileParser } from "../src/locked-packages.js";
 
 test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
@@ -22,11 +23,32 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
       },
       "node_modules/a/node_modules/codec": { version: "1.2.3" },
       "packages/app/node_modules/@lib/codec": { version: "2.0.0-beta.1" },
+      // cnpm registries, such as npmmirror, have their own tarball path.
+      "node_modules/mirror-alias": {
+        name: "decoder",
+        version: "3.0.0",
+        resolved:
+          "https://registry.example.org/decoder/download/decoder-3.0.0.tgz?cache=0",
+      },
+      "node_modules/@lib/decoder": {
+        version: "3.1.0",
+        resolved:
+          "https://registry.example.org/@lib/decoder/download/@lib/decoder-3.1.0.tgz",
+      },
       "node_modules/fork": {
         version: "1.2.3",
         resolved: "git+https://example.org/pkg",
       },
       "node_modules/archive": { version: "1.2.3", resolved: "file:pkg.tgz" },
+      "node_modules/forked": {
+        version: "1.2.3",
+        resolved: "https://example.org/build/download/build-1.2.3.tgz",
+      },
+      "node_modules/release": {
+        version: "1.2.3",
+        resolved:
+          "https://example.org/owner/release/releases/download/v1.2.3/release-1.2.3.tgz",
+      },
       "node_modules/range": { version: "^1.2.3" },
     },
     dependencies: version === 2 ? { alias: { version: "1.2.3" } } : undefined,
@@ -35,6 +57,8 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
     { ecosystem: "npm", name: "codec", version: "1.2.3" },
     { ecosystem: "npm", name: "packed", version: "1.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
+    { ecosystem: "npm", name: "decoder", version: "3.0.0" },
+    { ecosystem: "npm", name: "@lib/decoder", version: "3.1.0" },
   ]);
 });
 
@@ -61,6 +85,8 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
 
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
+decoder@2.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}
+decoder@3.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}
 /codec@2.0.0(peer@3): {}
 /codec/2.0.0_peer@4: {}
 codec/2.0.1_peer@4.0.0: {}
@@ -81,6 +107,7 @@ snapshots:
   ignored@1.0.0: {}`;
   const expected: PackagePin[] = [
     { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+    { ecosystem: "npm", name: "decoder", version: "3.0.0" },
     { ecosystem: "npm", name: "codec", version: "2.0.0" },
     { ecosystem: "npm", name: "codec", version: "2.0.1" },
     { ecosystem: "npm", name: "codec", version: "2.1.0" },
@@ -96,9 +123,25 @@ snapshots:
   ).toBeUndefined();
 });
 
+test("pnpm inventory and evidence agree on registry-prefixed cnpm tarballs", () => {
+  const entries = `  example.org/codec/1.0.0:
+    resolution: {tarball: https://example.org/codec/download/codec-1.0.0.tgz}
+  example.org/codec/2.0.0:
+    resolution: {tarball: https://example.org/codec/download/codec-1.0.0.tgz}`;
+  const lock = "packages:\n" + entries;
+  expect(pnpmPackages(lock)).toEqual([
+    { ecosystem: "npm", name: "codec", version: "1.0.0" },
+  ]);
+  for (const excerpt of [lock, entries])
+    expect(pnpmVersions("codec", excerpt)).toEqual(["1.0.0"]);
+});
+
 test("pnpm retains unambiguous releases when IDs repeat in a package map or shard", () => {
   const rows = [
     "other@2.0.0: {}",
+    "other@2.0.0: {resolution: {tarball: https://example.org/other/download/other-2.0.0.tgz}}",
+    "mismatch@2.0.0: {}",
+    "mismatch@2.0.0: {resolution: {tarball: https://example.org/mismatch/download/mismatch-1.0.0.tgz}}",
     "codec@1.0.0: {resolution: {integrity: sha512-test}, dev: true}",
     "'codec@1.0.0': {resolution: {integrity: sha512-test, tarball: https://registry.npmjs.org/codec/-/codec-1.0.0.tgz}}",
     "fork@3.0.0: {}",
@@ -124,7 +167,7 @@ test("pnpm retains unambiguous releases when IDs repeat in a package map or shar
       ).toEqual(["codec", "other"]);
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain(path);
-      expect(warnings[0]).toMatch(/4 duplicate.*3 skipped/i);
+      expect(warnings[0]).toMatch(/6 duplicate.*4 skipped/i);
     }
   }
 });
