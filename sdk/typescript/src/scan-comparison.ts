@@ -769,6 +769,9 @@ export async function withReadOnlyCodex<T>(
     hostAuth,
   );
   const providers = providerSettings["model_providers"];
+  const launchRoot = await preparePrivateLaunchRoot(
+    componentRoot ? [componentRoot] : [],
+  );
   const ownProfile =
     options.nativeProfile === undefined &&
     isRecord(providers) &&
@@ -776,7 +779,11 @@ export async function withReadOnlyCodex<T>(
       ? await createProviderProfile(
           configuredCodexHome(environment),
           providerSettings,
-          { environment, headerEnvironment: hostAuth ? source : undefined },
+          {
+            environment,
+            launchRoot,
+            headerEnvironment: hostAuth ? source : undefined,
+          },
         )
       : undefined;
   const providerProfile = options.nativeProfile ?? ownProfile;
@@ -787,15 +794,13 @@ export async function withReadOnlyCodex<T>(
       configuredCodexHome(environment),
       codexOptions.config,
       providerProfile,
+      launchRoot,
     );
     const profile = privateProfile ?? providerProfile;
     let requestedPermissionProfile: string | undefined;
     if (profile !== undefined) {
       configOverrides.push(...(profile.configOverrides ?? []));
       delete threadOptions.sandboxMode;
-      const launchRoot = await preparePrivateLaunchRoot(
-        componentRoot ? [componentRoot] : [],
-      );
       const permissions = await preflightReadOnlyProfileCodex(
         {
           ...codexOptions,

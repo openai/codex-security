@@ -451,6 +451,7 @@ interface PreparedSession {
   safetyIdentifier?: string;
   runtime: PreparedRuntime;
   runtimeHome: string;
+  launchRoot?: string;
   credentialPaths: string[];
   effectiveConfig: JsonObject;
   preflightConfig: JsonObject;
@@ -2928,7 +2929,7 @@ export class CodexSecurity {
         savedProviderProfile = await createProviderProfile(
           codexSecurityCredentialHome(this.#dependencies.environment),
           replayOverrides,
-          { replay: true },
+          { replay: true, launchRoot: session.launchRoot },
         );
       }
       let severityRubric: SeverityRubricSnapshot | undefined;
@@ -5403,6 +5404,7 @@ export class CodexSecurity {
         runtimeHome,
         sdkCodexConfig,
         runtime.providerProfile,
+        session.launchRoot,
       );
     }
     const profile = session.parentProfile ?? runtime.providerProfile;
@@ -5604,6 +5606,7 @@ export class CodexSecurity {
           effectiveConfig,
           {
             environment: runtime.environment,
+            launchRoot,
             headerEnvironment:
               authentication.method === "host" ? environment : undefined,
           },
@@ -5691,6 +5694,7 @@ export class CodexSecurity {
         safetyIdentifier: options.safetyIdentifier,
         toolRoots: protectedRoots,
         runtimeHome,
+        launchRoot,
         credentialPaths,
         effectiveConfig,
         preflightConfig,

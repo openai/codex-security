@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, realpath, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, realpath, rm, symlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CodexOptions } from "@openai/codex-sdk";
 import {
@@ -136,12 +136,67 @@ export function privateReplayOverrides(
   return result;
 }
 
+// Native Codex looks up named profiles directly in CODEX_HOME. A link into
+// the shared denied directory keeps literal credentials private even from a
+// shell started earlier with a different managed home.
+async function linkPrivateProfile(path: string, target: string) {
+  try {
+    await symlink(target, path, "file");
+  } catch (cause) {
+    await rm(target, { force: true });
+    throw new CodexSecurityError(
+      "Private Codex profiles require file symlinks. On Windows enable Developer Mode or grant the account permission to create symbolic links.",
+      { cause },
+    );
+  }
+  return async () => {
+    try {
+      await rm(path, { force: true });
+    } finally {
+      await rm(target, { force: true });
+    }
+  };
+}
+
+// Environment-only mappings contain names and work without symlink privileges.
+function hasPrivateSettings(settings: unknown): boolean {
+  if (!isRecord(settings)) return false;
+  return Object.entries(settings).some(([name, value]) => {
+    if (
+      value === null ||
+      value === "" ||
+      (isRecord(value) && !Object.keys(value).length)
+    )
+      return false;
+    return (
+      name
+        .trim()
+        .split(".")
+        .some(
+          (field) =>
+            [
+              "experimental_bearer_token",
+              "http_headers",
+              "query_params",
+              "auth",
+              "otel",
+              "set",
+            ].includes(field) ||
+            (field.endsWith("base_url") &&
+              typeof value === "string" &&
+              /[?@#]/u.test(value)),
+        ) || hasPrivateSettings(value)
+    );
+  });
+}
+
 /** Provider definitions use a native file layer, never process arguments. */
 export async function createProviderProfile(
   codexHome: string,
   config: JsonObject,
   options: {
     replay?: boolean;
+    launchRoot?: string;
     environment?: ProcessEnvironment;
     headerEnvironment?: ProcessEnvironment;
   } = {},
@@ -155,9 +210,18 @@ export async function createProviderProfile(
     await requireSecureCredentialHome(home, { metadata });
   }
   const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
-  const cleanup = () => rm(path, { force: true });
+  let cleanup = () => rm(path, { force: true });
+  async function write(settings: JsonObject, sensitive: boolean) {
+    const root = options.launchRoot;
+    const target = root && sensitive ? join(root, basename(path)) : path;
+    if (target !== path) await mkdir(home, { recursive: true, mode: 0o700 });
+    if (options.replay)
+      await writePrivateConfig(target, JSON.stringify(settings));
+    else await writeCodexConfig(target, settings);
+    if (target !== path) cleanup = await linkPrivateProfile(path, target);
+  }
   if (options.replay) {
-    await writePrivateConfig(path, JSON.stringify(config));
+    await write(config, hasPrivateSettings(config));
     return { name, path, cleanup };
   }
 
@@ -207,7 +271,8 @@ export async function createProviderProfile(
       ...shell,
       model_providers: isRecord(definitions) ? definitions : {},
     };
-    await writeCodexConfig(path, deepMerge(config, adapter?.config ?? {}));
+    const merged = deepMerge(config, adapter?.config ?? {});
+    await write(merged, hasPrivateSettings(merged["model_providers"]));
   } catch (error) {
     await adapter?.close();
     throw error;
@@ -226,6 +291,7 @@ export async function privateLaunchProfile(
   home: string,
   config: Record<string, unknown>,
   provider?: Omit<ProviderProfile, "cleanup">,
+  launchRoot?: string,
 ): Promise<ProviderProfile | undefined> {
   const native = await nativePermissionPreflight();
   const settings = native.takePrivateProfile(config);
@@ -233,12 +299,17 @@ export async function privateLaunchProfile(
   const pinned = provider
     ? parseCodexSettings(await readUtf8File(provider.path))
     : {};
-  const { name, path } = await native.createTemporaryProfile(
-    home,
+  const { name, path: target } = await native.createTemporaryProfile(
+    launchRoot ?? home,
     { ...pinned, ...settings },
     "parent",
   );
-  return { ...provider, name, path, cleanup: () => rm(path, { force: true }) };
+  const path = join(home, basename(target));
+  const cleanup =
+    target === path
+      ? () => rm(path, { force: true })
+      : await linkPrivateProfile(path, target);
+  return { ...provider, name, path, cleanup };
 }
 
 /** Restore private replay settings from the credential home, never scan artifacts. */

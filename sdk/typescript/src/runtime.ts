@@ -1911,13 +1911,7 @@ export async function credentialFilePaths(
 export async function preparePrivateLaunchRoot(
   protectedRoots: readonly string[],
 ): Promise<string> {
-  const path =
-    process.platform === "win32"
-      ? join(userInfo().homedir, ".codex-security-launches")
-      : join(
-          await realpath("/tmp"),
-          `codex-security-launches-${process.geteuid!()}`,
-        );
+  const path = join(userInfo().homedir, ".codex-security-launches");
   requireOutputOutsideRepositories(protectedRoots, path, "runtime");
   const created = await mkdir(path, { recursive: true, mode: 0o700 });
   if (created && (process.umask() & 0o700) !== 0) await chmod(path, 0o700);

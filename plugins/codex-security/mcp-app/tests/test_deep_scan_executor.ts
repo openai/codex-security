@@ -34,7 +34,8 @@ import {
   trustedParentSandbox,
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
+import os from "node:os";
 import { resolveDeepWorkerParentSandbox } from "./support/parent-sandbox.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
@@ -1306,7 +1307,11 @@ function plainToml(text: string) {
   return JSON.parse(JSON.stringify(parseToml(text)));
 }
 
-async function configureScan(root: string, mode: "inherited" | "snapshot") {
+async function configureScan(
+  root: string,
+  mode: "inherited" | "snapshot",
+  launchRoot?: string,
+) {
   const explicit = mode === "snapshot";
   const dir = path.join(root, mode);
   const home = path.join(
@@ -1314,7 +1319,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     process.platform === "win32" ? "[home]" : "[home] ",
   );
   const config = path.join(dir, "[scan].toml");
-  const deep = path.join(dir, "[worker].toml");
+  const deep = launchRoot
+    ? path.join(
+        await mkdtemp(path.join(launchRoot, "worker-")),
+        "deep-scan-config.toml",
+      )
+    : path.join(dir, "[worker].toml");
   const plugin = path.join(dir, "plugin");
   const knowledge = path.join(dir, "knowledge");
   const cache = path.join(dir, "cache ");
@@ -1356,10 +1366,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
         access: "deny",
         path: { type: "glob_pattern", pattern },
       })),
-      ...[...literalFilesystemDenies, deep, home, literal].map((path) => ({
-        access: "deny",
-        path: { type: "path", path },
-      })),
+      ...[...literalFilesystemDenies, launchRoot ?? deep, home, literal].map(
+        (path) => ({
+          access: "deny",
+          path: { type: "path", path },
+        }),
+      ),
     ],
   };
   const permissionProfile = { type: "managed", file_system };
@@ -1375,7 +1387,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       glob_scan_max_depth: explicit ? 4 : 3,
       [source]: { ".": "read" },
       [literal]: "deny",
-      [deep]: { ".": "deny" },
+      [launchRoot ?? deep]: { ".": "deny" },
       [home]: { ".": "deny" },
       ...(explicit && { [plugin]: { ".": "read" } }),
       ...((explicit || process.platform !== "linux") && {
@@ -1792,9 +1804,13 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     });
     const overlay = worker.argv[worker.argv.indexOf("--profile") + 1];
     assert.match(overlay, /^codex_security_worker_/);
-    await assert.rejects(readFile(path.join(home, overlay + ".config.toml")), {
-      code: "ENOENT",
-    });
+    const name = overlay + ".config.toml";
+    assert.equal(
+      worker.profileFile,
+      path.join(await realpath(launchRoot ? path.dirname(deep) : home), name),
+    );
+    await assert.rejects(fs.lstat(path.join(home, name)), { code: "ENOENT" });
+    await assert.rejects(fs.lstat(worker.profileFile), { code: "ENOENT" });
     Object.assign(runtime, plainToml(worker.profileContents));
     if (explicit) {
       assert.deepEqual(model_providers, {
@@ -1968,9 +1984,17 @@ async function testWorkerRuntimeSettings(t: TestContext) {
     account: null,
     requiresOpenaiAuth: false,
   });
+  const account = {
+    ...os.userInfo(),
+    homedir: path.join(fixture.root, "[user]"),
+  };
+  t.mock.method(os, "userInfo", () => account);
+  syncBuiltinMocks(t);
+  const launchRoot = path.join(account.homedir, ".codex-security-launches");
+  await mkdir(launchRoot, { recursive: true, mode: 0o700 });
   const scans = [
     await configureScan(fixture.root, "inherited"),
-    await configureScan(fixture.root, "snapshot"),
+    await configureScan(fixture.root, "snapshot", launchRoot),
   ];
   const pinned = path.join(scans[1].ambient.CODEX_HOME, "snapshot.config.toml");
   const originalProfile = await readFile(pinned, "utf8");
@@ -2046,7 +2070,11 @@ async function testWorkerRuntimeSettings(t: TestContext) {
       syncBuiltinESMExports();
       await assert.rejects(scans[1].run(true), expected);
       assert.ok(temporaryProfile);
-      await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
+      await assert.rejects(fs.lstat(temporaryProfile), { code: "ENOENT" });
+      const snapshot = scans[1].ambient.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH!;
+      assert.deepEqual(await readdir(path.dirname(snapshot)), [
+        path.basename(snapshot),
+      ]);
       assert.equal(await readFile(pinned, "utf8"), originalProfile);
     }
   } finally {

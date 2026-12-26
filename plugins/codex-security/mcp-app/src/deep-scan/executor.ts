@@ -49,6 +49,7 @@ import {
   mergeConfigTables,
   takePrivateProfile,
   createTemporaryProfile,
+  sdkWorkerProfileDirectory,
 } from "./private-profile.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
@@ -106,6 +107,7 @@ interface CodexSdkWorkerRuntimeSettings {
   config: Record<string, unknown>;
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
+  profileDirectory?: string;
   profileOverlay?: Record<string, unknown>;
   profileMcpServerNames?: string[];
   profileWriterSettings?: ReturnType<typeof writerSettings>;
@@ -243,7 +245,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     const includePaths = artifactContext?.includePaths;
     let deepConfigFile: string | undefined;
     let includePathsFile: string | undefined;
-    let overlayPath: string | undefined;
+    let removeOverlay: (() => Promise<void>) | undefined;
     try {
       request.signal.throwIfAborted();
       const parentSandbox = this.modelSettings.parentSandbox;
@@ -543,9 +545,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           workerCodexHome(childEnv),
           runtimeSettings.profileOverlay,
           "worker",
+          runtimeSettings.profileDirectory,
         );
         nativeProfile = profile.name;
-        overlayPath = profile.path;
+        removeOverlay = profile.cleanup;
       }
       const limit = artifactServer && config?.stopAfterConsecutiveErrors;
       // The SDK iterator sends SIGTERM without waiting. A capped worker must
@@ -660,10 +663,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (event.type === "thread.started") {
               // Codex has loaded the profile. Discard the copy before a long
               // turn so a coordinator crash cannot strand it during inference.
-              if (overlayPath !== undefined) {
-                await fs.rm(overlayPath, { force: true });
-                overlayPath = undefined;
-              }
+              await removeOverlay?.();
+              removeOverlay = undefined;
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
               appendItemDiagnostic(diagnostics, event.item);
@@ -730,7 +731,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       // A failed revocation must not leave provider credentials behind.
       // Wait for every cleanup before the coordinator can reuse this output.
       const cleanup = await Promise.allSettled([
-        overlayPath && fs.rm(overlayPath, { force: true }),
+        removeOverlay?.(),
         deepConfigFile && finishWorkerDrafts(deepConfigFile),
         includePathsFile && fs.rm(includePathsFile, { force: true }),
       ]);
@@ -1275,6 +1276,9 @@ export async function workerRuntimeSettings(
     settings.config,
     nativeProfileConfig,
   );
+  if (settings.profileOverlay && workerConfigPath)
+    settings.profileDirectory =
+      await sdkWorkerProfileDirectory(workerConfigPath);
   const parentScanDirectory = environmentVariable(
     environment,
     "CODEX_SECURITY_SCAN_DIR",

@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
-import { mkdir, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, symlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { stringify } from "smol-toml";
 import { DEFAULT_DEPENDENCIES } from "../src/api.js";
 import { inlineToml } from "../src/config.js";
@@ -67,7 +67,9 @@ async function check(name: string, providers: string[]) {
   await using tmp = await scopedTemporaryDirectory("provider-test-");
   if (runTestInSubprocess(import.meta.path, name, { TMPDIR: tmp.path })) return;
   using spawns = spyOn(childProcess, "spawn");
-  const staged = providers.map(() => Promise.withResolvers<string>());
+  const staged = providers.map(() =>
+    Promise.withResolvers<{ profile: string; extra: string[] }>(),
+  );
   const probed = providers.map(() => Promise.withResolvers<void>());
 
   async function launch(provider: string, index: number) {
@@ -89,11 +91,18 @@ async function check(name: string, providers: string[]) {
     const linkedConfig = join(tmp.path, provider + "-dotfiles.toml");
     const managed = join(state, "codex-home", "config.toml");
     const token = "synthetic-credential-" + provider;
+    const literal =
+      scan && provider === "blue" ? "synthetic-credential-literal" : null;
     const auth: (string | null)[][] = [];
     let reply = "";
     let profile = "";
+    let files: string[] = [];
     using server = loopbackModel(async ({ body }, headers) => {
-      auth.push([headers.get("authorization"), headers.get("x-api-key")]);
+      auth.push([
+        headers.get("authorization"),
+        headers.get("x-api-key"),
+        headers.get("x-private"),
+      ]);
       if (auth.length === 1) {
         if (!scan) {
           const exec = spawns.mock.calls.find(
@@ -103,16 +112,35 @@ async function check(name: string, providers: string[]) {
           profile = join(exec[2]!.env!["CODEX_HOME"]!, "config.toml");
           expect(await Bun.file(profile).text()).toContain(token);
         }
-        staged[index]!.resolve(profile);
+        const extra: string[] = [];
+        if (scan) {
+          // Include saved replay settings and any additional native profiles.
+          for (const directory of new Set([
+            dirname(profile),
+            dirname(managed),
+          ])) {
+            for (const file of await readdir(directory)) {
+              const path = join(directory, file);
+              if (
+                path !== profile &&
+                /^codex_security_.*\.config\.(json|toml)$/.test(file)
+              )
+                extra.push(path);
+            }
+          }
+        }
+        staged[index]!.resolve({ profile, extra });
         // Hold all launches open until every shell has tried every staged file.
-        const files = [
-          ...(await Promise.all(staged.map((s) => s.promise))),
+        const launches = await Promise.all(staged.map((s) => s.promise));
+        files = [
+          ...launches.map((s) => s.profile),
           ...(name === mixed ? [] : [ambient, managed]),
           ...(scan
             ? [ambient, linkedConfig]
             : name === custom
               ? [linkedConfig]
               : []),
+          ...launches.flatMap((s) => s.extra),
         ];
         await Bun.write(
           join(repo.path, "probe.cjs"),
@@ -162,6 +190,7 @@ async function check(name: string, providers: string[]) {
       wire_api: "responses",
       base_url: new URL("/v1", server.url).href,
       requires_openai_auth: false,
+      ...(literal && { http_headers: { "X-Private": literal } }),
       ...(scan
         ? { env_http_headers: { "X-API-Key": "OPENAI_API_KEY" } }
         : { experimental_bearer_token: token }),
@@ -229,7 +258,9 @@ async function check(name: string, providers: string[]) {
       expect(status, cli.stderr.text() + cli.stdout.text()).toBe(0);
       expect(reply).toContain("READONLY");
     }
-    const expected = scan ? [null, token] : ["Bearer " + token, null];
+    const expected = scan
+      ? [null, token, literal]
+      : ["Bearer " + token, null, null];
     expect(auth).toEqual([expected, expected]);
     expect(await Bun.file(profile).exists()).toBe(false);
     expect(reply).toContain("export const decode");
@@ -238,9 +269,11 @@ async function check(name: string, providers: string[]) {
       // Staged validation credentials and the current session's profile are private.
       expect(reply).toContain("BLOCKED 0");
       expect(reply).toContain(`BLOCKED ${index}`);
-      expect(reply.match(/(?:READ|BLOCKED) \d/g)).toHaveLength(
-        providers.length + (scan ? 2 : 0),
-      );
+      if (scan) {
+        expect(reply).toContain(`BLOCKED ${files.indexOf(ambient)}`);
+        expect(reply).toContain(`BLOCKED ${files.indexOf(linkedConfig)}`);
+      }
+      expect(reply.match(/(?:READ|BLOCKED) \d+/g)).toHaveLength(files.length);
     } else expect(reply.match(/BLOCKED/g)).toHaveLength(4);
   }
 

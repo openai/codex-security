@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { realpath, rm, symlink } from "node:fs/promises";
+import { userInfo } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { stringify } from "smol-toml";
 import { isRecord } from "../record.js";
 import { writeWorkerProfile } from "./artifacts.js";
@@ -85,13 +87,45 @@ export function takePrivateProfile(
   return overlay;
 }
 
+// Only SDK snapshots live in the per-user directory denied to every launch.
+// Other hosts can supply snapshot paths in locations unsuitable for credentials.
+export async function sdkWorkerProfileDirectory(snapshot: string) {
+  const directory = dirname(await realpath(snapshot));
+  if (!basename(directory).startsWith("worker-")) return;
+  const root = join(
+    await realpath(userInfo().homedir),
+    ".codex-security-launches",
+  );
+  if (dirname(directory) === root) return directory;
+}
+
 export async function createTemporaryProfile(
   home: string,
   settings: Record<string, unknown>,
   role: "worker" | "parent",
+  directory = home,
 ) {
   const name = `codex_security_${role}_${randomUUID()}`;
   const path = join(home, name + ".config.toml");
-  await writeWorkerProfile(path, stringify(settings));
-  return { name, path };
+  const target = join(directory, basename(path));
+  await writeWorkerProfile(target, stringify(settings));
+  if (target !== path) {
+    try {
+      await symlink(target, path, "file");
+    } catch (error) {
+      await rm(target, { force: true });
+      throw error;
+    }
+  }
+  return {
+    name,
+    path,
+    async cleanup() {
+      try {
+        await rm(path, { force: true });
+      } finally {
+        if (target !== path) await rm(target, { force: true });
+      }
+    },
+  };
 }

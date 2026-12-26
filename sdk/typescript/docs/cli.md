@@ -209,14 +209,20 @@ per-launch variable names and clears them in tool shells. The provider
 profile and saved recipe contain variable names. Set the original variables
 again to use their current values when resuming.
 
-Deep worker snapshots and temporary validation homes can contain credentials.
-Local scans and validation deny shell access to their shared per-user directory.
-On Unix this requires a writable `/tmp/codex-security-launches-<uid>`,
-independent of `TMPDIR`. On Windows the directory is `.codex-security-launches`
-under the user profile. Validation defaults to the elevated Windows sandbox
-because the unelevated backend cannot enforce read restrictions. Temporary
-files are removed when validation exits or the SDK client closes. An abrupt
-exit can leave files behind.
+Local scans and validation block shell access to
+`.codex-security-launches` in the OS account's home directory. The directory
+must be writable and private. It holds Deep worker snapshots, validation
+homes, and the contents of profiles with literal credentials or other private
+settings. Native Codex looks up profiles by name, so the SDK links these files
+into the managed Codex home. On Windows those profiles require permission to
+create file symlinks, for example through Developer Mode. Validation defaults
+to the elevated Windows sandbox to enforce read restrictions.
+
+Temporary files are removed when validation exits or the SDK client closes.
+An abrupt exit can leave files behind. Saved private replay settings persist
+for resume. When removing a saved profile, remove both its link and the
+matching `codex_security_<id>.config.json` in `.codex-security-launches`.
+Deleting only the state directory leaves the private copy behind.
 
 Shells retain read access outside the checkout. Each run protects its own
 credential files, but a run using another home can still read persistent
