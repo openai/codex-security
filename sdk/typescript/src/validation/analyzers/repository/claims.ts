@@ -6,7 +6,7 @@ import {
 } from "../../advisory.js";
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
-import { pnpmRelease } from "../../../locked-node.js";
+import { pnpmVersions } from "../../../locked-node.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
@@ -36,7 +36,6 @@ import {
 export type { Claim, VerifiedUse, VerifiedDisposition };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
-import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { dependencyRecordHash } from "../../record-hash.js";
 import {
@@ -251,52 +250,6 @@ function identifier(value: string, pythonDistribution = false) {
     `(?<![\\p{L}\\p{N}_/+~-]|[\\p{L}\\p{N}]\\.)${escaped}(?![\\p{L}\\p{N}_/+~-]|\\.[\\p{L}\\p{N}])`,
     pythonDistribution ? "iu" : "u",
   );
-}
-
-// A package key holds an ID. An importer can also use a bare version.
-function pnpmVersions(name: string, excerpt: string) {
-  const versions: string[] = [];
-  visit(parseDocument(excerpt), {
-    Pair(_, { key, value }, path) {
-      if (!isScalar(key) || typeof key.value !== "string") return;
-      const parent = path.at(-2);
-      const section =
-        isPair(parent) && isScalar(parent.key) ? parent.key.value : undefined;
-      const fragment = path.length === 2;
-      const importer = key.value === name;
-      let id: unknown = key.value;
-      if (importer) {
-        if (
-          !fragment &&
-          section !== "dependencies" &&
-          section !== "devDependencies" &&
-          section !== "optionalDependencies"
-        )
-          return;
-        if (isMap(value)) id = value.get("version");
-        else if (isScalar(value)) id = value.value;
-        else return;
-      } else if (fragment) {
-        // Without the section header, a registry-prefixed ID can also be
-        // a workspace path. Require the package's resolution in that case.
-        if (
-          !key.value.startsWith("/") &&
-          !key.value.startsWith(name + "@") &&
-          !(isMap(value) && isMap(value.get("resolution")))
-        )
-          return;
-      } else if (
-        path.length !== 4 ||
-        (section !== "packages" && section !== "snapshots")
-      )
-        return;
-      if (typeof id !== "string") return;
-      const pin = pnpmRelease(id);
-      if (pin?.name === name) versions.push(pin.version);
-      else if (importer) versions.push(id.split(/[(_]/u)[0]!);
-    },
-  });
-  return versions;
 }
 
 // Keep each quoted version associated with its own dependency, even in a

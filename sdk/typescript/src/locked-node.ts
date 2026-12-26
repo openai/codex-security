@@ -1,4 +1,4 @@
-import { isMap, parseDocument } from "yaml";
+import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
@@ -48,7 +48,7 @@ export function npmPackages(text: string) {
 }
 
 // Parse the bare ID first: in name/1.2.3_peer@4, name isn't a host.
-export function pnpmRelease(id: string) {
+function pnpmRelease(id: string) {
   function release(key: string) {
     const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(key);
     if (match)
@@ -58,6 +58,59 @@ export function pnpmRelease(id: string) {
   if (pin) return pin;
   const host = /^[a-zA-Z0-9][\w.-]*(?:\+\d+)?\//u.exec(id);
   if (host) return release(id.slice(host[0].length));
+}
+
+// A citation can include package keys, importer versions, or just one entry.
+export function pnpmVersions(name: string, excerpt: string) {
+  const versions = new Set<string>();
+  const excluded = new Set<string>();
+  visit(parseDocument(excerpt, { schema: "failsafe" }), {
+    Pair(_, { key, value }, path) {
+      if (!isScalar(key) || typeof key.value !== "string") return;
+      const parent = path.at(-2);
+      const section = isPair(parent) ? String(parent.key) : undefined;
+      const fragment = path.length === 2;
+      const source = isMap(value) ? value.get("resolution") : undefined;
+      let pin;
+      if (key.value === name) {
+        if (
+          !fragment &&
+          !["dependencies", "devDependencies", "optionalDependencies"].includes(
+            section ?? "",
+          )
+        )
+          return;
+        if (!isMap(value) && !isScalar(value)) return;
+        const id = isMap(value) ? value.get("version") : value.value;
+        if (typeof id !== "string") return;
+        pin = pnpmRelease(name + "@" + id) ?? pnpmRelease(id);
+      } else {
+        if (fragment) {
+          // Without a section header, a registry ID could be a workspace path.
+          if (
+            !key.value.startsWith("/") &&
+            !key.value.startsWith(name + "@") &&
+            !isMap(source)
+          )
+            return;
+        } else if (
+          path.length !== 4 ||
+          (section !== "packages" && section !== "snapshots")
+        )
+          return;
+        pin = pnpmRelease(key.value);
+      }
+      if (pin?.name !== name) return;
+      if (
+        source !== undefined &&
+        (!isMap(source) || !registryResolution(source.toJSON()))
+      )
+        excluded.add(pin.version);
+      else versions.add(pin.version);
+    },
+  });
+  // An importer or snapshot cannot override an explicit non-registry source.
+  return [...versions].filter((version) => !excluded.has(version));
 }
 
 type Warn = (message: string) => void;
@@ -130,7 +183,7 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       }
     } else {
       if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
-      if (!registryResolution(asRecord(entry["resolution"]))) continue;
+      if (!registryResolution(entry["resolution"])) continue;
     }
     const pin = pnpmRelease(id);
     if (pin) pins.push(pin);
@@ -142,12 +195,14 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   return pins;
 }
 
-function registryResolution(source: Record<string, unknown> | undefined) {
+function registryResolution(source: unknown) {
+  if (source === undefined) return true;
   return (
-    !source?.["type"] &&
-    !source?.["directory"] &&
-    !source?.["repo"] &&
-    registryTarball(source?.["tarball"])
+    isRecord(source) &&
+    !source["type"] &&
+    !source["directory"] &&
+    !source["repo"] &&
+    registryTarball(source["tarball"])
   );
 }
 

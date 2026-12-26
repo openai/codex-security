@@ -1419,6 +1419,12 @@ importers:
       "  example.org/fixture-parser/4.1.2:\n    resolution: {integrity: synthetic}\n",
     "mirror/pnpm-lock.yaml":
       "dependencies:\n  fixture-parser: example.org/fixture-parser/4.1.0_helper@1.0.0\npackages:\n  example.org/fixture-parser@4.1.1(helper@1.0.0):\n",
+    "custom/pnpm-lock.yaml": `packages:
+  example.org/fixture-parser/1.0.0: {resolution: {tarball: 'https://example.org/fixture-parser/1.0.0'}}
+  example.org/fixture-parser/1.1.0: {resolution: {directory: ../local}}
+dependencies:
+  fixture-parser: example.org/fixture-parser/1.0.0
+`,
     "yarn.lock":
       'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
     "Cargo.lock":
@@ -1479,20 +1485,24 @@ importers:
       "version",
     );
   }
-  // Even when the citation omits "importers:", a path alone is ambiguous.
-  await expect(
-    verify(deployed, {
-      evidence: [
-        positive.evidence[0]!,
-        {
-          ...positive.evidence[1]!,
-          path: "pnpm-lock.yaml",
-          startLine: 5,
-          endLine: 5,
-        },
-      ],
-    }),
-  ).rejects.toThrow("version");
+  // Workspace paths and non-registry resolutions cannot establish a release,
+  // with or without their section headers.
+  for (const [path, startLine, endLine, version] of [
+    ["pnpm-lock.yaml", 5, 5, "1.0.0"],
+    ["custom/pnpm-lock.yaml", 1, 5, "1.0.0"],
+    ["custom/pnpm-lock.yaml", 1, 5, "1.1.0"],
+    ["custom/pnpm-lock.yaml", 2, 2, "1.0.0"],
+    ["custom/pnpm-lock.yaml", 3, 3, "1.1.0"],
+  ] as const)
+    await expect(
+      verify(deployed, {
+        version,
+        evidence: [
+          positive.evidence[0]!,
+          { ...positive.evidence[1]!, path, startLine, endLine },
+        ],
+      }),
+    ).rejects.toThrow("version");
   await verify(deployed, {
     caller: `${deployed} accepts unauthenticated calls.`,
   });
