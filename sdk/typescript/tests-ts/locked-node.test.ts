@@ -116,6 +116,9 @@ snapshots:
 test("pnpm retains unambiguous releases when IDs repeat in a package map or shard", () => {
   const rows = [
     "other@2.0.0: {}",
+    "other@2.0.0: {resolution: {tarball: https://example.org/other/download/other-2.0.0.tgz}}",
+    "mismatch@2.0.0: {}",
+    "mismatch@2.0.0: {resolution: {tarball: https://example.org/mismatch/download/mismatch-1.0.0.tgz}}",
     "codec@1.0.0: {resolution: {integrity: sha512-test}, dev: true}",
     "'codec@1.0.0': {resolution: {integrity: sha512-test, tarball: https://registry.npmjs.org/codec/-/codec-1.0.0.tgz}}",
     "fork@3.0.0: {}",
@@ -141,7 +144,7 @@ test("pnpm retains unambiguous releases when IDs repeat in a package map or shar
       ).toEqual(["codec", "other"]);
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain(path);
-      expect(warnings[0]).toMatch(/4 duplicate.*3 skipped/i);
+      expect(warnings[0]).toMatch(/6 duplicate.*4 skipped/i);
     }
   }
 });
