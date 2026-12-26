@@ -1183,6 +1183,52 @@ describe("patch outcomes", () => {
     expect(() => f.git("cat-file", "-e", updated)).toThrow();
   });
 
+  test("standard snapshots refresh gitlinks without running submodule filters", async () => {
+    await using f = await repositoryFixture();
+    await mkdir(f.path("nested"));
+    f.git(
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--",
+      f.directory,
+      "dependency",
+    );
+    const child = f.path("dependency");
+    await writeFile(join(child, ".gitattributes"), "app.ts filter=fixture\n");
+    gitIn(child, "add", ".gitattributes");
+    gitIn(child, "commit", "-qm", "Track filter attributes");
+    f.git("add", "dependency");
+    f.git("commit", "-qm", "Track submodule");
+    const before = gitIn(child, "rev-parse", "HEAD");
+    gitIn(child, "commit", "--allow-empty", "-qm", "Advance submodule");
+    const after = gitIn(child, "rev-parse", "HEAD");
+    gitIn(child, "update-ref", "HEAD", before, after);
+    gitIn(
+      child,
+      "config",
+      "filter.fixture.clean",
+      "echo ran > ../.git/callback && cat",
+    );
+    await writeFile(join(child, "app.ts"), "changed!\n");
+    await utimes(join(child, "app.ts"), 1, 1);
+
+    await f.expectChanges(["root.txt"], () => f.write("root.txt"));
+    await f.expectChanges(
+      ["dependency", "nested/new.ts"],
+      async () => {
+        gitIn(child, "update-ref", "HEAD", after, before);
+        await f.write("nested/new.ts");
+      },
+      f.path("nested"),
+    );
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(join(child, "app.ts"), "utf8")).toBe("changed!\n");
+  });
+
   test.each([
     ["project", true],
     ["..", true],

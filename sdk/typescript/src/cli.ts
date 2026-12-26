@@ -12621,6 +12621,7 @@ async function snapshotPatchTree(
           entries,
         );
       }
+      const { refreshPatchFiles } = await import("./multi-pass/patch.js");
       if (privateGit) {
         // Let the original repository select untracked paths by its ignore
         // rules without asking it to convert any worktree contents.
@@ -12637,15 +12638,13 @@ async function snapshotPatchTree(
           undefined,
           false,
         );
-        const { refreshTrackedPatchFiles } =
-          await import("./multi-pass/patch.js");
-        await refreshTrackedPatchFiles(worktree, sourcePathspecs.slice(1));
+        await refreshPatchFiles(worktree, sourcePathspecs.slice(1), "--update");
         if (others)
           await worktree(
             ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
             others,
           );
-      } else await run(["add", "--all", ...sourcePathspecs]);
+      } else await refreshPatchFiles(run, sourcePathspecs.slice(1), "--all");
       await preserveLfsExtensions(run);
       const tree = await worktree(["write-tree"]);
       if (!localInputs || localInputs.present) return tree;
