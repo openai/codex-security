@@ -1,4 +1,5 @@
 import { unzipSync } from "fflate";
+import { fromBufferPromise } from "yauzl";
 import { z } from "zod";
 import { isExternalSource } from "./dependency-sources.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
@@ -29,6 +30,80 @@ export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 export const sarifAlternative =
   "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.";
 
+// MAL records describe malicious packages, outside the CVE review.
+const isAdvisory = (name: string) =>
+  name.endsWith(".json") && !name.startsWith("MAL-");
+
+// Read the directory before the advisory runs. Adjacent runs separated
+// by less than 1 MB are cheaper to fetch together.
+async function* advisoryRanges(bytes: Buffer, signal: AbortSignal) {
+  const zip = await fromBufferPromise(bytes);
+  // yauzl starts at the ZIP or ZIP64 central directory.
+  const directory = Number(zip.readEntryCursor);
+  yield { start: directory, end: bytes.length };
+  // OSV lists local records in file order. Keep only the current run,
+  // falling back to a full download for an unordered directory.
+  let previous = -1;
+  let run: { start: number; end: number } | undefined;
+  for await (const entry of zip.eachEntry()) {
+    signal.throwIfAborted();
+    const start = entry.relativeOffsetOfLocalHeader;
+    if (start <= previous || start >= directory)
+      throw new Error("Unsupported ZIP offset.");
+    previous = start;
+    if (!isAdvisory(entry.fileName)) {
+      if (run?.end === directory) run.end = start;
+    } else if (run && start - run.end < 1_000_000) {
+      run.end = directory;
+    } else {
+      if (run) yield run;
+      run = { start, end: directory };
+    }
+  }
+  if (run) yield run;
+}
+
+async function fetchArchive(
+  get: (range: string) => Promise<Response>,
+  signal: AbortSignal,
+) {
+  // ZIP end record plus the maximum comment length.
+  const suffixSize = 22 + 0xffff;
+  const tail = await get(`-${suffixSize}`);
+  if (tail.status === 200) return tail.bytes();
+  const tag = tail.headers.get("etag") ?? "";
+  const size = Number(tail.headers.get("content-range")?.split("/")[1]);
+  if (!/^"[^"]+"$/u.test(tag) || size > 0xffffffff) {
+    await tail.body?.cancel();
+    throw new Error("Unsupported archive range.");
+  }
+  const read = async (part: Response, start: number, end: number) => {
+    if (
+      part.headers.get("etag") !== tag ||
+      part.headers.get("content-range") !== `bytes ${start}-${end - 1}/${size}`
+    ) {
+      await part.body?.cancel();
+      throw new Error("Unexpected range response.");
+    }
+    const bytes = Buffer.from(await part.arrayBuffer());
+    if (bytes.length !== end - start) throw new Error("Incomplete range.");
+    return bytes;
+  };
+  const tailStart = Math.max(0, size - suffixSize);
+  const suffix = await read(tail, tailStart, size);
+  if (tailStart === 0) return suffix;
+  const zip = Buffer.alloc(size);
+  suffix.copy(zip, tailStart);
+  for await (const { start, end: stop } of advisoryRanges(zip, signal)) {
+    const end = Math.min(stop, tailStart);
+    if (start >= end) continue;
+    const part = await get(`${start}-${end - 1}`);
+    if (part.status === 200) return part.bytes();
+    (await read(part, start, end)).copy(zip, start);
+  }
+  return zip;
+}
+
 // Download by ecosystem so private package names and versions stay local.
 async function* fetchAdvisories(
   ecosystem: string,
@@ -36,19 +111,31 @@ async function* fetchAdvisories(
   request: LeadRequest,
 ) {
   const url = `https://osv-vulnerabilities.storage.googleapis.com/${ecosystem}/all.zip`;
-  try {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  const get = async (range?: string) => {
     const response = await request(url, {
+      ...(range && { headers: { range: `bytes=${range}` } }),
       redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+      signal: deadline,
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`HTTP ${response.status}`);
+    if (response.status === 200 || (range && response.status === 206))
+      return response;
+    await response.body?.cancel();
+    throw new Error(`HTTP ${response.status}`);
+  };
+  const unzip = (archive: Uint8Array) =>
+    unzipSync(archive, { filter: ({ name }) => isAdvisory(name) });
+  try {
+    let files;
+    // Only these supported ecosystems have large runs of MAL records.
+    if (ecosystem === "npm" || ecosystem === "PyPI") {
+      try {
+        files = unzip(await fetchArchive(get, deadline));
+      } catch {
+        deadline.throwIfAborted();
+      }
     }
-    // MAL records describe malicious packages, outside the CVE review.
-    const files = unzipSync(new Uint8Array(await response.arrayBuffer()), {
-      filter: ({ name }) => name.endsWith(".json") && !name.startsWith("MAL-"),
-    });
+    files ??= unzip(await (await get()).bytes());
     const names = Object.keys(files).sort();
     if (!names.length) throw new Error("Empty vulnerability archive.");
     // ZIP entry order can change between downloads of the same advisories.
