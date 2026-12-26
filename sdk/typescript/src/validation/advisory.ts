@@ -638,6 +638,15 @@ const releaseOrder = new Map([
   ["RubyGems", compareRubyVersions],
 ]);
 
+// GitHub advisories can shorten or zero-pad a boundary, such as 0.62 or 19.03.9.
+// Like OSV, fill missing parts with zero and drop the padding.
+function semverBoundary(boundary: string) {
+  const parts = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/u.exec(boundary);
+  if (!parts) return boundary;
+  const [, major, minor = "0", patch = "0"] = parts;
+  return `${major}.${minor}.${patch}`.replace(/\b0+(?=\d)/gu, "");
+}
+
 // OSV events may arrive in any order. The latest transition reached by this
 // release decides its status. Limits apply to the entire timeline.
 function inRange(
@@ -645,13 +654,12 @@ function inRange(
   range: Range,
   ecosystem: string,
 ): boolean | undefined {
+  if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
+  const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
   function compare(left: string, right: string) {
-    if (range.type === "SEMVER") return compareVersions("semver", left, right);
-    if (range.type !== "ECOSYSTEM") return;
+    if (semver) return compareVersions("semver", left, right);
     if (ecosystem === "Maven") return compareMavenVersions(left, right);
     if (ecosystem === "PyPI") return comparePythonVersions(left, right);
-    if (semverEcosystems.has(ecosystem))
-      return compareVersions("semver", left, right);
     return releaseOrder.get(ecosystem)?.(left, right);
   }
   if (compare(version, version) === undefined) return;
@@ -675,12 +683,13 @@ function inRange(
   let affectedFromBeginning = false;
   let beforeAnyLimit = false;
   for (const event of range.events) {
-    const [name, boundary] = Object.entries(event)[0]!;
+    const [name, value] = Object.entries(event)[0]!;
     kinds.add(name);
-    if (name === "introduced" && boundary === "0") {
+    if (name === "introduced" && value === "0") {
       affectedFromBeginning = true;
       continue;
     }
+    const boundary = semver ? semverBoundary(value) : value;
     if (name === "limit" && boundary.includes("*")) {
       beforeAnyLimit = true;
       continue;
