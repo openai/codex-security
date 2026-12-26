@@ -166,6 +166,14 @@ if (process.platform !== "win32")
     process.env.CODEX_SECURITY_GIT = cellarGit;
     assert.equal(app.setupTools(repo).git, cellarGit);
     process.env.CODEX_SECURITY_GIT = brewGit;
+    // A Cellar path alone does not make a shell wrapper a native Git.
+    mkdirSync(join(prefix, "Cellar/git/2/bin"), { recursive: true });
+    writeFileSync(join(prefix, "Cellar/git/2/bin/git"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
+    });
+    symlinkSync("../Cellar/git/2/bin/git", brewGit);
+    assert.throws(() => app.setupTools(repo), refused);
+    rmSync(brewGit);
     symlinkSync("../Cellar/git/1/bin/git", brewGit);
     for (const target of [prefix, join(prefix, "lib")])
       assert.throws(() => app.setupTools(target), refused);

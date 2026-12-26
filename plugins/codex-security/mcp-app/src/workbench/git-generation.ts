@@ -78,18 +78,23 @@ function homebrewGit(
   cwd: string,
   git: string,
   roots: Set<string>,
-  launch: string[],
+  launch: Set<string>,
 ) {
   if (cwd !== loadedPluginRoot) return;
   const prefix = /^(.+)\/Cellar\/node(?:@\d+)?\/[^/]+\/bin\/node$/u.exec(
     process.execPath,
   )?.[1];
-  if (!prefix || !isWithin(join(prefix, "lib/node_modules"), cwd)) return;
-  const external = protectedHostPathResolver(cwd, [
-    ...roots,
-    ...launch.filter((root) => root !== prefix),
-  ]);
-  const binary = external(git);
+  if (
+    !prefix ||
+    !launch.has(prefix) ||
+    !isWithin(join(prefix, "lib/node_modules"), cwd)
+  )
+    return;
+  const protectedLaunch = new Set(launch);
+  protectedLaunch.delete(prefix);
+  const binary = protectedHostPathResolver(cwd, [...roots, ...protectedLaunch])(
+    git,
+  );
   if (
     binary &&
     (git === join(prefix, "bin/git") || git === binary) &&
@@ -110,11 +115,10 @@ export function repositoryTools(
 ) {
   const cwd = process.cwd();
   // Keep launch boundaries separate. A saved or requested prefix is always protected.
-  const launch = launchBoundary(cwd).flatMap((path) =>
-    [...new Set([path, resolvedPathText(path, true)])].flatMap((spelling) => [
-      ...checkoutBoundaries(spelling),
-    ]),
-  );
+  const launch = new Set<string>();
+  for (const path of launchBoundary(cwd))
+    for (const spelling of new Set([path, resolvedPathText(path, true)]))
+      for (const root of checkoutBoundaries(spelling)) launch.add(root);
   const external = protectedHostPathResolver(cwd, [...roots, ...launch]);
   const stat = process.platform === "linux" ? "/usr/bin/stat" : undefined;
   if (stat && (!external(stat) || toolHeader(stat) !== "native")) return;
