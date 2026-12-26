@@ -10,6 +10,7 @@ import { asRecord } from "./record.js";
 import {
   continuumClient,
   continuumCommand,
+  continuumId,
   type ContinuumClient,
   type ContinuumRequest,
 } from "./continuum-collector.js";
@@ -701,11 +702,12 @@ export class ContinuumValidationProvider implements ValidationProvider {
     const status = text(current["status"]);
     const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status);
     const issueId = linkedIssueId(current)?.trim();
-    if (terminal || !issueId) {
+    if (terminal || !issueId || !continuumId.validate(issueId)) {
       delete submission.issueId;
       delete submission.issueArn;
       if (!terminal) {
         submission.issueUnlinked = true;
+        if (issueId) throw new Error("Continuum returned an invalid issue ID.");
         return;
       }
       delete submission.issueUnlinked;

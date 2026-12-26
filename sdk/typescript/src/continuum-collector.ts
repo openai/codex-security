@@ -18,7 +18,7 @@ import { array, record } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 const execFile = promisify(execFileCallback);
-const continuumId = z
+export const continuumId = z
   .string()
   .regex(
     /^[a-z0-9]{1,64}$/u,
@@ -174,20 +174,24 @@ export type ContinuumRequest = Awaited<ReturnType<typeof continuumCommand>>;
 export type ContinuumClient = ReturnType<typeof continuumClient>;
 
 export function continuumClient(environmentId: string, send: ContinuumRequest) {
+  continuumEnvironmentId.parse(environmentId);
   const request = (operation: string, ...args: string[]) =>
     send(operation, ["--environment-id", environmentId, ...args]);
-  const getIssue = (id: string) => request("get-code-issue", "--issue-id", id);
+  const issueRequest = (operation: string, id: string, ...args: string[]) =>
+    request(operation, "--issue-id", continuumId.parse(id), ...args);
+  const getIssue = (id: string) => issueRequest("get-code-issue", id);
   return {
     getEnvironment: () => request("get-environment"),
     getIntegration: (id: string) =>
-      send("get-integration", ["--integration-id", id]),
+      send("get-integration", ["--integration-id", continuumId.parse(id)]),
     listIssues: () => request("list-code-issues"),
     getIssue,
-    getFinding: (id: string) => request("get-code-finding", "--finding-id", id),
+    getFinding: (id: string) =>
+      request("get-code-finding", "--finding-id", continuumFindingId.parse(id)),
     async listArtifacts(id: string, kind?: string) {
       const filter = kind ? ["--artifact-type", kind] : [];
       return completeList(
-        await request("list-code-issue-artifacts", "--issue-id", id, ...filter),
+        await issueRequest("list-code-issue-artifacts", id, ...filter),
         "issue artifact",
       );
     },
@@ -203,12 +207,11 @@ export function continuumClient(environmentId: string, send: ContinuumRequest) {
       issueId: string,
       { id, type }: { id: string; type: string },
     ) {
-      const artifact = await request(
+      const artifact = await issueRequest(
         "get-code-issue-artifact",
-        "--issue-id",
         issueId,
         "--artifact-id",
-        id,
+        continuumId.parse(id),
       );
       if (artifact["artifactId"] !== id || artifact["artifactType"] !== type)
         throw new CodexSecurityError(
