@@ -1674,6 +1674,64 @@ test("only safe Markdown links outside inline code and commands become clickable
   expect(t.raw()).not.toContain(pathToFileURL("/tmp/example.md").href);
 });
 
+test.each([false, true])(
+  "a wrapped link stays clickable only on its own text (color=%s)",
+  (color) => {
+    using t = terminal({ color }, 32);
+    record(
+      t.dashboard,
+      "links",
+      "See [artifact reference](https://example.test/a) and [next](https://example.test/b)",
+    );
+    const links = () =>
+      Array.from(
+        t
+          .raw()
+          .matchAll(
+            /\u001B\]8;;([^\u0007]+)\u0007([^\u001B]+)\u001B\]8;;\u0007/gu,
+          ),
+        (match) => [match[1], match[2]],
+      );
+    expect(links()).toEqual([
+      ["https://example.test/a", "artifact"],
+      ["https://example.test/a", "reference"],
+      ["https://example.test/b", "next"],
+    ]);
+    fits(t.frame(), 32, 24);
+
+    const repeated = "X".repeat(17);
+    record(
+      t.dashboard,
+      "links",
+      `\u001B[31m[Long label ${repeated}](https://example.test/a)\u001B[0m X ` +
+        "[unsafe](https://example.test/\u001B[31mblocked)",
+    );
+    expect(links()).toEqual([
+      ["https://example.test/a", "Long label"],
+      ["https://example.test/a", repeated],
+    ]);
+    expect(t.frame()).toContain("X unsafe");
+    fits(t.frame(), 32, 24);
+
+    record(
+      t.dashboard,
+      "links",
+      "\u001B]2;title [hidden](https://example.test/hidden)\u0007ordinary",
+    );
+    expect(links()).toEqual([]);
+    expect(t.frame()).toContain("ordinary");
+    expect(t.raw()).not.toContain("hidden");
+
+    record(
+      t.dashboard,
+      "links",
+      "\u001B]!!!before\u001B[31mafter\u001B[0m\u0007\u0085 [link](https://example.test/a)",
+    );
+    expect(links()).toEqual([["https://example.test/a", "link"]]);
+    expect(t.frame()).toContain("beforeafter");
+  },
+);
+
 test("link labels cannot select text inside an earlier hyperlink target", () => {
   using t = terminal({ color: true });
   record(
