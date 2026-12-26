@@ -1738,7 +1738,9 @@ hours. Explicit settings override lower-priority configuration across units.
 At the winning source, conflicting minute/hour durations are errors; equivalent
 durations are accepted.
 Set `stopAfterConsecutiveErrors` in the SDK or
-`scan.deep.stop_after_consecutive_errors` in a project file; it has no CLI flag.
+`scan.deep.stop_after_consecutive_errors` in a project file. It limits consecutive
+failed workers and consecutive failed draft calls within each worker attempt.
+There is no CLI flag for this setting.
 `--codex` does not configure deep-scan settings. `--stop-after-no-new` counts
 consecutive runs without new issues. See
 [Deep settings and limits](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-settings-and-limits).

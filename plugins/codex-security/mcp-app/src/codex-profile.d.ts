@@ -2,7 +2,7 @@ import type * as SDK from "@openai/codex-sdk";
 
 export interface CodexProfileOptions extends Omit<SDK.CodexOptions, "config"> {
   codexPathOverride: string;
-  profileName: string;
+  profileName?: string;
   requestedPermissionProfile?: string;
   config?: Record<string, unknown>;
 }
