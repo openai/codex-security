@@ -76,6 +76,21 @@ replace (
   ]);
 });
 
+test("go.mod skips workspace modules that have no download path", () => {
+  const mod = `module example.org/api
+require (
+  example.org/lib v1.0.0
+  shared v0.0.0
+  tools/gen.v2 v0.0.0
+  fork v0.0.0
+)
+replace fork => example.org/fork v1.2.0`;
+  expect(lockfileParser("api/go.mod")!(mod)).toEqual([
+    { ecosystem: "Go", name: "example.org/lib", version: "v1.0.0" },
+    { ecosystem: "Go", name: "example.org/fork", version: "v1.2.0" },
+  ]);
+});
+
 test("go.mod matches escaped names and versions before applying replacements", () => {
   const mod = String.raw`module example.org/app
 require(
@@ -107,6 +122,7 @@ source = {registry = "https://pypi.org/simple"}`,
     ["Cargo.lock", "package = 1"],
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
+    ["go.mod", "require shared latest"],
     ["go.mod", 'replace example.org/lib => "../unclosed'],
     ["go.mod", 'replace example.org/lib => "../bad\\q"'],
     ["go.mod", 'replace example.org/lib => "../local" v1.0.0'],

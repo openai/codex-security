@@ -193,6 +193,14 @@ function goRequirements(text: string) {
     const replacement = exact.get(pair) ?? wildcard.get(pair.split(" ", 1)[0]!);
     // A single replacement operand is a local directory. Never follow it.
     if (replacement?.length === 1) continue;
+    // Go downloads a module only if its first path element has a dot. A
+    // workspace supplies the others from the checkout.
+    if (
+      !replacement &&
+      /^[^\s./]+[\s/]/u.test(pair) &&
+      goModule("example.org/" + pair)
+    )
+      continue;
     const pin = goModule(replacement?.join(" ") ?? pair);
     if (!pin) throw new Error("Invalid go.mod module release.");
     pins.push(pin);
