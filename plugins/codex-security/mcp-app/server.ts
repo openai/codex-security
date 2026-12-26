@@ -360,7 +360,7 @@ const scanMutationSchema = {
   ),
 };
 const contextTiming =
-  "Standard and diff scans use the new context in the next phase. A started Deep Scan keeps its original context.";
+  "Standard and diff scans use the new context in the next phase. A Deep Scan coordinator keeps the context it started with.";
 const scanContextUpdateSchema = {
   ...scanMutationSchema,
   maxTimeMinutes: z
@@ -1453,13 +1453,12 @@ export function createCodexSecurityServer(): McpServer {
   }) => {
     const updated = await workbench("update-scan-context", input);
     const context = input.threadId ? modelScanContext(updated) : updated;
-    const progress = asRecord(asRecord(context.scan)?.progress);
-    if (progress?.independentReviews) {
-      const instructions =
-        "Saved. This Deep Scan keeps its original context. Using a different context requires a new Deep Scan.";
-      return scanActionResult({ ...context, instructions }, instructions);
-    }
-    return scanActionResult(context, "Updated Codex Security scan context.");
+    return scanActionResult(
+      context,
+      typeof context.instructions === "string"
+        ? context.instructions
+        : "Updated Codex Security scan context.",
+    );
   };
 
   modelTools.write(
