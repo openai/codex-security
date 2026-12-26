@@ -111,9 +111,10 @@ const cards: Readonly<Record<string, ReturnType<typeof card>>> = {
   "openai.gpt-5.6-cyber": card(
     "56-cyber",
     offer({ regional: ["us-east-2"] }, [13.75, 1.375, 17.1875, 82.5]),
-    // The card prices Geo CRIS in its GovCloud (US-East) table only.
+    // Both GovCloud sources have the same Geo rate. West is listed at
+    // https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/us-gov-west-1/index.csv
     offer(
-      { regional: ["us-gov-east-1"], "us-gov": ["us-gov-east-1"] },
+      { regional: ["us-gov-east-1"], "us-gov": gov },
       [16.875, 1.6875, 21.09375, 101.25],
     ),
   ),
