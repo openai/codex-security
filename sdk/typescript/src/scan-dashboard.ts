@@ -9,6 +9,7 @@ import {
   type TerminalStream,
 } from "./terminal-stream.js";
 import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
+import { submillisecondDigits } from "./timestamps.js";
 import { isRecord } from "./record.js";
 import type { ScanAuthMode, ScanBudget } from "./api.js";
 import type { ScanModelConfiguration } from "./config.js";
@@ -186,6 +187,7 @@ export class ScanDashboard {
   >();
   readonly #details: (ScanSessionEvent & {
     recordedAt: number;
+    fraction: string;
     row: number;
   })[] = [];
   #detailsCache: {
@@ -717,6 +719,10 @@ export class ScanDashboard {
       recordedAt: Number.isNaN(recordedAt)
         ? this.#options.clock.now()
         : recordedAt,
+      fraction:
+        typeof timestamp === "string" && Number.isFinite(recordedAt)
+          ? submillisecondDigits(timestamp)
+          : "",
     };
     const detailRows = () => this.#activityLines(this.#width()).length;
     const offset = this.#scrollOffset;
@@ -734,7 +740,10 @@ export class ScanDashboard {
     }
     const index =
       this.#details.findLastIndex(
-        (event) => event.recordedAt <= entry.recordedAt,
+        (event) =>
+          event.recordedAt < entry.recordedAt ||
+          (event.recordedAt === entry.recordedAt &&
+            event.fraction <= entry.fraction),
       ) + 1;
     const anchor =
       firstRow < previousRows && index < this.#details.length
