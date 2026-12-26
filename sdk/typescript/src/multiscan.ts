@@ -4,6 +4,7 @@ import {
   notify,
   parseJson,
 } from "./value.js";
+import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { type BigIntStats, constants, realpathSync } from "node:fs";
@@ -37,7 +38,13 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import Papa from "papaparse";
 import { z } from "zod";
 import type { CodexSecurity, ScanOptions } from "./api.js";
+import { environmentEntry } from "./auth.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
+import {
+  awsCredentialKeys,
+  githubTokenKeys,
+  localToolEnvironment,
+} from "./multi-pass/environment.js";
 import {
   ContractSchemaError,
   expectedCoverageMode,
@@ -2126,13 +2133,25 @@ function parseInventory(
   });
 }
 
+function scpRepository(source: string) {
+  // Git recognizes explicit remote helpers and Windows drive prefixes before SCP.
+  if (
+    source.includes("://") ||
+    /^(?:[\\/]|.:\\|[a-zA-Z0-9][a-zA-Z0-9+.-]*::|rsync:)/u.test(source) ||
+    (process.platform === "win32" && /^.:/u.test(source))
+  )
+    return;
+  // SSH usernames can include a domain separator or another '@'.
+  return /^(?:([^/\s:]+)@)?(?:\[[^\]\s/\\]+\]|[^@:\s/\\]+):.+$/u.exec(source);
+}
+
 function normalizeRepository(repository: string, directory: string): string {
   if (!repository || repository.length > 4096 || repository.includes("\0")) {
     throw new Error(
       "Multiscan repositories must be safe local paths or Git URLs.",
     );
   }
-  if (/^[^@\s/:]+@[^:\s/]+:.+$/u.test(repository)) return repository;
+  if (scpRepository(repository)?.[1]) return repository;
   if (!repository.includes("://")) {
     const path = resolveTargetPath(repository, directory);
     if (process.platform !== "win32") return path;
@@ -2164,16 +2183,54 @@ function normalizeRepository(repository: string, directory: string): string {
   return repository;
 }
 
+// The AWS CLI CodeCommit helper signs HTTPS requests with session credentials.
+// Match regional endpoints, including FIPS and interface VPC endpoints.
+const codeCommitHost =
+  /^(?:vpce-[a-z0-9-]+\.)?git-codecommit(?:-fips)?\.[a-z]+(?:-[a-z]+)+-\d+\.(?:vpce\.)?amazonaws\.(?:com(?:\.cn)?|eu)$/u;
+
+// Check the rewritten transport and return an authority only for HTTPS.
+function fetchAuthority(
+  repository: string,
+  source: string,
+): string | undefined {
+  if (isAbsolute(repository)) {
+    if (source !== repository)
+      throw new Error(
+        "Git redirected the selected local bulk-scan repository.",
+      );
+    return;
+  }
+  if (/^(?:ssh|git\+ssh|ssh\+git):\/\//u.test(source) || scpRepository(source))
+    return;
+  const host = /^https:\/\/([^/?#]+)/u.exec(source)?.[1];
+  if (!host)
+    throw new Error(
+      "Bulk-scan remote repositories must resolve to HTTPS or SSH.",
+    );
+  return httpsAuthority(host) || undefined;
+}
+
 async function checkoutRevision(
   task: MultiscanTask,
   path: string,
   signal?: AbortSignal,
   githubHost?: string,
 ): Promise<void> {
-  const environment = { ...process.env };
-  for (const name of Object.keys(environment)) {
-    if (UNSUPPORTED_GIT_ENVIRONMENT.has(name.toUpperCase()))
-      delete environment[name];
+  const environment = localToolEnvironment(process.env);
+  const host =
+    githubHost ||
+    environmentEntry(environment, "CODEX_SECURITY_GIT_HOST") ||
+    environmentEntry(environment, "GH_HOST")?.trim() ||
+    "github.com";
+  const githubTokens: NodeJS.ProcessEnv = {};
+  const awsCredentials: NodeJS.ProcessEnv = {};
+  for (const name of Object.keys(process.env)) {
+    const key = name.toUpperCase();
+    if (githubTokenKeys.has(key)) githubTokens[name] = process.env[name];
+    else if (awsCredentialKeys.has(key))
+      awsCredentials[name] = process.env[name];
+    else if (!UNSUPPORTED_GIT_ENVIRONMENT.has(key)) continue;
+    delete environment[name];
   }
   environment["GIT_TERMINAL_PROMPT"] = "0";
   environment["GIT_LFS_SKIP_SMUDGE"] = "1";
@@ -2187,7 +2244,11 @@ async function checkoutRevision(
   if (command === null) {
     throw new Error("Git is not available on a trusted PATH.");
   }
-  const git = async (...args: string[]): Promise<string> => {
+  const offline = { ...command.environment, GIT_ALLOW_PROTOCOL: "" };
+  const git = async (
+    args: string[],
+    env: NodeJS.ProcessEnv = offline,
+  ): Promise<Buffer> => {
     signal?.throwIfAborted();
     // Use the resolved absolute path so Windows PATHEXT cannot prefer a
     // .bat/.cmd shim over the trusted executable selected above.
@@ -2196,29 +2257,80 @@ async function checkoutRevision(
       [
         "-c",
         "core.hooksPath=/dev/null",
-        ...buildGitHubCredentialArgs(githubHost),
+        "-c",
+        "core.fsmonitor=false",
         "-C",
         path,
         ...args,
       ],
-      { env: command.environment, signal },
+      { env, signal, encoding: "buffer" },
     );
-    return result.stdout.trim();
+    return result.stdout;
   };
-  await git("init", "--quiet");
-  await git(
-    "fetch",
-    "--quiet",
-    "--no-tags",
-    "--depth=1",
+  await git(["init", "--quiet"]);
+  // Inspect Git's rewrite without contacting the source. Setting an allowlist
+  // on fetch would override stricter protocol.*.allow settings from the host.
+  const sourceBytes = await git([
+    "ls-remote",
+    "--get-url",
     "--",
     task.repository,
-    task.revision,
+  ]);
+  if (!isUtf8(sourceBytes))
+    throw new Error(
+      "Git's rewritten repository path or URL must be valid UTF-8.",
+    );
+  // Git emits LF even on Windows. A preceding CR belongs to the URL.
+  const source = sourceBytes.toString("utf8").replace(/\n$/u, "");
+  const authority = fetchAuthority(task.repository, source);
+  const github = authority === httpsAuthority(host);
+  const credentials = github
+    ? githubTokens
+    : authority && codeCommitHost.test(authority)
+      ? awsCredentials
+      : undefined;
+  const authenticated = Object.keys(credentials ?? {}).length > 0;
+  // Fetch the original name so Git applies the rewrite exactly once.
+  await git(
+    [
+      ...(github ? buildGitHubCredentialArgs(githubHost) : []),
+      // URL-specific settings outrank the generic setting. --config-env keeps
+      // an '=' in the repository path from changing the configuration key.
+      ...(authenticated
+        ? [
+            "-c",
+            "http.followRedirects=false",
+            `--config-env=http.${source}.followRedirects=CODEX_SECURITY_GIT_FOLLOW_REDIRECTS`,
+          ]
+        : []),
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--depth=1",
+      "--",
+      task.repository,
+      task.revision,
+    ],
+    {
+      ...command.environment,
+      ...credentials,
+      ...(authenticated
+        ? { CODEX_SECURITY_GIT_FOLLOW_REDIRECTS: "false" }
+        : {}),
+    },
   );
-  await git("checkout", "--quiet", "--detach", "FETCH_HEAD");
-  if ((await git("rev-parse", "HEAD")).toLowerCase() !== task.revision) {
+  await git(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+  const head = (await git(["rev-parse", "HEAD"]))
+    .toString("utf8")
+    .replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
+  if (head.toLowerCase() !== task.revision) {
     throw new Error("Git checkout revision did not match the pinned SHA.");
   }
+}
+
+function httpsAuthority(host: string): string {
+  return host.toLowerCase().replace(/:443$/u, "");
 }
 
 export function buildGitHubCredentialArgs(host: string | undefined): string[] {
@@ -2230,7 +2342,7 @@ export function buildGitHubCredentialArgs(host: string | undefined): string[] {
     throw new Error("GitHub credential host is invalid.");
   }
   if (
-    url.host !== host.toLowerCase() ||
+    url.host !== httpsAuthority(host) ||
     url.pathname !== "/" ||
     url.username ||
     url.password ||
