@@ -107,6 +107,7 @@ test.each(["index", "receipt"])(
     expect(observed.at(-1)).toEqual([0.065, false]);
     expect(measurement).toMatchObject({
       usage: mixed,
+      cost: { estimatedUsd: 0.065 },
       coverage: "partial",
       coverageScope: ["thread:leads", "thread:standard"],
       warnings: ["usage_scope_incomplete"],
@@ -634,27 +635,30 @@ test.each([true, false])(
   },
 );
 
-test("holds the latest repeated scope until its occurrence is located", async () => {
-  const { parent, worker, updates, accept, poll } = await parentReplay();
-  const small = scanProgress("discovery", 0, 5);
-  const large = scanProgress("discovery", 0, 10);
-  accept("first", small);
-  accept("middle displayed", large);
-  accept("latest", small);
-  await poll(parent, nativeCommand("first", progressText(small)));
-  await appendRecord(parent, nativeCommand("middle", progressText(large)));
-  // The worker outruns the visible scope. A replayed lower count cannot
-  // displace its highest pending coverage when the larger inventory returns.
-  for (const completed of [3, 6, 4])
-    await poll(worker, progressMessage(completed, 10, "attack_path"));
-  expect(updates.at(-1)).toEqual(small);
-  await poll(
-    parent,
-    nativeCommand("latest", progressText(small)),
-    nativeCommand("newer", progressText(large)),
-  );
-  expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
-});
+test.each(["first", "latest"])(
+  "holds the latest repeated scope until its occurrence is located (command=%s)",
+  async (command) => {
+    const { parent, worker, updates, accept, poll } = await parentReplay();
+    const small = scanProgress("discovery", 0, 5);
+    const large = scanProgress("discovery", 0, 10);
+    accept("first", small);
+    accept("middle displayed", large);
+    accept(command, small);
+    await poll(parent, nativeCommand("first", progressText(small)));
+    await appendRecord(parent, nativeCommand("middle", progressText(large)));
+    // The worker outruns the visible scope. A replayed lower count cannot
+    // displace its highest pending coverage when the larger inventory returns.
+    for (const completed of [3, 6, 4])
+      await poll(worker, progressMessage(completed, 10, "attack_path"));
+    expect(updates.at(-1)).toEqual(small);
+    await poll(
+      parent,
+      nativeCommand(command, progressText(small)),
+      nativeCommand("newer", progressText(large)),
+    );
+    expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
+  },
+);
 
 test("recovers a worker when a single saved completion shrinks and restores its scope", async () => {
   const { parent, worker, accept, updates, poll } = await parentReplay();
@@ -1369,20 +1373,17 @@ describe("live scan cost tracking", () => {
       const home = await codexHome();
       const parent = { ...basicUsage(1000, 100), cache_write_input_tokens: 12 };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      // After the 1,100-token parent snapshot, replay a smaller total
-      // immediately before the worker's first turn.
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        ...(newReplay
-          ? [{ type: "session_meta", payload: { id: "other" } }]
-          : []),
-        legacyUsageRecord(basicUsage(500, 50)),
-      );
-      // The worker omits writes from its cumulative snapshot.
-      rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        inherited: [
+          legacyUsageRecord(parent),
+          ...(newReplay
+            ? [{ type: "session_meta", payload: { id: "other" } }]
+            : []),
+          legacyUsageRecord(basicUsage(500, 50)),
+        ],
+        // The worker omits writes from its cumulative snapshot.
+        owned: legacyUsageRecord(basicUsage(1100, 110)),
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       expect((await tracker.stop()).usage).toMatchObject({
@@ -1402,21 +1403,16 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: writes,
       };
       await writeSession(home, scanThreadId, parent);
-      const rollout = ownershipRollout([lowerUuid7Turn]);
-      rollout.splice(
-        -4,
-        1,
-        legacyUsageRecord(parent),
-        legacyUsageRecord(basicUsage(1000, 100)),
-      );
-      rollout.splice(
-        -2,
-        1,
-        legacyUsageRecord({
+      const rollout = ownershipRollout([lowerUuid7Turn], {
+        inherited: [
+          legacyUsageRecord(parent),
+          legacyUsageRecord(basicUsage(1000, 100)),
+        ],
+        owned: legacyUsageRecord({
           ...basicUsage(1100, 110),
           cache_write_input_tokens: 20,
         }),
-      );
+      });
       await writeRollout(home, childUuid7Thread, rollout);
       const tracker = startCostTracker(home);
       const snapshot = await tracker.stop();

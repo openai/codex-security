@@ -24,7 +24,7 @@ import {
   type SemgrepPlatformProduct,
   type SemgrepPlatformScope,
 } from "./semgrep-platform-findings.js";
-import { array, requiredText, stableId, text } from "./scanner-import.js";
+import { array, requiredText, stableId } from "./scanner-import.js";
 
 export { SEMGREP_PLATFORM_PRODUCTS };
 
@@ -118,34 +118,24 @@ export async function collectSemgrepPlatformFindings(
     page_size: String(pageSize),
   }).toString();
   const names = projectAliases(name, url, sourceRepositories);
-  const witnessed = new Set<string>();
+  // Keep each observed label and whether any row binds it by project ID or URL.
+  const witnessed = new Map<string, boolean>();
   const verified = {
-    has: (label: string) => names.has(label) || witnessed.has(label),
+    has: (label: string) => names.has(label) || witnessed.get(label) === true,
   };
-  const observed = new Set<string>();
   async function readPage(page: number, collecting = true) {
     endpoint.searchParams.set("page", String(page));
     const document = await get(new URL(endpoint));
     return array(document["findings"], "Semgrep findings").map((entry) => {
       const finding = responseRecord(entry, "Semgrep finding");
-      const repository = responseRecord(
-        finding["repository"] ?? {},
-        "Semgrep finding repository",
-      );
-      const label = text(repository["name"]);
-      if (collecting && label) observed.add(label);
-      checkSemgrepPlatformRow(
+      const { label, identified } = checkSemgrepPlatformRow(
         finding,
         scope,
-        collecting ? observed : verified,
+        collecting ? "collect" : verified,
         source,
       );
-      if (
-        collecting &&
-        label &&
-        (repository["id"] != null || text(repository["url"]))
-      )
-        witnessed.add(label);
+      if (collecting && label && !witnessed.get(label))
+        witnessed.set(label, identified);
       const raw = stringifyHostedResponse(finding);
       return {
         key:
@@ -174,7 +164,7 @@ export async function collectSemgrepPlatformFindings(
     if (page === 0) firstPage = pageId(batch);
   }
   // A name-only finding can precede the row that binds this label to the project.
-  for (const label of observed) {
+  for (const label of witnessed.keys()) {
     if (!verified.has(label))
       throw new Error(
         `Semgrep finding repository name "${label}" has no matching project name, repository ID or URL.`,
@@ -190,7 +180,7 @@ export async function collectSemgrepPlatformFindings(
     format: semgrepPlatformFormat,
     ...scope,
     ...semgrepProjectUrlEvidence(native["url"], nativeUrl, sourceRepositoryUrl),
-    repositoryAliases: [...observed].sort(),
+    repositoryAliases: [...witnessed.keys()].sort(),
     findingCount: findings.length,
     findings,
   };

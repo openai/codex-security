@@ -460,13 +460,6 @@ export function wizFindingRepository(
   return { url: `${origin}/${owner}/${repository}`, platform: "github" };
 }
 
-export async function readVendorFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<VendorFindings> {
-  return normalizeFindings(await readFindingInput(path), target);
-}
-
 /** @internal Reopen a native JSON selection with the same rules as a Wiz file. */
 export function normalizeWizJson(
   payload: unknown,
@@ -475,28 +468,30 @@ export function normalizeWizJson(
   return normalizeFindings(records(payload), target);
 }
 
-function inventorySources(input: FindingInput, current: VendorFindings) {
-  return current.findings.flatMap(({ evidence }) => {
-    const repository = evidence.details?.repository;
-    const inventory = input.repositories.get(repository?.id ?? "");
-    // Forward provenance only for selected findings that match the inventory.
-    // Use the emitted spelling so typed evidence and reader hints share it.
-    return repository &&
-      inventory?.platform === "GITHUB" &&
-      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
-        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-      ? [{ url: repository.url, platform: "github" as const }]
-      : [];
-  });
-}
-
 export async function readWizSelection(
   path: string,
   target: ExternalImportTarget,
 ) {
   const input = await readFindingInput(path);
-  const findings = normalizeFindings(input, target);
-  return { findings, sourceRepositories: inventorySources(input, findings) };
+  const selection = normalizeFindings(input, target);
+  const sourceRepositories: ExternalSourceRepository[] = [];
+  // Keep matching inventory hints first, using the spelling in the selected evidence.
+  for (const { evidence } of selection.findings) {
+    const repository = evidence.details?.repository;
+    if (!repository) continue;
+    const inventory = input.repositories.get(repository.id ?? "");
+    if (
+      inventory?.platform === "GITHUB" &&
+      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
+        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
+    )
+      sourceRepositories.push({ url: repository.url, platform: "github" });
+  }
+  for (const { evidence } of selection.findings) {
+    const source = wizFindingRepository(evidence);
+    if (source) sourceRepositories.push(source);
+  }
+  return { findings: selection, sourceRepositories };
 }
 
 async function readFindingInput(path: string): Promise<FindingInput> {

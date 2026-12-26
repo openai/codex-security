@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { expect, test } from "bun:test";
-import { readVendorFindings } from "../src/wiz-findings.js";
+import { readWizSelection } from "../src/wiz-findings.js";
 import {
   createAndReplayFinding,
   localReportFixture,
@@ -76,8 +76,8 @@ test("CSV and its normalized replay bind to the original GitHub Enterprise repos
   const write = (data: Record<string, string>) =>
     writeFile(fixture.file, csvReport([data]));
   const project = async () => {
-    const { findings } = await readVendorFindings(fixture.file);
-    await writeFile(fixture.file, gzipSync(JSON.stringify(findings[0])));
+    const { findings: parsed } = await readWizSelection(fixture.file, "cloud");
+    await writeFile(fixture.file, gzipSync(JSON.stringify(parsed.findings[0])));
   };
   await write({
     ...source,

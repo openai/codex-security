@@ -294,6 +294,9 @@ test(
     ]);
     await unlink(parent);
     await mkdir(receipts, { recursive: true });
+    // The complete child rollout covers an SDK attempt with no usage.
+    await writeReceipt(receipts, null);
+    assert.equal((await collect()).coverage, "complete");
     const receipt = (usage: typeof tokens) => writeReceipt(receipts, usage);
     // Three other threads contribute five tokens each. Overflow can occur
     // within the worker subtotal or only after adding the parent threads.

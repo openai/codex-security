@@ -14,7 +14,7 @@ import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { ExternalFindingEvidence } from "../src/external-import-models.js";
-import { readVendorFindings, normalizeWizJson } from "../src/wiz-findings.js";
+import { readWizSelection, normalizeWizJson } from "../src/wiz-findings.js";
 import { capture } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
 import { failingOutput } from "./support/cli-run.js";
@@ -135,7 +135,7 @@ async function read(contents: string | Buffer) {
   await using dir = await scopedTemporaryDirectory("wiz-findings-");
   const file = join(dir.path, "selected.json");
   await writeFile(file, contents);
-  return await readVendorFindings(file);
+  return (await readWizSelection(file, "cloud")).findings;
 }
 
 const parse = (payload: unknown) => normalizeWizJson(payload, "cloud");
@@ -642,7 +642,11 @@ test("CSV and its normalized rows bind to the same explicit Cloud port", async (
   const f = await cloudFixture({}, url.replace(":443", ""));
   const row = { ...csvRow, CloudProviderURL: url + "/tree/main" };
   await writeFile(f.file, csvReport([row]));
-  const normalized = await readVendorFindings(f.file);
+  const { findings: normalized, sourceRepositories } = await readWizSelection(
+    f.file,
+    "cloud",
+  );
+  expect(sourceRepositories).toEqual([{ url, platform: "github" }]);
   await expect(f.prepareFile()).rejects.toThrow("does not match");
   await expect(f.prepareNormalized(normalized)).rejects.toThrow(
     "does not match",
@@ -796,7 +800,7 @@ test("a raw or normalized Wiz selection must bind the same GitHub repository bef
     url.replace("team/project", "team/other"),
   ])
     await expect(prepare(source)).rejects.toThrow("does not match");
-  const foreign = await readVendorFindings(f.file);
+  const { findings: foreign } = await readWizSelection(f.file, "cloud");
   await expect(f.prepareNormalized(foreign)).rejects.toThrow("does not match");
   expect(f.state.sourceLookups).toBeEmpty();
   expect(f.posts).toBeEmpty();
@@ -840,8 +844,8 @@ test.each(["named collection", "normalized JSONL"])(
       "-e",
       `
           import assert from "node:assert/strict";
-          const { readVendorFindings } = await import(process.argv[1]);
-          const { findings, excluded } = await readVendorFindings(process.argv[2]);
+          const { readWizSelection } = await import(process.argv[1]);
+          const { findings, excluded } = (await readWizSelection(process.argv[2], "cloud")).findings;
           assert.equal(findings.length, 150000);
           assert.equal(excluded.length, 0);
           assert.equal(findings[0].source_finding_id, "vendor-0");
@@ -1037,7 +1041,7 @@ test("a changed source branch or projected inventory name requires fresh approva
       original.requests[0]!.request_id,
     );
   };
-  const normalized = await readVendorFindings(f.file);
+  const { findings: normalized } = await readWizSelection(f.file, "cloud");
   expect((await f.prepareNormalized(normalized)).preview.resumed).toBe(true);
   normalized.findings[0]!.evidence.branch = "changed";
   const typed = await f.prepareNormalized(normalized);

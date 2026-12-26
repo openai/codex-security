@@ -14,20 +14,26 @@
 /schemas/exploitability-report.schema.json
 # Staged by scripts/sync-patchflow.mjs from the standalone plugin.
 /multi-pass/
+/src/artifact-format.ts
 /src/checkmarx-encoding.ts
+/src/contract-helpers.ts
+/src/contract-values.ts
 /src/executable-path.ts
 /src/finding-csv-rows.ts
 /src/finding-store.ts
 /src/git-worktree.ts
+/src/models.ts
 /src/repository-origin.ts
 /src/scan-cost-schema.ts
 /src/scan-time-budget.ts
 /src/sqlite.ts
 /src/token-usage.ts
 /src/workbench-arguments.ts
+/src/windows-path.ts
 /src/xml-encoding.ts
 /src/cli-daybreak.ts
 /src/codex-prompt.ts
+/src/deep-scan-defaults.ts
 /src/deep-scan/session-schema.ts
 /src/deduplication/refusal.ts
 /src/exclusion-alias.ts

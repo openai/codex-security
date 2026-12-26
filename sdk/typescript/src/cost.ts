@@ -153,11 +153,6 @@ export interface ScanSessionEvent {
   event: Record<string, unknown>;
 }
 
-type ProgressOccurrenceQueues = Map<
-  string,
-  { indexes: number[]; next: number }
->;
-
 export type ParentProgressSource =
   | {
       event: Readonly<Record<string, unknown>>;
@@ -307,9 +302,12 @@ export class ScanCostTracker {
   #parentCompletionCursor = 0;
   #indexedParentCompletions = 0;
   #indexedParentItems = 0;
-  readonly #parentCompletionKeys: ProgressOccurrenceQueues = new Map();
-  readonly #parentItemKeys: ProgressOccurrenceQueues = new Map();
-  readonly #pendingParentMatches = new Set<number>();
+  readonly #parentCompletionKeys = new Map<
+    string,
+    { indexes: number[]; next: number }
+  >();
+  readonly #lastParentItem = new Map<string, number>();
+  readonly #matchingParentKeys = new Set<string>();
   #parentSession: SessionUsage | null = null;
   #parentTurnStartKnown = true;
   #parentFrontier = { position: 0, markerIndex: -1 };
@@ -383,8 +381,8 @@ export class ScanCostTracker {
     this.#indexedParentCompletions = 0;
     this.#indexedParentItems = 0;
     this.#parentCompletionKeys.clear();
-    this.#parentItemKeys.clear();
-    this.#pendingParentMatches.clear();
+    this.#lastParentItem.clear();
+    this.#matchingParentKeys.clear();
     this.#liveParentProgress.clear();
   }
 
@@ -1192,43 +1190,35 @@ export class ScanCostTracker {
     // Match ordered signatures, not list indexes. Identical output signatures
     // remain ambiguous; use the earliest compatible occurrence after our anchor.
     const items = this.#liveParentItems;
-    // Keep unmatched candidates across polls if a partial replay fails.
-    const pending = this.#pendingParentMatches;
+    // Walk live items in order only while a saved match exists. For each
+    // signature the last live index tells us when we've consumed every copy.
     const recorded = this.#parentCompletionKeys;
-    const streamed = this.#parentItemKeys;
-    function refresh(key: string) {
-      const queue = streamed.get(key);
-      if (!queue) return;
-      const index = queue.indexes[queue.next]!;
-      if (recorded.has(key)) pending.add(index);
-      else if (pending.has(index)) {
-        // A skipped signature may leave the full or truncated copy available.
-        const keys = progressItemKeys(items[index]!.item!);
-        if (!keys.some((other) => recorded.has(other))) pending.delete(index);
-      }
-    }
-    function add(index: number, key: string, queues: ProgressOccurrenceQueues) {
-      const queue = queues.get(key);
-      if (queue) queue.indexes.push(index);
-      else queues.set(key, { indexes: [index], next: 0 });
-      refresh(key);
-    }
+    const streamed = this.#lastParentItem;
+    const matching = this.#matchingParentKeys;
     while (this.#indexedParentCompletions < completions.length) {
       const index = this.#indexedParentCompletions++;
       const item = completions[index]!.item;
-      if (item !== null) add(index, progressItemKey(item), recorded);
+      if (item === null) continue;
+      const key = progressItemKey(item);
+      const queue = recorded.get(key);
+      if (queue) queue.indexes.push(index);
+      else recorded.set(key, { indexes: [index], next: 0 });
+      if (streamed.has(key)) matching.add(key);
     }
     while (this.#indexedParentItems < items.length) {
       const index = this.#indexedParentItems++;
       const item = items[index]!.item;
-      if (item !== null)
-        for (const key of progressItemKeys(item)) add(index, key, streamed);
+      if (item === null) continue;
+      for (const key of progressItemKeys(item)) {
+        streamed.set(key, index);
+        if (recorded.has(key)) matching.add(key);
+      }
     }
-    // Each pending index is the earliest live occurrence of a saved key.
-    // A match consumes every preceding item, so none are scanned twice.
-    const first = this.#matchedParentItems;
-    for (let index = first; pending.size && index < items.length; index++) {
-      if (!pending.delete(index)) continue;
+    for (
+      let index = this.#matchedParentItems;
+      matching.size && index < items.length;
+      index++
+    ) {
       const live = items[index]!;
       if (live.item === null) continue;
       let matched = Infinity;
@@ -1247,32 +1237,34 @@ export class ScanCostTracker {
         index + 1,
         this.#parentCompletionCursor,
       );
-      const changed = new Set<string>();
-      const remove = (key: string, queues: ProgressOccurrenceQueues) => {
-        const queue = queues.get(key)!;
-        if (++queue.next === queue.indexes.length) queues.delete(key);
-        changed.add(key);
-      };
       // A compatible later anchor lets both prefixes advance. Without an
       // anchor, retain compact unmatched signatures: reads can precede writes
       // or native persistence can fail and later retry. Neither blocks other
       // compatible signatures, and each occurrence is indexed/consumed once.
       while (this.#matchedParentItems <= index) {
-        const previous = items[this.#matchedParentItems++]!;
+        const consumed = this.#matchedParentItems++;
+        const previous = items[consumed]!;
         if (previous.position === null && previous.item?.kind !== "command")
           previous.after = Math.min(previous.after ?? Infinity, live.position);
         if (previous.item === null) continue;
-        for (const key of progressItemKeys(previous.item))
-          remove(key, streamed);
+        for (const key of progressItemKeys(previous.item)) {
+          if (streamed.get(key) !== consumed) continue;
+          streamed.delete(key);
+          matching.delete(key);
+        }
         if (previous.position !== null) previous.item = null;
       }
       while (this.#parentCompletionCursor <= matched) {
         const saved = completions[this.#parentCompletionCursor++]!;
         if (saved.item === null) continue;
-        remove(progressItemKey(saved.item), recorded);
+        const key = progressItemKey(saved.item);
+        const queue = recorded.get(key)!;
+        if (++queue.next === queue.indexes.length) {
+          recorded.delete(key);
+          matching.delete(key);
+        }
         if (saved.position === live.position) saved.item = null;
       }
-      for (const key of changed) refresh(key);
     }
   }
 
@@ -1917,13 +1909,13 @@ export class ScanCostTracker {
         await this.#refreshUsage(polling);
       } catch (error) {
         const previous = this.#measurement;
-        this.#setSnapshot(
+        this.#updateCost(
           {
             ...previous,
             complete: false,
             missingThreadCount: Math.max(1, previous.missingThreadCount),
           },
-          previous.cost,
+          false,
         );
         throw error;
       }
@@ -1985,28 +1977,27 @@ export class ScanCostTracker {
     }
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
-    if (subtotal === undefined) return this.#updateCost(measured);
-    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
-    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
+    const indexed = { ...measured, ...this.#price(measured.usage) };
+    if (subtotal === undefined) return this.#updateCost(indexed);
+    const receipt = { ...this.#price(subtotal), threadCount };
+    const receiptUsd = receipt.cost?.estimatedUsd ?? 0;
+    const indexedUsd = indexed.cost?.estimatedUsd ?? 0;
     if (
-      subtotal === null ||
-      subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
-      receiptUsd > indexedUsd
-    ) {
-      const useIndex = subtotal === null || indexedUsd > receiptUsd;
-      this.#updateCost({
-        usage: useIndex ? measured.usage : subtotal,
-        complete: false,
-        threadCount: useIndex ? measured.threadCount : threadCount,
-        missingThreadCount: measured.missingThreadCount,
-        warnings: [
-          ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
-        ],
-        coverageScope: [...scope].sort(),
-      });
-      return;
-    }
-    this.#updateCost(measured);
+      subtotal !== null &&
+      subtotal.total_tokens <= (indexed.usage?.total_tokens ?? 0) &&
+      receiptUsd <= indexedUsd
+    )
+      return this.#updateCost(indexed);
+
+    this.#updateCost({
+      ...(subtotal === null || indexedUsd > receiptUsd ? indexed : receipt),
+      complete: false,
+      missingThreadCount: measured.missingThreadCount,
+      warnings: [
+        ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
+      ],
+      coverageScope: [...scope].sort(),
+    });
   }
 
   public async stop(fallbackUsage?: unknown): Promise<ScanCostSnapshot> {
@@ -2027,7 +2018,7 @@ export class ScanCostTracker {
       return this.#snapshot;
     const usage = tokenUsage(fallbackUsage);
     this.#updateCost({
-      usage,
+      ...this.#price(usage),
       complete: usage !== null,
       missingThreadCount: 0,
     });
@@ -2376,7 +2367,7 @@ export class ScanCostTracker {
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(
         {
-          usage: usage ?? null,
+          ...this.#price(usage ?? null),
           complete,
           threadCount,
           missingThreadCount,
@@ -2406,36 +2397,16 @@ export class ScanCostTracker {
       );
   }
 
-  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
-    return estimateScanCost(
-      this.#options.model,
-      usage,
-      this.#options.pricingContext,
-    );
+  #price(usage: ScanTokenUsage | null) {
+    const { model, pricingContext } = this.#options;
+    return { usage, cost: estimateScanCost(model, usage, pricingContext) };
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = this.#estimateCost(usage);
-    this.#setSnapshot(measured, cost);
-    if (complete && usage !== null) {
-      const signature = JSON.stringify(usage);
-      if (signature !== this.#lastUsage) {
-        this.#lastUsage = signature;
-        this.#options.onUsage?.(usage);
-      }
-    }
-    if (reportCost && cost !== null) {
-      const signature = JSON.stringify([cost, complete]);
-      if (signature !== this.#lastCost) {
-        this.#lastCost = signature;
-        this.#options.onCost?.(cost, complete);
-      }
-    }
-  }
-
-  #setSnapshot(measured: MeasuredUsage, cost: ScanCost | null): void {
-    const { usage, complete, coverageScope, warnings } = measured;
+  #updateCost(
+    measured: MeasuredUsage & { cost: ScanCost | null },
+    reportCost = true,
+  ): void {
+    const { usage, cost, complete, coverageScope, warnings } = measured;
     const tokens: MeasuredTokens =
       usage === null
         ? { usage, cost: null, coverage: "unavailable" }
@@ -2451,9 +2422,24 @@ export class ScanCostTracker {
     const measurement = { ...data, observedAt: new Date().toISOString() };
     this.#measurement = measurement;
     const signature = JSON.stringify(data);
-    if (signature === this.#lastMeasurement) return;
-    this.#lastMeasurement = signature;
-    this.#options.onMeasurement?.(measurement);
+    if (signature !== this.#lastMeasurement) {
+      this.#lastMeasurement = signature;
+      this.#options.onMeasurement?.(measurement);
+    }
+    if (complete && usage !== null) {
+      const signature = JSON.stringify(usage);
+      if (signature !== this.#lastUsage) {
+        this.#lastUsage = signature;
+        this.#options.onUsage?.(usage);
+      }
+    }
+    if (reportCost && cost !== null) {
+      const signature = JSON.stringify([cost, complete]);
+      if (signature !== this.#lastCost) {
+        this.#lastCost = signature;
+        this.#options.onCost?.(cost, complete);
+      }
+    }
   }
 
   #reportUsageObservation(

@@ -284,16 +284,7 @@ export async function readExternalFindings(
   }
   if (provider === "github")
     return { findings: await readGitHubFindings(path, target) };
-  if (provider === "wiz") {
-    const wiz = await readWizSelection(path, target);
-    const sourceRepositories = wiz.findings.findings.flatMap((finding) =>
-      localFindingRepositories("wiz", finding),
-    );
-    return {
-      findings: wiz.findings,
-      sourceRepositories: [...wiz.sourceRepositories, ...sourceRepositories],
-    };
-  }
+  if (provider === "wiz") return readWizSelection(path, target);
   const input = await readScannerJson(path);
   if (provider === "snyk") {
     const findings = await normalizeSnykFile(input, target, references);

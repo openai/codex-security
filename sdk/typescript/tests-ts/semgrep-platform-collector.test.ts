@@ -364,6 +364,7 @@ test("retries the throttled page in scope, then rechecks page zero for offset dr
   const name = "display";
   const initial = [{ id: 1, repository: { name } }, ...fullPage.slice(1)];
   const witness = { id: 3001, repository: { name, id: project.id } };
+  const remainder = [witness, { id: 3002, repository: { name } }];
   const report = await collectSemgrepPlatformFindings(options, {
     environment,
     fetch: async (endpoint, init) => {
@@ -395,13 +396,15 @@ test("retries the throttled page in scope, then rechecks page zero for offset dr
           headers: { "Retry-After": "0" },
         });
       return Response.json({
-        findings: page === "1" ? [witness] : initial,
+        findings: page === "1" ? remainder : initial,
       });
     },
   });
   expect(pages).toEqual(["0", "1", "1", "0"]);
-  expect(report.findingCount).toBe(3001);
-  expect(JSON.parse(report.findings[3000]!)).toEqual(witness);
+  expect(report.findingCount).toBe(3002);
+  expect(report.findings.slice(3000).map((row) => JSON.parse(row))).toEqual(
+    remainder,
+  );
   expect(report.repositoryAliases).toEqual([name]);
 
   await expect(
@@ -411,6 +414,14 @@ test("retries the throttled page in scope, then rechecks page zero for offset dr
       Response.json({ findings: [...fullPage.slice(1), { id: 3001 }] }),
     ),
   ).rejects.toThrow(/changed across pages/);
+  // The page fingerprint compares IDs, so a new alias needs its own check.
+  await expect(
+    collectPages(
+      Response.json({ findings: fullPage }),
+      Response.json({ findings: [] }),
+      Response.json({ findings: initial }),
+    ),
+  ).rejects.toThrow("repository does not match");
 });
 
 test("rejects a substituted project and unreadable API rows before returning an export", async () => {

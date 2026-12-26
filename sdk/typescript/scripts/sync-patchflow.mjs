@@ -7,17 +7,22 @@ import { dirname, join, resolve } from "node:path";
 const sdk = resolve(import.meta.dirname, "..");
 const plugin = resolve(sdk, "../../plugins/codex-security");
 for (const module of [
+  "artifact-format",
   "checkmarx-encoding",
+  "contract-helpers",
+  "contract-values",
   "executable-path",
   "finding-csv-rows",
   "finding-store",
   "git-worktree",
+  "models",
   "repository-origin",
   "scan-cost-schema",
   "scan-time-budget",
   "sqlite",
   "token-usage",
   "workbench-arguments",
+  "windows-path",
   "xml-encoding",
   "cli-daybreak",
   "codex-prompt",
@@ -45,6 +50,10 @@ for (const module of [
   await mkdir(dirname(destination), { recursive: true });
   await copyFile(join(plugin, "mcp-app/src", file), destination);
 }
+await copyFile(
+  join(plugin, "mcp-app/src/deep-scan-settings.ts"),
+  join(sdk, "src/deep-scan-defaults.ts"),
+);
 await cp(join(plugin, "multi-pass"), join(sdk, "multi-pass"), {
   recursive: true,
 });

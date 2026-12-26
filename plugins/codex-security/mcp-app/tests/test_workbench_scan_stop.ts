@@ -1,12 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import {
-  existsSync,
-  writeFileSync,
-  unlinkSync,
-  mkdirSync,
-  readFileSync,
-} from "node:fs";
+import { existsSync, writeFileSync, unlinkSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
@@ -21,30 +15,13 @@ test(
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
     const { stopScan } = await importSource("src/workbench/scan-completion.ts");
-    const {
-      command,
-      openDatabase,
-      scanRoot,
-      state,
-      targetPath: repository,
-    } = await createWorkbenchFixture(t);
+    const { command, openDatabase, registerScan, state } =
+      await createWorkbenchFixture(t);
     const message = "interrupted import";
     async function draft(name: string) {
-      const scanDir = join(scanRoot, name);
-      mkdirSync(scanDir, { recursive: true, mode: 0o700 });
-      const { scanId } = await command(
-        "register-cli-scan",
-        { repository, scanDir, registrationJsonStdin: true },
-        JSON.stringify({
-          recipe: {
-            repository,
-            mode: "standard",
-            target: { kind: "repository", paths: [] },
-            config: {},
-            import: { format: "json" },
-          },
-        }),
-      );
+      const { scanId, scanDir } = await registerScan(name, {
+        recipe: { import: { format: "json" } },
+      });
       const path = join(scanDir, "scan-manifest.json");
       const manifest = JSON.stringify({
         scan: {
