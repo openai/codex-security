@@ -1,7 +1,10 @@
 import { comparePythonVersions } from "./python-version.js";
 
 // Dotted numeric core with at most one qualifier, such as Final, jre8 or M1.
-const release = /^(\d+(?:\.\d+)*)(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?$/u;
+const release = /^\d+(?:\.\d+)*(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?$/u;
+// Stop only at a qualifier or the end. Empty dotted components and non-ASCII
+// digits can extend Maven's numeric core beyond what we can parse.
+const leadingNumbers = /^\d+(?:\.\d+)*(?=$|-|\.?[A-Za-z])/u;
 const qualifiers = ["alpha", "beta", "milestone", "rc", "snapshot", "", "sp"];
 const aliases = new Map([
   ["a", "alpha"],
@@ -16,16 +19,13 @@ const aliases = new Map([
 function parse(version: string) {
   const parts = release.exec(version);
   if (!parts) return;
-  const [, numeric, prefix, label, separator, digits] = parts;
+  const [, prefix, label, separator, digits] = parts;
   let qualifier = label?.toLowerCase() ?? "";
   if (
     separator &&
     (prefix !== "-" || !/^(alpha|beta|milestone|rc|cr|sp)$/u.test(qualifier))
   )
     return;
-  // Maven 3 switches integer types at ten digits. An all-zero component
-  // can then sort above 1 even though its canonical value is 0.
-  if (/(?:^|\D)0{10,}(?!\d)/u.test(version)) return;
   // Maven expands the single letters a, b and m only when a digit follows.
   if (qualifier.length > 1 || digits !== undefined)
     qualifier = aliases.get(qualifier) ?? qualifier;
@@ -37,16 +37,28 @@ function parse(version: string) {
   if (!qualifier && serial !== 0n) rank = qualifiers.length + 1;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
   const dotted = separator === "." && serial !== 0n;
-  return { numeric: numeric!, qualifier, serial, rank, dotted };
+  return { qualifier, serial, rank, dotted };
+}
+
+function numbers(version: string) {
+  // Maven 3 switches integer types at ten digits. An all-zero component
+  // can then sort above 1 even though its canonical value is 0.
+  if (/(?:^|\D)0{10,}(?!\d)/u.test(version)) return;
+  return leadingNumbers.exec(version)?.[0];
 }
 
 export function compareMavenVersions(left: string, right: string) {
+  const x = numbers(left);
+  const y = numbers(right);
+  if (!x || !y) return;
+  // Both ecosystems zero-pad dotted numeric release components. A different
+  // number settles the order before Maven reads the rest of either version,
+  // as in the Jenkins releases 1183.v774b_0b_0a_a_451 and 1184.v85d16b_d851b_3.
+  const numeric = comparePythonVersions(x, y);
+  if (numeric !== 0 || left === right) return numeric;
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  // Both ecosystems zero-pad dotted numeric release components.
-  const numeric = comparePythonVersions(a.numeric, b.numeric);
-  if (numeric !== 0) return numeric;
   if (a.rank !== b.rank) return a.rank - b.rank;
   if (a.qualifier !== b.qualifier) return a.qualifier < b.qualifier ? -1 : 1;
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.

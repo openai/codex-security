@@ -604,7 +604,34 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0-cr.2", "1.0-rc.3")).toBe(true);
   expect(affected("1.0", "1.0-sp.1")).toBe(true);
   expect(affected("1.0.rc.1", "1.1")).toBeUndefined();
-  expect(affected("1.0.1-vendor-2", "1.2")).toBeUndefined();
+  expect(affected("1.0.1-vendor-2", "1.2")).toBe(true);
+});
+
+test("Maven's leading numbers order releases with unsupported qualifiers", () => {
+  type Event = { introduced: string } | { fixed: string };
+  function affected(version: string, ...events: Event[]) {
+    const entry = ecosystemRange<Event>([{ introduced: "0" }, ...events]);
+    return affectedByOsvEntry("Maven", version, entry);
+  }
+  const jenkins = { fixed: "1184.v85d16b_d851b_3" };
+  expect(affected("1183.v774b_0b_0a_a_451", jenkins)).toBe(true);
+  expect(affected("1184.v85d16b_d851b_3", jenkins)).toBe(false);
+  expect(affected("1184.v0a_1b_2c", jenkins)).toBeUndefined();
+  expect(affected("1184", jenkins)).toBeUndefined();
+  expect(affected("1184.1", jenkins)).toBe(false);
+  expect(affected("1190.vd43c65dec013", jenkins)).toBe(false);
+  expect(affected("2.4-m-2", { fixed: "2.4.1" })).toBe(true);
+  expect(affected("2.4.1", { fixed: "2.4-m-2" })).toBe(false);
+  // Maven reads 1..9 as 1.0.9. Truncating it to 1 would hide an affected release.
+  expect(affected("1.0.1", { fixed: "1..9" })).toBeUndefined();
+  expect(affected("1..9", { fixed: "1.0.1" })).toBeUndefined();
+  expect(affected("1.1", { fixed: "1.\u0663" })).toBeUndefined();
+  expect(affected("1.2_3", { fixed: "2" })).toBeUndefined();
+  expect(affected("${revision}", { fixed: "2" })).toBeUndefined();
+  const reopened = [{ fixed: "1184.v1a" }, { introduced: "1184.v2b" }];
+  expect(affected("1183", ...reopened)).toBe(true);
+  expect(affected("1185", ...reopened)).toBeUndefined();
+  expect(affected("1190", ...reopened, { fixed: "1186.v3c" })).toBe(false);
 });
 
 test.each([
