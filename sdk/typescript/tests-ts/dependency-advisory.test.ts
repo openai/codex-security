@@ -607,6 +607,31 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0.1-vendor-2", "1.2")).toBe(true);
 });
 
+test("Maven orders the dotted numbers that follow a qualifier", () => {
+  // Liferay DXP quarterly releases, with the range from GHSA-xq4r-4xfh-vch8.
+  const entry = ecosystemRange([
+    { introduced: "2023.Q3" },
+    { fixed: "2023.Q3.5" },
+  ]);
+  const affected = (version: string) =>
+    affectedByOsvEntry("Maven", version, entry);
+  for (const version of ["2023.Q3", "2023.Q3.0", "2023.q3.1", "2023.Q3.4.9"])
+    expect(affected(version)).toBe(true);
+  for (const version of [
+    "2023.Q2.9",
+    "2023.Q3.5",
+    "2023.Q3.5.0",
+    "2023.Q3.10",
+    "2023.Q4.0",
+    "2024.Q1.1",
+  ])
+    expect(affected(version)).toBe(false);
+  // A release alias disappears and leaves the numbers, and a separator
+  // changes how Maven nests them.
+  for (const version of ["2023.Final3.1", "2023.Q-3.1", "2023.Q.3.1"])
+    expect(affected(version)).toBeUndefined();
+});
+
 test("Maven's leading numbers order releases with unsupported qualifiers", () => {
   type Event = { introduced: string } | { fixed: string };
   function affected(version: string, ...events: Event[]) {
