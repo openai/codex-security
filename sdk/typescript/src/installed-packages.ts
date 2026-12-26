@@ -267,7 +267,11 @@ export async function installedPackages({
     for (const result of await readBatch(batch.map(read))) record(result);
   }
   // A module can take versions from a parent that is read after it.
-  const { packages: declared, unresolved } = projectDependencies(projects);
+  const {
+    packages: declared,
+    unresolved,
+    unresolvedParents,
+  } = projectDependencies(projects);
   for (const { path } of files) {
     const packages = declared.get(path);
     if (packages) record({ path, packages, locked: true });
@@ -275,6 +279,10 @@ export async function installedPackages({
   if (unresolved.length)
     warn?.(
       `Could not determine the version of ${unresolved.length} Maven dependenc${unresolved.length === 1 ? "y" : "ies"} from pom.xml files in the checkout: ${unresolved.slice(0, 3).join(", ")}. Known advisories for ${unresolved.length === 1 ? "it" : "them"} were not checked.`,
+    );
+  if (unresolvedParents.length)
+    warn?.(
+      `Could not resolve ${unresolvedParents.length} Maven parent POM${unresolvedParents.length === 1 ? "" : "s"} with version ranges in the checkout: ${unresolvedParents.slice(0, 3).join(", ")}. Inherited dependencies may be missing.`,
     );
   if (malformed.size) {
     incomplete(

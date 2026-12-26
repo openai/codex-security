@@ -1566,11 +1566,16 @@ reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
 
 For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
 and parent POMs that are in the checkout. It checks inherited direct
-dependencies using each child's overrides. It never downloads a remote parent
-or an imported BOM. If a version comes from one, or from a version range, the
-CLI warns that it did not check that dependency. A local module is skipped only
-when its group, artifact and version match the dependency. Dependencies declared
-in profiles, dependencies of plugins and transitive dependencies are not read.
+dependencies using each child's overrides. It supports exact parent versions
+and common parent version ranges, and warns when a ranged parent is unresolved.
+It never downloads a remote parent or an imported BOM. If a dependency's version
+comes from one, or from a version range, the CLI warns that it did not check
+that dependency. It reads each top-level build's explicit `modules` and skips
+matching POMs and main artifacts they supply. A module shared by multiple
+builds skips an artifact only when all of them supply it. Codex checks
+classified dependencies and dependencies from independent projects.
+Dependencies declared in profiles, dependencies of plugins and transitive
+dependencies are not read.
 
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The

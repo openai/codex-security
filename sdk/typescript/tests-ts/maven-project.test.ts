@@ -9,13 +9,15 @@ const dependency = (artifact: string, version = "", extra = "") =>
   (version && `<version>${version}</version>`) +
   `${extra}</dependency>`;
 const pom = (artifact: string, body: string) =>
-  `<project xmlns="http://maven.apache.org/POM/4.0.0"><groupId>com.acme</groupId><artifactId>${artifact}</artifactId><version>1.0</version>${body}</project>`;
+  `<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>${artifact}</artifactId><version>1.0</version>${body}</project>`;
 const parent = (path?: string, version = "1.0") =>
   `<parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>${version}</version>${path === undefined ? "" : `<relativePath>${path}</relativePath>`}</parent>`;
 const dependencies = (...entries: string[]) =>
   `<dependencies>${entries.join("")}</dependencies>`;
 const managed = (...entries: string[]) =>
   `<dependencyManagement>${dependencies(...entries)}</dependencyManagement>`;
+const modules = (...paths: string[]) =>
+  `<packaging>pom</packaging><modules>${paths.map((path) => `<module>${path}</module>`).join("")}</modules>`;
 
 async function inventory(
   files: Record<string, string>,
@@ -84,7 +86,8 @@ test("modules inherit versions from parents inside the checkout", async () => {
   const { pins, warnings } = await inventory({
     "pom.xml": pom(
       "root",
-      "<properties><codec.version>1.0</codec.version></properties>" +
+      modules("api", "deep/web") +
+        "<properties><codec.version>1.0</codec.version></properties>" +
         managed(
           dependency("codec", "${codec.version}"),
           dependency("data", "4.0"),
@@ -174,6 +177,7 @@ test("a redeclared dependency gets its missing version from management", async (
 
 test("a local module does not hide another release of the same artifact", async () => {
   const { pins, warnings } = await inventory({
+    "pom.xml": pom("root", modules("lib", "app", "other")),
     "lib/pom.xml":
       "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>2.0</version></project>",
     "app/pom.xml": pom(
@@ -183,6 +187,119 @@ test("a local module does not hide another release of the same artifact", async 
     "other/pom.xml": pom("other", dependencies(dependency("lib", "[2.0]"))),
   });
   expect(pins).toEqual(["org.example:lib@1.0"]);
+  expect(warnings).toEqual([]);
+});
+
+test("only skips primary artifacts in the same explicit Maven build", async () => {
+  const library = (artifact: string, body = "") =>
+    pom(artifact, body).replace("com.acme", "org.example");
+  const { packages, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      "<properties><apps>nested</apps></properties>" +
+        modules("lib", "pom-only", "plugin", "${apps}", "shared"),
+    ),
+    "lib/pom.xml": library("lib"),
+    "pom-only/pom.xml": library("pom-only", "<packaging>pom</packaging>"),
+    "plugin/pom.xml": library("plugin", "<packaging>maven-plugin</packaging>"),
+    "nested/pom.xml": pom("nested", modules("local", "external")),
+    "nested/local/pom.xml": pom(
+      "local",
+      dependencies(
+        dependency("lib", "1.0"),
+        dependency("lib", "1.0", "<type>pom</type>"),
+        dependency("pom-only", "1.0", "<type>pom</type>"),
+        dependency("plugin", "1.0"),
+      ),
+    ),
+    "nested/external/pom.xml": pom(
+      "external",
+      dependencies(
+        dependency("lib", "1.0", "<classifier>linux</classifier>"),
+        dependency("pom-only", "1.0"),
+        dependency("plugin", "1.0", "<type>test-jar</type>"),
+      ),
+    ),
+    "standalone/pom.xml": pom(
+      "standalone",
+      dependencies(dependency("lib", "1.0")),
+    ),
+    // The second build also includes this consumer, but does not supply lib.
+    "other/pom.xml": pom("other", modules("../shared")),
+    "shared/pom.xml": pom("shared", dependencies(dependency("lib", "1.0"))),
+  });
+  expect(
+    packages.map(({ name, version, lockfiles }) => [
+      name,
+      version,
+      lockfiles?.toSorted(),
+    ]),
+  ).toEqual([
+    [
+      "org.example:lib",
+      "1.0",
+      ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
+    ],
+    ["org.example:pom-only", "1.0", ["nested/external/pom.xml"]],
+    ["org.example:plugin", "1.0", ["nested/external/pom.xml"]],
+  ]);
+  expect(warnings).toEqual([]);
+});
+
+test("resolves local parent ranges and reports unmatched or unsupported ones", async () => {
+  const child = (name: string, range: string, version: string) =>
+    pom(
+      name,
+      parent(undefined, range) + `<properties><v>${version}</v></properties>`,
+    );
+  const { packages, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      "<packaging>pom</packaging><properties><v>2.0</v></properties>" +
+        dependencies(dependency("codec", "${v}")),
+    ),
+    "fixed/pom.xml": child("fixed", "[1.0]", "1.1"),
+    "from/pom.xml": child("from", "[1.0,2.0)", "1.2"),
+    "up-to/pom.xml": child("up-to", "(, 1.0]", "1.3"),
+    "excluded/pom.xml": child("excluded", "(1.0,2.0)", "9.1"),
+    "unsupported/pom.xml": child("unsupported", "(,0.9],[1.0,2.0)", "9.2"),
+    // Maven interpolates the declared requirement into the dependency version.
+    "declared/pom.xml": pom(
+      "declared",
+      parent(undefined, "[1.0, 2.0)") +
+        dependencies(dependency("parent-version", "${project.parent.version}")),
+    ),
+  });
+  expect(
+    packages.map(({ version, lockfiles }) => [version, lockfiles]).sort(),
+  ).toEqual([
+    ["1.1", ["fixed/pom.xml"]],
+    ["1.2", ["from/pom.xml"]],
+    ["1.3", ["up-to/pom.xml"]],
+    ["2.0", ["pom.xml", "declared/pom.xml"]],
+  ]);
+  expect(warnings).toHaveLength(2);
+  expect(warnings[0]).toContain("org.example:parent-version");
+  expect(warnings[1]).toContain("com.acme:root@(1.0,2.0)");
+  expect(warnings[1]).toContain("com.acme:root@(,0.9],[1.0,2.0)");
+});
+
+test("expands deep property chains without exhausting the call stack", async () => {
+  const chain = Array.from(
+    { length: 12_000 },
+    (_, i) => `<v${i}>${i === 11_999 ? "1.2" : `\${v${i + 1}}`}</v${i}>`,
+  ).join("");
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "app",
+      `<properties>${chain}</properties>` +
+        dependencies(
+          dependency("codec", "${v0}"),
+          dependency("other", "${v1}.3"),
+        ),
+    ),
+  });
+  expect(pins).toEqual(["org.example:codec@1.2", "org.example:other@1.2.3"]);
   expect(warnings).toEqual([]);
 });
 

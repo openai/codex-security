@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { SaxesParser } from "saxes";
 import type { PackagePin } from "./dependency-leads.js";
 import { mavenRelease } from "./installed-maven.js";
+import { compareMavenVersions } from "./validation/maven-version.js";
 
 interface Element {
   name: string;
@@ -14,6 +15,8 @@ interface Project {
   group: string;
   artifact: string;
   version: string;
+  packaging: string;
+  modules: string[];
   parent: Element | undefined;
   properties: Map<string, string>;
   managed: Element[];
@@ -50,6 +53,11 @@ export function parseProject(path: string, text: string): Project {
     group: field(project, "groupId") || field(parent, "groupId"),
     artifact: field(project, "artifactId"),
     version: field(project, "version") || field(parent, "version"),
+    packaging: field(project, "packaging") || "jar",
+    modules:
+      child(project, "modules")
+        ?.children.filter(({ name }) => name === "module")
+        .map(({ text }) => text.trim()) ?? [],
     parent,
     properties: new Map(
       child(project, "properties")?.children.map(({ name, text }) => [
@@ -64,25 +72,66 @@ export function parseProject(path: string, text: string): Project {
   };
 }
 
+function relativeProject(
+  projects: ReadonlyMap<string, Project>,
+  from: string,
+  relative: string | undefined,
+) {
+  if (!relative) return;
+  const target = posix.join(
+    posix.dirname(from),
+    relative.replaceAll("\\", "/"),
+  );
+  return projects.get(target) ?? projects.get(posix.join(target, "pom.xml"));
+}
+
+const pinned = /^\[([^,[\]()]+)\]$/u;
+function parentVersionMatches(version: string, wanted: string) {
+  if (version === wanted) return true;
+  const compare = (bound: string) =>
+    version === bound ? 0 : compareMavenVersions(version, bound);
+  const exact = pinned.exec(wanted)?.[1]?.trim();
+  if (exact) return compare(exact) === 0;
+  const range = /^(\[|\()([^,[\]()]*),([^,[\]()]*)(\]|\))$/u.exec(wanted);
+  if (!range) return false;
+  const [, opening, min, max, closing] = range;
+  const lower = min!.trim() ? compare(min!.trim()) : 1;
+  const upper = max!.trim() ? compare(max!.trim()) : -1;
+  return (
+    lower !== undefined &&
+    upper !== undefined &&
+    (lower > 0 || (lower === 0 && opening === "[")) &&
+    (upper < 0 || (upper === 0 && closing === "]"))
+  );
+}
+
 // Follow parents inside the checkout only. As in Maven, a file at the
 // expected path is the parent only if its coordinates match.
-function lineage(project: Project, projects: ReadonlyMap<string, Project>) {
+function lineage(
+  project: Project,
+  projects: ReadonlyMap<string, Project>,
+  unresolvedParents: Set<string>,
+) {
   const chain = [project];
   for (;;) {
     const { path, parent } = chain.at(-1)!;
     if (!parent) return chain;
     const relative = child(parent, "relativePath")?.text.trim() ?? "../pom.xml";
-    const target = posix.join(posix.dirname(path), relative);
-    const next =
-      projects.get(target) ?? projects.get(posix.join(target, "pom.xml"));
+    const next = relativeProject(projects, path, relative);
+    const group = field(parent, "groupId");
+    const artifact = field(parent, "artifactId");
+    const version = field(parent, "version");
     if (
       !next ||
       chain.includes(next) ||
-      next.group !== field(parent, "groupId") ||
-      next.artifact !== field(parent, "artifactId") ||
-      next.version !== field(parent, "version")
-    )
+      next.group !== group ||
+      next.artifact !== artifact ||
+      !parentVersionMatches(next.version, version)
+    ) {
+      if (/^[[(]/u.test(version))
+        unresolvedParents.add(`${group}:${artifact}@${version}`);
       return chain;
+    }
     chain.push(next);
   }
 }
@@ -91,7 +140,7 @@ function lineage(project: Project, projects: ReadonlyMap<string, Project>) {
 // is unknown or refers to itself leaves the whole value undefined.
 function interpolator(chain: readonly Project[]) {
   const [project] = chain;
-  const values = new Map<string, string | undefined>();
+  const values = new Map<string, string>();
   for (const { properties } of chain)
     for (const [name, value] of properties)
       if (!values.has(name)) values.set(name, value);
@@ -105,31 +154,92 @@ function interpolator(chain: readonly Project[]) {
   }
 
   const expanded = new Map<string, string | undefined>();
-  function property(name: string) {
-    if (!expanded.has(name)) {
-      expanded.set(name, undefined);
-      expanded.set(name, expand(values.get(name)));
-    }
-    return expanded.get(name);
-  }
+  const reference = /\$\{([^{}]+)\}/gu;
   function expand(value: string | undefined): string | undefined {
-    if (!value) return;
-    let missing = false;
-    const result = value.replace(/\$\{([^{}]+)\}/gu, (_, name: string) => {
-      const replacement = property(name);
-      // Coordinates are short. Nested properties can otherwise double in
-      // length at every level.
-      if (!replacement || replacement.length > 256) missing = true;
-      return missing ? "" : replacement!;
-    });
-    return missing ? undefined : result;
+    if (!value?.includes("${")) return value || undefined;
+    const pending = [{ name: "", value, refs: value.matchAll(reference) }];
+    while (pending.length) {
+      const current = pending.at(-1)!;
+      const match = current.refs.next().value;
+      if (match) {
+        const name = match[1]!;
+        if (!expanded.has(name)) {
+          // A reference back to a property on the stack is unresolved.
+          expanded.set(name, undefined);
+          const raw = values.get(name);
+          if (raw)
+            pending.push({ name, value: raw, refs: raw.matchAll(reference) });
+        }
+        continue;
+      }
+      let missing = false;
+      const result = current.value.replace(reference, (_, name: string) => {
+        const replacement = expanded.get(name);
+        // Coordinates are short. Nested properties can otherwise double in
+        // length at every level.
+        if (!replacement || replacement.length > 256) missing = true;
+        return missing ? "" : replacement!;
+      });
+      const resolved = missing ? undefined : result;
+      if (!current.name) return resolved;
+      expanded.set(current.name, resolved);
+      pending.pop();
+    }
   }
   return expand;
 }
 
-export interface ProjectDependencies {
-  packages: Map<string, PackagePin[]>;
-  unresolved: string[];
+function extension(type: string | undefined) {
+  if (type === "maven-plugin" || type === "ejb") return "jar";
+  if (type && ["jar", "pom", "war", "ear", "rar"].includes(type)) return type;
+}
+
+function localArtifacts(
+  projects: ReadonlyMap<string, Project>,
+  contexts: ReadonlyMap<Project, { expand: ReturnType<typeof interpolator> }>,
+) {
+  const children = new Map<Project, Project[]>();
+  const nested = new Set<Project>();
+  for (const [project, { expand }] of contexts) {
+    if (expand(project.packaging) !== "pom") continue;
+    const members: Project[] = [];
+    for (const path of project.modules) {
+      const member = relativeProject(projects, project.path, expand(path));
+      if (member) {
+        members.push(member);
+        nested.add(member);
+      }
+    }
+    children.set(project, members);
+  }
+  // A reactor supplies its POMs and main artifacts. Other builds can resolve
+  // the same coordinates from a repository, including classified artifacts.
+  const local = new Map<Project, Set<string>>();
+  for (const root of projects.values()) {
+    if (nested.has(root)) continue;
+    const reactor = new Set([root]);
+    const artifacts = new Set<string>();
+    for (const project of reactor) {
+      for (const member of children.get(project) ?? []) reactor.add(member);
+      const { expand } = contexts.get(project)!;
+      const [module] = mavenRelease(
+        expand(project.group),
+        expand(project.artifact),
+        expand(project.version),
+      );
+      if (!module) continue;
+      const release = `${module.name}@${module.version}`;
+      artifacts.add(release + ":pom");
+      const type = extension(expand(project.packaging));
+      if (type) artifacts.add(release + ":" + type);
+    }
+    for (const member of reactor)
+      local.set(
+        member,
+        local.get(member)?.intersection(artifacts) ?? artifacts,
+      );
+  }
+  return local;
 }
 
 /**
@@ -137,32 +247,23 @@ export interface ProjectDependencies {
  * parents and imported BOMs are never downloaded. A dependency that takes its
  * version from one is returned as unresolved.
  */
-export function projectDependencies(
-  projects: ReadonlyMap<string, Project>,
-): ProjectDependencies {
-  const contexts = Array.from(projects.values(), (project) => {
-    const chain = lineage(project, projects);
-    return { project, chain, expand: interpolator(chain) };
-  });
+export function projectDependencies(projects: ReadonlyMap<string, Project>) {
+  const unresolvedParents = new Set<string>();
+  const contexts = new Map(
+    Array.from(projects.values(), (project) => {
+      const chain = lineage(project, projects, unresolvedParents);
+      return [project, { chain, expand: interpolator(chain) }] as const;
+    }),
+  );
+  const local = localArtifacts(projects, contexts);
   const name = (element: Element, expand: ReturnType<typeof interpolator>) => {
     const group = expand(field(element, "groupId"));
     const artifact = expand(field(element, "artifactId"));
     return group && artifact && group + ":" + artifact;
   };
-  // A local module only supplies its own version of an artifact.
-  const modules = new Set<string>();
-  for (const { project, expand } of contexts) {
-    const [module] = mavenRelease(
-      expand(project.group),
-      expand(project.artifact),
-      expand(project.version),
-    );
-    if (module) modules.add(`${module.name}@${module.version}`);
-  }
-
   const packages = new Map<string, PackagePin[]>();
   const unresolved = new Set<string>();
-  for (const { project, chain, expand } of contexts) {
+  for (const [project, { chain, expand }] of contexts) {
     // Both inheritance and version management distinguish type and classifier.
     const key = (element: Element, resolve = expand) =>
       JSON.stringify([
@@ -197,14 +298,25 @@ export function projectDependencies(
         field(dependency, "version") || managed.get(key(dependency)),
       );
       // "[1.0]" requires exactly 1.0. Other ranges need a repository.
-      const exact = version?.replace(/^\[([^,[\]()]+)\]$/u, "$1").trim();
+      const exact = version?.replace(pinned, "$1").trim();
       const [group, artifact] = dependencyName.split(":");
       const [release] = mavenRelease(group, artifact, exact);
       if (!release) unresolved.add(dependencyName);
-      else if (!modules.has(`${release.name}@${release.version}`))
-        pins.push(release);
+      else {
+        const type = extension(expand(field(dependency, "type") || "jar"));
+        if (
+          field(dependency, "classifier") ||
+          !type ||
+          !local.get(project)?.has(`${release.name}@${release.version}:${type}`)
+        )
+          pins.push(release);
+      }
     }
     packages.set(project.path, pins);
   }
-  return { packages, unresolved: [...unresolved].sort() };
+  return {
+    packages,
+    unresolved: [...unresolved].sort(),
+    unresolvedParents: [...unresolvedParents].sort(),
+  };
 }
