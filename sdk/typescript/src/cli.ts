@@ -82,6 +82,7 @@ import {
 import {
   chmod,
   lstat,
+  mkdir,
   mkdtemp,
   open,
   readFile,
@@ -92,7 +93,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import {
   basename,
   delimiter,
@@ -459,6 +460,7 @@ import {
   preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
+  requireSecureCredentialHome,
   requireWorkbenchCli,
   canonicalConfigPath,
   validateDirectoryLinks,
@@ -2485,19 +2487,17 @@ async function checkSkillHome(
 ) {
   // A checkout must not choose the endpoint for a provider credential.
   const home = configuredCodexHome(environment);
-  const configPaths = [
-    home,
-    await canonicalConfigPath(home),
-    await canonicalConfigPath(join(home, "config.toml")),
-  ];
+  const directory = await canonicalConfigPath(home);
+  const config = await canonicalConfigPath(join(home, "config.toml"));
   if (
     protectedRoots.some((root) =>
-      configPaths.some((path) => isWithin(root, path)),
+      [home, directory, config].some((path) => isWithin(root, path)),
     )
   )
     throw new ConfigurationError(
       "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
     );
+  return isWithin(directory, config) ? [directory] : [directory, config];
 }
 
 // realpath keeps both spellings of a macOS Data volume firmlink.
@@ -2807,7 +2807,10 @@ async function runCodexSkillProcess(
           )),
         );
 
-      await checkSkillHome(processEnvironment, protectedRoots);
+      const ambientPaths = await checkSkillHome(
+        processEnvironment,
+        protectedRoots,
+      );
       const ambientAuthConfig = await readCodexHomeConfig(
         processEnvironment,
         output.signal,
@@ -2829,17 +2832,16 @@ async function runCodexSkillProcess(
       // Native exec ignores even a named profile with --ignore-user-config.
       // Load just the selected provider in a private home, keeping inherited
       // headers and credentials out of the process arguments.
+      const validation =
+        output.investigationServers !== undefined ||
+        output.command === "validate";
       const validationProvider =
+        validation &&
         typeof provider === "string" &&
-        providerConfiguration !== undefined &&
-        (output.investigationServers !== undefined ||
-          (output.command === "validate" &&
-            (authentication.method === "command" ||
-              asRecord(ambientConfig["model_providers"])?.[provider] !==
-                undefined)));
+        providerConfiguration !== undefined;
       let credentialConfig: NativeCodexConfig | undefined;
       let selected = resolved.environment;
-      if (output.investigationServers === undefined)
+      if (!validation)
         args = [
           ...args,
           ...resolved.configOverrides.flatMap((value) => ["--config", value]),
@@ -2967,8 +2969,39 @@ async function runCodexSkillProcess(
           selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
-      if (isolated) {
-        isolatedHome = await createIsolatedHome(undefined, checkHome);
+      if (validation || isolated) {
+        // Mask a stable parent even when this launch doesn't stage credentials.
+        // A concurrent process can use a different CODEX_HOME, state or TMPDIR.
+        const root =
+          process.platform === "win32"
+            ? join(userInfo().homedir, ".codex-security-validation")
+            : join(
+                await realpath("/tmp"),
+                `codex-security-validation-${process.geteuid!()}`,
+              );
+        checkHome(root);
+        const created = await mkdir(root, { recursive: true, mode: 0o700 });
+        if (created && (process.umask() & 0o700) !== 0)
+          await chmod(root, 0o700);
+        await requireSecureCredentialHome(root);
+        const permissions = dependencyAgentPermissions(
+          output.stackTarget && !output.readOnly ? output.directory : undefined,
+          [
+            ...ambientPaths,
+            await canonicalConfigPath(
+              codexSecurityCredentialHome(processEnvironment),
+            ),
+            root,
+          ],
+        );
+        args = [
+          ...args,
+          "--config",
+          `permissions.dependency_investigation=${inlineToml(permissions)}`,
+        ];
+        if (isolated) isolatedHome = await createIsolatedHome(root, checkHome);
+      }
+      if (isolatedHome) {
         if (validationProvider) {
           selected = await pinValidationHelper(
             providerConfiguration,
@@ -2983,7 +3016,7 @@ async function runCodexSkillProcess(
             configuredCodexHome(processEnvironment),
           );
           await writeCodexConfig(join(isolatedHome, "config.toml"), config);
-        }
+        } else credentialConfig = ambientConfig;
         selected = { ...selected, CODEX_HOME: isolatedHome };
       }
       if (validationProvider) {
@@ -2999,30 +3032,7 @@ async function runCodexSkillProcess(
           "--disable",
           "plugins",
         ];
-      }
-      if (
-        isolatedHome &&
-        (!validationProvider || output.investigationServers !== undefined)
-      ) {
-        if (!validationProvider) credentialConfig = ambientConfig;
-        args = [
-          ...args,
-          "--config",
-          `permissions.dependency_investigation=${inlineToml(
-            dependencyAgentPermissions(
-              output.stackTarget && !output.readOnly
-                ? output.directory
-                : undefined,
-              [
-                configuredCodexHome(processEnvironment),
-                codexSecurityCredentialHome(processEnvironment),
-                isolatedHome,
-              ],
-            ),
-          )}`,
-        ];
       } else if (
-        !validationProvider &&
         output.command === "validate" &&
         !output.modelProvider &&
         typeof provider === "string"
@@ -3114,12 +3124,11 @@ async function runCodexSkillProcess(
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
-        // Investigations already loaded provider settings from the private
+        // Validation already loaded provider settings from the private
         // home. Pass only the loopback URL and header mapping for the adapter.
-        const routed =
-          output.investigationServers !== undefined
-            ? adapter.config
-            : mergeCodexOverrides(resolved.overrides, adapter.config);
+        const routed = validation
+          ? adapter.config
+          : mergeCodexOverrides(resolved.overrides, adapter.config);
         const overrides = await preflightConfigOverrides(adapter.overrides);
         args = [
           ...args,
@@ -13326,14 +13335,6 @@ async function executeDependencyAgent(
       "Keep validation authentication, model provider and MCP server settings in an operator-controlled file outside Git worktrees.",
     );
   }
-  const deny = [
-    configuredCodexHome(dependencies.environment),
-    codexSecurityCredentialHome(dependencies.environment),
-  ];
-  const permissions = dependencyAgentPermissions(
-    request.readOnly ? undefined : request.directory,
-    deny,
-  );
   const validation = projectValidation(project?.input);
   const repository = !validation?.analyzers || validation.analyzers.repository;
   const { onEvidence, onEvidenceFailure } = request;
@@ -13424,7 +13425,6 @@ async function executeDependencyAgent(
     model_reasoning_effort: request.coordinator
       ? "high"
       : model.reasoningEffort,
-    permissions: { dependency_investigation: permissions },
     default_permissions: "dependency_investigation",
     approval_policy: "never",
     web_search: "disabled",
@@ -14298,8 +14298,9 @@ async function runSkill(
         configure(`otel=${inlineToml(options.otel)}`);
       if (provider !== undefined)
         configure(`model_provider=${JSON.stringify(provider)}`);
-      for (const value of modelProviderConfigOverride(effectiveOverrides))
-        configure(value);
+      if (!validate)
+        for (const value of modelProviderConfigOverride(effectiveOverrides))
+          configure(value);
       configure(
         readOnlyReview
           ? 'approval_policy="on-request"'
@@ -14312,7 +14313,9 @@ async function runSkill(
           `safety_identifier=${JSON.stringify(options.safetyIdentifier)}`,
         );
       if (validate) {
-        args.push("--sandbox", "read-only");
+        configure('default_permissions="dependency_investigation"');
+        configure('shell_environment_policy.inherit="core"');
+        configure("allow_login_shell=false");
         configure('web_search="disabled"');
         if (schemaPath !== undefined) args.push("--output-schema", schemaPath);
         args.push("--skip-git-repo-check", "--cd", directory, "-");
