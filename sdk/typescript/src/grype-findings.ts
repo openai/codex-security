@@ -110,7 +110,14 @@ function parseSource(source: unknown) {
         ));
     const raw = native(path, windowsNames);
     const full = native(fullPath, windowsNames);
-    const access = native(accessPath, windowsNames, false);
+    let access = native(accessPath, windowsNames, false);
+    // Syft can prefix a scan-relative name with "/". Strip the checkout
+    // only when the resolved path confirms it, preserving repeated folders.
+    const resolved = checkout && relative(raw);
+    if (resolved && !namesArchive(access, "/" + resolved)) {
+      const unrooted = native(accessPath, windowsNames);
+      if (namesArchive(unrooted, resolved)) access = unrooted;
+    }
     const suffixOf = archivePaths(raw, access, java);
     const member = suffixOf(full);
     const tail = suffixOf(access, member, full);

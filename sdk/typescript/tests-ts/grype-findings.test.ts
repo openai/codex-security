@@ -528,6 +528,31 @@ test("Java archive paths keep drive prefixes and members out of checkout locatio
   expect(a.source_finding_id).not.toBe(b.source_finding_id);
 });
 
+test("absolute and scan-relative access paths preserve the checkout file and its members", () => {
+  const root = "/checkout";
+  for (const path of ["package-lock.json", "checkout/package-lock.json"]) {
+    const absolute = root + "/" + path;
+    const expected = project({ locations: [{ path: absolute }] }, root);
+    for (const location of [
+      { path: absolute, accessPath: absolute },
+      { path: absolute, accessPath: "/" + path },
+      { path: "./" + path, accessPath: absolute },
+    ]) {
+      const row = project({ locations: [location] }, root);
+      expect(row.source_finding_id).toBe(expected.source_finding_id);
+      expect(row.evidence.locations).toEqual([{ path, line: null }]);
+      expect(row.evidence.packages![0]!.manifest_path).toBe(path);
+    }
+  }
+  const id = (accessPath: string) =>
+    project({ locations: [{ path: "/checkout/app.war", accessPath }] }, root)
+      .source_finding_id;
+  expect(id("/checkout/app.war!/a.jar")).toBe(id("/app.war!/a.jar"));
+  expect(id("/checkout/app.war!/a.jar")).not.toBe(
+    id("/checkout/app.war!/b.jar"),
+  );
+});
+
 test("directory locations resolve relative to the scan root and identify the lockfile across reordering", () => {
   const path = "nested/package-lock.json";
   const files = (...locations: object[]) => project({ locations });
