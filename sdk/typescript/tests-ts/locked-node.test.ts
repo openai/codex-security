@@ -35,6 +35,20 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
         resolved:
           "https://registry.example.org/@lib/decoder/download/@lib/decoder-3.1.0.tgz",
       },
+      // npm keeps an npmmirror CDN URL when a package was installed from it.
+      "node_modules/cdn": {
+        version: "4.0.0",
+        resolved: "https://cdn.example.org/packages/cdn/4.0.0/cdn-4.0.0.tgz",
+      },
+      "node_modules/@lib/cdn": {
+        version: "4.1.0",
+        resolved:
+          "https://cdn.example.org/packages/%40lib/cdn/4.1.0/cdn-4.1.0.tgz",
+      },
+      "node_modules/cdn-fork": {
+        version: "4.0.0",
+        resolved: "https://cdn.example.org/packages/cdn/4.0.0/cdn-4.0.0.tgz",
+      },
       "node_modules/fork": {
         version: "1.2.3",
         resolved: "git+https://example.org/pkg",
@@ -59,6 +73,8 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
     { ecosystem: "npm", name: "decoder", version: "3.0.0" },
     { ecosystem: "npm", name: "@lib/decoder", version: "3.1.0" },
+    { ecosystem: "npm", name: "cdn", version: "4.0.0" },
+    { ecosystem: "npm", name: "@lib/cdn", version: "4.1.0" },
   ]);
 });
 

@@ -3,15 +3,19 @@ import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
-// cnpm's download URL must name this release. An unrelated tarball
-// can declare the same package name and version in its manifest.
+// The URLs of cnpm and npmmirror's CDN must name this release. An unrelated
+// tarball can declare the same package name and version in its manifest.
 function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string") return false;
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
+  const { name, version } = pin;
+  const basename = name.slice(name.lastIndexOf("/") + 1);
   return (
     path?.includes("/-/", 1) ||
-    path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`
+    path === `${name}/download/${name}-${version}.tgz` ||
+    path?.replace("%40", "@") ===
+      `packages/${name}/${version}/${basename}-${version}.tgz`
   );
 }
 
