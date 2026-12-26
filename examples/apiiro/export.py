@@ -47,7 +47,8 @@ def apiiro_request(base_url, token, sleep=time.sleep):
             if delay:
                 sleep(delay)
             # A fixed-origin HTTPSConnection does not follow redirects or forward the token.
-            connection = http.client.HTTPSConnection(host, port, timeout=60)
+            # An explicit port keeps http.client from reparsing an IPv6 host.
+            connection = http.client.HTTPSConnection(host, port or 443, timeout=60)
             try:
                 connection.request("GET", path, headers={"Authorization": f"Bearer {token}"})
                 response = connection.getresponse()

@@ -136,13 +136,15 @@ class ExportTests(unittest.TestCase):
                     apiiro_request(url, "example-token")
                 finally:
                     connect.assert_not_called()
-        for url in (
-            "https://apiiro.example.org/",
-            "https://apiiro.example.org:8443",
-            "https://[::1]",
+        for url, host, port in (
+            ("https://apiiro.example.org/", "apiiro.example.org", 443),
+            ("https://apiiro.example.org:8443", "apiiro.example.org", 8443),
+            ("https://[::1]", "::1", 443),
         ):
-            with self.subTest(url=url):
-                apiiro_request(url, "example-token")
+            with self.subTest(url=url), patch("export.http.client.HTTPSConnection") as connect:
+                connect.return_value.getresponse.return_value.status = 200
+                apiiro_request(url, "example-token")("/rest-api/v2/risks/sast")
+                self.assertEqual(connect.call_args.args, (host, port))
         with self.assertRaises(ValueError) as error:
             apiiro_request("https://apiiro.example.org", "synthetic-private\r\nnext-header")
         self.assertNotIn("synthetic-", str(error.exception))
