@@ -41,7 +41,7 @@ import {
   deepScanErrorMessage,
   DeepScanNonRetryableError,
   shouldPauseForUsageLimit,
-  terminalError,
+  supersedesUsageLimit,
   codexWorkerTurnError,
 } from "./errors.js";
 import type {
@@ -419,7 +419,11 @@ export class DeepScanCoordinator {
       const change = confirmedOwnershipChange(error, this.state.scanId);
       if (await this.lostOwnership(change?.run)) return;
       const stop = this.abortController.signal.reason;
-      error = terminalError(this.state, stop, error) ?? error;
+      if (
+        stop instanceof DeepScanNonRetryableError &&
+        !supersedesUsageLimit(this.state, stop, error)
+      )
+        error = stop;
       // The native parent may have refused while quota stopped discovery.
       if (shouldPauseForUsageLimit(this.state, error)) {
         const refusal = await this.options.executor.readParentRefusal?.();
@@ -918,7 +922,11 @@ export class DeepScanCoordinator {
         try {
           return await this.compareReports(prompt, schema, read);
         } catch (error) {
-          stop = terminalError(this.state, stop, error);
+          if (
+            error instanceof DeepScanNonRetryableError &&
+            (!stop || supersedesUsageLimit(this.state, stop, error))
+          )
+            stop = error;
           throw error;
         }
       },
@@ -1070,8 +1078,8 @@ export class DeepScanCoordinator {
       if (scan.status === "fulfilled") outcomes.push(scan.value);
       else if (confirmedOwnershipChange(scan.reason, this.state.scanId))
         throw scan.reason;
-      else if (shouldPauseForUsageLimit(this.state, stop))
-        stop = terminalError(this.state, stop, scan.reason);
+      else if (supersedesUsageLimit(this.state, stop, scan.reason))
+        stop = scan.reason;
     }
     // Every rejected worker aborts the batch. A later quota error cannot
     // replace the persistence or execution error that actually stopped it.

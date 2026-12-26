@@ -93,10 +93,10 @@ export function readSavedScanLogs(
   return readScanLogs({
     scanId: scan.scanId,
     // A shared Desktop continuation can contain unrelated turns during a pause.
-    threadId: scan.quotaPausedAt
-      ? undefined
-      : (threadId ?? scan.threadIds?.[0]),
-    threadIds: scan.quotaPausedAt ? scan.executionThreadIds : scan.threadIds,
+    ...(!scan.quotaPausedAt && {
+      threadId: threadId ?? scan.threadIds?.[0],
+      threadIds: scan.threadIds,
+    }),
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
     allowMissingRoot: options.allowMissingRoot,

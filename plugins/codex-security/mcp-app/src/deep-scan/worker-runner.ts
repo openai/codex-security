@@ -20,7 +20,7 @@ import {
   DeepScanNonRetryableError,
   ConfirmedWriterUnavailableError,
   shouldPauseForUsageLimit,
-  terminalError,
+  supersedesUsageLimit,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -287,9 +287,7 @@ export class DeepScanWorkerRunner {
           error instanceof ConfirmedWriterUnavailableError
             ? this.options.scanSignal
             : signal;
-        const overridesPause =
-          shouldPauseForUsageLimit(run, stop.reason) &&
-          terminalError(run, stop.reason, error) !== stop.reason;
+        const overridesPause = supersedesUsageLimit(run, stop.reason, error);
         if (terminalFailure || (stop.aborted && !overridesPause)) return;
         terminalFailure = this.options.store
           .updateWorker({

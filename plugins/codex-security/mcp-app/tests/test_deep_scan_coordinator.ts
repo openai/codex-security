@@ -1552,6 +1552,7 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 
 const usageLimit = "You’ve hit your usage limit. Try again later.";
 const policy = "The input was rejected by the content policy.";
+const billing = "Quota exceeded. Check your plan and billing details.";
 
 for (const status of ["canceled", "failed", "replaced"] as const)
   test(`a ${status} coordinator stops pending refusal checks after quota`, async () => {
@@ -1677,6 +1678,8 @@ const submitReview: CodexWorkerExecutor["run"] = async ({
 for (const [first, second, expected] of [
   [usageLimit, policy, policy],
   [policy, usageLimit, policy],
+  [usageLimit, billing, billing],
+  [policy, billing, policy],
   [usageLimit, "You’ve hit your usage limit for this model.", usageLimit],
 ]) {
   test(`concurrent comparison failures preserve the first terminal cause: ${first} / ${second}`, async () => {
@@ -1728,10 +1731,7 @@ for (const mode of [
     const { drafts, onComplete } = captureDrafts();
     const expired = mode === "expired-quota";
     const fatal = mode === "sdk-quota" || mode === "billing";
-    const message =
-      mode === "billing"
-        ? "Quota exceeded. Check your plan and billing details."
-        : usageLimit;
+    const message = mode === "billing" ? billing : usageLimit;
     if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
     let comparisons = 0;
     store.run.sdkOwnsCompletion = mode === "sdk-quota";
