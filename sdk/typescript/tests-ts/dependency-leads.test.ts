@@ -122,8 +122,10 @@ test("matches declared PyPI releases in advisories with both Git and release ran
   const mixed = { package: pkg, versions: ["3"], ranges: [git, release] };
   for (const [entry, matches, inconclusive] of [
     [mixed, [pins[0], pins[2]], 1],
+    [{ ...mixed, versions: ["3", "0.1-git"] }, [pins[0], pins[2]], 1],
     [{ ...mixed, versions: [] }, [pins[0]], 3],
     [{ ...mixed, versions: ["unparseable"] }, [pins[0]], 3],
+    [{ ...mixed, versions: ["trunk"], ranges: [release] }, [pins[0]], 3],
     [{ ...mixed, ranges: [git] }, [pins[2]], 3],
   ] as const) {
     const result = await matchDependencies(
@@ -344,6 +346,35 @@ test("keeps duplicate installations in stable order across directory and metadat
       locations: copies.map((dir) => dir + "/" + manifest),
     },
   ]);
+});
+
+test("warns once about unsupported lockfiles that belong to the checkout", async () => {
+  await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
+  for (const path of [
+    "api/poetry.lock",
+    "excluded/Gemfile.lock",
+    "node_modules/codec/yarn.lock",
+    "web/yarn.lock",
+  ])
+    await writeFixture(tmp.path, path, "");
+  const warnings: string[] = [];
+  const options = {
+    repository: tmp.path,
+    excludePaths: ["excluded"],
+    signal: new AbortController().signal,
+    warn: (message: string) => void warnings.push(message),
+  };
+  expect(await installedPackages(options)).toEqual([]);
+  expect(warnings).toEqual([
+    expect.stringContaining("api/poetry.lock, web/yarn.lock"),
+  ]);
+
+  // External directories supply source, never additional versions.
+  await installedPackages({ ...options, external: true });
+  expect(warnings).toHaveLength(1);
+  // Strict mode allows a checkout with no identified versions.
+  const { warn: _, ...strict } = options;
+  expect(await installedPackages(strict)).toEqual([]);
 });
 
 test("resolves an installed wheel from its own file list before delegating", async () => {

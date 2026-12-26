@@ -67,6 +67,9 @@ A GitHub dismissal applies to the entire alert, even when a selected ref's
 instance is open or fixed. A GitHub connection in Codex can select records.
 The CLI collector authenticates separately with `gh`.
 
+When `updated_at` is present, the importer checks its `YYYY-MM-DD` date
+before applying the offset. An invalid date excludes only that alert.
+
 ## Use the SDK
 
 To collect with the SDK, use credentials from `gh` or supply `githubHost` and

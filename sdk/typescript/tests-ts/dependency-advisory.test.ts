@@ -448,6 +448,58 @@ test("evaluates disjoint OSV intervals in release order", () => {
   expect(affected("4.10")).toBe(false);
 });
 
+test.each([
+  ["crates.io", "SEMVER", "0", "0.62", "0.61.9", "0.62.0"],
+  ["crates.io", "SEMVER", "0.16", "0.19.0", "0.16.0", "0.15.9"],
+  ["Go", "SEMVER", "0", "19.03.9", "v19.3.8+incompatible", "v25.0.14"],
+  ["Go", "SEMVER", "19.03.0", "v23.0.15", "v23.0.14", "v19.2.1"],
+  ["Go", "ECOSYSTEM", "4.0", "136", "v135.9.9", "v3.9.9"],
+  ["npm", "SEMVER", "0", "1.10", "1.10.0-rc.1", "1.10.0"],
+  ["npm", "SEMVER", "00", "v001.002.003", "0.0.0", "0.0.0-rc.1"],
+  ["Hex", "ECOSYSTEM", "1.2", "1.3", "1.3.0-rc.1", "1.3.0"],
+  ["SwiftURL", "ECOSYSTEM", "v1", "1.02", "v1.1.0", "v1.2.0"],
+] as const)(
+  "%s %s range from %s to %s includes %s but not %s",
+  (ecosystem, type, introduced, fixed, inside, outside) => {
+    const entry = { ranges: [{ type, events: [{ introduced }, { fixed }] }] };
+    expect(affectedByOsvEntry(ecosystem, inside, entry)).toBe(true);
+    expect(affectedByOsvEntry(ecosystem, outside, entry)).toBe(false);
+  },
+);
+
+test("last_affected includes the padded release but only valid queries are compared", () => {
+  const events = [{ introduced: "0" }, { last_affected: "0.4" }];
+  const entry = { ranges: [{ type: "SEMVER", events }] };
+  expect(affectedByOsvEntry("crates.io", "0.4.0", entry)).toBe(true);
+  expect(affectedByOsvEntry("crates.io", "0.4.1", entry)).toBe(false);
+  expect(affectedByOsvEntry("crates.io", "0.4", entry)).toBeUndefined();
+});
+
+test("shortened boundaries also order repeated intervals and limits", () => {
+  const range = {
+    type: "SEMVER",
+    events: [
+      { introduced: "1.10" },
+      { fixed: "1.9.0" },
+      { introduced: "0" },
+      { limit: "2" },
+    ],
+  };
+  const affected = (version: string) =>
+    affectedByOsvEntry("npm", version, { ranges: [range] });
+  expect(affected("1.9.8")).toBe(false);
+  expect(affected("1.10.0")).toBe(true);
+  expect(affected("2.0.0")).toBe(false);
+});
+
+test("a malformed SemVer boundary stays undecided", () => {
+  for (const fixed of ["1.0.25.1", "17.06.0-ce", "9.6.0b1", "1.x", "1."]) {
+    const range = { type: "SEMVER", events: [{ introduced: "0" }, { fixed }] };
+    const affected = affectedByOsvEntry("Go", "v1.0.0", { ranges: [range] });
+    expect(affected).toBeUndefined();
+  }
+});
+
 test("OSV limits apply across the whole timeline", () => {
   const affected = (version: string, limit: string) => {
     const entry = ecosystemRange([
@@ -505,6 +557,21 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0-milestone-2", "1.0-M10")).toBe(true);
   expect(affected("1.2-CR-1", "1.2-rc1")).toBe(false);
   expect(affected("1.2", "1.2-sp-1")).toBe(true);
+  expect(affected("1.0-beta.2", "1.0-beta.10")).toBe(true);
+  expect(affected("1.0-rc.9007199254740992", "1.0-rc.9007199254740993")).toBe(
+    true,
+  );
+  expect(affected("1.0-RC.2", "1.0-rc.2")).toBe(false);
+  expect(affected("1.0-rc.1", "1.0")).toBe(true);
+  expect(affected("1.0", "1.0-rc.1")).toBe(false);
+  expect(affected("1.0-alpha.3", "1.1")).toBe(false);
+  expect(affected("1.0-rc9", "1.0-rc.1")).toBe(true);
+  expect(affected("1.0-rc.1", "1.0-rc-9")).toBe(false);
+  expect(affected("1.0-rc.0", "1.0-rc")).toBe(false);
+  expect(affected("1.0-rc", "1.0-rc.0")).toBe(false);
+  expect(affected("1.0-cr.2", "1.0-rc.3")).toBe(true);
+  expect(affected("1.0", "1.0-sp.1")).toBe(true);
+  expect(affected("1.0.rc.1", "1.1")).toBeUndefined();
   expect(affected("1.0.1-vendor-2", "1.2")).toBeUndefined();
 });
 
@@ -637,8 +704,70 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
   expect(affected("2.1.0", partiallyComparable)).toBeUndefined();
   expect(affected("2.1+cu121", partiallyComparable)).toBe(true);
   expect(affected("2.1.0+CUDA_012", ["2.1.0+cuda.12"])).toBe(true);
+  const names = ["0.7.4", "0.7.1.fix1", "py3-0.8.0", "trunk", "2.0.1rc2-git"];
+  expect(affected("9.8.0", names)).toBeUndefined();
+  const ranges = [
+    { type: "ECOSYSTEM", events: [{ introduced: "0" }, { fixed: "0.6" }] },
+  ];
+  const ranged = (version: string, versions = names) =>
+    affectedByOsvEntry("PyPI", version, { ranges, versions });
+  expect(ranged("9.8.0")).toBe(false);
+  expect(ranged("0.7.4")).toBe(true);
+  expect(ranged("0.7.1")).toBeUndefined();
+  expect(ranged("0.8")).toBeUndefined();
+  expect(ranged("9.8+local")).toBeUndefined();
+  const svn = ["1", "2.0.svn.r42", "nightly-binary"];
+  expect(ranged("2.0", svn)).toBeUndefined();
+  expect(ranged("3.0", svn)).toBe(false);
+  expect(ranged("2.0", [...svn, "2.0.0"])).toBe(true);
+  for (const tag of ["py3_0_8_0", "0-8-0", "==0.8.*"])
+    expect(ranged("0.8.0", ["1", tag])).toBeUndefined();
   expect(affected("1.0+", ["1.0"])).toBeUndefined();
   expect(affected("1.0+k", ["1.0+K"])).toBeUndefined();
+});
+
+test("a GitHub PyPI range and its OSV events agree on prereleases of the patched version", () => {
+  const pkg = { ecosystem: "PyPI", name: "example" };
+  const url = "https://example.invalid/advisory";
+  const osv = {
+    id: "test-osv",
+    url,
+    affected: [
+      {
+        package: pkg,
+        ...ecosystemRange([{ introduced: "1.0" }, { fixed: "2.0.0" }]),
+      },
+    ],
+  };
+  const github = (range: string, patched?: string) => ({
+    id: "test-github",
+    url,
+    affected: [],
+    vulnerabilities: [
+      {
+        package: { ecosystem: "pip", name: "example" },
+        vulnerable_version_range: range,
+        first_patched_version: patched,
+      },
+    ],
+  });
+  const before = github(">= 1.0, < 2.0.0", "2.0.0");
+  for (const [version, affected] of [
+    ["1.0rc1", false],
+    ["1.0", true],
+    ["1.9.0", true],
+    ["2.0.0.dev1", true],
+    ["2.0.0a1", true],
+    ["2.0.0rc1", true],
+    ["2.0.0", false],
+    ["2.0.0.post1", false],
+  ] as const)
+    for (const advisory of [osv, before])
+      expect(affectedByFrozenVersion(pkg, version, [advisory])).toBe(affected);
+  const later = github("> 1.0");
+  expect(affectedByFrozenVersion(pkg, "1.0.post1", [later])).toBe(true);
+  expect(affectedByFrozenVersion(pkg, "1.0+cpu", [later])).toBe(false);
+  expect(affectedByFrozenVersion(pkg, "1.0+cpu", [github("= 1.0")])).toBe(true);
 });
 
 test("Python sink ranges respect release boundaries and local build labels", () => {
@@ -674,4 +803,49 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("2.0", ">=1.0, <2,")).toBe(false);
   for (const invalid of [",", ",>=1", ">=1,,", ">=1, ,<2,"])
     expect(affected("1.5", invalid)).toBeUndefined();
+});
+
+test("a local build of the last affected PyPI release is still affected", () => {
+  const closed = ecosystemRange([
+    { introduced: "0" },
+    { last_affected: "2.1.0" },
+  ]);
+  const affected = (version: string) =>
+    affectedByOsvEntry("PyPI", version, closed);
+  expect(affected("2.1.0")).toBe(true);
+  expect(affected("2.1.0+cpu")).toBe(true);
+  expect(affected("2.1+cu121")).toBe(true);
+  expect(affected("2.1.0.post1")).toBe(false);
+  expect(affected("2.1.1+cpu")).toBe(false);
+  // The same build already matches a listed release.
+  const listed = { versions: ["2.1.0"] };
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cpu", listed)).toBe(true);
+  expect(affected("2.1.0+")).toBeUndefined();
+  const localStart = ecosystemRange([
+    { introduced: "2.1+cpu" },
+    { last_affected: "2.1" },
+  ]);
+  expect(affectedByOsvEntry("PyPI", "2.1+abc", localStart)).toBe(false);
+  expect(affectedByOsvEntry("PyPI", "2.1+cpu", localStart)).toBe(true);
+  expect(affectedByOsvEntry("PyPI", "2.2", localStart)).toBe(false);
+  const events = [
+    { introduced: "0" },
+    { last_affected: "2.1+abc" },
+    { introduced: "2.1+cpu" },
+    { last_affected: "2.1" },
+  ];
+  for (const order of [events, events.toReversed()])
+    expect(affectedByOsvEntry("PyPI", "2.2", ecosystemRange(order))).toBe(
+      false,
+    );
+  // An explicitly labeled endpoint still orders local builds.
+  const build = ecosystemRange([
+    { introduced: "0" },
+    { last_affected: "2.1.0+cpu" },
+  ]);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+abc", build)).toBe(true);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cpu", build)).toBe(true);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cu121", build)).toBe(false);
+  const fixed = ecosystemRange([{ introduced: "0" }, { fixed: "2.1.0" }]);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cpu", fixed)).toBe(false);
 });

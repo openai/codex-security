@@ -15,7 +15,23 @@ const parsers = new Map<string, Parser>([
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
 ]);
-export const lockfileNames = [...parsers.keys()];
+
+// Recognize these names even when no parser is available so an empty result
+// can report which lockfiles it skipped.
+export const lockfileNames = new Set([
+  ...parsers.keys(),
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "poetry.lock",
+  "Pipfile.lock",
+  "pdm.lock",
+  "pylock.toml",
+  "gradle.lockfile",
+  "Gemfile.lock",
+  "composer.lock",
+  "packages.lock.json",
+]);
 
 export function lockfileParser(
   path: string,
