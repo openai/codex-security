@@ -914,6 +914,7 @@ test.each([
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
   ["erlang", "Hex", ">= 1.2.0", "1.2.0", "1.2.0-rc.1"],
   ["swift", "SwiftURL", "<= 1.4", "1.4.0", "1.4.1"],
+  ["actions", "GitHub Actions", "<= 45.0.7", "v45.0.7", "v46.0.1"],
   // `= 0` names one release. `>= 0` also covers Go releases below v0.0.0.
   ["maven", "Maven", "= 0", "0", "0-rc1"],
   ["nuget", "NuGet", "= 0", "0.0.0", "0.0.0-rc.1"],
