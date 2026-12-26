@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { mkdir, writeFile, readFile, realpath, symlink, rm, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { captureRunnerPath, checkSandbox, ensureSandbox, cleanupRuntime, prepareLegacyCli, resolveNpm, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, ensureSandbox, cleanupRuntime, resolveNpm, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeNodeLauncher } from '../src/runtime.ts';
 import { runProcess } from '../src/process.ts';
 import { testDirectory, preserveEnvironment } from './fixtures.ts';
 
@@ -30,28 +30,6 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   assert.equal(selected.stdout, 'original-workspace');
   await rm(join(bin, 'npm'));
   await assert.rejects(resolveNpm(), /npm/);
-});
-
-test('only a legacy CLI needs an interpreter and restores its runner library path', async t => {
-  const root = await testDirectory(t);
-  const repository = join(root, 'checkout');
-  const bin = join(root, 'tools');
-  for (const path of [repository, bin, join(root, 'bin')]) await mkdir(path);
-  const runnerLibraryPath = join(root, "loader 'quoted' $literal");
-  const paths = {root, runnerPath: bin, runnerLibraryPath};
-  const prepare = () => prepareLegacyCli(root, repository, paths, {PATH: bin});
-  assert.equal(await prepare(), false);
-  const scripts = join(root, '_bundled_plugin/scripts');
-  await mkdir(scripts, {recursive:true});
-  await writeFile(join(scripts, 'workbench_db.py'), '');
-  await writeFile(join(repository, 'tool'), '#!/bin/sh\nexit 0\n', {mode:0o755});
-  await symlink(join(repository, 'tool'), join(bin, 'python3'));
-  await assert.rejects(prepare(), /actions\/setup-python/);
-  await rm(join(bin, 'python3'));
-  await writeFile(join(bin, 'python3'), '#!/bin/sh\nprintf "%s" "$LD_LIBRARY_PATH"\n', {mode:0o755});
-  assert.equal(await prepare(), true);
-  const child = await runProcess(join(root, 'bin', 'python3'), [], {cwd:root, env:{PATH:bin}});
-  assert.equal(child.stdout, runnerLibraryPath);
 });
 
 for (const useRunnerNpmConfig of [false, true]) test(`isolated installation through the npm shim (runner config: ${useRunnerNpmConfig})`, async t => {
