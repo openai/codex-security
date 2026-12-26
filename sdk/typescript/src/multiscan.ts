@@ -2176,6 +2176,27 @@ function normalizeRepository(repository: string, directory: string): string {
 const codeCommitHost =
   /^(?:vpce-[a-z0-9-]+\.)?git-codecommit(?:-fips)?\.[a-z]+(?:-[a-z]+)+-\d+\.(?:vpce\.)?amazonaws\.(?:com(?:\.cn)?|eu)$/u;
 
+// Check the rewritten transport and return an authority only for HTTPS.
+function fetchAuthority(
+  repository: string,
+  source: string,
+): string | undefined {
+  if (isAbsolute(repository)) {
+    if (source !== repository)
+      throw new Error(
+        "Git redirected the selected local bulk-scan repository.",
+      );
+    return;
+  }
+  if (source.startsWith("ssh://") || scpRepository.test(source)) return;
+  const host = /^https:\/\/([^/?#]+)/u.exec(source)?.[1];
+  if (!host)
+    throw new Error(
+      "Bulk-scan remote repositories must resolve to HTTPS or SSH.",
+    );
+  return httpsAuthority(host) || undefined;
+}
+
 async function checkoutRevision(
   task: MultiscanTask,
   path: string,
@@ -2183,6 +2204,11 @@ async function checkoutRevision(
   githubHost?: string,
 ): Promise<void> {
   const environment = localToolEnvironment(process.env);
+  const host =
+    githubHost ||
+    environment["CODEX_SECURITY_GIT_HOST"] ||
+    environment["GH_HOST"]?.trim() ||
+    "github.com";
   const githubTokens: NodeJS.ProcessEnv = {};
   const awsCredentials: NodeJS.ProcessEnv = {};
   for (const name of Object.keys(process.env)) {
@@ -2235,31 +2261,11 @@ async function checkoutRevision(
   // Inspect Git's rewrite without contacting the source. Setting an allowlist
   // on fetch would override stricter protocol.*.allow settings from the host.
   const source = await git(["ls-remote", "--get-url", "--", task.repository]);
-  if (isAbsolute(task.repository)) {
-    if (source !== task.repository)
-      throw new Error(
-        "Git redirected the selected local bulk-scan repository.",
-      );
-  } else if (
-    !/^(?:https|ssh):\/\//u.test(source) &&
-    !scpRepository.test(source)
-  ) {
-    throw new Error(
-      "Bulk-scan remote repositories must resolve to HTTPS or SSH.",
-    );
-  }
-  const host =
-    githubHost ||
-    process.env["CODEX_SECURITY_GIT_HOST"] ||
-    process.env["GH_HOST"]?.trim() ||
-    "github.com";
-  const authority = httpsAuthority(
-    /^https:\/\/([^/?#]+)/u.exec(source)?.[1] ?? "",
-  );
-  const github = authority !== "" && authority === httpsAuthority(host);
+  const authority = fetchAuthority(task.repository, source);
+  const github = authority === httpsAuthority(host);
   const credentials = github
     ? githubTokens
-    : codeCommitHost.test(authority)
+    : authority && codeCommitHost.test(authority)
       ? awsCredentials
       : undefined;
   // Fetch the original name so Git applies the rewrite exactly once.

@@ -1093,13 +1093,15 @@ describe("multiscan", () => {
       process.env["GIT_TRACE2_CONFIG_PARAMS"] = param;
       process.env["GIT_CONFIG_COUNT"] = "1";
       process.env["GIT_CONFIG_VALUE_0"] = `git@${host}:`;
-      for (const [destination, allowed] of [
+      for (const [destination, allowed, transport = "https"] of [
         [codeCommit, aws],
         [
           "vpce-example.git-codecommit-fips.us-east-1.vpce.amazonaws.com:443",
           aws,
         ],
         [host, github],
+        [host, [], "ssh"],
+        [`${host}.example.test`, []],
         [`${codeCommit}.example.test`, []],
         [`${codeCommit}:8443`, []],
       ] as const) {
@@ -1107,7 +1109,7 @@ describe("multiscan", () => {
         const trace = join(paths.root, "git-events.jsonl");
         process.env["GIT_TRACE2_EVENT"] = trace;
         process.env["GIT_CONFIG_KEY_0"] =
-          `url.https://${destination}/.insteadOf`;
+          `url.${transport}://${destination}/.insteadOf`;
         await writeFile(
           paths.input,
           `id,repository,revision\nrepo,git@${host}:sample.git,${"a".repeat(40)}\n`,
@@ -1121,7 +1123,9 @@ describe("multiscan", () => {
         expect(await results(summary.resultsPath)).toMatchObject([
           {
             status: "failed",
-            error: expect.stringContaining("transport 'https' not allowed"),
+            error: expect.stringContaining(
+              `transport '${transport}' not allowed`,
+            ),
           },
         ]);
         const events = await readJsonLines(trace);
@@ -1144,7 +1148,7 @@ describe("multiscan", () => {
           settings
             .filter(({ param: key }) => key === param)
             .map(({ value }) => value),
-        ).toEqual(destination === host ? ["", "!gh auth git-credential"] : []);
+        ).toEqual(allowed === github ? ["", "!gh auth git-credential"] : []);
       }
     },
   );
