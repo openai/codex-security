@@ -3,6 +3,7 @@ import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { DEFAULT_DEPENDENCIES, scanPreflightCodexConfig } from "../src/api.js";
+import * as daybreak from "../src/cli-daybreak.js";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
 import * as configuration from "../src/config.js";
 import { planComponents } from "../src/component-plan.js";
@@ -12,7 +13,10 @@ import {
   type JsonObject,
 } from "../src/config.js";
 import { restoreProviderProfile } from "../src/provider-profile.js";
-import { resolveScanCyberAccessProgram } from "../src/scan-cyber-access.js";
+import {
+  resolveScanCyberAccessProgram,
+  skillAccessProgram,
+} from "../src/scan-cyber-access.js";
 import * as runtime from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import catalogFixture from "./fixtures/native-skill-model-catalog.json" with { type: "json" };
@@ -144,6 +148,90 @@ test("bundled scans use available model programs even with remote discovery disa
     select("gpt-test", { model_catalog_json: "missing.json" }),
   ).rejects.toThrow(/os error 2|ENOENT/i);
 });
+
+test("an incomplete remote catalog can recover Blue on the same project connection", async () => {
+  using lookup = spyOn(daybreak, "modelCyberAccess")
+    .mockResolvedValueOnce({ programs: undefined, modelReadRequired: false })
+    .mockResolvedValueOnce({
+      programs: ["standard", "daybreakBlue"],
+      modelReadRequired: false,
+    });
+  const onWarning = mock();
+  expect(
+    await select("gpt-test", { model_catalog_json: null }, { onWarning }),
+  ).toBe("daybreak_blue");
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(lookup.mock.calls[1]).toEqual(lookup.mock.calls[0]!);
+  expect(onWarning).not.toHaveBeenCalled();
+});
+
+test("catalog recovery is bounded and respects explicit and offline results", async () => {
+  using lookup = spyOn(daybreak, "modelCyberAccess").mockResolvedValue({
+    programs: [],
+    modelReadRequired: false,
+  });
+  const onWarning = mock();
+  const remote = { model_catalog_json: null };
+  expect(await select("gpt-test", remote, { onWarning })).toBe("standard");
+  expect(onWarning).toHaveBeenCalledTimes(1);
+  expect(lookup).toHaveBeenCalledTimes(2);
+
+  lookup.mockClear();
+  expect(await select("gpt-test")).toBe("standard");
+  expect(lookup).toHaveBeenCalledTimes(1);
+
+  lookup
+    .mockClear()
+    .mockResolvedValue({ programs: ["standard"], modelReadRequired: false });
+  expect(await select("gpt-test", remote)).toBe("standard");
+  expect(lookup).toHaveBeenCalledTimes(1);
+
+  lookup
+    .mockClear()
+    .mockResolvedValue({ programs: ["daybreakRed"], modelReadRequired: false });
+  await expect(select("gpt-test", remote)).rejects.toThrow(
+    "requires Daybreak Red",
+  );
+  expect(lookup).toHaveBeenCalledTimes(1);
+});
+
+test.each(["modelReadRequired", "default", "unavailableForModel"])(
+  "only report a missing permission when confirmed by the catalog (%s)",
+  async (daybreakAvailability) => {
+    const warn = mock();
+    const program = await skillAccessProgram(
+      { model: "selected" },
+      "apiKey",
+      async (method) => {
+        if (method === "experimentalFeature/list")
+          return {
+            data: ["cli_daybreak", "api_key_cyber_access_programs"].map(
+              (name) => ({ name, enabled: true }),
+            ),
+          };
+        expect(method).toBe("model/list");
+        return {
+          data: [
+            {
+              model: "selected",
+              availableAccessPrograms: {
+                cyber: ["standard"],
+                daybreakAvailability,
+              },
+            },
+          ],
+        };
+      },
+      warn,
+    );
+    expect(program).toBe("standard");
+    if (daybreakAvailability === "modelReadRequired")
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("api.model.read"),
+      );
+    else expect(warn).not.toHaveBeenCalled();
+  },
+);
 
 test("the API-key forwarding gate is scoped to the selected credentials", async () => {
   const disabled = { "features.api_key_cyber_access_programs": false };

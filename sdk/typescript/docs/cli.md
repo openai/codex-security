@@ -349,7 +349,13 @@ When a scan uses a separate OpenAI API key, Codex reads workspace policy using
 the saved workspace login and its `chatgpt_base_url`. The project's
 `openai_base_url` routes model requests.
 
-If metadata is missing, policy prevents discovery, or a saved login cannot use
+For API keys, automatic Daybreak discovery requires Models read permission
+(`api.model.read`). When Codex reports this permission is missing, the scan
+warns and requests Standard. Enabling discovery does not grant Daybreak access.
+
+If the remote catalog returns no programs for the selected model, the scan
+checks once more on the same connection before starting any workers.
+If metadata is still missing, policy prevents discovery, or a saved login cannot use
 a private catalog URL, the scan warns and requests Standard. This can override
 an API default of Blue. Supply a local `model_catalog_json` or choose a program
 explicitly to avoid that fallback.
