@@ -15,6 +15,7 @@ import {
   lockfileParser,
   uvPackages,
 } from "./locked-packages.js";
+import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 import { pythonVersionKey } from "./validation/python-version.js";
@@ -54,6 +55,7 @@ interface MetadataFile {
   path: string;
   parse: ReturnType<typeof installedMetadata>;
   locked: boolean;
+  project: boolean;
   parts: string[];
 }
 
@@ -142,8 +144,9 @@ export async function installedPackages({
       }
       const lock = external ? undefined : lockfileParser(path, warn);
       const skip = !external && !lock && lockfileNames.has(name);
+      const project = !external && name === "pom.xml" && !isMavenPom(path);
       if (
-        (lock || skip) &&
+        (lock || skip || project) &&
         /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(
           path,
         )
@@ -155,7 +158,7 @@ export async function installedPackages({
       }
       const parse =
         lock ?? installedMetadata(path, external ? repository : undefined);
-      if (!parse && (external || !isMavenArtifact(path))) continue;
+      if (!parse && !project && (external || !isMavenArtifact(path))) continue;
       // A cached POM alone is not an installed artifact.
       if (path.endsWith(".pom")) {
         const jar = name.slice(0, -4) + ".jar";
@@ -171,7 +174,13 @@ export async function installedPackages({
         process.platform === "win32"
           ? path
           : Buffer.from(path).toString("latin1");
-      files.push({ path, parse, locked: Boolean(lock), parts: raw.split("/") });
+      files.push({
+        path,
+        parse,
+        locked: Boolean(lock) || project,
+        project,
+        parts: raw.split("/"),
+      });
     }
   }
 
@@ -193,7 +202,8 @@ export async function installedPackages({
   }
   const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
-  async function read({ path, parse, locked }: MetadataFile) {
+  const projects = new Map<string, ReturnType<typeof parseProject>>();
+  async function read({ path, parse, locked, project }: MetadataFile) {
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
@@ -201,9 +211,13 @@ export async function installedPackages({
         if (mavenArchive.test(path))
           return mavenPackages(path, file.fd, signal);
         const bytes = await file.readFile({ signal });
-        if (!parse) return mavenPackages(path, bytes, signal);
+        if (!parse && !project) return mavenPackages(path, bytes, signal);
         try {
           const text = bytes.toString("utf8");
+          if (!parse) {
+            projects.set(path, parseProject(path, text));
+            return [];
+          }
           if (parse !== uvPackages) return parse(text);
           return uvPackages(text, (pin, host) =>
             skipped.push({ key: uvKey(pin), path, host }),
@@ -252,6 +266,16 @@ export async function installedPackages({
     i += batch.length;
     for (const result of await readBatch(batch.map(read))) record(result);
   }
+  // A module can take versions from a parent that is read after it.
+  const { packages: declared, unresolved } = projectDependencies(projects);
+  for (const { path } of files) {
+    const packages = declared.get(path);
+    if (packages) record({ path, packages, locked: true });
+  }
+  if (unresolved.length)
+    warn?.(
+      `Could not determine the version of ${unresolved.length} Maven dependenc${unresolved.length === 1 ? "y" : "ies"} from pom.xml files in the checkout: ${unresolved.slice(0, 3).join(", ")}. Known advisories for ${unresolved.length === 1 ? "it" : "them"} were not checked.`,
+    );
   if (malformed.size) {
     incomplete(
       `Could not parse ${malformed.size} dependency lockfile${malformed.size === 1 ? "" : "s"}: ${examples(malformed)}.`,
