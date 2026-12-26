@@ -1,4 +1,4 @@
-import { isMap, parseDocument } from "yaml";
+import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
@@ -47,6 +47,80 @@ export function npmPackages(text: string) {
   if (!legacy) read(lock["packages"]);
   else if ("dependencies" in lock) read(lock["dependencies"]);
   return distinctReleases(pins);
+}
+
+// Parse the bare ID first: in name/1.2.3_peer@4, name isn't a host.
+function pnpmRelease(id: string) {
+  function release(key: string) {
+    const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(key);
+    if (match)
+      return packageRelease("npm", { name: match[1], version: match[2] })[0];
+  }
+  const pin = release(id);
+  if (pin) return { pin, registry: "" };
+  const host = /^[a-zA-Z0-9][\w.-]*(?:\+\d+)?\//u.exec(id)?.[0];
+  if (!host) return;
+  const hosted = release(id.slice(host.length));
+  if (hosted) return { pin: hosted, registry: host.toLowerCase() };
+}
+
+// A citation can include package keys, importer versions, or just one entry.
+export function pnpmVersions(name: string, excerpt: string) {
+  const packages = new Map<string, { pin: PackagePin; records: unknown[] }>();
+  visit(parseDocument(excerpt, { schema: "failsafe" }), {
+    Pair(_, { key, value }, path) {
+      if (!isScalar(key) || typeof key.value !== "string") return;
+      const parent = path.at(-2);
+      const section = isPair(parent) ? String(parent.key) : undefined;
+      const fragment = path.length === 2;
+      const source = isMap(value) ? value.get("resolution") : undefined;
+      let release;
+      if (key.value === name) {
+        if (
+          !fragment &&
+          !["dependencies", "devDependencies", "optionalDependencies"].includes(
+            section ?? "",
+          )
+        )
+          return;
+        if (!isMap(value) && !isScalar(value)) return;
+        const id = isMap(value) ? value.get("version") : value.value;
+        if (typeof id !== "string") return;
+        release = pnpmRelease(name + "@" + id) ?? pnpmRelease(id);
+      } else {
+        if (fragment) {
+          // Without a section header, a registry ID could be a workspace path.
+          if (
+            !key.value.startsWith("/") &&
+            !key.value.startsWith(name + "@") &&
+            !isMap(source)
+          )
+            return;
+        } else if (
+          path.length !== 4 ||
+          (section !== "packages" && section !== "snapshots")
+        )
+          return;
+        release = pnpmRelease(key.value);
+      }
+      if (release?.pin.name !== name) return;
+      const { registry, pin } = release;
+      // A bare importer version uses the default registry. Peer suffixes
+      // vary across snapshots, but do not change the underlying release.
+      const id = registry + pin.version;
+      let entry = packages.get(id);
+      if (!entry) packages.set(id, (entry = { pin, records: [] }));
+      if (source !== undefined)
+        entry.records.push({
+          resolution: isMap(source) ? source.toJSON() : null,
+        });
+    },
+  });
+  // References cannot override a contradictory source for the same ID.
+  const versions = new Set<string>();
+  for (const { pin, records } of packages.values())
+    if (sameRegistrySource(records, pin)) versions.add(pin.version);
+  return [...versions];
 }
 
 type Warn = (message: string) => void;
@@ -108,11 +182,7 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let skipped = 0;
   for (const [id, entry] of entries) {
     const pairs = groups?.get(id);
-    // pnpm 5 used /name/version; newer releases use name@version.
-    const match = /^\/?((?:@[^/]+\/)?[^/@]+)[@/]([^(_]+)/u.exec(id);
-    const pin = match
-      ? packageRelease("npm", { name: match[1], version: match[2] })[0]
-      : undefined;
+    const pin = pnpmRelease(id)?.pin;
     if (pairs && pairs.length > 1) {
       repeated++;
       const records = pairs.map((p) => p.value?.toJS(document, noAliases));
@@ -140,7 +210,21 @@ function registryResolution(source: unknown, pin: PackagePin) {
     !source["type"] &&
     !source["directory"] &&
     !source["repo"] &&
-    registryTarball(source["tarball"], pin)
+    (registryTarball(source["tarball"], pin) ||
+      registryRelativeTarball(source["tarball"], pin))
+  );
+}
+
+// pnpm resolves a relative tarball against the configured registry.
+function registryRelativeTarball(url: unknown, pin: PackagePin) {
+  if (typeof url !== "string") return false;
+  const { name, version } = pin;
+  const basename = name.slice(name.lastIndexOf("/") + 1);
+  // pnpm can omit build metadata and can repeat the scope in the filename.
+  const published = version.split("+", 1)[0];
+  return (
+    url === `${name}/-/${basename}-${published}.tgz` ||
+    url === `${name}/-/${name}-${published}.tgz`
   );
 }
 
