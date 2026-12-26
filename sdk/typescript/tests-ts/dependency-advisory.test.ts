@@ -505,6 +505,21 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0-milestone-2", "1.0-M10")).toBe(true);
   expect(affected("1.2-CR-1", "1.2-rc1")).toBe(false);
   expect(affected("1.2", "1.2-sp-1")).toBe(true);
+  expect(affected("1.0-beta.2", "1.0-beta.10")).toBe(true);
+  expect(affected("1.0-rc.9007199254740992", "1.0-rc.9007199254740993")).toBe(
+    true,
+  );
+  expect(affected("1.0-RC.2", "1.0-rc.2")).toBe(false);
+  expect(affected("1.0-rc.1", "1.0")).toBe(true);
+  expect(affected("1.0", "1.0-rc.1")).toBe(false);
+  expect(affected("1.0-alpha.3", "1.1")).toBe(false);
+  expect(affected("1.0-rc9", "1.0-rc.1")).toBe(true);
+  expect(affected("1.0-rc.1", "1.0-rc-9")).toBe(false);
+  expect(affected("1.0-rc.0", "1.0-rc")).toBe(false);
+  expect(affected("1.0-rc", "1.0-rc.0")).toBe(false);
+  expect(affected("1.0-cr.2", "1.0-rc.3")).toBe(true);
+  expect(affected("1.0", "1.0-sp.1")).toBe(true);
+  expect(affected("1.0.rc.1", "1.1")).toBeUndefined();
   expect(affected("1.0.1-vendor-2", "1.2")).toBeUndefined();
 });
 
