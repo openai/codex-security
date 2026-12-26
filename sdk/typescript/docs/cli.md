@@ -3383,6 +3383,18 @@ codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
 
+`scans show SCAN_ID --json` includes `rolloutSessions`. Each entry has a
+`threadId` and a `parentThreadId` that is `null` when the parent is unknown.
+History includes registered threads, scan-specific usage receipts and verified
+descendants of dedicated scan sessions. A shared Desktop conversation can
+contain other tasks, so its children need their own scan association.
+
+When a scan completes, fails, or is canceled, local history retains the observed
+IDs and links even if you replace the output directory or remove the receipts.
+Older scans depend on the registrations and receipts still available.
+To keep events, export `scans logs SCAN_ID --json` before the native logs expire.
+Keep exports private because they can include prompts and source code.
+
 For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
 counts were saved. The file count is labeled `(estimated)` unless scan completion
