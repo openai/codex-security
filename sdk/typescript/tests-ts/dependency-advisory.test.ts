@@ -734,3 +734,48 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   for (const invalid of [",", ",>=1", ">=1,,", ">=1, ,<2,"])
     expect(affected("1.5", invalid)).toBeUndefined();
 });
+
+test("a local build of the last affected PyPI release is still affected", () => {
+  const closed = ecosystemRange([
+    { introduced: "0" },
+    { last_affected: "2.1.0" },
+  ]);
+  const affected = (version: string) =>
+    affectedByOsvEntry("PyPI", version, closed);
+  expect(affected("2.1.0")).toBe(true);
+  expect(affected("2.1.0+cpu")).toBe(true);
+  expect(affected("2.1+cu121")).toBe(true);
+  expect(affected("2.1.0.post1")).toBe(false);
+  expect(affected("2.1.1+cpu")).toBe(false);
+  // The same build already matches a listed release.
+  const listed = { versions: ["2.1.0"] };
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cpu", listed)).toBe(true);
+  expect(affected("2.1.0+")).toBeUndefined();
+  const localStart = ecosystemRange([
+    { introduced: "2.1+cpu" },
+    { last_affected: "2.1" },
+  ]);
+  expect(affectedByOsvEntry("PyPI", "2.1+abc", localStart)).toBe(false);
+  expect(affectedByOsvEntry("PyPI", "2.1+cpu", localStart)).toBe(true);
+  expect(affectedByOsvEntry("PyPI", "2.2", localStart)).toBe(false);
+  const events = [
+    { introduced: "0" },
+    { last_affected: "2.1+abc" },
+    { introduced: "2.1+cpu" },
+    { last_affected: "2.1" },
+  ];
+  for (const order of [events, events.toReversed()])
+    expect(affectedByOsvEntry("PyPI", "2.2", ecosystemRange(order))).toBe(
+      false,
+    );
+  // An explicitly labeled endpoint still orders local builds.
+  const build = ecosystemRange([
+    { introduced: "0" },
+    { last_affected: "2.1.0+cpu" },
+  ]);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+abc", build)).toBe(true);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cpu", build)).toBe(true);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cu121", build)).toBe(false);
+  const fixed = ecosystemRange([{ introduced: "0" }, { fixed: "2.1.0" }]);
+  expect(affectedByOsvEntry("PyPI", "2.1.0+cpu", fixed)).toBe(false);
+});
