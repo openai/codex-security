@@ -20,7 +20,7 @@ import {
   strings,
   text,
 } from "./scanner-import.js";
-import { pythonName, pythonNameSeparator } from "./validation/package.js";
+import { nameSeparator, pythonName } from "./validation/package.js";
 
 export const grypeReportFormat = "grype-scan/v1";
 
@@ -347,6 +347,7 @@ function installationKey(
 ) {
   const python = type === "pypi";
   const name = pythonName(pkg);
+  const separator = nameSeparator("PyPI")!;
   const separators = name.split("-").length - 1;
   const marker = "-" + version;
   const nugetStem = (pkg + "." + version).toLowerCase();
@@ -371,7 +372,7 @@ function installationKey(
       const part = parts[index];
       if (!part) continue;
       // Skip separators inside the package name and check just one version boundary.
-      const [boundary] = part.matchAll(pythonNameSeparator).drop(separators);
+      const [boundary] = part.matchAll(separator).drop(separators);
       if (!boundary || !part.startsWith(marker, boundary.index)) continue;
       const prefix = part.slice(0, boundary.index);
       if (pythonName(prefix) !== name) continue;
