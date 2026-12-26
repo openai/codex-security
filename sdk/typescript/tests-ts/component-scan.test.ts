@@ -1740,6 +1740,36 @@ test("plans from a Git inventory without tools or ignored files", async () => {
   }
 });
 
+test("leaves configured exclusions out of automatic components", async () => {
+  const paths = await fixture();
+  git(paths.repository, "init", "-q");
+  await runComponentScans({
+    repository: paths.repository,
+    outputDir: paths.outputDir,
+    auto: true,
+    planOnly: true,
+    scanOptions: { excludePaths: ["apps/web/", "shared"] },
+    planComponents: (repository, options) =>
+      planComponents(repository, {
+        ...options,
+        codex: codexWithRun(async (prompt) => {
+          expect(prompt).toContain("apps/api");
+          expect(prompt).not.toContain("apps/web");
+          return {
+            finalResponse: JSON.stringify({ components: [components[0]] }),
+          };
+        }),
+      }),
+  });
+  const plan = JSON.parse(
+    await readFile(join(paths.outputDir, "components.json"), "utf8"),
+  );
+  expect(plan.components).toEqual([
+    components[0]!,
+    { name: "Other files", paths: ["package.json"] },
+  ]);
+});
+
 test.each(["Git", "plain directory"])(
   "preserves exact UTF-8 paths in a %s inventory",
   async (kind) => {

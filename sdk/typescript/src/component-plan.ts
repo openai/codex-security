@@ -13,6 +13,7 @@ import {
   nullIfMissingFile,
   enclosingGitWorktreeRoot,
   gitOutput,
+  normalizeExcludedPaths,
   normalizeRepository,
   normalizeTarget,
   readTargetDirectory,
@@ -41,6 +42,8 @@ export interface ComponentPlanningOptions extends Pick<
   ReadOnlyCodexOptions,
   "config" | "environment" | "onWarning" | "signal"
 > {
+  /** @internal Paths the calling scan excludes. */
+  excludePaths?: readonly string[];
   /** @internal Calling surface, inherited from the component scan. */
   surface?: CodexSecuritySurface;
   /** @internal Authentication already selected by the calling scan. */
@@ -76,7 +79,10 @@ export async function planComponents(
   options: ComponentPlanningOptions = {},
 ): Promise<ComponentPlan> {
   repository = await normalizeRepository(repository, options.signal);
-  const files = await inventoryFiles(repository, options.signal);
+  const excluded = new Set(normalizeExcludedPaths(options.excludePaths));
+  const files = (await inventoryFiles(repository, options.signal)).filter(
+    (file) => !coveredPath(file, excluded),
+  );
   if (files.length === 0)
     throw new Error("No files found to divide into components.");
   return withReadOnlyCodex(
