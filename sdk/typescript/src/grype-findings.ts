@@ -98,6 +98,29 @@ function relativeArchiveEnd(path: string, outer: string, first: number) {
   return archiveBoundary(path, end) ? end : 0;
 }
 
+// Find the longest relative metadata prefix ending at an absolute filename.
+// KMP failure links avoid rescanning prefixes at every literal "!/" in a
+// filename. Only the portion that fits in the outer name can match.
+function relativeVirtualEnd(path: string, outer: string) {
+  const prefix = "/" + path.slice(0, outer.length - 1);
+  const fallback = new Uint32Array(prefix.length);
+  function advance(length: number, char: string) {
+    while (length && prefix[length] !== char) length = fallback[length - 1]!;
+    return length + Number(prefix[length] === char);
+  }
+  for (let i = 1; i < prefix.length; i++)
+    fallback[i] = advance(fallback[i - 1]!, prefix[i]!);
+  let length = 0;
+  for (let i = 0; i < outer.length; i++) length = advance(length, outer[i]!);
+  while (length > 1) {
+    const end = length - 1;
+    if (archiveBoundary(path, end))
+      return relative(path.slice(0, end)) ? end : 0;
+    length = fallback[length - 1]!;
+  }
+  return 0;
+}
+
 function parseSource(source: unknown) {
   const { type, target } = asRecord(source) ?? {};
   const directory = type === "directory";
@@ -300,18 +323,23 @@ function parseSource(source: unknown) {
         boundary = end;
       }
     }
+    // Without a checkout root, relative Java metadata can identify one
+    // absolute outer file, but cannot prove its repository location.
     if (
       !boundary &&
       !absolute &&
-      fileTarget &&
-      rows.every((row) => row.outer === fileTarget)
+      (fileTarget || (directory && !absoluteRoot))
     ) {
-      // Match the declared file, even if a directory literally ends in "!".
-      for (const { index } of path.matchAll(javaBoundary)) {
-        if (index >= fileTarget.length) break;
-        if (!relativeFileAlias(path.slice(0, index))) continue;
-        owner = fileTarget;
-        boundary = index;
+      const outers = new Set(rows.map((row) => row.outer));
+      if (fileTarget && (outers.size !== 1 || !outers.has(fileTarget)))
+        return rows;
+      for (const outer of outers) {
+        if (!outer.startsWith("/") && !windowsPath.test(outer)) continue;
+        const end = relativeVirtualEnd(path, outer);
+        if (!end) continue;
+        if (owner) return rows;
+        owner = outer;
+        boundary = end;
       }
     }
     // With no absolute target, match a complete relative outer path before

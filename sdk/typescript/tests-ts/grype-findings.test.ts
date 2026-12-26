@@ -284,6 +284,60 @@ test("absolute Java metadata keeps nested JARs distinct in a relative checkout",
     expect(ids(prefix)[0]).toBe(jar({ path }).source_finding_id);
 });
 
+test.each([
+  ["C:/checkout/", "dist/app.war"],
+  ["//host/share/checkout/", "dist!/app.war"],
+  ["/checkout/", "dist/app.war"],
+  ["/checkout/", "app.war!/app.war!/app.war"],
+] as const)(
+  "relative Java metadata identifies %s%s without guessing a checkout",
+  (root, outer) => {
+    const path = root + outer;
+    const rows = [{ path }, { path, fullPath: path + "!/lib/parent.jar" }];
+    const at = (locations: object[], virtualPath?: string, target = ".") =>
+      project(
+        { type: "java-archive", locations, metadata: { virtualPath } },
+        target,
+      );
+    const ids = ["a.jar", "b.jar"].map((child) => {
+      const tail = "!/lib/parent.jar!/" + child;
+      const expected = at([{ path }], path + tail).source_finding_id;
+      for (const locations of [[{ path }], rows, rows.toReversed()]) {
+        const row = at(locations, outer + tail);
+        expect(row.source_finding_id).toBe(expected);
+        expect(row.evidence.locations).toEqual([]);
+      }
+      return expected;
+    });
+    expect(ids[0]).not.toBe(ids[1]);
+    const virtual = outer + "!/lib/parent.jar!/a.jar";
+    const competing = [...rows, { path: root + "other/" + outer }];
+    expect(at(competing, virtual).source_finding_id).toBe(
+      at(competing).source_finding_id,
+    );
+    expect(at(competing.toReversed(), virtual).source_finding_id).toBe(
+      at(competing).source_finding_id,
+    );
+    const only = [{ path }];
+    // An explicit relative location takes precedence over an inferred suffix.
+    const mixed = [...only, { path: outer }];
+    const precise = [...only, { path: outer, fullPath: virtual }];
+    expect(at(mixed, virtual).source_finding_id).toBe(
+      at(precise).source_finding_id,
+    );
+    expect(at(mixed.toReversed(), virtual).source_finding_id).toBe(
+      at(precise).source_finding_id,
+    );
+    for (const wrong of ["other/" + virtual, "../" + virtual, "x" + virtual])
+      expect(at(only, wrong).source_finding_id).toBe(
+        at(only).source_finding_id,
+      );
+    expect(at(only, virtual, "/elsewhere").source_finding_id).toBe(
+      at(only, undefined, "/elsewhere").source_finding_id,
+    );
+  },
+);
+
 test("an outer location and its known member prefixes identify one virtual member", () => {
   const path = "app.war";
   const parent = { path, fullPath: path + "!/lib/parent.jar" };
