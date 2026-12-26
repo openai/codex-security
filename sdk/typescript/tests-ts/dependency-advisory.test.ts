@@ -269,6 +269,9 @@ test("crates.io packages match across case, hyphens and underscores", () => {
   expect(matchesPackage(alias, crate)).toBe(true);
   expect(matchesPackage(crate, { ...crate, name: "samplecodec" })).toBe(false);
   expect(matchesPackage(crate, { ...crate, name: "sample.codec" })).toBe(false);
+  expect(matchesPackage(crate, { ...crate, name: "sample__codec" })).toBe(
+    false,
+  );
   // Other registries can publish both spellings as different packages.
   for (const ecosystem of ["npm", "Go"])
     expect(

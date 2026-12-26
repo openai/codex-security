@@ -32,10 +32,9 @@ export interface DependencyPackage {
   name: string;
 }
 
-export const pythonNameSeparator = /[-_.]+/gu;
-
+// PyPI folds separator runs. crates.io substitutes one hyphen per underscore.
 const nameSeparators = new Map([
-  ["PyPI", pythonNameSeparator],
+  ["PyPI", /[-_.]+/gu],
   ["crates.io", /[-_]/gu],
 ]);
 
@@ -78,15 +77,16 @@ export function matchesPackage(
 export function unqualifiedPackageKey(
   packages: Iterable<{ ecosystem: string; name: string | null } | undefined>,
 ) {
-  const known = new Set<string>();
-  for (const pkg of packages) {
-    if (pkg?.name && nameSeparators.has(pkg.ecosystem))
-      known.add(pkg.ecosystem + ":" + canonicalName(pkg.name, pkg.ecosystem));
-  }
+  const known = new Map<string, Set<string>>();
+  for (const ecosystem of nameSeparators.keys())
+    known.set(ecosystem, new Set());
+  for (const pkg of packages)
+    if (pkg?.name)
+      known.get(pkg.ecosystem)?.add(canonicalName(pkg.name, pkg.ecosystem));
   return (name: string) => {
-    for (const ecosystem of nameSeparators.keys()) {
+    for (const [ecosystem, names] of known) {
       const key = canonicalName(name, ecosystem);
-      if (known.has(ecosystem + ":" + key)) return key;
+      if (names.has(key)) return key;
     }
     return name;
   };
