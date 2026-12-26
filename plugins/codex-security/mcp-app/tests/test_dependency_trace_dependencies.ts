@@ -103,6 +103,8 @@ test("a build cites the first install of a package in each stage and consuming f
     "RUN apt-get install -y ffmpeg",
     'from  --platform="linux/arm64/v8"  alpine',
     "RUN apk --no-cache add R libstdc++ ffmpeg",
+    "FrOm\tregistry.example:5000/team/debian:stable\tAs\tpackage",
+    "RUN apt-get install ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
     "COPY <<EOF /example",
@@ -115,6 +117,7 @@ test("a build cites the first install of a package in each stage and consuming f
       [
         [3, "stage build", `${file}#FROM line 2`],
         [6, "stage at line 5", `${file}#FROM line 5`],
+        [8, "stage package", `${file}#FROM line 7`],
       ].map(([line, name, scope]) => ({
         source: file,
         line,
