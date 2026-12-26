@@ -650,7 +650,6 @@ function semverBoundary(boundary: string) {
 
 function releaseComparator(ecosystem: string, semver: boolean) {
   if (semver) return (a: string, b: string) => compareVersions("semver", a, b);
-  if (ecosystem === "Maven") return compareMavenVersions;
   if (ecosystem === "PyPI") return comparePythonVersions;
   return releaseOrder.get(ecosystem);
 }
