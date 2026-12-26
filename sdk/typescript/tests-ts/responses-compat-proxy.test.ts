@@ -99,10 +99,14 @@ test("system proxy opt-in from native config never reaches the upstream", async 
 });
 
 test("only requests addressed to this adapter with its token reach translation", async () => {
+  let requests = 0;
   await using upstream = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch: () => new Response(null, { status: 401 }),
+    fetch() {
+      requests++;
+      return new Response(null, { status: 401 });
+    },
   });
   await using proxy = await startResponsesCompatProxy(upstream.url.href, {});
   await using other = await startResponsesCompatProxy(upstream.url.href, {});
@@ -116,10 +120,11 @@ test("only requests addressed to this adapter with its token reach translation",
     const result = await fetch(proxy.baseUrl + "/responses", {
       method: "POST",
       headers,
-      body: "{}",
+      body: "invalid JSON",
     });
     expect(result.status).toBe(404);
   }
+  expect(requests).toBe(0);
 });
 
 const plain = { type: "function", name: "lookup" };

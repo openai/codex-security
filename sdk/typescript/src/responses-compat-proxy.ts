@@ -152,19 +152,19 @@ export async function startResponsesCompatProxy(
   });
   const token = randomUUID();
   const server = createServer(async (request, response) => {
+    if (
+      request.headers.host !== authority ||
+      request.headers[adapterHeader] !== token ||
+      request.method !== "POST" ||
+      request.url?.split("?", 1)[0] !== "/v1/responses"
+    ) {
+      response.writeHead(404).end();
+      return;
+    }
     const controller = new AbortController();
     response.on("close", () => controller.abort());
     let errorStatus = 400;
     try {
-      if (
-        request.headers.host !== authority ||
-        request.headers[adapterHeader] !== token ||
-        request.method !== "POST" ||
-        request.url?.split("?", 1)[0] !== "/v1/responses"
-      ) {
-        response.writeHead(404).end();
-        return;
-      }
       // Native Codex can also enable the feature through its own config layers.
       const features = String(request.headers["x-codex-beta-features"] ?? "");
       if (
