@@ -633,6 +633,7 @@ const semverEcosystems = new Set(["npm", "Go", "crates.io", "Hex", "SwiftURL"]);
 
 // Ecosystem release order. Some ecosystems have separate equality rules for lists.
 const releaseOrder = new Map([
+  ["Maven", compareMavenVersions],
   ["NuGet", compareNugetVersions],
   ["Packagist", compareComposerVersions],
   ["RubyGems", compareRubyVersions],

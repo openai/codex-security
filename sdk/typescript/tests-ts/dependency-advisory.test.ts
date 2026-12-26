@@ -660,6 +660,10 @@ test.each([
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
   ["RubyGems", "1.16.2-rc1-wasm32-wasi", "1.16.2-rc1"],
   ["Packagist", "v7.4.4", "7.4.4"],
+  ["Maven", "1.2", "1.2.Final"],
+  ["Maven", "1.2-rc.0", "1.2-rc"],
+  ["Maven", "1.2-CR1", "1.2-rc1"],
+  ["Maven", "1.2.0", "1.2"],
 ] as const)(
   "%s recognizes equivalent listed releases",
   (ecosystem, v, alias) => {
