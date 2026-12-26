@@ -1902,7 +1902,15 @@ export async function credentialFilePaths(
   if (typeof profile === "string" && /^[A-Za-z0-9_-]+$/u.test(profile))
     files.push(`${profile}.config.toml`);
   const paths = await Promise.all(
-    files.map((name) => realpath(join(home, name)).catch(nullIfMissingFile)),
+    files.map((name) =>
+      realpath(join(home, name)).catch((error: unknown) => {
+        // API-key runs need not be able to traverse the operator's home.
+        // Deny the directory itself if we cannot resolve individual files.
+        if (process.platform !== "win32" && nodeErrorCode(error) === "EACCES")
+          return home;
+        return nullIfMissingFile(error);
+      }),
+    ),
   );
   return paths.filter((path) => path !== null);
 }

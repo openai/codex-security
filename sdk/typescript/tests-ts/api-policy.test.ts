@@ -300,8 +300,10 @@ describe("CodexSecurity policy API", () => {
           expect(filesystem[path]).toEqual({ ".": "deny" });
         }
         for (const name of ["auth.json", "config.toml"]) {
-          expect(filesystem[join(f.ambientHome, name)]).toEqual(
-            process.platform === "win32" ? { ".": "deny" } : undefined,
+          // A whole-home deny covers its files. Otherwise every platform
+          // protects the resolved credential paths.
+          expect(filesystem[await realpath(join(f.ambientHome, name))]).toEqual(
+            f.runtime.codexHome === f.ambientHome ? undefined : { ".": "deny" },
           );
         }
         expect(filesystem[f.ambientCredentialsGlob]).toBe(
