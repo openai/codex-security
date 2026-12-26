@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import modelscan from "../../../examples/modelscan/report.json";
 import tenzai from "../../../examples/tenzai/findings.json";
+import grype from "../../../examples/normalized-import/grype-report.json";
 import type { ExternalFindingsReader } from "../src/external-findings-read.js";
 import { detectScannerProvider } from "../src/scanner-detection.js";
 import { withScannerInput } from "../src/scanner-import.js";
@@ -55,6 +56,7 @@ const reports = {
   crowdstrike: [{ fcs_version: "4.2.3", rule_detections: [] }],
   endor: [endorSarif(), { list: { objects: [endorFinding()] } }],
   github: [[importedAlert()], importedAdvisory(), [[githubDependabotAlert()]]],
+  grype: [grype, { ...grype, matches: [] }],
   inspector: [{ findings: [inspectorPackageFinding()] }],
   modelscan: [modelscan],
   semgrep: [semgrepSarif()],

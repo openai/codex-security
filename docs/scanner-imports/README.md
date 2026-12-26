@@ -34,6 +34,7 @@ CLI. The guides cover local and Cloud imports unless the table says otherwise.
 | [GitHub code scanning](github-code-scanning.md)             | `github`      | Alerts selected for one repository and Git ref                                  |
 | [GitHub Dependabot](github-dependabot.md)                   | `github`      | Dependency alerts exported from one repository                                  |
 | [GitHub Security Advisories](github-security-advisories.md) | `github`      | Selected repository or global advisories                                        |
+| [Grype](grype.md)                                           | `grype`       | Native `grype -o json` directory, SBOM or image scan (local only)               |
 | [ModelScan](modelscan.md)                                   | `modelscan`   | Saved model-file JSON report from a checkout-relative scan (local only)         |
 | [OpenGrep](opengrep.md)                                     | `opengrep`    | Native scan JSON, optionally gzip-compressed                                    |
 | [Semgrep](semgrep.md)                                       | `semgrep`     | CLI/CI JSON, SARIF, selected Guardian findings, or Platform Web API reports     |

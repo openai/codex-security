@@ -30,6 +30,7 @@ import {
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
+import { groupedGrypeMatches } from "./grype-findings.js";
 import {
   externalImportDisposition,
   requireIdentity,
@@ -888,7 +889,17 @@ export async function prepareNormalizedLocalImport(
   validateSourceEnvelope(current);
   validateLocalFindings(current);
   validateSourceRecords(current, "custom");
+  return prepareUnboundImport(current, settings, dependencies, references);
+}
 
+// Grype and custom readers supply no native SCM binding. Check all explicit
+// repository claims, including those in normalized evidence.
+async function prepareUnboundImport(
+  current: ExternalFindings,
+  settings: NormalizedLocalImportOptions,
+  dependencies: LocalExternalImportDependencies,
+  references: readonly ExternalSourceRepository[],
+) {
   const platform = references.find((ref) => ref.platform)?.platform;
   const urls = new Set(references.map(({ url }) => url));
   if (settings.sourceRepositoryUrl !== undefined)
@@ -1136,13 +1147,18 @@ export async function prepareLocalImport(
       );
     dependabotSource = native;
   }
+  const references = [...readerSources, ...parsedSources];
+  if (provider === "grype") {
+    if (parsedInput === undefined)
+      validateSourceRecords(current, "custom", groupedGrypeMatches(current));
+    return prepareUnboundImport(current, options, dependencies, references);
+  }
   if (parsedInput === undefined) validateSourceRecords(current, "reader");
   const context = await localContext(
     options.repository,
     dependencies,
     "import",
   );
-  const references = [...readerSources, ...parsedSources];
   if (needsCheckout(provider)) {
     const local = checkoutReaders[provider];
     const source = await local.checkout(

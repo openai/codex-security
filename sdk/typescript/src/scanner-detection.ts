@@ -77,6 +77,11 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
     )
       candidates.add("trivy");
     if (
+      asRecord(doc["descriptor"])?.["name"] === "grype" &&
+      Array.isArray(doc["matches"])
+    )
+      candidates.add("grype");
+    if (
       text(doc["scanID"]) &&
       typeof doc["totalCount"] === "number" &&
       "results" in doc

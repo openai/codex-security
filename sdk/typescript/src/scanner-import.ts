@@ -207,6 +207,80 @@ export function awsTimestampSeconds(value: unknown): number {
   return awsTimestamp.validate(value) ? Date.parse(value) / 1000 : NaN;
 }
 
+function packageUrlName(ecosystem: string, parts: string[]) {
+  if (parts.some((part) => !part || part.includes("/"))) return;
+  if (ecosystem === "github" && parts.length === 2)
+    return parts.join("/").toLowerCase();
+  if (ecosystem === "maven" || ecosystem === "composer")
+    return parts.length === 2
+      ? parts.join(ecosystem === "maven" ? ":" : "/")
+      : undefined;
+  if (
+    parts.length === 1 ||
+    ecosystem === "golang" ||
+    ecosystem === "generic" ||
+    (parts.length === 2 && ecosystem === "npm" && parts[0]!.startsWith("@"))
+  )
+    return parts.join("/");
+}
+
+export function parsePackageUrl(value: unknown) {
+  const purl =
+    /^pkg:([a-z][a-z0-9.+-]*)\/((?:@[^/@?#]+\/)?[^@?#]+)(?:@([^@?#]+))?(?:[?#].*)?$/iu.exec(
+      text(value) ?? "",
+    );
+  if (!purl) return;
+  try {
+    const ecosystem = purl[1]!.toLowerCase();
+    const parts = purl[2]!.split("/").map(decodeURIComponent);
+    // An unsupported namespace can still identify the ecosystem (e.g. Debian).
+    return {
+      ecosystem,
+      name: packageUrlName(ecosystem, parts),
+      version: purl[3] && decodeURIComponent(purl[3]),
+    };
+  } catch {
+    // A malformed escape leaves the native coordinate available to the reader.
+  }
+}
+
+const manifests = new Set([
+  "package.json",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "Cargo.toml",
+  "Cargo.lock",
+  "composer.json",
+  "composer.lock",
+  "Gemfile",
+  "Gemfile.lock",
+  "go.mod",
+  "go.sum",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "gradle.lockfile",
+  "Pipfile",
+  "Pipfile.lock",
+  "poetry.lock",
+  "pyproject.toml",
+  "uv.lock",
+  "packages.config",
+  "packages.lock.json",
+]);
+
+export function manifestPath(path: string | null): string | null {
+  if (!path) return null;
+  const name = posix.basename(path);
+  return manifests.has(name) ||
+    /^requirements(?:[-_.].*)?\.txt$/u.test(name) ||
+    /\.(?:csproj|fsproj|vbproj|gemspec)$/u.test(name)
+    ? path
+    : null;
+}
+
 export function concreteVersion(
   value: unknown,
   ecosystem: string | null,

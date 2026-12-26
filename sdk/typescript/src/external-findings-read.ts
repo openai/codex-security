@@ -16,6 +16,7 @@ import {
 } from "./modelscan-findings.js";
 import { readTenableFindings } from "./tenable-findings.js";
 import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
+import { grypeReportFormat, readGrypeFindings } from "./grype-findings.js";
 import {
   readTenzaiFindings,
   tenzaiReportFormat,
@@ -68,6 +69,17 @@ export const LOCAL_ONLY_PROVIDERS = {
       references: readonly ExternalSourceRepository[],
     ) => localScannerRepository(url, references, "ModelScan").source,
   },
+  grype: {
+    name: "Grype",
+    format: grypeReportFormat,
+    read(path: string, url?: string) {
+      if (url !== undefined)
+        throw new CodexSecurityError(
+          "Grype reports record no source repository. Omit --source-repository-url.",
+        );
+      return readGrypeFindings(path);
+    },
+  },
   tenzai: {
     name: "Tenzai",
     format: tenzaiReportFormat,
@@ -100,6 +112,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   sonar: "sonar",
   continuum: "continuum",
   checkmarx: "checkmarx",
+  grype: "grype",
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",

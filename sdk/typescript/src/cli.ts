@@ -5576,7 +5576,7 @@ export async function main(
       options: commandOptions({
         to: z
           .enum(["cloud", "local"])
-          .describe("Import destination (required)."),
+          .describe("Destination (required). Grype requires --to local."),
         repository: optionValue("--repository").describe(
           "Local repository path for --to local; authorized repository ID or URL for --to cloud.",
         ),
@@ -5595,7 +5595,7 @@ export async function main(
         trivyScanRoot:
           "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
         sourceKey:
-          "Required for files. Stable namespace for the vendor tenant and findings.",
+          "Required for files. Stable namespace for the vendor tenant and findings. Use a distinct key per Grype image and branch.",
         dryRun: optInFlag(
           "Read and preview the destination and findings without storing them.",
         ),

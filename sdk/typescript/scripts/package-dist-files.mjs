@@ -128,6 +128,7 @@ const distModules = [
   "sonar-import",
   "native-json-findings",
   "opengrep-findings",
+  "grype-findings",
   "trivy-findings",
   "trivy-import",
   "external-findings-publish",
