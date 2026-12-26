@@ -203,6 +203,11 @@ configuration. Model requests need no OpenAI key or saved sign-in. Codex
 can still use the saved workspace login and its endpoint for workspace policy.
 The SDK reports this as `authentication.method = "host"`.
 
+In host mode, if `env_http_headers` uses `CODEX_API_KEY` or `OPENAI_API_KEY`,
+the SDK writes the header value to a temporary profile in the private credential
+home. The scan shell does not inherit the key. Closing the SDK client removes
+the launch profile. Set the variable again when resuming a saved scan.
+
 Automatic component planning and finding comparison follow the same provider
 selection. With `auto`, they use the selected provider's `env_key` or its native
 authentication settings, including `env_http_headers` mappings.

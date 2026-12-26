@@ -3,7 +3,11 @@ import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CodexOptions } from "@openai/codex-sdk";
-import { configuredCodexHome, environmentEntry } from "./auth.js";
+import {
+  configuredCodexHome,
+  environmentEntry,
+  OPENAI_KEY_VARIABLES,
+} from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -165,20 +169,25 @@ export async function createProviderProfile(
       ? definitions[selected]
       : undefined;
   const headers = isRecord(provider) ? provider["env_http_headers"] : undefined;
-  const headerEnvironment: Record<string, string> = {};
-  // Passing the original key name also selects API-key auth for workspace policy.
-  if (options.headerEnvironment && isRecord(headers)) {
+  // Keep provider headers independent of workspace login and shell policy.
+  // Only the private launch profile needs the resolved values.
+  if (options.headerEnvironment && isRecord(provider) && isRecord(headers)) {
     for (const [header, key] of Object.entries(headers)) {
       if (
         typeof key !== "string" ||
-        !["OPENAI_API_KEY", "CODEX_API_KEY"].includes(key.toUpperCase())
+        !OPENAI_KEY_VARIABLES.includes(key.toUpperCase())
       )
         continue;
       const value = environmentEntry(options.headerEnvironment, key);
-      if (value === undefined) continue;
-      const alias = `${name}_${key}`;
-      headers[header] = alias;
-      headerEnvironment[alias] = value;
+      if (!value?.trim()) continue;
+      const httpHeaders = (provider["http_headers"] ??= {});
+      if (!isRecord(httpHeaders)) continue;
+      // Environment headers take precedence, regardless of casing.
+      for (const existing of Object.keys(httpHeaders))
+        if (existing.toLowerCase() === header.toLowerCase())
+          delete httpHeaders[existing];
+      httpHeaders[header] = value;
+      delete headers[header];
     }
   }
   const adapter = await startXaiAdapter(settings, options.environment);
@@ -194,7 +203,7 @@ export async function createProviderProfile(
   return {
     name,
     path,
-    environment: { ...adapter?.environment, ...headerEnvironment },
+    environment: adapter?.environment,
     configOverrides: adapter && sdkConfigFlags(adapter.overrides),
     cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
   };

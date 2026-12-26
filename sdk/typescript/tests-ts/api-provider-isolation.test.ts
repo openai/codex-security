@@ -8,6 +8,10 @@ import { resolveCodexCommand } from "../src/runtime.js";
 import { nativeRequest } from "./support/native-request.js";
 import { modelCatalog } from "./support/native-skill.js";
 import {
+  loopbackCodexEnvironment,
+  responseStream,
+} from "./support/loopback-model.js";
+import {
   codexFactory,
   codexWithStream,
   completedEvents,
@@ -932,6 +936,149 @@ test(providerInheritance, async () => {
   ]);
 });
 
+test("fresh and resumed standard scans keep provider header keys out of the shell", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const outputDir = join(root, "scan");
+  await mkdir(repository);
+  const catalog = await Bun.file(modelCatalog).json();
+  catalog.models[0].shell_type = "shell_command";
+  const catalogPath = join(root, "models.json");
+  await Bun.write(catalogPath, JSON.stringify(catalog));
+  const headers: (string | null)[][] = [];
+  const outputs: string[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname !== "/v1/responses")
+        return Response.json({});
+      const index = headers.push([
+        request.headers.get("x-codex-key"),
+        request.headers.get("x-openai-key"),
+        request.headers.get("authorization"),
+      ]);
+      const { input, tools } = await request.json();
+      if (index % 2 === 1) {
+        const command =
+          process.platform === "win32"
+            ? "cmd /c set | findstr synthetic-probe-"
+            : "env | grep synthetic-probe-";
+        const exec = tools.some(
+          (tool: { name: string }) => tool.name === "exec_command",
+        );
+        return responseStream(index, [
+          {
+            type: "function_call",
+            name: exec ? "exec_command" : "shell_command",
+            call_id: `probe-${index}`,
+            arguments: JSON.stringify(exec ? { cmd: command } : { command }),
+          },
+        ]);
+      }
+      outputs.push(
+        JSON.stringify(
+          input.findLast(
+            (item: { call_id?: string }) =>
+              item.call_id === `probe-${index - 1}`,
+          )?.output,
+        ),
+      );
+      // Interrupt the scan after the probe so its native thread can resume.
+      return Response.json(
+        { error: { message: "probe complete" } },
+        { status: 400 },
+      );
+    },
+  });
+  let registration: JsonObject = {};
+  const environment = {
+    ...loopbackCodexEnvironment(root),
+    CODEX_SECURITY_STATE_DIR: join(root, "state"),
+    CODEX_API_KEY: "synthetic-probe-codex",
+    OPENAI_API_KEY: "synthetic-probe-openai",
+    PRIVATE_VALUE: "synthetic-probe-private",
+    PUBLIC_VALUE: "synthetic-probe-public",
+  };
+  await using client = new TestClient(
+    {
+      pluginPath: PLUGIN_ROOT,
+      codexOverrides: {
+        model: "gpt-test",
+        model_catalog_json: catalogPath,
+        model_provider: "gateway",
+        model_providers: {
+          gateway: {
+            name: "Gateway",
+            base_url: new URL("/v1", server.url).href,
+            requires_openai_auth: false,
+            http_headers: { "x-codex-key": "fallback" },
+            env_http_headers: {
+              "X-Codex-Key": "CODEX_API_KEY",
+              "X-OpenAI-Key": "OPENAI_API_KEY",
+            },
+          },
+        },
+        shell_environment_policy: {
+          inherit: "all",
+          ignore_default_excludes: true,
+          exclude: ["CODEX_API_KEY", "OPENAI_API_KEY", "PRIVATE_*"],
+        },
+      },
+    },
+    {
+      environment,
+      repositoryRevision: async () => "deadbeef",
+      runWorkbench: async (_options, args, input) => {
+        if (args[0] === "get-cli-scan-resume") return registration;
+        const reply = mockWorkbench(args, input);
+        if (args[0] === "register-cli-scan") {
+          const { recipe } = JSON.parse(input!);
+          const replay = await readFile(
+            join(
+              environment.CODEX_SECURITY_STATE_DIR,
+              "codex-home",
+              `${recipe.providerProfile.name}.config.json`,
+            ),
+            "utf8",
+          );
+          expect(
+            JSON.parse(replay).model_providers.gateway.env_http_headers,
+          ).toEqual({
+            "X-Codex-Key": "CODEX_API_KEY",
+            "X-OpenAI-Key": "OPENAI_API_KEY",
+          });
+          expect(replay).not.toContain("synthetic-probe-");
+          registration = { ...reply, recipe };
+        }
+        if (args[0] === "set-scan-thread")
+          registration["threadId"] = args[args.indexOf("--thread-id") + 1]!;
+        return reply;
+      },
+      createCodex: DEFAULT_DEPENDENCIES.createCodex,
+    },
+  );
+  for (const resumeScanId of [undefined, "scan_example_001"]) {
+    if (resumeScanId) environment.CODEX_API_KEY += "-rotated";
+    await expect(
+      client.run(repository, { mode: "standard", outputDir, resumeScanId }),
+    ).rejects.toThrow("probe complete");
+    const expected = [
+      environment.CODEX_API_KEY,
+      environment.OPENAI_API_KEY,
+      null,
+    ];
+    expect(headers.slice(resumeScanId ? 2 : 0)).toEqual([expected, expected]);
+  }
+  expect(outputs).toHaveLength(2);
+  for (const output of outputs) {
+    expect(output).toContain(environment.PUBLIC_VALUE);
+    expect(output).not.toContain(environment.PRIVATE_VALUE);
+    expect(output).not.toContain("synthetic-probe-codex");
+    expect(output).not.toContain(environment.OPENAI_API_KEY);
+  }
+});
+
 test("fresh and resumed discovery use native provider headers without OpenAI account auth", async () => {
   if (
     runTestInSubprocess(
@@ -1051,12 +1198,11 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         Object.assign(process.env, options.env, {
           CODEX_CLI_PATH: resolveCodexCommand({}).command,
         });
-        // Workers must restore the provider header from their scan snapshot.
-        const header = Object.keys(options.env!).find(
-          (name) => options.env![name] === "synthetic-codex",
-        )!;
-        expect(header).toBeDefined();
-        delete process.env[header];
+        expect(Object.values(options.env!)).not.toContain("synthetic-codex");
+        const snapshot = await workerRuntimeSettings(options.env!);
+        expect(Object.values(snapshot.environment ?? {})).not.toContain(
+          "synthetic-codex",
+        );
         const worker = new CodexSdkWorkerExecutor({
           model: "gpt-test",
           parentSandbox: { filesystemDenies: [] },
@@ -1072,7 +1218,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
           });
         const first = await run();
         expect(first.threadId).toBeTruthy();
-        process.env[header] = "synthetic-other";
+        process.env["CODEX_API_KEY"] = "synthetic-other";
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
         expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
         expect(sessions).toEqual(["synthetic-session", "synthetic-session"]);
