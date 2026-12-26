@@ -320,6 +320,14 @@ async function inventoryFiles(
         ),
       ).catch(nullIfMissingFile);
       if (metadata?.isFile()) files.push(join(repository, utf8.decode(bytes)));
+      // Git lists a submodule or nested repository as one directory. Read its
+      // files with its own index and ignore rules, as scans do.
+      if (metadata?.isDirectory()) {
+        const nested = join(repository, utf8.decode(bytes));
+        if (await lstat(join(nested, ".git")).catch(nullIfMissingFile))
+          for (const file of await inventoryFiles(nested, signal))
+            files.push(join(nested, file));
+      }
     }
     return files.length === 0
       ? []

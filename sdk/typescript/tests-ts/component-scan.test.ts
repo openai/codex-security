@@ -4,7 +4,7 @@ import { requestMetadata } from "./support/request-metadata.js";
 import { codexWithRun } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
-import { git } from "./support/multiscan.js";
+import { commit, git } from "./support/multiscan.js";
 import { resolving } from "./support/promises.js";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -1739,6 +1739,48 @@ test("plans from a Git inventory without tools or ignored files", async () => {
     );
   }
 });
+
+test.each(["submodule", "untracked repository"])(
+  "includes files from a nested %s in the component inventory",
+  async (kind) => {
+    const { root, repository } = await fixture();
+    const source = join(root, "payments");
+    await mkdir(join(source, "src"), { recursive: true });
+    await writeFile(join(source, ".gitignore"), "ignored.ts\n");
+    await writeFile(join(source, "src", "refund.ts"), "export {};\n");
+    for (const directory of [source, repository]) {
+      git(directory, "init", "-q");
+      commit(directory);
+    }
+    const nested = join(repository, "libs", "payments");
+    await mkdir(dirname(nested));
+    if (kind === "submodule")
+      git(
+        repository,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        source,
+        "libs/payments",
+      );
+    else await rename(source, nested);
+    await writeFile(join(nested, "ignored.ts"), "export {};\n");
+
+    let planned = "";
+    const plan = await planComponents(repository, {
+      codex: codexWithRun(async (prompt) => {
+        planned = prompt;
+        return { finalResponse: JSON.stringify({ components: pair }) };
+      }),
+    });
+    const { directories } = JSON.parse(planned.split("\n").at(-1)!);
+    expect(directories).toContainEqual({ path: "libs/payments", fileCount: 2 });
+    expect(plan.components.at(-1)).toMatchObject({ name: "Other files" });
+    expect(plan.components.at(-1)!.paths).toContain("libs");
+  },
+);
 
 test.each(["Git", "plain directory"])(
   "preserves exact UTF-8 paths in a %s inventory",
