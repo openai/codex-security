@@ -160,7 +160,9 @@ export async function mavenPackages(
           !/^(BOOT|WEB)-INF\/lib\/[^/]+\.jar$/i.test(entry.fileName) &&
           !(
             ear &&
-            /^(?:lib\/[^/]+\.jar|[^/]+\.(?:war|jar))$/i.test(entry.fileName)
+            /^(?:(?:APP-INF\/)?lib\/[^/]+\.jar|[^/]+\.(?:war|jar))$/i.test(
+              entry.fileName,
+            )
           )
         )
           continue;

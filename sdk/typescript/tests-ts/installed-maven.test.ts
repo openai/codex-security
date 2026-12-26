@@ -68,6 +68,7 @@ test("keeps packaged libraries beside broken nested archives", async () => {
     ["app.war", "WEB-INF/lib"],
     ["app.jar", "BOOT-INF/lib"],
     ["app.ear", "lib"],
+    ["app.ear", "APP-INF/lib"],
   ] as const) {
     const archive = zipSync({
       [directory + "/library.jar"]: jar,
@@ -87,7 +88,11 @@ test("inventories web and EJB modules at the root of an EAR", async () => {
   ])
     expect(await readArchive("app.ear", module)).toEqual([codec]);
   // Only an EAR packages its modules this way.
-  const modules = zipSync({ "web.war": war, "ejb.jar": jar });
+  const modules = zipSync({
+    "web.war": war,
+    "ejb.jar": jar,
+    "APP-INF/lib/codec.jar": jar,
+  });
   expect(await readArchive("app.jar", modules)).toEqual([]);
   expect(await readArchive("app.war", modules)).toEqual([]);
   expect(

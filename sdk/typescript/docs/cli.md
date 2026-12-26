@@ -1562,7 +1562,8 @@ ignores directory symlinks.
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
 (`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
-reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
+reads JARs under `lib` and `APP-INF/lib`, and the WAR and JAR modules at the
+root of the archive.
 
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The
