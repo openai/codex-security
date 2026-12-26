@@ -1675,7 +1675,7 @@ describe("live scan cost tracking", () => {
     expect(updates[0]).toHaveProperty("cacheWriteInputTokensReported", false);
     expect(updates[1]).not.toHaveProperty("cacheWriteInputTokensReported");
   });
-  test("checks spending while a session read is blocked and reconciles final usage once", async () => {
+  test("checks spending during a blocked session refresh and reconciles final usage once", async () => {
     const home = await codexHome();
     const path = await writeSession(home, scanThreadId, basicUsage(1_000, 0));
     const reading = Promise.withResolvers<void>();
@@ -1711,10 +1711,21 @@ describe("live scan cost tracking", () => {
       await setImmediate();
       expect(costs).toEqual([0.005]);
 
+      // An explicit refresh must report a newer receipt immediately, even
+      // though it waits for session history before the next paid turn.
+      tracker.recordUsage(basicUsage(2_000, 0));
+      let refreshed = false;
+      const refresh = tracker.refresh().then(() => {
+        refreshed = true;
+      });
+      await setImmediate();
+      expect(costs).toEqual([0.005, 0.01]);
+
       indexed = basicUsage(3_000, 0);
       jest.advanceTimersByTime(1_000);
       await setImmediate();
-      expect(costs).toEqual([0.005, 0.015]);
+      expect(costs).toEqual([0.005, 0.01, 0.015]);
+      expect(refreshed).toBe(false);
 
       // Stop must bypass the throttle. The index and final receipt cover
       // the same thread, so the final cost is the cumulative total once.
@@ -1725,19 +1736,20 @@ describe("live scan cost tracking", () => {
         return snapshot;
       });
       await setImmediate();
-      expect(costs).toEqual([0.005, 0.015, 0.02]);
+      expect(costs).toEqual([0.005, 0.01, 0.015, 0.02]);
       expect(stopped).toBe(false);
       expect(blocked.mock.calls.filter(([file]) => file === path)).toHaveLength(
         1,
       );
       release.resolve();
+      await refresh;
       expect((await final).measurement).toMatchObject({
         coverage: "complete",
         threadCount: 1,
         usage: { total_tokens: 4_000 },
         cost: { estimatedUsd: 0.02 },
       });
-      expect(costs).toEqual([0.005, 0.015, 0.02]);
+      expect(costs).toEqual([0.005, 0.01, 0.015, 0.02]);
     } finally {
       release.resolve();
       jest.useRealTimers();
