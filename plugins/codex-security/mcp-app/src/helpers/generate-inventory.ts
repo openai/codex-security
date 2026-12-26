@@ -312,14 +312,17 @@ export async function generateInventory(
     inventory = command === "generate-in-scope-files";
   const output = inventory ? inventoryOutput(outputPath) : outputPath;
   const exclusions = options.excludePaths ?? (await scanExclusions());
-  const rankRows = new Map<
-    string,
-    { path: string; area?: string; preview?: string }
-  >();
-  const inventoryRows = new Map<string, Buffer>();
   const diff =
     command === "make-diff-rank-input" ||
     (inventory && options.base !== undefined);
+  const paths = new Map<string, string>();
+  function addPath(path: string, preview = "") {
+    if (inventory && /[\r\n]/u.test(path)) {
+      const source = diff ? "Git changes contain" : "Repository contains";
+      throw new Error(`${source} a path that cannot fit in the file inventory`);
+    }
+    paths.set(path, preview);
+  }
   const scope = options.scope ?? ".";
   const resolveInventoryScope = () => {
     if (!scope || scope.includes("\0"))
@@ -388,11 +391,7 @@ export async function generateInventory(
       if (isSourceMetadata(path)) return;
       if (excluded && spellings(path, root).some((name) => excluded(name)))
         return;
-      if (/[\r\n]/u.test(path))
-        throw new Error(
-          "Repository contains a path that cannot fit in the file inventory",
-        );
-      inventoryRows.set(path, encodePosixPath(path + "\n"));
+      addPath(path);
     }
     const requestedRoot = resolve(repo, requested);
     for (const path of decodePosixBytes(result.stdout).split("\0"))
@@ -502,42 +501,29 @@ export async function generateInventory(
       })),
     );
     for (const [path, status] of selectedChanges) {
-      let preview = "";
-      if (samples.has(path)) {
-        const sample = blobs[samples.get(path)!];
+      const index = samples.get(path);
+      if (index !== undefined) {
+        const sample = blobs[index];
         if (!sample)
           throw new Error(
             `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
           );
-        if (sample.binary) continue;
-        preview = sample.preview;
-      } else {
-        const absolute = append(repo, path);
-        if (!regular(absolute)) continue;
-        let contained = true;
-        try {
-          inside(repo, canonical(absolute));
-        } catch {
-          if (inventory) continue;
-          contained = false;
-        }
-        if (contained) {
-          const [sample, binary] = sampleFile(absolute, {
-            preview: previewBytes > 0,
-          });
-          if (binary) continue;
-          preview = renderTextPreview(sample, previewBytes);
-        }
+        if (!sample.binary) addPath(path, sample.preview);
+        continue;
       }
-      if (inventory) {
-        const encoded = encodeGitPath(path + "\n");
-        if (/[\r\n]/u.test(path))
-          throw new Error(
-            "Git changes contain a path that cannot fit in the file inventory",
-          );
-        inventoryRows.set(path, encoded);
-      } else
-        rankRows.set(path, { path, area: options.area ?? "diff", preview });
+      const absolute = append(repo, path);
+      if (!regular(absolute)) continue;
+      try {
+        inside(repo, canonical(absolute));
+      } catch {
+        // Ranking retains the path without reading outside the checkout.
+        if (!inventory) addPath(path, "");
+        continue;
+      }
+      const [sample, binary] = sampleFile(absolute, {
+        preview: previewBytes > 0,
+      });
+      if (!binary) addPath(path, renderTextPreview(sample, previewBytes));
     }
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
@@ -554,18 +540,22 @@ export async function generateInventory(
         }
         if (isSourceMetadata(name)) continue;
         if (excluded?.(name)) continue;
-        rankRows.set(name, { path: name });
+        addPath(name);
       }
     }
   }
   if (inventory) {
-    const unique = [...inventoryRows.values()].sort(Buffer.compare);
-    replaceFile(output, unique);
-    return { count: unique.length, output };
+    const encode = diff ? encodeGitPath : encodePosixPath;
+    const lines = Array.from(paths.keys(), (path) => encode(path + "\n"));
+    replaceFile(output, lines.sort(Buffer.compare));
+    return { count: lines.length, output };
   }
-  const rows = [...rankRows.values()]
-    .sort((left, right) => compareCodePoints(left.path, right.path))
-    .map((row) => Buffer.from(asciiJson(row) + EOL));
+  const rows = [...paths.keys()].sort(compareCodePoints).map((path) => {
+    const row = diff
+      ? { path, area: options.area ?? "diff", preview: paths.get(path) }
+      : { path };
+    return Buffer.from(asciiJson(row) + EOL);
+  });
   if (command === "make-hosted-repo-scope-input") {
     if (options.stateDir !== undefined) {
       const hosted = writeHostedScopeInventory(

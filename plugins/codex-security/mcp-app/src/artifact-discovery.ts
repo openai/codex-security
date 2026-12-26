@@ -9,7 +9,8 @@ import {
   withInventoryToolPaths,
 } from "./helpers/inventory-git.js";
 import {
-  stableJson,
+  candidateLine,
+  visitCandidates,
   sourceLineCount,
   candidateRelativePath,
   decodeInventory,
@@ -94,10 +95,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
       );
     },
   );
-  await replaceArtifactText(
-    destination,
-    rows.map((row) => `${stableJson(row)}\n`).join(""),
-  );
+  await replaceArtifactText(destination, rows.map(candidateLine).join(""));
   return { operation: "replace" as const, candidatesRecorded: rows.length };
 }
 
@@ -110,21 +108,12 @@ async function diffCandidateSources(
   const local = mode === "local-patch";
   const nativePath = (value: string) =>
     process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-  const paths = decodeInventory(inventory)
-    .split(/\r?\n/u)
-    .filter(Boolean)
-    .map(nativePath);
-  const locations = candidates.flatMap((candidate, index) => {
-    try {
-      return candidate.locations.map((location) =>
-        candidateRelativePath(location.path),
-      );
-    } catch (error) {
-      throw new Error(
-        `${discoveryLabel}: candidate input row ${index + 1}: ${(error as Error).message}`,
-        { cause: error },
-      );
-    }
+  const paths = new Map<string, "scope" | "anchor">();
+  for (const row of decodeInventory(inventory).split(/\r?\n/u))
+    if (row) paths.set(nativePath(row), "scope");
+  visitCandidates(candidates, (candidate) => {
+    for (const location of candidate.locations)
+      paths.set(candidateRelativePath(location.path), "anchor");
   });
   return withInventoryToolPaths(async () => {
     const changes = await changedPaths(context.repoRoot, base, head, mode);
@@ -152,8 +141,7 @@ async function diffCandidateSources(
 
     const sources = new Map<string, CandidateSource>();
     const counts = new Map<string, number>();
-    const anchors = new Set(locations);
-    for (const raw of new Set([...paths, ...anchors])) {
+    for (const [raw, kind] of paths) {
       const normalized =
         candidateRelativePath(raw)
           .split("/")
@@ -181,7 +169,7 @@ async function diffCandidateSources(
         }
       }
       const source: CandidateSource = { path: name };
-      if (anchors.has(raw)) {
+      if (kind === "anchor") {
         let count = counts.get(name);
         if (count === undefined) {
           count = sourceLineCount(
