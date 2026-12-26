@@ -67,7 +67,7 @@ describe("CLI", () => {
     const args = ["export", directory, "--export-format=json", "--output=-"];
     for (let attempt = 0; attempt < 2; attempt++) {
       const { stdout } = await expectCliExit(0, args, deps);
-      expect(Buffer.from(stdout)).toEqual(before.get("findings.json"));
+      expect(before.get("findings.json")).toEqual(Buffer.from(stdout));
       expect(await snapshot()).toEqual(before);
     }
     expect(deps.runWorkbench).not.toHaveBeenCalled();
