@@ -32,17 +32,28 @@ const SvgLayout = (() => {
       const d=distance(anchor,[a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1])]);if(d<best){best=d;answer=offset+t*length;}offset+=length;
     }return answer;
   }
-  function joints(edges) {
+  function wireGeometry(edges,activeOnly=false) {
     const points=new Map(),segments=[];
     const add=p=>points.set(p.map(n=>n.toFixed(2)).join(','),{x:p[0]-6,y:p[1]-6,w:12,h:12});
-    for(const e of edges){const p=clean(e.points);p.forEach(add);p.slice(1).forEach((b,i)=>segments.push([p[i],b,e.id]));}
+    for(const e of edges){
+      if(activeOnly && e.layoutActive===false)continue;
+      const path=clean((activeOnly && e.layoutActivePoints) || e.points);
+      path.forEach(add);
+      for(let i=1;i<path.length;i++){
+        const a=path[i-1],b=path[i];
+        const box=padded({x:Math.min(a[0],b[0]),y:Math.min(a[1],b[1]),w:Math.abs(a[0]-b[0]),h:Math.abs(a[1]-b[1])},2.5);
+        segments.push({id:e.id,a,b,box});
+      }
+    }
     for(let i=0;i<segments.length;i++)for(let j=i+1;j<segments.length;j++){
-      const [a,b,id]=segments[i],[c,d,other]=segments[j];if(id===other)continue;
+      const {a,b,id}=segments[i],{a:c,b:d,id:other}=segments[j];if(id===other)continue;
       const rx=b[0]-a[0],ry=b[1]-a[1],sx=d[0]-c[0],sy=d[1]-c[1],cross=rx*sy-ry*sx;if(Math.abs(cross)<1e-8)continue;
       const t=((c[0]-a[0])*sy-(c[1]-a[1])*sx)/cross,u=((c[0]-a[0])*ry-(c[1]-a[1])*rx)/cross;
       if(t>=0 && t<=1 && u>=0 && u<=1)add([a[0]+t*rx,a[1]+t*ry]);
-    }return [...points.values()];
+    }
+    return {segments,joints:[...points.values()]};
   }
+  const joints=edges=>wireGeometry(edges).joints;
   function segmentIntersectsRect(a,b,box) {
     let low=0,high=1;
     for(const [axis,min,max] of [[0,box.x,box.x+box.w],[1,box.y,box.y+box.h]]){
@@ -87,11 +98,11 @@ const SvgLayout = (() => {
   }
   function plan(items,nodes,edges,canvas,measure=fallback) {
     const obstacles=nodes.map(n=>padded(n,2)),placed=new Map();
-    const activeEdges=edges.filter(e=>e.layoutActive!==false).map(e=>({...e,points:e.layoutActivePoints||e.points}));
-    const allJoints=joints(edges),activeJoints=joints(activeEdges);
-    const segmentsFor=list=>list.flatMap(e=>{const points=clean(e.points);return points.slice(1).map((b,i)=>({id:e.id,a:points[i],b,box:padded({x:Math.min(points[i][0],b[0]),y:Math.min(points[i][1],b[1]),w:Math.abs(b[0]-points[i][0]),h:Math.abs(b[1]-points[i][1])},2.5)}));});
-    const segments=segmentsFor(edges),activeSegments=segmentsFor(activeEdges);
+    const all=wireGeometry(edges);
+    const active=items.some(item=>item.kind==='control') ? wireGeometry(edges,true) : null;
     for(const item of [...items].sort((a,b)=>a.priority-b.priority || (a.id<b.id?-1:a.id>b.id?1:0))){
+      const card=item.kind==='control';
+      const fixed=[...obstacles,...(card?active:all).joints];
       let best=null;
       // Refine only an unresolved caption: ordinary views keep the cheap pass.
       for(const dense of [false,true,...(item.kind==='edge'?['fine','wrap']:[])]){
@@ -104,8 +115,8 @@ const SvgLayout = (() => {
         if(dense && best?.conflicts===0)break;
         const content=lines(item.text,maxWidth,item.size,item.weight,measure),metrics=content.map(t=>measure(t,item.size,item.weight));if(!content.length)continue;
         const ascent=Math.max(...metrics.map(m=>m.ascent)),descent=Math.max(...metrics.map(m=>m.descent)),lineHeight=Math.max(item.size*1.2,ascent+descent+2);
-        const w=item.kind==='control'?maxWidth+24:Math.max(...metrics.map(m=>m.w))+8;
-        const h=item.kind==='control'?Math.max(56,40+(content.length-1)*lineHeight+descent+8):ascent+descent+(content.length-1)*lineHeight+8;
+        const w=card?maxWidth+24:Math.max(...metrics.map(m=>m.w))+8;
+        const h=card?Math.max(56,40+(content.length-1)*lineHeight+descent+8):ascent+descent+(content.length-1)*lineHeight+8;
         // Only a still-unresolved edge caption gets this 225-slot local nudge.
         const slots=dense==='fine'?Array.from({length:15},(_,i)=>i*2-14).flatMap(dx=>Array.from({length:15},(_,i)=>({x:refinementOrigin[0]+dx-w/2,y:refinementOrigin[1]+i*2-14-h/2,w,h}))):candidates(item,w,h,dense);
         if(dense){const origin=dense==='fine'?refinementOrigin:item.anchor;slots.sort((a,b)=>(a.x+w/2-origin[0])**2+(a.y+h/2-origin[1])**2-(b.x+w/2-origin[0])**2-(b.y+h/2-origin[1])**2);}
@@ -113,16 +124,17 @@ const SvgLayout = (() => {
           if(w>canvas.width-8 || h>canvas.height-8)continue;
           const box={...raw,x:Math.max(4,Math.min(raw.x,canvas.width-w-4)),y:Math.max(4,Math.min(raw.y,canvas.height-h-4))};
           if(item.kind==='edge' && distance([box.x+w/2,box.y+h/2],item.anchor)>180)continue;
-          const hard=[...obstacles,...(item.kind==='control'?activeJoints:allJoints)].filter(o=>intersects(box,o));
+          const hard=fixed.filter(o=>intersects(box,o));
           if(best?.conflicts===0 && hard.length)continue;
           const guard=padded(box,2.5);
-          const crossed=segments.filter(s=>(item.kind==='control' || s.id!==item.edge?.id) && intersects(guard,s.box) && segmentIntersectsRect(s.a,s.b,guard));
+          const crosses=s=>intersects(guard,s.box) && segmentIntersectsRect(s.a,s.b,guard);
+          const crossed=all.segments.filter(s=>(card || s.id!==item.edge?.id) && crosses(s));
           // Opaque cards must never hide a route. Short text halos can cross an
           // ordinary stroke when no nearby clear slot exists; this is a preference,
           // separate from actual text/component/junction overlap.
-          const blocked=item.kind==='control'?activeSegments.filter(s=>intersects(guard,s.box)&&segmentIntersectsRect(s.a,s.b,guard)):[];
+          const blocked=card?active.segments.filter(crosses):[];
           const conflicts=[...hard,...blocked.map(s=>s.box)],area=conflicts.reduce((n,o)=>n+(Math.min(box.x+w,o.x+o.w)-Math.max(box.x,o.x))*(Math.min(box.y+h,o.y+o.h)-Math.max(box.y,o.y)),0);
-          const cost=conflicts.length*1e8+area*1e4+distance([box.x+w/2,box.y+h/2],item.anchor)**2+(content.length-1)*100+(item.kind==='control' && blocked.length?0:crossed.length*2500);
+          const cost=conflicts.length*1e8+area*1e4+distance([box.x+w/2,box.y+h/2],item.anchor)**2+(content.length-1)*100+(blocked.length?0:crossed.length*2500);
           if(!best || cost<best.cost)best={...box,id:item.id,kind:item.kind,text:item.text,lines:content,size:item.size,weight:item.weight,ascent,descent,lineHeight,cost,edge:item.edge,conflicts:conflicts.length,connectorCrossings:crossed.length};
           if(dense && conflicts.length===0)break;
         }

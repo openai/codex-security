@@ -97,6 +97,20 @@ test("retained worker findings without candidate IDs stay distinct", () => {
   assert.ok(text.includes("| Report instances | 2 |"));
 });
 
+test("reports prefer nonblank authored Markdown to legacy structured fields", () => {
+  const authored = "# Authored\r\n\r\n    exact  spacing";
+  const render = (content: string) =>
+    report(
+      {},
+      { threatModel: { ...threatModel, format: "markdown", content } },
+    );
+  assert.ok(render(authored).includes(authored));
+  assert.ok(render("\u0085").includes("\n\u0085\n"));
+  assert.ok(
+    render("\ufeff").includes("Text: # Queue boundaries Threat details"),
+  );
+});
+
 test("reports keep structured content inside its section and preserve authored Markdown", () => {
   const text = report({
     title: "Parser | boundary\n## Injected finding heading",
