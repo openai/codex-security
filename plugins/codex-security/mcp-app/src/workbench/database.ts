@@ -13,7 +13,7 @@ import { decodePosixBytes } from "../helpers/posix-path";
 import { openSqliteDatabase, requireSqlite, sqliteBusy } from "../sqlite";
 import { sqliteFilename } from "../windows-path";
 import { applyMigrations } from "./migrations";
-import { transaction } from "./transaction";
+import { transaction, type SyncValue } from "./transaction";
 
 export function databaseEncoding(database: DatabaseSync): string {
   // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
@@ -148,7 +148,7 @@ export function workbenchDatabasePath(state: string): string {
   return `${state}${sep}workbench.sqlite3`;
 }
 
-export function withReadOnlyDatabase<T>(
+export function withReadOnlyDatabase<T extends SyncValue>(
   databasePath: string,
   read: (database: DatabaseSync) => T,
 ): T {
@@ -174,7 +174,7 @@ export async function databaseInfo(
   return { databasePath: join(resolvedPathText(state), "workbench.sqlite3") };
 }
 
-export async function readHistory<T>(
+export async function readHistory<T extends SyncValue>(
   path: string,
   read: (database: DatabaseSync) => T,
   prepare?: (database: DatabaseSync) => Promise<unknown>,

@@ -18,6 +18,8 @@ const preserve = recover.extend({
   coordinatorGeneration: z.int().positive().optional(),
 });
 
+export type PreserveInput = z.input<typeof preserve>;
+
 function authorize(
   db: DatabaseSync,
   scanId: string,
