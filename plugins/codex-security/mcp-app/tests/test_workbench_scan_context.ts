@@ -21,6 +21,25 @@ test("scan and finding lookups leave empty history uninitialized", async (t) => 
   assert.equal(existsSync(state), false);
 });
 
+test("scan recipe and resume lookups leave empty history uninitialized", async (t) => {
+  const { dispatchWorkbench } = await importPluginSource(
+    "src/workbench/commands.ts",
+  );
+  const { command, state } = await createWorkbenchFixture(t);
+  const missing = async () => {
+    for (const action of ["get-scan-recipe", "get-cli-scan-resume"]) {
+      const read = (scanId: string) =>
+        dispatchWorkbench(action, state, { scanId });
+      await assert.rejects(read("deadbeef"), /scan not found/);
+      await assert.rejects(read("short"), /at least eight characters/);
+    }
+  };
+  await missing();
+  assert.equal(existsSync(state), false);
+  await command("database-info", {});
+  await missing();
+});
+
 test("comparisons and imported findings leave empty history uninitialized", async (t) => {
   const { dispatchWorkbench } = await importPluginSource(
     "src/workbench/commands.ts",
