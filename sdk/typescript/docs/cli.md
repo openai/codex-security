@@ -2361,17 +2361,24 @@ target. Recreating a checkout at the same path does not restore its identity.
 Bulk scans use clean shallow checkouts and support repository/path scopes.
 Local paths must resolve to the same path after Git URL rewrites. Remote
 repositories must use HTTPS or SSH after rewrites. Git's transport restrictions
-still apply. Bulk checkout commands omit model API keys. Only HTTPS fetches
-from the selected GitHub host receive GitHub token environment variables.
-For CSV input this host defaults to `github.com`. Set `GH_HOST` for GitHub
-Enterprise or `CODEX_SECURITY_GIT_HOST` for a containerized scan.
+still apply. Bulk checkout commands omit the model API key variables recognized
+by the CLI. The Git fetch process receives `GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN` only when Git resolves the
+repository to HTTPS on the selected GitHub host. For CSV input this host defaults
+to `github.com`. Set `GH_HOST` for GitHub Enterprise or `CODEX_SECURITY_GIT_HOST`
+for a containerized scan.
 
-For an AWS CLI CodeCommit credential helper, bulk checkout passes AWS session
-credentials and credential file or container references only to HTTPS fetches
-on port 443 at regional CodeCommit hosts under `amazonaws.com`,
-`amazonaws.com.cn`, or `amazonaws.eu`. This includes FIPS and VPC endpoints.
-Git URL rewrites determine which host receives credentials. Custom hostnames
-and SSH fetches do not receive these AWS environment variables.
+For the AWS CLI CodeCommit credential helper, bulk checkout scopes
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`AWS_SECURITY_TOKEN`, `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`,
+`AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` to HTTPS fetches on port 443 at
+regional CodeCommit hosts under `amazonaws.com`, `amazonaws.com.cn`, or
+`amazonaws.eu`. This includes FIPS and VPC endpoints. Other settings, including
+`AWS_CONFIG_FILE`, remain available to Git. Git HTTP redirects are disabled for
+fetches receiving any of these GitHub or AWS variables. Use the final repository
+URL for those fetches.
 
 Bulk checkout, scan, and recovery processes select host tools outside every local
 source and campaign checkout. If Git resolves a CSV entry `project` to

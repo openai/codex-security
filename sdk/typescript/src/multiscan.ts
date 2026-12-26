@@ -37,6 +37,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import Papa from "papaparse";
 import { z } from "zod";
 import type { CodexSecurity, ScanOptions } from "./api.js";
+import { environmentEntry } from "./auth.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
 import {
   awsCredentialKeys,
@@ -2131,7 +2132,17 @@ function parseInventory(
   });
 }
 
-const scpRepository = /^[^@\s/\\:]+@[^:\s/\\]+:.+$/u;
+function scpRepository(source: string) {
+  // Git recognizes explicit remote helpers and Windows drive prefixes before SCP.
+  if (
+    source.includes("://") ||
+    /^(?:[\\/]|.:\\|[a-zA-Z0-9][a-zA-Z0-9+.-]*::|rsync:)/u.test(source) ||
+    (process.platform === "win32" && /^.:/u.test(source))
+  )
+    return;
+  // SSH usernames can include a domain separator or another '@'.
+  return /^(?:([^/\s:]+)@)?(?:\[[^\]\s/\\]+\]|[^@:\s/\\]+):.+$/u.exec(source);
+}
 
 function normalizeRepository(repository: string, directory: string): string {
   if (!repository || repository.length > 4096 || repository.includes("\0")) {
@@ -2139,7 +2150,7 @@ function normalizeRepository(repository: string, directory: string): string {
       "Multiscan repositories must be safe local paths or Git URLs.",
     );
   }
-  if (scpRepository.test(repository)) return repository;
+  if (scpRepository(repository)?.[1]) return repository;
   if (!repository.includes("://")) {
     const path = resolveTargetPath(repository, directory);
     if (process.platform !== "win32") return path;
@@ -2188,7 +2199,8 @@ function fetchAuthority(
       );
     return;
   }
-  if (source.startsWith("ssh://") || scpRepository.test(source)) return;
+  if (/^(?:ssh|git\+ssh|ssh\+git):\/\//u.test(source) || scpRepository(source))
+    return;
   const host = /^https:\/\/([^/?#]+)/u.exec(source)?.[1];
   if (!host)
     throw new Error(
@@ -2206,8 +2218,8 @@ async function checkoutRevision(
   const environment = localToolEnvironment(process.env);
   const host =
     githubHost ||
-    environment["CODEX_SECURITY_GIT_HOST"] ||
-    environment["GH_HOST"]?.trim() ||
+    environmentEntry(environment, "CODEX_SECURITY_GIT_HOST") ||
+    environmentEntry(environment, "GH_HOST")?.trim() ||
     "github.com";
   const githubTokens: NodeJS.ProcessEnv = {};
   const awsCredentials: NodeJS.ProcessEnv = {};
@@ -2268,10 +2280,20 @@ async function checkoutRevision(
     : authority && codeCommitHost.test(authority)
       ? awsCredentials
       : undefined;
+  const authenticated = Object.keys(credentials ?? {}).length > 0;
   // Fetch the original name so Git applies the rewrite exactly once.
   await git(
     [
       ...(github ? buildGitHubCredentialArgs(githubHost) : []),
+      // URL-specific settings outrank the generic setting. --config-env keeps
+      // an '=' in the repository path from changing the configuration key.
+      ...(authenticated
+        ? [
+            "-c",
+            "http.followRedirects=false",
+            `--config-env=http.${source}.followRedirects=CODEX_SECURITY_GIT_FOLLOW_REDIRECTS`,
+          ]
+        : []),
       "fetch",
       "--quiet",
       "--no-tags",
@@ -2281,7 +2303,13 @@ async function checkoutRevision(
       task.repository,
       task.revision,
     ],
-    { ...command.environment, ...credentials },
+    {
+      ...command.environment,
+      ...credentials,
+      ...(authenticated
+        ? { CODEX_SECURITY_GIT_FOLLOW_REDIRECTS: "false" }
+        : {}),
+    },
   );
   await git(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
   if ((await git(["rev-parse", "HEAD"])).toLowerCase() !== task.revision) {
