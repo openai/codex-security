@@ -28,6 +28,20 @@ source = { registry = "https://${host}.example/simple" }
   ]);
 });
 
+test("Gradle lists the releases locked for any configuration", () => {
+  const lock = `# This is a Gradle generated file for dependency locking.
+com.example:codec_2.13:1.2.3-jre=compileClasspath,runtimeClasspath
+empty=annotationProcessor
+`;
+  expect(lockfileParser("gradle.lockfile")!(lock)).toEqual([
+    {
+      ecosystem: "Maven",
+      name: "com.example:codec_2.13",
+      version: "1.2.3-jre",
+    },
+  ]);
+});
+
 test("Cargo pins exclude workspace and Git sources with the same name", () => {
   const lock = `
 [[package]]
@@ -108,6 +122,7 @@ source = {registry = "https://pypi.org/simple"}`,
     ["yarn.lock", "<<<<<<< HEAD"],
     ["yarn.lock", "__metadata:\n  version: 8\n<<<<<<< HEAD"],
     ["bun.lock", '{ "packages": {'],
+    ["gradle.lockfile", "<<<<<<< HEAD"],
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
     ["go.mod", 'replace example.org/lib => "../unclosed'],

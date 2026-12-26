@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { PackagePin } from "./dependency-leads.js";
+import { mavenRelease } from "./installed-maven.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
 import {
   bunPackages,
@@ -25,6 +26,7 @@ const parsers = new Map<string, Parser>([
   ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
+  ["gradle.lockfile", gradlePackages],
 ]);
 
 // Recognize these names even when no parser is available so an empty result
@@ -36,7 +38,6 @@ export const lockfileNames = new Set([
   "Pipfile.lock",
   "pdm.lock",
   "pylock.toml",
-  "gradle.lockfile",
   "Gemfile.lock",
   "composer.lock",
   "packages.lock.json",
@@ -91,6 +92,18 @@ function tomlPackages(
     if (!pin) throw new Error("Expected an exact registry package release.");
     if (index === undefined) pins.push(pin);
     else skip?.(pin, URL.parse(index)?.host || "unknown");
+  }
+  return pins;
+}
+
+function gradlePackages(text: string) {
+  const pins: PackagePin[] = [];
+  for (const line of text.split(/\r?\n/u)) {
+    // The last line lists configurations without dependencies.
+    if (!line || line.startsWith("#") || line.startsWith("empty=")) continue;
+    const match = /^([^:]+):([^:]+):([^=]+)=/u.exec(line);
+    if (!match) throw new Error("Expected a locked Gradle module.");
+    pins.push(...mavenRelease(match[1], match[2], match[3]));
   }
   return pins;
 }
