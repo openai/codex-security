@@ -113,7 +113,7 @@ if (process.platform !== "win32")
     // a Git checkout. The Deep Scan engine starts in the loaded plugin.
     const cwd = process.cwd();
     t.after(() => process.chdir(cwd));
-    const { repository: repo, git } = checkout(t);
+    const { repository: repo, git } = checkout(t, "source.txt");
     const outer = dirname(repo);
     const prefix = join(outer, "brew");
     execFileSync(git, ["init", "-q", prefix]);
@@ -124,12 +124,27 @@ if (process.platform !== "win32")
     copyFileSync("/usr/bin/git", cellarGit);
     mkdirSync(join(prefix, "bin"));
     symlinkSync("../Cellar/git/1/bin/git", join(prefix, "bin/git"));
+    // Exercise the bundled target check with the real child executable and cwd.
+    const node = join(prefix, "Cellar/node/1/bin/node");
+    mkdirSync(dirname(node), { recursive: true });
+    copyFileSync(process.execPath, node);
+    for (const file of ["mcp/server.mjs", "mcp/server.mjs.br"])
+      copyFileSync(join(installedPlugin, file), join(plugin, file));
+    const check = () =>
+      execFileSync(node, ["mcp/server.mjs", "--check-deep-scan-target"], {
+        cwd: plugin,
+        input: JSON.stringify({
+          targetPath: repo,
+          includePaths: ["."],
+          filePaths: [],
+        }),
+        encoding: "utf8",
+        stdio: "pipe",
+      });
     const app = await importModule({
       define: {
         __dirname: JSON.stringify(join(plugin, "mcp")),
-        "process.execPath": JSON.stringify(
-          join(prefix, "Cellar/node/1/bin/node"),
-        ),
+        "process.execPath": JSON.stringify(node),
       },
       stdin: {
         contents: `
@@ -144,6 +159,7 @@ if (process.platform !== "win32")
     const refused = /outside the protected repository/;
 
     process.chdir(plugin);
+    assert.equal(check(), "ok");
     assert.equal(app.setupTools(repo).git, cellarGit);
     rmSync(brewGit);
     assert.equal(app.setupTools(repo).git, "");
@@ -179,6 +195,7 @@ if (process.platform !== "win32")
     const script = join(bin, "git");
     writeFileSync(script, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     process.env.CODEX_SECURITY_GIT = script;
+    assert.throws(check, refused);
     assert.throws(() => app.setupTools(repo), refused);
     process.env.CODEX_SECURITY_GIT = brewGit;
     process.chdir(prefix);
