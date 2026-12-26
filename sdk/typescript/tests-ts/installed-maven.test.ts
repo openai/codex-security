@@ -90,6 +90,17 @@ test("inventories web and EJB modules at the root of an EAR", async () => {
   const modules = zipSync({ "web.war": war, "ejb.jar": jar });
   expect(await readArchive("app.jar", modules)).toEqual([]);
   expect(await readArchive("app.war", modules)).toEqual([]);
+  expect(
+    await readArchive(
+      "app.ear",
+      zipSync({
+        "custom/web.war": war,
+        "custom/ejb.jar": jar,
+        "lib/web.war": war,
+        "nested.jar": modules,
+      }),
+    ),
+  ).toEqual([]);
 });
 
 test("skips corrupt metadata without losing other shaded artifacts", async () => {
