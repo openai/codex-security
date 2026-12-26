@@ -188,6 +188,33 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   expect(existsSync(marker)).toBe(false);
 });
 
+test("updates from a shared pnpm store follow the launched installation", async () => {
+  await using dir = await scopedTemporaryDirectory("project-update-");
+  writeFileSync(
+    join(dir.path, "package.json"),
+    JSON.stringify({ devDependencies: { [name]: "0.9.0" } }),
+  );
+  const modules = join("node_modules", name);
+  const store = join("/pnpm/store/v11/links", name, "0.9.0", "a1".repeat(32));
+  const entrypoint = join(store, modules, "dist/version.js");
+  const launched = process.argv[1]!;
+  try {
+    for (const [root, command] of [
+      ["/pnpm/global/v11/1f-2e", "pnpm add -g"],
+      [dir.path, "pnpm add --save-dev"],
+      // Project launchers from pnpm 11 can name the store too.
+      [store, "pnpm add"],
+    ] as const) {
+      process.argv[1] = join(root, modules, "bin/codex-security.mjs");
+      expect(updateCommand({}, entrypoint), root).toBe(command + " " + latest);
+    }
+    process.argv[1] = "/usr/local/bin/launcher.mjs";
+    expect(updateCommand({}, entrypoint)).toBe("pnpm add " + latest);
+  } finally {
+    process.argv[1] = launched;
+  }
+});
+
 test("project updates accept a leading UTF-8 BOM and still require valid JSON", async () => {
   await using dir = await scopedTemporaryDirectory("project-update-");
   const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
