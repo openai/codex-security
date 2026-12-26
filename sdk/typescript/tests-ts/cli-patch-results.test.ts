@@ -1062,6 +1062,36 @@ describe("patch outcomes", () => {
     expect(await readFile(f.path("asset.bin"))).toEqual(data);
   });
 
+  test("local commits skip hooks while an explicit push keeps its authenticated hook", async () => {
+    await using f = await repositoryFixture();
+    const remote = join(dirname(f.directory), "remote.git");
+    f.git("init", "--quiet", "--bare", remote);
+    f.git("config", "core.hooksPath", ".git/hooks");
+    await mkdir(f.path(".git/hooks"), { recursive: true });
+    await writeFile(f.path(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
+    });
+    await writeFile(
+      f.path(".git/hooks/pre-push"),
+      '#!/bin/sh\ntest "$GH_TOKEN" = fixture && printf ok > .git/push-hook\n',
+      { mode: 0o755 },
+    );
+    await runRepositoryCommand(
+      "git",
+      ["commit", "--allow-empty", "-m", "fixture"],
+      f.directory,
+    );
+    await runRepositoryCommand(
+      "git",
+      ["push", remote, "HEAD:refs/heads/patch"],
+      f.directory,
+      {
+        environment: { GH_TOKEN: "fixture" },
+      },
+    );
+    expect(await readFile(f.path(".git/push-hook"), "utf8")).toBe("ok");
+  });
+
   test("standard snapshots recheck filter configuration after patching", async () => {
     await using f = await repositoryFixture();
     const index = await readFile(f.path(".git/index"));

@@ -1,24 +1,24 @@
 import { isUtf8 } from "node:buffer";
 
-// Query the effective configuration in the same context as the comparison.
+const worktreeCommands = new Set([
+  "add",
+  "apply",
+  "commit",
+  "diff",
+  "read-tree",
+  "status",
+  "switch",
+  "update-index",
+  "write-tree",
+]);
+
+// Query the effective configuration in the same context as the operation.
 export function worktreeConfig(args: readonly string[]) {
   let i = 0;
   while (args[i]?.startsWith("-"))
     i += ["-c", "-C", "--git-dir", "--work-tree"].includes(args[i]!) ? 2 : 1;
-  if (
-    ![
-      "add",
-      "apply",
-      "commit",
-      "diff",
-      "read-tree",
-      "status",
-      "switch",
-      "update-index",
-      "write-tree",
-    ].includes(args[i] ?? "")
-  )
-    return;
+  const command = args[i];
+  if (!command || !worktreeCommands.has(command)) return;
   const prefix = args.slice(0, i);
   return {
     // Match only the prefix so Git cannot skip undecodable driver names.
@@ -27,7 +27,7 @@ export function worktreeConfig(args: readonly string[]) {
       ...prefix,
       "-c",
       "core.hooksPath=/dev/null",
-      ...filterOptions(config, args[i] === "apply" ? "apply" : "compare"),
+      ...filterOptions(config, command === "apply" ? "apply" : "compare"),
       ...args.slice(i),
     ],
   };
