@@ -589,6 +589,26 @@ describe("publish scan to Cloud", () => {
     },
   );
 
+  test("reports a failed Cloud batch even when only successes are selected", async () => {
+    const deps = dependencies();
+    deps.publishScanToCloud = mock(async () => receipt).mockRejectedValueOnce(
+      new Error("denied"),
+    );
+    const dirs = ["--scan-dir", "one", "--scan-dir", "two"];
+    const { stdout } = await expectCliExit(
+      2,
+      cloud(...dirs, "--json", "--full-output", "--filter-output=results"),
+      deps,
+    );
+    const envelope = JSON.parse(stdout);
+    expect(envelope).toMatchObject({
+      ok: false,
+      error: { code: "PUBLICATION_FAILED" },
+    });
+    const scanDir = resolve(deps.currentDirectory(), "two");
+    expect(envelope.data).toEqual({ results: [{ scanDir, ...receipt }] });
+  });
+
   test.each(["lost receipt", "reordered manifest"])(
     "does not resend a copied report in the same batch (%s)",
     async (outcome) => {
