@@ -251,8 +251,15 @@ export async function importScan(
       targetId,
     );
     const sourceRef = `artifacts/import/source.${options.format}`;
-    await mkdir(join(scanDir, "artifacts", "import"), { recursive: true });
-    await writeFile(join(scanDir, sourceRef), source, { flag: "wx", signal });
+    await mkdir(join(scanDir, "artifacts", "import"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(join(scanDir, sourceRef), source, {
+      flag: "wx",
+      mode: 0o600,
+      signal,
+    });
     const documents = {
       "scan-manifest.json": {
         scan: {

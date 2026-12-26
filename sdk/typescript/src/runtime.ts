@@ -1657,7 +1657,7 @@ export async function writeScanDraft(
   for (const name of ["scan-manifest.json", "findings.json"] as const) {
     signal?.throwIfAborted();
     const temporary = join(scanDir, `.${randomUUID()}.tmp`);
-    const file = await open(temporary, "wx");
+    const file = await open(temporary, "wx", 0o600);
     try {
       try {
         await file.writeFile(`${JSON.stringify(documents[name], null, 2)}\n`, {
