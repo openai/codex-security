@@ -1,4 +1,4 @@
-import { comparePythonVersions } from "./python-version.js";
+import { compareDotted, compareNumericParts } from "./numeric-version.js";
 
 // Up to four numbers and an optional stability, such as v1.2 or 1.2.0-RC1.
 const release =
@@ -28,13 +28,10 @@ export function compareComposerVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  const order = comparePythonVersions(a.numeric, b.numeric) || a.rank - b.rank;
-  if (order) return order;
-  for (let i = 0; i < Math.max(a.serial.length, b.serial.length); i++) {
-    // beta precedes beta1.
-    const x = a.serial[i] ?? -1n;
-    const y = b.serial[i] ?? -1n;
-    if (x !== y) return x < y ? -1 : 1;
-  }
-  return 0;
+  return (
+    compareDotted(a.numeric, b.numeric) ||
+    a.rank - b.rank ||
+    // beta precedes beta0.
+    compareNumericParts(a.serial, b.serial, -1)
+  );
 }

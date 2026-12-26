@@ -647,6 +647,8 @@ test.each([
   ["Packagist", "dev-main", "1.0", undefined],
   ["Packagist", "1.0", "1.0-beta" + "1".repeat(26) + "x", undefined],
   ["Packagist", "1.0-beta12.3", "1.0-beta12.10", true],
+  ["Packagist", "1.0-beta", "1.0-beta0", true],
+  ["Packagist", "1.9007199254740992", "1.9007199254740993", true],
 ] as const)(
   "%s release %s with a fix in %s: affected is %p",
   (ecosystem, version, fixed, affected) => {
