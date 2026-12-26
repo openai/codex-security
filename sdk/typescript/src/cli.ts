@@ -3110,14 +3110,12 @@ async function runCodexSkillProcess(
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
         // Investigations already loaded provider settings from the private
-        // home. Only the adapter's loopback URL belongs on the command line.
+        // home. Pass only the loopback URL and header mapping for the adapter.
         const routed =
           output.investigationServers !== undefined
             ? adapter.config
             : mergeCodexOverrides(resolved.overrides, adapter.config);
-        const overrides = await preflightConfigOverrides({
-          features: adapter.config.features,
-        });
+        const overrides = await preflightConfigOverrides(adapter.overrides);
         args = [
           ...args,
           ...overrides

@@ -622,6 +622,7 @@ test.each([false, true])(
       name: "xAI",
       base_url: "https://API.X.AI:443/v1/",
       env_key: "SYNTHETIC_PROVIDER_KEY",
+      env_http_headers: { "X-Synthetic": "SYNTHETIC_PROVIDER_HEADER" },
       wire_api: "responses",
     };
     const child = await patchSettings(
@@ -633,12 +634,21 @@ test.each([false, true])(
     );
     expect(child).toMatchObject({
       modelProvider: "xai",
+      privateAdapterToken: true,
       providerKey: "SYNTHETIC_PROVIDER_VALUE",
       config: {
+        shell_environment_policy: {
+          set: { CODEX_SECURITY_XAI_ADAPTER_TOKEN: "" },
+        },
         model_providers: {
           xai: {
             ...xai,
-            base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//),
+            base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/v1$/),
+            env_http_headers: {
+              ...xai.env_http_headers,
+              "x-codex-security-adapter-token":
+                "CODEX_SECURITY_XAI_ADAPTER_TOKEN",
+            },
           },
         },
       },

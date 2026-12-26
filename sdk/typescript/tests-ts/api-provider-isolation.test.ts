@@ -1127,6 +1127,7 @@ async function xaiDiscoveryProbe(
       HTTP_PROXY: "http://127.0.0.1:1",
       http_proxy: "http://127.0.0.1:1",
       XAI_API_KEY: "coordinator-key",
+      CODEX_SECURITY_XAI_ADAPTER_TOKEN: "another-scan-token",
     });
     const worker = new CodexSdkWorkerExecutor({
       model: "grok-test",
@@ -1148,6 +1149,7 @@ async function xaiDiscoveryProbe(
     expect(url.href).toBe("https://api.x.ai/v1/responses?version=preview");
     const headers = new Headers(options.headers);
     expect(headers.get("authorization")).toBe("Bearer synthetic-xai-key");
+    expect(headers.has("x-codex-security-adapter-token")).toBe(false);
     expect(headers.get("x-synthetic")).toBe(workerHeader);
     const { tools } = JSON.parse(options.body);
     const hasTool = (name: string) =>
@@ -1357,15 +1359,21 @@ test.each([
               }
             }
             if (probe) {
+              const token = options.env!["CODEX_SECURITY_XAI_ADAPTER_TOKEN"];
+              expect(token).toBeTruthy();
               const flags = [
                 worker.config,
                 options.config,
                 options.configOverrides,
               ];
+              expect(JSON.stringify([flags, profile])).not.toContain(token!);
               expect(JSON.stringify(flags)).not.toContain(workerHeader);
               expect(JSON.stringify(flags)).not.toContain(overridden);
               expect(JSON.stringify(flags)).not.toContain("synthetic-mode");
               expect(profile).toMatchObject({
+                shell_environment_policy: {
+                  set: { CODEX_SECURITY_XAI_ADAPTER_TOKEN: "" },
+                },
                 model_providers: {
                   xai: { http_headers: { "X-Synthetic": workerHeader } },
                   gateway: { auth: { env: { HELPER_MODE: "synthetic-mode" } } },

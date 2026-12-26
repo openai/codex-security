@@ -19,20 +19,29 @@ if docker info --format '{{json .SecurityOptions}}' | grep -Fq '"name=apparmor"'
 fi
 
 # Compile on the native Linux runner. Keep the toolchain outside the image.
-probe=$(mktemp)
-trap 'rm -f -- "$probe"' EXIT
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+probe="$tmp/probe"
+native="$tmp/native"
+bundled="$repository_root/docker/codex-security-seccomp.json"
+jq -f "$repository_root/docker/native-seccomp.jq" "$bundled" > "$native"
+jq -e '(.archMap == null and .architectures == null) and
+  all(.syscalls[]; (.names | index("socketcall")) == null)' "$native" > /dev/null
 cc -static -Wall -Werror "$repository_root/docker/verify-container-sandbox.c" -o "$probe"
 chmod 0555 "$probe"
 
-docker run --rm -i \
-  --mount "type=bind,src=$probe,dst=/tmp/verify-container-sandbox,readonly" \
-  --cap-drop ALL \
-  --security-opt no-new-privileges \
-  --security-opt "seccomp=$repository_root/docker/codex-security-seccomp.json" \
-  "${apparmor_options[@]}" \
-  --entrypoint /bin/sh "$image" -es <<'SH'
-unshare --user --map-root-user --net /tmp/verify-container-sandbox
+for profile in "$bundled" "$native"; do
+  docker run --rm -i \
+    --mount "type=bind,src=$probe,dst=/tmp/verify-container-sandbox,readonly" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --security-opt "seccomp=$profile" \
+    "${apparmor_options[@]}" \
+    --entrypoint /bin/sh "$image" -es -- "${profile##*/}" <<'SH'
+ulimit -c 0
+unshare --user --map-root-user --net /tmp/verify-container-sandbox "$1"
 cd "$(dirname "$(readlink -f /usr/local/bin/codex-security)")"
 codex=$(node -p "require.resolve(process.argv[1])" @openai/codex/bin/codex.js)
 exec node "$codex" sandbox /usr/bin/true
 SH
+done
