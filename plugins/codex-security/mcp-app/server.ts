@@ -198,7 +198,7 @@ const confirmedConcurrentScanIdsSchema = z
     "Pass the scan IDs in a confirmationRequired result only after the user explicitly chooses Continue.",
   );
 const startScanSchema = {
-  ...(prepareDependencyReview && {
+  ...(prepareDependencyReview !== undefined && {
     includeDependencies: z
       .boolean()
       .optional()
