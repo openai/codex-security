@@ -3,7 +3,7 @@ import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
-import { pythonVersionMatches } from "./validation/python-version.js";
+import { isPythonVersion } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
 
 const packageNames = {
@@ -23,9 +23,7 @@ export function packageRelease(
     return [];
   if (typeof version !== "string") return [];
   const valid =
-    ecosystem === "PyPI"
-      ? pythonVersionMatches(version, version)
-      : semverValid(version);
+    ecosystem === "PyPI" ? isPythonVersion(version) : semverValid(version);
   if (!valid) return [];
   return [{ ecosystem, name, version: version.trim() }];
 }

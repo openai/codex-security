@@ -93,7 +93,7 @@ export function validateSarifRun(
   run: Record<string, unknown>,
   producer: string,
 ): void {
-  if (hasSarifExternalPropertyReferences(run["externalPropertyFileReferences"]))
+  if (requiresExternalSarifData(run["externalPropertyFileReferences"]))
     throw new Error(`Use a self-contained ${producer} SARIF report.`);
   function validate(
     values: unknown[],
@@ -191,6 +191,13 @@ export function text(value: unknown): string | null {
 }
 
 export const isGuid = z.guid().validate;
+
+/** Check the source day before Date.parse can roll it over or apply an offset. */
+export function calendarTimestampSeconds(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  const day = value.trimStart().slice(0, 10);
+  return z.regexes.date.test(day) ? Date.parse(value) / 1000 : NaN;
+}
 
 const awsTimestamp = z.iso.datetime({ offset: true });
 
@@ -450,14 +457,16 @@ export async function readScannerJson(
   }
 }
 
-/** Empty reference containers and property-bag metadata do not externalize data. */
-export function hasSarifExternalPropertyReferences(value: unknown): boolean {
+// Taxonomies such as CWE describe categories. Importing inline rules and
+// results does not require loading those files.
+function requiresExternalSarifData(value: unknown): boolean {
   if (value == null) return false;
   return Object.entries(
     record(value, "SARIF external property references"),
   ).some(
     ([key, references]) =>
       key !== "properties" &&
+      key !== "taxonomies" &&
       (!Array.isArray(references) || references.length > 0),
   );
 }

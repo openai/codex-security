@@ -3,7 +3,7 @@ import {
   githubPackages,
   type FrozenDependencyAdvisory,
 } from "../../advisory.js";
-import { pythonName, type DependencyPackage } from "../../package.js";
+import { advisoryKey, type DependencyPackage } from "../../package.js";
 import { z } from "zod";
 
 export const scopeSchema = z.strictObject({
@@ -31,14 +31,8 @@ function issuePackages(
     ...advisories.flatMap(githubPackages),
   ]) {
     if (!entry) continue;
-    const name =
-      entry.ecosystem === "PyPI" ? pythonName(entry.name) : entry.name;
-    const key = JSON.stringify([entry.ecosystem, name]);
-    if (leads.has(key)) continue;
-    leads.set(key, {
-      kind: "package",
-      pkg: entry,
-    });
+    const key = advisoryKey(entry);
+    if (!leads.has(key)) leads.set(key, { kind: "package", pkg: entry });
   }
   // The basename is a search hint. Only the repository identifies a Git lead.
   for (const entry of affected) {
