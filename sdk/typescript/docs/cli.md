@@ -1556,11 +1556,17 @@ ignores directory symlinks.
 | PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`                                                  |
 | Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
-| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
+| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | Direct dependencies in the project’s `pom.xml` files                        |
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
 (`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
 reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
+
+For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
+and parent POMs that are in the checkout. It never downloads a remote parent
+or an imported BOM. If a version comes from one, or from a version range, the
+CLI warns that it did not check that dependency. Dependencies declared in
+profiles, dependencies of plugins and transitive dependencies are not read.
 
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The

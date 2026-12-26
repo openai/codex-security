@@ -45,7 +45,9 @@ export function lockfileParser(
 }
 
 export function isLockfile(path: string): boolean {
-  return lockfileParser(path) !== undefined;
+  return (
+    lockfileParser(path) !== undefined || posix.basename(path) === "pom.xml"
+  );
 }
 
 // A workspace member, fork or private registry can reuse a public package name.
