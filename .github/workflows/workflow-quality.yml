@@ -35,13 +35,14 @@ jobs:
       - name: Check workflow syntax and shell scripts
         shell: bash
         env:
-          # Enforce correctness diagnostics without changing existing shell style.
+          # Keep actionlint's inline shell checks at warning level.
           SHELLCHECK_OPTS: --severity=warning
         run: |
           actionlint -color
           actionlint -color github-action/examples/*.yml
+          # ShellCheck reports masked return values (SC2312) at info level.
           git ls-files -z -- '.devcontainer/*.sh' '.github/*.sh' 'docker/*.sh' 'github-action/*.sh' |
-            xargs -0 shellcheck
+            xargs -0 shellcheck --severity=info --enable=check-extra-masked-returns
       - uses: ./.github/actions/setup-tools
       - name: Test release progress reporting
         run: node --test .github/scripts/test_release_progress.mjs

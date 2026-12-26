@@ -184,8 +184,10 @@ return to the repository root and run `pnpm run lint`. For the GitHub Action, us
 
 Changes to workflows, composite actions, and operational shell scripts run
 `workflow-quality` through `node-ci`. actionlint validates workflow syntax.
-ShellCheck checks workflow `run` steps and tracked operational scripts for
-warnings and errors. zizmor checks workflows and composite actions offline at
+ShellCheck flags warnings and errors in workflow `run` steps. For tracked
+operational scripts, CI also blocks informational diagnostics, including
+command substitutions that hide a failed command's exit status (SC2312).
+zizmor checks workflows and composite actions offline at
 medium severity and above. To run these checks locally, use the versions in
 `.github/workflows/workflow-quality.yml`.
 
@@ -193,7 +195,7 @@ medium severity and above. To run these checks locally, use the versions in
 SHELLCHECK_OPTS=--severity=warning actionlint
 SHELLCHECK_OPTS=--severity=warning actionlint github-action/examples/*.yml
 git ls-files -z -- '.devcontainer/*.sh' '.github/*.sh' 'docker/*.sh' 'github-action/*.sh' |
-  xargs -0 shellcheck --severity=warning
+  xargs -0 shellcheck --severity=info --enable=check-extra-masked-returns
 zizmor --offline --strict-collection --min-severity medium --config .github/zizmor.yml .github
 ```
 
