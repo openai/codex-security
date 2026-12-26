@@ -1,7 +1,9 @@
 import {
   chmodSync,
+  closeSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readlinkSync,
   statSync,
 } from "node:fs";
@@ -81,6 +83,21 @@ function createStateDirectory(path: string): void {
   }
 }
 
+function createDatabaseIfMissing(path: string): void {
+  if (statSync(path, { throwIfNoEntry: false })) return;
+  // Closing another descriptor for an existing database can release SQLite's
+  // POSIX locks. Only open a file we create exclusively.
+  try {
+    closeSync(openSync(path, "wx", 0o600));
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code !== "EEXIST" ||
+      !lstatSync(path, { throwIfNoEntry: false })?.isFile()
+    )
+      throw error;
+  }
+}
+
 export function waitForBusyDatabase(error: unknown, attempt: number) {
   if (attempt === 4 || !sqliteBusy(error, true)) throw error;
   return setTimeout(50 * 2 ** attempt);
@@ -101,6 +118,8 @@ export async function openWorkbenchDatabase(
     const filename = empty ? ":memory:" : sqliteFilename(databasePath);
     if (!empty) createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
+      if (!empty && process.platform !== "win32")
+        createDatabaseIfMissing(databasePath);
       const database = new DatabaseSync(filename);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
@@ -115,7 +134,10 @@ export async function openWorkbenchDatabase(
       }
     }
   } catch (error) {
-    if (error instanceof Error && "errcode" in error)
+    if (
+      error instanceof Error &&
+      ("errcode" in error || ("path" in error && error.path === databasePath))
+    )
       error.message += `\nWorkbench database: ${databasePath}. Ensure the state directory and SQLite journal files are writable, or set CODEX_SECURITY_STATE_DIR to a writable directory outside the scanned repository.`;
     throw error;
   }

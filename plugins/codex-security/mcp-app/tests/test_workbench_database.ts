@@ -295,6 +295,47 @@ test("opens a private WAL database at the configured state path", async () => {
     assert.equal((await stat(override)).mode & 0o777, 0o755);
 });
 
+test(
+  "a new workbench database is private when SQLite first opens it",
+  { skip: process.platform === "win32" },
+  async () => {
+    const state = await temporary.create("workbench-creation-");
+    await chmod(state, 0o755);
+    const mode = execFileSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--input-type=module",
+        "-e",
+        `
+          import { statSync } from "node:fs";
+          import { bundledMcpDefine, importSource } from "./import-module.ts";
+          const { databaseInfo } = await importSource("src/workbench/database.ts", {
+            define: bundledMcpDefine("server"),
+          });
+          process.umask(0o022);
+          const sqlite = process.getBuiltinModule("node:sqlite");
+          sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
+            constructor(path, ...options) {
+              super(path, ...options);
+              console.log((statSync(path).mode & 0o777).toString(8));
+            }
+          };
+          await databaseInfo(process.argv[1]);
+        `,
+        state,
+      ],
+      { cwd: import.meta.dirname, encoding: "utf8" },
+    );
+    assert.equal(
+      (await stat(join(state, "workbench.sqlite3"))).mode & 0o777,
+      0o600,
+    );
+    assert.equal((await stat(state)).mode & 0o777, 0o755);
+    assert.equal(mode.trim(), "600");
+  },
+);
+
 test("log completion migration leaves legacy terminal boundaries unknown", (t) => {
   const database = memory(t, 49);
   insertScan(database);
