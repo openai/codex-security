@@ -647,6 +647,13 @@ function semverBoundary(boundary: string) {
   return `${major}.${minor}.${patch}`.replace(/\b0+(?=\d)/gu, "");
 }
 
+function releaseComparator(ecosystem: string, semver: boolean) {
+  if (semver) return (a: string, b: string) => compareVersions("semver", a, b);
+  if (ecosystem === "Maven") return compareMavenVersions;
+  if (ecosystem === "PyPI") return comparePythonVersions;
+  return releaseOrder.get(ecosystem);
+}
+
 // OSV events may arrive in any order. The latest transition reached by this
 // release decides its status. Limits apply to the entire timeline.
 function inRange(
@@ -656,13 +663,8 @@ function inRange(
 ): boolean | undefined {
   if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") return;
   const semver = range.type === "SEMVER" || semverEcosystems.has(ecosystem);
-  function compare(left: string, right: string) {
-    if (semver) return compareVersions("semver", left, right);
-    if (ecosystem === "Maven") return compareMavenVersions(left, right);
-    if (ecosystem === "PyPI") return comparePythonVersions(left, right);
-    return releaseOrder.get(ecosystem)?.(left, right);
-  }
-  if (compare(version, version) === undefined) return;
+  const compare = releaseComparator(ecosystem, semver);
+  if (!compare || compare(version, version) === undefined) return;
   // A public PyPI last_affected endpoint follows every local build of
   // that release, both when testing a query and when ordering transitions.
   const pyRange = ecosystem === "PyPI" && range.type === "ECOSYSTEM";
@@ -828,6 +830,60 @@ export function affectedByOsvEntry(
   return matches.length ? anyAffected(matches) : undefined;
 }
 
+// GitHub bounds describe one interval. A reversed pair cannot reopen it.
+function githubRange(
+  ecosystem: string,
+  version: string,
+  range: string,
+  patched?: string | null,
+) {
+  const semver = semverEcosystems.has(ecosystem);
+  const compare = releaseComparator(ecosystem, semver);
+  if (!compare || compare(version, version) === undefined) return;
+  const boundary = (v: string) => (semver ? semverBoundary(v) : v);
+  const bounds = new Map<string, string>();
+  for (const term of range.split(",")) {
+    const [, op, value] =
+      /^(>=?|<=?|=)\s*([^\s<>=|*]+)$/u.exec(term.trim()) ?? [];
+    if (!op || !value || bounds.has(op)) return;
+    bounds.set(op, value);
+  }
+  const exact = bounds.get("=");
+  const lower = bounds.get(">") ?? bounds.get(">=");
+  const upper = bounds.get("<") ?? bounds.get("<=");
+  if (bounds.size > 1 && (bounds.size !== 2 || !lower || !upper)) return;
+  // GitHub uses >= 0 for all versions, including Go pseudo-versions.
+  const first = exact ?? lower;
+  const start = first && bounds.get(">=") !== "0" ? boundary(first) : undefined;
+  const end = exact ? start : upper && boundary(upper);
+  if (start && end) {
+    const order = compare(start, end);
+    if (
+      order === undefined ||
+      order > 0 ||
+      (order === 0 && (bounds.has(">") || bounds.has("<")))
+    )
+      return;
+  }
+  if (start) {
+    const order = compare(version, start);
+    if (order === undefined) return;
+    if (order < 0 || (order === 0 && bounds.has(">"))) return false;
+  }
+  const order = end ? compare(version, end) : -1;
+  if (order === undefined) return;
+  const affected = order < 0 || (order === 0 && !bounds.has("<"));
+  if (patched) {
+    // Do not clear a release in the gap between a reported upper bound
+    // and the first fix, or assert that a reported fix is vulnerable.
+    const release = /^(?:>=\s*)?([^\s,<>=|*]+)$/u.exec(patched.trim())?.[1];
+    if (!release) return;
+    const fix = compare(version, boundary(release));
+    if (fix === undefined || (affected ? fix >= 0 : fix < 0)) return;
+  }
+  return affected;
+}
+
 export function affectedByFrozenVersion(
   pkg: DependencyPackage,
   version: string,
@@ -853,7 +909,15 @@ export function affectedByFrozenVersion(
       matches.push(
         versionInRange("semver", version, range.replaceAll(",", " ")),
       );
-    else matches.push(undefined);
+    else
+      matches.push(
+        githubRange(
+          pkg.ecosystem,
+          version,
+          range,
+          entry.first_patched_version ?? entry.patched_versions,
+        ),
+      );
   }
   return matches.length ? anyAffected(matches) : undefined;
 }
