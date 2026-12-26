@@ -162,10 +162,13 @@ export interface CheckScanPublicationResult {
   };
 }
 
-export interface CheckScanPublicationDependencies {
+interface LinearPreparationDependencies {
   environment?: NodeJS.ProcessEnv;
   prepare?: typeof prepareScanPublication;
   inspectPublicationStore?: typeof inspectPublicationStore;
+}
+
+export interface CheckScanPublicationDependencies extends LinearPreparationDependencies {
   linearClient?: LinearClientFactory<
     "viewer" | "team" | "project" | "user" | "users"
   >;
@@ -178,14 +181,11 @@ export interface PublicationCodexResult {
   terminatedBySignal?: true;
 }
 
-export interface PublishScanDependencies {
+export interface PublishScanDependencies extends LinearPreparationDependencies {
   surface?: CodexSecuritySurface;
-  environment?: NodeJS.ProcessEnv;
   linearClient?: LinearClientFactory<"users" | "createIssue" | "issue">;
-  prepare?: typeof prepareScanPublication;
   resolveCodex?: (environment: NodeJS.ProcessEnv) => CodexCommand;
   runCodex?: typeof runPublicationCodex;
-  inspectPublicationStore?: typeof inspectPublicationStore;
   preparePublicationStore?: typeof preparePublicationStore;
   recordPublishedIssues?: typeof recordPublishedIssues;
   writeEvents?: typeof writePublicationEvents;
@@ -238,17 +238,14 @@ async function publishScanAttempt(
   dependencies: PublishScanDependencies,
   telemetry: PublicationTelemetryRecorder,
 ): Promise<PublishScanResult> {
-  options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  const linearApiKey = publicationApiKey(options, environment);
-
-  const preparedScan = await (dependencies.prepare ?? prepareScanPublication)(
-    scanDirectory,
-    { ...options, environment },
-  );
+  const { environment, linearApiKey, preparedScan, pending, inspectHistory } =
+    await prepareLinearPublication(
+      scanDirectory,
+      options,
+      dependencies,
+      telemetry,
+    );
   let prepared = preparedScan;
-  telemetry.counts.selected = preparedScan.issues.length;
-  options.signal?.throwIfAborted();
   const result: PublishScanResult = {
     scanId: prepared.scanId,
     uploadId: prepared.scanId,
@@ -269,12 +266,8 @@ async function publishScanAttempt(
       ];
     }
   }
-  const pending = await linearAcknowledgments(preparedScan, environment);
   if (options.skipExisting) {
-    const recordedIssues = await (
-      dependencies.inspectPublicationStore ?? inspectPublicationStore
-    )(preparedScan, environment, options.signal, handoffKeys);
-    result.skipped = skippableLinearIssues(recordedIssues, pending);
+    result.skipped = await inspectHistory(handoffKeys);
     result.counts.skipped = result.skipped.length;
     telemetry.counts.reused = result.skipped.length;
     const recorded = new Set(result.skipped.map((issue) => issue.findingId));
@@ -286,13 +279,10 @@ async function publishScanAttempt(
     };
     options.signal?.throwIfAborted();
   }
-  const saveReceipt = async (
-    receipt: PublishScanResult,
-    environment: NodeJS.ProcessEnv,
-  ) => {
-    receipt.telemetry = telemetry.snapshot();
+  const saveReceipt = async () => {
+    result.telemetry = telemetry.snapshot();
     await (dependencies.writeReceipt ?? writePublicationReceipt)(
-      receipt,
+      result,
       environment,
     );
   };
@@ -353,12 +343,7 @@ async function publishScanAttempt(
     total: prepared.issues.length,
   });
   let invocation: PublicationCodexResult | undefined;
-  telemetry.attempted = true;
-  telemetry.counts.submitted = prepared.issues.length;
-  telemetry.counts.created = null;
-  telemetry.counts.acknowledged = null;
-  telemetry.counts.failed = null;
-  telemetry.outcome = "indeterminate";
+  telemetry.beginSubmission(prepared.issues.length);
   // Keep the inode allocated through reconciliation. On Windows an open
   // reader can block the child from renaming the handoff.
   const original =
@@ -543,7 +528,7 @@ async function publishScanAttempt(
     await preserveConnectorEvents();
     if (eventLogNotice !== undefined) result.warnings.push(eventLogNotice);
     try {
-      await saveReceipt(result, environment);
+      await saveReceipt();
     } catch (error) {
       result.warnings.push(
         `Could not save the initial indeterminate publication receipt: ${errorMessage(error)}.`,
@@ -610,7 +595,7 @@ async function publishScanAttempt(
       throw new CodexSecurityError(`${reason}. ${recoveryDetails}`, { cause });
     }
     try {
-      await saveReceipt(result, environment);
+      await saveReceipt();
     } catch (error) {
       const detail = errorMessage(error);
       throw new CodexSecurityError(
@@ -624,7 +609,7 @@ async function publishScanAttempt(
     () => undefined,
   );
   try {
-    await saveReceipt(result, environment);
+    await saveReceipt();
   } catch (error) {
     if (result.created.length === 0) throw error;
     result.warnings = [
@@ -653,19 +638,12 @@ export async function checkScanPublicationInternal(
   options: CheckScanPublicationOptions,
   dependencies: CheckScanPublicationDependencies = {},
 ): Promise<CheckScanPublicationResult> {
-  options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  const linearApiKey = publicationApiKey(options, environment);
-  const prepared = await (dependencies.prepare ?? prepareScanPublication)(
-    scanDirectory,
-    { ...options, environment },
-  );
-  options.signal?.throwIfAborted();
-  const pending = await linearAcknowledgments(prepared, environment);
-  const recordedIssues = await (
-    dependencies.inspectPublicationStore ?? inspectPublicationStore
-  )(prepared, environment, options.signal);
-  const recorded = skippableLinearIssues(recordedIssues, pending);
+  const {
+    preparedScan: prepared,
+    linearApiKey,
+    inspectHistory,
+  } = await prepareLinearPublication(scanDirectory, options, dependencies);
+  const recorded = await inspectHistory();
   options.signal?.throwIfAborted();
   const result: CheckScanPublicationResult = {
     scanId: prepared.scanId,
@@ -777,10 +755,14 @@ async function assigneeCanAccessTeam(
   return members.nodes.some(({ id }) => id === assignee.id);
 }
 
-function publicationApiKey(
+async function prepareLinearPublication(
+  scanDirectory: string,
   options: CheckScanPublicationOptions,
-  environment: NodeJS.ProcessEnv,
-): string | undefined {
+  dependencies: LinearPreparationDependencies,
+  telemetry?: PublicationTelemetryRecorder,
+) {
+  options.signal?.throwIfAborted();
+  const environment = dependencies.environment ?? process.env;
   if (options.destination !== "linear") {
     throw new ConfigurationError("The publication destination must be linear.");
   }
@@ -798,7 +780,23 @@ function publicationApiKey(
       "A Linear API key is required to select a publication assignee.",
     );
   }
-  return linearApiKey;
+  const preparedScan = await (dependencies.prepare ?? prepareScanPublication)(
+    scanDirectory,
+    { ...options, environment },
+  );
+  if (telemetry) telemetry.counts.selected = preparedScan.issues.length;
+  options.signal?.throwIfAborted();
+  const pending = await linearAcknowledgments(preparedScan, environment);
+  return { preparedScan, environment, linearApiKey, pending, inspectHistory };
+
+  // Ordinary previews do not require a scan-history database.
+  async function inspectHistory(handoffKeys?: Set<string>) {
+    const recorded = await (
+      dependencies.inspectPublicationStore ?? inspectPublicationStore
+    )(preparedScan, environment, options.signal, handoffKeys);
+    // A newer acknowledgment takes precedence over an older recorded issue.
+    return recorded.filter(({ findingId }) => !pending.get(findingId)?.id);
+  }
 }
 
 async function resolvePublicationAssignee(
@@ -824,14 +822,6 @@ type LinearAcknowledgment = {
   id: string | null;
   saved: boolean;
 };
-
-function skippableLinearIssues(
-  recorded: PublishedScanIssue[],
-  pending: ReadonlyMap<string, LinearAcknowledgment>,
-) {
-  // A newer acknowledgment takes precedence over a previous successful publication.
-  return recorded.filter(({ findingId }) => !pending.get(findingId)?.id);
-}
 
 function linearPublicationDirectory(environment: NodeJS.ProcessEnv) {
   return join(

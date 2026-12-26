@@ -96,7 +96,7 @@ export function resolvePatchReviewPublisher(
         "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
       );
   }
-  return createGitHubPatchPublisher(run, review.qualified, upstream && push);
+  return createPatchPublisher(run, "gh", review.qualified, upstream && push);
 }
 
 type GitHubRepository = ReturnType<typeof githubRepository>;
@@ -225,49 +225,72 @@ function existingReview(
   return "";
 }
 
-function createGitHubPatchPublisher(
+function createPatchPublisher(
   run: RunPatchReviewCommand,
+  command: "gh" | "glab",
   repository: string,
   fork?: GitHubRepository,
 ): PatchReviewPublisher {
+  const gitlab = command === "glab";
+  const review = (...args: string[]) =>
+    run(command, [gitlab ? "mr" : "pr", ...args, "--repo", repository]);
+
   return {
-    label: "Pull request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("gh", [
-          "pr",
-          "list",
-          "--head",
-          branch,
-          "--state",
-          "all",
-          "--limit",
-          String(reviewPageSize),
-          "--json",
-          fork
-            ? "url,headRefOid,headRepositoryOwner,headRepository,state"
-            : "url,headRefOid,isCrossRepository,state",
-          "--repo",
-          repository,
-        ]),
+    label: gitlab ? "Merge request" : "Pull request",
+    async findExisting(branch, commit) {
+      const limit = String(reviewPageSize);
+      const args = gitlab
+        ? [
+            "--all",
+            "--source-branch",
+            branch,
+            "--per-page",
+            limit,
+            "--output",
+            "json",
+          ]
+        : [
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--limit",
+            limit,
+            "--json",
+            fork
+              ? "url,headRefOid,headRepositoryOwner,headRepository,state"
+              : "url,headRefOid,isCrossRepository,state",
+          ];
+      return existingReview(
+        await review("list", ...args),
         commit,
-        false,
+        gitlab,
         fork,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("gh", [
-        "pr",
-        "create",
-        "--draft",
-        "--head",
-        fork ? fork.owner + ":" + branch : branch,
-        "--title",
-        title,
-        "--body",
-        body,
-        "--repo",
-        repository,
-      ]),
+      );
+    },
+    createDraft({ branch, title, body }) {
+      const args = gitlab
+        ? [
+            "--head",
+            repository,
+            "--source-branch",
+            branch,
+            "--title",
+            title,
+            "--description",
+            gitlabPatchDescription(body),
+            "--yes",
+          ]
+        : [
+            "--head",
+            fork ? fork.owner + ":" + branch : branch,
+            "--title",
+            title,
+            "--body",
+            body,
+          ];
+      return review("create", "--draft", ...args);
+    },
   };
 }
 
@@ -283,44 +306,7 @@ export function createGitLabPatchPublisher({
   const repository = remote?.scpStyle
     ? `${remote.url}/${remote.path}`
     : project;
-  return {
-    label: "Merge request",
-    findExisting: async (branch, commit) =>
-      existingReview(
-        await run("glab", [
-          "mr",
-          "list",
-          "--all",
-          "--source-branch",
-          branch,
-          "--per-page",
-          String(reviewPageSize),
-          "--output",
-          "json",
-          "--repo",
-          repository,
-        ]),
-        commit,
-        true,
-      ),
-    createDraft: ({ branch, title, body }) =>
-      run("glab", [
-        "mr",
-        "create",
-        "--draft",
-        "--head",
-        repository,
-        "--source-branch",
-        branch,
-        "--title",
-        title,
-        "--description",
-        gitlabPatchDescription(body),
-        "--yes",
-        "--repo",
-        repository,
-      ]),
-  };
+  return createPatchPublisher(run, "glab", repository);
 }
 
 function gitlabPatchDescription(body: string): string {

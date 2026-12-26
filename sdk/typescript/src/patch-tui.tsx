@@ -30,6 +30,9 @@ const SEVERITY_COLORS = {
   low: "blueBright",
 } as const satisfies Record<FailureSeverity, string>;
 
+const presetFor = (key: string) => REPORTABLE_SEVERITIES[Number(key) - 1];
+const lowestSeverity = REPORTABLE_SEVERITIES.at(-1)!;
+
 const SOURCE_LINE = /^([› ]\s*\d* │ )(.*)$/u;
 
 const DETAIL_ORDER = [
@@ -367,7 +370,7 @@ export function PatchTui({
     detailsActive: false,
     focused: 0,
     offset: 0,
-    preset: "low" as FailureSeverity,
+    preset: lowestSeverity,
     instructions: {} as Record<string, string>,
     createPullRequest: initialCreatePullRequest,
     draft: null as string | null,
@@ -554,7 +557,7 @@ export function PatchTui({
         ),
       });
     } else {
-      const severity = REPORTABLE_SEVERITIES[Number(input) - 1];
+      const severity = presetFor(input);
       if (severity !== undefined) {
         update({
           preset: severity,
@@ -599,7 +602,7 @@ export function PatchTui({
       } else if (shortcut === "\t") {
         handleKey("", { ...key, tab: true });
       } else {
-        if (!" an1234dijkrq".includes(shortcut)) break;
+        if (!" andijkrq".includes(shortcut) && !presetFor(shortcut)) break;
         handleKey(shortcut, key);
       }
       i++;
@@ -758,9 +761,8 @@ export function PatchTui({
               : "Tab details · Space toggle · a/n all/none"}
           </Text>
           <Text wrap="truncate-end">
-            {single
-              ? "Enter patch · q skip · 1–4"
-              : "Enter patch · q skip · 1–4 critical to low"}
+            Enter patch · q skip · 1–{REPORTABLE_SEVERITIES.length}
+            {!single && ` ${REPORTABLE_SEVERITIES[0]} to ${lowestSeverity}`}
           </Text>
         </>
       ) : (
@@ -772,10 +774,12 @@ export function PatchTui({
             <Text color={instructionColor}>i</Text> instructions · a/n all/none
           </Text>
           <Text dimColor wrap="truncate-end">
-            <Text color={severityColor("critical")}>1</Text> critical ·{" "}
-            <Text color={severityColor("high")}>2</Text> high ·{" "}
-            <Text color={severityColor("medium")}>3</Text> medium ·{" "}
-            <Text color={severityColor("low")}>4</Text> low ·{" "}
+            {REPORTABLE_SEVERITIES.flatMap((severity, index) => [
+              <Text key={severity} color={severityColor(severity)}>
+                {index + 1}
+              </Text>,
+              ` ${severity} · `,
+            ])}
             <Text color={success}>Enter</Text> patch · q skip
           </Text>
         </>

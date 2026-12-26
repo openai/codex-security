@@ -54,9 +54,7 @@ import { rejecting, throwing } from "./support/errors.js";
 import type { PublicationTelemetry } from "../src/publication-telemetry.js";
 
 const copyPublishedIssues: PublishScanDependencies["recordPublishedIssues"] =
-  async (_prepared, issues) => {
-    return [...issues];
-  };
+  async (_prepared, issues) => [...issues];
 
 test.each(["failed", "canceled", "timeout"] as const)(
   "observes publication %s before preparation and preserves the original error",
@@ -226,9 +224,7 @@ test("preserves replaced handoff diagnostics when every connector outcome failed
         }),
       );
     },
-    writeReceipt: async (receipt) => {
-      receipts.push(structuredClone(receipt));
-    },
+    writeReceipt: recordReceipts(receipts),
   });
   await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toThrow(
     "handoff was replaced or removed.",
@@ -368,7 +364,7 @@ function dependencies(
       ...invocation,
     }),
     preparePublicationStore: async () => undefined,
-    recordPublishedIssues: async (_publication, issues) => [...issues],
+    recordPublishedIssues: copyPublishedIssues,
     writeReceipt: async () => undefined,
     ...overrides,
   };
@@ -492,12 +488,20 @@ async function writeHandoff(
   );
 }
 
-function publicationHandoffRoot(injected: PublishScanDependencies): string {
+function linearDirectory(state: string) {
+  return join(state, "publications", "linear");
+}
+
+function publicationHandoffRoot(injected: PublishScanDependencies) {
   return join(
-    injected.environment!["CODEX_SECURITY_STATE_DIR"]!,
-    "publications",
-    "linear",
+    linearDirectory(injected.environment!["CODEX_SECURITY_STATE_DIR"]!),
     "handoffs",
+  );
+}
+
+function readReceipt(state: string, scanId: string) {
+  return readJson<PublishScanResult>(
+    join(linearDirectory(state), sha256(scanId) + ".json"),
   );
 }
 
@@ -2438,17 +2442,10 @@ describe("connected Linear publication", () => {
             expect(posixKill).toEqual([-parent, "SIGKILL"]);
         }
         await worker.ensureExited();
-        const receipt = join(
-          directory,
-          "state",
-          "publications",
-          "linear",
-          `${sha256(publication.scanId)}.json`,
+        const persisted = await readReceipt(
+          join(directory, "state"),
+          publication.scanId,
         );
-        const persisted = JSON.parse(await readFile(receipt, "utf8")) as {
-          created: Array<{ issueIdentifier: string }>;
-          counts: { findings: number; created: number; failed: number };
-        };
         expect(persisted).toMatchObject({
           telemetry: { outcome: "canceled" },
         });
@@ -2579,14 +2576,9 @@ describe("connected Linear publication", () => {
       failed: 2,
       total: 4,
     });
-    const receipt = join(
-      directory,
-      "state",
-      "publications",
-      "linear",
-      `${sha256(publication.scanId)}.json`,
-    );
-    expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(result);
+    expect(
+      await readReceipt(join(directory, "state"), publication.scanId),
+    ).toEqual(result);
   });
 
   test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
@@ -2760,7 +2752,7 @@ describe("connected Linear publication", () => {
 
   async function receiptFixture(publication = preparedPublication()) {
     const state = await temporaryDirectory("codex-security-atomic-receipt-");
-    const directory = join(state, "publications", "linear");
+    const directory = linearDirectory(state);
     const digest = sha256(publication.scanId);
     const latest = join(directory, `${digest}.json`);
     await mkdir(directory, { recursive: true });
