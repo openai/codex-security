@@ -398,9 +398,19 @@ test("Apiiro keeps only listed fields of a secrets risk", async () => {
     sourceCode: secret["sourceCode"],
     statusOverride: { status: "Ignored", changedOn: "2026-01-16T00:00:00Z" },
   });
-  // The JSON preview prints the same retained risk.
+  // The category still governs the preview, save and replay of a partial
+  // export. SAST and OSS fields must neither be retained nor skip the risk.
   await using fixture = await checkout();
-  await fixture.writeJson([extended]);
+  const partial = {
+    ...extended,
+    secretType: undefined,
+    secretTypeDescription: undefined,
+    issueTitle: "synthetic-unlisted-title",
+    description: "synthetic-unlisted-description",
+    dependencyName: "synthetic-unlisted-dependency",
+    triageResult: "FalsePositive",
+  };
+  await fixture.writeJson([partial]);
   const cli = createCliTest(main);
   expect(
     await cli.runCli(
@@ -423,6 +433,15 @@ test("Apiiro keeps only listed fields of a secrets risk", async () => {
   expect(JSON.parse(cli.stdout.text()).findings).toHaveLength(1);
   for (const dropped of ["synthetic-unlisted", "futureField", "secretDigest"])
     expect(cli.stdout.text()).not.toContain(dropped);
+  const saved = await createAndReplayFinding(
+    fixture,
+    (await fixture.prepare()).preview,
+  );
+  expect(saved.evidence.details?.kind).toBe("secret");
+  expect(JSON.stringify(saved)).not.toContain("synthetic-unlisted");
+  const ambiguous = await read([{ ...partial, riskCategory: undefined }]);
+  expect(ambiguous.findings).toHaveLength(0);
+  expect(ambiguous.excluded[0]!.reason).toMatch(/secret previews/u);
   // SAST and OSS risks keep their other fields.
   const others = await read([
     { ...sast, futureField: "synthetic-kept" },
@@ -730,6 +749,23 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
   await fixture.writeJson([secret]);
   const secrets = (await fixture.prepare()).preview;
   await fixture.prepareNormalized(secrets);
+  const extraText = structuredClone(secrets);
+  extraText.findings[0]!.evidence.description = "synthetic-unlisted-text";
+  const extraData = structuredClone(secrets);
+  extraData.findings[0]!.evidence.source_data!["secretDigest"] =
+    "synthetic-digest";
+  const relabeled = structuredClone(secrets);
+  const { evidence } = relabeled.findings[0]!;
+  evidence.details!.kind = "sast";
+  delete evidence.details!.secret;
+  const risk = evidence.source_data!["risk"] as Risk;
+  delete risk["secretType"];
+  delete risk["secretTypeDescription"];
+  risk["issueTitle"] = "synthetic-unlisted-title";
+  for (const altered of [extraText, extraData, relabeled])
+    await expect(fixture.prepareNormalized(altered)).rejects.toThrow(
+      /only the fields that the apiiro reader keeps/u,
+    );
   for (const previews of [
     { previewLines: ["synthetic preview"] },
     { secretDigest: "synthetic-secret-digest" },

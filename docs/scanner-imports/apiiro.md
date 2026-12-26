@@ -85,8 +85,11 @@ type and validity, the branch, commit, file path and line, and the repository,
 application and team it belongs to. Every other field is dropped, including
 fields that Apiiro adds later. So the secret previews, the censored lines and
 the secret digest are never stored or printed, and neither are comments,
-override messages, tags or contributors. SAST and OSS risks are retained whole,
-without those preview and digest fields.
+override messages, tags or contributors. The `Secrets` category identifies
+these risks even when an export omits the secret type. A risk with preview or
+digest fields but no secret category or type is excluded. Other SAST and OSS
+risks are retained whole. On SDK replay the importer rebuilds the evidence
+from the retained risk and rejects discrepancies.
 
 Apiiro status and triage do not set a Codex verdict: new local assessments
 start as `not_assessed`.

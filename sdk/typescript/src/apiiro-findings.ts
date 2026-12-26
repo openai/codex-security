@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { CodexSecurityError } from "./errors.js";
 import type {
   ExternalFindings,
@@ -51,28 +52,13 @@ function riskRepository(risk: Risk) {
   return asRecord(asRecord(risk["entity"])?.["details"]);
 }
 
-const censoredFields = ["appearances", "changeLog"];
-
-/**
- * Secret previews stay in Apiiro: retain the record without its censored lines
- * and without the digest of the secret value.
- */
-function retainedRisk(risk: Risk): Risk {
-  if (risk["secretType"] !== undefined)
-    return keptFields(risk, secretFields) as Risk;
-  // Copy only the objects that lose a field; the rest of the risk is shared.
-  const copy = { ...risk };
-  delete copy["previewLines"];
-  delete copy["secretDigest"];
-  for (const field of censoredFields)
-    if (Array.isArray(copy[field]))
-      copy[field] = copy[field].map((entry: unknown) => {
-        if (!isRecord(entry) || !("censoredLines" in entry)) return entry;
-        const rest = { ...entry };
-        delete rest["censoredLines"];
-        return rest;
-      });
-  return copy;
+// Exports can omit secretType and include fields from other risk categories.
+function isSecretRisk(risk: Risk) {
+  return (
+    text(risk["riskCategory"])?.toLowerCase() === "secrets" ||
+    "secretType" in risk ||
+    "secretTypeDescription" in risk
+  );
 }
 
 type Fields = { [name: string]: true | Fields };
@@ -170,25 +156,11 @@ function keptFields(value: unknown, fields: Fields): unknown {
   return kept;
 }
 
-/** Whether a retained secrets risk holds anything that `keptFields` drops. */
-function hasOtherFields(value: unknown, fields: Fields | true): boolean {
-  if (fields === true) return value !== null && typeof value === "object";
-  if (Array.isArray(value))
-    return value.some(
-      (entry) => !isRecord(entry) || hasOtherFields(entry, fields),
-    );
-  if (!isRecord(value)) return value !== null;
-  return Object.entries(value).some(
-    ([name, entry]) =>
-      !Object.hasOwn(fields, name) || hasOtherFields(entry, fields[name]!),
-  );
-}
-
 function hasSecretPreview(risk: Risk) {
   return (
     "previewLines" in risk ||
     "secretDigest" in risk ||
-    censoredFields.some(
+    ["appearances", "changeLog"].some(
       (field) =>
         Array.isArray(risk[field]) &&
         risk[field].some(
@@ -206,7 +178,12 @@ function hasSecretPreview(risk: Risk) {
  * list: that risk is read and excluded with the reason.
  */
 function skipReason(risk: Risk) {
-  if (risk["dependencyName"] === undefined) return null;
+  if (
+    risk["dependencyName"] === undefined ||
+    isSecretRisk(risk) ||
+    hasSecretPreview(risk)
+  )
+    return null;
   if (risk["riskCategory"] === "OSS licenses") return "license_risks";
   const vulnerabilities = risk["vulnerabilities"];
   if (
@@ -230,14 +207,6 @@ function weaknessId(value: string, exact = false) {
     .toUpperCase();
 }
 
-/** Only SAST risks carry an AI triage result. */
-function sastVerdict(risk: Risk) {
-  return risk["secretType"] === undefined &&
-    risk["dependencyName"] === undefined
-    ? text(risk["triageResult"])
-    : null;
-}
-
 function sastEvidence(risk: Risk) {
   return {
     // The issue title is nullable; ruleName is the policy that raised the risk.
@@ -248,7 +217,7 @@ function sastEvidence(risk: Risk) {
     description: text(risk["description"]),
     details: {
       kind: "sast",
-      scanner_verdict: sastVerdict(risk),
+      scanner_verdict: text(risk["triageResult"]),
       weakness_ids: unique(
         strings(risk["cweIdentifiers"]).flatMap(
           (value) => weaknessId(value) ?? [],
@@ -339,7 +308,14 @@ function secretEvidence(risk: Risk) {
   };
 }
 
-function riskEvidence(risk: Risk) {
+function riskEvidence(input: Risk) {
+  const secret = isSecretRisk(input);
+  if (!secret && hasSecretPreview(input))
+    throw new Error(
+      "Apiiro risk has secret previews without a secret category or type.",
+    );
+  // Build the entire finding from the same fields that survive replay.
+  const risk = secret ? (keptFields(input, secretFields) as Risk) : input;
   const repository = riskRepository(risk);
   const repositoryUrl = text(repository?.["url"]);
   if (!repositoryUrl) throw new Error("Apiiro risk has no repository URL.");
@@ -352,17 +328,16 @@ function riskEvidence(risk: Risk) {
     text(sourceCode?.["filePath"])?.replace(/^\//u, ""),
   );
   const line = sourceCode?.["lineNumber"];
-  const category =
-    risk["secretType"] !== undefined
-      ? secretEvidence(risk)
-      : risk["dependencyName"] !== undefined
-        ? ossEvidence(risk, path)
-        : // Other risks share the SAST category; the triage result is SAST-only.
-          risk["issueTitle"] !== undefined ||
-            (risk["riskCategory"] === "SAST findings" &&
-              risk["triageResult"] !== undefined)
-          ? sastEvidence(risk)
-          : null;
+  const category = secret
+    ? secretEvidence(risk)
+    : risk["dependencyName"] !== undefined
+      ? ossEvidence(risk, path)
+      : // Other risks share the SAST category; the triage result is SAST-only.
+        risk["issueTitle"] !== undefined ||
+          (risk["riskCategory"] === "SAST findings" &&
+            risk["triageResult"] !== undefined)
+        ? sastEvidence(risk)
+        : null;
   if (!category)
     throw new Error(
       "Unsupported Apiiro risk; export SAST, OSS or secrets risks.",
@@ -385,7 +360,7 @@ function riskEvidence(risk: Risk) {
         : [],
       branch: text(repository?.["branchName"]),
       ...category,
-      source_data: { format: apiiroReportFormat, risk: retainedRisk(risk) },
+      source_data: { format: apiiroReportFormat, risk },
       details: {
         repository: {
           url: repositoryUrl,
@@ -543,17 +518,12 @@ export function apiiroSourceRepository(
       throw new CodexSecurityError(
         "Apiiro findings must not retain secret previews, censored lines or digests.",
       );
-    if (
-      (evidence.details?.kind === "secret" || "secretType" in risk) &&
-      hasOtherFields(risk, secretFields)
-    )
+    // Verify both the native record and the fields beside it, including kind.
+    if (!isDeepStrictEqual(evidence, riskEvidence(risk)))
       throw new CodexSecurityError(
-        "Apiiro secrets findings must retain only the fields that the apiiro reader keeps.",
-      );
-    // The stored verdict is the one Apiiro gave the retained risk.
-    if ((evidence.details?.scanner_verdict ?? null) !== sastVerdict(risk))
-      throw new CodexSecurityError(
-        "Apiiro findings must keep the triage result of their retained risk.",
+        isSecretRisk(risk) || evidence.details?.kind === "secret"
+          ? "Apiiro secrets findings must retain only the fields that the apiiro reader keeps."
+          : "Apiiro findings must keep the projected fields and triage result of their retained risk.",
       );
   }
   return { url };
