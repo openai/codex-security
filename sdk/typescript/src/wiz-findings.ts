@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   repositoryUrlKey,
@@ -185,7 +186,10 @@ function sourceRepository(
 function updatedAt(value: unknown, field: string): number | null {
   const timestamp = text(value);
   if (!timestamp) return null;
-  const seconds = Date.parse(timestamp) / 1000;
+  // Check the reported day before applying the offset. Date.parse can roll
+  // an impossible day into the next month.
+  const day = timestamp.trimStart().slice(0, 10);
+  const seconds = z.regexes.date.test(day) ? Date.parse(timestamp) / 1000 : NaN;
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error(`Wiz ${field} is not a valid timestamp.`);
   return Math.floor(seconds);
