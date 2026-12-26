@@ -382,10 +382,10 @@ function prose(text: string): string {
 function preview(text: string) {
   const plain = prose(text);
   // On overflow, reserve the 1,000th code point for the ellipsis.
-  const prefix = /^.{999}(?=..)/su.exec(plain);
+  const prefix = plain.match(/^.{999}(?=..)/su)?.[0];
   if (!prefix) return plain;
-  const end = graphemes.segment(plain).containing(prefix[0].length)!.index;
-  return plain.slice(0, end) + "…";
+  const { index } = graphemes.segment(plain).containing(prefix.length)!;
+  return plain.slice(0, index) + "…";
 }
 
 function customShellCommand(name: string, value: unknown): string | null {
