@@ -57,7 +57,7 @@ export interface WorkspaceSource {
 
 interface Reusable {
   directory: string;
-  patch?: string;
+  patch: string | undefined;
   submodules: string;
   identity: { dev: bigint; ino: bigint };
   metadata?: string;
@@ -341,7 +341,7 @@ export async function checkout(
     resume,
     savedIndex,
   }: {
-    previous?: Reusable;
+    previous?: Reusable | undefined;
     solver?: boolean;
     keep?: boolean;
     resume?: { dev: string; ino: string; tree: string; submodules: string };
@@ -630,7 +630,7 @@ export async function withCheckout<T>(
     return execute(
       await source.dispatch.prepare(slot, patch, {
         solver: role === "solver",
-        selectedSlot,
+        ...(selectedSlot !== undefined && { selectedSlot }),
       }),
     );
   }

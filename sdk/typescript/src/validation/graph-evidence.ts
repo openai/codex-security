@@ -146,7 +146,12 @@ const traceScope = z.looseObject({
   textMatches: z
     .array(z.looseObject({ ...traceLocation, text: z.string() }))
     .optional(),
-  ruleExecution: z.looseObject({ id: z.string() }).optional(),
+  ruleExecution: z
+    .looseObject({
+      id: z.string(),
+      config: z.looseObject({ rules: z.array(z.looseObject({})) }),
+    })
+    .optional(),
 });
 export const graphChangeSchema = z.union([
   z.strictObject({
