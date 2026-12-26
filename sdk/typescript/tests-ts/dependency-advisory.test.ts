@@ -638,18 +638,19 @@ test("a GitHub PyPI range and its OSV events agree on prereleases of the patched
       },
     ],
   };
-  const github = {
+  const github = (range: string, patched?: string) => ({
     id: "test-github",
     url,
     affected: [],
     vulnerabilities: [
       {
         package: { ecosystem: "pip", name: "example" },
-        vulnerable_version_range: ">= 1.0, < 2.0.0",
-        first_patched_version: "2.0.0",
+        vulnerable_version_range: range,
+        first_patched_version: patched,
       },
     ],
-  };
+  });
+  const before = github(">= 1.0, < 2.0.0", "2.0.0");
   for (const [version, affected] of [
     ["1.0rc1", false],
     ["1.0", true],
@@ -660,15 +661,12 @@ test("a GitHub PyPI range and its OSV events agree on prereleases of the patched
     ["2.0.0", false],
     ["2.0.0.post1", false],
   ] as const)
-    for (const advisory of [osv, github])
+    for (const advisory of [osv, before])
       expect(affectedByFrozenVersion(pkg, version, [advisory])).toBe(affected);
-  const after = {
-    ...github.vulnerabilities[0]!,
-    vulnerable_version_range: "> 1.0",
-  };
-  const later = { ...github, vulnerabilities: [after] };
+  const later = github("> 1.0");
   expect(affectedByFrozenVersion(pkg, "1.0.post1", [later])).toBe(true);
   expect(affectedByFrozenVersion(pkg, "1.0+cpu", [later])).toBe(false);
+  expect(affectedByFrozenVersion(pkg, "1.0+cpu", [github("= 1.0")])).toBe(true);
 });
 
 test("Python sink ranges respect release boundaries and local build labels", () => {

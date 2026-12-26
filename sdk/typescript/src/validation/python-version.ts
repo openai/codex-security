@@ -96,7 +96,7 @@ function matches(
   candidate: Version,
   operator: string,
   bound: Version,
-  releaseOrder = false,
+  mode?: "advisory",
 ) {
   if (operator === "==" || operator === "!=") {
     // A public version matches every local build. An explicit label must match.
@@ -106,6 +106,10 @@ function matches(
     return operator === "==" ? equal : !equal;
   }
   if (bound.local !== undefined) return;
+  if (mode === "advisory") {
+    if (operator === "<") return compare(candidate, bound) < 0;
+    if (operator === ">") return compare(candidate, bound) > 0;
+  }
   switch (operator) {
     case "<=":
       return compare(candidate, bound) <= 0;
@@ -113,16 +117,12 @@ function matches(
       return compare(candidate, bound) >= 0;
     case "<":
       // <1.0 excludes 1.0rc1, and <1.0.post1 excludes 1.0.post1.dev1.
-      if (!releaseOrder && bound.pre === undefined && bound.dev === undefined)
+      if (bound.pre === undefined && bound.dev === undefined)
         return compare(candidate, { ...bound, dev: 0n }) < 0;
       return compare(candidate, bound) < 0;
     case ">":
       // >1.0 excludes post-releases of 1.0.
-      if (
-        !releaseOrder &&
-        candidate.post !== undefined &&
-        bound.post === undefined
-      ) {
+      if (candidate.post !== undefined && bound.post === undefined) {
         const base = { ...candidate, post: undefined, dev: undefined };
         if (compare(base, bound) === 0) return false;
       }
@@ -139,7 +139,7 @@ export function pythonVersionMatches(version: string, listed: string) {
 export function pythonRangeMatches(
   version: string,
   range: string,
-  releaseOrder = false,
+  mode?: "advisory",
 ) {
   const candidate = parse(version);
   if (!candidate) return;
@@ -149,7 +149,7 @@ export function pythonRangeMatches(
     const match = /^\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*$/u.exec(term);
     const bound = match && parse(match[2]!);
     const included = bound
-      ? matches(candidate, match[1]!, bound, releaseOrder)
+      ? matches(candidate, match[1]!, bound, mode)
       : undefined;
     if (included === false) return false;
     if (included === undefined) result = undefined;
