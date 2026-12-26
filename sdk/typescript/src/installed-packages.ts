@@ -9,11 +9,7 @@ import {
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
-import {
-  lockfileNames,
-  lockfileParser,
-  unsupportedLockfiles,
-} from "./locked-packages.js";
+import { lockfileNames, lockfileParser } from "./locked-packages.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -37,7 +33,6 @@ const metadataNames = new Set([
   "pom.xml",
   "pom.properties",
   ...lockfileNames,
-  ...unsupportedLockfiles,
 ]);
 
 function isMetadataName(name: string) {
@@ -140,7 +135,7 @@ export async function installedPackages({
         continue;
       }
       const lock = external ? undefined : lockfileParser(path, warn);
-      const skip = !external && unsupportedLockfiles.has(name);
+      const skip = !external && !lock && lockfileNames.has(name);
       if (
         (lock || skip) &&
         /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(

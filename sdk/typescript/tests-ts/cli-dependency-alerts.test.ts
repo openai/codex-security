@@ -102,7 +102,9 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
   const { runCli, stdout, stderr } = createCliTest(main);
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
-  expect(stderr.text()).toContain("11 unsupported dependency lockfiles");
+  expect(stderr.text()).toContain(
+    "11 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
+  );
   expect(stderr.text()).toContain(
     "Versions listed only there were not checked",
   );

@@ -15,11 +15,11 @@ const parsers = new Map<string, Parser>([
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
 ]);
-export const lockfileNames = [...parsers.keys()];
 
-// Lockfiles we recognize but can't read yet. Report them so that an empty
-// result doesn't look like a clean one.
-export const unsupportedLockfiles = new Set([
+// Recognize these names even when no parser is available so an empty result
+// can report which lockfiles it skipped.
+export const lockfileNames = new Set([
+  ...parsers.keys(),
   "yarn.lock",
   "bun.lock",
   "bun.lockb",
