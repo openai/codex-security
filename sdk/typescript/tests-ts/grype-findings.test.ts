@@ -279,6 +279,27 @@ test("absolute Java metadata keeps nested JARs distinct in a relative checkout",
     expect(ids(prefix)[0]).toBe(jar({ path }).source_finding_id);
 });
 
+test("Windows file scans match virtual drive letters without folding member names", () => {
+  const path = "c:\\checkout\\app.war";
+  const ids = (outer: string) =>
+    normalizeGrypeFindings({
+      source: { type: "file", target: path },
+      matches: ["A.jar", "a.jar"].map((member) =>
+        match({
+          ...first.artifact,
+          type: "java-archive",
+          locations: [{ path }],
+          metadata: { virtualPath: outer + "!/lib/" + member },
+        }),
+      ),
+    }).findings.map((row) => row.source_finding_id);
+  const expected = ids(path);
+  expect(expected).toHaveLength(2);
+  expect(ids("C:/checkout/app.war")).toEqual(expected);
+  expect(ids("D:/checkout/app.war")).toHaveLength(1);
+  expect(ids("C:/checkout/App.war")).toHaveLength(1);
+});
+
 test("the declared checkout disambiguates an archive named like its member", () => {
   const target = "/app.jar!";
   const path = "app.jar!/app.jar";

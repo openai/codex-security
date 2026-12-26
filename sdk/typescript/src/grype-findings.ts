@@ -105,8 +105,13 @@ function parseSource(source: unknown) {
       .map((value) => location(value, java, windowsVirtual))
       .filter((v) => v !== undefined);
     if (!virtual) return rows;
-    const name = (s: string) => s.replace(/^\.?\//u, "");
     const windowsNames = rows.some((row) => row.windowsNames);
+    function name(s: string) {
+      const path = s.replace(/^\.?\//u, "");
+      return windowsNames && /^[A-Z]:\//u.test(path)
+        ? path[0]!.toLowerCase() + path.slice(1)
+        : path;
+    }
     const path = name(native(virtual, windowsNames));
     // Java metadata names one archive. Resolve the longest complete outer
     // name (which may itself contain !/) before expanding the member once.
