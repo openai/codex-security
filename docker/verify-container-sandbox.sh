@@ -6,7 +6,7 @@ image=${1:?Usage: verify-container-sandbox.sh IMAGE}
 repository_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 apparmor_options=()
 
-if docker info --format '{{json .SecurityOptions}}' | grep -Fq '"name=apparmor"'; then
+if security_options=$(docker info --format '{{json .SecurityOptions}}') && [[ $security_options == *'"name=apparmor"'* ]]; then
   sudo install -m 0644 "$repository_root/docker/codex-security.apparmor" \
     /etc/apparmor.d/codex-security-container
   sudo apparmor_parser -r -W /etc/apparmor.d/codex-security-container

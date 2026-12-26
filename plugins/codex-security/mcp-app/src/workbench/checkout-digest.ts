@@ -41,7 +41,7 @@ const windows = process.platform === "win32";
 const directoryFlags =
   constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-export class UnreadableLocalFile extends Error {
+class UnreadableLocalFile extends Error {
   constructor(relative: string, cause?: unknown) {
     super("Could not read local file: " + relative, { cause });
   }
@@ -79,7 +79,7 @@ async function matchSnapshot(
   return !previous || matches(previous) ? previous : current;
 }
 
-export async function fileHash(
+async function fileHash(
   reader: ReturnType<typeof openScanReadRoot>,
   name: string,
   scratch?: Buffer,

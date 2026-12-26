@@ -18,12 +18,12 @@ import type {
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
 import {
+  manifestBound,
   registeredDiffPaths,
   registeredPathSelection,
   scanContract,
   scanRecipe,
 } from "./scan-contract";
-import { manifestBound } from "./scan-manifest";
 import { selectRow } from "./sqlite-rows";
 
 // History and completion read different projections of the same scan.

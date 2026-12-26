@@ -173,15 +173,36 @@ even minor updates can change CLI parsing.
 Give each shared action a named group with one exact pattern so workflow and
 composite pins update together and Dependabot can find the group on rebase.
 
-Workflow and composite-action changes run `workflow-quality` through
-`node-ci`. actionlint validates workflow syntax, and ShellCheck
-checks shell scripts in workflow `run` steps for warnings and errors. zizmor's
-offline checks at medium severity and above cover workflows and composite
-actions. The pinned tool versions are in `.github/workflows/workflow-quality.yml`;
-run these checks locally with:
+The [Oxlint rules](.oxlintrc.json) check promise and thenable handling, import
+cycles, control flow, and expressions that can fail or silently lose precision.
+A `default` branch counts as exhaustive for a switch over a union.
+Install the pinned tools from the repository root with
+`pnpm install --frozen-lockfile --ignore-scripts`. After
+[installing the SDK and MCP dependencies](sdk/typescript/TESTING.md#install-dependencies),
+return to the repository root and run `pnpm run lint`. For the GitHub Action, use Node 24, run
+`npm ci --prefix github-action --ignore-scripts`, then run `pnpm run lint:action`.
+
+Run `pnpm run knip` from the repository root. Unused production files and
+value exports in the SDK, MCP app, or GitHub Action fail CI. The
+[configuration](knip.ts) counts tests and build scripts as callers and
+lists public and dynamically loaded entry points. Check for indirect callers
+before removing an export. Keep declarations used within their own module
+and remove only the `export` keyword.
+
+Changes to workflows, composite actions, and operational shell scripts run
+`workflow-quality` through `node-ci`. actionlint validates workflow syntax.
+ShellCheck flags warnings and errors in workflow `run` steps. For tracked
+operational scripts, CI also blocks informational diagnostics, including
+command substitutions that hide a failed command's exit status (SC2312).
+zizmor checks workflows and composite actions offline at
+medium severity and above. To run these checks locally, use the versions in
+`.github/workflows/workflow-quality.yml`.
 
 ```bash
 SHELLCHECK_OPTS=--severity=warning actionlint
+SHELLCHECK_OPTS=--severity=warning actionlint github-action/examples/*.yml
+git ls-files -z -- '.devcontainer/*.sh' '.github/*.sh' 'docker/*.sh' 'github-action/*.sh' |
+  xargs -0 shellcheck --severity=info --enable=check-extra-masked-returns
 zizmor --offline --strict-collection --min-severity medium --config .github/zizmor.yml .github
 ```
 

@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { once } from "node:events";
 import { isIP } from "node:net";
 import { json } from "node:stream/consumers";
@@ -151,7 +155,10 @@ export async function startResponsesCompatProxy(
     },
   });
   const token = randomUUID();
-  const server = createServer(async (request, response) => {
+  async function handleRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ) {
     if (
       request.headers.host !== authority ||
       request.headers[adapterHeader] !== token ||
@@ -210,6 +217,9 @@ export async function startResponsesCompatProxy(
           .writeHead(errorStatus, { "content-type": "application/json" })
           .end(JSON.stringify({ error: { message: errorMessage(error) } }));
     }
+  }
+  const server = createServer((request, response) => {
+    void handleRequest(request, response).catch(() => response.destroy());
   });
   server.listen(0, "127.0.0.1");
   try {

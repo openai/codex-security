@@ -71,7 +71,7 @@ async function commit(repository: string, value: string): Promise<string> {
   if (!SHA.test(sha)) throw new Error('Git revision did not resolve to a commit ID.');
   return sha;
 }
-export async function containedPath(repository: string, input: string): Promise<string> {
+async function containedPath(repository: string, input: string): Promise<string> {
   const path = resolve(repository, input);
   const rel = relative(repository, path);
   if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) throw new Error('A requested path escapes the repository.');

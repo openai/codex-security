@@ -3,6 +3,7 @@ updates:
   - package-ecosystem: npm
     labels: [dependencies]
     directories:
+      - /
       - /github-action
       - /sdk/typescript
       - /sdk/mutation

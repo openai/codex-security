@@ -36,8 +36,7 @@ const windows = process.platform === "win32";
 // Darwin's O_NOFOLLOW_ANY rejects links in every component of the lookup.
 const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
-export const fileFlags =
-  constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+const fileFlags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
 // Linux O_PATH permits traversal through search-only directories.
 const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;

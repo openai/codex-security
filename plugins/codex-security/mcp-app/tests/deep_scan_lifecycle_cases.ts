@@ -233,8 +233,9 @@ export async function testDeepScanLifecycle(context: TestContext) {
           onStopped,
         });
         await finalRead.entered;
+        const persistenceError = new Error("cancellation rejected");
         const persist = t.mock.fn(async () => {
-          throw new Error("cancellation rejected");
+          throw persistenceError;
         });
         const read = async () => {
           const { status, error } = store.run;
@@ -259,7 +260,7 @@ export async function testDeepScanLifecycle(context: TestContext) {
         if (race === "rejected cancellation") {
           await Promise.all(
             [first, joined, terminal].map((p) =>
-              assert.rejects(p, /cancellation rejected/),
+              assert.rejects(p, (error: unknown) => error === persistenceError),
             ),
           );
           assert.equal(persist.mock.callCount(), 1);

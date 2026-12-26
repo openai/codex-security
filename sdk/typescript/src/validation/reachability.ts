@@ -255,7 +255,7 @@ const argument = text.describe(
 );
 // Follow the input through cited calls. A gap marks a transfer we couldn't
 // verify. The final operation, when known, is in proof.sink.
-export const dependencyTraceSchema = z
+const dependencyTraceSchema = z
   .array(
     z.discriminatedUnion("kind", [
       z.strictObject({

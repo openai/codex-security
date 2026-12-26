@@ -727,20 +727,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
-      // A failed revocation must not leave provider credentials behind.
-      // Wait for every cleanup before the coordinator can reuse this output.
-      const cleanup = await Promise.allSettled([
-        overlayPath && fs.rm(overlayPath, { force: true }),
-        deepConfigFile && finishWorkerDrafts(deepConfigFile),
-        includePathsFile && fs.rm(includePathsFile, { force: true }),
-      ]);
-      for (const result of cleanup) {
-        if (result.status === "rejected")
-          throw new DeepScanNonRetryableError(
-            `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
-            { cause: result.reason },
-          );
-      }
+      // Cleanup failures take precedence because retrying could reuse unsafe state.
+      await cleanupWorkerFiles(overlayPath, deepConfigFile, includePathsFile);
     }
   }
 
@@ -790,6 +778,27 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         tool_timeout_sec: 86_400,
       },
     };
+  }
+}
+
+async function cleanupWorkerFiles(
+  overlayPath: string | undefined,
+  deepConfigFile: string | undefined,
+  includePathsFile: string | undefined,
+) {
+  // A failed revocation must not leave provider credentials behind.
+  // Wait for every cleanup before the coordinator can reuse this output.
+  const cleanup = await Promise.allSettled([
+    overlayPath && fs.rm(overlayPath, { force: true }),
+    deepConfigFile && finishWorkerDrafts(deepConfigFile),
+    includePathsFile && fs.rm(includePathsFile, { force: true }),
+  ]);
+  for (const result of cleanup) {
+    if (result.status === "rejected")
+      throw new DeepScanNonRetryableError(
+        `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
+        { cause: result.reason },
+      );
   }
 }
 

@@ -102,6 +102,12 @@ jobs:
         run: node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
       - name: Typecheck
         run: pnpm --dir sdk/typescript run types
+      - name: Lint SDK and MCP sources
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run lint
+      - name: Check unused files and exports with Knip
+        run: pnpm run knip
       - name: Check formatting
         run: pnpm --dir sdk/typescript run format
       - name: Check MCP formatting

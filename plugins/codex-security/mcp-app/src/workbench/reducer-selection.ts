@@ -7,7 +7,7 @@ import { readCompletionArtifact } from "./completion-binding";
 import { getWorkerOutputs, workerAttemptsPath } from "./worker-archives";
 
 // Older iterations wrote directly to dedup-N, newer ones use dedup-N/output.
-export function reducerIteration(output: string) {
+function reducerIteration(output: string) {
   const label = basename(
     basename(output) === "output" ? dirname(output) : output,
   );
