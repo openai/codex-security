@@ -78,6 +78,16 @@ function resolveUpdate(
     ? realpathSync(process.execPath)
     : undefined,
 ) {
+  // Since pnpm 11, global packages run from a store that projects can also use:
+  // @openai/<name>/<version>/<hash>/node_modules. Only the launch path tells
+  // these installations apart.
+  const pnpmStore =
+    /[\\/]@openai(?:[\\/][^\\/]+){2}[\\/][\da-f]{64}[\\/]node_modules[\\/]/u.test(
+      entrypoint,
+    );
+  const launched = process.argv[1];
+  if (pnpmStore && launched && /[\\/]node_modules[\\/]/u.test(launched))
+    entrypoint = launched;
   const windowsPath =
     !entrypoint.startsWith("/") && win32.isAbsolute(entrypoint);
   const path =
@@ -148,7 +158,8 @@ function resolveUpdate(
   // the shell's user agent. Global installs are independent of the caller.
   const managers = ["pnpm", "yarn", "bun"];
   let manager =
-    globalManager ?? managers.find((name) => path.includes(`/.${name}/`));
+    globalManager ??
+    (pnpmStore ? "pnpm" : managers.find((name) => path.includes(`/.${name}/`)));
   if (!manager && !global) {
     const packageManager = manifest?.["packageManager"];
     const locks = [
