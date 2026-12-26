@@ -136,6 +136,8 @@ jobs:
     env: *release-environment
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      checksum: ${{ steps.checksums.outputs.package }}
+      daybreak-checksum: ${{ steps.checksums.outputs.daybreak }}
       paired: ${{ steps.upload-daybreak.outcome == 'success' }}
       daybreak-artifact-id: ${{ steps.upload-daybreak.outputs.artifact-id }}
       mode: ${{ needs.eligibility.outputs.mode }}
@@ -197,7 +199,12 @@ jobs:
         run: |
           args=()
           if [[ "$PACK_DAYBREAK" == true ]]; then args=(--pack-daybreak ../../dist/daybreak); fi
-          pnpm run check:package "${args[@]}" ../../dist/*.tgz
+          # An explicit plugin contract runs inspection without executing package code.
+          contract=../../plugins/codex-security/plugin-files.json
+          node scripts/check-package.mjs "${args[@]}" ../../dist/*.tgz "$contract"
+          if [[ "$PACK_DAYBREAK" == true ]]; then
+            node scripts/check-package.mjs --daybreak ../../dist/daybreak/*.tgz "$contract"
+          fi
 
       - name: Recover the published npm release archive
         if: needs.eligibility.outputs.mode == 'recover'
@@ -241,6 +248,117 @@ jobs:
               "$GITHUB_SHA"
 
           cp "${published_archives[0]}" "${built_archives[0]}"
+          CODEX_SECURITY_EXPECTED_GIT_HEAD="$GITHUB_SHA" node sdk/typescript/scripts/check-package.mjs \
+            "${built_archives[0]}" plugins/codex-security/plugin-files.json
+
+      - name: Record inspected archive checksums
+        id: checksums
+        shell: bash
+        env:
+          PACK_DAYBREAK: *pack-daybreak
+        run: |
+          set -euo pipefail
+          checksum="$(sha256sum dist/*.tgz)"
+          echo "package=$checksum" >> "$GITHUB_OUTPUT"
+          if [[ "$PACK_DAYBREAK" == true ]]; then
+            checksum="$(sha256sum dist/daybreak/*.tgz)"
+            echo "daybreak=$checksum" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload verified Daybreak package
+        if: *pack-daybreak
+        id: upload-daybreak
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daybreak-release-tarball
+          path: dist/daybreak/*.tgz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload verified package
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-release-tarball
+          path: dist/*.tgz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  # Smoke tests get disposable copies. Neither publication nor recovery consumes their outputs.
+  smoke:
+    name: release tests / installed packages
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env: *release-environment
+    steps:
+      - *checkout-release
+      - *setup-release-node
+      - *setup-release-firewall
+      - *activate-release-firewall
+      - *install-release-ripgrep
+      # An empty ID downloads every artifact and a comma-separated list merges packages.
+      - &require-verified-package
+        name: Require the verified package ID
+        env:
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact-id }}
+        run: &check-package-id '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - &download-verified-package
+        name: Download verified package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact-id }}
+          path: dist
+          merge-multiple: true
+          digest-mismatch: error
+      - &require-verified-daybreak
+        name: Require the verified Daybreak package ID
+        if: &with-daybreak needs.verify.outputs.paired == 'true'
+        env:
+          ARTIFACT_ID: ${{ needs.verify.outputs.daybreak-artifact-id }}
+        run: *check-package-id
+
+      - &download-verified-daybreak
+        name: Download verified Daybreak package
+        if: *with-daybreak
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.daybreak-artifact-id }}
+          path: dist/daybreak
+          merge-multiple: true
+          digest-mismatch: error
+
+      - &check-archive-checksums
+        name: Check inspected archive checksums
+        shell: bash
+        env:
+          CHECKSUM: ${{ needs.verify.outputs.checksum }}
+          PAIRED: ${{ needs.verify.outputs.paired }}
+          DAYBREAK_CHECKSUM: ${{ needs.verify.outputs.daybreak-checksum }}
+        run: |
+          set -euo pipefail
+          check() {
+            local expected="$1"
+            shift
+            if [[ $# != 1 || ! -f "$1" || -L "$1" || -z "$expected" || "$(sha256sum "$1")" != "$expected" ]]; then
+              echo "Release archive does not match the inspected original." >&2
+              exit 1
+            fi
+          }
+          check "$CHECKSUM" dist/*.tgz
+          if [[ "$PAIRED" == true ]]; then
+            check "$DAYBREAK_CHECKSUM" dist/daybreak/*.tgz
+          else
+            [[ "$PAIRED" == false && -z "$DAYBREAK_CHECKSUM" ]]
+          fi
+
+      - name: Check installed SDK
+        env:
+          CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
+        run: node sdk/typescript/scripts/check-package.mjs dist/*.tgz
 
       - name: Smoke test package
         shell: bash
@@ -269,34 +387,9 @@ jobs:
 
       # Only new releases can opt in. Historical recovery stays on its original package.
       - name: Verify Daybreak and side-by-side installation
-        if: *pack-daybreak
-        shell: bash
-        env:
-          CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
-        run: |
-          node sdk/typescript/scripts/check-package.mjs --daybreak dist/daybreak/*.tgz plugins/codex-security/plugin-files.json
-          node sdk/typescript/scripts/smoke-daybreak.mjs --audit dist/*.tgz dist/daybreak/*.tgz
-
-      - name: Upload verified Daybreak package
-        if: *pack-daybreak
-        id: upload-daybreak
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: daybreak-release-tarball
-          path: dist/daybreak/*.tgz
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
-
-      - name: Upload verified package
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-release-tarball
-          path: dist/*.tgz
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
+        if: *with-daybreak
+        run: node sdk/typescript/scripts/smoke-daybreak.mjs --audit dist/*.tgz dist/daybreak/*.tgz
+      - *check-archive-checksums
 
   test:
     needs: eligibility
@@ -354,26 +447,14 @@ jobs:
       contents: read
     steps:
       - *checkout-release
-      # An empty ID downloads every artifact and a comma-separated list merges packages.
-      - &require-verified-package
-        name: Require the verified package ID
-        env:
-          ARTIFACT_ID: ${{ needs.verify.outputs.artifact-id }}
-        run: &check-package-id '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
-      - &download-verified-package
-        name: Download verified package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.verify.outputs.artifact-id }}
-          path: dist
-          merge-multiple: true
-          digest-mismatch: error
+      - *require-verified-package
+      - *download-verified-package
       - name: Exercise packaged review items on macOS arm64
         shell: bash
         run: .github/scripts/test-macos-review-items.sh dist/*.tgz
 
   publish:
-    needs: [verify, test, macos-review-items]
+    needs: [verify, smoke, test, macos-review-items]
     if: needs.verify.outputs.mode == 'publish'
     name: Publish npm and container images
     runs-on: ubuntu-latest
@@ -397,23 +478,23 @@ jobs:
       - *require-verified-package
       - *download-verified-package
 
+      - *require-verified-daybreak
+      - *download-verified-daybreak
+      - *check-archive-checksums
+      - name: Reinspect release archives without executing them
+        shell: bash
+        env:
+          CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
+          PAIRED: ${{ needs.verify.outputs.paired }}
+        run: |
+          contract=plugins/codex-security/plugin-files.json
+          node sdk/typescript/scripts/check-package.mjs dist/*.tgz "$contract"
+          if [[ "$PAIRED" == true ]]; then
+            node sdk/typescript/scripts/check-package.mjs --daybreak dist/daybreak/*.tgz "$contract"
+          fi
+
       # Publish Daybreak first. If the second publish fails, the original tag
       # remains eligible for publication and Daybreak can be verified on retry.
-      - name: Require the verified Daybreak package ID
-        if: &with-daybreak needs.verify.outputs.paired == 'true'
-        env:
-          ARTIFACT_ID: ${{ needs.verify.outputs.daybreak-artifact-id }}
-        run: *check-package-id
-
-      - name: Download verified Daybreak package
-        if: *with-daybreak
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.verify.outputs.daybreak-artifact-id }}
-          path: dist/daybreak
-          merge-multiple: true
-          digest-mismatch: error
-
       - name: Check Daybreak publication history
         id: daybreak
         if: *with-daybreak
@@ -453,7 +534,7 @@ jobs:
         run: npm publish ./dist/*.tgz --provenance --access public --tag latest
 
   recover:
-    needs: [verify, test]
+    needs: [verify, smoke, test]
     if: needs.verify.outputs.mode == 'recover'
     name: Verify existing npm release
     runs-on: ubuntu-latest
@@ -466,6 +547,7 @@ jobs:
       - *setup-release-npm
       - *require-verified-package
       - *download-verified-package
+      - *check-archive-checksums
 
       - name: Verify recovered npm release provenance
         shell: bash

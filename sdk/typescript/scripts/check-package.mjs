@@ -52,7 +52,7 @@ if (archive === undefined || args.length > 2) {
 }
 
 const archivePath = resolve(archive);
-if (packDirectory !== undefined && !lstatSync(archivePath).isFile())
+if (!lstatSync(archivePath).isFile())
   throw new Error("Expected a regular npm tarball.");
 const compressedArchive = readFileSync(archivePath);
 const archiveBytes = gunzipSync(compressedArchive, {
@@ -306,7 +306,7 @@ function checkExtractedArchive(remaining) {
         if (storedArchive.modes.get(path) & 0o100)
           chmodSync(join(extractionRoot, path), 0o700);
       }
-      packDaybreak(
+      return packDaybreak(
         extractionRoot,
         archiveFiles,
         storedArchive.modes,
@@ -323,7 +323,7 @@ assertPublicText(
   storedArchive.metadata.map((part) => part.toString("utf8")).join(""),
 );
 
-checkExtractedArchive(expectedPaths);
+const packedDaybreak = checkExtractedArchive(expectedPaths);
 
 if (args.length === 1) {
   const smokeScript = daybreak ? "./smoke-daybreak.mjs" : "./smoke-package.mjs";
@@ -350,5 +350,20 @@ if (args.length === 1) {
     );
   }
 }
+
+function assertUnchanged(path, inspected) {
+  const stat = lstatSync(path);
+  if (
+    !stat.isFile() ||
+    stat.size !== inspected.length ||
+    !inspected.equals(readFileSync(path))
+  ) {
+    throw new Error(`npm tarball changed during validation: ${path}`);
+  }
+}
+
+assertUnchanged(archivePath, compressedArchive);
+if (packedDaybreak)
+  assertUnchanged(packedDaybreak.output, packedDaybreak.archive);
 
 console.log(`Validated ${archive}: ${entries.length} entries.`);
