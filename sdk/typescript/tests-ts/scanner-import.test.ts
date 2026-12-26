@@ -3,7 +3,6 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
-  hasSarifExternalPropertyReferences,
   parseJsonOrJsonl,
   readScannerJson,
   readScannerText,
@@ -243,23 +242,24 @@ test("scanner repository paths retain colons outside Windows drive prefixes", ()
     expect(relativePath(path)).toBeNull();
 });
 
-test("empty lists and property bags do not externalize SARIF data", () => {
+test("SARIF taxonomy links cannot mask external rules, results or properties", () => {
   const inline = {
     artifacts: [],
     results: [],
+    taxonomies: [{ location: { uri: "https://example.com/CWE.sarif" } }],
     properties: { producer: "example" },
   };
-  expect(hasSarifExternalPropertyReferences(inline)).toBe(false);
-  const external = { location: { uri: "results.sarif" } };
-  expect(
-    hasSarifExternalPropertyReferences({ ...inline, results: [external] }),
-  ).toBe(true);
-  expect(
-    hasSarifExternalPropertyReferences({
-      ...inline,
-      externalizedProperties: external,
-    }),
-  ).toBe(true);
+  const validate = (externalPropertyFileReferences: object) =>
+    validateSarifRun({ externalPropertyFileReferences }, "scanner");
+  validate(inline);
+  const external = { location: { uri: "external.sarif" } };
+  for (const refs of [
+    { driver: external },
+    { extensions: [external] },
+    { results: [external] },
+    { externalizedProperties: external },
+  ])
+    expect(() => validate({ ...inline, ...refs })).toThrow("self-contained");
 });
 
 const artifacts = [

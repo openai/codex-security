@@ -1,17 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-
-const findingUpdateSchema = z.object({
-  cursor: z.int().positive(),
-  findingId: z.string(),
-  kind: z.enum(["reviewed", "updated", "withdrawn", "finalized"]),
-  title: z.string(),
-  severity: z.string(),
-  summary: z.string(),
-  validation: z.string(),
-  changedFields: z.array(z.string()).optional(),
-  locations: z.array(z.object({ file: z.string(), line: z.int() })),
-});
+import { findingUpdateSchema } from "./finding-update-schema.js";
 
 export interface FindingUpdate extends z.infer<typeof findingUpdateSchema> {
   scanId: string;

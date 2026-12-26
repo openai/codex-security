@@ -140,6 +140,41 @@ async function read(contents: string | Buffer) {
 
 const parse = (payload: unknown) => normalizeWizJson(payload, "cloud");
 
+test.each(["local", "cloud"] as const)(
+  "Wiz excludes impossible update days before applying offsets (%s)",
+  (target) => {
+    const invalid = "2026-02-29T23:30:00-02:00";
+    const leap = "2024-02-29T23:30:00.999-02:00";
+    const result = normalizeWizJson(
+      [
+        { ...wizPackage, updatedAt: invalid },
+        { ...wizPackage, id: "leap", updatedAt: leap },
+        { ...wizPackage, id: "undated" },
+      ],
+      target,
+    );
+    expect(result.excluded).toMatchObject([
+      {
+        position: 1,
+        source_finding_id: "package",
+        reason: expect.stringContaining("updatedAt"),
+      },
+    ]);
+    expect(
+      result.findings.map(({ evidence }) => evidence.source_updated_at),
+    ).toEqual([Date.UTC(2024, 2, 1, 1, 30) / 1000, null]);
+    for (const [root, field, record] of [
+      ["secretInstances", "lastUpdatedAt", secret],
+      ["iacFindings", "updatedAt", iac],
+    ] as const) {
+      const source = envelope(root, [{ ...record, [field]: invalid }]);
+      expect(normalizeWizJson(source, target).excluded).toMatchObject([
+        { reason: expect.stringContaining(field) },
+      ]);
+    }
+  },
+);
+
 test("SAST maps source range, CWE, scanner verdict, and repository inventory", () => {
   const parsed = parse(envelope("sastFindings", [sast]));
   expect(parsed.findings[0]).toMatchObject({
