@@ -15,7 +15,7 @@ import {
   pythonListMatches,
 } from "./python-version.js";
 import { compareComposerVersions } from "./composer-version.js";
-import { compareMavenVersions } from "./maven-version.js";
+import { compareMavenVersions, mavenVersionParts } from "./maven-version.js";
 import { compareNugetVersions, nugetVersionMatches } from "./nuget-version.js";
 import { compareRubyVersions } from "./ruby-version.js";
 import { dependencyRecordHash } from "./record-hash.js";
@@ -680,6 +680,11 @@ function inRange(
   const kinds = new Set<string>();
   let start: string | undefined;
   let end: string | undefined;
+  let latestNumbers: string | undefined;
+  const unranked =
+    ecosystem === "Maven" && !semver
+      ? new Map<string, boolean | undefined>()
+      : undefined;
   let affectedFromBeginning = false;
   let beforeAnyLimit = false;
   for (const event of range.events) {
@@ -703,6 +708,28 @@ function inRange(
     }
     // last_affected ends coverage just *after* the boundary release.
     if (order < 0 || (order === 0 && inclusive)) continue;
+    if (unranked) {
+      const { numeric, qualifier } = mavenVersionParts(boundary)!;
+      const numericOrder =
+        latestNumbers === undefined
+          ? 1
+          : comparePythonVersions(numeric, latestNumbers)!;
+      if (numericOrder < 0) continue;
+      if (numericOrder > 0) {
+        latestNumbers = numeric;
+        start = end = undefined;
+        unranked.clear();
+      }
+      // Distinct unsupported qualifiers cannot be ordered within this group.
+      // An inclusive end at the same release follows its introduction.
+      if (!qualifier) {
+        let affected: boolean | undefined = name === "introduced";
+        if (unranked.has(boundary) && unranked.get(boundary) !== affected)
+          affected = kinds.has("last_affected") ? false : undefined;
+        unranked.set(boundary, affected);
+        continue;
+      }
+    }
     if (name === "introduced") start = later(start, boundary);
     else end = later(end, boundary, inclusive);
   }
@@ -712,12 +739,20 @@ function inRange(
   )
     return;
   if (kinds.has("limit") && !beforeAnyLimit) return false;
-  if (end === undefined) return start !== undefined || affectedFromBeginning;
-  if (start === undefined) return false;
-  const order = compareBound(start, end, kinds.has("last_affected"))!;
-  // OSV doesn't define the order of a fix and introduction at the same release.
-  if (order === 0 && kinds.has("fixed")) return;
-  return order > 0;
+  let affected: boolean | undefined;
+  if (end === undefined)
+    affected = start !== undefined || affectedFromBeginning;
+  else if (start === undefined) affected = false;
+  else {
+    const order = compareBound(start, end, kinds.has("last_affected"))!;
+    // OSV doesn't define the order of a fix and introduction at the same release.
+    if (order !== 0 || !kinds.has("fixed")) affected = order > 0;
+  }
+  if (!unranked?.size) return affected;
+  // Any unranked release or the latest ranked release could come last.
+  const outcomes = new Set(unranked.values());
+  if (start !== undefined || end !== undefined) outcomes.add(affected);
+  if (outcomes.size === 1) return outcomes.values().next().value;
 }
 
 // A single positive range is decisive. Exclusion needs every range to be understood.
