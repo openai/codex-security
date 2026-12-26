@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   estimateScanCost,
   formatScanCost,
@@ -7,6 +7,7 @@ import {
   formatScanCostTokens,
   formatTokenUsage,
   formatUsd,
+  subtractTokenUsage,
   sumScanCostRanges,
   tokenUsage,
 } from "../src/cost-model.js";
@@ -36,6 +37,9 @@ test.each([
   ["gpt-6.1-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
   ["gpt-6.2-sol", [2, 0.1, 2.5, 10], [4, 0.2, 5, 15]],
   ["gpt-6-astra", [10, 1, 12.5, 50], [20, 2, 25, 75]],
+  ["gpt-6.2-astra", [8, 0.4, 10, 40], [16, 0.8, 20, 60]],
+  ["gpt-6.3-astra", [8, 0.4, 10, 40], [16, 0.8, 20, 60]],
+  ["gpt-6.1-terra", [1, 0.05, 1.25, 5], [2, 0.1, 2.5, 7.5]],
   ["gpt-6-luna", [0.1, 0.01, 0.125, 0.5], [0.2, 0.02, 0.25, 0.75]],
   ["gpt-5.6", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
   ["gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
@@ -43,6 +47,7 @@ test.each([
   ["gpt-5.6-luna", [0.2, 0.02, 0.25, 1.2], [0.4, 0.04, 0.5, 1.8]],
   ["gpt-5.6-cyber", [12.5, 1.25, 15.625, 75], null],
   ["gpt-6-cyber", [20, 2, 25, 100], [40, 4, 50, 150]],
+  ["gpt-6.2-cyber", [40, 2, 50, 200], [80, 4, 100, 300]],
   ["openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
   ["us.openai.gpt-5.6-sol", [5.5, 0.55, 6.875, 33], [11, 1.1, 13.75, 49.5]],
   ["global.openai.gpt-5.6-sol", [5, 0.5, 6.25, 30], [10, 1, 12.5, 45]],
@@ -84,10 +89,14 @@ const bedrock =
   "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt";
 test.each([
   ["gpt-6-astra", 13.95, 25.4, "2026-12-04", openai + "/pricing"],
-  ["gpt-6-sol", 2.79, 5.08, "2026-12-04", openai + "/models/gpt-6-sol"],
-  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06", openai + "/models/gpt-6.2-sol"],
+  ["gpt-6-sol", 2.79, 5.08, "2026-12-04", undefined],
+  ["gpt-6.2-sol", 2.77, 5.04, "2026-12-06", undefined],
+  ["gpt-6.2-astra", 11.08, 20.16, "2026-12-24", undefined],
+  ["gpt-6.3-astra", 11.08, 20.16, "2026-12-24", undefined],
+  ["gpt-6.1-terra", 1.385, 2.52, "2026-12-24", undefined],
   ["gpt-5.6-cyber", 18.6875, null, "2026-12-04", openai + "/pricing"],
   ["gpt-6-cyber", 27.9, 50.8, "2026-12-04", openai + "/pricing"],
+  ["gpt-6.2-cyber", 55.4, 100.8, "2026-12-24", undefined],
   [
     "openai.gpt-daybreak-blue-5.6-sol",
     6.138,
@@ -111,7 +120,7 @@ test.each([
   ],
 ] as const)(
   "bounds mixed token charges and cites the pricing source for %s",
-  (model, min, max, asOf, source) => {
+  (model, min, max, asOf, source = openai + "/models/" + model) => {
     expect(estimateScanCost(model, mixedUsage)).toMatchObject({
       model,
       inputTokens: 1_000_000,
@@ -127,7 +136,7 @@ test.each([
 
 test("prices fractional-nanodollar Bedrock rates exactly across token mixes", () => {
   const count = fc.integer({ min: 0, max: 1_000_000_000 });
-  fc.assert(
+  return fc.assert(
     fc.property(
       count,
       count,
@@ -155,7 +164,7 @@ test("prices fractional-nanodollar Bedrock rates exactly across token mixes", ()
         ).toBe(Number(halfNanodollars) / 2_000_000_000);
       },
     ),
-    propertyOptions,
+    propertyOptions(),
   );
 });
 
@@ -186,7 +195,7 @@ test("rejects incomplete or inconsistent token accounting", () => {
   for (const invalid of [
     null,
     { input_tokens: 1 },
-    { ...usage, input_tokens: 99.5 },
+    { ...usage, input_tokens: 99.5, output_tokens: 20.5 },
     { ...usage, cached_input_tokens: -1 },
     { ...usage, cache_write_input_tokens: false, cache_write_tokens: 1 },
     { ...usage, output_tokens: Number.MAX_SAFE_INTEGER + 1 },
@@ -244,16 +253,15 @@ test("formats costs from a nanodollar to thousands of dollars", () => {
 });
 
 const million = { input_tokens: 1_000_000, output_tokens: 0 };
-function withWrites(writes?: number, reported?: boolean) {
+function withWrites(writes?: number) {
   return estimateScanCost("gpt-5.6-sol", {
     ...million,
     cached_input_tokens: 200_000,
     cache_write_input_tokens: writes,
-    cache_write_input_tokens_reported: reported,
   })!;
 }
 
-test("charges known writes and widens the upper estimate for unreported writes", () => {
+test("unreported writes widen the upper estimate compared with a reported zero", () => {
   expect(withWrites().estimatedUsdRange).toMatchObject({
     min: 4.1,
     max: 10.2,
@@ -262,7 +270,24 @@ test("charges known writes and widens the upper estimate for unreported writes",
     min: 4.1,
     max: 8.2,
   });
-  const partial = withWrites(300_000, false);
+});
+
+test("charges the fork for writes that could not have come from its parent", () => {
+  // The parent's 200,000 reads leave at most 800,000 inherited writes.
+  const parent = tokenUsage({
+    ...mixedUsage,
+    cache_write_input_tokens: undefined,
+  })!;
+  const cumulative = tokenUsage({
+    ...mixedUsage,
+    input_tokens: 2_000_000,
+    cached_input_tokens: 400_000,
+    cache_write_input_tokens: 1_100_000,
+  })!;
+  const partial = estimateScanCost(
+    "gpt-5.6-sol",
+    subtractTokenUsage(cumulative, parent),
+  )!;
   expect(partial).toMatchObject({
     cacheWriteInputTokens: 300_000,
     estimatedUsdRange: { min: 4.475, max: 10.2 },

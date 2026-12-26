@@ -9,6 +9,11 @@ import {
   type TerminalStream,
 } from "./terminal-stream.js";
 import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
+import {
+  compareTimestampParts,
+  timestampParts,
+  type TimestampParts,
+} from "./timestamps.js";
 import { isRecord } from "./record.js";
 import type { ScanAuthMode, ScanBudget } from "./api.js";
 import type { ScanModelConfiguration } from "./config.js";
@@ -185,7 +190,7 @@ export class ScanDashboard {
     { width: number; icon: string | undefined; lines: DashboardActivityLine[] }
   >();
   readonly #details: (ScanSessionEvent & {
-    recordedAt: number;
+    recordedAt: TimestampParts;
     row: number;
   })[] = [];
   #detailsCache: {
@@ -709,14 +714,15 @@ export class ScanDashboard {
 
   public recordDetails(session: ScanSessionEvent): void {
     const timestamp = session.event["timestamp"];
-    const recordedAt =
-      typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+    const time =
+      typeof timestamp === "string" ? timestampParts(timestamp) : null;
     const entry = {
       ...session,
       row: 0,
-      recordedAt: Number.isNaN(recordedAt)
-        ? this.#options.clock.now()
-        : recordedAt,
+      recordedAt:
+        time && Number.isFinite(time.milliseconds)
+          ? time
+          : { milliseconds: this.#options.clock.now(), fraction: "" },
     };
     const detailRows = () => this.#activityLines(this.#width()).length;
     const offset = this.#scrollOffset;
@@ -734,7 +740,8 @@ export class ScanDashboard {
     }
     const index =
       this.#details.findLastIndex(
-        (event) => event.recordedAt <= entry.recordedAt,
+        (event) =>
+          compareTimestampParts(event.recordedAt, entry.recordedAt) <= 0,
       ) + 1;
     const anchor =
       firstRow < previousRows && index < this.#details.length
@@ -1265,7 +1272,7 @@ export class ScanDashboard {
 
         const source = worker === undefined ? "main" : `worker ${worker}`;
         const prefix = fitActivityPrefix(
-          `  [${formatLocalTime(recordedAt)}] ${source} · `,
+          `  [${formatLocalTime(recordedAt.milliseconds)}] ${source} · `,
           width,
         );
         const { text: content, markup } = prose
@@ -1453,13 +1460,18 @@ function inlineMarkup(source: string, view: "details" | "activity") {
   const pattern =
     view === "details"
       ? /`([^`\r\n]+)`|\*\*([^*\r\n]+)\*\*/gu
-      : /`([^`\r\n]+)`|\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu;
+      : /`([^`\r\n]+)`|(?<!\u001B)\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu;
   const marks: InlineMark[] = [];
+  const controls = /[\u001B\u0080-\u009F]/gu;
+  const hasControls = source.search(controls) >= 0;
   let text = "";
+  let strippedByPart = "";
   let offset = 0;
   for (const match of source.matchAll(pattern)) {
     const [raw, code, label = "", target] = match;
-    text += stripAnsi(source.slice(offset, match.index));
+    const preceding = stripAnsi(source.slice(offset, match.index));
+    text += hasControls ? preceding.replaceAll(controls, " ") : preceding;
+    if (hasControls) strippedByPart += preceding + stripAnsi(raw);
     const value = terminalText(code ?? label);
     const href = target && safeHyperlinkTarget(target);
     if (code || view === "details" || href)
@@ -1471,7 +1483,15 @@ function inlineMarkup(source: string, view: "details" | "activity") {
     text += value;
     offset = match.index + raw.length;
   }
-  text += source.slice(offset);
+  const tail = source.slice(offset);
+  // A control spanning Markdown boundaries can hide a label or move its link.
+  if (
+    hasControls &&
+    offset > 0 &&
+    strippedByPart + stripAnsi(tail) !== stripAnsi(source)
+  )
+    return { text: source };
+  text += tail;
   if (!marks.length) return { text };
 
   // Wrapping can drop whitespace between rows. Locate the next row in source
@@ -1490,8 +1510,17 @@ function inlineMarkup(source: string, view: "details" | "activity") {
       mark && mark.start < cursor;
       mark = marks[++next]
     ) {
-      if (mark.start >= start && mark.start + mark.text.length <= cursor)
-        row.push({ ...mark, start: prefix + mark.start - start });
+      const end = mark.start + mark.text.length;
+      const from = Math.max(start, mark.start);
+      const to = Math.min(cursor, end);
+      if (from < to)
+        row.push({
+          start: prefix + from - start,
+          text: mark.text.slice(from - mark.start, to - mark.start),
+          style: mark.style,
+        });
+      // Reopen a wrapped style or link after the next row's prefix.
+      if (end > cursor) break;
     }
     return row.length ? row : undefined;
   }

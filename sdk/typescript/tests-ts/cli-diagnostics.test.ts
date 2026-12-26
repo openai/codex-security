@@ -16,6 +16,34 @@ import { runCommand } from "./support/shell.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
 
+const unsafeValue = "\u001b[2J\u009b2J-token=SYNTHETIC_VALUE";
+
+async function cliError(cwd: string, args: string[]) {
+  const { status, stderr, stdout } = await runCommand(
+    process.execPath,
+    [join(import.meta.dir, "..", "src", "cli.ts"), ...args],
+    {
+      cwd,
+      env: {
+        ...process.env,
+        CODEX_HOME: join(cwd, "home"),
+        CODEX_SECURITY_STATE_DIR: join(cwd, "state"),
+      },
+      timeout: 30_000,
+    },
+  );
+  expect(status, stderr).toBe(2);
+  expect(stdout).toBe("");
+  return stderr;
+}
+
+function expectConfigError(stderr: string) {
+  expect(stderr).toContain("config.toml");
+  expect(stderr).toMatch(/provider/i);
+  expect(stderr).toContain("token=SYNTHETIC_VALUE");
+  expect(stderr).not.toMatch(/[\u001b\u009b]/u);
+}
+
 describe("CLI diagnostics", () => {
   test.each([
     ["--scan", ["patch", "--scan", "first", "--scan=second"]],
@@ -61,37 +89,17 @@ describe("CLI diagnostics", () => {
       const directory = await temporaryDirectory("codex-security-export-cli-");
       const home = join(directory, "home");
       await mkdir(home, { mode: 0o700 });
-      const scan = join(
-        directory,
-        "missing-\u001b[2J\u009b2J-token=SYNTHETIC_VALUE",
-      );
-      const result = await runCommand(
-        process.execPath,
-        [
-          join(import.meta.dir, "..", "src", "cli.ts"),
-          "export",
-          scan,
-          "--output",
-          join(directory, "results.sarif"),
-        ],
-        {
-          env: {
-            ...process.env,
-            CODEX_HOME: home,
-            CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-          },
-          cwd: directory,
-          timeout: 30_000,
-        },
-      );
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stdout).toBe("");
-      expect(result.stderr).toContain(
-        "expected an existing non-symlink directory",
-      );
-      expect(result.stderr).toContain("No such file or directory");
-      expect(result.stderr).toContain("token=SYNTHETIC_VALUE");
-      expect(result.stderr).not.toMatch(/[\u001b\u009b]/u);
+      const scan = join(directory, "missing-" + unsafeValue);
+      const stderr = await cliError(directory, [
+        "export",
+        scan,
+        "--output",
+        join(directory, "results.sarif"),
+      ]);
+      expect(stderr).toContain("non-symlink directory");
+      expect(stderr).toContain("No such file or directory");
+      expect(stderr).toContain("token=SYNTHETIC_VALUE");
+      expect(stderr).not.toMatch(/[\u001b\u009b]/u);
     },
   );
 
@@ -108,38 +116,17 @@ describe("CLI diagnostics", () => {
       join(repository, "synthetic.ts"),
       "export const value = 1;\n",
     );
-    await writeFile(
-      join(home, "config.toml"),
-      'synthetic = "\u001b[2J\u009b2J-token=SYNTHETIC_VALUE',
-    );
-    const result = await runCommand(
-      process.execPath,
-      [
-        join(import.meta.dir, "..", "src", "cli.ts"),
-        "scan-components",
-        repository,
-        "--auto",
-        "--plan-only",
-        "--headless",
-        "--output-dir",
-        join(directory, "output"),
-      ],
-      {
-        env: {
-          ...process.env,
-          CODEX_HOME: home,
-          CODEX_SECURITY_STATE_DIR: join(directory, "state"),
-        },
-        cwd: directory,
-        timeout: 30_000,
-      },
-    );
-    expect(result.status, result.stderr).toBe(2);
-    expect(result.stderr).toContain(
-      "Could not read the configured Codex provider from",
-    );
-    expect(result.stderr).toContain("token=SYNTHETIC_VALUE");
-    expect(result.stderr).not.toMatch(/[\u001b\u009b]/u);
+    await writeFile(join(home, "config.toml"), 'synthetic = "' + unsafeValue);
+    const stderr = await cliError(directory, [
+      "scan-components",
+      repository,
+      "--auto",
+      "--plan-only",
+      "--headless",
+      "--output-dir",
+      join(directory, "output"),
+    ]);
+    expectConfigError(stderr);
   });
 
   test("escapes malformed configuration source in matching diagnostics", async () => {
@@ -147,10 +134,7 @@ describe("CLI diagnostics", () => {
     const directory = await temporaryDirectory("codex-security-config-source-");
     const home = join(directory, "home");
     await mkdir(home, { mode: 0o700 });
-    await writeFile(
-      join(home, "config.toml"),
-      'synthetic = "\u001b[2J\u009b2J-token=SYNTHETIC_VALUE',
-    );
+    await writeFile(join(home, "config.toml"), 'synthetic = "' + unsafeValue);
     const deps = dependencies({
       currentDirectory: directory,
       environment: {
@@ -167,11 +151,7 @@ describe("CLI diagnostics", () => {
       }),
     });
     const { stderr } = await expectCliExit(2, args, deps);
-    expect(stderr).toContain(
-      "Could not read the configured Codex provider from",
-    );
-    expect(stderr).toContain("token=SYNTHETIC_VALUE");
-    expect(stderr).not.toMatch(/[\u001b\u009b]/u);
+    expectConfigError(stderr);
   });
 
   test.skipIf(process.platform === "win32")(
@@ -180,10 +160,7 @@ describe("CLI diagnostics", () => {
       const directory = await temporaryDirectory(
         "codex-security-config-diagnostic-",
       );
-      const home = join(
-        directory,
-        "synthetic-\u001b[2J\u009b2J-token=SYNTHETIC_VALUE-home",
-      );
+      const home = join(directory, "synthetic-" + unsafeValue + "-home");
       await mkdir(home);
       await writeFile(join(home, "config.toml"), "synthetic = [");
       const deps = dependencies({
@@ -199,11 +176,8 @@ describe("CLI diagnostics", () => {
         ["validate", "Synthetic finding"],
         deps,
       );
-      expect(stderr).toContain(
-        "Could not read the configured Codex provider from",
-      );
-      expect(stderr).toContain("token=SYNTHETIC_VALUE-home");
-      expect(stderr).not.toMatch(/[\u001b\u009b]/u);
+      expectConfigError(stderr);
+      expect(stderr).toContain("SYNTHETIC_VALUE-home");
     },
   );
 

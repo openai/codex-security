@@ -4,6 +4,7 @@ import { createDependencySourceWorkTools } from "./analyzers/repository/source-w
 import type { DependencyAttemptStore } from "./attempt-store.js";
 import type { DependencyEvidenceRecord } from "./evidence-sources.js";
 import {
+  graphChangeSchema,
   createDependencyGraphEvidenceTools,
   type DependencyEvidenceGraph,
 } from "./graph-evidence.js";
@@ -82,8 +83,13 @@ export function createInvestigationWorkspace(options: {
     const g = await openInvestigationGraph(options, true, {
       productionDiscovery: false,
       // Rebuild immutable inputs once, before replaying any journal entries.
-      journal: (apply, entry) =>
-        seeding && entry !== undefined ? apply(entry) : changes(apply, entry),
+      journal: (apply, entry) => {
+        if (entry !== undefined && !graphChangeSchema.validate(entry))
+          throw new Error("Invalid graph entry");
+        return seeding && entry !== undefined
+          ? apply(entry)
+          : changes(apply, entry);
+      },
     });
     options.seedGraph?.(g);
     seeding = false;

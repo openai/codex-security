@@ -213,6 +213,7 @@ export function registerCompactArtifactTools(
         scanId: input.scanId,
         scanDir: context.root,
         targetPath: context.repoRoot,
+        sealManifestDigest: context.sealManifestDigest,
       });
       return validation ? { ...completed, validation } : completed;
     }),

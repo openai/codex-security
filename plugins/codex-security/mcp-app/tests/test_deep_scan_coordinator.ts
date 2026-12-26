@@ -1238,13 +1238,14 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     let failures = 0,
       finishes = 0,
       reads = 0;
+    const progressAcks: unknown[] = [];
     const persisted = new WorkbenchDeepScanStore(
       async (command: string, fields: Record<string, unknown>) => {
         switch (command) {
           case "claim-deep-scan-coordinator":
             return { deepScan: run, coordinatorDisposition: "claimed" };
           case "update-progress":
-            assert.equal(fields.ackOnly, true);
+            progressAcks.push(fields.ackOnly);
             if (point === "failure write") throw new Error("original failure");
             throw stale;
           case "finish-deep-scan":
@@ -1291,6 +1292,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     assert.equal(terminal.coordinatorGeneration, 3);
     assert.equal(registry.get(run.scanId), undefined);
     assert.equal(persisted.coordinatorGeneration(run.scanId), undefined);
+    assert.deepEqual(progressAcks, point === "retried finish" ? [] : [true]);
     assert.equal(failures, point === "failure write" ? 1 : 0);
     assert.equal(finishes, point === "retried finish" ? 2 : 0);
   });

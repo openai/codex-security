@@ -35,6 +35,7 @@ import {
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
 import { importSource } from "./import-module.ts";
+import { resolveDeepWorkerParentSandbox } from "./support/parent-sandbox.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-settings.ts";
@@ -77,9 +78,6 @@ import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.t
 import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
 import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
-const { resolveDeepWorkerParentSandbox } = await importSource(
-  "src/deep-scan/parent-sandbox.ts",
-);
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
 const nativeLauncher = path.join(
   path.dirname(sdkRequire.resolve("@openai/codex/package.json")),
