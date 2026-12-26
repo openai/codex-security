@@ -139,7 +139,7 @@ function quantity(count: unknown, noun: string, suffix = "s") {
 
 const shortId = (value: unknown) => clean(value).slice(0, 8);
 
-function savedMilliseconds(value: string, rounding: "floor" | "ceil") {
+export function savedMilliseconds(value: string, rounding: "floor" | "ceil") {
   const time = historicalTime(value);
   if (!time) return Date.parse(value);
   const millis = Number(time.fraction.slice(0, 3).padEnd(3, "0"));

@@ -521,6 +521,7 @@ import {
 import { sendFeedback } from "./feedback.js";
 import {
   renderScanHistory,
+  savedMilliseconds,
   savedScanTimestamps,
   type HistoryCommand,
 } from "./scan-history-renderer.js";
@@ -948,7 +949,7 @@ function publicationDestination(
 }
 
 function publicationScanAge(timestamp: string, now: number): string {
-  const completedAt = Date.parse(timestamp);
+  const completedAt = savedMilliseconds(timestamp, "ceil");
   if (!Number.isFinite(completedAt)) return "unknown";
 
   const elapsed = Math.max(0, now - completedAt);
