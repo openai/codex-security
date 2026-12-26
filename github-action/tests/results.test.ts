@@ -1,6 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import fs, { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
@@ -352,6 +353,34 @@ test('SARIF preparation stages migrated bytes and preserves current exports', as
   await chmod(value.sarifPath, 0o400);
   assert.equal((await analyze()).sarifUploadReady, true);
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
+});
+
+test('read-only fallback accepts only write permission errors and cannot migrate SARIF', async t => {
+  const {value, analyze} = await fixture(t);
+  const legacy = await readFile(value.sarifPath);
+  const {sarifBytes} = await analyze();
+  assert.ok(sarifBytes);
+
+  const open = fs.open;
+  let failure: unknown;
+  const mocked = t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
+    const [path, flags] = args;
+    if (path === value.sarifPath && typeof flags === 'number' && (flags & fs.constants.O_RDWR)) throw failure;
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+
+  for (failure of [null, {code: 'EACCES'}, Object.assign(new Error(), {code: 'EIO'})]) {
+    assert.equal((await analyze()).sarifUploadReady, false);
+  }
+  for (const code of ['EACCES', 'EPERM', 'EROFS']) {
+    failure = Object.assign(new Error(), {code});
+    assert.deepEqual((await analyze()).sarifBytes, sarifBytes);
+  }
+  await writeFile(value.sarifPath, legacy);
+  assert.equal((await analyze()).sarifUploadReady, false);
+  assert.deepEqual(await readFile(value.sarifPath), legacy);
 });
 
 test('SARIF preparation never rewrites linked report files', async t => {
