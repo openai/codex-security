@@ -14,11 +14,11 @@ COPY package.json /build/package.json
 COPY sdk/typescript/package.json sdk/typescript/pnpm-lock.yaml sdk/typescript/pnpm-workspace.yaml ./
 COPY plugins/codex-security/mcp-app/package.json plugins/codex-security/mcp-app/pnpm-lock.yaml plugins/codex-security/mcp-app/pnpm-workspace.yaml /build/plugins/codex-security/mcp-app/
 
-RUN npm install --global --no-audit --no-fund corepack@0.36.0 \
+RUN npm install --global --ignore-scripts --no-audit --no-fund corepack@0.36.0 \
     && corepack enable \
     && corepack prepare "$(node --print 'require("/build/package.json").packageManager')" --activate \
     && pnpm install --frozen-lockfile --ignore-scripts \
-    && pnpm --dir /build/plugins/codex-security/mcp-app install --frozen-lockfile
+    && pnpm --dir /build/plugins/codex-security/mcp-app install --frozen-lockfile --ignore-scripts
 
 COPY sdk/typescript/ ./
 COPY plugins/codex-security/ /build/plugins/codex-security/
@@ -66,7 +66,7 @@ USER 10001:10001
 # Local and pull request builds package the current checkout.
 FROM runtime AS scanner
 RUN --mount=type=bind,from=package,source=/build/package,target=/tmp/codex-security-package \
-    npm install --global --include=optional --no-audit --no-fund \
+    npm install --global --ignore-scripts --include=optional --no-audit --no-fund \
         /tmp/codex-security-package/*.tgz \
     && node /usr/local/lib/node_modules/@openai/codex-security/node_modules/@openai/codex/bin/codex.js --version \
     && codex-security --version \
