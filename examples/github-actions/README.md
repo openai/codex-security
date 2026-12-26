@@ -46,8 +46,8 @@ if you prefer a scan step with managed CLI installation and sandbox setup.
 ## Configuration
 
 PR scans compare GitHub's default PR merge checkout against the event's immutable
-base SHA. The workflow skips draft, fork, and Dependabot-triggered PRs; newer
-runs cancel older ones. Uncomment the schedule to enable weekly full scans.
+base SHA. The credentialed `scan` job skips draft, fork, and Dependabot-triggered
+PRs. Newer runs cancel older ones. Uncomment the schedule to enable weekly full scans.
 Scans consume Bedrock inference usage.
 
 The workflow uses standard mode with high reasoning effort. See
@@ -66,9 +66,18 @@ session duration, and IAM role session limit together.
 
 ## Results
 
-Findings are report-only by default. Set `FAIL_ON_SEVERITY: "high"` to fail on
-high or critical findings, then make the check required in your repository rules
-if it should block merging.
+Findings are report-only by default. Set `FAIL_ON_SEVERITY: "high"` to fail the
+scan job on high or critical findings.
+
+To block merges until the scan job succeeds, require
+**Codex Security scan completion** in your repository rules. Requiring `scan`
+alone allows skipped jobs to satisfy the rule. The completion check has no
+token permissions and fails if `scan` fails, is cancelled, or is skipped,
+even when findings are report-only.
+
+Draft, fork, and Dependabot-triggered PRs therefore get a failing completion
+check. Marking a draft ready for review triggers a new run. Before requiring
+the check, decide how to handle PRs that cannot run the credentialed scan.
 
 | CLI exit code | Workflow result                                                           |
 | ------------- | ------------------------------------------------------------------------- |

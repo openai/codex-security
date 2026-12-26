@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import {
+  bindValues,
   stepEnabled,
   parseWorkflow,
   expression,
@@ -174,5 +175,28 @@ test("the credentialed job excludes fork, draft, and Dependabot pull requests", 
     expect(step.env ?? {}).not.toHaveProperty("GH_TOKEN");
     expect(step.env ?? {}).not.toHaveProperty("GITHUB_TOKEN");
     if (step.uses) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);
+  }
+});
+
+test("the required completion check runs even if the scan is skipped and passes only on success", () => {
+  const completion = workflow.jobs["scan-completion"]!;
+  expect(completion).toBeDefined();
+  expect(completion.name).toBe("Codex Security scan completion");
+  expect(completion.needs).toBe("scan");
+  expect(completion.if).toBe("always()");
+  expect(completion.permissions).toEqual({});
+  expect(completion.secrets).toBeUndefined();
+  expect(completion["continue-on-error"]).toBeFalsy();
+  expect(completion.steps).toHaveLength(1);
+  const check = completion.steps![0]!;
+  expect(check.uses).toBeUndefined();
+  expect(check.if).toBeUndefined();
+  expect(check["continue-on-error"]).toBeFalsy();
+
+  const directory = temporaryDirectories.create("scan completion ");
+  for (const result of ["skipped", "failure", "cancelled", "success"]) {
+    const env = bindValues(check.env, { needs: { scan: { result } } });
+    const { status } = runWorkflowScript(directory, check.run, env);
+    expect(status, result).toBe(result === "success" ? 0 : 1);
   }
 });

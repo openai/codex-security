@@ -148,3 +148,18 @@ jobs:
             ${{ runner.temp }}/codex-security-scan/report.md
             ${{ runner.temp }}/codex-security-scan/scan-manifest.json
             ${{ runner.temp }}/codex-security-scan/findings.json
+
+  # Require this check in repository rules because GitHub accepts skipped jobs.
+  scan-completion:
+    name: Codex Security scan completion
+    needs: scan
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Check the scan result
+        env:
+          SCAN_RESULT: ${{ needs.scan.result }}
+        run: |
+          echo "Scan job result: $SCAN_RESULT"
+          test "$SCAN_RESULT" = success
