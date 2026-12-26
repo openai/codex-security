@@ -1069,6 +1069,15 @@ describe("patch outcomes", () => {
     f.git("config", "user.name", "Fixture");
     f.git("config", "user.email", "fixture@example.com");
     f.git("config", "core.hooksPath", ".git/hooks");
+    const callback = f.path(".git/configured-hook");
+    f.git("config", "hook.Check.command", "printf ok > .git/configured-hook");
+    for (const event of ["pre-commit", "reference-transaction", "pre-push"])
+      f.git("config", "--add", "hook.Check.event", event);
+    // Older Git versions ignore named hooks. Compare push with a native run.
+    await writeFile(callback, "");
+    f.git("update-ref", "refs/heads/control", "HEAD");
+    const nativeResult = await readFile(callback, "utf8");
+    await writeFile(callback, "");
     await mkdir(f.path(".git/hooks"), { recursive: true });
     await writeFile(f.path(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", {
       mode: 0o755,
@@ -1085,6 +1094,12 @@ describe("patch outcomes", () => {
     );
     await runRepositoryCommand(
       "git",
+      ["update-ref", "refs/heads/control", "HEAD"],
+      f.directory,
+    );
+    expect(await readFile(callback, "utf8")).toBe("");
+    await runRepositoryCommand(
+      "git",
       ["push", remote, "HEAD:refs/heads/patch"],
       f.directory,
       {
@@ -1092,6 +1107,7 @@ describe("patch outcomes", () => {
       },
     );
     expect(await readFile(f.path(".git/push-hook"), "utf8")).toBe("ok");
+    expect(await readFile(callback, "utf8")).toBe(nativeResult);
   });
 
   test("standard snapshots recheck filter configuration after patching", async () => {
