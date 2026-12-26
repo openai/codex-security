@@ -2,8 +2,8 @@ import { Cli, Completions, Help, SyncSkills, z } from "incur";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
-import { registerMcp } from "./cli-mcp.js";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { mcpRegistrationOptions, registerMcp } from "./cli-mcp.js";
 import { CLI_NAME } from "./version.js";
 
 export const MCP_SERVER_NAME = "codex-security";
@@ -66,10 +66,12 @@ const scope = z
   .optional()
   .describe("Apply to the current user or project (default: user).");
 const noGlobal = z.boolean().optional().describe("Alias for --scope project.");
-function projectScope(options: {
-  scope?: "project" | "user" | undefined;
-  noGlobal?: boolean | undefined;
-}) {
+const scopeOptions = z.object({ scope, noGlobal });
+const skillsAddOptions = z.object({ depth, ...scopeOptions.shape });
+const mcpAddOptions = mcpRegistrationOptions.extend(scopeOptions.shape);
+const mcpAlias = { command: "c" };
+
+function projectScope(options: z.infer<typeof scopeOptions>) {
   if (options.noGlobal && options.scope === "user")
     throw new Error("--scope user conflicts with --no-global.");
   return options.noGlobal === true || options.scope === "project";
@@ -124,18 +126,18 @@ export const INSPECTION_FLAGS = Object.entries(inspectionOptions).flatMap(
   },
 );
 const outputOptions = { ...formatOptions, ...inspectionOptions };
-const options = {
-  ...outputOptions,
-  depth: string,
-  scope: string,
-  all: boolean,
-  exec: string,
-  package: string,
-  arg: { ...string, multiple: true },
-  "no-global": boolean,
-  command: { ...string, short: "c" },
-  agent: { ...string, multiple: true },
-} as const;
+const options: ParseArgsOptionsConfig = { ...outputOptions };
+// Node only needs token boundaries. Incur parses the original arguments,
+// including repeated --agent and --arg values.
+for (const [name, field] of Object.entries({
+  ...skillsAddOptions.shape,
+  ...mcpAddOptions.shape,
+})) {
+  options[name === "noGlobal" ? "no-global" : name] = {
+    type: field.unwrap().type === "boolean" ? "boolean" : "string",
+    ...(name === "command" ? { short: mcpAlias.command } : {}),
+  };
+}
 
 export function isJsonFormat(
   format: string | undefined,
@@ -259,7 +261,7 @@ function integrationGroups(
     .command("add", {
       description:
         "Install generated CLI guidance for the current user or project.",
-      options: z.object({ depth, scope, noGlobal }),
+      options: skillsAddOptions,
       async run({ options }) {
         const { depth } = options;
         const local = projectScope(options);
@@ -334,42 +336,8 @@ function integrationGroups(
     .command("add", {
       description:
         "Register the read-only info tool with detected clients. Defaults to absolute paths for the current runtime and CLI. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
-      options: z.object({
-        agent: z
-          .array(z.string().min(1))
-          .optional()
-          .describe("Select an agent. Repeat for additional agents."),
-        all: z
-          .boolean()
-          .optional()
-          .describe("Register all compatible clients in the selected scope."),
-        exec: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Executable name or path, passed literally."),
-        package: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Run this npm package with npx."),
-        arg: z
-          .array(z.string())
-          .optional()
-          .describe(
-            "Argument passed literally to --exec or --package. Repeat in order; use --arg=VALUE for flags.",
-          ),
-        command: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            "Launcher command line or HTTP(S) URL. For literal arguments use --exec and --arg.",
-          ),
-        scope,
-        noGlobal,
-      }),
-      alias: { command: "c" },
+      options: mcpAddOptions,
+      alias: mcpAlias,
       async run({ options }) {
         const result = await registerMcp(
           MCP_SERVER_NAME,
@@ -596,7 +564,7 @@ export async function serveIntegration(
   if (!integration) return false;
   const section = group === "mcp" ? mcp : skills;
   const [, verb] = positionals;
-  if (!verb && !values.version) {
+  if (!verb && !values["version"]) {
     const invalid = tokens.find(
       (token) =>
         token.kind === "option" && !Object.hasOwn(outputOptions, token.name),

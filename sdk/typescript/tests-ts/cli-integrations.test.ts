@@ -401,6 +401,7 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
         ['--command=/usr/bin/node "server entry.js" --mcp'],
         { command: "/usr/bin/node", args: ["server entry.js", "--mcp"] },
       ],
+      [["-c", "server --mcp"], { command: "server", args: ["--mcp"] }],
     ] as const) {
       await expectCliExit(
         0,
