@@ -8,7 +8,11 @@ import {
   groupOsvAliases,
   osvLeadRecord,
 } from "./validation/advisory.js";
-import { type DependencyPackage, pythonName } from "./validation/package.js";
+import {
+  advisoryKey,
+  type DependencyPackage,
+  pythonName,
+} from "./validation/package.js";
 
 export const packagePin = z.object({
   ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
@@ -110,7 +114,7 @@ export async function matchDependencies(
   request: LeadRequest = fetch,
   onInconclusive?: (comparison: InconclusiveComparison) => void,
 ) {
-  const releases = Map.groupBy(pins, packageKey);
+  const releases = Map.groupBy(pins, advisoryKey);
   const matches = new Set<InstalledPackage>();
   const advisories: MatchedAdvisory[] = [];
   let inconclusive = 0;
@@ -123,8 +127,7 @@ export async function matchDependencies(
       for (const entry of record.affected ?? []) {
         // One advisory can appear in more than one ecosystem archive.
         if (entry.package?.ecosystem !== ecosystem) continue;
-        const key = packageKey(entry.package);
-        const versions = releases.get(key);
+        const versions = releases.get(advisoryKey(entry.package));
         if (!versions) continue;
         const affected = [];
         for (const pin of versions) {
@@ -138,20 +141,18 @@ export async function matchDependencies(
             affected.push(pin);
             matches.add(pin);
           } else if (match === undefined) {
-            undecided.push({ key, pin, entry });
+            undecided.push({ key: packageKey(pin), pin, entry });
           }
         }
         if (!affected.length) continue;
-        const severity =
+        const severity = (
           entry.database_specific?.severity ??
           record.database_specific?.severity ??
-          "UNRATED";
-        selected.push({
-          key,
-          severity: severity.toUpperCase(),
-          symbols: affectedSymbols(entry),
-          pins: affected,
-        });
+          "UNRATED"
+        ).toUpperCase();
+        const symbols = affectedSymbols(entry);
+        for (const [key, pins] of Map.groupBy(affected, packageKey))
+          selected.push({ key, severity, symbols, pins });
       }
       // A match in any affected entry settles this release for this advisory.
       for (const { key, pin, entry } of undecided) {

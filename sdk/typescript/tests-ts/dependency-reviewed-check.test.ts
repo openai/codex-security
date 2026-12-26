@@ -1468,6 +1468,7 @@ dependencies:
     ["mirror/pnpm-lock.yaml", 4, "npm", "4.1.1"],
     ["yarn.lock", 4, "npm", "4.0.2"],
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
+    ["Cargo.lock", 6, "crates.io", "4.0.3", "Fixture_Parser"],
     ["packages.lock.json", 1, "NuGet", "4.0.5"],
     ["Pipfile.lock", 1, "PyPI", "4.0.6"],
     ["requirements.txt", 2, "PyPI", "4.0.9"],
@@ -1515,7 +1516,8 @@ dependencies:
     { version: "2.0.0" },
   );
   const alias = { ...f.scope, component: "Fixture_Parser" };
-  await verify(running, { scope: { ...alias, ecosystem: "PyPI" } });
+  for (const ecosystem of ["PyPI", "crates.io"])
+    await verify(running, { scope: { ...alias, ecosystem } });
   await expect(verify(running, { scope: alias })).rejects.toThrow("version");
   for (const version of ["2.0.0", "3.0.0"])
     await expect(verify(deployed, { version })).rejects.toThrow("version");
