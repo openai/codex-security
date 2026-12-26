@@ -1066,6 +1066,8 @@ describe("patch outcomes", () => {
     await using f = await repositoryFixture();
     const remote = join(dirname(f.directory), "remote.git");
     f.git("init", "--quiet", "--bare", remote);
+    f.git("config", "user.name", "Fixture");
+    f.git("config", "user.email", "fixture@example.com");
     f.git("config", "core.hooksPath", ".git/hooks");
     await mkdir(f.path(".git/hooks"), { recursive: true });
     await writeFile(f.path(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", {
