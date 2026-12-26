@@ -1,3 +1,4 @@
+import { posix, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { CodexSecurityError } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
@@ -78,7 +79,7 @@ function parseSource(source: unknown) {
   const windows = windowsPath.test(root);
   const absoluteRoot = windows || root.startsWith("/");
   if (windows) root = root.replaceAll("\\", "/");
-  const checkout = directory && absoluteRoot ? root.replace(/\/?$/u, "/") : "";
+  const checkout = directory && absoluteRoot;
   const fileTarget =
     type === "file" && absoluteRoot ? rootKey(root, windows) : "";
   function relativeFileAlias(path: string) {
@@ -90,13 +91,28 @@ function parseSource(source: unknown) {
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
   // Windows roots are case-insensitive. Preserve filename and member spelling.
   const fold = (s: string) => (windows ? s.toLowerCase() : s);
-  const prefix = fold(checkout);
+  const prefixes = new Set<string>();
+  if (checkout) {
+    // Syft may keep the supplied root spelling or emit its clean form.
+    // Never collapse parent steps across a possible symlink.
+    prefixes.add(fold(root.replace(/\/?$/u, "/")));
+    if (!root.split("/").includes("..")) {
+      const clean = windows
+        ? win32.normalize(root).replaceAll("\\", "/")
+        : posix.normalize(root);
+      prefixes.add(fold(clean.replace(/\/?$/u, "/")));
+    }
+  }
   function native(value: unknown, windowsNames: boolean, stripRoot = true) {
     let name = text(value) ?? "";
     if (windowsNames) name = name.replaceAll("\\", "/");
-    return stripRoot && fold(name.slice(0, checkout.length)) === prefix
-      ? name.slice(checkout.length)
-      : name;
+    if (stripRoot)
+      for (const prefix of prefixes) {
+        if (fold(name.slice(0, prefix.length)) !== prefix) continue;
+        const suffix = name.slice(prefix.length);
+        return prefix === "/" ? suffix : suffix.replace(/^\/+/u, "");
+      }
+    return name;
   }
   function location(value: unknown, java: boolean, windowsVirtual: boolean) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
@@ -175,6 +191,14 @@ function parseSource(source: unknown) {
       return rootKey(unc ? s : s.replace(/^\.?\//u, ""), windowsNames);
     }
     const path = name(native(virtual, windowsNames));
+    const absolute =
+      windowsPath.test(virtual) ||
+      virtual.startsWith("/") ||
+      (windowsNames && virtual.startsWith("\\"));
+    const relativeTarget =
+      type === "file" && !absoluteRoot && !absolute
+        ? relative(native(root, windowsNames))
+        : null;
     // Java metadata names one archive. Resolve the longest complete outer
     // name (which may itself contain !/) before expanding the member once.
     const unique = new Map<string, (typeof rows)[number]>();
@@ -183,7 +207,16 @@ function parseSource(source: unknown) {
     for (const row of rows) {
       const key = JSON.stringify([row.outer, row.entry]);
       if (row.path || !unique.has(key)) unique.set(key, row);
-      for (const alias of [row.outer, row.raw, row.file]) {
+      const aliases = [row.outer, row.raw, row.file];
+      // A relative file target can name an absolute outer location. Match
+      // its entire path and let competing locations tie instead of guessing.
+      if (
+        relativeTarget &&
+        (row.outer.startsWith("/") || windowsPath.test(row.outer)) &&
+        row.outer.endsWith("/" + relativeTarget)
+      )
+        aliases.push(relativeTarget);
+      for (const alias of aliases) {
         const parent = name(alias);
         const end = parent.length;
         if (!end || end < boundary || !namesArchive(path, parent)) continue;
@@ -195,10 +228,6 @@ function parseSource(source: unknown) {
     }
     // With no absolute target, match a complete relative outer path before
     // the first member.
-    const absolute =
-      windowsPath.test(virtual) ||
-      virtual.startsWith("/") ||
-      (windows && virtual.startsWith("\\"));
     if (!boundary && !absolute && fileTarget && unique.size === 1) {
       // Match the declared file, even if a directory literally ends in "!".
       const [key, row] = unique.entries().next().value!;

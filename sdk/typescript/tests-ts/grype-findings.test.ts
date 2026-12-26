@@ -317,6 +317,37 @@ test("absolute Java metadata identifies the complete relative file without inven
 });
 
 test.each([
+  ["dist/app.war", "/checkout/dist/app.war"],
+  ["dist!/app.war", "/checkout/dist!/app.war"],
+  ["dist\\app.war", "C:\\checkout\\dist\\app.war"],
+  ["dist\\app.war", "\\\\host\\share\\dist\\app.war"],
+] as const)(
+  "relative Java metadata for %s identifies the absolute file %s",
+  (target, path) => {
+    const ids = (outer: string, paths: string[] = [path]) =>
+      normalizeGrypeFindings({
+        source: { type: "file", target },
+        matches: ["a.jar", "A.jar"].map((member) =>
+          match({
+            type: "java-archive",
+            name: "parser",
+            locations: paths.map((path) => ({ path })),
+            metadata: { virtualPath: outer + "!/lib/" + member },
+          }),
+        ),
+      }).findings.map((row) => row.source_finding_id);
+    const expected = ids(path);
+    expect(expected).toHaveLength(2);
+    expect(ids(target, [path, path])).toEqual(expected);
+    expect(ids("app.war")).toHaveLength(1);
+    expect(
+      ids(target, [path, path.replace("dist", "other/dist")]),
+    ).toHaveLength(1);
+    expect(ids(target, [path.replace("dist", "otherdist")])).toHaveLength(1);
+  },
+);
+
+test.each([
   ["/checkout/", "dist/app.war"],
   ["c:/checkout/", "dist/app.war"],
   ["//host/share/checkout/", "dist/app.war"],
@@ -573,6 +604,19 @@ test("directory locations resolve relative to the scan root and identify the loc
     const row = at(root + accessPath);
     expect(row.source_finding_id).toBe(initial.source_finding_id);
     expect(row.evidence.packages![0]!.manifest_path).toBe(path);
+    const sep = target.includes("\\") ? "\\" : "/";
+    for (const suffix of [sep + ".", sep + sep]) {
+      const spelling = target + suffix;
+      for (const prefix of [root, spelling]) {
+        const normalized = project(
+          { locations: [bin, { path: prefix + accessPath }] },
+          spelling,
+        );
+        expect(normalized.source_finding_id).toBe(row.source_finding_id);
+        expect(normalized.evidence.locations).toEqual(row.evidence.locations);
+        expect(normalized.evidence.packages![0]!.manifest_path).toBe(path);
+      }
+    }
     if (target === "/checkout")
       expect(at("/CHECKOUT" + accessPath).evidence.locations).toHaveLength(1);
     for (const outside of ["-old", "/.."])
