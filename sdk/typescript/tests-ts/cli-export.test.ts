@@ -50,12 +50,12 @@ const temporaryDirectory = useTestDirectory(
 describe("CLI", () => {
   test("exports a legacy scan directory without workbench access or artifact changes", async () => {
     const directory = await copyCompletedScan(await temporaryDirectory());
-    const snapshot = async () =>
-      Promise.all(
-        (await readdir(directory))
-          .sort()
-          .map(async (file) => [file, await readFile(join(directory, file))]),
-      );
+    const snapshot = async () => {
+      const files = new Map<string, Buffer>();
+      for (const file of await readdir(directory))
+        files.set(file, await readFile(join(directory, file)));
+      return files;
+    };
     const before = await snapshot();
     const deps = dependencies();
     deps.createSecurity = mustNotInitializeCodex;
@@ -64,11 +64,10 @@ describe("CLI", () => {
       throw new Error("Synthetic workbench history is unavailable");
     });
 
-    const findings = await readFile(join(directory, "findings.json"));
     const args = ["export", directory, "--export-format=json", "--output=-"];
     for (let attempt = 0; attempt < 2; attempt++) {
       const { stdout } = await expectCliExit(0, args, deps);
-      expect(Buffer.from(stdout)).toEqual(findings);
+      expect(Buffer.from(stdout)).toEqual(before.get("findings.json"));
       expect(await snapshot()).toEqual(before);
     }
     expect(deps.runWorkbench).not.toHaveBeenCalled();

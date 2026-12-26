@@ -197,22 +197,18 @@ test("a fresh history can register a checkout without rebinding unverified legac
   const db = new DatabaseSync(path);
   try {
     completeFirstScanWithFeedback(db);
-    const second = await start(repository, "legacy-second");
-    const third = await start(repository, "legacy-third");
+    await start(repository, "legacy-second");
+    await start(repository, "legacy-third");
+    // All three scans started on the same device. Give each a different saved
+    // device number, as happens across macOS remounts, while retaining the inode.
     db.exec(`
       UPDATE security_targets SET repository_identity=NULL;
       UPDATE scans SET status='complete', completed_at=started_at,
-        repository_generation=NULL, target_volume_uuid=NULL;`);
-    // On macOS a remount can change just the device, leaving the inode intact.
+        repository_generation=NULL, target_volume_uuid=NULL,
+        target_device=target_device+rowid;`);
     // On Linux a device change alone does not invalidate the checkout.
     if (process.platform === "linux")
       db.exec("UPDATE scans SET target_inode=0");
-    const setDevice = db.prepare(
-      "UPDATE scans SET target_device=target_device+? WHERE id=?",
-    );
-    setDevice.run(1, legacy.scanId);
-    setDevice.run(2, second.scanId);
-    setDevice.run(3, third.scanId);
   } finally {
     db.close();
   }
