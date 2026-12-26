@@ -3,6 +3,7 @@ import type { ExternalImportTarget } from "./external-import-contract.js";
 import type { Provider } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import { isGuid, requiredText, text } from "./scanner-import.js";
+import { checkmarxScanners } from "./checkmarx-evidence.js";
 import { checkmarxOneId } from "./checkmarx-one.js";
 import {
   checkmarxResultViewer,
@@ -16,9 +17,12 @@ import {
 } from "./scanner-repository-url.js";
 
 const nativeId = /^checkmarx-(?:one|cxsast):[a-f0-9]{64}$/u;
+const scannerOrigins = new Set<string>(Object.values(checkmarxScanners));
 
-function checkmarxFormat(value: unknown) {
-  return value === "cxsast-xml" || value === "checkmarx-one-json";
+function checkmarxFormat(
+  value: unknown,
+): value is keyof typeof checkmarxScanners {
+  return typeof value === "string" && Object.hasOwn(checkmarxScanners, value);
 }
 
 function scanKey(value: unknown, xml: boolean) {
@@ -36,8 +40,7 @@ function checkmarxSource(
   const scanner = evidence.details?.scanner_origin;
   const projected =
     nativeId.test(id) ||
-    scanner === "CxSAST" ||
-    scanner === "Checkmarx One SAST" ||
+    (scanner != null && scannerOrigins.has(scanner)) ||
     Boolean(checkmarxResultViewer(data));
   if (
     data &&
@@ -74,19 +77,19 @@ function checkBatchScope(
     claims.set(key, value);
   }
 
-  for (const format of [report?.["format"], ...formats])
-    if (checkmarxFormat(format))
-      claim(
-        "scanner",
-        format === "cxsast-xml" ? "CxSAST" : "Checkmarx One SAST",
-      );
+  function claimFormat(format: unknown) {
+    if (checkmarxFormat(format)) claim("scanner", checkmarxScanners[format]);
+  }
+  claimFormat(report?.["format"]);
+  for (const format of formats) claimFormat(format);
   const sources = [report];
   for (const { evidence } of findings) {
     claim("scanner", evidence.details?.scanner_origin);
     if (evidence.source_data) sources.push(evidence.source_data);
   }
-  if (sources.some(checkmarxResultViewer)) claim("scanner", "CxSAST");
-  const xml = claims.get("scanner") === "CxSAST";
+  const xmlScanner = checkmarxScanners["cxsast-xml"];
+  if (sources.some(checkmarxResultViewer)) claim("scanner", xmlScanner);
+  const xml = claims.get("scanner") === xmlScanner;
   const named =
     xml || sources.some((data) => text(data?.["teamFullPathOnReportDate"]));
   claim("scan", scanKey(report?.["scanId"], xml));

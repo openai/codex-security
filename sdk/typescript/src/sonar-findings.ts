@@ -163,7 +163,7 @@ export function sonarRepositoryUrls(
   return urls;
 }
 
-const pagingSchema = z.object({
+export const sonarPagingSchema = z.object({
   pageIndex: z.int().positive(),
   pageSize: z.int().positive(),
   total: z.int().nonnegative(),
@@ -186,7 +186,7 @@ export function mergeSonarIssueScope(scope: SonarScope, issue: NativeRecord) {
 function readPage(value: unknown) {
   const page = record(value, "Sonar issue search page");
   return {
-    paging: pagingSchema.parse(page["paging"]),
+    paging: sonarPagingSchema.parse(page["paging"]),
     issues: array(page["issues"], "Sonar issues").map((issue) =>
       record(issue, "Sonar issue"),
     ),

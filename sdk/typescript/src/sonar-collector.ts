@@ -15,6 +15,7 @@ import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import {
   completeSonarPages,
   mergeSonarIssueScope,
+  sonarPagingSchema,
   type SonarCapture,
 } from "./sonar-findings.js";
 import { gitOutput } from "./targets.js";
@@ -22,7 +23,6 @@ import {
   inspectTrustedExecutable,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
-import { isSafeNonNegativeInteger } from "./value.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -468,26 +468,23 @@ export async function collectSonarIssues(
       query.set("p", String(index));
       const page = await get(issueSearchPath, query);
       const issues = array(page["issues"], "Sonar issues");
-      const paging = record(page["paging"], "Sonar paging");
-      const size = paging["pageSize"],
-        total = paging["total"];
+      const { data: paging } = sonarPagingSchema.safeParse(
+        record(page["paging"], "Sonar paging"),
+      );
       if (
-        paging["pageIndex"] !== index ||
-        !isSafeNonNegativeInteger(size) ||
-        size === 0 ||
-        !isSafeNonNegativeInteger(total) ||
-        (!issues.length && index * size < total)
+        paging?.pageIndex !== index ||
+        (!issues.length && index * paging.pageSize < paging.total)
       ) {
         throw new CodexSecurityError(
           `Incomplete pagination in Sonar issues page ${index}.`,
         );
       }
       queryPages.push(page);
-      if (total > 10_000)
+      if (paging.total > 10_000)
         throw new CodexSecurityError(
           "Sonar issue search returns at most 10,000 results. Narrow the selection with --sonar-issue KEY or select a different branch or pull request.",
         );
-      if (index * size >= total) break;
+      if (index * paging.pageSize >= paging.total) break;
     }
 
     for (const { issues } of completeSonarPages(queryPages)) {

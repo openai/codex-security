@@ -494,6 +494,12 @@ test("stops at the first incomplete or out-of-window page", async () => {
     [[page("A", 1, 10_001)], "--sonar-issue"],
     [[page("A", 1, 2), page("B", 2, 1)], "paging"],
     [[page("A", 2, 2)], "Incomplete pagination"],
+    [[{ ...page("A"), paging: null }], "Sonar paging must be an object"],
+    [
+      [{ ...page("A"), paging: { pageIndex: 1, pageSize: 0, total: 2 } }],
+      "Incomplete pagination",
+    ],
+    [[page("A", 1, 1.5)], "Incomplete pagination"],
     [[{ ...page("A", 1, 2), issues: [] }], "Incomplete pagination"],
   ] as const) {
     const session = sonarSession(f, { pages: [...pages] });
