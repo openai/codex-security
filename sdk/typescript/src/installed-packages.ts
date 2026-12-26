@@ -185,14 +185,9 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
-  const uvKey = (pin: PackagePin) =>
-    packageKey(pin) + "@" + pythonVersionKey(pin.version);
-  const skipped: { key: string; path: string; host: string }[] = [];
-  const installed = new Map<string, Set<string>>();
+  const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
   async function read({ path, parse, locked }: MetadataFile) {
-    const uv = parse === uvPackages;
-    if (uv) installed.set(posix.dirname(path), new Set());
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
@@ -203,7 +198,7 @@ export async function installedPackages({
         if (!parse) return mavenPackages(path, bytes, signal);
         try {
           const text = bytes.toString("utf8");
-          if (!uv) return parse(text);
+          if (parse !== uvPackages) return parse(text);
           return uvPackages(text, (pin, host) =>
             skipped.push({ key: uvKey(pin), path, host }),
           );
@@ -253,42 +248,65 @@ export async function installedPackages({
   }
   if (malformed.size) {
     incomplete(
-      `Could not parse ${malformed.size} dependency lockfile${malformed.size === 1 ? "" : "s"}: ${examples([...malformed])}.`,
+      `Could not parse ${malformed.size} dependency lockfile${malformed.size === 1 ? "" : "s"}: ${examples(malformed)}.`,
     );
   }
   const packages = [...releases.values()];
   if (skipped.length) {
-    // An installed copy belongs to the nearest uv project. A public pin
-    // in a different project can't account for a private index.
-    for (const pin of packages) {
-      if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
-      const key = uvKey(pin);
-      for (const location of pin.locations) {
-        let dir = posix.dirname(location);
-        while (dir !== "." && !installed.has(dir)) dir = posix.dirname(dir);
-        installed.get(dir)?.add(key);
-      }
-    }
-    const unchecked = skipped.filter(
-      ({ path, key }) =>
-        !malformed.has(path) && !installed.get(posix.dirname(path))?.has(key),
+    const message = uvCoverageWarning(
+      files,
+      packages,
+      skipped.filter(({ path }) => !malformed.has(path)),
     );
-    const count = new Set(unchecked.map(({ key }) => key)).size;
-    if (count) {
-      const paths = examples(unchecked.map(({ path }) => path));
-      const hosts = examples(unchecked.map(({ host }) => host));
-      incomplete(
-        `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${paths} because the index (${hosts}) is not PyPI. Install the project in the checkout to check ${count === 1 ? "it" : "them"}.`,
-      );
-    }
+    if (message) incomplete(message);
   }
   assignPythonSites(packages);
   return packages;
 }
 
-function examples(values: string[]) {
-  const unique = [...new Set(values)].sort();
-  return unique.slice(0, 3).join(", ") + (unique.length > 3 ? ", …" : "");
+type SkippedUvRelease = { key: string; path: string; host: string };
+
+function uvKey(pin: PackagePin) {
+  return packageKey(pin) + "@" + pythonVersionKey(pin.version);
+}
+
+function uvCoverageWarning(
+  files: MetadataFile[],
+  packages: InstalledPackage[],
+  skipped: SkippedUvRelease[],
+) {
+  // Every uv.lock bounds its own project, even if it lists no private releases.
+  const projects = new Map<string, Set<string>>();
+  for (const file of files)
+    if (file.parse === uvPackages)
+      projects.set(posix.dirname(file.path), new Set());
+  for (const pin of packages) {
+    if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
+    const key = uvKey(pin);
+    for (const location of pin.locations) {
+      let dir = posix.dirname(location);
+      while (dir !== "." && !projects.has(dir)) dir = posix.dirname(dir);
+      projects.get(dir)?.add(key);
+    }
+  }
+  const keys = new Set<string>();
+  const paths = new Set<string>();
+  const hosts = new Set<string>();
+  for (const { key, path, host } of skipped) {
+    if (projects.get(posix.dirname(path))?.has(key)) continue;
+    keys.add(key);
+    paths.add(path);
+    hosts.add(host);
+  }
+  const count = keys.size;
+  if (count)
+    return `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${examples(paths)} because the index (${examples(hosts)}) is not PyPI. If you trust the project, run uv sync in its directory and scan again.`;
+}
+
+function examples(values: Set<string>) {
+  return (
+    [...values].sort().slice(0, 3).join(", ") + (values.size > 3 ? ", …" : "")
+  );
 }
 
 function assignPythonSites(packages: InstalledPackage[]) {

@@ -127,6 +127,13 @@ test("dependency alerts names uv releases it skipped until they are installed", 
       `Name: ${name}\nVersion: ${version}\n`,
     );
   }
+  // A project with only public pins is still a separate installation.
+  await mkdir(join(tmp.path, "api/public"));
+  await writeFile(
+    join(tmp.path, "api/public/uv.lock"),
+    pin("codec", pypi, "1.0.0"),
+  );
+  await install("api/public", "codec");
   await install("api/worker", "codec");
   await install("api", "shared");
   await install("api", "codec", "1.0.0+vendor");
