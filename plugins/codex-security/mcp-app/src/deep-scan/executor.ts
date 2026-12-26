@@ -1034,7 +1034,9 @@ export async function codexExecutableDigest(
     pipeline(createReadStream(path), digest, { signal }),
     signal,
   );
-  return digest.read().toString("hex");
+  // The hash stream emits a single Buffer when the pipeline finishes.
+  const bytes = digest.read() as Buffer;
+  return bytes.toString("hex");
 }
 
 // Neither stat nor a closing stream can interrupt an outstanding filesystem read.

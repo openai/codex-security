@@ -1,3 +1,4 @@
+import { isArray } from "../record.ts";
 import { execFileSync } from "node:child_process";
 
 type Volume = { uuid: string; created: number };
@@ -19,7 +20,7 @@ function run(paths) {
 export function macVolumes(paths: string[]): Volume[] | undefined {
   if (process.platform !== "darwin") return;
   try {
-    const result = JSON.parse(
+    const result: unknown = JSON.parse(
       execFileSync(
         "/usr/bin/osascript",
         ["-l", "JavaScript", "-e", readVolumes, ...paths],
@@ -31,9 +32,12 @@ export function macVolumes(paths: string[]): Volume[] | undefined {
         },
       ),
     );
-    if (!Array.isArray(result) || result.length !== paths.length) return;
+    if (!isArray(result) || result.length !== paths.length) return;
     const volumes: Volume[] = [];
-    for (const [id, created] of result) {
+    for (const volume of result) {
+      if (!isArray(volume)) return;
+      const [id, created] = volume;
+      if (typeof id !== "string" || typeof created !== "number") return;
       const uuid = id.replaceAll("-", "").toLowerCase();
       if (
         !/^[a-f0-9]{32}$/u.test(uuid) ||

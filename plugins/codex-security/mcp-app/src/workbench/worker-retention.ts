@@ -9,7 +9,7 @@ import {
 } from "../artifact-scan-draft";
 import { canonicalManifestDigest, contractJson } from "../contract-json";
 import { projectAcceptedReview } from "../deep-scan/artifact-validation";
-import { isRecord } from "../record";
+import { asRecord, isArray, isRecord } from "../record";
 import {
   requestedFindingScope,
   type CompletionScan,
@@ -53,7 +53,7 @@ export function reviewRows(
     );
     for (const [key, rows] of Object.entries(projected)) {
       const output = (coverage[key] ??= []);
-      if (!Array.isArray(output) || !Array.isArray(rows)) return false;
+      if (!isArray(output) || !isArray(rows)) return false;
       output.push(...rows);
     }
     return true;
@@ -70,16 +70,17 @@ export function reviewRows(
   ]) {
     const items = review[key] ?? [],
       output = (coverage[key] ??= []);
-    if (!Array.isArray(items) || !Array.isArray(output)) return false;
+    if (!isArray(items) || !isArray(output)) return false;
     if (!items.length) continue;
-    const byId = new Map(output.map((other) => [other.id, other]));
-    const declared = new Set(items.map((item) => item?.id));
+    const byId = new Map(output.map((other) => [asRecord(other)?.id, other]));
+    const declared = new Set(items.map((item) => asRecord(item)?.id));
     const reserved = new Set<unknown>();
     if (retry && (key === "deferred" || key === "resolvedDeferred")) {
       const other =
         key === "deferred" ? coverage.resolvedDeferred : coverage.deferred;
-      if (Array.isArray(other))
-        for (const task of other) reserved.add(task.id).add(task.candidateId);
+      if (isArray(other))
+        for (const task of other)
+          if (isRecord(task)) reserved.add(task.id).add(task.candidateId);
     }
     const questions =
       retry && key === "openQuestions"
@@ -121,8 +122,13 @@ export function reviewRows(
           ? item.id
           : `saved-${hash("sha256", contractJson(row)).slice(0, 16)}`;
       if (key === "surfaces") row.receiptRefs ??= [];
-      if (key === "deferred" && Array.isArray(item.surfaceIds)) {
-        if (item.surfaceIds.some((id) => !surfaceIds.has(id))) return false;
+      if (key === "deferred" && isArray(item.surfaceIds)) {
+        if (
+          !item.surfaceIds.every(
+            (id): id is string => typeof id === "string" && surfaceIds.has(id),
+          )
+        )
+          return false;
         row.surfaceIds = item.surfaceIds.map((id) => surfaceIds.get(id));
       }
       // Closure rows have a strict two-field schema. Their owner is
@@ -176,7 +182,7 @@ export function projectWorkers(
   const scope = requestedFindingScope(scan);
   if ("has" in scope) return false;
   const findings = result.findings;
-  if (!Array.isArray(findings)) return false;
+  if (!isArray(findings) || !findings.every(isRecord)) return false;
   // A deadline can interrupt the coordinator after it copied a worker report.
   // Compare authored fields before assigning worker IDs and sibling instances.
   const reportKey = (row: Fields) =>

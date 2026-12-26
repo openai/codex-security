@@ -1448,12 +1448,13 @@ export async function blobPreviews(
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
   const result: (BlobPreview | undefined)[] = [];
-  let pending = Buffer.alloc(0),
+  let pending: Buffer = Buffer.alloc(0),
     remaining: number | undefined,
     previewBytes = 0,
     sampler = createSourceSampler();
   try {
-    for await (const chunk of child.stdout) {
+    const stdout: AsyncIterable<Buffer> = child.stdout;
+    for await (const chunk of stdout) {
       pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length) {
         if (remaining === undefined) {

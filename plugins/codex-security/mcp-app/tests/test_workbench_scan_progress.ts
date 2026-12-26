@@ -15,6 +15,38 @@ import {
   migrationsThrough,
 } from "./workbench-database-fixture.ts";
 
+test("model progress preserves saved warnings and rolls back if they are malformed", async (t) => {
+  const { command, openDatabase, request } = await createWorkbenchFixture(t);
+  const {
+    scan: { scanId },
+  } = await command("start-headless-standard-scan", request);
+  const db = openDatabase();
+  const save = db.prepare(`UPDATE scans SET handoff_claim_token=NULL,
+    continuation_thread_id='owner', completion_warnings_json=? WHERE id=?`);
+  const read = () =>
+    db.prepare("SELECT * FROM scan_progress WHERE scan_id=?").get(scanId);
+  const update = () =>
+    command("update-progress", {
+      scanId,
+      modelUpdate: true,
+      modelThreadId: "owner",
+      phase: "discovery",
+    });
+  save.run('["partial",null]', scanId);
+  const before = read();
+  await assert.rejects(
+    update(),
+    /completion warnings must be a list of strings/u,
+  );
+  assert.deepEqual(read(), before);
+  save.run('["partial","other","partial"]', scanId);
+  assert.deepEqual((await update()).scan.warnings, [
+    "partial",
+    "other",
+    "partial",
+  ]);
+});
+
 test("Standard model progress enforces ownership and monotonic counters", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);

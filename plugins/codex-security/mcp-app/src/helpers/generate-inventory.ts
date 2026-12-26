@@ -10,7 +10,7 @@ import {
 import { EOL } from "node:os";
 import { hash } from "node:crypto";
 import { readScanFile } from "../scan-read-root";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import {
   basename,
   dirname,
@@ -133,12 +133,14 @@ async function scanExclusions(): Promise<string[]> {
       if (Number(info.size) !== bytes || info.nlink > 1n) throw invalid;
       const contents = await held.readBytes();
       if (hash("sha256", contents) !== sha256) throw invalid;
-      return JSON.parse(contents.toString()).excludePaths;
+      return asRecord(JSON.parse(contents.toString()))?.excludePaths;
     });
   }
   if (
     !Array.isArray(parsed) ||
-    !parsed.every((path) => typeof path === "string" && path.length > 0)
+    !parsed.every(
+      (path): path is string => typeof path === "string" && path.length > 0,
+    )
   )
     throw new Error("Invalid host-supplied scan exclusions.");
   return parsed;

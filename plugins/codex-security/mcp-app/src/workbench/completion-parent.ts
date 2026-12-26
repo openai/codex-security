@@ -12,14 +12,17 @@ import {
   draftReviewState,
 } from "../sealed-contract";
 import {
-  expectedCoverageMode,
   readCompletionArtifact,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 import { matchesParentCheckpoints } from "./parent-checkpoints";
-import { scanContract, scanRecipe } from "./scan-contract";
+import {
+  expectedCoverageMode,
+  scanContract,
+  scanRecipe,
+} from "./scan-contract";
 import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
@@ -448,7 +451,7 @@ export function captureParent(
 export function parentReview(coverage: Document) {
   const review: Document = { openQuestions: [], ...coverage };
   if (Array.isArray(review.surfaces))
-    review.surfaces = review.surfaces.map((row) => ({
+    review.surfaces = review.surfaces.map((row: Document) => ({
       receiptRefs: [],
       ...row,
     }));

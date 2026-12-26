@@ -31,6 +31,7 @@ import {
   readScan,
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
+  storedReplayPaths,
 } from "./remediation-checkout";
 import type { Attempt } from "./remediation-requests";
 import { checkPatchSections } from "./patch-sections";
@@ -224,9 +225,7 @@ export async function appliedDigest(
     if (isAbsolute(scope) || scope.split("/").includes("..")) return;
   }
 
-  const retained = new Set<string>(
-    JSON.parse(current.replay_paths_json ?? "[]"),
-  );
+  const retained = new Set(storedReplayPaths(current.replay_paths_json));
 
   const replaySelection = (root: string) =>
     gitSelection(

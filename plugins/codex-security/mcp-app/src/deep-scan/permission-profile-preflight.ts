@@ -7,7 +7,7 @@ import {
 } from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { asRecord as record } from "../record.js";
+import { asRecord as record, isArray } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
@@ -453,7 +453,7 @@ type WorkerApprovals =
 
 function requirementList(value: unknown): unknown[] | undefined {
   if (value == null) return;
-  if (!Array.isArray(value)) throw malformedPreflightError();
+  if (!isArray(value)) throw malformedPreflightError();
   return value;
 }
 
@@ -626,7 +626,7 @@ class AppServerPreflightClient {
         resolve();
       });
     });
-    this.child.stderr.on("data", (chunk) => this.stderr.push(chunk));
+    this.child.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk));
     this.stdoutLines = createInterface({
       input: this.child.stdout,
       crlfDelay: Infinity,

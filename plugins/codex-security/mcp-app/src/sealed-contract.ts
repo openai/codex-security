@@ -1578,15 +1578,17 @@ function schemaError(
   errors: readonly ErrorObject[],
 ): ContractValidationError {
   const first = errors[0];
+  const passingSchemas: unknown = first?.params["passingSchemas"];
   if (
     filename === "coverage.json" &&
     first?.keyword === "oneOf" &&
     Array.isArray(first.schema) &&
+    Array.isArray(passingSchemas) &&
     first.schema.some(
       (rule, index) =>
         isRecord(rule) &&
         rule["$comment"] === SEALED_DEFERRED_PATH_RULE &&
-        first.params["passingSchemas"]?.includes(index),
+        passingSchemas.includes(index),
     )
   ) {
     const match = DEFERRED_PATH_LOCATION.exec(first.instancePath);

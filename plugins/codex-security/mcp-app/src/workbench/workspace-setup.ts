@@ -275,7 +275,7 @@ export function savedSetup(db: DatabaseSync, id: string) {
     throw new Error(
       "Codex Security workspace not found. Reopen it to continue.",
     );
-  return JSON.parse(String(row.data), (_, v) =>
+  return JSON.parse(String(row.data), (_, v: unknown) =>
     v === null ? undefined : v,
   ) as Omit<WorkspaceSetup, "workspaceId"> & {
     config?: string;

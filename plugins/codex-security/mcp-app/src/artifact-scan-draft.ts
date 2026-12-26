@@ -4015,7 +4015,9 @@ export function assignSurfaceIds<T extends JsonObject>(
   });
 }
 
-export function normalizeDeferred(rows: DraftCoverage["deferred"]) {
+export function normalizeDeferred<
+  T extends { id?: string; candidateId?: string | null },
+>(rows: T[]) {
   // Reserve later owned identities before deriving any earlier missing ones.
   const ids = new Set(rows.map((item) => item.id));
   const reservedCandidateIds = new Set(rows.map((item) => item.candidateId));
@@ -4103,7 +4105,10 @@ export function validateFindingSemantics(
       const refs = section.evidenceRefs;
       if (
         refs !== undefined &&
-        (!Array.isArray(refs) || refs.some((ref) => !evidenceIds.has(ref)))
+        (!Array.isArray(refs) ||
+          refs.some(
+            (ref: unknown) => typeof ref !== "string" || !evidenceIds.has(ref),
+          ))
       )
         throw new Error(
           `${context}.${name}.evidenceRefs must refer to that finding's existing code-evidence IDs.`,
@@ -4133,7 +4138,9 @@ function requireTextArray(
   if (value === undefined) return fallback;
   if (
     !Array.isArray(value) ||
-    value.some((entry) => typeof entry !== "string" || !entry)
+    !value.every(
+      (entry): entry is string => typeof entry === "string" && entry.length > 0,
+    )
   ) {
     throw new Error(
       `scan draft: authoritative ${context} must contain an array of nonempty paths.`,

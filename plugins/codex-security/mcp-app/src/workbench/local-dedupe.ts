@@ -360,7 +360,15 @@ export function localDedupe(
       for (const key of result.cacheKeys.keys())
         if (key instanceof Uint8Array)
           throw new TypeError("Finding cache keys cannot contain bytes.");
-      return { ...result, cacheKeys: Object.fromEntries(result.cacheKeys) };
+      return {
+        ...result,
+        cacheKeys: Object.fromEntries(
+          Array.from(
+            result.cacheKeys,
+            ([key, value]) => [String(key), value] as const,
+          ),
+        ),
+      };
     }
     return result;
   } catch (error) {

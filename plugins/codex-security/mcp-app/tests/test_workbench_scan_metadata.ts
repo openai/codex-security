@@ -34,6 +34,42 @@ function fixture(t: TestContext, path?: string) {
   return db;
 }
 
+test("registered targets determine the required coverage mode", async () => {
+  const { expectedCoverageMode } = (await importSource(
+    "src/workbench/scan-contract.ts",
+  )) as typeof import("../src/workbench/scan-contract.ts");
+  const scan = {
+    mode: "standard",
+    scope: ".",
+    recipe_json: null,
+    diff_target_kind: null,
+  };
+  assert.equal(expectedCoverageMode(scan), "repository");
+  assert.equal(
+    expectedCoverageMode({ ...scan, mode: "deep" }),
+    "deep_repository",
+  );
+  assert.equal(expectedCoverageMode({ ...scan, scope: "src" }), "scoped_path");
+  const paths = {
+    ...scan,
+    mode: "deep",
+    recipe_json: '{"target":{"kind":"paths","paths":["src"]}}',
+  };
+  assert.equal(expectedCoverageMode(paths), "scoped_path");
+  const diff = { ...paths, mode: "diff" };
+  for (const [kind, expected] of [
+    ["commit", "commit"],
+    ["range", "branch_diff"],
+    ["working_tree", "working_tree"],
+  ] as const) {
+    assert.equal(
+      expectedCoverageMode({ ...diff, diff_target_kind: kind }),
+      expected,
+    );
+  }
+  assert.throws(() => expectedCoverageMode(diff), /validated change set/u);
+});
+
 test("Metadata updates return the public recipe and rename only the requested scan", async (t) => {
   const path = join(
     await temporary.create("scan-metadata-"),

@@ -155,12 +155,17 @@ function retainHistory(winner: Finding, loser: Finding) {
   provenance.previousFindings = history;
 }
 
+// A worker can leave invalid rows in an otherwise complete document.
+export type UnsealedFindingsDocument = Omit<FindingsDocument, "findings"> & {
+  findings: unknown[];
+};
+
 // Stopped scans can retain independently valid findings. New completed scans
 // must instead repair every invalid record before crossing the seal boundary.
 export async function recoverUnsealedFindings(
   scan: Parameters<typeof validateFindingRows>[0] & { scope: ScanScope },
   input:
-    | { document: FindingsDocument }
+    | { document: UnsealedFindingsDocument }
     | { draft: { scanId: string; findings: unknown } },
   dir: string,
   warnings: string[],

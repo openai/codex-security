@@ -11,7 +11,6 @@ import { readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import type { DatabaseSync } from "node:sqlite";
-import type { DeepScanProjectConfig } from "../deep-scan/project-config";
 import { expandHome } from "../helpers/resolve-security-md";
 import {
   append,
@@ -166,7 +165,7 @@ async function firstParent(path: string, git: string, head: string) {
       stdio: ["ignore", "pipe", "ignore"],
     },
   );
-  const closed = once(child, "close");
+  const closed: Promise<unknown[]> = once(child, "close");
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let parent: string | undefined;
   function readHeader(line: string) {
@@ -340,6 +339,18 @@ export function diffSummary(diff: {
   return diff.baseRevision.slice(0, 7) + "…" + diff.headRevision.slice(0, 7);
 }
 
+function isProjectConfig(input: unknown): input is {
+  path: string;
+  settings: Record<string, unknown>;
+  validation?: unknown;
+} {
+  return (
+    isRecord(input) &&
+    typeof input.path === "string" &&
+    isRecord(input.settings)
+  );
+}
+
 // Project settings take precedence over the user's TOML and bundled defaults.
 export function deepSetup(projectJson?: string) {
   const configured = optionalText(
@@ -355,12 +366,9 @@ export function deepSetup(projectJson?: string) {
   );
   if (!path.isWellFormed())
     throw new Error("Deep Scan configuration requires a Unicode path.");
-  const project: DeepScanProjectConfig | undefined =
+  const project: unknown =
     projectJson === undefined ? undefined : JSON.parse(projectJson);
-  if (
-    project != null &&
-    (typeof project.path !== "string" || !isRecord(project.settings))
-  )
+  if (project != null && !isProjectConfig(project))
     throw new Error(
       "Deep Scan project configuration requires a path and settings object.",
     );

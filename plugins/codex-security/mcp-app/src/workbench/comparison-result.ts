@@ -1,7 +1,7 @@
 import { normalizePosixPath } from "../helpers/posix-path";
 import type { DatabaseSync } from "node:sqlite";
 import type { CoverageDocument, ScanRecord } from "../models";
-import { completionScan, expectedCoverageMode } from "./completion-binding";
+import { completionScan } from "./completion-binding";
 import {
   deferredFields,
   finalizedReview,
@@ -12,6 +12,7 @@ import { leadsOnly, parseRecipe } from "./scan-metadata";
 import { cleanWorktreeDigest, sourceForScan } from "./scan-source";
 import { findingPathMatcher } from "../finding-scope";
 import {
+  expectedCoverageMode,
   registeredDiffPaths,
   registeredPathSelection,
   registeredScope,

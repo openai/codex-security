@@ -3,10 +3,36 @@ import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
 import type { TargetKind } from "../models";
-import { isRecord } from "../record";
+import { isRecord, isStringList } from "../record";
 import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
+
+export function expectedCoverageMode(
+  scan: Record<
+    "mode" | "diff_target_kind" | "recipe_json" | "scope",
+    SQLOutputValue
+  >,
+) {
+  if (scan.mode === "diff") {
+    switch (scan.diff_target_kind) {
+      case "commit":
+        return "commit";
+      case "range":
+        return "branch_diff";
+      case "working_tree":
+        return "working_tree";
+      default:
+        throw new Error(
+          "This migrated diff scan does not have a validated change set.",
+        );
+    }
+  }
+  const target = scanRecipe(scan)?.target;
+  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
+    return "scoped_path";
+  return scan.mode === "deep" ? "deep_repository" : "repository";
+}
 
 export function storedDiffTarget(row: Row) {
   if (!row.diff_target_kind) return null;
@@ -30,12 +56,6 @@ function allowedKinds(scan: Row): TargetKind[] {
     : ["git_worktree"];
 }
 
-export function isPathList(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((path) => typeof path === "string")
-  );
-}
-
 // Registration treats empty segments and "." as aliases, but preserves "..".
 export function registeredPathParts(path: string) {
   return path.split("/").filter((part) => part && part !== ".");
@@ -47,7 +67,7 @@ export function registeredDiffPaths(saved: SQLOutputValue) {
   const scopes = parseJson(String(saved));
   if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
   const paths = scopes.diffPaths;
-  return isPathList(paths) ? new Set(paths) : null;
+  return isStringList(paths) ? new Set(paths) : null;
 }
 
 export function registeredPathSelection(
@@ -69,7 +89,7 @@ export function scanRecipe(scan: Row) {
 }
 
 function registeredPaths(value: unknown) {
-  if (!isPathList(value)) throw new Error("Invalid registered scan paths.");
+  if (!isStringList(value)) throw new Error("Invalid registered scan paths.");
   return value;
 }
 

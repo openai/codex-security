@@ -1,3 +1,4 @@
+import { expectedCoverageMode } from "./scan-contract";
 import { hash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -17,7 +18,6 @@ import {
 } from "../sealed-contract";
 import {
   completionScan,
-  expectedCoverageMode,
   publishedManifestDigest,
   readCompletionFile,
   verifyManifestBinding,
@@ -239,7 +239,7 @@ export async function savedExport(path: string, payload: unknown) {
           "SELECT json_quote(active_scan_id) AS id FROM workspaces WHERE id=?",
         )
         .get(scan.workspace_id);
-      const active = owner && JSON.parse(String(owner.id));
+      const active: unknown = owner && JSON.parse(String(owner.id));
       const saved = scanResult(db, id);
       const selected =
         active === id

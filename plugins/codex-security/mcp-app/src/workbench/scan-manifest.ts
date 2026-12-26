@@ -2,15 +2,12 @@ import * as z from "zod/v4";
 import type { CoverageDocument } from "../models";
 import { hash } from "node:crypto";
 import { posix, resolve } from "node:path";
-import {
-  expectedCoverageMode,
-  type CompletionScan,
-} from "./completion-binding";
+import type { CompletionScan } from "./completion-binding";
 import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { SealedContractError } from "../contract-values";
 import { parseJson } from "../helpers/json";
-import { isRecord } from "../record";
+import { isRecord, isStringList } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
   comparisonReader,
@@ -20,7 +17,11 @@ import {
   draftReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
-import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
+import {
+  expectedCoverageMode,
+  registeredPathParts,
+  scanContract,
+} from "./scan-contract";
 
 type Row = Record<string, SQLOutputValue>;
 type ObjectValue = Record<string, unknown>;
@@ -81,7 +82,7 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
       scope.excludePaths,
       expected.scope.requiredExcludePaths,
     ) ||
-    !isPathList(scope.includePaths)
+    !isStringList(scope.includePaths)
   )
     return false;
   const prefix = registeredPathParts(String(scan.scope));
@@ -216,8 +217,8 @@ async function coverageFields(
   const { mode, includePaths, excludePaths, explicitExclusions } = coverage;
   if (
     typeof mode !== "string" ||
-    !isPathList(includePaths) ||
-    !isPathList(excludePaths) ||
+    !isStringList(includePaths) ||
+    !isStringList(excludePaths) ||
     !Array.isArray(explicitExclusions)
   )
     return;

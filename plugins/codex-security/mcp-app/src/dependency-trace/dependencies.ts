@@ -43,7 +43,7 @@ function declarationLine(contents: string, map: string, packageName: string) {
     if (token === "{" || token === "[") depth++;
     else if (token === "}" || token === "]") depth--;
     else if (depth <= 2 && token.endsWith(":")) {
-      const key: string = JSON.parse(token.slice(0, -1));
+      const key: unknown = JSON.parse(token.slice(0, -1));
       if (depth === 1) {
         inMap = key === map;
         // Like JSON.parse, take the last value for a duplicate key.
