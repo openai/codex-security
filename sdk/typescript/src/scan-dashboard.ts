@@ -9,6 +9,11 @@ import {
   type TerminalStream,
 } from "./terminal-stream.js";
 import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
+import {
+  compareTimestampParts,
+  timestampParts,
+  type TimestampParts,
+} from "./timestamps.js";
 import { isRecord } from "./record.js";
 import type { ScanAuthMode, ScanBudget } from "./api.js";
 import type { ScanModelConfiguration } from "./config.js";
@@ -185,7 +190,7 @@ export class ScanDashboard {
     { width: number; icon: string | undefined; lines: DashboardActivityLine[] }
   >();
   readonly #details: (ScanSessionEvent & {
-    recordedAt: number;
+    recordedAt: TimestampParts;
     row: number;
   })[] = [];
   #detailsCache: {
@@ -709,14 +714,15 @@ export class ScanDashboard {
 
   public recordDetails(session: ScanSessionEvent): void {
     const timestamp = session.event["timestamp"];
-    const recordedAt =
-      typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+    const time =
+      typeof timestamp === "string" ? timestampParts(timestamp) : null;
     const entry = {
       ...session,
       row: 0,
-      recordedAt: Number.isNaN(recordedAt)
-        ? this.#options.clock.now()
-        : recordedAt,
+      recordedAt:
+        time && Number.isFinite(time.milliseconds)
+          ? time
+          : { milliseconds: this.#options.clock.now(), fraction: "" },
     };
     const detailRows = () => this.#activityLines(this.#width()).length;
     const offset = this.#scrollOffset;
@@ -734,7 +740,8 @@ export class ScanDashboard {
     }
     const index =
       this.#details.findLastIndex(
-        (event) => event.recordedAt <= entry.recordedAt,
+        (event) =>
+          compareTimestampParts(event.recordedAt, entry.recordedAt) <= 0,
       ) + 1;
     const anchor =
       firstRow < previousRows && index < this.#details.length
@@ -1265,7 +1272,7 @@ export class ScanDashboard {
 
         const source = worker === undefined ? "main" : `worker ${worker}`;
         const prefix = fitActivityPrefix(
-          `  [${formatLocalTime(recordedAt)}] ${source} · `,
+          `  [${formatLocalTime(recordedAt.milliseconds)}] ${source} · `,
           width,
         );
         const { text: content, markup } = prose
