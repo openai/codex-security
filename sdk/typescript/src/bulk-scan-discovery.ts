@@ -354,13 +354,16 @@ export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
   const entries = options.map((option) => ({
     choice: promptChoice(option),
     label: folded(option.label),
-    searchText: folded(option.searchText ?? ""),
+    searchText:
+      option.searchText && option.searchText !== option.label
+        ? folded(option.searchText)
+        : undefined,
   }));
   return (term = "") => {
     const query = folded(term);
     const matches = [];
     for (const { label, searchText, choice } of entries) {
-      if (label.includes(query) || searchText.includes(query))
+      if (label.includes(query) || searchText?.includes(query))
         matches.push(choice);
     }
     return matches;

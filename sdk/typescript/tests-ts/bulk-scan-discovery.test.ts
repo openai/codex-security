@@ -379,6 +379,7 @@ describe("bulk scan repository discovery", () => {
           const value = name.normalize(stored);
           return [
             { label: value, value },
+            { label: value, searchText: value, value },
             { label: "clipped…", short: "clip", searchText: value, value },
           ];
         },
@@ -390,11 +391,11 @@ describe("bulk scan repository discovery", () => {
         short,
       }));
       expect(find()).toEqual(choices);
-      expect(find("PLAIN")).toEqual(choices.slice(0, 2));
+      expect(find("PLAIN")).toEqual(choices.slice(0, 3));
       expect(find("re")).toEqual([]);
       for (const typed of ["NFC", "NFD"]) {
-        expect(find("RÉSUMÉ".normalize(typed))).toEqual(choices.slice(2, 4));
-        expect(find("설정".normalize(typed))).toEqual(choices.slice(4));
+        expect(find("RÉSUMÉ".normalize(typed))).toEqual(choices.slice(3, 6));
+        expect(find("설정".normalize(typed))).toEqual(choices.slice(6));
       }
     }
   });
