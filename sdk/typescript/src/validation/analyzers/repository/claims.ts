@@ -6,6 +6,7 @@ import {
 } from "../../advisory.js";
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
+import { pnpmVersions } from "../../../locked-node.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
@@ -35,7 +36,6 @@ import {
 export type { Claim, VerifiedUse, VerifiedDisposition };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
-import { isMap, isScalar, parseDocument, visit } from "yaml";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { dependencyRecordHash } from "../../record-hash.js";
 import {
@@ -60,7 +60,7 @@ import {
   selectedReceiptValue,
   type DependencyReceiptSelection,
 } from "../../evidence.js";
-import { pythonNameSeparator } from "../../package.js";
+import { nameSeparator } from "../../package.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
@@ -241,42 +241,21 @@ type FindingContext = {
   decidingPremiseEvidence: DecidingPremiseEvidence;
 };
 
-function identifier(value: string, pythonDistribution = false) {
-  const parts = pythonDistribution ? value.split(pythonNameSeparator) : [value];
+function identifier(value: string, separator?: RegExp) {
+  const parts = separator ? value.split(separator) : [value];
   const escaped = parts
     .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
-    .join(pythonNameSeparator.source);
+    .join(separator?.source);
   return new RegExp(
     `(?<![\\p{L}\\p{N}_/+~-]|[\\p{L}\\p{N}]\\.)${escaped}(?![\\p{L}\\p{N}_/+~-]|\\.[\\p{L}\\p{N}])`,
-    pythonDistribution ? "iu" : "u",
+    separator ? "iu" : "u",
   );
-}
-
-// pnpm puts the resolution in an importer field or in a package key.
-// Peer suffixes describe the parent package and can mention unrelated versions.
-function pnpmVersions(name: string, excerpt: string) {
-  const versions: string[] = [];
-  visit(parseDocument(excerpt), {
-    Pair(_, { key, value }) {
-      if (!isScalar(key) || typeof key.value !== "string") return;
-      const id = key.value.replace(/^\//u, "");
-      let version: unknown;
-      if (id === name) {
-        if (isMap(value)) version = value.get("version");
-        else if (isScalar(value)) version = value.value;
-      } else if (id.startsWith(name + "@") || id.startsWith(name + "/"))
-        version = id.slice(name.length + 1);
-      if (typeof version === "string")
-        versions.push(version.split(/[(_]/u)[0]!);
-    },
-  });
-  return versions;
 }
 
 // Keep each quoted version associated with its own dependency, even in a
 // multi-package deployment reply or a multi-entry lockfile excerpt.
 function packageVersions(pkg: { name: string; ecosystem?: string }) {
-  const name = identifier(pkg.name, pkg.ecosystem === "PyPI");
+  const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
   const nuget = pkg.ecosystem === "NuGet";
   const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
   const inline = new RegExp(

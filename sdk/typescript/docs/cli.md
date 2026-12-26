@@ -1559,7 +1559,8 @@ ignores directory symlinks.
 | Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
-(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`.
+(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
+reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
 
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The
@@ -1641,6 +1642,8 @@ Standard discovery, threat modeling and OSV and EPSS downloads. It stops
 before model work if no active results remain. Codex accepts active `fail` (default) and `review`
 results at any severity. It ignores absent results and accepted suppressions.
 Unreadable reports, malformed JSON and unsupported versions stop setup.
+Include rules and results in the report. Codex ignores links to external
+taxonomies such as CWE and rejects references to other external property files.
 
 If a project sets
 [`scan.inputs`](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#settings),
@@ -2161,7 +2164,11 @@ models on Bedrock use [AWS pricing for the model, inference route, and region](h
 For managed OpenAI models on Vertex AI, see [Google Cloud Vertex AI cost estimates](#google-cloud-vertex-ai-cost-estimates).
 The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
-estimate. Models without known prices have no estimate.
+estimate. Models without known prices have no estimate. For direct OpenAI
+requests to GPT-6.2 Astra, GPT-6.3 Astra, GPT-6.1 Terra and GPT-6.2 Cyber,
+the cost range and `--max-cost` use the 30-minute cache write rate.
+A 12-hour write costs twice as much. Actual charges can exceed the
+displayed range and your spending limit.
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
