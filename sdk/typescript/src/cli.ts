@@ -357,6 +357,7 @@ import {
   formatScanCost,
   formatScanCostTokens,
   formatTokenUsage,
+  scanCostTokens,
   tokenUsage,
   type ScanTokenUsage,
 } from "./cost-model.js";
@@ -15725,12 +15726,7 @@ async function executeScan(
           model: cost.model,
           estimated_usd: showCost ? cost.estimatedUsd : undefined,
           cost_estimate: showCost ? formatScanCost(cost) : undefined,
-          input_tokens: cost.inputTokens,
-          cached_input_tokens: cost.cachedInputTokens,
-          cache_write_input_tokens: cost.cacheWriteInputTokens,
-          cache_write_input_tokens_reported:
-            cost.cacheWriteInputTokensReported !== false,
-          output_tokens: cost.outputTokens,
+          ...scanCostTokens(cost),
           max_cost_usd: maxCostUsd,
         });
         runningCost = cost;
