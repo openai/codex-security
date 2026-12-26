@@ -458,11 +458,12 @@ test("audits changed dependency inputs and checks every inventory on full event 
     selectLockfileAudits([], { ...pr, baseChanged: true }),
     "mcp evals mutation tokenizer",
   );
-  assert.equal(
-    selectLockfileAudits(
-      [".github/actions/audit-pnpm-lockfiles/action.yml"],
-      pr,
-    ),
-    "mcp evals mutation tokenizer",
-  );
+  for (const input of [
+    ".github/actions/audit-pnpm-lockfiles/action.yml",
+    ".github/scripts/install-ci-tool.sh",
+  ])
+    assert.equal(
+      selectLockfileAudits([input], pr),
+      "mcp evals mutation tokenizer",
+    );
 });

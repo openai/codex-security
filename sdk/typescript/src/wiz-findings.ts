@@ -7,6 +7,7 @@ import {
 import type { ImportedRepositoryReference } from "./external-import-models.js";
 import { asRecord, canonicalJson } from "./record.js";
 import {
+  calendarTimestampSeconds,
   exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
@@ -185,7 +186,7 @@ function sourceRepository(
 function updatedAt(value: unknown, field: string): number | null {
   const timestamp = text(value);
   if (!timestamp) return null;
-  const seconds = Date.parse(timestamp) / 1000;
+  const seconds = calendarTimestampSeconds(timestamp);
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error(`Wiz ${field} is not a valid timestamp.`);
   return Math.floor(seconds);

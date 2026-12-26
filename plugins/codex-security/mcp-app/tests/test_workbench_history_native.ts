@@ -8,6 +8,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -21,6 +22,7 @@ import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
 import { importModule, importPluginSource } from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
+import { open } from "./workbench-database-fixture.ts";
 
 const {
   setupTools,
@@ -29,6 +31,7 @@ const {
   listRepositories,
   scanLocalRegularFile,
   listUnmatchedScanPairs,
+  compareScans,
   listScans,
   checkoutFailure,
   directoryContentDigest,
@@ -41,7 +44,7 @@ const {
       export { scanFeedback } from "./scan-feedback";
       export { listRepositories } from "./finding-index";
       export { scanLocalRegularFile } from "./finding-artifacts";
-      export { listUnmatchedScanPairs } from "./scan-comparison";
+      export { compareScans, listUnmatchedScanPairs } from "./scan-comparison";
       export { listScans } from "./scan-list";
       export { checkoutFailure } from "./scan-target";
       export { directoryContentDigest, worktreeContentDigest } from "./checkout-digest";`,
@@ -106,6 +109,132 @@ function checkout(t: TestContext, source?: string) {
   return { repository, linked, outputs, path, start, git: tools.git };
 }
 
+function completeFirstScanWithFeedback(db: DatabaseSync) {
+  db.exec(`
+    UPDATE scans SET status='complete', completed_at=started_at;
+    INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+      SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans;
+    INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
+      SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans;
+    INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
+      VALUES('occ','source.ts',1,1,0);
+    INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+      SELECT 'occ','closed','false_positive','reviewed',started_at FROM scans;`);
+}
+
+if (process.platform !== "win32")
+  test("Git beside the loaded plugin is trusted only for scans started there", async (t) => {
+    // Homebrew installs Git and npm's global packages in its prefix, which is
+    // a Git checkout. The Deep Scan engine starts in the loaded plugin.
+    const cwd = process.cwd();
+    t.after(() => process.chdir(cwd));
+    const { repository: repo, git } = checkout(t, "source.txt");
+    const outer = dirname(repo);
+    const prefix = join(outer, "brew");
+    execFileSync(git, ["init", "-q", prefix]);
+    const plugin = join(prefix, "lib/node_modules/plugin");
+    mkdirSync(join(plugin, "mcp"), { recursive: true });
+    mkdirSync(join(prefix, "Cellar/git/1/bin"), { recursive: true });
+    const cellarGit = join(prefix, "Cellar/git/1/bin/git");
+    copyFileSync("/usr/bin/git", cellarGit);
+    mkdirSync(join(prefix, "bin"));
+    symlinkSync("../Cellar/git/1/bin/git", join(prefix, "bin/git"));
+    // Exercise the bundled target check with the real child executable and cwd.
+    const node = join(prefix, "Cellar/node/1/bin/node");
+    mkdirSync(dirname(node), { recursive: true });
+    copyFileSync(process.execPath, node);
+    for (const file of ["mcp/server.mjs", "mcp/server.mjs.br"])
+      copyFileSync(join(installedPlugin, file), join(plugin, file));
+    const check = () =>
+      execFileSync(node, ["mcp/server.mjs", "--check-deep-scan-target"], {
+        cwd: plugin,
+        input: JSON.stringify({
+          targetPath: repo,
+          includePaths: ["."],
+          filePaths: [],
+        }),
+        encoding: "utf8",
+        stdio: "pipe",
+      });
+    const app = await importModule({
+      define: {
+        __dirname: JSON.stringify(join(plugin, "mcp")),
+        "process.execPath": JSON.stringify(node),
+      },
+      stdin: {
+        contents: `
+        export { applyMigrations } from "./migrations";
+        export { stableTargetId } from "./repository-migrations";
+        export { setupTools } from "./repository-scope";`,
+        resolveDir: resolve(import.meta.dirname, "../src/workbench"),
+      },
+    });
+    const brewGit = join(prefix, "bin/git");
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    const refused = /outside the protected repository/;
+
+    process.chdir(plugin);
+    assert.equal(check(), "ok");
+    assert.equal(app.setupTools(repo).git, cellarGit);
+    rmSync(brewGit);
+    assert.equal(app.setupTools(repo).git, "");
+    process.env.CODEX_SECURITY_GIT = cellarGit;
+    assert.equal(app.setupTools(repo).git, cellarGit);
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    // A Cellar path alone does not make a shell wrapper a native Git.
+    mkdirSync(join(prefix, "Cellar/git/2/bin"), { recursive: true });
+    writeFileSync(join(prefix, "Cellar/git/2/bin/git"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
+    });
+    symlinkSync("../Cellar/git/2/bin/git", brewGit);
+    assert.throws(() => app.setupTools(repo), refused);
+    rmSync(brewGit);
+    symlinkSync("../Cellar/git/1/bin/git", brewGit);
+    for (const target of [prefix, join(prefix, "lib")])
+      assert.throws(() => app.setupTools(target), refused);
+    const database = open(t);
+    database
+      .prepare(
+        `INSERT INTO security_targets
+      (id,current_path,display_name,created_at,updated_at,git_checkout_root)
+      VALUES (?,?,'repo','created','updated',?)`,
+      )
+      .run(app.stableTargetId(repo), repo, repo);
+    database
+      .prepare(
+        "INSERT INTO workspaces (id,target_path,created_at,updated_at) VALUES ('ws',?,'created','updated')",
+      )
+      .run(repo);
+    database.exec("DROP INDEX scans_by_target");
+    app.applyMigrations(database);
+    const { identity } = database
+      .prepare("SELECT repository_identity AS identity FROM security_targets")
+      .get()!;
+    assert.equal(typeof identity, "string");
+
+    // The SDK may also select a project-local wrapper on PATH.
+    const bin = join(prefix, "node_modules/.bin");
+    mkdirSync(bin, { recursive: true });
+    const script = join(bin, "git");
+    writeFileSync(script, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    process.env.CODEX_SECURITY_GIT = script;
+    assert.throws(check, refused);
+    assert.throws(() => app.setupTools(repo), refused);
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    process.chdir(prefix);
+    assert.throws(() => app.setupTools(repo), refused);
+    process.chdir(plugin);
+    mkdirSync(join(plugin, "bin"));
+    symlinkSync("/usr/bin/git", join(plugin, "bin/git"));
+    process.env.CODEX_SECURITY_GIT = join(plugin, "bin/git");
+    assert.throws(() => app.setupTools(repo), refused);
+
+    // A portable installation inside a project cannot exempt that project.
+    process.env.CODEX_SECURITY_GIT = brewGit;
+    execFileSync(git, ["init", "-q", outer]);
+    assert.throws(() => app.setupTools(repo), refused);
+  });
+
 test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
   const { repository, linked, outputs, path, start } = checkout(t);
   const first = await start(repository, "first");
@@ -138,16 +267,7 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
     } else {
       assert.equal(row.target_volume_uuid, null);
     }
-    db.exec(`
-      UPDATE scans SET status='complete', completed_at=started_at;
-      INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-        SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans;
-      INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
-        SELECT 'occ','finding',id,'title','summary','high','high','fix',started_at FROM scans;
-      INSERT INTO finding_locations(occurrence_id,relative_path,start_line,end_line,sort_order)
-        VALUES('occ','source.ts',1,1,0);
-      INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
-        SELECT 'occ','closed','false_positive','reviewed',started_at FROM scans;`);
+    completeFirstScanWithFeedback(db);
     const current = await start(linked, "current");
     if (process.platform === "darwin") {
       // A remount changes the numeric device while preserving the UUID.
@@ -186,31 +306,56 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
 });
 
 test("a fresh history can register a checkout without rebinding unverified legacy scans", async (t) => {
-  const { repository, path, start } = checkout(t);
-  await start(repository, "legacy");
+  const { repository, path, start, git } = checkout(t);
+  const legacy = await start(repository, "legacy");
   const db = new DatabaseSync(path);
   try {
+    completeFirstScanWithFeedback(db);
+    await start(repository, "legacy-second");
+    await start(repository, "legacy-third");
+    // All three scans started on the same device. Give each a different saved
+    // device number, as happens across macOS remounts, while retaining the inode.
     db.exec(`
       UPDATE security_targets SET repository_identity=NULL;
       UPDATE scans SET status='complete', completed_at=started_at,
-        repository_generation=NULL, target_volume_uuid=NULL;`);
-    // On macOS a remount can change just the device, leaving the inode intact.
+        repository_generation=NULL, target_volume_uuid=NULL,
+        target_device=target_device+rowid;`);
     // On Linux a device change alone does not invalidate the checkout.
-    db.exec(
-      process.platform === "linux"
-        ? "UPDATE scans SET target_inode=0"
-        : "UPDATE scans SET target_device=target_device+1",
-    );
+    if (process.platform === "linux")
+      db.exec("UPDATE scans SET target_inode=0");
   } finally {
     db.close();
   }
-  await assert.rejects(start(repository, "refused"), /refusing to reuse/);
   const saved = readFileSync(path);
+  for (const key of ["refused", "refused-again"]) {
+    await assert.rejects(start(repository, key), /refusing to reuse/);
+    assert.deepEqual(readFileSync(path), saved);
+  }
   const fresh = join(dirname(path), "fresh", "workbench.sqlite3");
   const scan = await start(repository, "fresh", fresh);
-  const { scans } = await listScans(fresh, { repository });
-  assert.equal(scans.length, 1);
-  assert.equal(scans[0].scanId, scan.scanId);
+  for (const filters of [{}, { repository }]) {
+    const { scans } = await listScans(fresh, filters);
+    assert.deepEqual(
+      scans.map(({ scanId }: { scanId: string }) => scanId),
+      [scan.scanId],
+    );
+  }
+  assert.deepEqual((await scanFeedback(fresh, scan.scanId)).falsePositives, []);
+  await assert.rejects(
+    compareScans(fresh, {
+      beforeScanId: legacy.scanId,
+      afterScanId: scan.scanId,
+    }),
+    /scan not found/,
+  );
+
+  const original = join(dirname(path), "original-checkout");
+  renameSync(repository, original);
+  execFileSync(git, ["clone", "--quiet", "--no-local", original, repository]);
+  await assert.rejects(
+    start(repository, "replacement", fresh),
+    /refusing to reuse/,
+  );
   assert.deepEqual(readFileSync(path), saved);
 });
 
