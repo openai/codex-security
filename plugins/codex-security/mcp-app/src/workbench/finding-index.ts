@@ -80,6 +80,7 @@ type Description = {
 export async function listGlobalFindings(
   path: string,
   request: GlobalFindings,
+  emitPage?: (page: unknown) => void,
 ) {
   if (
     !lists.pagination.validate(request) ||
@@ -167,52 +168,63 @@ export async function listGlobalFindings(
       if (query && !item) continue;
       selected.push({ group, item, status });
     }
-    selected.sort(
+    const ordered = selected.sort(
       (a, b) =>
         Number(b.status === "open") - Number(a.status === "open") ||
         rank(a.group.latest.severity) - rank(b.group.latest.severity) ||
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
-    const findings = selected
-      .slice(offset, offset + limit)
-      .map(({ group, item = details(group.latest.id)!, status }) => {
-        const { latest, decision } = group;
-        const last = latestScan.get(scope ? "" : latest.generation);
-        const scans = [...group.scans].sort(
-          ([idA, a], [idB, b]) =>
-            index.compare(a, b) || compareCodePoints(idA, idB),
-        );
-        const decided = decision?.decided;
-        const updatedAt =
-          decided &&
-          (index.compare(decided, latest.updated) ||
-            compareCodePoints(decided, latest.updated)) > 0
-            ? decided
-            : latest.updated;
-        return {
-          ...item,
-          title: truncateUtf8(item.title, 512),
-          summary: truncateUtf8(item.summary, 2000),
-          severity: { level: item.severity },
-          confirmedInLatestScan: last !== undefined && group.scans.has(last),
-          createdAt: latest.created,
-          findingId: latest.finding,
-          knownSince: scans[0][1],
-          knownScanIds: scans.map(([id]) => id),
-          matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
-          occurrenceCount: group.count,
-          occurrenceId: latest.id,
-          scanId: latest.scanId,
-          status,
-          updatedAt,
-        };
-      });
-    return {
-      ...empty,
-      findings,
-      nextOffset: offset + limit < selected.length ? offset + limit : null,
-    };
+    // Reuse the sorted index inside readHistory's transaction. The caller
+    // prints the final page (including an empty result) as the normal response.
+    function page(offset: number) {
+      const findings = ordered
+        .slice(offset, offset + limit)
+        .map(({ group, item = details(group.latest.id)!, status }) => {
+          const { latest, decision } = group;
+          const last = latestScan.get(scope ? "" : latest.generation);
+          const scans = [...group.scans].sort(
+            ([idA, a], [idB, b]) =>
+              index.compare(a, b) || compareCodePoints(idA, idB),
+          );
+          const decided = decision?.decided;
+          const updatedAt =
+            decided &&
+            (index.compare(decided, latest.updated) ||
+              compareCodePoints(decided, latest.updated)) > 0
+              ? decided
+              : latest.updated;
+          return {
+            ...item,
+            title: truncateUtf8(item.title, 512),
+            summary: truncateUtf8(item.summary, 2000),
+            severity: { level: item.severity },
+            confirmedInLatestScan: last !== undefined && group.scans.has(last),
+            createdAt: latest.created,
+            findingId: latest.finding,
+            knownSince: scans[0][1],
+            knownScanIds: scans.map(([id]) => id),
+            matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
+            occurrenceCount: group.count,
+            occurrenceId: latest.id,
+            scanId: latest.scanId,
+            status,
+            updatedAt,
+          };
+        });
+      return {
+        ...empty,
+        offset,
+        findings,
+        nextOffset: offset + limit < ordered.length ? offset + limit : null,
+      };
+    }
+    let result = page(offset);
+    while (emitPage && result.nextOffset !== null) {
+      emitPage(result);
+      result = page(result.nextOffset);
+    }
+    return result;
   });
 }
 

@@ -260,7 +260,11 @@ async function runHelper(): Promise<void> {
     let result: unknown;
     if (command === "workbench-cli") {
       const { workbenchCli } = await import("./src/workbench/cli");
-      result = await workbenchCli(JSON.parse(input));
+      result = await workbenchCli(
+        JSON.parse(input),
+        undefined,
+        printWorkbenchResult,
+      );
     } else if (command === "database-info") {
       const { databaseInfo } = await import("./src/workbench/database");
       result = await databaseInfo(JSON.parse(input));

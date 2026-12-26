@@ -130,6 +130,21 @@ test("Windows scan root matches the directory and descendants across case and se
   );
 });
 
+test("finding titles stay in one snapshot across streamed pages", async (t) => {
+  const { db, path, findings } = await history(t);
+  type Page = { findings: { title: string }[] };
+  const titles = (page: Page) => page.findings.map((row) => row.title);
+  let emitted = 0;
+  const last = await listGlobalFindings(path, { limit: 2 }, (page: Page) => {
+    emitted++;
+    assert.deepEqual(titles(page), ["title", "title"]);
+    db.exec("UPDATE finding_occurrences SET title='updated'");
+  });
+  assert.equal(emitted, 1);
+  assert.deepEqual(titles(last), ["title"]);
+  assert.deepEqual(titles(await findings()), ["updated", "updated", "updated"]);
+});
+
 test("repository search finds secondary locations and displays the preferred path", async (t) => {
   const { db, findings, targets } = await history(t);
   db.exec(`INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
