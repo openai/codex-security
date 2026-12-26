@@ -284,6 +284,31 @@ test("absolute Java metadata keeps nested JARs distinct in a relative checkout",
     expect(ids(prefix)[0]).toBe(jar({ path }).source_finding_id);
 });
 
+test("an outer location and its known member prefixes identify one virtual member", () => {
+  const path = "app.war";
+  const parent = { path, fullPath: path + "!/lib/parent.jar" };
+  const sibling = { path, fullPath: path + "!/lib/parent.jar.backup" };
+  const other = { path: "other.war" };
+  const id = (locations: object[], virtualPath?: string) =>
+    project({ type: "java-archive", locations, metadata: { virtualPath } })
+      .source_finding_id;
+  const ids = ["a.jar", "b.jar"].map((member) => {
+    const fullPath = parent.fullPath + "!/" + member;
+    const expected = id([{ path, fullPath }, sibling, other]);
+    for (const virtual of [
+      fullPath,
+      "/checkout/" + fullPath,
+      parent.fullPath + ":" + member,
+    ]) {
+      const rows = [{ path }, parent, sibling, other];
+      expect(id(rows, virtual)).toBe(expected);
+      expect(id(rows.toReversed(), virtual)).toBe(expected);
+    }
+    return expected;
+  });
+  expect(ids[0]).not.toBe(ids[1]);
+});
+
 test("absolute Java metadata identifies the complete relative file without inventing checkout paths", () => {
   const path = "dist/app.war";
   const ids = (prefix: string, paths = [path], target = path) => {
@@ -378,6 +403,24 @@ test.each([
       expected,
     );
     const aliases = scan([{ path }]);
+    const resolved = root.replace("checkout", "cache") + "linked.war";
+    const link = { path: resolved, accessPath: target };
+    const copies = [link, { path: resolved }, ...absolute];
+    expect(ids(scan(copies))).toEqual(expected);
+    expect(ids(scan(copies.toReversed(), resolved))).toEqual(expected);
+    expect(
+      ids(scan([{ ...link, fullPath: target }, { path: resolved }])),
+    ).toEqual(expected);
+    const conflicts = [
+      link,
+      { path: resolved, accessPath: root + "other.war" },
+    ];
+    expect(ids(scan(conflicts))).not.toEqual(expected);
+    expect(ids(scan(conflicts.toReversed()))).toEqual(ids(scan(conflicts)));
+    const competing = [link, { path: root + "other.war", accessPath: target }];
+    expect(ids(scan(competing))).toHaveLength(1);
+    expect(ids(scan(competing.toReversed()))).toEqual(ids(scan(competing)));
+    expect(ids(scan([{ path: resolved }]))).not.toEqual(expected);
     expect(
       ids({ ...aliases, matches: [...aliases.matches, ...original.matches] }),
     ).toEqual(expected);
@@ -385,6 +428,7 @@ test.each([
     expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
     for (const report of [
       aliases,
+      scan([link]),
       scan([{ path, accessPath: target }]),
       scan([{ path: "./" + path, accessPath: target }]),
       scan([{ path }, { path, accessPath: target }], path),

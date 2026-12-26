@@ -135,8 +135,19 @@ function parseSource(source: unknown) {
       if (namesArchive(unrooted, resolved)) access = unrooted;
     }
     const suffixOf = archivePaths(raw, access, java);
-    const member = suffixOf(full);
-    const tail = suffixOf(access, member, full);
+    // A symlink's declared name can itself contain a literal "!/".
+    function targetMember(value: string) {
+      if (!fileTarget) return;
+      const key = rootKey(value, windows);
+      if (
+        raw.length > fileTarget.length &&
+        namesArchive(key, rootKey(raw, windows))
+      )
+        return;
+      if (namesArchive(key, fileTarget)) return key.slice(fileTarget.length);
+    }
+    const member = targetMember(full) ?? suffixOf(full);
+    const tail = targetMember(access) ?? suffixOf(access, member, full);
     const file = access.slice(0, access.length - tail.length);
     // A colon at the root can introduce a URI or SCP address instead of a Java member.
     const candidate = file.replace(/^\//u, "");
@@ -160,27 +171,28 @@ function parseSource(source: unknown) {
       .map((value) => location(value, java, windowsVirtual))
       .filter((v) => v !== undefined);
     if (fileTarget) {
-      // A matching access path binds a relative alias. Java metadata
-      // naming the target can bind a single uncontradicted alias too.
-      const aliases = new Map<string, "unknown" | "bound" | "conflict">();
+      // A symlink can resolve anywhere. Only an exact access path binds it;
+      // metadata alone may bind one relative suffix of the declared file.
+      const aliases = new Map<string, boolean>();
+      const suffixes = new Set<string>();
+      const linked = new Set<string>();
       for (const { outer, file } of rows) {
+        if (outer.includes("\0")) continue;
         const suffix = relativeFileAlias(outer);
-        if (!suffix || aliases.get(suffix) === "conflict") continue;
-        if (!file || relative(file) === suffix) {
-          if (!aliases.has(suffix)) aliases.set(suffix, "unknown");
-        } else {
-          aliases.set(
-            suffix,
-            rootKey(file, windows) === fileTarget ? "bound" : "conflict",
-          );
-        }
+        if (suffix) suffixes.add(suffix);
+        const key = suffix ?? outer;
+        const access = rootKey(file, windows);
+        if (!file || access === key || relative(file) === key) continue;
+        if (!suffix && access === fileTarget) linked.add(key);
+        if (aliases.get(key) !== false) aliases.set(key, access === fileTarget);
       }
       const metadata = rootKey(native(virtual, windows), windows);
-      const exact = aliases.size === 1 && namesArchive(metadata, fileTarget);
+      const exact = suffixes.size === 1 && namesArchive(metadata, fileTarget);
       for (const row of rows) {
         const suffix = relativeFileAlias(row.outer);
-        const evidence = suffix && aliases.get(suffix);
-        if (evidence === "bound" || (exact && evidence === "unknown"))
+        // A single access path cannot identify two different symlink targets.
+        if (!suffix && linked.size > 1) continue;
+        if (aliases.get(suffix ?? row.outer) ?? (exact && !!suffix))
           row.outer = fileTarget;
       }
     }
@@ -201,12 +213,9 @@ function parseSource(source: unknown) {
         : null;
     // Java metadata names one archive. Resolve the longest complete outer
     // name (which may itself contain !/) before expanding the member once.
-    const unique = new Map<string, (typeof rows)[number]>();
     let owner: string | undefined;
     let boundary = 0;
     for (const row of rows) {
-      const key = JSON.stringify([row.outer, row.entry]);
-      if (row.path || !unique.has(key)) unique.set(key, row);
       const aliases = [row.outer, row.raw, row.file];
       // A relative file target can name an absolute outer location. Match
       // its entire path and let competing locations tie instead of guessing.
@@ -220,30 +229,32 @@ function parseSource(source: unknown) {
         const parent = name(alias);
         const end = parent.length;
         if (!end || end < boundary || !namesArchive(path, parent)) continue;
-        // Ties between distinct locations are ambiguous.
-        if (end > boundary) owner = key;
-        else if (owner !== key) owner = undefined;
+        // Ties between distinct outer files are ambiguous.
+        if (end > boundary) owner = row.outer;
+        else if (owner !== row.outer) owner = undefined;
         boundary = end;
+      }
+    }
+    if (
+      !boundary &&
+      !absolute &&
+      fileTarget &&
+      rows.every((row) => row.outer === fileTarget)
+    ) {
+      // Match the declared file, even if a directory literally ends in "!".
+      for (const { index } of path.matchAll(/!\/|:(?!\/)/gu)) {
+        if (index >= fileTarget.length) break;
+        if (!relativeFileAlias(path.slice(0, index))) continue;
+        owner = fileTarget;
+        boundary = index;
       }
     }
     // With no absolute target, match a complete relative outer path before
     // the first member.
-    if (!boundary && !absolute && fileTarget && unique.size === 1) {
-      // Match the declared file, even if a directory literally ends in "!".
-      const [key, row] = unique.entries().next().value!;
-      if (row.outer === fileTarget) {
-        for (const { index } of path.matchAll(/!\/|:(?!\/)/gu)) {
-          if (index >= fileTarget.length) break;
-          if (!relativeFileAlias(path.slice(0, index))) continue;
-          owner = key;
-          boundary = index;
-        }
-      }
-    }
     if (!boundary && local && !absoluteRoot && absolute) {
       const first = path.search(/!\/|:(?!\/)/u);
-      if (first < 0) return unique.values();
-      for (const [key, row] of unique) {
+      if (first < 0) return rows;
+      for (const row of rows) {
         const outer = directory ? row.path : relative(row.outer);
         if (!outer) continue;
         const parent = "/" + name(outer);
@@ -251,16 +262,34 @@ function parseSource(source: unknown) {
         if (start < 0) continue;
         const end = start + parent.length;
         if (path[end] !== ":" && !path.startsWith("!/", end)) continue;
-        if (owner) return unique.values(); // More than one possible checkout.
-        owner = key;
+        if (owner && owner !== row.outer) return rows;
+        owner = row.outer;
         boundary = end;
       }
     }
     if (owner) {
-      const row = unique.get(owner)!;
-      row.entry = extendMember(row.entry, path.slice(boundary), java);
+      // Redundant outer rows and known parents describe the same member.
+      // Keep unrelated siblings, and interpret legacy separators only after
+      // the longest known prefix (which can contain a literal colon).
+      const tail = modernMember(path.slice(boundary));
+      const others: typeof rows = [];
+      let selected: (typeof rows)[number] | undefined;
+      let parent = "";
+      for (const row of rows) {
+        if (row.outer !== owner || !namesArchive(tail, row.entry)) {
+          others.push(row);
+          continue;
+        }
+        if (!selected || row.path) selected = row;
+        if (row.entry.length > parent.length) parent = row.entry;
+      }
+      if (selected) {
+        selected.entry = extendMember(parent, tail, java);
+        others.push(selected);
+      }
+      return others;
     }
-    return unique.values();
+    return rows;
   }
   return { imageID, locations };
 }
