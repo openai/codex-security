@@ -185,6 +185,7 @@ import {
   type ScanOptions,
   type ScanPreflight,
 } from "./api.js";
+import { apiiroReportNotes } from "./apiiro-findings.js";
 import {
   accountStatus,
   isChatGPTLogin,
@@ -5582,7 +5583,7 @@ export async function main(
           .enum(EXTERNAL_FINDINGS_READERS)
           .optional()
           .describe(
-            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable requires --source-repository-url. Tenzai and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
+            "Override report detection. Required for native Semgrep and OpenGrep JSON. OpenGrep findings use the semgrep storage provider. Tenable requires --source-repository-url. Tenzai, Apiiro and ModelScan require --to local and --source-repository-url. For CrowdStrike Cloud imports, run from the scanned Git directory and supply --source-repository-url if the report does not name its Git repository.",
           ),
         sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -5830,6 +5831,8 @@ export async function main(
                 writeDiagnostic(
                   `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                 );
+                for (const note of apiiroReportNotes(preview.report))
+                  writeDiagnostic(`${note}\n`);
                 showExclusions(preview.excluded);
                 showFindings(preview.findings);
                 writeDiagnostic(

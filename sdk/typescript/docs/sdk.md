@@ -1097,6 +1097,14 @@ To prepare a local import, pass `provider: "checkmarx"` and the verified
 Checkmarx findings scoped to one scan and its repository.
 [Checkmarx SAST import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/checkmarx.md)
 
+For a saved Apiiro risks export, use
+`readApiiroFindings(path, sourceRepositoryUrl)` to inspect its evidence. The
+file can hold one response page, an array of pages or an array of risks, all
+from one monitored repository. To prepare a local import, pass
+`provider: "apiiro"` and the verified `sourceRepositoryUrl` to
+`prepareLocalExternalImport`. Cloud publication is not supported.
+[Apiiro import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md)
+
 Semgrep has separate APIs for each source:
 
 - `collectSelectedSemgrepGuardianFindings` [captures selected Code or Supply Chain findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-guardian-findings) through a connected Guardian MCP client using the user's Guardian sign-in.

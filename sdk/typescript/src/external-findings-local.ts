@@ -1145,13 +1145,15 @@ export async function prepareLocalImport(
   const references = [...readerSources, ...parsedSources];
   if (needsCheckout(provider)) {
     const local = checkoutReaders[provider];
-    const source = await local.checkout(
-      current,
-      options.sourceRepositoryUrl,
-      references,
-      context.repository,
-      dependencies.signal,
-    );
+    const args = [current, options.sourceRepositoryUrl, references] as const;
+    const source =
+      provider === "apiiro"
+        ? checkoutReaders.apiiro.checkout(...args, options.sourceKey)
+        : await checkoutReaders[provider].checkout(
+            ...args,
+            context.repository,
+            dependencies.signal,
+          );
     const bound = source
       ? await bindScannerCheckout(
           source,
