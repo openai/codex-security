@@ -10,7 +10,7 @@ import type {
   ExternalFinding,
   ExternalSourceRepository,
 } from "../src/external-findings.js";
-import { readVendorFindings } from "../src/wiz-findings.js";
+import { readWizSelection } from "../src/wiz-findings.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
 import {
   localFindingsFixture,
@@ -359,7 +359,7 @@ test("a Wiz file can combine projected and native package repositories", async (
     sourceRepositoryUrl: source,
   };
   const normalized = async () =>
-    f.prepareNormalized(await readVendorFindings(f.file, "local"), {
+    f.prepareNormalized((await readWizSelection(f.file, "local")).findings, {
       sourceRepositories: [{ url: remote }],
     });
   for (const prepare of [() => f.prepare(), normalized]) {
