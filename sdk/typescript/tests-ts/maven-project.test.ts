@@ -108,6 +108,20 @@ test("modules inherit versions from parents inside the checkout", async () => {
   expect(warnings).toEqual([]);
 });
 
+test("a local module does not hide another release of the same artifact", async () => {
+  const { pins, warnings } = await inventory({
+    "lib/pom.xml":
+      "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>2.0</version></project>",
+    "app/pom.xml": pom(
+      "app",
+      managed(dependency("lib", "1.0")) + dependencies(dependency("lib")),
+    ),
+    "other/pom.xml": pom("other", dependencies(dependency("lib", "[2.0]"))),
+  });
+  expect(pins).toEqual(["org.example:lib@1.0"]);
+  expect(warnings).toEqual([]);
+});
+
 test("warns once about versions that the checkout does not determine", async () => {
   const bom = dependency("bom", "1.0", "<type>pom</type><scope>import</scope>");
   const files = {

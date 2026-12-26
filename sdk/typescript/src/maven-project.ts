@@ -149,13 +149,16 @@ export function projectDependencies(
     const artifact = expand(field(element, "artifactId"));
     return group && artifact && group + ":" + artifact;
   };
-  // Modules can depend on each other. They are source, not published releases.
-  const modules = new Set(
-    contexts.map(
-      ({ project, expand }) =>
-        expand(project.group) + ":" + expand(project.artifact),
-    ),
-  );
+  // A local module only supplies its own version of an artifact.
+  const modules = new Set<string>();
+  for (const { project, expand } of contexts) {
+    const [module] = mavenRelease(
+      expand(project.group),
+      expand(project.artifact),
+      expand(project.version),
+    );
+    if (module) modules.add(`${module.name}@${module.version}`);
+  }
 
   const packages = new Map<string, PackagePin[]>();
   const unresolved = new Set<string>();
@@ -182,16 +185,16 @@ export function projectDependencies(
         );
         continue;
       }
-      if (modules.has(dependencyName)) continue;
       const version = expand(
         field(dependency, "version") || managed.get(key(dependency)),
       );
       // "[1.0]" requires exactly 1.0. Other ranges need a repository.
       const exact = version?.replace(/^\[([^,[\]()]+)\]$/u, "$1").trim();
       const [group, artifact] = dependencyName.split(":");
-      const release = mavenRelease(group, artifact, exact);
-      if (release.length) pins.push(...release);
-      else unresolved.add(dependencyName);
+      const [release] = mavenRelease(group, artifact, exact);
+      if (!release) unresolved.add(dependencyName);
+      else if (!modules.has(`${release.name}@${release.version}`))
+        pins.push(release);
     }
     packages.set(project.path, pins);
   }
