@@ -136,6 +136,42 @@ test("pnpm inventory and evidence agree on registry-prefixed cnpm tarballs", () 
     expect(pnpmVersions("codec", excerpt)).toEqual(["1.0.0"]);
 });
 
+test("a non-registry ID does not hide a separate registry copy", () => {
+  const valid = "  /codec/1.0.0: {resolution: {integrity: abc}}";
+  const custom =
+    "  example.org/codec/1.0.0: {resolution: {tarball: https://example.org/fork.tgz}}";
+  const refs = `dependencies:
+  codec: example.org/codec/1.0.0
+snapshots:
+  example.org/codec/1.0.0(peer@2): {}
+packages:
+`;
+  expect(pnpmVersions("codec", refs + custom)).toEqual([]);
+  for (const rows of [
+    [valid, custom],
+    [custom, valid],
+  ]) {
+    const lock = refs + rows.join("\n");
+    expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(["1.0.0"]);
+    expect(pnpmVersions("codec", lock)).toEqual(["1.0.0"]);
+  }
+});
+
+test.each(["codec", "@lib/codec"])(
+  "pnpm accepts only matching registry-relative tarballs for %s",
+  (name) => {
+    const lock = `packages:
+  '${name}@1.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
+  '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
+  '${name}@3.0.0': {resolution: {tarball: '../${name}/-/codec-3.0.0.tgz'}}
+  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz'}}
+`;
+    const expected = ["1.0.0", "4.0.0+build"];
+    expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(expected);
+    expect(pnpmVersions(name, lock)).toEqual(expected);
+  },
+);
+
 test("pnpm retains unambiguous releases when IDs repeat in a package map or shard", () => {
   const rows = [
     "other@2.0.0: {}",
