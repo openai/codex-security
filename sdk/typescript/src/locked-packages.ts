@@ -14,8 +14,8 @@ import { asRecord } from "./record.js";
 type Parser = (text: string) => PackagePin[];
 type Skip = (pin: PackagePin, host: string) => void;
 
-export const uvPackages = (text: string, skip?: Skip) =>
-  tomlPackages(text, "PyPI", skip);
+export const pythonPackages = (text: string, skip?: Skip) =>
+  registryPackages(parseToml(text)["package"], "PyPI", skip);
 
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
@@ -23,8 +23,11 @@ const parsers = new Map<string, Parser>([
   ["pnpm-lock.yaml", pnpmPackages],
   ["yarn.lock", yarnPackages],
   ["bun.lock", bunPackages],
-  ["uv.lock", uvPackages],
-  ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
+  ["uv.lock", pythonPackages],
+  [
+    "Cargo.lock",
+    (text) => registryPackages(parseToml(text)["package"], "crates.io"),
+  ],
   ["go.mod", goRequirements],
   ["gradle.lockfile", gradlePackages],
 ]);
@@ -61,12 +64,11 @@ export function isLockfile(path: string): boolean {
 }
 
 // A workspace member, fork or private registry can reuse a public package name.
-function tomlPackages(
-  text: string,
+function registryPackages(
+  rows: unknown,
   ecosystem: "PyPI" | "crates.io",
   skip?: Skip,
 ) {
-  const rows = parseToml(text)["package"];
   if (!Array.isArray(rows))
     throw new Error("Expected lockfile package tables.");
   const pins: PackagePin[] = [];

@@ -13,7 +13,7 @@ import { installedMetadata } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
-  uvPackages,
+  pythonPackages,
 } from "./locked-packages.js";
 import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
@@ -200,7 +200,7 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
-  const skipped: SkippedUvRelease[] = [];
+  const skipped: SkippedPythonRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
   async function read({ path, parse, locked, project }: MetadataFile) {
@@ -218,9 +218,9 @@ export async function installedPackages({
             projects.set(path, parseProject(path, text));
             return [];
           }
-          if (parse !== uvPackages) return parse(text);
-          return uvPackages(text, (pin, host) =>
-            skipped.push({ key: uvKey(pin), path, host }),
+          if (parse !== pythonPackages) return parse(text);
+          return pythonPackages(text, (pin, host) =>
+            skipped.push({ key: pythonKey(pin), path, host }),
           );
         } catch {
           if (locked) malformed.add(path);
@@ -296,7 +296,7 @@ export async function installedPackages({
     );
   const packages = [...releases.values()];
   if (skipped.length) {
-    const message = uvCoverageWarning(
+    const message = pythonCoverageWarning(
       files,
       packages,
       skipped.filter(({ path }) => !malformed.has(path)),
@@ -307,25 +307,25 @@ export async function installedPackages({
   return packages;
 }
 
-type SkippedUvRelease = { key: string; path: string; host: string };
+type SkippedPythonRelease = { key: string; path: string; host: string };
 
-function uvKey(pin: PackagePin) {
+function pythonKey(pin: PackagePin) {
   return packageKey(pin) + "@" + pythonVersionKey(pin.version);
 }
 
-function uvCoverageWarning(
+function pythonCoverageWarning(
   files: MetadataFile[],
   packages: InstalledPackage[],
-  skipped: SkippedUvRelease[],
+  skipped: SkippedPythonRelease[],
 ) {
   // Every uv.lock bounds its own project, even if it lists no private releases.
   const projects = new Map<string, Set<string>>();
   for (const file of files)
-    if (file.parse === uvPackages)
+    if (file.parse === pythonPackages)
       projects.set(posix.dirname(file.path), new Set());
   for (const pin of packages) {
     if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
-    const key = uvKey(pin);
+    const key = pythonKey(pin);
     for (const location of pin.locations) {
       let dir = posix.dirname(location);
       while (dir !== "." && !projects.has(dir)) dir = posix.dirname(dir);
