@@ -50,7 +50,7 @@ import {
 } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { strToU8, zipSync } from "fflate";
 import { build } from "esbuild";
 import {
@@ -1755,6 +1755,34 @@ describe("runtime directories and plugin execution", () => {
       expect(writes.mock.calls.some(([path]) => path === database)).toBe(false);
     },
   );
+
+  test("credential lock heartbeat recovers from a failed refresh and stops on release", async () => {
+    const { home } = await credentialHome();
+    const lock = join(home, ".codex-security-scan.lock");
+    using refresh = spyOn(fsPromises, "utimes").mockRejectedValueOnce(
+      new Error("temporary timestamp write failure"),
+    );
+    jest.useFakeTimers({ now: Date.UTC(2024, 0, 1) });
+    try {
+      const release = await acquireCodexSecurityCredentialHomeLock(home);
+      try {
+        jest.advanceTimersToNextTimer();
+        await Promise.resolve();
+        jest.advanceTimersToNextTimer();
+        expect(refresh).toHaveBeenCalledTimes(2);
+        // Wait for the filesystem write even when the timer callback returns void.
+        await refresh.mock.results[1]!.value;
+        expect((await stat(lock)).mtimeMs).toBe(Date.now());
+      } finally {
+        await release();
+      }
+      jest.advanceTimersToNextTimer();
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   test("releases the native credential lock when legacy-lock inspection fails", async () => {
     const { home } = await credentialHome();

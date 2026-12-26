@@ -18,7 +18,7 @@ const classifier = ci.jobs["classify-changes"]!;
 const gate = ci.jobs["ci"]!;
 const confirmation = gate.steps!.at(-1)!;
 const checks = Object.entries(ci.jobs).filter(
-  ([name]) => name !== "classify-changes" && name !== "ci",
+  ([name]) => !["classify-changes", "ci", "sdk-reports"].includes(name),
 );
 
 function eventContext(action: string, changes: Record<string, unknown> = {}) {
@@ -120,6 +120,21 @@ test("all source jobs depend on classification and titles cannot block source ch
   }
   expect(JSON.stringify(classifier)).not.toContain("PR_TITLE");
   expect(classifier.if).toBeUndefined();
+});
+
+test("SDK reports only follow successful PR shards and cannot block the gate", () => {
+  const reports = ci.jobs["sdk-reports"]!;
+  expect(reports.needs).toContain("test");
+  expect(reports["continue-on-error"]).toBe(true);
+  expect(gate.needs).not.toContain("sdk-reports");
+  const runs = (event: string, result: string) =>
+    expression(reports.if!, {
+      github: { event_name: event },
+      needs: { test: { result } },
+    });
+  expect(runs("pull_request", "success")).toBe(true);
+  expect(runs("pull_request", "skipped")).toBe(false);
+  expect(runs("push", "success")).toBe(false);
 });
 
 test("requires every selected source validation in the centralized gate", async () => {
