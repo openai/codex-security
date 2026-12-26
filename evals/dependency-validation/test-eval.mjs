@@ -130,7 +130,8 @@ test("the probe distinguishes fixed, affected, and unattributed stack frames", a
   const { positive, unbound, fixed } = fixtures;
   assert.equal(positive.target.sha, unbound.target.sha);
   assert.notEqual(positive.target.sha, fixed.target.sha);
-  assert.notEqual(positive.repo, unbound.repo);
+  const repos = Object.values(fixtures).map((fixture) => fixture.repo);
+  assert.equal(new Set(repos).size, repos.length);
   assert.deepEqual(positive.docs.sinks, unbound.docs.sinks);
   assert.deepEqual(positive.docs.sources, unbound.docs.sources);
   const full = structuredClone(positive.docs.stacks);

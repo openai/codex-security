@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { materialize } from "./upstream/assets.mts";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { invokeCli, runPaths, startRun, writeCliLogs } from "./cli.mjs";
-import { commitFixture, jsonFile } from "./fixtures.mjs";
+import {
+  commitFixture,
+  jsonFile,
+  retainCliReport,
+  saveResults,
+} from "./fixtures.mjs";
 import { cases } from "./upstream/cases.mjs";
 import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
 
@@ -61,7 +66,6 @@ if (!selected.length) throw Error(usage);
 const { cli, cache, out } = await runPaths(values, "upstream-results-");
 const signal = startRun(out);
 const results = [];
-let saved = Promise.resolve();
 async function runCase(scenario, runSkill) {
   const scratch = await mkdtemp(join(tmpdir(), "upstream-eval-"));
   const dest = join(out, scenario.id);
@@ -161,12 +165,7 @@ async function runCase(scenario, runSkill) {
         result.signal = proc.signal;
       } else {
         result.status = "grade_error";
-        const reportBytes = await readFile(reportFile);
-        await writeFile(join(dest, "report.json"), reportBytes, {
-          mode: 0o600,
-          flag: "wx",
-        });
-        const report = JSON.parse(reportBytes.toString("utf8"));
+        const report = await retainCliReport(dest, reportFile);
         assert.deepEqual(report, JSON.parse(proc.stdout.toString("utf8")));
         result.grade = gradeSnapshot(report, scenario, repo, sha, {
           hosted: values.hosted,
@@ -182,38 +181,30 @@ async function runCase(scenario, runSkill) {
     await rm(scratch, { recursive: true, force: true });
   }
   console.log(scenario.id + ": " + result.status);
-  results.push(result);
-  saved = saved.then(() =>
-    writeFile(
-      join(out, "results.json"),
-      JSON.stringify(
-        {
-          model: values.model ?? null,
-          mode: values.hosted
-            ? "hosted"
-            : values["skill-baseline"]
-              ? "skill"
-              : values["prepare-only"]
-                ? "prepare"
-                : "cli",
-          results: selected.flatMap((c) =>
-            results.filter((r) => r.id === c.id),
-          ),
-        },
-        null,
-        2,
-      ) + "\n",
-      { mode: 0o600 },
-    ),
-  );
-  await saved;
+  return result;
 }
 async function runSelected(runSkill) {
-  const queue = selected.values();
+  const mode = values.hosted
+    ? "hosted"
+    : values["skill-baseline"]
+      ? "skill"
+      : values["prepare-only"]
+        ? "prepare"
+        : "cli";
+  const queue = selected.entries();
+  let saved = Promise.resolve();
   async function worker() {
-    for (const scenario of queue) {
+    for (const [index, scenario] of queue) {
       if (signal.aborted) return;
-      await runCase(scenario, runSkill);
+      results[index] = await runCase(scenario, runSkill);
+      saved = saved.then(() =>
+        saveResults(out, {
+          model: values.model ?? null,
+          mode,
+          results: results.filter(Boolean),
+        }),
+      );
+      await saved;
     }
   }
   await Promise.all(

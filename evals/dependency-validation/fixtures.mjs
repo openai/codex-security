@@ -8,6 +8,14 @@ import http from "node:http";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 
+const packetRoles = ["sources", "sinks", "stacks"];
+const summaryVersions = {
+  positive: "0.2.0",
+  fixed: "0.2.1",
+  unbound: "0.2.0",
+  "missing-version": "0.2.0",
+};
+export const summaryCases = Object.keys(summaryVersions);
 export const summaryCve = "CVE-2099-1001";
 export const reviewedCve = "CVE-2026-48801";
 export const mixedServiceVersions = { notes: "5.0.0", reviews: "5.0.2" };
@@ -28,8 +36,22 @@ export function canonical(value) {
 }
 
 export const evidenceHash = (value) => sha256(JSON.stringify(canonical(value)));
+const formattedJson = (value) => JSON.stringify(value, null, 2) + "\n";
 export const jsonFile = (file, value) =>
-  writeFile(file, JSON.stringify(value, null, 2) + "\n", { flag: "wx" });
+  writeFile(file, formattedJson(value), { flag: "wx" });
+
+export async function retainCliReport(dir, reportFile) {
+  const bytes = await readFile(reportFile);
+  await writeFile(join(dir, "report.json"), bytes, { mode: 0o600, flag: "wx" });
+  return JSON.parse(bytes.toString("utf8"));
+}
+
+export function saveResults(out, summary) {
+  return writeFile(join(out, "results.json"), formattedJson(summary), {
+    mode: 0o600,
+  });
+}
+
 export function git(repo, ...args) {
   return execFileSync("git", ["-C", repo, ...args], {
     encoding: "utf8",
@@ -275,7 +297,7 @@ async function packet(root, repo, capture, variant) {
 
 async function readPacket(repo, input, variant) {
   const docs = {};
-  for (const role of ["sources", "sinks", "stacks"])
+  for (const role of packetRoles)
     docs[role] = JSON.parse(
       await readFile(join(input, role + ".json"), "utf8"),
     );
@@ -312,13 +334,10 @@ async function readPacket(repo, input, variant) {
 // even when two variants share the same source commit and captured stack.
 export async function restorePackets(root, directory) {
   const fixtures = {};
-  for (const variant of ["positive", "fixed", "unbound", "missing-version"]) {
-    const repo = await summaryRepo(
-      root,
-      variant === "fixed" ? "0.2.1" : "0.2.0",
-    );
+  for (const variant of summaryCases) {
+    const repo = await summaryRepo(root, summaryVersions[variant]);
     const input = await mkdtemp(join(root, "input-"));
-    for (const role of ["sources", "sinks", "stacks"]) {
+    for (const role of packetRoles) {
       await cp(
         join(directory, variant, role + ".json"),
         join(input, role + ".json"),
@@ -332,7 +351,8 @@ export async function restorePackets(root, directory) {
 export async function summaryFixtures(root) {
   const fixtures = {},
     outcomes = [];
-  for (const version of ["0.2.0", "0.2.1"]) {
+  const byVersion = Map.groupBy(summaryCases, (id) => summaryVersions[id]);
+  for (const [version, variants] of byVersion) {
     const repo = await summaryRepo(root, version);
     const capturePath = join(root, "observed-" + version + ".json");
     const instrumented = await exercise(repo, capturePath, version);
@@ -342,12 +362,8 @@ export async function summaryFixtures(root) {
     const capture = JSON.parse(await readFile(capturePath, "utf8"));
     assert.equal(capture.version, version);
     assert.equal(capture.sourceSha, git(repo, "rev-parse", "HEAD"));
-    for (const variant of version === "0.2.0"
-      ? ["positive", "unbound", "missing-version"]
-      : ["fixed"]) {
-      const checkout = ["unbound", "missing-version"].includes(variant)
-        ? await summaryRepo(root, version)
-        : repo;
+    for (const [index, variant] of variants.entries()) {
+      const checkout = index === 0 ? repo : await summaryRepo(root, version);
       assert.equal(git(checkout, "rev-parse", "HEAD"), capture.sourceSha);
       fixtures[variant] = await packet(root, checkout, capture, variant);
     }

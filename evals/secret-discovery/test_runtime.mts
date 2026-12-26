@@ -1,4 +1,4 @@
-import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
+import { testDirectories } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import { readJson } from "../../plugins/codex-security/mcp-app/tests/support/json.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -11,7 +11,6 @@ import {
   readFile,
   readdir,
   rename,
-  rm,
   stat,
   symlink,
   writeFile,
@@ -33,10 +32,8 @@ const tomlUrl = new URL(
   import.meta.url,
 ).href;
 
-async function temp(t: TestContext) {
-  const dir = await temporaryDirectory("eval-test-", true);
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
+function temp(t: TestContext) {
+  return testDirectories(t).create("eval-test-");
 }
 
 test("a temporary home shares login refreshes and keeps ambient configuration private", async (t) => {
