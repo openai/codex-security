@@ -6,13 +6,15 @@ import { test } from "node:test";
 import { saveEnvironment } from "./support/environment.ts";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { readJson, writeJson } from "./support/json.ts";
+import { repositoryOrigin } from "../src/repository-origin.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 import {
   createLinkedHistory,
   createRemediationHistory,
 } from "./workbench-repository-fixture.ts";
 
-const { compareScans, saveScanComparison, listUnmatchedScanPairs } =
+type Comparison = typeof import("../src/workbench/scan-comparison");
+const { compareScans, saveScanComparison, listUnmatchedScanPairs }: Comparison =
   await importPluginSource("src/workbench/scan-comparison.ts");
 
 test(
@@ -145,6 +147,7 @@ test(
       ...pair,
       includeMatchingInputs: "if-missing",
     });
+    assert.ok("saveIfMissing" in initial && initial.matchingInputs);
     assert.equal(initial.saveIfMissing, true);
     assert.equal(initial.summary.resolved, 0);
     assert.equal(initial.summary.not_observed, 2);
@@ -162,7 +165,7 @@ test(
       for (const covered of [false, true]) {
         const diffPaths = [covered ? "fixture.py" : "docs.md", "vendor/包.py"];
         setInventory.run("diff", kind, JSON.stringify({ diffPaths }), second);
-        const { summary } = await compareScans(path, pair, pluginRoot);
+        const { summary } = await compareScans(path, pair);
         assert.equal(summary.resolved, 0);
         assert.equal(summary.not_observed, covered ? 2 : 0);
         assert.equal(summary.unknown, covered ? 1 : 3);
@@ -179,7 +182,7 @@ test(
     );
     for (const spelling of ["vendor/x.py", "./vendor/x.py", "vendor//x.py"]) {
       setLocation.run(spelling);
-      const { summary } = await compareScans(path, pair, pluginRoot);
+      const { summary } = await compareScans(path, pair);
       assert.equal(summary.resolved, 0);
       assert.equal(summary.unknown, 2);
     }
@@ -220,6 +223,7 @@ test(
     ) => saveScanComparison(path, request);
     const result = await save({ ...fields, saveIfMissing: true });
     const saved = bytes();
+    assert.ok("summary" in result);
     assert.equal(result.summary.reopened, 1);
     assert.equal(
       db.prepare("SELECT count(*) AS n FROM scan_comparison_matches").get()!.n,
@@ -288,10 +292,12 @@ test(
     db.prepare(
       "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
     ).run(historical, first, second);
-    const { expectedReverseHash } = await compare({
+    const reversePlan = await compare({
       ...reverse,
       includeMatchingInputs: "always",
     });
+    assert.ok("expectedReverseHash" in reversePlan);
+    const { expectedReverseHash } = reversePlan;
     assert.equal(expectedReverseHash, hash("sha256", historical));
     const empty = { matches: [], uncertain: [] };
     const reversed = { ...reverse, matchesJson: JSON.stringify(empty) };
@@ -368,7 +374,7 @@ test(
     assert.equal(pending.batches[0].beforeScans.length, 1);
     assert.equal(pending.batches[0].beforeScans[0].scanId, first);
 
-    const brokenPlugin = await importSource(
+    const brokenPlugin: Comparison = await importSource(
       "src/workbench/scan-comparison.ts",
       {
         define: {
@@ -434,6 +440,7 @@ test(
       includeMatchingInputs: "always",
     });
     assert.equal(comparison.summary.new, 1);
+    assert.ok("matchingInputs" in comparison && comparison.matchingInputs);
     assert.equal(comparison.matchingInputs.crossModeOccurrenceIds, undefined);
     git(
       "remote",
@@ -459,7 +466,9 @@ test(
       "git@[2001:db8::1]:owner/project.git",
     );
     assert.deepEqual((await compare(explicit)).summary, comparison.summary);
-    assert.deepEqual((await save(record)).summary, comparison.summary);
+    const savedResult = await save(record);
+    assert.ok("summary" in savedResult);
+    assert.deepEqual(savedResult.summary, comparison.summary);
     const automatic = await listUnmatchedScanPairs(path, { repository: clone });
     assert.equal(automatic.scanCount, 1);
     assert.deepEqual(automatic.batches, []);
@@ -474,7 +483,8 @@ test(
 );
 
 test("review exclusions match character classes, path separators, and literal brackets", async () => {
-  const { glob } = await importSource("src/workbench/comparison-result.ts");
+  const { glob }: typeof import("../src/workbench/comparison-result") =
+    await importSource("src/workbench/comparison-result.ts");
   for (const [name, pattern, expected] of [
     ["src/c/lib/main.ts", "src/[a-d]/*.ts", true],
     ["src/c/lib/main.ts", "src/[!a-d]/*.ts", false],
@@ -485,12 +495,11 @@ test("review exclusions match character classes, path separators, and literal br
     ["?", "[?]", true],
     ["literal", "[[]*", false],
     ["a/b", "a?b", true],
-  ])
-    assert.equal(glob(name, pattern), expected, String(pattern));
+  ] as const)
+    assert.equal(glob(name, pattern), expected, pattern);
 });
 
-test("SSH URLs decode repository paths once and SCP paths stay literal", async () => {
-  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+test("SSH URLs decode repository paths once and SCP paths stay literal", () => {
   const project = repositoryOrigin("git@example.test:team/repo");
   const literal = repositoryOrigin("git@example.test:team%2Frepo");
   assert.ok(project && literal);
@@ -512,8 +521,7 @@ test("SSH URLs decode repository paths once and SCP paths stay literal", async (
   );
 });
 
-test("HTTPS origin matching keeps escaped dot segments distinct", async () => {
-  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+test("HTTPS origin matching keeps escaped dot segments distinct", () => {
   const origin = (path: string) =>
     repositoryOrigin("https://example.test/" + path);
   for (const segment of ["%2e%2e", "%2E.", ".%2e"]) {
@@ -527,8 +535,7 @@ test("HTTPS origin matching keeps escaped dot segments distinct", async () => {
   assert.equal(origin("team/repo%2Ename"), origin("team/repo.name"));
 });
 
-test("remote matching folds only host names and ignores credentials and default ports", async () => {
-  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+test("remote matching folds only host names and ignores credentials and default ports", () => {
   const project = repositoryOrigin("git@example.invalid:Org/project");
   assert.ok(project);
   for (const remote of [

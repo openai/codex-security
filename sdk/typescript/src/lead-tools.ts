@@ -12,6 +12,7 @@ export type LeadRun = (
   signal: AbortSignal,
 ) => Promise<unknown>;
 
+/** @internal */
 export async function startLeadTools(signal: AbortSignal, ...tools: Tool[]) {
   const bridge = await startInvestigationTools(async () =>
     toolRegistry(tools, signal),

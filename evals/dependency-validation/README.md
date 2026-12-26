@@ -94,7 +94,7 @@ With no selector, the upstream runner evaluates all 23 cases sequentially. `--he
 
 ### Compare investigator and skill runs
 
-Use the same cache, model, and case IDs for both CLI builds. Each case has an isolated checkout. `sourceSha` identifies the complete staged checkout, including the synthetic application. The output includes execution failures and full-rubric grades. The grader requires a captured checkout trace of the target dependency and validates the scope, timestamps, outcome and completeness of its search audit.
+Use the same cache, model, and case IDs for both CLI builds. Each case has an isolated checkout. `sourceSha` identifies the complete staged checkout, including the synthetic application. The output includes execution failures and full-rubric grades. The report's final verdict must match the case's expected verdict. The grader requires a captured checkout trace of the target dependency and validates the scope, timestamps, outcome and completeness of its search audit.
 
 The runner explicitly requests Daybreak Blue for the CLI investigator, the independent reviewer and the hosted agent. The built-in skill baseline also requests Blue. The selected model and account must have access to that program. A custom adapter controls its own model settings.
 
