@@ -391,28 +391,43 @@ test(
   },
 );
 
-test(
-  "saved working-tree launch rechecks edits made by the previous writer",
-  linux,
-  async (t) => {
-    const { dbPath, targetPath, scanRoot, openDatabase, createSavedWorkspace } =
-      await createRepositoryHistory(t);
-    const file = join(targetPath, "fixture.py");
-    await writeFile(file, "selected");
-    const { workspaceId } = await createSavedWorkspace({
-      mode: "diff",
-      diffTargetKind: "working_tree",
-      threadId: "thread",
-    });
-    const db = openDatabase();
-    holdWriterUntilLaunch(t, db, () => writeFileSync(file, "changed"));
-    await assert.rejects(
-      startScan(dbPath, "start-scan", { workspaceId, scanRoot }),
-      /changed/,
-    );
-    await assertNoLaunch(db, scanRoot, targetPath);
-  },
-);
+for (const kind of ["saved", "prompt"]) {
+  test(
+    `${kind} working-tree launch rechecks edits made by the previous writer`,
+    linux,
+    async (t) => {
+      const fixture = await createRepositoryHistory(t);
+      const { dbPath, targetPath, scanRoot } = fixture;
+      const file = join(targetPath, "fixture.py");
+      await writeFile(file, "selected");
+      const diff = {
+        mode: "diff",
+        diffTargetKind: "working_tree",
+        threadId: "thread",
+      };
+      const workspace =
+        kind === "saved" ? await fixture.createSavedWorkspace(diff) : undefined;
+      if (!workspace) await fixture.command("database-info", {});
+      const db = fixture.openDatabase();
+      holdWriterUntilLaunch(t, db, () => writeFileSync(file, "changed"));
+      await assert.rejects(
+        workspace
+          ? startScan(dbPath, "start-scan", {
+              workspaceId: workspace.workspaceId,
+              scanRoot,
+            })
+          : startScan(dbPath, "start-prompt-only-scan", {
+              ...fixture.request,
+              ...diff,
+            }),
+        workspace
+          ? /Working-tree contents changed after they were selected/
+          : /target changed while the scan was starting/,
+      );
+      await assertNoLaunch(db, scanRoot, targetPath);
+    },
+  );
+}
 
 test(
   "invalid saved Deep Scan counts leave setup editable without launching",
