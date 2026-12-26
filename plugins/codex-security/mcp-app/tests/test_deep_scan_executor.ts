@@ -38,6 +38,7 @@ import { importSource } from "./import-module.ts";
 import { resolveDeepWorkerParentSandbox } from "./support/parent-sandbox.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
+import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-settings.ts";
 import { promises as fs, type PathLike, statSync } from "node:fs";
 import {
   assertConfigOverrides,
@@ -83,6 +84,23 @@ const nativeLauncher = path.join(
   "bin",
   "codex.js",
 );
+const failedArtifactTool = {
+  type: "mcp_tool_call",
+  server: "cs_artifacts",
+  tool: "record_codex_security_scan_draft",
+  status: "failed",
+};
+
+const inputError = `-32602: Input validation error: Invalid arguments for tool ${failedArtifactTool.tool}: invalid draft`;
+
+function nativeError(message: string) {
+  return { result: null, error: { message: `Mcp error: ${message}` } };
+}
+
+function resultWithText(text: string) {
+  return { content: [{ type: "text", text }] };
+}
+
 const ipcFrameError =
   "code-mode delegate response exceeds the IPC frame limit: code-mode IPC frame length 76008279 exceeds 67108864 bytes";
 
@@ -90,7 +108,14 @@ try {
   await test("Deep worker lifecycle", async (t) => {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
-    await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
+    await check(t, testDraftSubmissionLimit);
+    for (const mode of ["completed", "capped", "profiled cap"] as const) {
+      await check(
+        t,
+        () => testWorkerShutdown(mode),
+        `worker shutdown (${mode})`,
+      );
+    }
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
     }
@@ -1854,6 +1879,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.equal(writer.tool_timeout_sec, 86400);
     assert.equal(writer.env.CODEX_SECURITY_PLUGIN_ROOT, plugin);
     assert.equal(writer.env.CODEX_SECURITY_ARTIFACT_LAYOUT, "worker");
+    assert.equal(
+      writer.env.CODEX_SECURITY_DRAFT_ATTEMPT,
+      worker.deepConfigPath,
+    );
     assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_BOARD_ROOT, board.root);
     assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_WORKER, board.author);
     assert.equal(writer.env.CODEX_SECURITY_INCLUDE_PATHS_JSON, undefined);
@@ -1933,7 +1962,7 @@ async function testWindowsWorkerProfilePermissions() {
   assert.equal(await readFile(profile, "utf8"), content);
 }
 
-async function testWorkerRuntimeSettings() {
+async function testWorkerRuntimeSettings(t: TestContext) {
   if (process.platform === "win32") await testWindowsWorkerProfilePermissions();
   const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
     account: null,
@@ -1977,7 +2006,22 @@ async function testWorkerRuntimeSettings() {
       assert.doesNotMatch(JSON.stringify(launch.args), /private-input-/);
 
     const spawn = childProcess.spawn;
-    for (const crash of [false, true]) {
+    for (const [failure, expected] of [
+      ["launch", /synthetic worker launch failure/],
+      ["crash", /Codex Exec exited with/],
+      [
+        "cleanup",
+        { name: "DeepScanNonRetryableError", message: /locked marker/ },
+      ],
+    ] as const) {
+      if (failure === "cleanup") {
+        const rm = fs.rm;
+        t.mock.method(fs, "rm", async (...args: Parameters<typeof rm>) => {
+          if (path.basename(String(args[0])).startsWith("limits-"))
+            throw Object.assign(new Error("locked marker"), { code: "EACCES" });
+          return rm(...args);
+        });
+      }
       let temporaryProfile: string | undefined;
       childProcess.spawn = ((
         command: string,
@@ -1993,16 +2037,14 @@ async function testWorkerRuntimeSettings() {
         );
         if (process.platform !== "win32")
           assert.equal(statSync(temporaryProfile).mode & 0o777, 0o600);
-        if (!crash) throw new Error("synthetic worker launch failure");
+        if (failure !== "crash")
+          throw new Error("synthetic worker launch failure");
         const child = spawn(command, args, options);
         child.kill("SIGKILL");
         return child;
       }) as typeof childProcess.spawn;
       syncBuiltinESMExports();
-      await assert.rejects(
-        scans[1].run(true),
-        crash ? /Codex Exec exited with/ : /synthetic worker launch failure/,
-      );
+      await assert.rejects(scans[1].run(true), expected);
       assert.ok(temporaryProfile);
       await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
       assert.equal(await readFile(pinned, "utf8"), originalProfile);
@@ -2362,6 +2404,10 @@ function writerFixture(
   model?: string,
 ) {
   const executor = new CodexSdkWorkerExecutor({
+    deepScanConfig: {
+      ...DEFAULT_DEEP_SCAN_SETTINGS,
+      stopAfterConsecutiveErrors: 2,
+    },
     model,
     parentSandbox: trustedParentSandbox,
     artifactContext: { pluginRoot: root, repoRoot: root, scanId: randomUUID() },
@@ -2593,15 +2639,6 @@ function testFailedWorkerItems() {
 }
 
 function testCodeModeFrameDiagnosticBoundaries() {
-  const failedArtifactTool = {
-    type: "mcp_tool_call",
-    server: "cs_artifacts",
-    tool: "record_codex_security_scan_draft",
-    status: "failed",
-  };
-  const resultWithText = (text: string) => ({
-    content: [{ type: "text", text }],
-  });
   for (const item of [
     { type: "error", message: ipcFrameError },
     { ...failedArtifactTool, error: { message: ipcFrameError } },
@@ -2676,7 +2713,11 @@ async function testStreamTerminationWithoutTerminalEventFails() {
   );
 }
 
-async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
+async function testWorkerShutdown(
+  mode: "completed" | "capped" | "profiled cap",
+) {
+  const profiled = mode !== "capped";
+  const capped = mode !== "completed";
   const fixture = await fakeCodexFixture();
   const deep = path.join(fixture.root, "worker.toml");
   await writeFile(
@@ -2688,11 +2729,24 @@ async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
     'model_provider = "openai"\n',
   );
   const prompt = path.join(fixture.root, "prompt.md");
-  await writeFile(prompt, "COMPLETE_THEN_HANG_IGNORE_TERMINATION");
+  const hang = "COMPLETE_THEN_HANG_IGNORE_TERMINATION";
+  const schemaError = profiled
+    ? nativeError(inputError)
+    : { result: resultWithText(`MCP error ${inputError}`) };
+  const failure = {
+    type: "item.completed",
+    item: { ...failedArtifactTool, ...schemaError },
+  };
+  await writeFile(
+    prompt,
+    capped
+      ? `STREAM_EVENTS ${hang}\n${JSON.stringify([failure, failure])}`
+      : hang,
+  );
   const restore = replaceEnvironment({
     CODEX_HOME: fixture.root,
     CODEX_SECURITY_CONFIG_PATH: path.join(fixture.root, "config.toml"),
-    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deep,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: profiled ? deep : undefined,
   });
   let worker: ChildProcess | undefined;
   const restoreSpawn = mockWorkerSpawn(fixture.executablePath, (child) => {
@@ -2700,30 +2754,35 @@ async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
   });
   const deadline = Promise.withResolvers<never>();
   const timer = setTimeout(
-    () =>
-      deadline.reject(
-        new Error("profiled worker did not settle after turn.completed"),
-      ),
+    () => deadline.reject(new Error("worker did not settle")),
     10_000,
   );
   const controller = new AbortController();
-  const execution = runWorker(prompt, fixture.root, {
-    resumeThreadId: "resumed",
-    signal: controller.signal,
-  });
+  const execution = capped
+    ? writerFixture(fixture.root, prompt, fixture.root)()
+    : runWorker(prompt, fixture.root, {
+        resumeThreadId: "resumed",
+        signal: controller.signal,
+      });
   try {
     const result = await Promise.race([execution, deadline.promise]);
     controller.abort("canceled siblings");
+    assert.ok(worker);
+    assert.notEqual(worker.exitCode ?? worker.signalCode, null);
+    if (process.platform !== "win32")
+      assert.equal(worker.signalCode, "SIGKILL");
+    const { argv } = await readJson(fixture.markerPath);
+    if (profiled) assertFlagPair(argv, "--profile", "completion_fixture");
+    else assert.ok(!argv.includes("--profile"));
+    if (capped) {
+      assert.equal(result.draftSubmissionFailure, "rejected");
+      return;
+    }
     assert.equal(result.threadId, "resumed");
     assert.equal(result.usage?.cache_write_input_tokens, 0);
     assert.equal(result.usage?.cache_write_input_tokens_reported, false);
     assert.equal(result.usage?.input_tokens, 2);
     assert.equal(result.usage?.total_tokens, 4);
-    assertFlagPair(
-      (await readJson(fixture.markerPath)).argv,
-      "--profile",
-      "completion_fixture",
-    );
   } finally {
     clearTimeout(timer);
     controller.abort();
@@ -2881,6 +2940,63 @@ async function withWorkerFixture<Result>(
   } finally {
     restoreSpawn();
   }
+}
+
+async function testDraftSubmissionLimit() {
+  const saved = { ...failedArtifactTool, status: "completed" };
+  const rejected = {
+    ...failedArtifactTool,
+    result: {
+      ...resultWithText("Invalid input at threatModel"),
+      structured_content: { code: "invalid_worker_draft" },
+    },
+  };
+  await withWorkerFixture(async ({ root }, prompt, output) => {
+    let index = 0;
+    async function run(...items: object[]) {
+      const file = prompt + ++index;
+      const events = items.map((item) => ({ type: "item.completed", item }));
+      await writeFile(
+        file,
+        "STREAM_EVENTS COMPLETE_THEN_HANG\n" + JSON.stringify(events),
+      );
+      return writerFixture(root, file, output)();
+    }
+    const [failed, successful, transient] = await Promise.all([
+      run(rejected, { ...saved, tool: "read_deep_scan_peer_notes" }, rejected),
+      run(rejected, saved, rejected, { ...rejected, server: "other" }),
+      run(rejected, {
+        ...failedArtifactTool,
+        error: { message: "Disconnected" },
+      }),
+    ]);
+    for (const response of [
+      { result: {} },
+      { result: resultWithText("Injected checkpoint write failure") },
+      nativeError(inputError.replace(failedArtifactTool.tool, "other")),
+      nativeError(inputError.replace("-32602", "-32603")),
+    ]) {
+      const item = { ...failedArtifactTool, ...response };
+      assert.equal(
+        (await run(rejected, item)).draftSubmissionFailure,
+        "transport",
+      );
+    }
+    assert.equal(failed.draftSubmissionFailure, "rejected");
+    assert.equal(failed.draftCall, "failed");
+    assert.equal(failed.usage, undefined);
+    assert.equal(successful.usage?.total_tokens, 2);
+    assert.equal(
+      failed.diagnostics?.at(-1)?.message,
+      "Invalid input at threatModel",
+    );
+    assert.equal(successful.draftSubmissionFailure, undefined);
+    assert.equal(transient.draftSubmissionFailure, "transport");
+    assert.deepEqual(
+      transient.diagnostics?.slice(-2).map((d) => d.message),
+      ["Invalid input at threatModel", "Disconnected"],
+    );
+  });
 }
 
 async function testWorkerTerminalEvents() {

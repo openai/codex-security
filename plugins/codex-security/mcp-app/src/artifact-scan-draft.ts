@@ -4,7 +4,6 @@ import {
   type FindingPathScope,
 } from "./finding-scope.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { AsyncLock } from "./async-lock.js";
 import type {
   CoverageMode,
   CoverageOpenQuestion,
@@ -54,7 +53,9 @@ import { sourceReferenceWarnings } from "./finding-source.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
-import { hasReceipt } from "./deep-scan/artifacts.js";
+import { errorMessage } from "./errors.js";
+import { InvalidWorkerDraft } from "./deep-scan/worker-writer.js";
+import { hasReceipt, writeWorkerDraft } from "./deep-scan/artifacts.js";
 import coverageDocument from "../../schemas/coverage.schema.json" with { type: "json" };
 import findingsDocument from "../../schemas/findings.schema.json" with { type: "json" };
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
@@ -297,7 +298,6 @@ export interface SavedScanDraft {
 export type NamedDraft = SavedScanDraft & { name: string; result?: true };
 export type ArchivedDraft = NamedDraft & { source: string };
 
-const pendingWorkerDrafts = new AsyncLock<string>();
 const findingIdentitySchema = draftDefinitions.identity;
 const findingProvenanceSchema = draftDefinitions.finding.shape.provenance;
 
@@ -498,30 +498,42 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
   }
 }
 
+// Only synchronous input validation can ask for immediate correction.
+function validateDraftInput<T>(workerSubmission: boolean, check: () => T): T {
+  if (!workerSubmission) return check();
+  try {
+    return check();
+  } catch (cause) {
+    throw new InvalidWorkerDraft(errorMessage(cause), { cause });
+  }
+}
+
 /** Save a Standard worker draft in its assigned output directory. */
 export async function recordCodexSecurityWorkerScanDraft(
   context: ArtifactContext,
   input: unknown,
 ): Promise<ScanDraftResult> {
-  const parsed = parseScanDraft(input);
   if (context.layout !== "worker") {
     throw new Error(
       "scan draft: this operation requires a bound worker context.",
     );
   }
-  if (context.scanId !== parsed.scanId) {
-    throw new Error(
-      "scan draft: scanId does not match the coordinator-bound worker scan.",
-    );
-  }
-
-  validateRetainedCoverage(parsed.reviewState);
+  const parsed = validateDraftInput(true, () => {
+    const draft = parseScanDraft(input);
+    if (context.scanId !== draft.scanId)
+      throw new Error(
+        "scan draft: scanId does not match the coordinator-bound worker scan.",
+      );
+    validateRetainedCoverage(draft.reviewState);
+    return draft;
+  });
   for (const surface of parsed.reviewState.surfaces) {
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
   }
   const findingScope = workerFindingScope(context);
-  const { input: scoped, warnings: preservedWarnings } =
-    await pendingWorkerDrafts.run(async () => {
+  const { input: scoped, warnings: preservedWarnings } = await writeWorkerDraft(
+    context,
+    async () => {
       const preserved = await preserveScanDraft(context, {
         ...parsed,
         findings: findingsWithinScope(parsed.findings, findingScope),
@@ -532,12 +544,15 @@ export async function recordCodexSecurityWorkerScanDraft(
         "worker scan draft",
       );
       await replaceArtifactJson(destination, preserved.input);
+      // A late Markdown write must not overwrite the next attempt's model.
+      const documentWarning = await saveThreatModelDocument(
+        context,
+        preserved.input.threatModel,
+      );
+      if (documentWarning !== undefined)
+        (preserved.warnings ??= []).push(documentWarning);
       return preserved;
-    }, context.root);
-  // Convenience rendering must not delay the next worker checkpoint.
-  const documentWarning = await saveThreatModelDocument(
-    context,
-    scoped.threatModel,
+    },
   );
 
   return draftResult(
@@ -546,7 +561,6 @@ export async function recordCodexSecurityWorkerScanDraft(
     scoped.reviewState,
     [
       ...(preservedWarnings ?? []),
-      ...(documentWarning === undefined ? [] : [documentWarning]),
       ...(await sourceReferenceWarnings(
         context.repoRoot,
         parsed.findings,
@@ -1376,14 +1390,16 @@ async function preserveScanDraft(
   recovering?: SavedScanDraft[],
   savedArchives?: ArchivedDraft[],
 ): Promise<PreservedDraft> {
-  requireFiniteNumbers(input);
-  if (context.layout === "worker") validateWorkerReport(input);
-  const warnings: string[] = [];
-  const requiresClosureValidation =
-    resolvedDeferred(input.reviewState).length > 0;
   const saveCheckpoint =
     context.layout === "worker" && recovering === undefined;
-  const saveObservation = saveCheckpoint && !requiresClosureValidation;
+  validateDraftInput(saveCheckpoint, () => {
+    requireFiniteNumbers(input);
+    if (context.layout === "worker") validateWorkerReport(input);
+  });
+  const warnings: string[] = [];
+  const requested = resolvedDeferred(input.reviewState);
+  const saveClosure = saveCheckpoint && requested.length > 0;
+  const saveObservation = saveCheckpoint && !saveClosure;
   let result = structuredClone(input);
   const { previousDigest, current, archived } = await readDraftSources(
     context,
@@ -1630,18 +1646,21 @@ async function preserveScanDraft(
   }
   const currentCandidateIds = completedCandidateIds(result);
   const resolvedCandidateIds = completedCandidateIds(result, sources);
-  const { closedDeferredIds, resolvedSurfaces } = reconcileResolvedDeferred(
-    result,
-    resolvedDeferred(input.reviewState),
-    sources,
-    savedSources,
-    resolvedCandidateIds,
-    ambiguousDeferredIds,
-    retainedFinal?.input,
+  const { closedDeferredIds, resolvedSurfaces } = validateDraftInput(
+    saveClosure,
+    () =>
+      reconcileResolvedDeferred(
+        result,
+        requested,
+        sources,
+        savedSources,
+        resolvedCandidateIds,
+        ambiguousDeferredIds,
+        retainedFinal?.input,
+      ),
   );
   for (const surface of reopenedSurfaces) resolvedSurfaces.add(surface);
-  if (saveCheckpoint && requiresClosureValidation)
-    await saveScanDraftCheckpoint(context, input, false);
+  if (saveClosure) await saveScanDraftCheckpoint(context, input, false);
 
   const resolvedFollowUpSurfaces = sources.flatMap(({ reviewState }) => {
     const { deferred, surfaces } = reviewState;

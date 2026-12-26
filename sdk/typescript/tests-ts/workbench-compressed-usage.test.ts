@@ -3,14 +3,19 @@ import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
+import { readSavedScanLogs, scanLogSource } from "../src/scan-logs.js";
+import {
+  appendRecords,
+  legacyUsageRecord,
+  writeSessionEvents,
+} from "./support/usage-rollout.js";
 import {
   completeFixtureScans,
   copyRegisteredDraft,
@@ -159,6 +164,40 @@ function indexRollouts(
   const link = db.query("INSERT INTO thread_spawn_edges VALUES (?,?)");
   for (const [parent, child] of edges) link.run(parent, child);
 }
+
+test("an interrupted scan recovers a verifier after both parent logs expire", async () => {
+  const { command, env, native, scanId } = await setup("owner");
+  const args = ["--scan-id", scanId];
+  await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
+  const home = env.CODEX_HOME;
+  const task = {
+    type: "event_msg",
+    timestamp: "2026-01-01T00:00:02Z",
+    payload: { type: "task_started", turn_id: "turn" },
+  };
+  const edges: [string, string][] = [
+    ["owner", "worker"],
+    ["worker", "verifier"],
+  ];
+  const threads: Thread[] = [
+    ["owner", await writeSessionEvents(home, "owner")],
+  ];
+  for (const [parent, id] of edges) {
+    const path = await writeSessionEvents(home, id, [task], {
+      parent,
+      timestamp: task.timestamp,
+    });
+    threads.push([id, path]);
+  }
+  indexRollouts(native, threads, edges);
+  const { scan } = await command(["fail-scan", ...args, "--message=stopped"]);
+  for (const [, path] of threads.slice(0, 2)) await unlink(path);
+  const logs = await readSavedScanLogs(scanLogSource.parse(scan), home, {
+    includeSavedSessions: true,
+    allowMissingRoot: true,
+  });
+  expect(logs.sessions.map(({ threadId }) => threadId)).toEqual(["verifier"]);
+});
 
 async function nodeReader({
   root,

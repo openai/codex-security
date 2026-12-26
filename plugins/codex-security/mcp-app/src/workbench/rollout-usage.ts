@@ -233,18 +233,16 @@ export async function readRolloutUsage(
     }
     if (first) {
       const payload = sessionMetadata(event, threadId);
+      const parent = payload && sessionParentThreadId(payload);
       if (
         !payload ||
-        (parentThreadId !== undefined &&
-          sessionParentThreadId(payload) !== parentThreadId)
+        (parentThreadId !== undefined && parent !== parentThreadId)
       ) {
         warnings.add("thread_identity_mismatch");
         return result;
       }
-      boundary =
-        parentThreadId === undefined &&
-        !sessionParentThreadId(payload) &&
-        !truthy(payload.forked_from_id);
+      result.parentThreadId = parent;
+      boundary = !parent && !truthy(payload.forked_from_id);
       directControl =
         boundary &&
         isScanOwner &&

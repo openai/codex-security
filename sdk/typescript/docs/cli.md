@@ -1738,7 +1738,9 @@ hours. Explicit settings override lower-priority configuration across units.
 At the winning source, conflicting minute/hour durations are errors; equivalent
 durations are accepted.
 Set `stopAfterConsecutiveErrors` in the SDK or
-`scan.deep.stop_after_consecutive_errors` in a project file; it has no CLI flag.
+`scan.deep.stop_after_consecutive_errors` in a project file. It limits consecutive
+failed workers and consecutive failed draft calls within each worker attempt.
+There is no CLI flag for this setting.
 `--codex` does not configure deep-scan settings. `--stop-after-no-new` counts
 consecutive runs without new issues. See
 [Deep settings and limits](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-settings-and-limits).
@@ -2361,6 +2363,28 @@ are identical. That command requires two completed scans of the same repository
 target. Recreating a checkout at the same path does not restore its identity.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
+Rewritten paths and URLs must be valid UTF-8. Local paths must resolve to the
+same path after Git URL rewrites. Remote repositories must use HTTPS or SSH
+after rewrites. Git's transport restrictions still apply. Bulk checkout commands
+omit the model API key variables recognized by the CLI. The Git fetch process
+receives `GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN` only when Git resolves the
+repository to HTTPS on the selected GitHub host. For CSV input this host defaults
+to `github.com`. Set `GH_HOST` for GitHub Enterprise or `CODEX_SECURITY_GIT_HOST`
+for a containerized scan.
+
+For the AWS CLI CodeCommit credential helper, bulk checkout scopes
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`AWS_SECURITY_TOKEN`, `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`,
+`AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` to HTTPS fetches on port 443 at
+regional CodeCommit hosts under `amazonaws.com`, `amazonaws.com.cn`, or
+`amazonaws.eu`. This includes FIPS and VPC endpoints. Other settings, including
+`AWS_CONFIG_FILE`, remain available to Git. Git HTTP redirects are disabled for
+fetches receiving any of these GitHub or AWS variables. Use the final repository
+URL for those fetches.
+
 Bulk checkout, scan, and recovery processes select host tools outside every local
 source and campaign checkout. If Git resolves a CSV entry `project` to
 `project.git`, the campaign excludes tools in `project.git`. For linked
@@ -3360,6 +3384,18 @@ distinct last update. Use the full scan ID for both commands.
 codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
+
+`scans show SCAN_ID --json` includes `rolloutSessions`. Each entry has a
+`threadId` and a `parentThreadId` that is `null` when the parent is unknown.
+History includes registered threads, scan-specific usage receipts and verified
+descendants of dedicated scan sessions. A shared Desktop conversation can
+contain other tasks, so its children need their own scan association.
+
+When a scan completes, fails, or is canceled, local history retains the observed
+IDs and links even if you replace the output directory or remove the receipts.
+Older scans depend on the registrations and receipts still available.
+To keep events, export `scans logs SCAN_ID --json` before the native logs expire.
+Keep exports private because they can include prompts and source code.
 
 For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those

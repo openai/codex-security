@@ -39,6 +39,7 @@ import {
   upsertWorker,
   type Worker,
 } from "./deep-workers";
+import { collectTerminalUsage } from "./scan-usage";
 import { optionalText } from "./scan-text";
 import { transaction } from "./transaction";
 
@@ -116,6 +117,7 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     throw new Error("Codex Security Deep Scan orchestration state not found.");
   const state = parseJson(decode.decode(row.state as Uint8Array)) as {
     schemaVersion: number;
+    completedAt: string | null;
     workflowVersion: string;
     updatedAt: string;
     terminalReason: string | null;
@@ -406,7 +408,21 @@ export async function deepScanCommand(
           },
         };
       };
-      return plan ? deferPublication(db, scanId, plan, response) : response();
+      const result = plan
+        ? deferPublication(db, scanId, plan, response)
+        : response();
+      // A resumed coordinator may fail without fail-scan. A pause has no
+      // completion timestamp. Collect after commit, before draft publication.
+      const end =
+        plan?.kind === "stopped" ? plan.completedAt : state.completedAt;
+      if (command !== "fail-deep-scan" || !end) return result;
+      return async () => {
+        await collectTerminalUsage(db, stateDirectory, scanId, end).catch(
+          (error: Error) =>
+            console.error("Session collection failed:", error.message),
+        );
+        return typeof result === "function" ? result() : result;
+      };
     };
     if ("targetPath" in request)
       return await launchDeepScan(db, decode, request, (scanId, extra) =>
