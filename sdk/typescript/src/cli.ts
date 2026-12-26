@@ -11709,7 +11709,12 @@ async function publishPatchBranch(
       body,
       publisher,
       pushBranch: async (branch) => {
-        await run("git", ["push", "origin", `${commit}:refs/heads/${branch}`]);
+        await run("git", [
+          "push",
+          "--no-follow-tags",
+          "origin",
+          `${commit}:refs/heads/${branch}`,
+        ]);
         // A SHA refspec cannot set upstream implicitly.
         await run("git", [
           "config",

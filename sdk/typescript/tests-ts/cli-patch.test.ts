@@ -2118,6 +2118,8 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
         const project = "review.example.test/example/subgroup/repository.git";
         const url = "https://review.example.test/review/16";
         const remote = repositoryGit(checkout.remote);
+        git("config", "push.followTags", "true");
+        git("tag", "--no-sign", "-a", "local-tag", "-m", "Local tag");
         if (gitlab)
           git(
             "remote",
@@ -2237,6 +2239,7 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
           pullRequest: { branch, url },
         });
         expect(remote("rev-parse", branch)).toBe(commit);
+        expect(remote("tag", "--list", "local-tag")).toBe("");
         expect(git("diff", "--name-only")).toBe("unrelated.ts");
         expect(descriptions.at(-1)).toBe(resumedBody);
 
