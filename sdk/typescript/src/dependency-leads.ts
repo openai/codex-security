@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate";
 import { fromBufferPromise } from "yauzl";
-import { z } from "zod";
+import type { z } from "zod";
 import { isExternalSource } from "./dependency-sources.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import {
@@ -11,21 +11,11 @@ import {
 } from "./validation/advisory.js";
 import {
   advisoryKey,
-  type DependencyPackage,
-  pythonName,
+  type InstalledPackage,
+  packageKey,
 } from "./validation/package.js";
 
-export const packagePin = z.object({
-  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
-  name: z.string().trim().min(1),
-  version: z.string().trim().min(1),
-});
-export type PackagePin = z.infer<typeof packagePin>;
-export type InstalledPackage = PackagePin & {
-  locations: string[];
-  roots?: string[];
-  lockfiles?: string[];
-};
+export type { PackagePin } from "./validation/package.js";
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 export const sarifAlternative =
   "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.";
@@ -155,16 +145,6 @@ async function* fetchAdvisories(
       { cause: error },
     );
   }
-}
-
-export function packageKey({ ecosystem, name }: DependencyPackage) {
-  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
-}
-
-export function releaseKey(pin: PackagePin) {
-  const version =
-    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
-  return JSON.stringify([packageKey(pin), version]);
 }
 
 type ResolvedPackage = InstalledPackage & { source: string };

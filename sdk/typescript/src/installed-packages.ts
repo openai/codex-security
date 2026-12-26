@@ -6,7 +6,7 @@ import {
   releaseKey,
   type InstalledPackage,
   type PackagePin,
-} from "./dependency-leads.js";
+} from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";

@@ -14,16 +14,14 @@ import { synthesizeVulnerabilityResult } from "../src/validation/report/synthesi
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
 } from "../src/validation/report/text.js";
-import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   partialSearch,
   repositoryReport,
   repositoryBatch,
   reviewedBatch,
-  terminalSummary,
   reviewed,
   report,
   unresolved,
@@ -139,8 +137,7 @@ test("failed synthesis retains completed searches and its reason when another an
       },
     },
   );
-  const model = prepareDependencyReport(output);
-  expect(summarizeDependencyReport(model)).toContain(
+  expect(renderDependencyReportSummary(output)).toContain(
     "Investigation blocked · " + reason,
   );
   await using dir = await scopedTemporaryDirectory("blocked-search-");
@@ -534,7 +531,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
   );
   const batch = repositoryBatch({ ...input, limitations: [gap] });
   const original = structuredClone(input.searches);
-  const first = terminalSummary(reviewedBatch(input.cve, batch));
+  const first = renderDependencyReportSummary(reviewedBatch(input.cve, batch));
   expect(first).toContain(gap);
   expect(first.split("builds · unavailable at startup")).toHaveLength(2);
   expect(first).not.toContain("Earlier startup failure.");
@@ -573,7 +570,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
         },
       },
     );
-    const blocked = terminalSummary(raw);
+    const blocked = renderDependencyReportSummary(raw);
     expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
     expect(blocked).not.toContain("builds");
     expect(blocked).toContain("deployments · skipped · No lookup.");
@@ -581,7 +578,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
       original,
     );
     raw.vulnerabilities[0]!.analyses.reverse();
-    expect(terminalSummary(raw)).toEqual(blocked);
+    expect(renderDependencyReportSummary(raw)).toEqual(blocked);
   }
 });
 
@@ -614,6 +611,8 @@ test("an unrelated or failed receipt cannot clear an unavailable evidence source
         }),
       ],
     });
-    expect(terminalSummary(raw)).toContain("builds · unavailable at startup");
+    expect(renderDependencyReportSummary(raw)).toContain(
+      "builds · unavailable at startup",
+    );
   }
 });

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { PackagePin } from "../src/dependency-leads.js";
+import type { PackagePin } from "../src/validation/package.js";
 import { pnpmPackages, pnpmVersions } from "../src/locked-node.js";
 import { lockfileParser } from "../src/locked-packages.js";
 

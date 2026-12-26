@@ -230,7 +230,8 @@ describe("Continuum validation provider", () => {
     expect(result.report).not.toContain("proved a related flaw");
   });
 
-  test("submits every item, then polls a ready fifth item before waiting for four pending items", async () => {
+  test.each(["deadline", "abort"])("batch order on %s", async (stop) => {
+    const controller = new AbortController();
     const waiting = ["1", "2", "3", "4"];
     const ids = [...waiting, finding.occurrenceId, "rejected"];
     const sent: string[] = [];
@@ -257,19 +258,25 @@ describe("Continuum validation provider", () => {
       },
       {
         now: () => new Date(now),
-        delay: async () => {
+        delay: async (_, signal) => {
+          if (stop === "abort") {
+            controller.abort(new Error("Cancelled by caller"));
+            signal?.throwIfAborted();
+          }
           now += 60000;
         },
       },
     );
     const results = await p.validateBatch(
       ids.map((occurrenceId) => ({ ...finding, occurrenceId })),
-      context,
+      stop === "abort" ? { ...context, signal: controller.signal } : context,
     );
     expect(results.map((r) => r.record?.itemId)).toEqual(ids);
     expect(firstPoll).toEqual(new Set([...waiting, receipt.findingId]));
     for (const result of results.slice(0, 4))
-      expect(result.unavailable).toContain("timed out");
+      expect(result.unavailable).toContain(
+        stop === "deadline" ? "timed out" : "Cancelled by caller",
+      );
     expect(results[4]?.record?.verdict).toBe("EXPLOITABLE");
     expect(results[5]?.record?.unavailable).toBe("Submission rejected");
     expect(results[5]?.provenance.validatedAt).toBeUndefined();
