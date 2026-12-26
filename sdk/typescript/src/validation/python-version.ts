@@ -126,6 +126,14 @@ function matches(candidate: Version, operator: string, bound: Version) {
 
 export const isPythonVersion = (version: string) => !!parse(version);
 
+function unrelatedSourceTag(name: string, candidate: Version) {
+  if (name === "trunk" || name === "nightly-binary") return true;
+  const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
+  if (core === name) return false;
+  const tag = parse(core);
+  return !!tag && compareRelease(tag, candidate) !== 0;
+}
+
 export function pythonListMatches(
   version: string,
   listed: string[],
@@ -140,18 +148,11 @@ export function pythonListMatches(
     if (bound) {
       if (matches(candidate, "==", bound)) return true;
       comparable = true;
-      continue;
+    } else if (!publicRange || !unrelatedSourceTag(name, candidate)) {
+      unknown = true;
     }
-    // Ignore known source tags only alongside real versions and a public range.
-    if (publicRange) {
-      if (name === "trunk" || name === "nightly-binary") continue;
-      const tag = parse(
-        name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, ""),
-      );
-      if (tag && compareRelease(tag, candidate) !== 0) continue;
-    }
-    unknown = true;
   }
+  // Source tags alone can never rule out a match.
   if (comparable && !unknown) return false;
 }
 

@@ -761,7 +761,7 @@ export function affectedByOsvEntry(
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI
   // entry with both that list and a release range can answer a public version
   // query. It cannot establish the commit ancestry of a fork or local build.
-  const skipGit = query === "release" && publicRange && matches.length > 0;
+  const skipGit = query === "release" && publicRange && versions.length > 0;
   for (const range of ranges) {
     if (skipGit && range.type === "GIT") continue;
     matches.push(inRange(version, range, ecosystem));
