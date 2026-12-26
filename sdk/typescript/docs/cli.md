@@ -4344,8 +4344,16 @@ have their own model settings.
 
 `--create-pr` commits generated patch files and opens a draft GitHub PR with `gh`
 or a GitLab merge request with `glab`. Authenticate the appropriate CLI first.
-Use a single push URL for `origin`. GitHub lookup and draft creation both
-use its host and repository. The GitHub API host, including any custom HTTPS
+Use a single push URL for `origin`. Publication rejects ambiguous remote URLs
+before review lookup. This includes SSH URLs with encoded slashes in the
+authority, bracketed logins in SSH and SCP remotes, and HTTPS URLs with
+backslashes or multiple literal `@` signs in the authority. SCP paths must
+be literal project paths without URL escapes, query strings, fragments, or
+dot segments. Bracketed IPv6 hosts are supported. HTTP credentials in the
+Git remote stay out of the project arguments passed to `gh` and `glab`.
+
+GitHub lookup and draft creation both use the push host and repository.
+The GitHub API host, including any custom HTTPS
 port, must match the fetch URL or be explicitly selected with `GH_HOST` or a
 host-qualified `GH_REPO`. If you set `GH_HOST`, it must match the push host
 and HTTPS port even if `GH_REPO` also specifies a host. Use `github.com` as

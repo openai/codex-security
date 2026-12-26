@@ -1,6 +1,5 @@
 import { expect, mock, test } from "bun:test";
 import {
-  createGitLabPatchPublisher,
   publishPatchReview,
   resolvePatchReviewPublisher,
 } from "../src/patch-publication.js";
@@ -32,9 +31,10 @@ test("recovers a closed GitLab merge request in the selected project after a los
     ]);
     throw failure;
   });
-  const publisher = createGitLabPatchPublisher({
+  const publisher = resolvePatchReviewPublisher(
     project,
-    run: async (command, args) => {
+    { GITLAB_HOST: "forge.example.test" },
+    async (command, args) => {
       expect(command).toBe("glab");
       expect(args[args.indexOf("--repo") + 1]).toBe(project);
       expect(args[args.indexOf("--source-branch") + 1]).toBe(request.branch);
@@ -51,7 +51,7 @@ test("recovers a closed GitLab merge request in the selected project after a los
       expect(args[args.indexOf("--description") + 1]).toContain(request.body);
       return create();
     },
-  });
+  );
   const options = { ...request, publisher, pushBranch };
   await expect(publishPatchReview(options)).rejects.toBe(failure);
   expect(await publishPatchReview(options)).toBe(url);
@@ -145,6 +145,11 @@ test.each([
     {},
   ],
   [
+    "https://user%40example:synthetic%2Fvalue@forge.example.test:8443/group/subgroup/project.git",
+    "https://forge.example.test:8443/group/subgroup/project.git",
+    { GITLAB_HOST: "forge.example.test" },
+  ],
+  [
     "ssh://git@gitlab.com/group/project.git",
     "ssh://git@gitlab.com/group/project.git",
     {},
@@ -192,6 +197,63 @@ test.each([
 );
 
 test.each([
+  "ssh://other.test%2Fx@forge.example.test/team/project.git",
+  "ssh://other.test%2Fx@gitlab.com/team/project.git",
+  "ssh://%5Bother.test%5D@forge.example.test/team/project.git",
+  "ssh://[other.test]@forge.example.test/team/project.git",
+  "[other.test]@forge.example.test:team/project.git",
+  "git+ssh://other.test%2fx@forge.example.test/team/project.git",
+  "ssh+git://git@forge.example.test%2Fother/team/project.git",
+  "https://forge.example.test\\@other.test/../team/project.git",
+  "https://user@other.test@forge.example.test/team/project.git",
+  "ssh://git@forge.example.test/previous/../team/project.git",
+  "https://forge.example.test/previous/%2e%2e/team/project.git",
+  "git@gitlab.com:group/repo.git?other",
+  "git@gitlab.com:group/repo.git#other",
+  "git@gitlab.com:group%2fsubgroup/project.git",
+  "git@gitlab.com:group/../team/project.git",
+  "file://gitlab.com/group/project.git",
+])(
+  "rejects an ambiguous push URL before selecting a publisher (%s)",
+  (remote) => {
+    const run = mock(async () => "");
+    expect(() =>
+      resolvePatchReviewPublisher(
+        remote,
+        { GH_REPO: "forge.example.test/team/project" },
+        run,
+        "https://forge.example.test/team/project.git",
+      ),
+    ).toThrow("unambiguous repository URL");
+    expect(run).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
+  "ssh://other.test%2Fx@forge.example.test/upstream/project.git",
+  "ssh://%5Bother.test%5D@forge.example.test/upstream/project.git",
+  "[other.test]@forge.example.test:upstream/project.git",
+])(
+  "rejects an ambiguous fetch URL used to authorize publication (%s)",
+  (fetchRemote) => {
+    const run = mock(async () => "");
+    for (const environment of [
+      {},
+      { GH_REPO: "forge.example.test/upstream/project" },
+    ])
+      expect(() =>
+        resolvePatchReviewPublisher(
+          "git@forge.example.test:team/project.git",
+          environment,
+          run,
+          fetchRemote,
+        ),
+      ).toThrow("unambiguous repository URL");
+    expect(run).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
   undefined,
   "https://elsewhere.example.test/other/project.git",
   "https://forge.example.test:8443/other/project.git",
@@ -212,6 +274,13 @@ test.each([
 );
 
 test.each([
+  ["ssh://git@[2001:db8::1]:2222/team/project.git", "[2001:db8::1]", {}],
+  ["[2001:db8::1]:team/project.git", "[2001:db8::1]", {}],
+  [
+    "https://user%40example:synthetic%2Fvalue@forge.example.test/team/project.git",
+    "forge.example.test",
+    {},
+  ],
   [
     "https://forge.example.test:8443/team/project.git",
     "forge.example.test:8443",
