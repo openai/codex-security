@@ -478,6 +478,75 @@ test.each([
   },
 );
 
+test.each(["/checkout/", "C:/checkout/", "//host/share/checkout/", "C:/dir!/"])(
+  "file scans normalize filesystem spellings under %s but preserve member names",
+  (root) => {
+    const target = root + "app.war";
+    const redundant = root + ".//./app.war";
+    const ids = (file: string, location: object, outer: string) =>
+      normalizeGrypeFindings({
+        source: { type: "file", target: file },
+        matches: ["a.jar", "b.jar", "./a.jar", "/a.jar"].map((member) =>
+          match({
+            type: "java-archive",
+            name: "parser",
+            locations: [location],
+            metadata: { virtualPath: outer + "!/lib/" + member },
+          }),
+        ),
+      }).findings.map((row) => row.source_finding_id);
+    const expected = ids(target, { path: target }, target);
+    expect(expected).toHaveLength(4);
+    expect(ids(redundant, { path: "app.war" }, target)).toEqual(expected);
+    expect(
+      ids(target, { path: redundant, fullPath: target }, redundant),
+    ).toEqual(expected);
+    expect(
+      ids(target, { path: "symlink", accessPath: redundant }, target),
+    ).toEqual(expected);
+    expect(
+      ids(target, { path: target }, root + "other/../app.war"),
+    ).toHaveLength(1);
+  },
+);
+
+test.each(["C:/checkout", "//host/share/checkout"])(
+  "Windows directory scans relativize absolute symlink access paths under %s",
+  (root) => {
+    const path = root.replace("checkout", "cache") + "/linked.war";
+    const file = "/dist/app.war";
+    const at = (accessPath: string, fullPath = path) =>
+      project({ locations: [{ path, fullPath, accessPath }] }, root);
+    const expected = at(file);
+    expect(expected.evidence.locations).toEqual([
+      { path: "dist/app.war", line: null },
+    ]);
+    for (const access of [
+      root + file,
+      (root + "/./dist//app.war").replaceAll("/", "\\"),
+    ]) {
+      expect(at(access).source_finding_id).toBe(expected.source_finding_id);
+      expect(at(access).evidence.locations).toEqual(
+        expected.evidence.locations,
+      );
+      const member = "!/lib//./a.jar";
+      const metadata = { virtualPath: root + "/dist/./app.war" + member };
+      expect(
+        project({ locations: [{ path, accessPath: access }], metadata }, root)
+          .source_finding_id,
+      ).toBe(at(access + member).source_finding_id);
+      expect(at(access + member).source_finding_id).toBe(
+        at(file, path + member).source_finding_id,
+      );
+      expect(at(access + member).source_finding_id).not.toBe(
+        at(file, path + "!/lib/a.jar").source_finding_id,
+      );
+    }
+    for (const outside of [root + "-other", root + "/.."])
+      expect(at(outside + file).evidence.locations).toEqual([]);
+  },
+);
+
 const windowsArchives = [
   [
     "c:\\checkout\\app.war",

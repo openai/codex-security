@@ -1,4 +1,3 @@
-import { posix, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { CodexSecurityError } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
@@ -44,7 +43,17 @@ const registries = new Map([
   ["r-package", "cran"],
   ["rust-crate", "cargo"],
 ]);
-const windowsPath = /^(?:[a-z]:[\\/]|\\\\|\/\/[^/]+\/[^/])/iu;
+const windowsPath = /^(?:[a-z]:[\\/]|\\\\|\/\/[^/]+\/+[^/])/iu;
+const javaBoundary = /!\/|:(?![\\/])/gu;
+const memberBoundary = /!\//gu;
+
+// Keep UNC roots and never collapse parent steps across a possible symlink.
+function filesystemPath(path: string) {
+  const prefix = path.startsWith("//") ? "//" : path.startsWith("/") ? "/" : "";
+  const parts = path.split("/").filter((p) => p && p !== ".");
+  const trailing = parts.length && path.endsWith("/") ? "/" : "";
+  return prefix + parts.join("/") + trailing;
+}
 
 // Backslashes left after Windows normalization are literal POSIX characters.
 function relative(path: string) {
@@ -78,7 +87,7 @@ function parseSource(source: unknown) {
   let root = local ? (text(target) ?? "") : "";
   const windows = windowsPath.test(root);
   const absoluteRoot = windows || root.startsWith("/");
-  if (windows) root = root.replaceAll("\\", "/");
+  root = filesystemPath(windows ? root.replaceAll("\\", "/") : root);
   const checkout = directory && absoluteRoot;
   const fileTarget =
     type === "file" && absoluteRoot ? rootKey(root, windows) : "";
@@ -91,28 +100,40 @@ function parseSource(source: unknown) {
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
   // Windows roots are case-insensitive. Preserve filename and member spelling.
   const fold = (s: string) => (windows ? s.toLowerCase() : s);
-  const prefixes = new Set<string>();
-  if (checkout) {
-    // Syft may keep the supplied root spelling or emit its clean form.
-    // Never collapse parent steps across a possible symlink.
-    prefixes.add(fold(root.replace(/\/?$/u, "/")));
-    if (!root.split("/").includes("..")) {
-      const clean = windows
-        ? win32.normalize(root).replaceAll("\\", "/")
-        : posix.normalize(root);
-      prefixes.add(fold(clean.replace(/\/?$/u, "/")));
-    }
+  const prefix = checkout ? fold(root.replace(/\/?$/u, "/")) : "";
+  function unroot(name: string) {
+    return prefix && fold(name.slice(0, prefix.length)) === prefix
+      ? name.slice(prefix.length)
+      : name;
   }
-  function native(value: unknown, windowsNames: boolean, stripRoot = true) {
+  const declared = prefix || fileTarget;
+  const javaLiterals = declared.match(javaBoundary)?.length ?? 0;
+  const modernLiterals = declared.match(memberBoundary)?.length ?? 0;
+  function native(value: unknown, windowsNames: boolean, boundary?: RegExp) {
     let name = text(value) ?? "";
     if (windowsNames) name = name.replaceAll("\\", "/");
-    if (stripRoot)
-      for (const prefix of prefixes) {
-        if (fold(name.slice(0, prefix.length)) !== prefix) continue;
-        const suffix = name.slice(prefix.length);
-        return prefix === "/" ? suffix : suffix.replace(/^\/+/u, "");
+    if (!local) return name;
+    // Full, access and virtual paths can include literal archive members.
+    if (!boundary) return filesystemPath(name);
+    const end = name.search(boundary);
+    if (end < 0) return filesystemPath(name);
+    // A directory ending in "!" can occur in the declared target. Skip
+    // those delimiters only when the cleaned prefix confirms that target.
+    let literals = boundary === javaBoundary ? javaLiterals : modernLiterals;
+    if (literals) {
+      let next = name.length;
+      for (const marker of name.matchAll(boundary)) {
+        if (literals-- > 0) continue;
+        next = marker.index;
+        break;
       }
-    return name;
+      const file = filesystemPath(name.slice(0, next));
+      if (
+        checkout ? unroot(file) !== file : rootKey(file, windows) === fileTarget
+      )
+        return file + name.slice(next);
+    }
+    return filesystemPath(name.slice(0, end)) + name.slice(end);
   }
   function location(value: unknown, java: boolean, windowsVirtual: boolean) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
@@ -124,14 +145,16 @@ function parseSource(source: unknown) {
         [path, accessPath, fullPath].some((p) =>
           windowsPath.test(text(p) ?? ""),
         ));
-    const raw = native(path, windowsNames);
-    const full = native(fullPath, windowsNames);
-    let access = native(accessPath, windowsNames, false);
-    // Syft can prefix a scan-relative name with "/". Strip the checkout
-    // only when the resolved path confirms it, preserving repeated folders.
+    const raw = unroot(native(path, windowsNames));
+    const boundary = java ? javaBoundary : memberBoundary;
+    const full = unroot(native(fullPath, windowsNames, boundary));
+    let access = native(accessPath, windowsNames, boundary);
+    // Drive and UNC paths are absolute, even for symlinks. A single "/"
+    // may be scan-relative, so strip it only with resolved-path evidence.
     const resolved = checkout && relative(raw);
-    if (resolved && !namesArchive(access, "/" + resolved)) {
-      const unrooted = native(accessPath, windowsNames);
+    if (windows && windowsPath.test(access)) access = unroot(access);
+    else if (resolved && !namesArchive(access, "/" + resolved)) {
+      const unrooted = unroot(access);
       if (namesArchive(unrooted, resolved)) access = unrooted;
     }
     const suffixOf = archivePaths(raw, access, java);
@@ -186,7 +209,7 @@ function parseSource(source: unknown) {
         if (!suffix && access === fileTarget) linked.add(key);
         if (aliases.get(key) !== false) aliases.set(key, access === fileTarget);
       }
-      const metadata = rootKey(native(virtual, windows), windows);
+      const metadata = rootKey(native(virtual, windows, javaBoundary), windows);
       const exact = suffixes.size === 1 && namesArchive(metadata, fileTarget);
       for (const row of rows) {
         const suffix = relativeFileAlias(row.outer);
@@ -202,7 +225,7 @@ function parseSource(source: unknown) {
       const unc = windowsNames && s.startsWith("//");
       return rootKey(unc ? s : s.replace(/^\.?\//u, ""), windowsNames);
     }
-    const path = name(native(virtual, windowsNames));
+    const path = name(unroot(native(virtual, windowsNames, javaBoundary)));
     const absolute =
       windowsPath.test(virtual) ||
       virtual.startsWith("/") ||
@@ -242,7 +265,7 @@ function parseSource(source: unknown) {
       rows.every((row) => row.outer === fileTarget)
     ) {
       // Match the declared file, even if a directory literally ends in "!".
-      for (const { index } of path.matchAll(/!\/|:(?!\/)/gu)) {
+      for (const { index } of path.matchAll(javaBoundary)) {
         if (index >= fileTarget.length) break;
         if (!relativeFileAlias(path.slice(0, index))) continue;
         owner = fileTarget;
@@ -252,7 +275,7 @@ function parseSource(source: unknown) {
     // With no absolute target, match a complete relative outer path before
     // the first member.
     if (!boundary && local && !absoluteRoot && absolute) {
-      const first = path.search(/!\/|:(?!\/)/u);
+      const first = path.search(javaBoundary);
       if (first < 0) return rows;
       for (const row of rows) {
         const outer = directory ? row.path : relative(row.outer);
@@ -356,7 +379,7 @@ function archivePaths(raw: string, access: string, java: boolean) {
     "/" + path.replace(/^(?:\.?\/)?(?:[a-z]:\/?)?/iu, "");
   const resolved = nameOf(raw);
   const literal = raw && (!access || nameOf(access).startsWith(resolved));
-  const separator = java ? /!\/|:(?![\\/])/gu : /!\//gu;
+  const separator = java ? javaBoundary : memberBoundary;
   return (path: string, member = "", full = "") => {
     if (!path) return "";
     let name = nameOf(path);
