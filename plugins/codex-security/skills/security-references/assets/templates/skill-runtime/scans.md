@@ -1,22 +1,32 @@
+## continue-scan
+
+With a supplied `scanId`, first call `get_codex_security_scan_context` with that ID and the issued `handoffClaimToken` when present. Never start a replacement scan. If context is missing or rejected, report the problem and stop.
+
+- Completed: for Deep, workbench-backed Diff or explicitly requested Standard results, first call `get_codex_security_completed_scan({ scanId, handoffClaimToken? })`. Return the saved results including any supplemental `validation`. Only if `validation.retryable` is true and the user explicitly requests validation resumption, call `complete_codex_security_scan` with the same identity. Leave SDK completion to the SDK. Stop without restarting the scan.
+- Running: use the skill for the bound mode and resume the saved phase with the same identity, configuration, target and scope. For Deep, rejoin the coordinator by ID in the owning thread.
+- For a terminal failure or cancellation, report the saved outcome and stop. Cancel only on explicit user request.
+
 ## standard-scan-headless
 
-Continue a supplied `scanId` with `get_codex_security_scan_context`, passing its `handoffClaimToken` when present. For a new scan, call `start_codex_security_standard_scan` once with the authorized `targetPath`, `scope`, and optional exact `userContext`. Use the returned authoritative context in this terminal or chat session.
+For a new scan without an ID, call `start_codex_security_standard_scan` once with the authorized `targetPath`, `scope`, and optional exact `userContext`. Use the returned authoritative context in this terminal or chat session.
 
 ## standard-scan-desktop
 
-Continue a supplied `scanId` with `get_codex_security_scan_context`, passing its `handoffClaimToken` when present. For a new scan, call `start_codex_security_prompt_only_scan` once with `mode: "standard"`, the authorized `targetPath`, `scope`, and optional exact `userContext`. Preserve the returned scan identity and context.
+For a new scan without an ID, call `start_codex_security_prompt_only_scan` once with `mode: "standard"`, the authorized `targetPath`, `scope`, and optional exact `userContext`. Preserve the returned scan identity and context.
 
 Report meaningful completed-review batches. Increase the investigator total before dispatching a new assignment and exclude the independent baseline auditor from that total. Capture completed source-backed investigations as coverage surfaces before increasing `review_receipts`. Use actual findings and artifact completion for later counts. Model-only checkpoints preserve the current phase. Checkpoints with findings or reviewed surfaces advance to at least discovery, and the final draft advances to reporting. Publish earlier transitions when they occur.
 
 ## diff-scan
 
-Continue a supplied `scanId` with `get_codex_security_scan_context`, passing its `handoffClaimToken` when present. For a new scan, call `start_codex_security_prompt_only_scan` once with `mode: "diff"`, the authorized `targetPath`, `scope: "."`, exact `diffTarget` and optional `userContext`. Preserve the returned revisions. Report an unsupported baseline before creating canonical artifacts.
+For a new scan without an ID, call `start_codex_security_prompt_only_scan` once with `mode: "diff"`, the authorized `targetPath`, `scope: "."`, exact `diffTarget` and optional `userContext`. Preserve the returned revisions. Report an unsupported baseline before creating canonical artifacts.
 
 After completion, read `get_codex_security_completed_scan` and return the generated results.
 
 ## deep-scan
 
-Resolve the authorized target and scope. For a scoped directory, use that directory as `targetPath` and `scope: "."`. Continue a supplied `scanId` through `get_codex_security_scan_context` with its handoff token when present. Use the saved configuration, identity and scope. If its mode is Standard or diff, continue with the corresponding scan skill. Immediately persist requested context additions, edits or clearances through `update_codex_security_scan_context` using the complete replacement and current handoff token. Leave phase transitions to the running coordinator.
+For a new target without an ID, resolve the authorized target and scope. For a scoped directory, use that directory as `targetPath` and `scope: "."`.
+
+Immediately persist requested context additions, edits or clearances through `update_codex_security_scan_context` using the complete replacement and current handoff token. Leave phase transitions to the running coordinator.
 
 For a new target, call `inspect_codex_security_setup({ targetPath, scope: ".", mode: "deep", projectConfigPath? })`. Show the effective settings and their sources. Start with `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath?, returnScanIdEarly: true })`. Pass the same project file to both calls only when the user selected it.
 

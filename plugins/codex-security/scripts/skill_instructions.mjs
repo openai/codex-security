@@ -42,7 +42,7 @@ export async function readSkillRuntimeInstructions(
   if (scanTopics.includes(topic)) {
     const startup =
       topic === "standard-scan" ? topic + "-" + clientSurface : topic;
-    const sections = [startup];
+    const sections = ["continue-scan", startup];
     if (topic !== "deep-scan") sections.push("checkpoints");
     if (clientSurface === "desktop") sections.push("review-comments");
     return readSections(pluginRoot, "scans", sections);

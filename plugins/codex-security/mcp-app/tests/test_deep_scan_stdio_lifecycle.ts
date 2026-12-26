@@ -571,6 +571,12 @@ lifecycle(
       threadId,
     });
     const resume = { scanId, handoffClaimToken };
+    const context = await first.success(
+      "get_codex_security_scan_context",
+      resume,
+    );
+    assert.equal(context.scan.mode, "deep");
+    assert.equal(context.scan.scanId, scanId);
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
     const after = {
       model: "gpt-6.1-sol",
@@ -635,6 +641,18 @@ lifecycle(
     await expireCoordinator(fixture, scanId);
     await fixture.workerMode("complete");
     const next = await fixture.connect();
+    const restored = await next.success(
+      "get_codex_security_scan_context",
+      resume,
+    );
+    assert.equal(restored.scan.scanId, scanId);
+    assert.equal(restored.scan.mode, "deep");
+    assert.equal(restored.scan.progress.status, paused.progress.status);
+    assert.equal(restored.scan.progress.phase, paused.progress.phase);
+    assert.deepEqual(
+      restored.scan.progress.independentReviews,
+      paused.progress.independentReviews,
+    );
     const request = await next.start(resume, {
       [turnMetadata]: after,
       "codex/turn-service-tier": "fast",
@@ -650,6 +668,22 @@ lifecycle(
     assert.ok(report);
     assert.equal(JSON.parse(manifest).scan.status, "completed");
     assert.ok(JSON.parse(manifest).scan.artifacts.length);
+    const finishedContext = await next.success(
+      "get_codex_security_scan_context",
+      resume,
+    );
+    assert.equal(finishedContext.scan.progress.status, "complete");
+    const saved = await next.success(
+      "get_codex_security_completed_scan",
+      resume,
+    );
+    assert.equal(saved.scanId, scanId);
+    assert.equal(saved.manifest.scan.status, "completed");
+    assert.deepEqual(
+      fixture.query("SELECT id FROM scans WHERE id <> ?", scanId),
+      {},
+    );
+    assert.deepEqual(await bytes(), [manifest, report]);
     const replay = await next.call(startTool, resume, {
       [turnMetadata]: after,
     });
