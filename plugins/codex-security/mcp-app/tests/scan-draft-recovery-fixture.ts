@@ -28,7 +28,7 @@ const {
   },
 });
 
-export { draftApi };
+export { draftApi, saveThreatModelDocument };
 
 function checkpointName(contents: string) {
   return createHash("sha256").update(contents).digest("hex") + ".json";
