@@ -192,6 +192,13 @@ export function text(value: unknown): string | null {
 
 export const isGuid = z.guid().validate;
 
+/** Check the source day before Date.parse can roll it over or apply an offset. */
+export function calendarTimestampSeconds(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  const day = value.trimStart().slice(0, 10);
+  return z.regexes.date.test(day) ? Date.parse(value) / 1000 : NaN;
+}
+
 const awsTimestamp = z.iso.datetime({ offset: true });
 
 /** AWS APIs use epoch seconds and AWS CLI exports use timezone-qualified ISO dates. */

@@ -163,13 +163,15 @@ test.each(["local", "cloud"] as const)(
     expect(
       result.findings.map(({ evidence }) => evidence.source_updated_at),
     ).toEqual([Date.UTC(2024, 2, 1, 1, 30) / 1000, null]);
-    const secrets = normalizeWizJson(
-      envelope("secretInstances", [{ ...secret, lastUpdatedAt: invalid }]),
-      target,
-    );
-    expect(secrets.excluded).toMatchObject([
-      { reason: expect.stringContaining("lastUpdatedAt") },
-    ]);
+    for (const [root, field, record] of [
+      ["secretInstances", "lastUpdatedAt", secret],
+      ["iacFindings", "updatedAt", iac],
+    ] as const) {
+      const source = envelope(root, [{ ...record, [field]: invalid }]);
+      expect(normalizeWizJson(source, target).excluded).toMatchObject([
+        { reason: expect.stringContaining(field) },
+      ]);
+    }
   },
 );
 

@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   repositoryUrlKey,
@@ -8,6 +7,7 @@ import {
 import type { ImportedRepositoryReference } from "./external-import-models.js";
 import { asRecord, canonicalJson } from "./record.js";
 import {
+  calendarTimestampSeconds,
   exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
@@ -186,10 +186,7 @@ function sourceRepository(
 function updatedAt(value: unknown, field: string): number | null {
   const timestamp = text(value);
   if (!timestamp) return null;
-  // Check the reported day before applying the offset. Date.parse can roll
-  // an impossible day into the next month.
-  const day = timestamp.trimStart().slice(0, 10);
-  const seconds = z.regexes.date.test(day) ? Date.parse(timestamp) / 1000 : NaN;
+  const seconds = calendarTimestampSeconds(timestamp);
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error(`Wiz ${field} is not a valid timestamp.`);
   return Math.floor(seconds);

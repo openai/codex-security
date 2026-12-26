@@ -158,7 +158,7 @@ introduced commit describes when it appeared. Only an explicit scan revision
 identifies the scanned code. A logical IaC resource in the report does not
 establish a deployment. Original timestamps stay in `source_data`. Only an
 explicit update time maps to the whole-second `source_updated_at`. The importer
-checks the calendar date before applying the UTC offset. An impossible date
+checks the `YYYY-MM-DD` date before applying the UTC offset. An impossible date
 excludes the affected finding and leaves other rows available for import. SAST
 creation time, package last-detected time and IaC last-seen time retain their
 original meanings.
