@@ -1,13 +1,14 @@
-import type {
-  CyberAccessProgram,
-  ThreadEvent,
-  ThreadOptions,
-  TurnCompletedEvent,
-  TurnOptions,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
 import { hash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import {
+  z,
+  type CyberAccessProgram,
+  type ThreadEvent,
+  type ThreadOptions,
+  type TurnCompletedEvent,
+  type TurnOptions,
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { createFixture, writeFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 import {
@@ -38,24 +39,19 @@ export interface StreamedEvalClient<K extends keyof TurnOptions = never> {
 export type EvalCodex = StreamedEvalClient<"outputSchema">;
 
 const pluginRoot = join(import.meta.dirname, "../../plugins/codex-security/");
-const text = { type: "string" };
-const array = (items: unknown) => ({ type: "array", items });
-const object = (properties: Record<string, unknown>) => ({
-  type: "object",
-  properties,
-  required: Object.keys(properties),
-  additionalProperties: false,
-});
+const text = z.string();
+const array = z.array;
+const object = z.strictObject;
 const summary = object({ summary: text });
 const location = object({
   path: text,
-  startLine: { type: "integer" },
-  endLine: { type: ["integer", "null"] },
+  startLine: z.int(),
+  endLine: z.int().nullable(),
   role: text,
 });
 
 // A compact projection of the production semantic draft, with no case labels.
-export const outputSchema = object({
+export const semanticDraft = object({
   threatModel: object({
     summary: text,
     assets: array(text),
@@ -71,11 +67,11 @@ export const outputSchema = object({
       summary: text,
       taxonomy: object({ category: text, cwe: array(text) }),
       severity: object({
-        level: { enum: ["critical", "high", "medium", "low"] },
+        level: z.enum(["critical", "high", "medium", "low"]),
         rationale: text,
       }),
       confidence: object({
-        level: { enum: ["high", "medium", "low"] },
+        level: z.enum(["high", "medium", "low"]),
         rationale: text,
       }),
       locations: array(location),
@@ -87,7 +83,7 @@ export const outputSchema = object({
           id: text,
           label: text,
           path: text,
-          startLine: { type: "integer" },
+          startLine: z.int(),
           code: text,
           explanation: text,
         }),
@@ -99,15 +95,13 @@ export const outputSchema = object({
     surfaces: array(
       object({
         label: text,
-        disposition: {
-          enum: [
-            "reported",
-            "no_issue_found",
-            "rejected",
-            "not_applicable",
-            "needs_follow_up",
-          ],
-        },
+        disposition: z.enum([
+          "reported",
+          "no_issue_found",
+          "rejected",
+          "not_applicable",
+          "needs_follow_up",
+        ]),
         notes: text,
       }),
     ),
@@ -116,6 +110,9 @@ export const outputSchema = object({
     openQuestions: array(text),
   }),
 });
+
+export const outputSchema = z.toJSONSchema(semanticDraft);
+delete outputSchema.$schema;
 
 export async function prepareEval(
   root: string,
@@ -284,7 +281,7 @@ function permissionProfile(home: string, codexPath: string) {
 export async function preflightEval(
   prepared: Pick<PreparedEval, "repo">,
   settings: EvalSettings,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ) {
   const openAiApiKey = environmentEntry(settings.env, "OPENAI_API_KEY")?.trim();
   const codexApiKey = environmentEntry(settings.env, "CODEX_API_KEY")?.trim();
@@ -377,6 +374,15 @@ export async function runStructuredTurn(
   return { finalResponse, usage: completed.usage };
 }
 
+export function gradeAnswer(answer: unknown, fixture: PreparedEval["fixture"]) {
+  const checked = semanticDraft.safeParse(answer);
+  if (checked.success) return gradeResult(checked.data, fixture);
+  return {
+    ...gradeResult(undefined, fixture),
+    errors: [checked.error.message],
+  };
+}
+
 export async function runPreparedEval(
   prepared: PreparedEval,
   codex: EvalCodex,
@@ -389,7 +395,7 @@ export async function runPreparedEval(
     outputSchema,
     { model, signal },
   );
-  const semanticResult = JSON.parse(finalResponse);
+  const semanticResult: unknown = JSON.parse(finalResponse);
   const report = {
     reportingPolicy: prepared.reportingPolicy,
     requestedModel: model ?? null,
@@ -398,7 +404,7 @@ export async function runPreparedEval(
       : "Codex default; SDK does not expose resolved model",
     promptSha256: prepared.promptSha256,
     referenceSha256: prepared.referenceSha256,
-    ...gradeResult(semanticResult, prepared.fixture),
+    ...gradeAnswer(semanticResult, prepared.fixture),
     usage,
   };
   return { report, semanticResult };

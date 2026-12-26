@@ -84,6 +84,18 @@ type Submission = {
   receipt: TenzaiReceipt & { isCurrent(): Promise<boolean> };
 };
 
+const leadLocation = z
+  .object({
+    path: z.string().trim().min(1),
+    startLine: z.int().positive(),
+    endLine: z.int().positive().optional(),
+  })
+  .refine(
+    ({ startLine, endLine }) => endLine === undefined || endLine >= startLine,
+    "Location endLine must not precede startLine.",
+  );
+const preconditionList = z.array(z.string()).default([]);
+
 /** Omit codeEvidence. Free-text fields can still quote source or secrets. */
 export function findingToTenzaiLead(finding: Partial<Finding>, target: string) {
   const alertId = text(finding.findingId, 200);
@@ -95,8 +107,8 @@ export function findingToTenzaiLead(finding: Partial<Finding>, target: string) {
   const reach = attack?.reachability;
   const details = typeof reach === "string" ? { summary: reach } : reach;
   const preconditions = new Set([
-    ...(attack?.preconditions ?? []),
-    ...(details?.preconditions ?? []),
+    ...preconditionList.parse(attack?.preconditions),
+    ...preconditionList.parse(details?.preconditions),
   ]);
   const description = [
     ...lines("Summary", finding.summary),
@@ -108,9 +120,13 @@ export function findingToTenzaiLead(finding: Partial<Finding>, target: string) {
     ...lines("Attack", attack?.summary),
     ...lines("Expected outcome", details?.outcome),
   ].join("\n");
-  const paths = locations.map(({ path, startLine, endLine = startLine }) => {
-    const file = text(path);
-    return file && `${file}:${startLine}-${endLine}`;
+  const paths = locations.map((location) => {
+    const {
+      path,
+      startLine,
+      endLine = startLine,
+    } = leadLocation.parse(location);
+    return `${path}:${startLine}-${endLine}`;
   });
   const evidence = [
     ...lines("Code locations", paths),

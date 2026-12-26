@@ -109,6 +109,7 @@ export function fakeResult(
       completedAt: "2026-01-01T00:00:01Z",
       target: {
         kind: "directory_snapshot",
+        snapshotDigest: `codex-security-snapshot/v1:sha256:${"0".repeat(64)}`,
         targetId: "id",
         displayName: "repo",
       },

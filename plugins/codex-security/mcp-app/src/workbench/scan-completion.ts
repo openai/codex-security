@@ -146,7 +146,12 @@ function requireDiscovery(db: DatabaseSync, scan: CompletionScan) {
     );
   if (run.terminal_reason === "capped")
     requireDeepScanWorkersFinished(db, String(scan.id), "capped");
-  return { ...run, manifest_path: JSON.parse(String(run.path)) as string };
+  return {
+    status: run.status,
+    terminal_reason: run.terminal_reason,
+    terminal_reviewed_surface_count: run.terminal_reviewed_surface_count,
+    manifest_path: JSON.parse(String(run.path)) as string,
+  };
 }
 
 async function measuredCost(
@@ -384,7 +389,10 @@ async function sealScanLocked(
   } else if (run && !stop) {
     selection = verifiedReviewUpdate(scan, "sha256:" + draftDigest);
     if (external && scan.finalized_review_json === null) {
-      verifyLegacySurfaceCount(run, surfaces.length);
+      verifyLegacySurfaceCount(
+        run.terminal_reviewed_surface_count,
+        surfaces.length,
+      );
       selection = {};
     }
   }

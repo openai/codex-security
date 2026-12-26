@@ -1289,7 +1289,7 @@ export async function snapshotWorkerEnvironment(): Promise<
     Object.entries(process.env).filter(
       (entry): entry is [string, string] => entry[1] !== undefined,
     ),
-  ) as Record<string, string>;
+  );
   if (process.platform === "win32") {
     // process.env is case-insensitive on Windows; a plain object is not.
     // Keep its selected values while giving the child one spelling per key.

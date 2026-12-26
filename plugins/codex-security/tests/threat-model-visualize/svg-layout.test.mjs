@@ -14,6 +14,7 @@ test('long node identifiers fit inside the diagram without changing the model',(
  const node={x:0,y:0,w:120,h:90,title,subtitle:title};
  const {rows,overflow}=L.nodeRows(node,null);
  assert.equal(overflow,false);
+ assert.deepEqual(Array.from(rows,row=>row.key),['title','subtitle']);
  assert.ok(rows.every(row=>row.text.endsWith('…') && row.w<=100));
  assert.equal(node.title,title);
 });

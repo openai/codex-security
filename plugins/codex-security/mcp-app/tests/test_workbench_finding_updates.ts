@@ -521,3 +521,18 @@ test("migration 87 preserves either preview receipt and rejects a conflicting jo
   );
   assert.deepEqual(history(), before);
 });
+
+test(
+  "preview data cannot override finding identity or the pagination cursor",
+  linux,
+  async (t) => {
+    const { db, scanId, first, feed, publish } = await fixture(t);
+    await publish([first]);
+    const expected = await feed();
+    assert.equal(expected.updates.length, 1);
+    db.prepare(
+      "UPDATE scan_finding_updates SET preview_json=json_set(preview_json, '$.cursor', 909, '$.findingId', 'wrong') WHERE scan_id=?",
+    ).run(scanId);
+    assert.deepEqual(await feed(), expected);
+  },
+);

@@ -40,6 +40,8 @@ const update = z.strictObject({
   reasoningEffort: z.string().optional(),
 });
 
+export type ProgressInput = z.input<typeof update>;
+
 function current(database: DatabaseSync, id: string) {
   const select = database.prepare(`
     SELECT scans.mode, scans.status, scans.phase, p.*

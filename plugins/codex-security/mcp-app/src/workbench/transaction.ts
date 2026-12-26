@@ -4,11 +4,21 @@ export function dataVersion(db: DatabaseSync) {
   return db.prepare("PRAGMA data_version").get()!.data_version;
 }
 
-export function transaction<T>(
+// Transactions release resources as soon as the callback returns.
+export type SyncValue =
+  | (object & { then?: never })
+  | void
+  | null
+  | bigint
+  | number
+  | string
+  | symbol
+  | boolean;
+export function transaction<T extends SyncValue>(
   database: DatabaseSync,
   begin: "BEGIN" | "BEGIN IMMEDIATE",
   action: () => T,
-  beforeRollback?: () => void,
+  beforeRollback?: () => SyncValue,
 ): T {
   database.exec(begin);
   try {

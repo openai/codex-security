@@ -1,4 +1,3 @@
-import { progressEvents } from "./support/dependency-cli-fixture.js";
 import { approvedReview } from "./support/dependency-review-fixture.js";
 import { expect, mock, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
@@ -33,7 +32,7 @@ import {
   submitDependencyAnswer,
   checkReportSchema,
 } from "./support/dependency-report-fixtures.js";
-import { writeCompactJson, writeJson } from "./support/json.js";
+import { readJsonLines, writeCompactJson, writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -817,7 +816,7 @@ for (const mode of [
         }
       }
       expect(issue.analyses.at(-1).audit.reviews).toHaveLength(2);
-      const reviewed = (await progressEvents(progress)).filter(
+      const reviewed = (await readJsonLines(progress)).filter(
         (event) => event.type === "reviewed" && event.analyzer === "stacks",
       );
       expect(reviewed.map((event) => event.reason)).toEqual([
