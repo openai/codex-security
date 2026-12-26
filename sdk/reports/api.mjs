@@ -26,6 +26,10 @@ function extract(checkout, side) {
         compiler: {
           overrideTsconfig: {
             extends: "./tsconfig.build.json",
+            // Each checkout provides its own ambient Node types.
+            compilerOptions: {
+              typeRoots: [join(projectFolder, "node_modules/@types")],
+            },
             include: [],
             files: Object.values(entries).map((entry) => exports[entry].types),
           },

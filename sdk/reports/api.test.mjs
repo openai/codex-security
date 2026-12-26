@@ -28,11 +28,19 @@ test("reports referenced types but ignores documentation-only changes", (t) => {
         },
       }),
     );
-    write("tsconfig.build.json", '{"compilerOptions":{"skipLibCheck":true}}');
+    write(
+      "tsconfig.build.json",
+      '{"compilerOptions":{"skipLibCheck":true,"types":["node"]}}',
+    );
+    mkdirSync(join(sdk, "node_modules/@types/node"), { recursive: true });
+    write(
+      "node_modules/@types/node/index.d.ts",
+      "declare namespace NodeJS { interface ProcessEnv { PATH?: string } }",
+    );
     write(
       "dist/index.d.ts",
       (side === "base" ? "" : "/** A label. */\n") +
-        "export type Label = string;\n",
+        "export type Label = keyof NodeJS.ProcessEnv;\n",
     );
     write(
       "dist/server.d.ts",

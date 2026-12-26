@@ -256,6 +256,7 @@ jobs:
           cache-dependency-path: |
             sdk/typescript/pnpm-lock.yaml
             sdk/reports/pnpm-lock.yaml
+            plugins/codex-security/mcp-app/pnpm-lock.yaml
       - name: Compare public SDK declarations
         id: api
         run: |
@@ -263,6 +264,8 @@ jobs:
           node --test sdk/reports/api.test.mjs
           git worktree add --detach "$RUNNER_TEMP/sdk-base" HEAD^1
           for root in . "$RUNNER_TEMP/sdk-base"; do
+            # The SDK typechecks the plugin's Codex profile adapter.
+            pnpm --dir "$root/plugins/codex-security/mcp-app" install --frozen-lockfile --ignore-scripts
             pnpm --dir "$root/sdk/typescript" install --frozen-lockfile --ignore-scripts
             node "$root/sdk/typescript/scripts/sync-patchflow.mjs"
             pnpm --dir "$root/sdk/typescript" exec tsc -p tsconfig.build.json --emitDeclarationOnly --declarationMap false
