@@ -1640,9 +1640,9 @@ of [custom scan instructions](lead-scans.md#add-scan-instructions).
 Standard discovery, threat modeling and OSV and EPSS downloads. It stops
 before model work if no active results remain. Codex accepts active `fail` (default) and `review`
 results at any severity. It ignores absent results and accepted suppressions.
-Unreadable reports, malformed JSON and unsupported versions stop setup. So does
-a report that keeps rules, results or other data in separate files. It can link
-to a public taxonomy, as Flawfinder does with the CWE list.
+Unreadable reports, malformed JSON and unsupported versions stop setup.
+Include rules and results in the report. Codex ignores links to external
+taxonomies such as CWE and rejects references to other external property files.
 
 If a project sets
 [`scan.inputs`](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#settings),

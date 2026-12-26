@@ -93,7 +93,7 @@ export function validateSarifRun(
   run: Record<string, unknown>,
   producer: string,
 ): void {
-  if (hasSarifExternalPropertyReferences(run["externalPropertyFileReferences"]))
+  if (requiresExternalSarifData(run["externalPropertyFileReferences"]))
     throw new Error(`Use a self-contained ${producer} SARIF report.`);
   function validate(
     values: unknown[],
@@ -450,12 +450,9 @@ export async function readScannerJson(
   }
 }
 
-/**
- * Empty reference containers and property-bag metadata do not externalize data.
- * Reports usually link to a public taxonomy such as CWE instead of copying it
- * (SARIF 2.1.0 §3.19.25). Rules and results name its categories inline.
- */
-export function hasSarifExternalPropertyReferences(value: unknown): boolean {
+// Taxonomies such as CWE describe categories. Importing inline rules and
+// results does not require loading those files.
+function requiresExternalSarifData(value: unknown): boolean {
   if (value == null) return false;
   return Object.entries(
     record(value, "SARIF external property references"),
