@@ -1,9 +1,11 @@
 import {
+  chmod,
   lstat,
   mkdir,
   readdir,
   readFile,
   realpath,
+  rename,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -21,7 +23,6 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 const temporaryDirectory = useTestDirectory(
   afterEach,
   "codex-security-bulk-discovery-",
-  false,
 );
 const NOW = Date.parse("2026-07-22T12:00:00.000Z");
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
@@ -303,7 +304,7 @@ describe("bulk scan repository discovery", () => {
       const root = await temporaryDirectory();
       const output = join(root, "existing-results");
       const inventory = join(output, name);
-      await mkdir(output);
+      await mkdir(output, { mode: 0o755 });
       await writeFile(inventory, "do not overwrite\n");
       const { dependencies, prompt } = wizard(root);
       prompt.input = async () => "./existing-results";
@@ -315,12 +316,109 @@ describe("bulk scan repository discovery", () => {
     },
   );
 
+  test.each(["output", "parent", "parent of missing output"])(
+    "rejects a directory link replacing the %s during confirmation",
+    async (target) => {
+      const root = await temporaryDirectory();
+      const other = await temporaryDirectory();
+      const parent = join(root, "parent");
+      const output = join(parent, "results");
+      await mkdir(parent, { mode: 0o755 });
+      if (target !== "parent of missing output")
+        await mkdir(output, { mode: 0o755 });
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => output;
+      prompt.confirm = async () => {
+        const replaced = target === "output" ? output : parent;
+        await rename(replaced, join(root, "original"));
+        await symlink(other, replaced, "junction");
+        return true;
+      };
+
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "changed during confirmation",
+      );
+      expect(await readdir(other)).toEqual([]);
+    },
+  );
+
+  test("rejects a different real directory at the reviewed path", async () => {
+    const root = await temporaryDirectory();
+    const output = join(root, "security-scans");
+    await mkdir(output, { mode: 0o755 });
+    const { dependencies, prompt } = wizard(root);
+    prompt.confirm = async () => {
+      await rename(output, join(root, "original"));
+      await mkdir(output, { mode: 0o755 });
+      return true;
+    };
+
+    await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+      "changed during confirmation",
+    );
+    expect(await readdir(output)).toEqual([]);
+  });
+
+  test("does not create missing directories through a new link", async () => {
+    const root = await temporaryDirectory();
+    const other = await temporaryDirectory();
+    const { dependencies, prompt } = wizard(root);
+    prompt.input = async () => join(root, "new", "results");
+    prompt.confirm = async () => {
+      await symlink(other, join(root, "new"), "junction");
+      return true;
+    };
+
+    await expect(runBulkScanWizard(dependencies)).rejects.toHaveProperty(
+      "code",
+      "EEXIST",
+    );
+    expect(await readdir(other)).toEqual([]);
+  });
+
+  test("reviews and writes to an existing directory through a parent alias", async () => {
+    const root = await temporaryDirectory();
+    const parent = await temporaryDirectory();
+    const output = join(parent, "results");
+    await mkdir(output, { mode: 0o755 });
+    await symlink(parent, join(root, "alias"), "junction");
+    const { dependencies, prompt, messages } = wizard(root);
+    prompt.input = async () => join(root, "alias", "results");
+
+    const result = await runBulkScanWizard(dependencies);
+    expect(messages.join("")).toContain(output);
+    expect(result?.outputDir).toBe(output);
+    expect(await readFile(join(output, "repositories.csv"), "utf8")).toContain(
+      REVISION,
+    );
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "rejects a parent made writable by others during confirmation",
+    async () => {
+      const root = await temporaryDirectory();
+      const parent = join(root, "parent");
+      await mkdir(parent, { mode: 0o700 });
+      const { dependencies, prompt } = wizard(root);
+      prompt.input = async () => join(parent, "results");
+      prompt.confirm = async () => {
+        await chmod(parent, 0o777);
+        return true;
+      };
+
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "group- or world-writable",
+      );
+      expect(await readdir(parent)).toEqual([]);
+    },
+  );
+
   test.skipIf(process.platform === "win32")(
     "writes the inventory under the physical parent of an output alias",
     async () => {
       const root = await realpath(await temporaryDirectory());
       const parent = join(root, "physical");
-      await mkdir(join(parent, "child"), { recursive: true });
+      await mkdir(join(parent, "child"), { recursive: true, mode: 0o755 });
       await symlink(join(parent, "child"), join(root, "alias"));
       const { dependencies, prompt } = wizard(root);
       prompt.input = async () => "alias/../campaign";

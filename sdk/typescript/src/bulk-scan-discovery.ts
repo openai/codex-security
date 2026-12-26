@@ -1,4 +1,3 @@
-import { nodeErrorCode } from "./record.js";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,7 +6,12 @@ import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
-import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import {
+  requireTrustedOutputAncestor,
+  resolveInputPath,
+  validateOutputDir,
+} from "./runtime.js";
+import { nullIfMissingFile, pathAncestors } from "./targets.js";
 import { CLI_NAME } from "./version.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
@@ -158,17 +162,22 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = await resolveScanOutputPath(
-    resolveInputPath(
-      await prompt.input(
-        "Where should scan results be saved?",
-        defaultOutputDir,
-        signal,
-      ),
-      dependencies.currentDirectory(),
+  const requested = resolveInputPath(
+    await prompt.input(
+      "Where should scan results be saved?",
+      defaultOutputDir,
+      signal,
     ),
+    dependencies.currentDirectory(),
   );
+  const outputDir = (await validateOutputDir(requested, true))!;
   const inputPath = join(outputDir, "repositories.csv");
+  const reviewed = await Promise.all(
+    [...pathAncestors(outputDir)].reverse().map(async (path) => ({
+      path,
+      entry: await lstat(path, { bigint: true }).catch(nullIfMissingFile),
+    })),
+  );
   await validateWizardOutput(outputDir);
   prompt.write(
     `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
@@ -180,7 +189,31 @@ export async function runBulkScanWizard(
   }
   signal?.throwIfAborted();
 
-  await mkdir(outputDir, { recursive: true, mode: 0o700 });
+  // Walk the reviewed physical path from the root. Exclusive mkdir prevents
+  // following a link that appeared in place of a missing directory.
+  for (const { path, entry } of reviewed) {
+    if (!entry) {
+      await mkdir(path, { mode: 0o700 });
+      continue;
+    }
+    const current = await lstat(path, { bigint: true });
+    if (
+      !current.isDirectory() ||
+      current.dev !== entry.dev ||
+      current.ino !== entry.ino
+    ) {
+      throw new Error(
+        `Scan output directory changed during confirmation: ${path}`,
+      );
+    }
+    if (process.platform !== "win32") {
+      requireTrustedOutputAncestor(
+        { uid: Number(current.uid), mode: Number(current.mode) },
+        path,
+      );
+    }
+  }
+  await validateWizardOutput(outputDir);
   await writeFile(
     inputPath,
     `${Papa.unparse(
@@ -318,24 +351,18 @@ function repositoryId(fullName: string): string {
 }
 
 async function validateWizardOutput(outputDir: string): Promise<void> {
-  let metadata;
-  try {
-    metadata = await lstat(outputDir);
-  } catch (error) {
-    if (nodeErrorCode(error) === "ENOENT") return;
-    throw error;
-  }
+  const metadata = await lstat(outputDir).catch(nullIfMissingFile);
+  if (!metadata) return;
   if (!metadata.isDirectory()) {
     throw new Error("The scan output must be a real directory.");
   }
+  if (process.platform !== "win32" && (metadata.mode & 0o022) !== 0) {
+    throw new Error("Scan output must not be group- or world-writable.");
+  }
 
   for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
-    try {
-      await lstat(join(outputDir, name));
-    } catch (error) {
-      if (nodeErrorCode(error) === "ENOENT") continue;
-      throw error;
-    }
+    if (!(await lstat(join(outputDir, name)).catch(nullIfMissingFile)))
+      continue;
     throw new Error(
       "The selected output directory already contains a repository list or scan. Choose a new directory or resume the existing scan.",
     );
