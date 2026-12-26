@@ -1569,8 +1569,9 @@ reviewer checks how the application uses the affected code before reporting a fi
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
 and matches versions locally. It sends no package names or versions to OSV
 and never installs or downloads packages. It checks active advisories at
-every severity, including unrated entries, and skips malware records
-(`MAL-*`). If an archive is unavailable, setup stops. To use a saved report
+every severity, including unrated entries. It skips malware records
+(`MAL-*`) except for the seven Nx records for CVE-2025-10894.
+If an archive is unavailable, setup stops. To use a saved report
 instead, disable automatic matching with `--include-dependencies=false`
 and [pass the report as leads](lead-scans.md#use-a-sarif-report).
 

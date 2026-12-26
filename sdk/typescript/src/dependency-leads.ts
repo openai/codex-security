@@ -30,9 +30,20 @@ export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 export const sarifAlternative =
   "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.";
 
-// MAL records describe malicious packages, outside the CVE review.
+// After GHSA-cxm3-wv7p-598c was withdrawn, only these Nx records
+// covered CVE-2025-10894. The ZIP directory doesn't include aliases.
+const nxAdvisories = new Set([
+  "MAL-2025-41436.json",
+  "MAL-2025-41437.json",
+  "MAL-2025-41438.json",
+  "MAL-2025-41439.json",
+  "MAL-2025-41441.json",
+  "MAL-2025-41442.json",
+  "MAL-2025-41443.json",
+]);
 const isAdvisory = (name: string) =>
-  name.endsWith(".json") && !name.startsWith("MAL-");
+  name.endsWith(".json") &&
+  (!name.startsWith("MAL-") || nxAdvisories.has(name));
 
 // Read the directory before the advisory runs. Adjacent runs separated
 // by less than 1 MB are cheaper to fetch together.
@@ -145,6 +156,8 @@ async function* fetchAdvisories(
       const record = osvLeadRecord.parse(
         JSON.parse(decoder.decode(files[name]!)),
       );
+      if (nxAdvisories.has(name) && !record.aliases?.includes("CVE-2025-10894"))
+        continue;
       if (!record.withdrawn) yield record;
     }
   } catch (error) {

@@ -267,6 +267,74 @@ test("groups aliases only for the same resolved versions", async () => {
   expect(versions.sort()).toEqual([["1.0"], ["1.0", "2.0"], ["2.0"]]);
 });
 
+test("reports all 18 Nx releases under CVE-2025-10894 after the GHSA was withdrawn", async () => {
+  const cve = "CVE-2025-10894";
+  const ghsa = "GHSA-cxm3-wv7p-598c";
+  const both = ["20.9.0", "21.5.0"];
+  const releases = [
+    ["MAL-2025-41436", "@nx/devkit", both],
+    ["MAL-2025-41437", "@nx/enterprise-cloud", ["3.2.0"]],
+    ["MAL-2025-41438", "@nx/eslint", ["21.5.0"]],
+    ["MAL-2025-41439", "@nx/js", both],
+    ["MAL-2025-41441", "@nx/node", both],
+    ["MAL-2025-41442", "@nx/workspace", both],
+    [
+      "MAL-2025-41443",
+      "nx",
+      [
+        "20.9.0",
+        "20.10.0",
+        "20.11.0",
+        "20.12.0",
+        "21.5.0",
+        "21.6.0",
+        "21.7.0",
+        "21.8.0",
+      ],
+    ],
+  ] as const;
+  const ids = [cve, ghsa, ...releases.map(([id]) => id)];
+  const records = releases.map(([id, name, versions]) => ({
+    id,
+    aliases: ids.filter((alias) => alias !== id),
+    affected: [{ package: { ecosystem: "npm", name }, versions }],
+  }));
+  const withdrawn = {
+    id: ghsa,
+    aliases: [cve],
+    withdrawn: "2026-07-28T00:00:00Z",
+    affected: records.flatMap((record) => record.affected),
+  };
+  // OSV uses advisory IDs as filenames, which control both download and unzip.
+  const files = Object.fromEntries(
+    [...records, withdrawn].map((record) => [
+      record.id + ".json",
+      Buffer.from(JSON.stringify(record)),
+    ]),
+  );
+  const pins = releases.flatMap(([, name, versions]) =>
+    [...versions, "21.5.1"].map((version) => ({
+      ecosystem: "npm" as const,
+      name,
+      version,
+      locations: [],
+    })),
+  );
+  const { matches, versionAlerts } = await matchDependencies(
+    pins,
+    new AbortController().signal,
+    async () => new Response(Buffer.from(zipSync(files))),
+  );
+  expect(matches).toHaveLength(18);
+  expect(versionAlerts()).toMatchObject(
+    releases.map(([id, name, versions]) => ({
+      ruleId: cve,
+      versions: [...versions].sort(),
+      properties: { package: "npm:" + name, advisories: [{ id }] },
+    })),
+  );
+});
+
 // Archives with more than 65,535 records, such as npm's, end with ZIP64 records.
 function zip64(archive: Buffer) {
   const end = archive.length - 22;
@@ -298,6 +366,7 @@ test.each([
   ["does not combine ranges with a weak ETag", "weak"],
 ])("%s", async (_, kind) => {
   const name = "codec";
+  const nx = "MAL-2025-41436";
   const build = (...ids: string[]) => {
     const files = ids.map((id) => {
       const affected = [
@@ -305,12 +374,14 @@ test.each([
       ];
       // Only MAL-large leaves a gap worth another request.
       const size = id === "MAL-large" ? 2_000_000 : 0;
-      const record = JSON.stringify({ id, affected }).padEnd(size);
+      const aliases = id === nx ? ["CVE-2025-10894"] : [];
+      const record = JSON.stringify({ id, aliases, affected }).padEnd(size);
       return [id + ".json", Buffer.from(record)];
     });
     return Buffer.from(zipSync(Object.fromEntries(files), { level: 0 }));
   };
-  const ids = ["GHSA-1", "MAL-small", "GHSA-2", "MAL-large"];
+  // A listed record without the CVE alias must still be ignored.
+  const ids = ["GHSA-1", "MAL-small", "MAL-2025-41437", nx, "MAL-large"];
   if (kind === "large directory") {
     // Each directory entry adds a 46-byte header and the file name.
     for (let i = 0; i < 1200; i++) ids.push(`MAL-${i}`);
@@ -327,7 +398,7 @@ test.each([
       archive.subarray(start, second),
     ]).copy(archive, start);
   }
-  if (kind === "smaller") archive = build("GHSA-1", "GHSA-2", "PYSEC-1");
+  if (kind === "smaller") archive = build("GHSA-1", nx, "PYSEC-1");
   const replaced = kind === "replaced" || kind === "smaller";
   const earlier = replaced ? build(...ids, "PYSEC-0") : archive;
   const sent: number[] = [];
@@ -365,7 +436,7 @@ test.each([
   );
   expect(advisories.map((row) => row.record.id)).toEqual([
     "GHSA-1",
-    "GHSA-2",
+    nx,
     "PYSEC-1",
   ]);
   if (kind === "regular" || kind === "ZIP64") {
