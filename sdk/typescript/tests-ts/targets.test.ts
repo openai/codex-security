@@ -64,12 +64,8 @@ test("excluded paths normalize literal directories without requiring them to exi
       "missing",
     ]),
   ).toEqual(["examples", "src/demo app", "missing"]);
-  expect(() => normalizeExcludedPaths(["../elsewhere"])).toThrow(
-    InvalidTargetError,
-  );
-  expect(() => normalizeExcludedPaths(["/elsewhere"])).toThrow(
-    InvalidTargetError,
-  );
+  for (const path of ["../elsewhere", "/elsewhere", "K:relative", "a/../b"])
+    expect(() => normalizeExcludedPaths([path])).toThrow(InvalidTargetError);
 });
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(

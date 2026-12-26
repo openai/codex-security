@@ -231,9 +231,9 @@ export async function prepareKnowledgeBase(
 async function discover(
   directory: string,
   signal?: AbortSignal,
+  documents: string[] = [],
 ): Promise<string[]> {
   signal?.throwIfAborted();
-  const documents: string[] = [];
   const entries = await readdir(directory, { withFileTypes: true });
   signal?.throwIfAborted();
   for (const entry of entries) {
@@ -259,9 +259,7 @@ async function discover(
       }
     }
     if (entry.isDirectory()) {
-      for (const document of await discover(path, signal)) {
-        documents.push(document);
-      }
+      await discover(path, signal, documents);
     } else if (entry.isFile()) {
       // Office keeps a "~$" owner file next to each open document.
       if (entry.name.startsWith("~$")) continue;
@@ -400,13 +398,10 @@ async function extractDocx(
     const document = await readDocxPart(bytes, signal);
     signal?.throwIfAborted();
     const xml = decodeText(path, document, xmlEncoding(document));
-    let text: string[] = [];
-    let fields: {
-      instructions: boolean;
-      literal: string[];
-      result: string[];
-    }[] = [];
-    const stories: { text: string[]; fields: typeof fields }[] = [];
+    // A text box starts a story. Field markers cannot cross story boundaries.
+    const scopes: (
+      { story: string[] } | { literal: string[]; result?: string[] }
+    )[] = [{ story: [] }];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -461,17 +456,19 @@ async function extractDocx(
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
-      const field = fields.at(-1);
-      if (field === undefined) text.push(value);
-      else if (!field.instructions) field.result.push(value);
-      else if (!instructionText) field.literal.push(value);
+      const scope = scopes.at(-1)!;
+      if ("story" in scope) scope.story.push(value);
+      else if (scope.result) scope.result.push(value);
+      else if (!instructionText) scope.literal.push(value);
     };
-    const finishField = (closed: boolean) => {
-      const field = fields.pop();
-      if (field !== undefined) {
-        // Unclosed fields retain ordinary runs; completed fields show only results.
-        append((closed ? "" : field.literal.join("")) + field.result.join(""));
+    const finishStory = () => {
+      let scope = scopes.pop()!;
+      while (!("story" in scope)) {
+        // Unclosed fields retain ordinary runs as well as results.
+        append(scope.literal.join("") + (scope.result?.join("") ?? ""));
+        scope = scopes.pop()!;
       }
+      return scope.story.join("");
     };
     parser.on("attribute", ({ name, value }) => {
       if (name !== "xmlns" && !name.startsWith("xmlns:")) return;
@@ -524,20 +521,19 @@ async function extractDocx(
         run?.wordName === "r"
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
-      if (localName === "txbxContent") {
-        // Text boxes have their own field boundaries.
-        stories.push({ text, fields });
-        text = [];
-        fields = [];
-      } else if (localName === "document") documentElement = true;
+      if (localName === "txbxContent") scopes.push({ story: [] });
+      else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
-        if (type === "begin")
-          fields.push({ instructions: true, literal: [], result: [] });
-        else if (type === "separate" && fields.length > 0)
-          fields.at(-1)!.instructions = false;
-        else if (type === "end") finishField(true);
+        const scope = scopes.at(-1)!;
+        if (type === "begin") scopes.push({ literal: [] });
+        else if ("story" in scope) return;
+        else if (type === "separate") scope.result ??= [];
+        else if (type === "end") {
+          scopes.pop();
+          if (scope.result) append(scope.result.join(""));
+        }
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
@@ -553,12 +549,7 @@ async function extractDocx(
       if (element?.ignored || element?.hidden) return;
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
-      if (localName === "txbxContent") {
-        while (fields.length > 0) finishField(false);
-        const content = text.join("");
-        ({ text, fields } = stories.pop()!);
-        append(content);
-      }
+      if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
       if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
         append("\n");
@@ -586,8 +577,7 @@ async function extractDocx(
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
     if (!documentElement) throw new Error("Malformed word/document.xml.");
-    while (fields.length > 0) finishField(false);
-    return text.join("");
+    return finishStory();
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
