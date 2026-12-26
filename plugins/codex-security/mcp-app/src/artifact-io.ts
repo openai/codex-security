@@ -48,6 +48,8 @@ export type ParentArtifactContext = ArtifactContextBase & {
 };
 export type WorkerArtifactContext = ArtifactContextBase & {
   layout: "worker";
+  /** Coordinator-owned marker for this worker's active draft attempt. */
+  draftAttempt?: string;
   // Receipt and checkpoint readers can open a worker before a scan is bound.
   scanId?: string;
 };

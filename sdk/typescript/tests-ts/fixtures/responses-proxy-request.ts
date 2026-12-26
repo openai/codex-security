@@ -8,6 +8,7 @@ const adapter = await startResponsesCompatProxy(target!, {
 try {
   const result = await fetch(adapter.baseUrl + "/responses", {
     method: "POST",
+    headers: { "x-codex-security-adapter-token": adapter.token },
     body: "{}",
   });
   await result.text();

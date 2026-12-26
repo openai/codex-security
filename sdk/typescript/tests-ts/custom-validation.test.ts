@@ -42,6 +42,7 @@ import {
 import {
   ContractValidationError,
   DiffTarget,
+  readScanSessions,
   type CoverageDocument,
   type FindingsDocument,
   type ScanManifest,
@@ -689,9 +690,16 @@ describe("custom validation", () => {
     validationThreadId?: string | null;
     feedback?: { reason: string }[];
   } = {}) {
-    const { root, repository, scanDir, codexHome } =
-      await prepareScanDirectories(await temporaryDirectory());
+    const { root, repository, scanDir } = await prepareScanDirectories(
+      await temporaryDirectory(),
+    );
     const stateDir = join(root, "state");
+    const codexHome = join(stateDir, "codex-home");
+    await mkdir(codexHome, { recursive: true, mode: 0o700 });
+    const environment = {
+      PATH: process.env["PATH"],
+      CODEX_SECURITY_STATE_DIR: stateDir,
+    };
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     if (diff) {
@@ -730,7 +738,7 @@ describe("custom validation", () => {
         },
       },
       {
-        environment: { CODEX_SECURITY_STATE_DIR: stateDir },
+        environment,
         now: () => Date.UTC(2026, 0, 1),
         prepareRuntime: async () => {
           const runtime = preparedRuntime(codexHome);
@@ -808,6 +816,7 @@ describe("custom validation", () => {
           ...(diff ? { target: DiffTarget.workingTree({}) } : {}),
           ...options,
         }),
+      sessions: () => readScanSessions(scanId, { environment }),
       report: () => readFile(join(scanDir, "report.md"), "utf8"),
       receipt: () => json<CustomValidationResult>(join(scanDir, resultName)),
       finishCommands: () =>
@@ -1082,6 +1091,13 @@ describe("custom validation", () => {
           f.run({ onMeasurement: (value) => measurements.push(value) }),
         ).rejects.toThrow("Validation interrupted");
         expect(f.finishCommands()).toEqual(["fail-scan"]);
+        await rm(join(f.codexHome, "worker-usage"), { recursive: true });
+        expect(await f.sessions()).toEqual(
+          ["thread-1", "validation-thread"].map((threadId) => ({
+            threadId,
+            parentThreadId: null,
+          })),
+        );
         expect(measurements.at(-1)).toMatchObject({
           coverage: measured ? "complete" : "partial",
           missingThreadCount: measured ? 0 : 1,

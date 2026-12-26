@@ -16,6 +16,7 @@ export type Tokens = typeof empty & {
 };
 
 export interface RolloutUsage {
+  parentThreadId?: string;
   tokens: Tokens;
   warnings: Set<string>;
   tokensUpdatedAt?: bigint;

@@ -13,10 +13,15 @@ import tls from "node:tls";
 import { environmentEntry } from "./auth.js";
 import type { JsonObject } from "./config.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
+import { XAI_ADAPTER_TOKEN_ENV } from "./multi-pass/environment.js";
 import { translateXaiRequest } from "./provider-tools.js";
 import { asRecord, isRecord } from "./record.js";
 
 type Item = Record<string, unknown>;
+
+// Codex reads the value from its per-launch environment. The provider URL
+// and header mapping can appear in process arguments.
+const adapterHeader = "x-codex-security-adapter-token";
 
 const systemProxyError =
   "The direct xAI adapter cannot honor features.respect_system_proxy. Use a gateway that supports your system proxy settings.";
@@ -67,6 +72,7 @@ async function* encodeEvents(events: AsyncIterable<Item | null>) {
 }
 
 const connectionHeaders = [
+  adapterHeader,
   "connection",
   "keep-alive",
   "proxy-authenticate",
@@ -148,20 +154,24 @@ export async function startResponsesCompatProxy(
       });
     },
   });
-  const path = `/${randomUUID()}/v1`;
+  const token = randomUUID();
   async function handleRequest(
     request: IncomingMessage,
     response: ServerResponse,
   ) {
+    if (
+      request.headers.host !== authority ||
+      request.headers[adapterHeader] !== token ||
+      request.method !== "POST" ||
+      request.url?.split("?", 1)[0] !== "/v1/responses"
+    ) {
+      response.writeHead(404).end();
+      return;
+    }
     const controller = new AbortController();
     response.on("close", () => controller.abort());
     let errorStatus = 400;
     try {
-      const url = new URL(request.url ?? "/", "http://localhost");
-      if (request.method !== "POST" || url.pathname !== path + "/responses") {
-        response.writeHead(404).end();
-        return;
-      }
       // Native Codex can also enable the feature through its own config layers.
       const features = String(request.headers["x-codex-beta-features"] ?? "");
       if (
@@ -173,7 +183,7 @@ export async function startResponsesCompatProxy(
         throw new Error("Expected a JSON Responses request.");
       const translation = translateXaiRequest(parsed);
       const target = new URL(upstreamUrl);
-      target.search = url.search;
+      target.search = new URL(request.url, baseUrl).search;
       errorStatus = 502;
       const result = await fetch(target, {
         method: "POST",
@@ -219,6 +229,8 @@ export async function startResponsesCompatProxy(
     throw error;
   }
   const { port } = server.address() as import("node:net").AddressInfo;
+  const authority = `127.0.0.1:${port}`;
+  const baseUrl = `http://${authority}/v1`;
   let closing: Promise<void> | undefined;
   function close() {
     closing ??= Promise.all([
@@ -229,7 +241,8 @@ export async function startResponsesCompatProxy(
     return closing;
   }
   return {
-    baseUrl: `http://127.0.0.1:${port}${path}`,
+    baseUrl,
+    token,
     close,
     [Symbol.asyncDispose]: close,
   };
@@ -298,13 +311,27 @@ export async function startXaiAdapter(
       );
   }
   const proxy = await startResponsesCompatProxy(xaiUpstream, environment);
+  const overrides = {
+    // Translation needs the complete tool catalog on each request.
+    features: { incremental_tools: false },
+    // Clear just this value in tool shells, preserving other environment rules.
+    shell_environment_policy: { set: { [XAI_ADAPTER_TOKEN_ENV]: "" } },
+  };
   return {
+    overrides,
     config: {
-      // Translation needs the complete tool catalog on each request.
-      features: { incremental_tools: false },
-      model_providers: { [selected]: { base_url: proxy.baseUrl } },
+      ...overrides,
+      model_providers: {
+        [selected]: {
+          base_url: proxy.baseUrl,
+          env_http_headers: { [adapterHeader]: XAI_ADAPTER_TOKEN_ENV },
+        },
+      },
     },
-    environment: loopbackEnvironment(environment),
+    environment: {
+      ...loopbackEnvironment(environment),
+      [XAI_ADAPTER_TOKEN_ENV]: proxy.token,
+    },
     close: proxy.close,
   };
 }

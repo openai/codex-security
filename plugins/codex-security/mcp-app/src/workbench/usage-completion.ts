@@ -4,7 +4,7 @@ import { withScanCompletionLock } from "./completion-lock";
 import { databaseDecoder, workbenchDatabasePath } from "./database";
 import { getScan } from "./scan-context";
 import { requireUuid } from "./scan-owner";
-import { collectScanUsage } from "./scan-usage";
+import { collectTerminalUsage } from "./scan-usage";
 import { encodeScanCost, mergeScanUsageFields } from "./usage-merge";
 import { parseUsageJson, UsageError } from "./usage-values";
 
@@ -58,18 +58,17 @@ export async function finalizeScanUsage(
     if (completion.threadId !== threadId || completion.turnId !== turnId)
       throw new Error("The scan usage belongs to a different completion turn.");
     if (typeof completion.finalized !== "boolean") throw new UsageError();
-    const context = await getScan(workbenchDatabasePath(state), { scanId });
-    if (completion.finalized) return context;
+    const readContext = () => getScan(workbenchDatabasePath(state), { scanId });
+    if (completion.finalized) return readContext();
 
-    const measured = await collectScanUsage(
+    const measured = await collectTerminalUsage(
       db,
       state,
-      { scanId, threadId },
-      process.env,
-      BigInt(Date.now()) * 1000n,
+      scanId,
       JSON.parse(String(row.ended)),
-      turnId,
+      { threadId, turnId },
     );
+    const context = await readContext();
     let usage: Record<string, unknown>;
     if (measured.coverage === "unavailable") {
       if (!measured.accountRateLimits?.length) return context;

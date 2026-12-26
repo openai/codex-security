@@ -956,6 +956,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
   );
   const inference: (string | null)[] = [];
   const modes: (string | null)[] = [];
+  const sessions: (string | null)[] = [];
   const accountRequests: string[] = [];
   using server = Bun.serve({
     hostname: "127.0.0.1",
@@ -968,6 +969,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
       if (hasAccount) accountRequests.push(path);
       if (path !== "/v1/responses") return Response.json({});
       inference.push(request.headers.get("x-api-key"));
+      sessions.push(request.headers.get("x-session"));
       modes.push(searchParams.get("mode"));
       return new Response(
         'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
@@ -1012,7 +1014,10 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
             base_url: new URL("/v1", server.url).href,
             wire_api: "responses",
             requires_openai_auth: false,
-            env_http_headers: { "X-Api-Key": "CODEX_API_KEY" },
+            env_http_headers: {
+              "X-Api-Key": "CODEX_API_KEY",
+              "X-Session": "AWS_SESSION_TOKEN",
+            },
             supports_websockets: false,
           },
           unused: {
@@ -1028,6 +1033,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         CODEX_SECURITY_STATE_DIR: state,
         OPENAI_API_KEY: "synthetic-openai",
         CODEX_API_KEY: "synthetic-codex",
+        AWS_SESSION_TOKEN: "synthetic-session",
       },
       repositoryRevision: async () => "deadbeef",
       createCodex: async (options) => {
@@ -1069,6 +1075,7 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         process.env[header] = "synthetic-other";
         expect((await run(first.threadId)).threadId).toBe(first.threadId);
         expect(inference).toEqual(["synthetic-codex", "synthetic-codex"]);
+        expect(sessions).toEqual(["synthetic-session", "synthetic-session"]);
         expect(modes).toEqual(["cli", "cli"]);
         expect(options.env).not.toHaveProperty("CODEX_API_KEY");
         expect(Object.values(options.env!)).not.toContain("synthetic-openai");
@@ -1127,6 +1134,7 @@ async function xaiDiscoveryProbe(
       HTTP_PROXY: "http://127.0.0.1:1",
       http_proxy: "http://127.0.0.1:1",
       XAI_API_KEY: "coordinator-key",
+      CODEX_SECURITY_XAI_ADAPTER_TOKEN: "another-scan-token",
     });
     const worker = new CodexSdkWorkerExecutor({
       model: "grok-test",
@@ -1148,6 +1156,7 @@ async function xaiDiscoveryProbe(
     expect(url.href).toBe("https://api.x.ai/v1/responses?version=preview");
     const headers = new Headers(options.headers);
     expect(headers.get("authorization")).toBe("Bearer synthetic-xai-key");
+    expect(headers.has("x-codex-security-adapter-token")).toBe(false);
     expect(headers.get("x-synthetic")).toBe(workerHeader);
     const { tools } = JSON.parse(options.body);
     const hasTool = (name: string) =>
@@ -1357,15 +1366,21 @@ test.each([
               }
             }
             if (probe) {
+              const token = options.env!["CODEX_SECURITY_XAI_ADAPTER_TOKEN"];
+              expect(token).toBeTruthy();
               const flags = [
                 worker.config,
                 options.config,
                 options.configOverrides,
               ];
+              expect(JSON.stringify([flags, profile])).not.toContain(token!);
               expect(JSON.stringify(flags)).not.toContain(workerHeader);
               expect(JSON.stringify(flags)).not.toContain(overridden);
               expect(JSON.stringify(flags)).not.toContain("synthetic-mode");
               expect(profile).toMatchObject({
+                shell_environment_policy: {
+                  set: { CODEX_SECURITY_XAI_ADAPTER_TOKEN: "" },
+                },
                 model_providers: {
                   xai: { http_headers: { "X-Synthetic": workerHeader } },
                   gateway: { auth: { env: { HELPER_MODE: "synthetic-mode" } } },
