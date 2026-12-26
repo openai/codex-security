@@ -6,7 +6,7 @@ import {
   severityClassificationSchema,
   type SeverityClassification,
   type SeverityClassificationBinding,
-  type SeverityClassificationCheckpoint,
+  type BeginSeverityClassification,
 } from "./classify-severity.js";
 import type { ScanSeverityClassification } from "./classify-scan-severity.js";
 import { z } from "zod";
@@ -59,51 +59,48 @@ export class SeverityStore {
     private readonly protectedRoots: readonly string[] = [],
   ) {}
 
-  checkpoint(
-    scanId: string,
-    findingIds: string[],
-    reprocess: boolean,
-  ): SeverityClassificationCheckpoint {
-    const previousInputs = new Map<string, string>();
-    return {
-      load: async (result) => {
-        const response = await this.run("severity-classification", {
-          action: "begin",
-          reprocess,
-          scanId,
-          findingIds,
-          assessedAt: result.assessedAt,
-          classificationRuns: result.classificationRuns,
-          rubricSha256: result.rubricCheckpointSha256,
-          rubric: {
-            reviewId: this.reviewId,
-            sha256: result.rubricSha256,
-            revision: result.rubricRevision,
-          },
-          knowledgeBaseSha256: result.knowledgeBaseSha256,
-        });
-        const stored = storedRows.parse(response["assessments"]);
-        const matched = matchingClassification(stored, findingIds, result);
-        previousInputs.clear();
-        for (const row of stored)
-          previousInputs.set(row.findingId, row.inputSha256);
-        return matched.assessments;
-      },
-      save: async (finding, assessment, result) => {
-        await this.run("severity-classification", {
-          action: "save",
+  checkpoint(scanId: string, reprocess: boolean): BeginSeverityClassification {
+    return async (findingIds, result) => {
+      const settings = {
+        classificationRuns: result.classificationRuns,
+        rubricSha256: result.rubricCheckpointSha256,
+        knowledgeBaseSha256: result.knowledgeBaseSha256,
+      };
+      const response = await this.run("severity-classification", {
+        action: "begin",
+        reprocess,
+        scanId,
+        findingIds,
+        assessedAt: result.assessedAt,
+        ...settings,
+        rubric: {
           reviewId: this.reviewId,
-          scanId,
-          finding,
-          previousInputSha256: previousInputs.get(finding.findingId) ?? null,
-          assessment: {
-            ...assessment,
-            classificationRuns: result.classificationRuns,
-            rubricSha256: result.rubricCheckpointSha256,
-            knowledgeBaseSha256: result.knowledgeBaseSha256,
-          },
-        });
-      },
+          sha256: result.rubricSha256,
+          revision: result.rubricRevision,
+        },
+      });
+      const stored = storedRows.parse(response["assessments"]);
+      const { assessments } = matchingClassification(
+        stored,
+        findingIds,
+        result,
+      );
+      const previousInputs = new Map<string, string>();
+      for (const row of stored)
+        previousInputs.set(row.findingId, row.inputSha256);
+      return {
+        assessments,
+        save: async (finding, assessment) => {
+          await this.run("severity-classification", {
+            action: "save",
+            reviewId: this.reviewId,
+            scanId,
+            finding,
+            previousInputSha256: previousInputs.get(finding.findingId) ?? null,
+            assessment: { ...assessment, ...settings },
+          });
+        },
+      };
     };
   }
 

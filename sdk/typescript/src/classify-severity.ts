@@ -70,14 +70,16 @@ export type SeverityClassificationBinding = Omit<
 };
 
 /** @internal Per-finding persistence used by saved-scan classification. */
-export interface SeverityClassificationCheckpoint {
-  load(binding: SeverityClassificationBinding): Promise<SeverityAssessment[]>;
+export type BeginSeverityClassification = (
+  findingIds: string[],
+  binding: SeverityClassificationBinding,
+) => Promise<{
+  assessments: SeverityAssessment[];
   save(
     finding: SeverityClassificationFinding,
     assessment: SeverityAssessment,
-    binding: SeverityClassificationBinding,
   ): Promise<void>;
-}
+}>;
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const severityAssessmentSchema = decisionSchema.extend({
@@ -111,7 +113,7 @@ export async function classifySeverityInternal(
   input: readonly SeverityClassificationFinding[],
   options: ClassifySeverityOptions = {},
   surface: "sdk" | "cli" = "sdk",
-  checkpoint?: SeverityClassificationCheckpoint,
+  begin?: BeginSeverityClassification,
   roots?: DocumentRoots,
 ): Promise<SeverityClassification> {
   options.signal?.throwIfAborted();
@@ -157,8 +159,11 @@ export async function classifySeverityInternal(
     knowledgeBaseSha256: knowledge === null ? null : workflowDigest(knowledge),
   };
   const result: SeverityClassification = { ...metadata, assessments: [] };
-  const binding = { ...metadata, rubricCheckpointSha256 };
-  const cached = new Map((await checkpoint?.load(binding))?.map(findingEntry));
+  const checkpoint = await begin?.([...ids], {
+    ...metadata,
+    rubricCheckpointSha256,
+  });
+  const cached = new Map(checkpoint?.assessments.map(findingEntry));
   for (const finding of findings) {
     options.signal?.throwIfAborted();
     const inputSha256 = workflowDigest(finding);
@@ -203,7 +208,7 @@ export async function classifySeverityInternal(
       inputSha256,
       source: "rubric",
     };
-    await checkpoint?.save(finding, assessment, binding);
+    await checkpoint?.save(finding, assessment);
     result.assessments.push(assessment);
   }
   options.signal?.throwIfAborted();
