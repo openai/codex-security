@@ -346,6 +346,35 @@ test("keeps duplicate installations in stable order across directory and metadat
   ]);
 });
 
+test("warns once about unsupported lockfiles that belong to the checkout", async () => {
+  await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
+  for (const path of [
+    "api/poetry.lock",
+    "excluded/Gemfile.lock",
+    "node_modules/codec/yarn.lock",
+    "web/yarn.lock",
+  ])
+    await writeFixture(tmp.path, path, "");
+  const warnings: string[] = [];
+  const options = {
+    repository: tmp.path,
+    excludePaths: ["excluded"],
+    signal: new AbortController().signal,
+    warn: (message: string) => void warnings.push(message),
+  };
+  expect(await installedPackages(options)).toEqual([]);
+  expect(warnings).toEqual([
+    expect.stringContaining("api/poetry.lock, web/yarn.lock"),
+  ]);
+
+  // External directories supply source, never additional versions.
+  await installedPackages({ ...options, external: true });
+  expect(warnings).toHaveLength(1);
+  // Strict mode allows a checkout with no identified versions.
+  const { warn: _, ...strict } = options;
+  expect(await installedPackages(strict)).toEqual([]);
+});
+
 test("resolves an installed wheel from its own file list before delegating", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-wheel-");
   const repository = join(tmp.path, "repo");
