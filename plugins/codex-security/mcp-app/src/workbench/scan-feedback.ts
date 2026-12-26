@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
-import { truncateUtf8 } from "../helpers/source-preview";
+import { previewPath, previewSummary, previewTitle } from "./finding-text";
 import { iterateRows } from "./sqlite-rows";
 import {
   databaseDecoder,
@@ -120,11 +120,11 @@ export function reviewedFeedback(
     falsePositives.push({
       ...source,
       identity: { anchor, ...(instance === null ? {} : { instance }) },
-      title: truncateUtf8(title, 512),
-      summary: truncateUtf8(summary, 2000),
+      title: previewTitle(title),
+      summary: previewSummary(summary),
       locations: [
         {
-          path: truncateUtf8(path, 2048),
+          path: previewPath(path),
           startLine,
           endLine,
           ...(role === null ? {} : { role }),

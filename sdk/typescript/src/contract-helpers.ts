@@ -74,6 +74,10 @@ export interface ContractHelpers {
     findings: readonly CitedFinding[] | ReadonlyMap<number, CitedFinding>,
   ): Promise<string[]>;
   chainReferences(finding: ParsedFinding): readonly object[];
+  createDraftDigest(): {
+    update(name: string, contents: Buffer | undefined): void;
+    finish(): string;
+  };
   parseCanonicalScanDraft(input: {
     scanId?: string;
     manifest: Record<string, unknown>;

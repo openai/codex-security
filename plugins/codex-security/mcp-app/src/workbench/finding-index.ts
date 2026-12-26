@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { truncateUtf8 } from "../helpers/source-preview";
+import { findingSearch, previewTitle, previewSummary } from "./finding-text";
 import { decodedRows, iterateRows } from "./sqlite-rows";
 import {
   databaseDecoder,
@@ -31,9 +31,11 @@ export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
 };
 export type RepositoryList = lists.Fields<typeof lists.repositories>;
 
-export const severityOrder: readonly string[] = lists.findingChoices.severity;
-const rank = (level: string) =>
-  severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
+const { severityOrder, findingPreviewLimit } = lists;
+function rank(level: string) {
+  const index = severityOrder.indexOf(level);
+  return index < 0 ? severityOrder.length : index;
+}
 
 function readIndex<T extends import("./transaction").SyncValue>(
   path: string,
@@ -50,21 +52,6 @@ function matches(query: string, ...fields: (string | null)[]) {
     !query ||
     fields.some((field) => field !== null && folded(field).includes(query))
   );
-}
-
-// Search every location, even when a different path is preferred for display.
-export function findingSearch(
-  database: DatabaseSync,
-  decoder: TextDecoder,
-  query: string,
-) {
-  database.function("finding_matches", { deterministic: true }, (value) => {
-    const text = folded(decoder.decode(value as Uint8Array));
-    return Number(text.includes(query));
-  });
-  return `(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
-        OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
-          AND finding_matches(CAST(l.relative_path AS BLOB))))`;
 }
 
 type Description = {
@@ -89,7 +76,10 @@ export async function listGlobalFindings(
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
     throw new Error("Invalid finding filters or pagination.");
-  const limit = Math.min(20, request.limit ?? 20);
+  const limit = Math.min(
+    findingPreviewLimit,
+    request.limit ?? findingPreviewLimit,
+  );
   const offset = request.offset ?? 0;
   const empty = {
     findings: [],
@@ -192,8 +182,8 @@ export async function listGlobalFindings(
             : latest.updated;
         return {
           ...item,
-          title: truncateUtf8(item.title, 512),
-          summary: truncateUtf8(item.summary, 2000),
+          title: previewTitle(item.title),
+          summary: previewSummary(item.summary),
           severity: { level: item.severity },
           confirmedInLatestScan: last !== undefined && group.scans.has(last),
           createdAt: latest.created,

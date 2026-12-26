@@ -2,7 +2,7 @@ import { z } from "zod";
 import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { scanUuid } from "./workbench-arguments.js";
+import { scanLookup, shortScanPrefixMessage } from "./workbench-arguments.js";
 import { isRecord, nodeErrorCode } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
@@ -415,17 +415,14 @@ function exactTargets(
       requestedId.workflowId,
     );
   }
-  const id = scanUuid(requestedId, "lookup");
-  if (id) return select("WHERE scans.id = ?", id);
-  const length = Array.from(requestedId).length;
-  if (length < 8)
-    throw new CodexSecurityError(
-      "Scan ID prefixes must be at least eight characters.",
-    );
+  const lookup = scanLookup(requestedId);
+  if (!lookup) throw new CodexSecurityError(shortScanPrefixMessage);
+  if (lookup.uuid !== undefined)
+    return select("WHERE scans.id = ?", lookup.uuid);
   return select(
     "WHERE substr(scans.id, 1, ?) = ? LIMIT 2",
-    length,
-    requestedId.toLowerCase(),
+    lookup.length,
+    lookup.prefix,
   );
 }
 

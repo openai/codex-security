@@ -18,7 +18,7 @@ import {
 } from "./scan-contract";
 import { compareCodePoints } from "../helpers/json";
 import { sharedReason } from "./finding-relations";
-import { severityOrder } from "./finding-index";
+import { severityOrder } from "./collection-filters";
 import {
   confirmedOccurrences,
   type Occurrence,

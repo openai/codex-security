@@ -13,6 +13,8 @@ export const findingChoices = {
   severity: ["critical", "high", "medium", "low", "informational"],
   status: ["open", "closed"],
 } as const;
+export const severityOrder: readonly string[] = findingChoices.severity;
+export const findingPreviewLimit = 20;
 export const findingSort = ["severity_asc", "severity_desc"] as const;
 
 export const scanMode = z.enum(scanChoices.mode);
@@ -45,7 +47,7 @@ export const findings = {
 };
 export const globalFindings = {
   ...findingFilters,
-  limit: limit.max(20).optional(),
+  limit: limit.max(findingPreviewLimit).optional(),
   offset,
   targetId,
 };

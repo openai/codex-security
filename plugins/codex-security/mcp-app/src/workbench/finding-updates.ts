@@ -30,8 +30,13 @@ import {
   verifyManifestBinding,
   type CompletionScan,
 } from "./completion-binding";
-import { scanFindingLimit } from "./finding-page";
-import { locationLimit } from "./finding-result";
+import { findingPreviewLimit } from "./collection-filters";
+import {
+  locationLimit,
+  previewPath,
+  previewSummary,
+  previewTitle,
+} from "./finding-text";
 import { latestResult } from "./reducer-selection";
 import { parseRecipe } from "./scan-metadata";
 import { resolveScanId } from "./scan-thread";
@@ -64,14 +69,14 @@ type Update = z.infer<typeof findingUpdateSchema>;
 
 function preview(finding: Pick<Finding, keyof Preview>): Preview {
   return {
-    title: truncateUtf8(finding.title, 512),
-    summary: truncateUtf8(finding.summary, 2000),
+    title: previewTitle(finding.title),
+    summary: previewSummary(finding.summary),
     severity: finding.severity.level,
     validation: truncateUtf8(finding.validation?.summary ?? "", 3000),
     locations: finding.locations
       .slice(0, locationLimit)
       .map(({ path, startLine }) => ({
-        file: truncateUtf8(path, 2048),
+        file: previewPath(path),
         line: startLine,
       })),
   };
@@ -450,10 +455,10 @@ const pageRequest = z.strictObject({
     .int()
     .positive()
     .max(
-      scanFindingLimit,
-      `Finding updates limit cannot exceed ${scanFindingLimit}.`,
+      findingPreviewLimit,
+      `Finding updates limit cannot exceed ${findingPreviewLimit}.`,
     )
-    .default(scanFindingLimit),
+    .default(findingPreviewLimit),
 });
 
 export async function listFindingUpdates(db: DatabaseSync, request: unknown) {

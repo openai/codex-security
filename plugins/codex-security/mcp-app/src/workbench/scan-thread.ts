@@ -4,7 +4,7 @@ import { compareCodePoints } from "../helpers/json";
 import { databaseDecoder } from "./database";
 import { usageReceipts } from "./usage-receipts";
 import { timestamp } from "./usage-values";
-import { scanUuid } from "../workbench-arguments";
+import { scanLookup, shortScanPrefixMessage } from "../workbench-arguments";
 import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -15,29 +15,22 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-function prefixLength(requested: string) {
-  const length = Array.from(requested).length;
-  if (length < 8)
-    throw new Error("Scan ID prefixes must be at least eight characters.");
-  return length;
-}
-
 // Opening a missing profile would initialize it even when the scan lookup fails.
 export function requireScanHistory(path: string, requested: string) {
   if (lstatSync(path, { throwIfNoEntry: false })) return;
-  prefixLength(requested);
+  if (!scanLookup(requested)) throw new Error(shortScanPrefixMessage);
   throw new Error("Codex Security scan not found.");
 }
 
 export function resolveScanId(database: DatabaseSync, requested: string) {
-  const id = scanUuid(requested, "lookup");
-  if (id) return id;
-  const length = prefixLength(requested);
+  const lookup = scanLookup(requested);
+  if (!lookup) throw new Error(shortScanPrefixMessage);
+  if (lookup.uuid !== undefined) return lookup.uuid;
   const matches = database
     .prepare(
       "SELECT json_quote(id) AS id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",
     )
-    .all(length, requested.toLowerCase());
+    .all(lookup.length, lookup.prefix);
   if (!matches.length) throw new Error("Codex Security scan not found.");
   if (matches.length > 1)
     throw new Error(

@@ -10,6 +10,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SealedContractError } from "./src/contract-values.js";
 export {
+  createDraftDigest,
   parseCanonicalScanDraft,
   parseCurrentFindings,
 } from "./src/artifact-scan-draft.js";

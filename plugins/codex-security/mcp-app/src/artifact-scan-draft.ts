@@ -2772,16 +2772,24 @@ function parseJsonObject(contents: string, label: string): JsonObject {
   return requireObject(parsed, `${label}: stored JSON`);
 }
 
+export function createDraftDigest() {
+  const digest = createHash("sha256");
+  return {
+    update(name: string, contents: string | Buffer | undefined) {
+      digest.update(name).update("\0");
+      if (contents === undefined) digest.update("missing\0");
+      else digest.update("present\0").update(contents).update("\0");
+    },
+    finish: () => digest.digest("hex"),
+  };
+}
+
 export function draftDigest(
   documents: ReadonlyArray<readonly [string, string | Buffer | undefined]>,
 ): string {
-  const digest = createHash("sha256");
-  for (const [name, contents] of documents) {
-    digest.update(name).update("\0");
-    if (contents === undefined) digest.update("missing\0");
-    else digest.update("present\0").update(contents).update("\0");
-  }
-  return digest.digest("hex");
+  const digest = createDraftDigest();
+  for (const [name, contents] of documents) digest.update(name, contents);
+  return digest.finish();
 }
 
 function workbenchScanDraftConflict(error: unknown): boolean {
