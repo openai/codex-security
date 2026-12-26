@@ -37,7 +37,7 @@ function migrationTools(database: DatabaseSync) {
     )
     .all();
   const roots = new Set<string>();
-  const paths = new Set<string>(launchBoundary());
+  const paths = new Set<string>(configured ? [] : launchBoundary());
   for (const target of targets) {
     if (target.root) roots.add(String(target.root));
     else if (!configured) return;
