@@ -102,7 +102,7 @@ const codexConfig = stdin.includes('CAPTURE_SYNTHETIC_CODEX_CONFIG') ? readFileS
 const runtimeEnvironment = pick('PATH', 'HOME',
   'CODEX_MCP_NODE_PATH', 'CODEX_BROWSER_USE_NODE_PATH', 'CODEX_ELECTRON_RESOURCES_PATH',
   'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH',
-  'CODEX_SECURITY_STATE_DIR', 'RUNNER_TRACKING_ID');
+  'CODEX_SECURITY_STATE_DIR', 'CODEX_SECURITY_GIT', 'RUNNER_TRACKING_ID');
 const toolProbe = stdin.includes('CAPTURE_SYNTHETIC_RG') ? spawnSync('rg', ['--version'], { encoding: 'utf8' }) : undefined;
 if (toolProbe && toolProbe.status !== 0) throw toolProbe.error ?? new Error(toolProbe.stderr);
 const knowledgePath = stdin.includes('synthetic worker configuration fixture') ? process.env.CODEX_SECURITY_KNOWLEDGE_BASE : undefined;
@@ -177,6 +177,7 @@ export function workerRuntimeEnvironment(root: string) {
       path.dirname(process.execPath),
     ].join(path.delimiter),
     CODEX_MCP_NODE_PATH: process.execPath,
+    CODEX_SECURITY_GIT: path.join(root, "runner-tools", "git"),
     HOME: path.join(root, "home"),
 
     LD_LIBRARY_PATH:
