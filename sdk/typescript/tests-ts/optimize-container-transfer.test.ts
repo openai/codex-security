@@ -1,3 +1,4 @@
+import { imageConfig } from "../bin/optimize-container/scripts/archive.mjs";
 import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -6,7 +7,12 @@ import {
   addTransferCosts,
   measureTransfer,
 } from "../bin/optimize-container/scripts/transfer.mjs";
-import { archive, tarRecord } from "./package-tar-fixtures.js";
+import {
+  archive,
+  octal,
+  paxExtension,
+  tarRecord,
+} from "./package-tar-fixtures.js";
 
 function layer(contents: string) {
   const data = Buffer.from(contents);
@@ -24,7 +30,7 @@ function image(Id: string, ...layers: ReturnType<typeof layer>[]) {
   return { Id, RootFS: { Layers: layers.map((layer) => layer.digest) } };
 }
 
-function save(data: Buffer) {
+function save(data: Buffer, failure?: Error) {
   const calls: string[][] = [];
   let killed = false;
   const child = {
@@ -45,7 +51,9 @@ function save(data: Buffer) {
     ) {
       assert.equal(input, undefined);
       calls.push(args);
-      return { stdout: await read(child, stream()) };
+      const stdout = await read(child, stream());
+      if (failure) throw failure;
+      return { stdout };
     },
   };
 }
@@ -121,6 +129,38 @@ test("gzip transfer reuses identical content across parents and services", async
   });
 });
 
+test("a PAX layer size applies only to the next entry, including when skipped", async () => {
+  // Go's tar writer uses a zero size field with a PAX override for large layers.
+  const contents = "\0".repeat(1024);
+  const blob = layer(contents);
+  const config = layer('{"history":[]}');
+  const docker = save(
+    archive(
+      paxExtension({ size: String(contents.length), comment: "é\n9 size=0" }),
+      tarRecord(Buffer.from(contents), {
+        name: blob.name,
+        sizeField: octal(0, 12),
+      }),
+      config.record,
+    ),
+  );
+  const img = image(config.digest, blob);
+  assert.equal(
+    (await imageConfig(docker.invoke, img)).toString(),
+    '{"history":[]}',
+  );
+  assert.ok(
+    (await measureTransfer([img], docker.invoke)).additional([img]) > 0,
+  );
+});
+
+test("Docker save errors take precedence over an incomplete archive", async () => {
+  const failure = new Error("Docker image failed (1): no space left on device");
+  const docker = save(Buffer.alloc(0), failure);
+  await assert.rejects(imageConfig(docker.invoke, image("app")), failure);
+  assert.equal(docker.killed(), false);
+});
+
 test("fleet transfer prices retained blobs and leaves absent rebuilds unknown", async () => {
   const source = layer("original");
   const app = layer("server");
@@ -189,4 +229,33 @@ test("a truncated export or a blob with the wrong contents cannot yield an estim
     measureTransfer([image("app", a)], save(a.record.subarray(0, 514)).invoke),
     /Truncated/,
   );
+});
+
+test("a local export reads only the requested image config in either archive layout", async () => {
+  const config = layer('{"history":[]}');
+  const ignored = layer("unrelated layer");
+  for (const name of [config.name, config.digest.slice(7) + ".json"]) {
+    const docker = save(
+      archive(
+        ignored.record,
+        tarRecord(Buffer.from('{"history":[]}'), { name }),
+      ),
+    );
+    const data = await imageConfig(docker.invoke, image(config.digest));
+    assert.equal(data.toString(), '{"history":[]}');
+    assert.deepEqual(docker.calls, [["image", "save", config.digest]]);
+  }
+  await assert.rejects(
+    imageConfig(save(archive(ignored.record)).invoke, image(config.digest)),
+    /did not include/,
+  );
+
+  // Exported configs include build commands that image inspect omits.
+  const history = JSON.stringify({
+    history: [{ created_by: "RUN " + "x".repeat(2 ** 20) }],
+  });
+  const large = layer(history);
+  const docker = save(archive(large.record));
+  const data = await imageConfig(docker.invoke, image(large.digest));
+  assert.equal(data.toString(), history);
 });

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+
 function sum(sizes) {
   return sizes.reduce((total, bytes) => total + bytes, 0);
 }
@@ -27,6 +30,42 @@ async function measure(docker, image) {
   return { sizes, nonempty: nonempty.length, last: nonempty.at(-1) };
 }
 
+// Docker reports history newest first. The config and our reversed sizes
+// are oldest first. Only an explicit empty_layer skips a filesystem layer.
+function layerSizes(image, sizes, raw) {
+  if ("sha256:" + createHash("sha256").update(raw).digest("hex") !== image.Id)
+    throw new Error("Image configuration digest mismatch");
+  const { rootfs, history } = JSON.parse(raw.toString("utf8"));
+  const layers = image.RootFS.Layers;
+  if (
+    rootfs?.type !== "layers" ||
+    !Array.isArray(rootfs.diff_ids) ||
+    rootfs.diff_ids.length !== layers.length ||
+    !layers.every((id, i) => id === rootfs.diff_ids[i]) ||
+    !Array.isArray(history) ||
+    history.length !== sizes.length
+  )
+    throw new Error(
+      "Image configuration disagrees with Docker layers or history",
+    );
+  const result = [];
+  for (const [i, entry] of history.entries()) {
+    if (
+      !entry ||
+      typeof entry !== "object" ||
+      Array.isArray(entry) ||
+      (entry.empty_layer !== undefined &&
+        typeof entry.empty_layer !== "boolean") ||
+      (entry.empty_layer && sizes[i] !== 0)
+    )
+      throw new Error("Invalid image configuration history");
+    if (!entry.empty_layer) result.push(sizes[i]);
+  }
+  if (result.length !== layers.length || sum(result) !== image.Size)
+    throw new Error("Image configuration does not match layer count or size");
+  return result;
+}
+
 // Both metadata and filesystem layers (e.g. WORKDIR) can have size zero.
 // Consider cuts where each side has at least as many history entries as
 // filesystem layers, but no more nonempty entries than filesystem layers.
@@ -49,7 +88,7 @@ function prefixSizes(image, history, n) {
 
 // Reusable chains are nested prefixes of this image. Only the longest
 // prefix counts, even if several installed images contain the same layers.
-function sharedBytes(image, installed, group, measurements) {
+function sharedBytes(image, installed, group, measurements, needed) {
   const layers = image.RootFS?.Layers;
   if (!layers?.length) return null;
   let longest = 0;
@@ -68,9 +107,31 @@ function sharedBytes(image, installed, group, measurements) {
     prefix.every((layer, i) => other.RootFS?.Layers?.[i] === layer),
   );
   let common;
+  let verified;
   for (const match of matches) {
-    const sizes = prefixSizes(match, measurements.get(match.Id), longest);
+    const history = measurements.get(match.Id);
+    const sizes = prefixSizes(match, history, longest);
     if (sizes) common = common ? common.intersection(sizes) : sizes;
+    // Another price may already have required this image's configuration.
+    // Even a unique history estimate must agree with that evidence.
+    if (history?.layers) {
+      if (!verified) verified = history.layers.slice(0, longest);
+      else if (!verified.every((size, i) => history.layers[i] === size))
+        return null;
+    }
+  }
+  const exact = verified && sum(verified);
+  if (verified && !common?.has(exact)) return null;
+  if (common?.size > 1 && needed) {
+    // Every matching image needs a verified configuration. Don't export
+    // any of them if a required history or earlier export failed.
+    if (matches.some((match) => measurements.get(match.Id).warning))
+      return null;
+    const missing = matches.filter(
+      (match) => !measurements.get(match.Id).layers,
+    );
+    for (const match of missing) needed.add(match);
+    return missing.length ? undefined : exact;
   }
   if (common?.size !== 1) return null;
   const [bytes] = common;
@@ -79,9 +140,9 @@ function sharedBytes(image, installed, group, measurements) {
 
 // Keep one snapshot per immutable ID for all pairs and configurations.
 // A missing history prevents estimates, but needn't stop compatibility checks.
-export function createLayerMeter(docker) {
+export function createLayerMeter(docker, readConfig) {
   const measurements = new Map();
-  async function read(images) {
+  async function read(images, price = (meter) => meter) {
     const warnings = new Set();
     for (const image of images) {
       if (!measurements.has(image.Id)) {
@@ -93,24 +154,59 @@ export function createLayerMeter(docker) {
       const { warning } = measurements.get(image.Id);
       if (warning) warnings.add(warning);
     }
-    return { additional, last, warnings: [...warnings] };
-  }
-  function additional(requested, installed = []) {
-    const present = [...installed];
-    const group = [...installed, ...requested];
-    let total = 0;
-    for (const image of requested) {
-      if (present.some((other) => other.Id === image.Id)) continue;
-      const shared = present.length
-        ? sharedBytes(image, present, group, measurements)
-        : 0;
-      if (shared === null) return null;
-      total += image.Size - shared;
-      present.push(image);
+    // Pricing also covers fleets and multi-service configurations. Only
+    // export an image if an actual cost needs its ambiguous shared prefix.
+    const pending = readConfig && new Map();
+    function additional(requested, installed = []) {
+      const present = [...installed];
+      const group = [...installed, ...requested];
+      const needed = pending && new Set();
+      let total = 0;
+      for (const image of requested) {
+        if (present.some((other) => other.Id === image.Id)) continue;
+        const shared = present.length
+          ? sharedBytes(image, present, group, measurements, needed)
+          : 0;
+        // Undefined awaits configuration. Null makes this entire cost
+        // unknown, so discard any exports needed only by this cost.
+        if (shared === null) return null;
+        if (shared !== undefined) total += image.Size - shared;
+        present.push(image);
+      }
+      if (!Number.isSafeInteger(total)) return null;
+      if (!needed?.size) return total;
+      for (const image of needed) pending.set(image.Id, image);
+      return null;
     }
-    return Number.isSafeInteger(total) ? total : null;
+    const last = (image) => measurements.get(image.Id)?.last ?? null;
+    // Retry the pure cost calculation after resolving the requested IDs.
+    // A short-circuited fleet cost may reveal another prefix on retry.
+    for (;;) {
+      const result = price({
+        additional,
+        last,
+        warning: (image) => measurements.get(image.Id)?.warning,
+        warnings: [...warnings],
+      });
+      if (!pending?.size) return result;
+      for (const image of pending.values()) {
+        const history = measurements.get(image.Id);
+        try {
+          history.layers = layerSizes(
+            image,
+            history.sizes,
+            await readConfig(image),
+          );
+        } catch (error) {
+          history.warning = image.Id + ": " + error.message;
+          warnings.add(history.warning);
+          // Reprice before exporting any peers this failure made unnecessary.
+          break;
+        }
+      }
+      pending.clear();
+    }
   }
-  const last = (image) => measurements.get(image.Id)?.last ?? null;
   return read;
 }
 
@@ -158,6 +254,10 @@ function withUpdate(bytes, update) {
   return Number.isSafeInteger(bytes + update) ? bytes + update : null;
 }
 
+function hostTargets(app, dev) {
+  return { app, dev, shared: [...app, ...dev] };
+}
+
 // Price each kind of host independently. Peers remain installed everywhere.
 // A shared host retains dev during the app update. Only migration assumes
 // that the original images are still cached alongside their replacements.
@@ -166,7 +266,7 @@ export function fleetCosts(
   meter,
   { coInstalled, sources, apps, devs, updatedSources, updatedApps },
 ) {
-  const targets = { app: apps, dev: devs, shared: [...apps, ...devs] };
+  const targets = hostTargets(apps, devs);
   function total(price) {
     let bytes = 0;
     for (const [role, count] of Object.entries(hosts)) {
@@ -182,7 +282,10 @@ export function fleetCosts(
   const install = (cached) =>
     total((role) => additional(targets[role], cached));
   const original = additional(sources, coInstalled);
-  const refresh = refreshBytes(meter, sources, updatedSources, retained);
+  const refresh =
+    hosts.app || hosts.shared
+      ? refreshBytes(meter, sources, updatedSources, retained)
+      : 0;
   const sourceBytes = total(() => original);
   const sourceUpdateBytes = total((role) => (role === "dev" ? 0 : refresh));
   const bytes = install(coInstalled);
@@ -211,8 +314,7 @@ export function fleetCosts(
 
 // These are uncompressed local bytes. The newest nonempty layer estimates
 // update cost only when a rebuild changes that layer alone.
-export async function layerCosts(
-  measureLayers,
+export function candidatePricing(
   source,
   app,
   dev,
@@ -222,51 +324,59 @@ export async function layerCosts(
 ) {
   const images = [source, app, dev, ...coInstalled];
   if (update) images.push(update.updatedSource, update.updatedApp);
-  const meter = await measureLayers(images);
-  const { additional, last, warnings } = meter;
-  const incremental = additional([app], [source]);
-  const pairBytes = additional([app, dev]);
-  const costs = {
-    sourceAppSharedBytes: incremental === null ? null : app.Size - incremental,
-    appIncrementalBytes: incremental,
-    appDevSharedBytes:
-      pairBytes === null ? null : app.Size + dev.Size - pairBytes,
-    pairBytes,
-    sourceLastNonemptyLayerBytes: last(source),
-    appLastNonemptyLayerBytes: last(app),
-    warnings,
-  };
-  if (coInstalled.length) {
-    costs.coInstalled = {
-      sourceAdditionalBytes: additional([source], coInstalled),
-      pairAdditionalBytes: additional([app, dev], coInstalled),
+  return { images, price };
+  function price(
+    meter,
+    sourceUpdateBytes = update &&
+      meter.additional([update.updatedSource], [source]),
+  ) {
+    const { additional, last, warning } = meter;
+    const warnings = [...new Set(images.map(warning).filter(Boolean))];
+    const incremental = additional([app], [source]);
+    const pairBytes = additional([app, dev]);
+    const costs = {
+      sourceAppSharedBytes:
+        incremental === null ? null : app.Size - incremental,
+      appIncrementalBytes: incremental,
+      appDevSharedBytes:
+        pairBytes === null ? null : app.Size + dev.Size - pairBytes,
+      pairBytes,
+      sourceLastNonemptyLayerBytes: last(source),
+      appLastNonemptyLayerBytes: last(app),
+      warnings,
     };
-    costs.appIncrementalBytes = additional([app], [...coInstalled, source]);
+    if (coInstalled.length) {
+      costs.coInstalled = {
+        sourceAdditionalBytes: additional([source], coInstalled),
+        pairAdditionalBytes: additional([app, dev], coInstalled),
+      };
+      costs.appIncrementalBytes = additional([app], [...coInstalled, source]);
+    }
+    if (hosts)
+      costs.fleet = fleetCosts(hosts, meter, {
+        coInstalled,
+        sources: [source],
+        apps: [app],
+        devs: [dev],
+        updatedSources: update && [update.updatedSource],
+        updatedApps: update && [update.updatedApp],
+      });
+    if (!update) return costs;
+    const { updatedSource, updatedApp } = update;
+    if (source.Id === updatedSource.Id || app.Id === updatedApp.Id)
+      warnings.push(
+        "An unchanged image ID contributes zero update bytes. Verify the intended change in both rebuilds.",
+      );
+    return {
+      ...costs,
+      update: {
+        source: updatedSource.Id,
+        app: updatedApp.Id,
+        sourceBytes: sourceUpdateBytes,
+        appBytes: additional([updatedApp], [app]),
+      },
+    };
   }
-  if (hosts)
-    costs.fleet = fleetCosts(hosts, meter, {
-      coInstalled,
-      sources: [source],
-      apps: [app],
-      devs: [dev],
-      updatedSources: update && [update.updatedSource],
-      updatedApps: update && [update.updatedApp],
-    });
-  if (!update) return costs;
-  const { updatedSource, updatedApp } = update;
-  if (source.Id === updatedSource.Id || app.Id === updatedApp.Id)
-    warnings.push(
-      "An unchanged image ID contributes zero update bytes. Verify the intended change in both rebuilds.",
-    );
-  return {
-    ...costs,
-    update: {
-      source: updatedSource.Id,
-      app: updatedApp.Id,
-      sourceBytes: additional([updatedSource], [source]),
-      appBytes: additional([updatedApp], [app]),
-    },
-  };
 }
 
 // Compare two alternatives to keeping the original, without adding storage
@@ -345,9 +455,73 @@ export function scoreSavings(
   };
 }
 
+export function selectPair(candidates) {
+  return bestPair(candidates, () => Infinity);
+}
+
+// Conservatively check missing tie-break costs. Keep the selected option's
+// worst-case rank and use lower bounds for independent challenger costs.
+export function hasUnpricedTie(candidates, selected, services = []) {
+  if (!selected) return false;
+  const cached = new Set([
+    ...services.map(({ source }) => source.id),
+    ...(services[0]?.coInstalled ?? []),
+  ]);
+  function targets(pair, cost) {
+    const images = pair.indexes
+      ? pair.indexes.map((index, i) => {
+          const { source, candidates } = services[i];
+          return index === null
+            ? { id: source.id, dev: source.id, devBytes: source.bytes }
+            : candidates[index];
+        })
+      : [pair];
+    const dev = images.map((image) => image.dev);
+    if (cost === "dev")
+      return {
+        key: new Set(dev),
+        minimum: images.reduce(
+          (max, img) => Math.max(max, img.devBytes ?? 0),
+          0,
+        ),
+      };
+    // Hosts start with the same cache. Count each distinct set of images
+    // to install regardless of which roles request it.
+    const hosts = pair.layerCosts.fleet?.hosts ?? { app: 1 };
+    const roles = hostTargets(
+      images.map((image) => image.id),
+      dev,
+    );
+    const counts = new Map();
+    for (const [role, count] of Object.entries(hosts)) {
+      if (!count) continue;
+      const ids = new Set(roles[role]).difference(cached);
+      const key = JSON.stringify([...ids].sort());
+      counts.set(key, (counts.get(key) ?? 0) + count);
+    }
+    return { key: counts, minimum: 0 };
+  }
+  const unpriced = {
+    migration:
+      migrationBytes(selected) == null && targets(selected, "migration"),
+    dev: selected.devBytes == null && targets(selected, "dev"),
+  };
+  function optimistic(pair, cost) {
+    const { key, minimum } = targets(pair, cost);
+    return isDeepStrictEqual(key, unpriced[cost]?.key) ? Infinity : minimum;
+  }
+  return bestPair(candidates, optimistic) !== selected;
+}
+
+function migrationBytes({ layerCosts }) {
+  return layerCosts.fleet
+    ? layerCosts.fleet.migrationBytes
+    : layerCosts.appIncrementalBytes;
+}
+
 // Compare against the best eligible minimum once. Pairwise tolerance can
 // drift across a chain of near ties and make the outcome order-dependent.
-export function selectPair(candidates) {
+function bestPair(candidates, missingCost) {
   let options = candidates.filter(
     (pair) => pair.compatible && !pair.savings.blockers.length,
   );
@@ -361,17 +535,15 @@ export function selectPair(candidates) {
       (pair) => pair.savings.minimumSavedBytes >= best - 1024,
     );
   }
-  function rank({ savings, layerCosts, bytes, devBytes }) {
+  function rank(pair) {
+    const { savings, layerCosts, bytes, devBytes } = pair;
     const { fleet } = layerCosts;
-    const migration = fleet
-      ? fleet.migrationBytes
-      : layerCosts.appIncrementalBytes;
     return [
       fleet ? fleet.afterOneUpdateSavedBytes : savings.afterOneUpdateSavedBytes,
       fleet ? fleet.savedBytes : savings.pairSavedBytes,
-      -(migration ?? Infinity),
+      -(migrationBytes(pair) ?? missingCost(pair, "migration")),
       -bytes,
-      -(devBytes ?? Infinity),
+      -(devBytes ?? missingCost(pair, "dev")),
     ];
   }
   return options.reduce((current, candidate) => {

@@ -1,9 +1,61 @@
 import {
+  assessSavings,
   fleetCosts,
   refreshBytes,
   selectPair,
   scoreSavings,
 } from "./layers.mjs";
+
+// A later pair or deployment can require a config that contradicts an
+// earlier history estimate. Retry all prices against the same evidence.
+export function priceComparison(
+  measureLayers,
+  prices,
+  services,
+  byId,
+  configurations,
+) {
+  // Return the cleanup error and resource IDs without further Docker calls.
+  if (services.some((service) => service.cleanupFailed)) return;
+  const measured = services.filter(
+    ({ source }) => source.update && !source.error,
+  );
+  const images = new Set(configurations ? byId.values() : []);
+  for (const pricing of prices.values())
+    for (const image of pricing.images) images.add(image);
+  for (const { source } of measured) {
+    images.add(byId.get(source.id));
+    images.add(byId.get(source.update));
+  }
+  return measureLayers(images, (meter) => {
+    // Keeping the original has a price even if no pair reached pricing.
+    for (const service of measured) {
+      service.sourceUpdateBytes = meter.additional(
+        [byId.get(service.source.update)],
+        [byId.get(service.source.id)],
+      );
+    }
+    for (const service of services) {
+      for (const candidate of service.candidates) {
+        const pricing = prices.get(candidate);
+        if (!pricing) continue;
+        candidate.layerCosts = pricing.price(meter, service.sourceUpdateBytes);
+        if (candidate.compatible)
+          candidate.savings = assessSavings(service.source.bytes, candidate);
+      }
+      if (!service.error) service.selected = selectPair(service.candidates);
+    }
+    if (configurations)
+      return selectDeployment(
+        services,
+        configurations,
+        services[0].coInstalled.map((id) => byId.get(id)),
+        byId,
+        meter,
+        services[0].hosts,
+      );
+  });
+}
 
 export function selectDeployment(
   services,
