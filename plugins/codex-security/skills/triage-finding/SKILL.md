@@ -1,6 +1,6 @@
 ---
 name: triage-finding
-description: Triage supplied or imported security findings against a repository using its security policy and static code evidence. Accepts scanner reports, advisories, GitHub findings, and Jira or Linear tickets. Do not use for discovery, duplicate triage, runtime validation, or fixes.
+description: Triage supplied or imported security findings against a repository using its security policy and static code evidence. Accepts scanner reports, advisories, GitHub findings, HackerOne reports, Gmail disclosures, and Jira or Linear tickets. Do not use for discovery, duplicate triage, runtime validation, or fixes.
 ---
 
 # Triage finding
@@ -13,7 +13,15 @@ Work inline. Do not delegate, use deep triage mode, search for unrelated vulnera
 
 ## Intake
 
-Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If no finding is supplied, ask for one before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
+Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If neither a finding nor an intake source (including a GitHub repository) is supplied, ask for one, list these formats, and stop before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
+
+### Gmail intake
+
+Read `references/gmail-intake.md` for Gmail disclosures. Triage each independent claim in the full message under its originating message ID. Do not count quoted repeats.
+
+### HackerOne intake
+
+Read `references/hackerone-intake.md` for HackerOne reports. Use the full report body and assess the researcher's claims independently of comments and report status.
 
 ### Jira and Linear intake
 
@@ -23,7 +31,7 @@ Read `references/ticket-intake.md` for issue URLs, identifiers, queries, or sear
 
 ### GitHub intake
 
-Read `references/github-rest-intake.md` before repository intake. It owns repository and source selection, authorized transport and credentials, retrieval, and revision alignment. Retrieve the selected findings before inspecting code or emitting the contract.
+Read `references/github-rest-intake.md` before repository intake. It owns repository and source selection, authorized transport and credentials, retrieval, and revision alignment. If the repository comes from the attached Codex project, say so. Retrieve the selected findings before inspecting code or emitting the contract.
 
 ## Normalize the inputs
 
