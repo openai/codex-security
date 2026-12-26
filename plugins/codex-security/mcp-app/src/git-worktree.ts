@@ -1,21 +1,34 @@
 import { isUtf8 } from "node:buffer";
 
-// Query the effective configuration in the same context as the comparison.
+const worktreeCommands = new Set([
+  "add",
+  "apply",
+  "commit",
+  "diff",
+  "read-tree",
+  "status",
+  "switch",
+  "update-index",
+  "update-ref",
+  "write-tree",
+]);
+
+// Query the effective configuration in the same context as the operation.
 export function worktreeConfig(args: readonly string[]) {
   let i = 0;
   while (args[i]?.startsWith("-"))
     i += ["-c", "-C", "--git-dir", "--work-tree"].includes(args[i]!) ? 2 : 1;
-  if (!["apply", "diff", "status", "update-index"].includes(args[i] ?? ""))
-    return;
+  const command = args[i];
+  if (!command || !worktreeCommands.has(command)) return;
   const prefix = args.slice(0, i);
   return {
-    // Match only the prefix so Git cannot skip undecodable driver names.
-    query: [...prefix, ...filterQuery("filter\\.")],
+    // Match prefixes so Git cannot skip undecodable hook or driver names.
+    query: [...prefix, ...configQuery("filter\\.|hook\\.")],
     command: (config: Buffer) => [
       ...prefix,
       "-c",
       "core.hooksPath=/dev/null",
-      ...filterOptions(config, args[i] === "apply" ? "apply" : "compare"),
+      ...configOptions(config, command === "apply" ? "apply" : "compare"),
       ...args.slice(i),
     ],
   };
@@ -23,35 +36,49 @@ export function worktreeConfig(args: readonly string[]) {
 
 // Callers set core.fsmonitor=false. Matching it lets --get-regexp succeed
 // even when no filter is configured.
-function filterQuery(pattern: string) {
+function configQuery(pattern: string) {
   const keys = `^(core\\.fsmonitor$|${pattern})`;
   return ["config", "--null", "--get-regexp", keys];
 }
 
+const lfsPointer =
+  /^[ \t\r\n]*version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)(?:\r?\n)+((?:ext-[ -~]+(?:\r?\n)+)*)oid sha256:([0-9a-f]{64})(?:\r?\n)+size \+?[0-9]+[ \t\r\n]*$/;
+
 export const lfsSnapshot = {
+  pointer: lfsPointer,
   query: [
     "-c",
     "core.fsmonitor=false",
-    ...filterQuery("filter\\.lfs\\.(clean|process)$"),
+    ...configQuery("filter\\.lfs\\.(clean|process)$"),
   ],
-  options: (config: string) => filterOptions(Buffer.from(config), "snapshot"),
+  options: (config: string) => configOptions(Buffer.from(config), "snapshot"),
 };
 
 type Filter = { clean?: string; process?: string; smudge?: string };
 
-function filterOptions(config: Buffer, mode: "compare" | "apply" | "snapshot") {
+function overrideKey(key: string, kind: "filter" | "hook") {
+  const bytes = Buffer.from(key, "latin1");
+  if (key.includes("=") || !isUtf8(bytes))
+    throw new Error(`Cannot override the configured Git ${kind}.`);
+  return bytes.toString();
+}
+
+function configOptions(config: Buffer, mode: "compare" | "apply" | "snapshot") {
   const options: string[] = [];
   const commands = new Map<string, Filter>();
   for (const record of config.toString("latin1").split("\0")) {
     const split = record.indexOf("\n");
     const key = split < 0 ? record : record.slice(0, split);
+    // Git 2.54+ runs configured hooks independently of core.hooksPath.
+    // It also accepts hook.command with no subsection name.
+    const hook = /^(hook(?:\..*)?)\.command$/s.exec(key);
+    if (hook) {
+      options.push("-c", overrideKey(hook[1]!, "hook") + ".enabled=false");
+      continue;
+    }
     const match = /^(filter\..*)\.(clean|process|smudge)$/s.exec(key);
     if (!match) continue;
-    const driver = match[1]!;
-    const bytes = Buffer.from(driver, "latin1");
-    if (driver.includes("=") || !isUtf8(bytes))
-      throw new Error("Cannot override the configured Git filter.");
-    const name = bytes.toString();
+    const name = overrideKey(match[1]!, "filter");
     const filter = commands.get(name) ?? {};
     filter[match[2] as keyof Filter] = split < 0 ? "" : record.slice(split + 1);
     commands.set(name, filter);
@@ -89,12 +116,12 @@ function lfsComparison() {
       : process.execPath;
   // Git uses a POSIX shell on Windows too. Start outside the checkout and
   // disable runtime preloads. Only the running executable and fixed code run.
-  const script = quote(`(${compareLfs.toString()})()`);
+  const script = quote(`(${compareLfs.toString()})(${lfsPointer})`);
   return `cd / && NODE_OPTIONS= BUN_OPTIONS= ${quote(runtime)} --input-type=commonjs -e ${script}`;
 }
 
 // Self-contained so Git needs no executable helper in the installed package.
-function compareLfs() {
+function compareLfs(pointer: RegExp) {
   const fs = process.getBuiltinModule("node:fs");
   const crypto = process.getBuiltinModule("node:crypto");
   function read(size: number) {
@@ -142,8 +169,6 @@ function compareLfs() {
       if (size < 1024) text += packet.toString("latin1");
     }
     // Git LFS passes readable pointers through with their original line endings.
-    const pointer =
-      /^version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)\r?\n(?:ext-[ -~]+\r?\n)*oid sha256:[0-9a-f]{64}\r?\nsize [0-9]+(?:\r?\n)?$/;
     send("status=success\n");
     if (!size) send();
     else if (size < 1024 && pointer.test(text)) send(text);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
-import { lfsSnapshot } from "./git-worktree.js";
+import { lfsSnapshot, worktreeConfig } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
@@ -2033,7 +2033,7 @@ interface CliDependencies {
       trim?: boolean;
       environment?: NodeJS.ProcessEnv;
       input?: string;
-      disableGitHooks?: boolean;
+      lfsOptions?: readonly string[];
     },
   ): Promise<string>;
   bulkScan?: BulkScanDiscoveryDependencies;
@@ -2075,19 +2075,7 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     const childEnvironment = localGit
       ? localToolEnvironment
       : definedEnvironment;
-    const argv =
-      localGit && options?.disableGitHooks
-        ? [
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            ...args,
-          ]
-        : [...args];
-    // Never implicitly discover repository configuration in tracked files.
-    if (command === "git") argv.unshift("-c", "safe.bareRepository=explicit");
-    const result = execFile(executable.executable, argv, {
+    const child = {
       cwd: repository,
       env: childEnvironment({
         ...executable.environment,
@@ -2095,7 +2083,25 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
       }),
       windowsHide: true,
       maxBuffer: Infinity,
-    });
+    };
+    // Never implicitly discover repository configuration in tracked files.
+    const prefix =
+      command === "git" ? ["-c", "safe.bareRepository=explicit"] : [];
+    if (localGit) {
+      prefix.push("-c", "core.fsmonitor=false");
+      const config = worktreeConfig(args);
+      if (config) {
+        const { stdout } = await execFile(
+          executable.executable,
+          [...prefix, ...config.query],
+          { ...child, encoding: "buffer" },
+        );
+        args = config.command(stdout);
+      } else prefix.push("-c", "core.hooksPath=/dev/null");
+      // Private indexes can compare LFS pointers even without checkout config.
+      if (options?.lfsOptions) prefix.push(...options.lfsOptions);
+    }
+    const result = execFile(executable.executable, [...prefix, ...args], child);
     if (options?.input !== undefined) {
       result.child.stdin?.on("error", () => {});
       result.child.stdin?.end(options.input);
@@ -2114,7 +2120,6 @@ export async function patchGitBinding(repository: string) {
       args = ["rev-parse", "--path-format=absolute", ...args.slice(1)];
     const output = await runRepositoryCommand("git", args, repository, {
       trim: false,
-      disableGitHooks: true,
     });
     foundGit = true;
     return output.replace(
@@ -11936,13 +11941,33 @@ async function prepareSavedPatchPublication(
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
+      // Local attributes can differ from those in the selected tree. Check
+      // the actual blobs: snapshots never store or upload LFS payloads.
+      const selected = await diff(parent, tree);
+      const blobs = [...selected.values()]
+        .filter((entry) => entry.startsWith("100"))
+        .map((entry) => entry.split(" ")[1]!);
+      const pointers = await lfsPointers(
+        (args, input) => git(args, { input, trim: false }),
+        blobs,
+      );
+      if (
+        pointers.size ||
+        (await git([
+          "-c",
+          `attr.tree=${tree}`,
+          ...lfsDiff(parent, tree, "--diff-filter=AMT"),
+        ]))
+      )
+        throw new CodexSecurityError(
+          "The patch changes Git LFS files. Local edits were kept. Review, stage and publish them manually with Git LFS.",
+        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
         );
       signal?.throwIfAborted();
       await git(["switch", "-c", branch]);
-      const selected = await diff(parent, tree);
       const later = await diff(
         tree,
         await snapshotPatchTree(repository, dependencies, privateGit),
@@ -12526,6 +12551,72 @@ export async function hasGitHead(
   }
 }
 
+function lfsDiff(...args: string[]) {
+  return [
+    "--no-literal-pathspecs",
+    "-c",
+    "core.quotePath=true",
+    "diff",
+    "--no-relative",
+    "--no-renames",
+    "--raw",
+    "--no-abbrev",
+    ...args,
+    "--",
+    ":(top,attr:filter=lfs)",
+  ];
+}
+
+async function lfsPointers(run: PatchIndexGit, blobs: string[]) {
+  const pointers = new Map<string, RegExpExecArray>();
+  if (!blobs.length) return pointers;
+  const sizes = await run(
+    ["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+    [...new Set(blobs)].join("\n") + "\n",
+  );
+  for (const line of sizes.trim().split("\n")) {
+    const [oid, size] = line.split(" ");
+    // A pointer contains a 64-byte hex digest and is shorter than 1024 bytes.
+    if (!(Number(size) >= 64 && Number(size) < 1024)) continue;
+    const pointer = lfsSnapshot.pointer.exec(
+      await run(["cat-file", "blob", oid!], undefined, false),
+    );
+    if (pointer) pointers.set(oid!, pointer);
+  }
+  return pointers;
+}
+
+// The first LFS extension records the hash of the original working bytes.
+// If those bytes still match, retain HEAD's transformed pointer in the
+// snapshot without executing the extension. Keep any file mode change.
+async function preserveLfsExtensions(run: PatchIndexGit) {
+  const diff = await run(
+    lfsDiff("--cached", "--diff-filter=M"),
+    undefined,
+    false,
+  );
+  for (const line of diff.split("\n")) {
+    const match = /^:100\d+ (100\d+) ([a-f0-9]+) ([a-f0-9]+) M\t(.+)$/su.exec(
+      line,
+    );
+    if (!match) continue;
+    const [, mode, before, after, path] = match;
+    if (before === after) continue;
+    const pointers = await lfsPointers(run, [before!, after!]);
+    const extensions = pointers.get(before!)?.[1];
+    const hash = /^ext-\d+-\S+ sha256:([a-f0-9]{64})\r?\n/u.exec(
+      extensions ?? "",
+    )?.[1];
+    if (!hash) continue;
+    const current = pointers.get(after!);
+    if (current?.[1] === "" && current[2] === hash)
+      await run(
+        ["update-index", "--index-info"],
+        `${mode} ${before}\t${path}\n`,
+      );
+  }
+}
+
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
@@ -12567,6 +12658,7 @@ async function snapshotPatchTree(
           entries,
         );
       }
+      const { refreshPatchFiles } = await import("./multi-pass/patch.js");
       if (privateGit) {
         // Let the original repository select untracked paths by its ignore
         // rules without asking it to convert any worktree contents.
@@ -12583,15 +12675,14 @@ async function snapshotPatchTree(
           undefined,
           false,
         );
-        const { refreshTrackedPatchFiles } =
-          await import("./multi-pass/patch.js");
-        await refreshTrackedPatchFiles(worktree, sourcePathspecs.slice(1));
+        await refreshPatchFiles(worktree, sourcePathspecs.slice(1), "--update");
         if (others)
           await worktree(
             ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
             others,
           );
-      } else await run(["add", "--all", ...sourcePathspecs]);
+      } else await refreshPatchFiles(run, sourcePathspecs.slice(1), "--all");
+      await preserveLfsExtensions(run);
       const tree = await worktree(["write-tree"]);
       if (!localInputs || localInputs.present) return tree;
 
@@ -13680,11 +13771,9 @@ async function runMultiPassPatches(
         args[0] === "add" &&
         args[1] === "--update"
       )
-        args = [...snapshotOptions, ...args];
+        opts = { ...opts, lfsOptions: snapshotOptions };
       return dependencies.runRepositoryCommand(command, args, cwd, {
         ...opts,
-        // Even a temporary index can trigger post-index-change and fsmonitor.
-        disableGitHooks: true,
         environment: { ...opts?.environment, GIT_NO_REPLACE_OBJECTS: "1" },
       });
     },

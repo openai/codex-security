@@ -659,14 +659,13 @@ test("a moved submodule commit invalidates a local existing-fix check", async ()
 });
 
 test("snapshots refuse lossy submodule names before updating the index", async () => {
-  const { refreshTrackedPatchFiles } =
-    await import("../src/multi-pass/patch.js");
+  const { refreshPatchFiles } = await import("../src/multi-pass/patch.js");
   const commands: string[] = [];
   const worktree = async (args: string[]) => {
     commands.push(args[0]!);
     return "160000 " + "0".repeat(40) + " 0\tchild-\uFFFD\0";
   };
-  await expect(refreshTrackedPatchFiles(worktree, [":/"])).rejects.toThrow(
+  await expect(refreshPatchFiles(worktree, [":/"], "--update")).rejects.toThrow(
     "submodule path",
   );
   expect(commands).toEqual(["ls-files"]);
