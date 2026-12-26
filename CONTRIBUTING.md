@@ -173,8 +173,10 @@ even minor updates can change CLI parsing.
 Give each shared action a named group with one exact pattern so workflow and
 composite pins update together and Dependabot can find the group on rebase.
 
-Oxlint checks promise handling, import cycles, and control flow in `finally`
-blocks. Install the pinned tools from the repository root with
+The [Oxlint rules](.oxlintrc.json) check promise and thenable handling, import
+cycles, control flow, and expressions that can fail or silently lose precision.
+A `default` branch counts as exhaustive for a switch over a union.
+Install the pinned tools from the repository root with
 `pnpm install --frozen-lockfile --ignore-scripts`. After
 [installing the SDK and MCP dependencies](sdk/typescript/TESTING.md#install-dependencies),
 return to the repository root and run `pnpm run lint`. For the GitHub Action, use Node 24, run

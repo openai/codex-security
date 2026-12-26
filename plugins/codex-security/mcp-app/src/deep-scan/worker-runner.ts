@@ -408,7 +408,7 @@ export class DeepScanWorkerRunner {
         receipt.threadId = result.threadId ?? receipt.threadId;
         receipt.turnId = result.turnId ?? receipt.turnId;
         if (result.usage !== undefined) receipt.usage = result.usage;
-        if (terminalFailure) return terminalFailure;
+        if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
         validationStarted = true;
@@ -435,7 +435,7 @@ export class DeepScanWorkerRunner {
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (error instanceof DeepScanNonRetryableError)
           onNonRetryableError(error);
-        if (terminalFailure) return terminalFailure;
+        if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         const normalized = asError(error);
         if (attempt === maximumAttempts) {

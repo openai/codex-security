@@ -2,9 +2,17 @@
   "plugins": ["typescript", "import"],
   "categories": { "correctness": "off" },
   "rules": {
-    "typescript/no-floating-promises": "error",
+    "typescript/no-floating-promises": ["error", { "checkThenables": true }],
     "typescript/no-misused-promises": "error",
+    "typescript/switch-exhaustiveness-check": [
+      "error",
+      { "considerDefaultExhaustiveForUnions": true }
+    ],
     "import/no-cycle": "error",
-    "no-unsafe-finally": "error"
+    "no-async-promise-executor": "error",
+    "no-constant-binary-expression": "error",
+    "no-loss-of-precision": "error",
+    "no-unsafe-finally": "error",
+    "no-unsafe-optional-chaining": "error"
   }
 }

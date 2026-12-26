@@ -245,7 +245,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CODEX_SECURITY_USER="$(id -u):$(id -g)"
+          CODEX_SECURITY_USER="$EUID:$(id -g)"
           export CODEX_SECURITY_USER
           compose=(docker compose -f compose.yaml -f compose.apparmor.yaml)
 

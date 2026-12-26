@@ -8,12 +8,14 @@ if (( $# != 1 )); then
 fi
 test_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 docker_dir=$(cd -- "$test_dir/../.." && pwd)
-case "$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
+platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
+case "$platform" in
   linux/x86_64|linux/amd64) ;;
   *) echo 'Run on native Linux/amd64 so the nested sandbox can be tested.' >&2; exit 2 ;;
 esac
 image=$(docker image inspect "$1" --format '{{.Id}}')
-[[ $(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}} {{join .Config.Entrypoint " "}}') == 'linux/amd64 /usr/local/bin/codex-security-entrypoint' ]]
+image_config=$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}} {{join .Config.Entrypoint " "}}')
+[[ $image_config == 'linux/amd64 /usr/local/bin/codex-security-entrypoint' ]]
 echo "Image: $image"
 flags=(--rm --pull=never --network=none --read-only --cap-drop=ALL
   --security-opt=no-new-privileges --security-opt=apparmor=codex-security-container

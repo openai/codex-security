@@ -88,7 +88,8 @@ archives=("$dir"/*.tgz)
 [[ ${#archives[@]} == 1 && -f ${archives[0]} ]]
 archive=${archives[0]}
 integrity=$(jq -er --arg version "$version" '.packages["node_modules/@openai/codex-security"] | select(.version == $version) | .integrity' "$lock")
-[[ $integrity == "sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" ]]
+archive_hash=$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)
+[[ $integrity == "sha512-$archive_hash" ]]
 if [[ $OS_UPDATE == true ]]; then
   bash docker/wolfi/verify-npm-release.sh "$lock" "$version" "$sha" "$archive"
 else

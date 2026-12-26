@@ -1663,6 +1663,41 @@ test("a sub-millisecond limit can expire before the first dispatch", async () =>
   assert.equal(store.workers.size, 0);
 });
 
+test("worker_finished follows the terminal failure write even if executor cleanup finishes first", async () => {
+  for (const cleanupThrows of [false, true]) {
+    const { fixture, store } = await coordinatorFixture({ workers: 1 });
+    // Without usage-file I/O, a finish event can overtake the store write.
+    delete fixture.run.workerUsageDirectory;
+    const update = store.updateWorker.bind(store);
+    store.updateWorker = async (input) => {
+      if (input.terminalFailure)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      return update(input);
+    };
+    const message = "Request blocked by cyberPolicy.";
+    const savedAtFinish: (string | undefined)[] = [];
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          request.onNonRetryableError?.(codexWorkerTurnError(message));
+          if (cleanupThrows) throw new Error("later cleanup failure");
+          return {};
+        },
+      },
+      {
+        log(event) {
+          if (event.event === "worker_finished")
+            savedAtFinish.push(store.run.error);
+        },
+      },
+    );
+    assert.equal(terminal?.error, message);
+    assert.deepEqual(savedAtFinish, [message]);
+  }
+});
+
 async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {
   const { fixture, store } = await coordinatorFixture({
     workers: 2,
