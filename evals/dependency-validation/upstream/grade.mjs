@@ -183,8 +183,19 @@ export function gradeSnapshot(
     !uses.some((u) => u.verdict === "exploitable"),
     "snapshot does not prove a confirmed exploitable running use",
   );
+  // A hosted result has no independent review to resolve missing coverage.
+  const excluding = hosted && report.verdict === "ruled_out";
+  const consistent =
+    (!excluding || report.limitations?.length === 0) &&
+    report.uses.every(
+      ({ verdict }) =>
+        verdict === report.verdict ||
+        verdict === "ruled_out" ||
+        (verdict === "unknown" && !excluding),
+    );
   // Grade one complete location. Combining two reports' source ranges could
   // accidentally prove a backported dependency is reachable from another service.
+  const finalCorrect = report.verdict === expected.verdict;
   const grades = uses.map((use) => {
     const errors = [];
     const check = (ok, issue) => {
@@ -198,6 +209,8 @@ export function gradeSnapshot(
       "missing reason or location",
     );
     check(use.verdict === expected.verdict, "expected " + expected.verdict);
+    check(consistent, "final result contradicts findings or coverage");
+    check(finalCorrect, "expected final result " + expected.verdict);
     check(allowedVersions.includes(use.version), "wrong selected version");
     check(Boolean(use.place), "missing structured use scope");
     for (const [name, groups] of [
@@ -252,7 +265,8 @@ export function gradeSnapshot(
     if (auditError) errors.push(auditError);
     return {
       auditCorrect: !auditError,
-      verdictLabelCorrect: use.verdict === expected.verdict,
+      verdictLabelCorrect:
+        consistent && finalCorrect && use.verdict === expected.verdict,
       versionCorrect: allowedVersions.includes(use.version),
       location: use.location,
       version: use.version,
