@@ -254,6 +254,29 @@ test("a shared virtual member extends only its own archive", () => {
   expect(id([{ path }, other], "other.war!/lib/b.jar")).toBe(
     id([other, { path }]),
   );
+  const ambiguous = [{ path: "app.war" }, { path: "dist/app.war" }];
+  expect(id(ambiguous, "/checkout/dist/app.war!/lib/a.jar")).toBe(
+    id(ambiguous),
+  );
+});
+
+test("absolute Java metadata keeps nested JARs distinct in a relative checkout", () => {
+  const path = "dist/app.war";
+  const ids = (prefix: string) =>
+    ["a", "b"].map(
+      (member) =>
+        jar({ path }, prefix + path + "!/lib/" + member + ".jar")
+          .source_finding_id,
+    );
+  const expected = ids("");
+  expect(expected[0]).not.toBe(expected[1]);
+  expect(ids("/checkout/")).toEqual(expected);
+  expect(
+    jar({ path: "dist\\app.war" }, "C:\\checkout\\dist\\app.war:lib/a.jar")
+      .source_finding_id,
+  ).toBe(expected[0]!);
+  for (const prefix of ["/checkout/other", "/other.war!/", "other/"])
+    expect(ids(prefix)[0]).toBe(jar({ path }).source_finding_id);
 });
 
 test("the declared checkout disambiguates an archive named like its member", () => {

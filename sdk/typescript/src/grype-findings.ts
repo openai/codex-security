@@ -69,11 +69,12 @@ function parseSource(source: unknown) {
       ? name.slice(checkout.length)
       : name;
   }
-  function location(value: unknown, java: boolean) {
+  function location(value: unknown, java: boolean, windowsVirtual: boolean) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
     // Backslashes can be literal POSIX characters.
     const windowsNames =
       windows ||
+      windowsVirtual ||
       (local && [path, fullPath].some((p) => windowsPath.test(text(p) ?? "")));
     const raw = native(path, windowsNames);
     const full = native(fullPath, windowsNames);
@@ -99,8 +100,9 @@ function parseSource(source: unknown) {
     return { path: checkoutPath, outer, raw, file, windowsNames, entry };
   }
   function locations(values: unknown[], virtual: string, java: boolean) {
+    const windowsVirtual = directory && !checkout && windowsPath.test(virtual);
     const rows = values
-      .map((value) => location(value, java))
+      .map((value) => location(value, java, windowsVirtual))
       .filter((v) => v !== undefined);
     if (!virtual) return rows;
     const name = (s: string) => s.replace(/^\.?\//u, "");
@@ -123,6 +125,24 @@ function parseSource(source: unknown) {
         // Ties between distinct locations are ambiguous.
         if (end > boundary) owner = key;
         else if (owner !== key) owner = undefined;
+        boundary = end;
+      }
+    }
+    // A relative scan root cannot strip Syft's absolute checkout prefix.
+    // Match a complete checkout path, never a name inside another archive.
+    const absolute = windowsVirtual || virtual.startsWith("/");
+    if (!boundary && directory && !checkout && absolute) {
+      const first = path.search(/!\/|:(?!\/)/u);
+      if (first < 0) return unique.values();
+      for (const [key, row] of unique) {
+        if (!row.path) continue;
+        const parent = "/" + name(row.path);
+        const start = path.lastIndexOf(parent, first);
+        if (start < 0) continue;
+        const end = start + parent.length;
+        if (path[end] !== ":" && !path.startsWith("!/", end)) continue;
+        if (owner) return unique.values(); // More than one possible checkout.
+        owner = key;
         boundary = end;
       }
     }
