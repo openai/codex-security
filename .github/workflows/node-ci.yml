@@ -98,8 +98,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node --experimental-strip-types sdk/typescript/scripts/check-devcontainer-cooldown.mts
-      - name: Test CI selection, result gating and the release guide
-        run: node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
+      - name: Test CI, release tooling and npm archive inspection
+        run: >-
+          node --experimental-strip-types --test
+          .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs
+          .github/scripts/test-release-guide.mjs .github/scripts/test_release_progress.mjs
+          .github/scripts/test_compare_npm_capabilities.mts
       - name: Typecheck
         run: pnpm --dir sdk/typescript run types
       - name: Check formatting
