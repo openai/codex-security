@@ -62,6 +62,14 @@ function rootKey(path: string, windows: boolean) {
     : path;
 }
 
+function namesArchive(path: string, outer: string) {
+  const end = outer.length;
+  return (
+    path.startsWith(outer) &&
+    (!path[end] || path[end] === ":" || path.startsWith("!/", end))
+  );
+}
+
 function parseSource(source: unknown) {
   const { type, target } = asRecord(source) ?? {};
   const directory = type === "directory";
@@ -96,7 +104,10 @@ function parseSource(source: unknown) {
     const windowsNames =
       windows ||
       windowsVirtual ||
-      (local && [path, fullPath].some((p) => windowsPath.test(text(p) ?? "")));
+      (local &&
+        [path, accessPath, fullPath].some((p) =>
+          windowsPath.test(text(p) ?? ""),
+        ));
     const raw = native(path, windowsNames);
     const full = native(fullPath, windowsNames);
     const access = native(accessPath, windowsNames, false);
@@ -126,18 +137,28 @@ function parseSource(source: unknown) {
       .map((value) => location(value, java, windowsVirtual))
       .filter((v) => v !== undefined);
     if (fileTarget) {
-      // An exact access path binds the same relative spelling across
-      // duplicate locations. Conflicting access paths cannot prove an alias.
-      const aliases = new Map<string, boolean>();
-      for (const { raw, file } of rows) {
-        const suffix = relativeFileAlias(raw);
-        if (!suffix || !file || relative(file) === suffix) continue;
-        const exact = rootKey(file, windows) === fileTarget;
-        if (!exact || !aliases.has(suffix)) aliases.set(suffix, exact);
+      // A matching access path binds a relative alias. Java metadata
+      // naming the target can bind a single uncontradicted alias too.
+      const aliases = new Map<string, "unknown" | "bound" | "conflict">();
+      for (const { outer, file } of rows) {
+        const suffix = relativeFileAlias(outer);
+        if (!suffix || aliases.get(suffix) === "conflict") continue;
+        if (!file || relative(file) === suffix) {
+          if (!aliases.has(suffix)) aliases.set(suffix, "unknown");
+        } else {
+          aliases.set(
+            suffix,
+            rootKey(file, windows) === fileTarget ? "bound" : "conflict",
+          );
+        }
       }
+      const metadata = rootKey(native(virtual, windows), windows);
+      const exact = aliases.size === 1 && namesArchive(metadata, fileTarget);
       for (const row of rows) {
-        const suffix = relative(row.raw);
-        if (suffix && aliases.get(suffix)) row.outer = fileTarget;
+        const suffix = relativeFileAlias(row.outer);
+        const evidence = suffix && aliases.get(suffix);
+        if (evidence === "bound" || (exact && evidence === "unknown"))
+          row.outer = fileTarget;
       }
     }
     if (!virtual) return rows;
@@ -158,17 +179,15 @@ function parseSource(source: unknown) {
       for (const alias of [row.outer, row.raw, row.file]) {
         const parent = name(alias);
         const end = parent.length;
-        if (!end || end < boundary || !path.startsWith(parent)) continue;
-        if (path[end] && path[end] !== ":" && !path.startsWith("!/", end))
-          continue;
+        if (!end || end < boundary || !namesArchive(path, parent)) continue;
         // Ties between distinct locations are ambiguous.
         if (end > boundary) owner = key;
         else if (owner !== key) owner = undefined;
         boundary = end;
       }
     }
-    // With no checkout prefix, match a complete relative outer path before
-    // the first member. An absolute file target must also match exactly.
+    // With no absolute target, match a complete relative outer path before
+    // the first member.
     const absolute =
       windowsPath.test(virtual) ||
       virtual.startsWith("/") ||
@@ -185,7 +204,7 @@ function parseSource(source: unknown) {
         }
       }
     }
-    if (!boundary && local && !checkout && absolute) {
+    if (!boundary && local && !absoluteRoot && absolute) {
       const first = path.search(/!\/|:(?!\/)/u);
       if (first < 0) return unique.values();
       for (const [key, row] of unique) {
@@ -196,7 +215,6 @@ function parseSource(source: unknown) {
         if (start < 0) continue;
         const end = start + parent.length;
         if (path[end] !== ":" && !path.startsWith("!/", end)) continue;
-        if (absoluteRoot && path.slice(0, end) !== name(root)) continue;
         if (owner) return unique.values(); // More than one possible checkout.
         owner = key;
         boundary = end;

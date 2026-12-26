@@ -305,7 +305,10 @@ test("absolute Java metadata identifies the complete relative file without inven
   expect(expected).toHaveLength(2);
   expect(ids("/checkout/")).toEqual(expected);
   expect(ids("//host/share/checkout/", ["dist\\app.war"])).toEqual(expected);
-  expect(ids("c:/checkout/", [path], "C:/checkout/" + path)).toEqual(expected);
+  const target = "C:/checkout/" + path;
+  expect(ids("c:/checkout/", [path], target)).toEqual(
+    ids("C:/checkout/", [target], target),
+  );
   expect(ids("/checkout/", ["app.war", path])).toHaveLength(1);
   expect(ids("/other.war!/")).toHaveLength(1);
   expect(ids("/checkout/other")).toHaveLength(1);
@@ -340,9 +343,17 @@ test.each([
       normalizeGrypeFindings(r).findings.map((row) => row.source_finding_id);
     const expected = ids(original);
     expect(expected).toHaveLength(2);
+    expect(ids(scan([{ path }, ...absolute, { path: "./" + path }]))).toEqual(
+      expected,
+    );
+    const aliases = scan([{ path }]);
+    expect(
+      ids({ ...aliases, matches: [...aliases.matches, ...original.matches] }),
+    ).toEqual(expected);
     await fixture.writeJson(original);
     expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
     for (const report of [
+      aliases,
       scan([{ path, accessPath: target }]),
       scan([{ path: "./" + path, accessPath: target }]),
       scan([{ path }, { path, accessPath: target }], path),
@@ -373,9 +384,12 @@ test.each([
     );
     expect((await replay.import()).counts.unchanged).toBe(2);
 
-    expect(ids(scan([{ path, accessPath: "/other/" + path }]))).not.toEqual(
-      expected,
-    );
+    const conflict = { path, accessPath: "/other/" + path };
+    expect(ids(scan([conflict]))).not.toEqual(expected);
+    const disputed = [conflict, { path, accessPath: target }];
+    expect(ids(scan(disputed))).not.toEqual(expected);
+    expect(ids(scan(disputed.toReversed()))).toEqual(ids(scan(disputed)));
+    expect(ids(scan([{ path }, { path: "app.war" }]))).toHaveLength(1);
     for (const outer of [
       "other/" + path,
       "dist/App.war",
@@ -635,6 +649,23 @@ test("Windows file scans track upgrades without inventing checkout paths", () =>
   };
   expect(scan(".", "C:\\lib\\", "1")).toBe(scan(".", "C:/lib/", "2"));
   expect(scan("C:\\x", "lib\\", "1")).toBe(scan("C:/x", "lib/", "2"));
+});
+
+test("a drive or UNC access path identifies relative Windows filenames across upgrades", () => {
+  const id = (root: string, sep: string, version: string) => {
+    const path = "lib" + sep + "parser-" + version + ".jar";
+    const locations = [{ path, accessPath: root + path }];
+    const { findings } = normalizeGrypeFindings({
+      source: { type: "file", target: path },
+      matches: [match({ name: "parser", version, locations })],
+    });
+    return findings[0]!.source_finding_id;
+  };
+  for (const root of ["C:\\checkout\\", "\\\\host\\share\\checkout\\"]) {
+    const expected = id(root.replaceAll("\\", "/"), "/", "1.0.0");
+    expect(id(root, "\\", "1.0.0")).toBe(expected);
+    expect(id(root, "\\", "1.0.1")).toBe(expected);
+  }
 });
 
 test("a NUL in a literal path cannot impersonate a versioned installation", () => {
