@@ -117,8 +117,12 @@ lock identities and Wolfi's signing key. The build downloads the locked builder
 APKs, verifies their bytes, and gives melange only a local, signed index of those
 files. Local builds and PR smoke tests generate a runtime lock from the
 checkout's npm archive. Coordinated builds use the verified release runtime lock.
-PRs also reproduce the pinned [published fixture](payload/package-lock.json)
-and compare its normalized tar digest before building the checkout.
+PRs also stage the published scanner pinned in the
+[Action runtime lock](../../github-action/runtime/package-lock.json) and compare
+its normalized tar digest before building the checkout. When updating that lock,
+review the staged inventory and update `payload_sha256` in
+[build-inputs.json](build-inputs.json) with the digest printed by the
+[fixture job](../../.github/workflows/wolfi-build.yml).
 [stage.mts](payload/stage.mts) checks the target dependency graph, skips npm
 lifecycle scripts, and stages the Linux scanner. [melange.yaml](melange.yaml)
 checks the normalized tar hash before installing it. The APK includes the plugin,
