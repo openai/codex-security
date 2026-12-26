@@ -14152,7 +14152,12 @@ async function runSkill(
     schemaPath === undefined
       ? undefined
       : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readUtf8InputFile(schemaPath, directory)),
+          JSON.parse(
+            (await readUtf8InputFile(schemaPath, directory)).replace(
+              /^\uFEFF/u,
+              "",
+            ),
+          ),
         );
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";

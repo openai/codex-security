@@ -204,6 +204,18 @@ describe("CLI skill commands", () => {
     },
   );
 
+  test("accepts an output schema saved with a byte order mark", async () => {
+    const directory = await skillState.temporaryDirectory();
+    await writeFile(join(directory, "schema.json"), '\uFEFF{"type":"object"}');
+    const onCodex = mock<OnCodex>(() => 0);
+    await expectCliExit(
+      0,
+      ["validate", "Candidate", "--output-schema", "schema.json"],
+      dependencies({ currentDirectory: directory, onCodex }),
+    );
+    expect(onCodex).toHaveBeenCalledTimes(1);
+  });
+
   test.each([0, 7])(
     "combines inline, file, and directory context and cleans up after exit %d",
     async (status) => {
