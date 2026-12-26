@@ -673,9 +673,26 @@ test("a local build of the last affected PyPI release is still affected", () => 
   expect(affected("2.1.0.post1")).toBe(false);
   expect(affected("2.1.1+cpu")).toBe(false);
   // The same build already matches a listed release.
-  const listed = { ...closed, versions: ["2.1.0"] };
+  const listed = { versions: ["2.1.0"] };
   expect(affectedByOsvEntry("PyPI", "2.1.0+cpu", listed)).toBe(true);
   expect(affected("2.1.0+")).toBeUndefined();
+  const localStart = ecosystemRange([
+    { introduced: "2.1+cpu" },
+    { last_affected: "2.1" },
+  ]);
+  expect(affectedByOsvEntry("PyPI", "2.1+abc", localStart)).toBe(false);
+  expect(affectedByOsvEntry("PyPI", "2.1+cpu", localStart)).toBe(true);
+  expect(affectedByOsvEntry("PyPI", "2.2", localStart)).toBe(false);
+  const events = [
+    { introduced: "0" },
+    { last_affected: "2.1+abc" },
+    { introduced: "2.1+cpu" },
+    { last_affected: "2.1" },
+  ];
+  for (const order of [events, events.toReversed()])
+    expect(affectedByOsvEntry("PyPI", "2.2", ecosystemRange(order))).toBe(
+      false,
+    );
   // An explicitly labeled endpoint still orders local builds.
   const build = ecosystemRange([
     { introduced: "0" },

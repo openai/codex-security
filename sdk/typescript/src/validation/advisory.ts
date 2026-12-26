@@ -653,8 +653,20 @@ function inRange(
     return releaseOrder.get(ecosystem)?.(left, right);
   }
   if (compare(version, version) === undefined) return;
-  const later = (current: string | undefined, next: string) =>
-    current === undefined || compare(next, current)! > 0 ? next : current;
+  // A public PyPI last_affected endpoint follows every local build of
+  // that release, both when testing a query and when ordering transitions.
+  const pyRange = ecosystem === "PyPI" && range.type === "ECOSYSTEM";
+  const compareBound = (left: string, right: string, inclusive: boolean) =>
+    inclusive && pyRange && !right.includes("+")
+      ? compare(left.split("+", 1)[0]!, right)
+      : compare(left, right);
+  function later(current: string | undefined, next: string, inclusive = false) {
+    if (current === undefined) return next;
+    // Between inclusive ends, a public endpoint outranks a local one.
+    if (inclusive && pyRange && !next.includes("+"))
+      return compareBound(current, next, inclusive)! <= 0 ? next : current;
+    return compareBound(next, current, inclusive)! > 0 ? next : current;
+  }
   const kinds = new Set<string>();
   let start: string | undefined;
   let end: string | undefined;
@@ -671,25 +683,17 @@ function inRange(
       beforeAnyLimit = true;
       continue;
     }
-    // An inclusive public PyPI endpoint covers every local build of that
-    // release. An explicitly labeled endpoint retains normal build ordering.
-    const candidate =
-      name === "last_affected" &&
-      ecosystem === "PyPI" &&
-      range.type === "ECOSYSTEM" &&
-      !boundary.includes("+")
-        ? version.split("+", 1)[0]!
-        : version;
-    const order = compare(candidate, boundary);
+    const inclusive = name === "last_affected";
+    const order = compareBound(version, boundary, inclusive);
     if (order === undefined) return;
     if (name === "limit") {
       beforeAnyLimit ||= order < 0;
       continue;
     }
     // last_affected ends coverage just *after* the boundary release.
-    if (order < 0 || (order === 0 && name === "last_affected")) continue;
+    if (order < 0 || (order === 0 && inclusive)) continue;
     if (name === "introduced") start = later(start, boundary);
-    else end = later(end, boundary);
+    else end = later(end, boundary, inclusive);
   }
   if (
     !kinds.has("introduced") ||
@@ -699,7 +703,7 @@ function inRange(
   if (kinds.has("limit") && !beforeAnyLimit) return false;
   if (end === undefined) return start !== undefined || affectedFromBeginning;
   if (start === undefined) return false;
-  const order = compare(start, end)!;
+  const order = compareBound(start, end, kinds.has("last_affected"))!;
   // OSV doesn't define the order of a fix and introduction at the same release.
   if (order === 0 && kinds.has("fixed")) return;
   return order > 0;
