@@ -9,7 +9,11 @@ import {
   type TerminalStream,
 } from "./terminal-stream.js";
 import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
-import { timestampParts } from "./timestamps.js";
+import {
+  compareTimestampParts,
+  timestampParts,
+  type TimestampParts,
+} from "./timestamps.js";
 import { isRecord } from "./record.js";
 import type { ScanAuthMode, ScanBudget } from "./api.js";
 import type { ScanModelConfiguration } from "./config.js";
@@ -186,8 +190,7 @@ export class ScanDashboard {
     { width: number; icon: string | undefined; lines: DashboardActivityLine[] }
   >();
   readonly #details: (ScanSessionEvent & {
-    recordedAt: number;
-    fraction: string;
+    recordedAt: TimestampParts;
     row: number;
   })[] = [];
   #detailsCache: {
@@ -713,12 +716,13 @@ export class ScanDashboard {
     const timestamp = session.event["timestamp"];
     const time =
       typeof timestamp === "string" ? timestampParts(timestamp) : null;
-    const recorded = time && Number.isFinite(time.milliseconds) ? time : null;
     const entry = {
       ...session,
       row: 0,
-      recordedAt: recorded?.milliseconds ?? this.#options.clock.now(),
-      fraction: recorded?.fraction ?? "",
+      recordedAt:
+        time && Number.isFinite(time.milliseconds)
+          ? time
+          : { milliseconds: this.#options.clock.now(), fraction: "" },
     };
     const detailRows = () => this.#activityLines(this.#width()).length;
     const offset = this.#scrollOffset;
@@ -737,9 +741,7 @@ export class ScanDashboard {
     const index =
       this.#details.findLastIndex(
         (event) =>
-          event.recordedAt < entry.recordedAt ||
-          (event.recordedAt === entry.recordedAt &&
-            event.fraction <= entry.fraction),
+          compareTimestampParts(event.recordedAt, entry.recordedAt) <= 0,
       ) + 1;
     const anchor =
       firstRow < previousRows && index < this.#details.length
@@ -1270,7 +1272,7 @@ export class ScanDashboard {
 
         const source = worker === undefined ? "main" : `worker ${worker}`;
         const prefix = fitActivityPrefix(
-          `  [${formatLocalTime(recordedAt)}] ${source} · `,
+          `  [${formatLocalTime(recordedAt.milliseconds)}] ${source} · `,
           width,
         );
         const { text: content, markup } = prose
