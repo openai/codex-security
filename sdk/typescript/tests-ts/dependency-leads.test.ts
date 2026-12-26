@@ -180,6 +180,42 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
   }
 });
 
+test("matches a crate whose advisory uses another spelling of its name", async () => {
+  const pin: InstalledPackage = {
+    ecosystem: "crates.io",
+    name: "Sample-codec",
+    version: "0.12.0",
+    locations: [],
+    lockfiles: ["Cargo.lock"],
+  };
+  const alias = {
+    ...pin,
+    name: "sample_codec",
+    locations: ["vendor/Cargo.toml"],
+    lockfiles: [],
+  };
+  const fixed = { ...pin, name: "sample-codec", version: "0.12.1" };
+  const { matches, versionAlerts } = await matchDependencies(
+    [fixed, pin, alias, { ...pin, name: "sample-codec-core" }],
+    new AbortController().signal,
+    async () =>
+      osvArchive({
+        id: "GHSA-1",
+        affected: [
+          {
+            package: { ecosystem: "crates.io", name: "sample_codec" },
+            versions: [pin.version],
+          },
+        ],
+      }),
+  );
+  expect(matches).toEqual([pin, alias]);
+  expect(versionAlerts()).toMatchObject([
+    { copies: [pin], properties: { package: "crates.io:Sample-codec" } },
+    { copies: [alias], properties: { package: "crates.io:sample_codec" } },
+  ]);
+});
+
 test("groups aliases only for the same resolved versions", async () => {
   const old: InstalledPackage = {
     ecosystem: "PyPI",

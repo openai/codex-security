@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { PackagePin } from "../src/dependency-leads.js";
+import { pnpmPackages, pnpmVersions } from "../src/locked-node.js";
 import { lockfileParser } from "../src/locked-packages.js";
 
 test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
@@ -88,8 +89,13 @@ decoder@2.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/down
 decoder@3.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}
 /codec@2.0.0(peer@3): {}
 /codec/2.0.0_peer@4: {}
+codec/2.0.1_peer@4.0.0: {}
+registry.example.org/codec/2.1.0_peer@4: {}
+registry.example.org/1.2.3-parser@2.1.1: {}
+localhost+4873/@lib/codec@2.2.0(peer@3): {}
 local@link:../local: {}
 archive@1.0.0: {resolution: {tarball: 'file:../local.tgz'}}
+example.org/archive/1.0.0: {resolution: {tarball: 'https://example.org/archive/1.0.0'}}
 fork@1.0.0: {resolution: {type: git, repo: 'https://example.org/pkg'}}
 workspace@1.0.0: {resolution: {directory: ../workspace}}`;
   const lock = `lockfileVersion: '9.0'
@@ -103,6 +109,10 @@ snapshots:
     { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
     { ecosystem: "npm", name: "decoder", version: "3.0.0" },
     { ecosystem: "npm", name: "codec", version: "2.0.0" },
+    { ecosystem: "npm", name: "codec", version: "2.0.1" },
+    { ecosystem: "npm", name: "codec", version: "2.1.0" },
+    { ecosystem: "npm", name: "1.2.3-parser", version: "2.1.1" },
+    { ecosystem: "npm", name: "@lib/codec", version: "2.2.0" },
   ];
   expect(lockfileParser("pnpm-lock.yaml")!(lock)).toEqual(expected);
   expect(
@@ -112,6 +122,55 @@ snapshots:
     lockfileParser("web/pnpm-lock/shards/snapshots/c.yaml"),
   ).toBeUndefined();
 });
+
+test("pnpm inventory and evidence agree on registry-prefixed cnpm tarballs", () => {
+  const entries = `  example.org/codec/1.0.0:
+    resolution: {tarball: https://example.org/codec/download/codec-1.0.0.tgz}
+  example.org/codec/2.0.0:
+    resolution: {tarball: https://example.org/codec/download/codec-1.0.0.tgz}`;
+  const lock = "packages:\n" + entries;
+  expect(pnpmPackages(lock)).toEqual([
+    { ecosystem: "npm", name: "codec", version: "1.0.0" },
+  ]);
+  for (const excerpt of [lock, entries])
+    expect(pnpmVersions("codec", excerpt)).toEqual(["1.0.0"]);
+});
+
+test("a non-registry ID does not hide a separate registry copy", () => {
+  const valid = "  /codec/1.0.0: {resolution: {integrity: abc}}";
+  const custom =
+    "  example.org/codec/1.0.0: {resolution: {tarball: https://example.org/fork.tgz}}";
+  const refs = `dependencies:
+  codec: example.org/codec/1.0.0
+snapshots:
+  example.org/codec/1.0.0(peer@2): {}
+packages:
+`;
+  expect(pnpmVersions("codec", refs + custom)).toEqual([]);
+  for (const rows of [
+    [valid, custom],
+    [custom, valid],
+  ]) {
+    const lock = refs + rows.join("\n");
+    expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(["1.0.0"]);
+    expect(pnpmVersions("codec", lock)).toEqual(["1.0.0"]);
+  }
+});
+
+test.each(["codec", "@lib/codec"])(
+  "pnpm accepts only matching registry-relative tarballs for %s",
+  (name) => {
+    const lock = `packages:
+  '${name}@1.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
+  '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
+  '${name}@3.0.0': {resolution: {tarball: '../${name}/-/codec-3.0.0.tgz'}}
+  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz'}}
+`;
+    const expected = ["1.0.0", "4.0.0+build"];
+    expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(expected);
+    expect(pnpmVersions(name, lock)).toEqual(expected);
+  },
+);
 
 test("pnpm retains unambiguous releases when IDs repeat in a package map or shard", () => {
   const rows = [
