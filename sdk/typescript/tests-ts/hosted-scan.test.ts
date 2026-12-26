@@ -13,7 +13,6 @@ import {
   symlink,
   unlink,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -625,8 +624,10 @@ test("the protocol rejects the entire selection with a typed reason before execu
   const syntax = ["C:part.ts", "tab\tname.ts", "line\nname.ts"];
   const posix = process.platform !== "win32";
   const input = await fixture(posix ? syntax : []);
+  const external = await temporaryDirectory();
+  await appendFile(join(external, "index.ts"), "external");
   for (const [name, target] of [
-    ["escape", tmpdir()],
+    ["service-a/escape", external],
     ["alias", join(input.repository, "service-a")],
     ["root-alias", input.repository],
   ] as const)
@@ -642,9 +643,29 @@ test("the protocol rejects the entire selection with a typed reason before execu
       scope: { paths: ["missing"] },
     }),
   ).toMatchObject({ code: -32602, data: { reason: "revision_mismatch" } });
+  const linkErrors = async () => {
+    const errors = [];
+    for (const path of ["service-a/escape", "service-a/escape/index.ts"])
+      errors.push(
+        await protocolError({
+          ...input,
+          scope: { paths: ["service-b", path] },
+        }),
+      );
+    return errors;
+  };
+  const existing = await linkErrors();
+  await removeTemporaryDirectory(external);
+  expect(await linkErrors()).toEqual(existing);
+  for (const error of existing) {
+    expect(error).toMatchObject({
+      code: -32602,
+      data: { reason: "scope_alias" },
+    });
+    expect(error.message).not.toContain(external);
+  }
   for (const [reason, paths] of [
     ["scope_syntax", [...syntax, "../escape"]],
-    ["scope_outside_repository", ["escape"]],
     ["scope_alias", ["alias", "root-alias"]],
     ["scope_missing", ["service-a/index.ts/child"]],
     ["scope_missing", posix ? ["missing", " ", " service-a "] : ["missing"]],

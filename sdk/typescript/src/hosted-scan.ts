@@ -21,8 +21,8 @@ import {
   ScanExecutionEventSchema,
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, posix, resolve, sep } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { isAbsolute, join, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSchema } from "./severity-rubric.js";
@@ -176,7 +176,21 @@ async function prepareHostedRepository(
       "Checkout does not match the frozen revision.",
     );
   for (const path of input.scope.paths) {
-    const selected = resolve(repository, path);
+    // Reject links before resolving them so the error is independent of the target.
+    let selected = repository;
+    for (const part of path.split("/")) {
+      selected = join(selected, part);
+      const entry = await abortable(
+        () => lstat(selected).catch(nullIfMissingPath),
+        signal,
+      );
+      if (entry === null) throw missingScope(path);
+      if (entry.isSymbolicLink())
+        throw new HostedScanPreparationError(
+          "scope_alias",
+          `${path} contains a symbolic link. Use the canonical repository path and start a new scan.`,
+        );
+    }
     const target = await abortable(
       () => realpath(selected).catch(nullIfMissingPath),
       signal,
