@@ -363,6 +363,7 @@ test("owner lookup keeps provider and integration credentials out of local Git",
   const repo = await repository();
   const trace = join(await temporaryDirectory(), "git-trace");
   const secrets = [
+    "HACKERONE_API_TOKEN",
     "OPENAI_API_KEY",
     "gh_token",
     "GITHUB_ENTERPRISE_TOKEN",
@@ -376,8 +377,11 @@ test("owner lookup keeps provider and integration credentials out of local Git",
   const environment = {
     ...process.env,
     ...Object.fromEntries(secrets.map((name) => [name, value])),
+    AWS_REGION: "synthetic-region",
     GIT_TRACE2_EVENT: trace,
-    GIT_TRACE2_ENV_VARS: ["GIT_NO_LAZY_FETCH", ...secrets].join(","),
+    GIT_TRACE2_ENV_VARS: ["GIT_NO_LAZY_FETCH", "AWS_REGION", ...secrets].join(
+      ",",
+    ),
   };
   const { codex } = ownerModel();
   const result = await suggestOwners(repo.path, [finding], {
@@ -387,6 +391,7 @@ test("owner lookup keeps provider and integration credentials out of local Git",
   expect(result.results[0]!.status).toBe("identified");
   const traceData = await readFile(trace, "utf8");
   expect(traceData).toContain("GIT_NO_LAZY_FETCH");
+  expect(traceData).toContain("synthetic-region");
   expect(traceData.includes(value)).toBe(false);
   for (const name of secrets) expect(environment).toHaveProperty(name, value);
 });

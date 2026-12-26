@@ -1,12 +1,13 @@
 /** These credentials are consumed by the host, never by child processes. */
+const hostCredentials = new Set([
+  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
+  "HACKERONE_API_USERNAME",
+  "HACKERONE_API_TOKEN",
+  "TENZAI_SERVICE_ACCOUNT_TOKEN",
+]);
+
 export function isHostCredential(name: string): boolean {
-  const key = name.toUpperCase();
-  return (
-    key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
-    key === "HACKERONE_API_USERNAME" ||
-    key === "HACKERONE_API_TOKEN" ||
-    key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
-  );
+  return hostCredentials.has(name.toUpperCase());
 }
 
 // Offline Git and authenticated fetches must agree on credential names.
@@ -33,15 +34,23 @@ export const githubTokenKeys: ReadonlySet<string> = new Set([
 export function definedEnvironment(
   environment: Readonly<NodeJS.ProcessEnv>,
 ): Record<string, string> {
+  return withoutCredentials(environment, hostCredentials);
+}
+
+function withoutCredentials(
+  environment: Readonly<NodeJS.ProcessEnv>,
+  excluded: ReadonlySet<string>,
+) {
   return Object.fromEntries(
     Object.entries(environment).filter(
       (entry): entry is [string, string] =>
-        entry[1] !== undefined && !isHostCredential(entry[0]),
+        entry[1] !== undefined && !excluded.has(entry[0].toUpperCase()),
     ),
   );
 }
 
 const LOCAL_TOOL_CREDENTIALS = new Set([
+  ...hostCredentials,
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
@@ -73,9 +82,5 @@ const LOCAL_TOOL_CREDENTIALS = new Set([
 
 /** Offline helpers and local Git do not need provider or integration credentials. */
 export function localToolEnvironment(environment: Readonly<NodeJS.ProcessEnv>) {
-  const child = definedEnvironment(environment);
-  for (const name of Object.keys(child)) {
-    if (LOCAL_TOOL_CREDENTIALS.has(name.toUpperCase())) delete child[name];
-  }
-  return child;
+  return withoutCredentials(environment, LOCAL_TOOL_CREDENTIALS);
 }
