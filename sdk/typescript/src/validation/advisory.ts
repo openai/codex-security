@@ -629,6 +629,8 @@ export function compareVersions(scheme: string, left: string, right: string) {
     return semverCompare(left, right);
 }
 
+const semverEcosystems = new Set(["npm", "Go", "crates.io", "Hex", "SwiftURL"]);
+
 // Ecosystem release order. Some ecosystems have separate equality rules for lists.
 const releaseOrder = new Map([
   ["NuGet", compareNugetVersions],
@@ -648,8 +650,7 @@ function inRange(
     if (range.type !== "ECOSYSTEM") return;
     if (ecosystem === "Maven") return compareMavenVersions(left, right);
     if (ecosystem === "PyPI") return comparePythonVersions(left, right);
-    // Hex and Swift packages are released under SemVer 2.0 versions.
-    if (["npm", "Go", "crates.io", "Hex", "SwiftURL"].includes(ecosystem))
+    if (semverEcosystems.has(ecosystem))
       return compareVersions("semver", left, right);
     return releaseOrder.get(ecosystem)?.(left, right);
   }
