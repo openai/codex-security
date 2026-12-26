@@ -1392,8 +1392,16 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
-    "pnpm-lock.yaml":
-      "packages:\n  fixture-parser@4.0.0:\n  helper@1.0.0(fixture-parser@1.0.0):\n",
+    // Peers, workspace paths and linked directories cannot prove a version.
+    "pnpm-lock.yaml": `packages:
+  fixture-parser@4.0.0:
+  helper@1.0.0(fixture-parser@1.0.0):
+importers:
+  examples/fixture-parser/1.0.0:
+    dependencies:
+      fixture-parser:
+        version: link:../fixture-parser/1.0.0
+`,
     "packages.lock.json":
       '{"Fixture-Parser":{"type":"Direct","requested":"[1.0.0, )","resolved":"4.0.5"},"helper":{"type":"Transitive","resolved":"1.0.0"}}',
     "requirements.txt": "fixture-parser[fast]==4.0.9\nhelper[io]==1.0.0\n",
@@ -1407,6 +1415,16 @@ test("deployment and caller access must cover this workload and selected build",
       "  fixture-parser:\n    specifier: ^4.0.0\n    version: 4.0.4(helper@1.0.0)\n  helper:\n    version: 1.0.0\n",
     "v6/pnpm-lock.yaml":
       'packages:\n  /fixture-parser@4.0.1:\n  "/@other/fixture-parser@1.0.0":\n',
+    "fragment/pnpm-lock.yaml":
+      "  example.org/fixture-parser/4.1.2:\n    resolution: {integrity: synthetic}\n",
+    "mirror/pnpm-lock.yaml":
+      "dependencies:\n  fixture-parser: example.org/fixture-parser/4.1.0_helper@1.0.0\npackages:\n  example.org/fixture-parser@4.1.1(helper@1.0.0):\n",
+    "custom/pnpm-lock.yaml": `packages:
+  example.org/fixture-parser/1.0.0: {resolution: {tarball: 'https://example.org/fixture-parser/1.0.0'}}
+  example.org/fixture-parser/1.1.0: {resolution: {directory: ../local}}
+dependencies:
+  fixture-parser: example.org/fixture-parser/1.0.0
+`,
     "yarn.lock":
       'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
     "Cargo.lock":
@@ -1442,9 +1460,12 @@ test("deployment and caller access must cover this workload and selected build",
     });
   }
   for (const [path, endLine, ecosystem, version, name] of [
-    ["pnpm-lock.yaml", 3, "npm", "4.0.0"],
+    ["pnpm-lock.yaml", 8, "npm", "4.0.0"],
     ["importer/pnpm-lock.yaml", 5, "npm", "4.0.4"],
     ["v6/pnpm-lock.yaml", 3, "npm", "4.0.1"],
+    ["fragment/pnpm-lock.yaml", 2, "npm", "4.1.2"],
+    ["mirror/pnpm-lock.yaml", 2, "npm", "4.1.0"],
+    ["mirror/pnpm-lock.yaml", 4, "npm", "4.1.1"],
     ["yarn.lock", 4, "npm", "4.0.2"],
     ["Cargo.lock", 6, "crates.io", "4.0.3"],
     ["packages.lock.json", 1, "NuGet", "4.0.5"],
@@ -1464,6 +1485,24 @@ test("deployment and caller access must cover this workload and selected build",
       "version",
     );
   }
+  // Workspace paths and non-registry resolutions cannot establish a release,
+  // with or without their section headers.
+  for (const [path, startLine, endLine, version] of [
+    ["pnpm-lock.yaml", 5, 5, "1.0.0"],
+    ["custom/pnpm-lock.yaml", 1, 5, "1.0.0"],
+    ["custom/pnpm-lock.yaml", 1, 5, "1.1.0"],
+    ["custom/pnpm-lock.yaml", 2, 2, "1.0.0"],
+    ["custom/pnpm-lock.yaml", 3, 3, "1.1.0"],
+  ] as const)
+    await expect(
+      verify(deployed, {
+        version,
+        evidence: [
+          positive.evidence[0]!,
+          { ...positive.evidence[1]!, path, startLine, endLine },
+        ],
+      }),
+    ).rejects.toThrow("version");
   await verify(deployed, {
     caller: `${deployed} accepts unauthenticated calls.`,
   });
