@@ -24,6 +24,15 @@ type ScanResponse = Omit<ScanFixture, 'sarifPath'> & {
   review?: ScanFixture['manifest']['scan']['review'];
   warnings?: string[];
 };
+type RunOptions = {
+  prepare?: () => void | Promise<void>;
+  scanResult?: (value: ScanResponse) => void;
+  scanProcess?: Partial<ProcessResult>;
+  missingReport?: string;
+  missingSarif?: boolean;
+  mutateCheckout?: boolean;
+  cleanupFails?: boolean;
+};
 type Scenario = 'schedule' | 'pr' | 'policy-pr' | 'empty-pr';
 const inputNames = Object.keys(parse(await readFile(new URL('../../action.yml', import.meta.url), 'utf8')).inputs);
 const inputKey = (name: string): string => `INPUT_${name.toUpperCase()}`;
@@ -72,7 +81,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   const payload = scenario === 'schedule' ? {} : { number: 4, pull_request: { number: 4,
     head: { sha, repo: { full_name: 'example/repo' } }, base: { sha: base, repo: { full_name: 'example/repo' } } } };
   await writeFile(eventPath, JSON.stringify(payload));
-  await writeFile(outputPath, ''); await writeFile(statePath, '');
+  await writeFile(statePath, '');
   Object.assign(process.env, {
     GITHUB_EVENT_PATH: eventPath, GITHUB_EVENT_NAME: scenario === 'schedule' ? 'schedule' : 'pull_request',
     GITHUB_REPOSITORY: 'example/repo', GITHUB_WORKSPACE: repository, GITHUB_SHA: sha,
@@ -88,19 +97,13 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     stateDirectory: join(root, 'runtime/state'), resultsDirectory: join(root, 'results'),
     nodePath: '/never-executed/node', cliPath: '/never-executed/cli.js',
   };
-  let setups = 0;
-  let processes = 0;
-  let cleanups = 0;
-  const configuration: { exitCode?: number; missingSarif?: boolean; mutateCheckout?: boolean; cleanupFails?: boolean; cliFailure?: boolean; scanProcess?: Partial<ProcessResult>; scanResult?: (value: ScanResponse) => void; missingReport?: string; prepare?: () => void | Promise<void> } = {};
   let summary = '';
   t.mock.method(core.summary, 'write', async () => {
     summary = core.summary.stringify();
     core.summary.emptyBuffer();
     return core.summary;
   });
-  let capturedArgs: readonly string[] = [];
-  let capturedEnvironment: NodeJS.ProcessEnv = {};
-  async function reports(): Promise<string> {
+  async function reports(configuration: RunOptions): Promise<string> {
     const scanSha = git('rev-parse', 'HEAD');
     const fixture = await copyCompletedScan(runtime.resultsDirectory, scanSha);
     const {manifest, coverage, sarifPath} = fixture;
@@ -127,8 +130,14 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
   return {
     repository, base, sha, git,
     setInput: (name: string, value: string) => { process.env[inputKey(name)] = value; },
-    configure: (options: typeof configuration) => Object.assign(configuration, options),
-    run: async () => {
+    run: async (configuration: RunOptions = {}) => {
+      let setups = 0;
+      let processes = 0;
+      let cleanups = 0;
+      let capturedArgs: readonly string[] = [];
+      let capturedEnvironment: NodeJS.ProcessEnv = {};
+      summary = '';
+      await writeFile(outputPath, '');
       const logs: string[] = [];
       const originalWrite = process.stdout.write;
       const previousExitCode = process.exitCode;
@@ -147,10 +156,9 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
           runProcess: async (_executable, args, options): Promise<ProcessResult> => {
             processes++; capturedArgs = args; capturedEnvironment = options.env;
             options.log?.('[codex-security] Synthetic live CLI progress.');
-            const scanOutput = await reports();
+            const scanOutput = await reports(configuration);
             if (configuration.mutateCheckout) await writeFile(join(repository, 'app.txt'), 'modified while scanning\n');
-            return { exitCode: configuration.exitCode ?? 0, signal: null,
-              stdout: configuration.cliFailure ? JSON.stringify({status: 'failed', code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}) : scanOutput,
+            return { exitCode: 0, signal: null, stdout: scanOutput,
               stderr: '', interrupted: false, timedOut: false, ...configuration.scanProcess };
           },
         });
@@ -170,8 +178,9 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
   app.setInput('effort', 'medium');
   delete process.env.OPENAI_API_KEY;
   process.env.AWS_SESSION_TOKEN = 'synthetic-session-token';
-  app.configure({
-    exitCode: 1,
+  app.setInput('annotations', ''); // Use the default, as in the README's PR workflow.
+  const result = await app.run({
+    scanProcess: {exitCode: 1},
     prepare: () => { process.env.AWS_SESSION_TOKEN = 'changed-during-setup'; },
     scanResult: value => {
       assert.ok(value.coverage);
@@ -179,8 +188,6 @@ test('enterprise Bedrock PR forwards the captured session and threshold and reta
       value.coverage.deferred = [{reason: 'Dependency validation remains unavailable.'}];
     },
   });
-  app.setInput('annotations', ''); // Use the default, as in the README's PR workflow.
-  const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.setups, 1); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['scan-status'], 'completed'); assert.equal(result.outputs['policy-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'true'); assert.equal(result.outputs['analysis-ref'], 'refs/pull/4/head');
@@ -212,7 +219,8 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
   const app = await harness(t, 'pr');
   app.setInput('fail-on-severity', 'high');
   app.setInput('annotations', 'true');
-  app.configure({ exitCode: 1, scanResult: value => {
+
+  const result = await app.run({scanProcess: {exitCode: 1}, scanResult: value => {
     const [finding] = value.findings.findings;
     assert.ok(finding);
     const lowFindings = Array.from({ length: 50 }, (_, i) => ({
@@ -220,8 +228,6 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
     }));
     value.findings.findings = [...lowFindings, { ...finding, title: 'Blocking finding', severity: { level: 'critical' } }];
   }});
-
-  const result = await app.run();
   assert.equal(result.outputs['policy-status'], 'failed');
   const headings = [...result.summary.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]);
   const annotations = result.logs.split(/\r?\n/).filter(line => line.startsWith('::warning '));
@@ -236,10 +242,9 @@ test('a Critical finding after 50 Low findings leads the PR summary and annotati
 test('failed setup leaves the CLI version empty and preserves long diagnostics with or without a summary', async (t) => {
   const app = await harness(t);
   const detail = 'Setup failed: ' + '&'.repeat(220_000);
-  app.configure({prepare: () => { throw new Error(detail + '\n::warning::end'); }});
   for (const enabled of ['false', 'true']) {
     app.setInput('summary', enabled);
-    const result = await app.run();
+    const result = await app.run({prepare: () => { throw new Error(detail + '\n::warning::end'); }});
     assert.equal(result.exitCode, 1);
     assert.equal(result.outputs['cli-version'], '');
     assert.ok(result.logs.includes(detail));
@@ -256,10 +261,9 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async () => ({id: 2468, size: 1}));
   process.env.INPUT_FOO = 'unrelated workflow value';
   app.setInput('effort', 'medium');
-  app.configure({scanResult: value => {
+  const result = await app.run({scanResult: value => {
     value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0, output_tokens: 50}};
   }});
-  const result = await app.run();
   assert.equal(upload.mock.callCount(), 0);
   assert.doesNotMatch(result.summary, /\/artifacts\//);
   assert.doesNotMatch(result.logs, /^::warning .*file=/m);
@@ -291,10 +295,9 @@ for (const [max, expected] of [
 ] as const) {
   test(`scan log and summary agree on estimated cost with max ${max}`, async (t) => {
     const app = await harness(t);
-    app.configure({scanResult: value => {
+    const result = await app.run({scanResult: value => {
       value.cost.estimatedUsdRange = {min: 0.125, ...(max !== undefined && {max})};
     }});
-    const result = await app.run();
     assert.equal(result.exitCode, 0);
     assert.ok(result.summary.includes(`**Estimated cost:** ${expected}\n`));
     assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
@@ -320,8 +323,7 @@ for (const [provider, key, mode] of [['openrouter', 'OPENROUTER_API_KEY', 'stand
     Object.assign(process.env, {OPENROUTER_API_KEY:'synthetic-openrouter', FIREWORKS_API_KEY:'synthetic-fireworks',
       AWS_SESSION_TOKEN:'unrelated-aws', GITHUB_TOKEN:'unrelated-github'});
     const expectedKey = process.env[key];
-    app.configure({prepare: () => { process.env[key] = 'changed-during-setup'; }});
-    const result = await app.run();
+    const result = await app.run({prepare: () => { process.env[key] = 'changed-during-setup'; }});
     assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
     assertProvider(result.args, provider, 'api-key');
     assert.equal(result.environment[key], expectedKey);
@@ -378,8 +380,8 @@ test('missing RUNNER_TEMP fails with setup guidance', async (t) => {
 });
 
 test('cleanup failure fails the job and appears in the summary and final error', async (t) => {
-  const app = await harness(t); app.configure({cleanupFails: true});
-  const result = await app.run();
+  const app = await harness(t);
+  const result = await app.run({cleanupFails: true});
   assert.equal(result.exitCode, 1); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['report-status'], 'failed');
@@ -392,11 +394,10 @@ for (const [threshold, exitCode, policy] of [['none', 0, 'passed'], ['high', 1, 
   test(`summary write failure preserves the scan result with severity threshold ${threshold}`, async (t) => {
     const app = await harness(t);
     app.setInput('summary', 'true'); app.setInput('fail-on-severity', threshold);
-    app.configure({exitCode});
     app.setInput('upload-artifacts', 'true');
     const upload = t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async () => ({id: 2468, size: 1}));
     t.mock.method(core.summary, 'write', async () => { throw new Error('Synthetic summary write failure'); });
-    const result = await app.run();
+    const result = await app.run({scanProcess: {exitCode}});
     assert.equal(result.exitCode, exitCode);
     assert.equal(result.outputs['scan-status'], 'completed');
     assert.equal(result.outputs['policy-status'], policy);
@@ -412,12 +413,11 @@ for (const [threshold, exitCode, policy] of [['none', 0, 'passed'], ['high', 1, 
 test('a finding without a source location emits a title-only warning', async t => {
   const app = await harness(t);
   app.setInput('annotations', 'true');
-  app.configure({scanResult: value => {
+  const result = await app.run({scanResult: value => {
     const [finding] = value.findings.findings;
     assert.ok(finding);
     finding.locations = [];
   }});
-  const result = await app.run();
   assert.equal(result.exitCode, 0);
   assert.match(result.logs, /^::warning title=HIGH%3A [^,\r\n]+::.+$/m);
 });
@@ -439,7 +439,8 @@ test('configuration diagnostics preserve values and cannot inject runner command
 
 test('scope exclusions and deferred notes do not fail completed scans or make findings provisional', async (t) => {
   const app = await harness(t);
-  app.configure({scanResult: value => {
+  app.setInput('verbose', 'false');
+  const result = await app.run({scanResult: value => {
     assert.ok(value.coverage);
     value.coverage.completeness = 'unknown';
     assert.ok(value.coverage.surfaces[0]);
@@ -447,8 +448,6 @@ test('scope exclusions and deferred notes do not fail completed scans or make fi
     value.coverage.explicitExclusions = [{pattern: 'assets/', reason: 'Static assets outside review scope.'}];
     value.coverage.deferred = [{id: 'unreviewed-route', reason: 'Dependency <example> unavailable; validation deferred.'}];
   }});
-  app.setInput('verbose', 'false');
-  const result = await app.run();
   assert.equal(result.exitCode, 0); assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['exit-code'], '0');
   assert.equal(result.outputs['policy-status'], 'passed'); assert.equal(result.outputs['sarif-upload-ready'], 'true');
@@ -470,10 +469,9 @@ test('scope exclusions and deferred notes do not fail completed scans or make fi
 
 test('CLI warnings fail a completed scan and cannot emit legacy runner commands', async (t) => {
   const app = await harness(t);
-  app.configure({scanResult: value => {
+  const result = await app.run({scanResult: value => {
     value.warnings = ['Synthetic diagnostic: ##[stop-commands]token'];
   }});
-  const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.outputs['exit-code'], '0');
   assert.equal(result.outputs['policy-status'], 'not-evaluated');
   assert.equal(result.outputs['scan-status'], 'failed'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
@@ -483,9 +481,9 @@ test('CLI warnings fail a completed scan and cannot emit legacy runner commands'
 });
 
 test('exit 2 fails the step even when finalized reports were retained', async (t) => {
-  const app = await harness(t); app.configure({exitCode: 2});
+  const app = await harness(t);
   app.setInput('annotations', 'true');
-  const result = await app.run();
+  const result = await app.run({scanProcess: {exitCode: 2}});
   assert.equal(result.exitCode, 1); assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['exit-code'], '2');
   assert.match(result.logs, /::error::Scan could not complete/);
@@ -500,8 +498,8 @@ for (const [name, scanProcess] of [
   ['signal', {signal: 'SIGTERM' as const}],
 ] as const) {
   test(`retained reports cannot hide scan ${name}`, async (t) => {
-    const app = await harness(t); app.configure({scanProcess});
-    const result = await app.run();
+    const app = await harness(t);
+    const result = await app.run({scanProcess});
     assert.equal(result.exitCode, 1); assert.equal(result.outputs['scan-status'], 'failed');
     assert.equal(result.outputs['policy-status'], 'not-evaluated'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
   });
@@ -509,9 +507,9 @@ for (const [name, scanProcess] of [
 
 for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.json']) {
   test(`completed scan fails when required ${missingReport} is missing without artifact upload`, async (t) => {
-    const app = await harness(t); app.configure({missingReport});
+    const app = await harness(t);
     app.setInput('upload-artifacts', 'false');
-    const result = await app.run();
+    const result = await app.run({missingReport});
     assert.equal(result.exitCode, 1); assert.equal(result.outputs['report-status'], 'failed');
     assert.equal(result.outputs['json-path'], ''); assert.equal(result.outputs['sarif-upload-ready'], 'false');
     assert.match(result.logs, /required reporting failed/);
@@ -520,8 +518,7 @@ for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.js
 
 test('PR scans reject a revision target even when both diff commits match', async (t) => {
   const app = await harness(t, 'pr');
-  app.configure({scanResult: value => { value.manifest.scan.target.kind = 'git_revision'; }});
-  const result = await app.run();
+  const result = await app.run({scanResult: value => { value.manifest.scan.target.kind = 'git_revision'; }});
   assert.equal(result.exitCode, 1);
   assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['json-path'], '');
@@ -541,11 +538,10 @@ for (const restoreCheckout of [false, true]) {
     app.git('commit', '--allow-empty', '-qm', 'Synthetic second revision');
     const otherSha = app.git('rev-parse', 'HEAD');
     app.git('checkout', '--detach', app.sha);
-    app.configure({
+    const result = await app.run({
       prepare: () => { app.git('checkout', '--detach', otherSha); },
       scanResult: () => { if (restoreCheckout) app.git('checkout', '--detach', app.sha); },
     });
-    const result = await app.run();
     assert.equal(result.exitCode, 1);
     assert.equal(result.outputs['scan-status'], 'failed');
     assert.equal(result.outputs['scanned-sha'], app.sha);
@@ -557,11 +553,10 @@ for (const restoreCheckout of [false, true]) {
 
 test('a worktree changed during preparation cannot establish a scan of the requested commit', async (t) => {
   const app = await harness(t);
-  app.configure({
+  const result = await app.run({
     prepare: () => writeFile(join(app.repository, 'app.txt'), 'Changed before the CLI snapshot.\n'),
     scanResult: value => { value.manifest.scan.target.kind = 'git_worktree'; },
   });
-  const result = await app.run();
   assert.equal(result.exitCode, 1);
   assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['json-path'], '');
@@ -691,7 +686,7 @@ test('scope conflict fails without runtime setup', async (t) => {
 });
 
 test('missing optional CLI SARIF preserves a successful scan and uploads the remaining reports', async (t) => {
-  const app = await harness(t); app.configure({ missingSarif: true });
+  const app = await harness(t);
   app.setInput('annotations', 'true'); app.setInput('upload-artifacts', 'true');
   let uploadedFiles: string[] = [];
   t.mock.method(DefaultArtifactClient.prototype, 'uploadArtifact', async (_name: string, files: string[]) => {
@@ -699,7 +694,7 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
     for (const file of files) assert.ok((await readFile(file)).length);
     return {id: 1, size: 1};
   });
-  const result = await app.run();
+  const result = await app.run({missingSarif: true});
   assert.equal(result.exitCode, 0); assert.equal(result.processes, 1); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['scan-status'], 'completed'); assert.equal(result.outputs['policy-status'], 'passed');
   assert.equal(result.outputs['report-status'], 'partial'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
@@ -714,8 +709,7 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
 
 test('missing SARIF does not mask a findings threshold failure', async (t) => {
   const app = await harness(t); app.setInput('fail-on-severity', 'high');
-  app.configure({exitCode: 1, missingSarif: true});
-  const result = await app.run();
+  const result = await app.run({scanProcess: {exitCode: 1}, missingSarif: true});
   assert.equal(result.exitCode, 1); assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['policy-status'], 'failed'); assert.equal(result.outputs['report-status'], 'partial');
   assert.equal(result.outputs['sarif-upload-ready'], 'false'); assert.equal(result.outputs['high-count'], '1');
@@ -749,8 +743,7 @@ async function artifactHarness(t: TestContext, accept: boolean, serverUrl?: stri
 
 test('enterprise artifact service refusal fails reporting while retaining local reports without SARIF', async t => {
   const { app, requests } = await artifactHarness(t, false, enterprise);
-  app.configure({missingSarif: true});
-  const result = await app.run();
+  const result = await app.run({missingSarif: true});
   assert.equal(requests.length, 1);
   const [request] = requests;
   assert.ok(request);
@@ -816,8 +809,10 @@ test('Bedrock CLI authentication failure leaves findings unavailable', async (t)
   const app = await harness(t);
   app.setInput('provider', 'amazon-bedrock'); app.setInput('model', 'openai.synthetic-model');
   delete process.env.OPENAI_API_KEY;
-  app.configure({exitCode: 2, cliFailure: true});
-  const result = await app.run();
+  const result = await app.run({scanProcess: {
+    exitCode: 2,
+    stdout: JSON.stringify({status: 'failed', code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}),
+  }});
   assert.equal(result.exitCode, 1); assert.equal(result.processes, 1); assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['policy-status'], 'not-evaluated'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.equal(result.outputs['json-path'], '');
@@ -835,14 +830,13 @@ for (const {review, manifest, expected} of [
 ]) {
   test(`the summary distinguishes ${expected ?? 'unknown'} deferred items from zero findings`, async t => {
     const app = await harness(t);
-    app.configure({scanResult: value => {
+    const result = await app.run({scanResult: value => {
       value.findings.findings = [];
       delete value.coverage;
       delete value.manifest.scan.coverageRef;
       value.review = {excludedPaths: [], ...(review !== undefined && {deferredCount: review})};
       value.manifest.scan.review = {excludedPaths: [], ...(manifest !== undefined && {deferredCount: manifest})};
     }});
-    const result = await app.run();
     assert.equal(result.exitCode, 0);
     assert.equal(result.outputs['policy-status'], 'passed');
     assert.equal(result.outputs['sarif-upload-ready'], 'true');
@@ -855,14 +849,13 @@ for (const {review, manifest, expected} of [
 test('the job summary shows scope limitations from a completed scan with zero findings', async t => {
   const app = await harness(t);
   app.setInput('fail-on-severity', 'high');
-  app.configure({exitCode: 0, scanResult: value => {
+  const result = await app.run({scanResult: value => {
     value.findings.findings = [];
     value.manifest.scan.scope.limitations = [
       'Discovery stopped before any review completed.',
       'Unreviewed directory: <example>.',
     ];
   }});
-  const result = await app.run();
   assert.equal(result.exitCode, 0);
   assert.equal(result.outputs['scan-status'], 'completed');
   assert.equal(result.outputs['policy-status'], 'passed');
@@ -875,8 +868,7 @@ test('the job summary shows scope limitations from a completed scan with zero fi
 
 test('changed checkout during a committed diff scan fails', async (t) => {
   const app = await harness(t, 'pr');
-  app.configure({mutateCheckout: true});
-  const result = await app.run();
+  const result = await app.run({mutateCheckout: true});
   assert.equal(result.exitCode, 1);
   assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['sarif-upload-ready'], 'false');
@@ -885,10 +877,9 @@ test('changed checkout during a committed diff scan fails', async (t) => {
 
 test('missing output tokens leave findings and estimated cost available', async (t) => {
   const app = await harness(t);
-  app.configure({scanResult: value => {
+  const result = await app.run({scanResult: value => {
     value.turn = {usage: {input_tokens: 1200, cached_input_tokens: 0}};
   }});
-  const result = await app.run();
   assert.equal(result.exitCode, 0);
   assert.equal(result.outputs['sarif-upload-ready'], 'true');
   assert.ok(result.summary.includes('**Tokens:** unavailable · **Estimated cost:** $0.1250'));

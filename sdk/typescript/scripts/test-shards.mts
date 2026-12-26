@@ -9,11 +9,22 @@ export function partitionTests(
   timings: TestTimings,
   platform: NodeJS.Platform,
 ): string[][] {
+  return partitionSlowestFirst(
+    files,
+    count,
+    (file) => timings[file]?.[platform],
+  ).map((shard) => shard.sort());
+}
+
+export function partitionSlowestFirst(
+  files: readonly string[],
+  count: number,
+  duration: (file: string) => number | undefined,
+): string[][] {
   const ordered = [...files].sort();
-  const known = ordered.flatMap((file) => {
-    const seconds = timings[file]?.[platform];
-    return seconds === undefined ? [] : [seconds];
-  });
+  const known = ordered
+    .map(duration)
+    .filter((seconds) => seconds !== undefined);
   // Snapshots use tenths of a second. Scale by the sample count so the
   // average for an unmeasured file also has an exact integer weight.
   const totalTenths = known.reduce((sum, seconds) => sum + seconds * 10, 0);
@@ -24,7 +35,7 @@ export function partitionTests(
     ? totalTenths
     : known.reduce((sum, seconds) => sum + seconds, 0) / known.length;
   const weight = (file: string) => {
-    const seconds = timings[file]?.[platform];
+    const seconds = duration(file);
     if (seconds === undefined) return fallback;
     return exact ? seconds * 10 * known.length : seconds;
   };
@@ -42,5 +53,5 @@ export function partitionTests(
     shard.files.push(file);
     shard.weight += weight(file);
   }
-  return shards.map((shard) => shard.files.sort());
+  return shards.map((shard) => shard.files);
 }
