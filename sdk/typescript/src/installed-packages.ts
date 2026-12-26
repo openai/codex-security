@@ -318,7 +318,8 @@ function pythonCoverageWarning(
   packages: InstalledPackage[],
   skipped: SkippedPythonRelease[],
 ) {
-  // Every uv.lock bounds its own project, even if it lists no private releases.
+  // Every Python lockfile bounds its own project, even if it lists no private
+  // releases.
   const projects = new Map<string, Set<string>>();
   for (const file of files)
     if (file.parse === pythonPackages)
@@ -343,7 +344,7 @@ function pythonCoverageWarning(
   }
   const count = keys.size;
   if (count)
-    return `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${examples(paths)} because the index (${examples(hosts)}) is not PyPI. If you trust the project, run uv sync in its directory and scan again.`;
+    return `Skipped ${count} Python release${count === 1 ? "" : "s"} in ${examples(paths)} because the index (${examples(hosts)}) is not PyPI. If you trust the project, install its dependencies inside it and scan again.`;
 }
 
 function examples(values: Set<string>) {

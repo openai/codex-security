@@ -505,7 +505,7 @@ test("keeps duplicate installations in stable order across directory and metadat
 test("warns once about unsupported lockfiles that belong to the checkout", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
   for (const path of [
-    "api/poetry.lock",
+    "api/Gemfile.lock",
     "excluded/Gemfile.lock",
     "node_modules/codec/bun.lockb",
     "web/composer.lock",
@@ -520,7 +520,7 @@ test("warns once about unsupported lockfiles that belong to the checkout", async
   };
   expect(await installedPackages(options)).toEqual([]);
   expect(warnings).toEqual([
-    expect.stringContaining("api/poetry.lock, web/composer.lock"),
+    expect.stringContaining("api/Gemfile.lock, web/composer.lock"),
   ]);
 
   // External directories supply source, never additional versions.

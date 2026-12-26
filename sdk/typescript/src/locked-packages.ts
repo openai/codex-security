@@ -14,8 +14,13 @@ import { asRecord } from "./record.js";
 type Parser = (text: string) => PackagePin[];
 type Skip = (pin: PackagePin, host: string) => void;
 
-export const pythonPackages = (text: string, skip?: Skip) =>
-  registryPackages(parseToml(text)["package"], "PyPI", skip);
+export function pythonPackages(text: string, skip?: Skip) {
+  // Pipfile.lock is JSON. The others are TOML, and pylock.toml uses "packages".
+  if (text.startsWith("{"))
+    return registryPackages(pipenvRows(text), "PyPI", skip);
+  const lock = parseToml(text);
+  return registryPackages(lock["package"] ?? lock["packages"], "PyPI", skip);
+}
 
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
@@ -24,6 +29,10 @@ const parsers = new Map<string, Parser>([
   ["yarn.lock", yarnPackages],
   ["bun.lock", bunPackages],
   ["uv.lock", pythonPackages],
+  ["poetry.lock", pythonPackages],
+  ["pdm.lock", pythonPackages],
+  ["pylock.toml", pythonPackages],
+  ["Pipfile.lock", pythonPackages],
   [
     "Cargo.lock",
     (text) => registryPackages(parseToml(text)["package"], "crates.io"),
@@ -37,10 +46,6 @@ const parsers = new Map<string, Parser>([
 export const lockfileNames = new Set([
   ...parsers.keys(),
   "bun.lockb",
-  "poetry.lock",
-  "Pipfile.lock",
-  "pdm.lock",
-  "pylock.toml",
   "Gemfile.lock",
   "composer.lock",
   "packages.lock.json",
@@ -63,6 +68,36 @@ export function isLockfile(path: string): boolean {
   );
 }
 
+// Give Pipenv's entries the same fields as the other Python lockfiles.
+function pipenvRows(text: string) {
+  const { _meta: meta, ...categories } = JSON.parse(text);
+  const sources: { name: string; url: string }[] = meta.sources;
+  return Object.values<Record<string, Record<string, string>>>(
+    categories,
+  ).flatMap((category) =>
+    Object.entries(category).map(([name, pkg]) => ({
+      ...pkg,
+      name,
+      version: pkg["version"]?.replace(/^==/u, ""),
+      // Packages that don't name an index come from the first source.
+      index: (sources.find((s) => s.name === pkg["index"]) ?? sources[0])?.url,
+    })),
+  );
+}
+
+function pythonIndex(pkg: Record<string, unknown>) {
+  // uv always records a source. Poetry leaves it out for PyPI and calls any
+  // other index "legacy".
+  if ("source" in pkg) {
+    const source = asRecord(pkg["source"]);
+    return source?.["type"] === "legacy" ? source["url"] : source?.["registry"];
+  }
+  // The others add one of these fields when a package isn't from an index.
+  const direct = /^(?:git|hg|svn|bzr|vcs|path|file|directory|url|archive)$/u;
+  if (!Object.keys(pkg).some((key) => direct.test(key)))
+    return pkg["index"] ?? "https://pypi.org/simple";
+}
+
 // A workspace member, fork or private registry can reuse a public package name.
 function registryPackages(
   rows: unknown,
@@ -78,7 +113,7 @@ function registryPackages(
     const source = pkg["source"];
     let index;
     if (ecosystem === "PyPI") {
-      const registry = asRecord(source)?.["registry"];
+      const registry = pythonIndex(pkg);
       if (registry === undefined) continue;
       if (typeof registry !== "string")
         throw new Error("Expected a registry URL.");
