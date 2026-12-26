@@ -81,7 +81,8 @@ export async function savedScanCommand(
           ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
           : fields,
     },
-    (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
+    (_key, value: unknown) =>
+      typeof value === "string" ? value.toWellFormed() : value,
   );
   return executeWorkbench(command, input, signal);
 }
@@ -163,10 +164,9 @@ async function executeWorkbench(
       signal,
     },
   );
-  execution.child.stdin!.on("error", () => {
-    // The workbench may exit before consuming stdin; surface its process error.
-  });
-  execution.child.stdin!.end(input);
+  // A failed launch may leave no pipe. If it closes early, surface the
+  // process error from the execution promise.
+  execution.child.stdin?.on("error", () => {}).end(input);
   const { stdout } = await execution.catch((error: unknown) => {
     if (
       error instanceof Error &&
