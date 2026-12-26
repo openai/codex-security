@@ -11943,6 +11943,11 @@ async function prepareSavedPatchPublication(
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
+      // Snapshots compare LFS pointers without storing or uploading payloads.
+      if (await git(lfsDiff(parent, tree, "--diff-filter=AMT")))
+        throw new CodexSecurityError(
+          "The patch changes Git LFS files. Local edits were kept. Review, stage and publish them manually with Git LFS.",
+        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
@@ -12519,6 +12524,62 @@ export async function hasGitHead(
   }
 }
 
+function lfsDiff(...args: string[]) {
+  return [
+    "--no-literal-pathspecs",
+    "-c",
+    "core.quotePath=true",
+    "diff",
+    "--no-relative",
+    "--no-renames",
+    "--raw",
+    "--no-abbrev",
+    ...args,
+    "--",
+    ":(top,attr:filter=lfs)",
+  ];
+}
+
+// The first LFS extension records the hash of the original working bytes.
+// If those bytes still match, retain HEAD's transformed pointer in the
+// snapshot without executing the extension. Keep any file mode change.
+async function preserveLfsExtensions(run: PatchIndexGit) {
+  const diff = await run(
+    lfsDiff("--cached", "--diff-filter=M"),
+    undefined,
+    false,
+  );
+  for (const line of diff.split("\n")) {
+    const match = /^:100\d+ (100\d+) ([a-f0-9]+) ([a-f0-9]+) M\t(.+)$/su.exec(
+      line,
+    );
+    if (!match) continue;
+    const [, mode, before, after, path] = match;
+    if (before === after) continue;
+    // A file can gain LFS attributes after an ordinary blob was committed.
+    const sizes = await run(
+      ["cat-file", "--batch-check=%(objectsize)"],
+      `${before}\n${after}\n`,
+    );
+    if (!sizes.split("\n").every((size) => Number(size) < 1024)) continue;
+    const pointer = async (oid: string) =>
+      lfsSnapshot.pointer.exec(
+        await run(["cat-file", "blob", oid], undefined, false),
+      );
+    const extensions = (await pointer(before!))?.[1];
+    const hash = /^ext-\d+-\S+ sha256:([a-f0-9]{64})\r?\n/u.exec(
+      extensions ?? "",
+    )?.[1];
+    if (!hash) continue;
+    const current = await pointer(after!);
+    if (current?.[1] === "" && current[2] === hash)
+      await run(
+        ["update-index", "--index-info"],
+        `${mode} ${before}\t${path}\n`,
+      );
+  }
+}
+
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
@@ -12585,6 +12646,7 @@ async function snapshotPatchTree(
             others,
           );
       } else await run(["add", "--all", ...sourcePathspecs]);
+      await preserveLfsExtensions(run);
       const tree = await worktree(["write-tree"]);
       if (!localInputs || localInputs.present) return tree;
 

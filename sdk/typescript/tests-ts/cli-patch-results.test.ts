@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -1060,6 +1061,42 @@ describe("patch outcomes", () => {
       code: "ENOENT",
     });
     expect(await readFile(f.path("asset.bin"))).toEqual(data);
+  });
+
+  test("publication preserves unchanged LFS extensions and stops before committing new LFS content", async () => {
+    await using f = await repositoryFixture();
+    const content = "original";
+    const pointer = [
+      "version https://git-lfs.github.com/spec/v1",
+      `ext-0-transform sha256:${hash("sha256", content)}`,
+      `oid sha256:${hash("sha256", content.toUpperCase())}`,
+      `size ${content.length}\n`,
+    ].join("\n");
+    await f.write("extended.bin", pointer);
+    trackLfsPointers(f.directory);
+    await f.write("extended.bin", content);
+    f.git("remote", "add", "origin", "https://github.com/example/fixture.git");
+    const head = f.git("rev-parse", "HEAD");
+    const index = await readFile(f.path(".git/index"));
+    const outcome = await f.patch(["issue", "--create-pr"], {
+      onCodex: async () => {
+        await f.write("asset.bin", "changed");
+        return 0;
+      },
+      onRepositoryCommand: (command, args, repository, options) => {
+        if (command !== "git" || args[0] === "push")
+          throw new Error("Unexpected publication");
+        return runRepositoryCommand(command, args, repository, options);
+      },
+    });
+    expect(outcome.status).toBe(2);
+    expect(outcome.result.error.message).toContain("Git LFS");
+    expect(outcome.result.files).toEqual(["asset.bin"]);
+    expect(f.git("branch", "--show-current")).toBe("main");
+    expect(f.git("rev-parse", "HEAD")).toBe(head);
+    expect(await readFile(f.path(".git/index"))).toEqual(index);
+    expect(await readFile(f.path("asset.bin"), "utf8")).toBe("changed");
+    expect(await readFile(f.path("extended.bin"), "utf8")).toBe(content);
   });
 
   test("local commits skip hooks while an explicit push keeps its authenticated hook", async () => {

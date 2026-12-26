@@ -4400,10 +4400,11 @@ stops before creating the commit.
 
 Both patch modes skip Git hooks and filesystem monitors during local snapshots
 and commits. Run required checks separately. If Git needs a custom clean
-filter, the local operation can fail. Standard Git LFS comparisons use pointer
-identities without running the configured filter. If you change an LFS asset,
-stage and upload it separately with Git LFS. A requested push still uses your
-normal authentication and pre-push hooks.
+filter, the local operation can fail. Snapshots compare hydrated Git LFS files
+without running LFS filters or extensions. If the patch adds or modifies an LFS
+file, `--create-pr` stops before creating a branch or commit and keeps the
+edits. Review and stage the patch with Git LFS, then commit and push it
+manually. Automatic pushes retain normal authentication and pre-push hooks.
 
 Multi-pass commits only accepted changes with `git commit-tree`.
 

@@ -41,7 +41,11 @@ function configQuery(pattern: string) {
   return ["config", "--null", "--get-regexp", keys];
 }
 
+const lfsPointer =
+  /^version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)\r?\n((?:ext-[ -~]+\r?\n)*)oid sha256:([0-9a-f]{64})\r?\nsize [0-9]+(?:\r?\n)?$/;
+
 export const lfsSnapshot = {
+  pointer: lfsPointer,
   query: [
     "-c",
     "core.fsmonitor=false",
@@ -112,12 +116,12 @@ function lfsComparison() {
       : process.execPath;
   // Git uses a POSIX shell on Windows too. Start outside the checkout and
   // disable runtime preloads. Only the running executable and fixed code run.
-  const script = quote(`(${compareLfs.toString()})()`);
+  const script = quote(`(${compareLfs.toString()})(${lfsPointer})`);
   return `cd / && NODE_OPTIONS= BUN_OPTIONS= ${quote(runtime)} --input-type=commonjs -e ${script}`;
 }
 
 // Self-contained so Git needs no executable helper in the installed package.
-function compareLfs() {
+function compareLfs(pointer: RegExp) {
   const fs = process.getBuiltinModule("node:fs");
   const crypto = process.getBuiltinModule("node:crypto");
   function read(size: number) {
@@ -165,8 +169,6 @@ function compareLfs() {
       if (size < 1024) text += packet.toString("latin1");
     }
     // Git LFS passes readable pointers through with their original line endings.
-    const pointer =
-      /^version (?:https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1|http:\/\/git-media\.io\/v\/2)\r?\n(?:ext-[ -~]+\r?\n)*oid sha256:[0-9a-f]{64}\r?\nsize [0-9]+(?:\r?\n)?$/;
     send("status=success\n");
     if (!size) send();
     else if (size < 1024 && pointer.test(text)) send(text);
