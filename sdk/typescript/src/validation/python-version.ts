@@ -53,14 +53,19 @@ function order(a: bigint | number, b: bigint | number) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compare(a: Version, b: Version) {
-  if (a.epoch !== b.epoch) return order(a.epoch, b.epoch);
+function compareRelease(a: Version, b: Version) {
   for (let i = 0; i < Math.max(a.release.length, b.release.length); i++) {
     const diff = order(a.release[i] ?? 0n, b.release[i] ?? 0n);
     if (diff) return diff;
   }
+  return 0;
+}
+
+function compare(a: Version, b: Version) {
   // A post-release follows its base. A dev build precedes its release.
   return (
+    order(a.epoch, b.epoch) ||
+    compareRelease(a, b) ||
     phase(a) - phase(b) ||
     order(a.serial, b.serial) ||
     order(a.post ?? -1n, b.post ?? -1n) ||
@@ -130,10 +135,36 @@ function matches(
   }
 }
 
-export function pythonVersionMatches(version: string, listed: string) {
+export const isPythonVersion = (version: string) => !!parse(version);
+
+function unrelatedSourceTag(name: string, candidate: Version) {
+  if (name === "trunk" || name === "nightly-binary") return true;
+  const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
+  if (core === name) return false;
+  const tag = parse(core);
+  return !!tag && compareRelease(tag, candidate) !== 0;
+}
+
+export function pythonListMatches(
+  version: string,
+  listed: string[],
+  publicRange: boolean,
+) {
   const candidate = parse(version);
-  const bound = parse(listed);
-  if (candidate && bound) return matches(candidate, "==", bound);
+  if (!candidate) return;
+  let comparable = false;
+  let unknown = false;
+  for (const name of listed) {
+    const bound = parse(name);
+    if (bound) {
+      if (matches(candidate, "==", bound)) return true;
+      comparable = true;
+    } else if (!publicRange || !unrelatedSourceTag(name, candidate)) {
+      unknown = true;
+    }
+  }
+  // Source tags alone can never rule out a match.
+  if (comparable && !unknown) return false;
 }
 
 export function pythonRangeMatches(

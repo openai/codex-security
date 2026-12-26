@@ -12,7 +12,7 @@ import {
 import {
   comparePythonVersions,
   pythonRangeMatches,
-  pythonVersionMatches,
+  pythonListMatches,
 } from "./python-version.js";
 import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions } from "./maven-version.js";
@@ -763,26 +763,29 @@ export function affectedByOsvEntry(
   query: "release" | "source" = "source",
 ) {
   if (entry.versions?.includes(version)) return true;
-  const matches = (entry.versions ?? []).map((listed) => {
-    if (ecosystem === "Go" || ecosystem === "npm")
-      return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
-    if (ecosystem === "PyPI") return pythonVersionMatches(version, listed);
-    if (ecosystem === "NuGet") return nugetVersionMatches(version, listed);
-    const compare = releaseOrder.get(ecosystem);
-    if (!compare) return false;
-    const order = compare(version, listed);
-    return order === undefined ? undefined : order === 0;
-  });
+  const versions = entry.versions ?? [];
   const ranges = entry.ranges ?? [];
+  const publicRange =
+    ecosystem === "PyPI" &&
+    !version.includes("+") &&
+    ranges.some((range) => range.type === "ECOSYSTEM");
+  const matches =
+    ecosystem === "PyPI" && versions.length
+      ? [pythonListMatches(version, versions, publicRange)]
+      : versions.map((listed) => {
+          if (ecosystem === "Go" || ecosystem === "npm")
+            return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
+          if (ecosystem === "NuGet")
+            return nugetVersionMatches(version, listed);
+          const compare = releaseOrder.get(ecosystem);
+          if (!compare) return false;
+          const order = compare(version, listed);
+          return order === undefined ? undefined : order === 0;
+        });
   // OSV requires Git ranges to enumerate affected releases. A mixed PyPI
   // entry with both that list and a release range can answer a public version
   // query. It cannot establish the commit ancestry of a fork or local build.
-  const skipGit =
-    query === "release" &&
-    ecosystem === "PyPI" &&
-    !version.includes("+") &&
-    matches.length > 0 &&
-    ranges.some((range) => range.type === "ECOSYSTEM");
+  const skipGit = query === "release" && publicRange && versions.length > 0;
   for (const range of ranges) {
     if (skipGit && range.type === "GIT") continue;
     matches.push(inRange(version, range, ecosystem));
