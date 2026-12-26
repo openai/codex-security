@@ -271,11 +271,12 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
         resolve(field(element, "type")) ?? "jar",
         resolve(field(element, "classifier")),
       ]);
-    const managed = new Map<string, string>();
+    const managed = new Map<string, Element>();
     for (const { managed: entries } of chain)
-      for (const entry of entries)
-        if (!managed.has(key(entry)))
-          managed.set(key(entry), field(entry, "version"));
+      for (const entry of entries) {
+        const id = key(entry);
+        if (!managed.has(id)) managed.set(id, entry);
+      }
 
     // Maven merges direct dependencies before expanding properties. The
     // nearest POM wins, and within a POM the last declaration wins.
@@ -294,9 +295,10 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
         );
         continue;
       }
-      const version = expand(
-        field(dependency, "version") || managed.get(key(dependency)),
-      );
+      const defaults = managed.get(key(dependency));
+      const value = (name: string) =>
+        field(dependency, name) || field(defaults, name);
+      const version = expand(value("version"));
       // "[1.0]" requires exactly 1.0. Other ranges need a repository.
       const exact = version?.replace(pinned, "$1").trim();
       const [group, artifact] = dependencyName.split(":");
@@ -306,6 +308,8 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
         const type = extension(expand(field(dependency, "type") || "jar"));
         if (
           field(dependency, "classifier") ||
+          value("systemPath") ||
+          expand(value("scope")) === "system" ||
           !type ||
           !local.get(project)?.has(`${release.name}@${release.version}:${type}`)
         )

@@ -246,6 +246,28 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
   expect(warnings).toEqual([]);
 });
 
+test("keeps direct and managed system JARs even when a module matches", async () => {
+  const system = dependency(
+    "lib",
+    "1.0",
+    "<scope>system</scope><systemPath>/opt/lib.jar</systemPath>",
+  );
+  const { packages, warnings } = await inventory({
+    "pom.xml": pom("root", modules("lib", "direct", "managed")),
+    "lib/pom.xml": pom("lib", "").replace("com.acme", "org.example"),
+    "direct/pom.xml": pom("direct", dependencies(system)),
+    "managed/pom.xml": pom(
+      "managed",
+      managed(system) + dependencies(dependency("lib")),
+    ),
+  });
+  expect(packages[0]?.lockfiles?.toSorted()).toEqual([
+    "direct/pom.xml",
+    "managed/pom.xml",
+  ]);
+  expect(warnings).toEqual([]);
+});
+
 test("resolves local parent ranges and reports unmatched or unsupported ones", async () => {
   const child = (name: string, range: string, version: string) =>
     pom(

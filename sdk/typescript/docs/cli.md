@@ -1572,8 +1572,9 @@ It never downloads a remote parent or an imported BOM. If a dependency's version
 comes from one, or from a version range, the CLI warns that it did not check
 that dependency. It reads each top-level build's explicit `modules` and skips
 matching POMs and main artifacts they supply. A module shared by multiple
-builds skips an artifact only when all of them supply it. Codex checks
-classified dependencies and dependencies from independent projects.
+builds skips an artifact only when all of them supply it. This assumes the
+build starts at the top-level POM. Codex still checks dependencies with a
+classifier or system path and dependencies from independent projects.
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.
 
