@@ -590,6 +590,10 @@ test("Maven's leading numbers order releases with unsupported qualifiers", () =>
   expect(affected("1190.vd43c65dec013", jenkins)).toBe(false);
   expect(affected("2.4-m-2", { fixed: "2.4.1" })).toBe(true);
   expect(affected("2.4.1", { fixed: "2.4-m-2" })).toBe(false);
+  // Maven reads 1..9 as 1.0.9. Truncating it to 1 would hide an affected release.
+  expect(affected("1.0.1", { fixed: "1..9" })).toBeUndefined();
+  expect(affected("1..9", { fixed: "1.0.1" })).toBeUndefined();
+  expect(affected("1.1", { fixed: "1.\u0663" })).toBeUndefined();
   expect(affected("1.2_3", { fixed: "2" })).toBeUndefined();
   expect(affected("${revision}", { fixed: "2" })).toBeUndefined();
   const reopened = [{ fixed: "1184.v1a" }, { introduced: "1184.v2b" }];

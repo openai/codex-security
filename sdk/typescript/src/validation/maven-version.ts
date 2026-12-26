@@ -2,7 +2,9 @@ import { comparePythonVersions } from "./python-version.js";
 
 // Dotted numeric core with at most one qualifier, such as Final, jre8 or M1.
 const release = /^\d+(?:\.\d+)*(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?$/u;
-const leadingNumbers = /^\d+(?:\.\d+)*(?![\d_]|\.\d)/u;
+// Stop only at a qualifier or the end. Empty dotted components and non-ASCII
+// digits can extend Maven's numeric core beyond what we can parse.
+const leadingNumbers = /^\d+(?:\.\d+)*(?=$|-|\.?[A-Za-z])/u;
 const qualifiers = ["alpha", "beta", "milestone", "rc", "snapshot", "", "sp"];
 const aliases = new Map([
   ["a", "alpha"],
