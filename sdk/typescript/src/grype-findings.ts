@@ -71,6 +71,12 @@ function parseSource(source: unknown) {
   const absoluteRoot = windows || root.startsWith("/");
   if (windows) root = root.replaceAll("\\", "/");
   const checkout = directory && absoluteRoot ? root.replace(/\/?$/u, "/") : "";
+  const fileTarget =
+    type === "file" && absoluteRoot ? rootKey(root, windows) : "";
+  function relativeFileAlias(path: string) {
+    const suffix = relative(path);
+    return suffix && fileTarget.endsWith("/" + suffix) ? suffix : null;
+  }
   const id = type === "image" && asRecord(target)?.["imageID"];
   const imageID =
     typeof id === "string" && id.length <= "sha256:".length + 64 ? id : null;
@@ -119,6 +125,21 @@ function parseSource(source: unknown) {
     const rows = values
       .map((value) => location(value, java, windowsVirtual))
       .filter((v) => v !== undefined);
+    if (fileTarget) {
+      // An exact access path binds the same relative spelling across
+      // duplicate locations. Conflicting access paths cannot prove an alias.
+      const aliases = new Map<string, boolean>();
+      for (const { raw, file } of rows) {
+        const suffix = relativeFileAlias(raw);
+        if (!suffix || !file || relative(file) === suffix) continue;
+        const exact = rootKey(file, windows) === fileTarget;
+        if (!exact || !aliases.has(suffix)) aliases.set(suffix, exact);
+      }
+      for (const row of rows) {
+        const suffix = relative(row.raw);
+        if (suffix && aliases.get(suffix)) row.outer = fileTarget;
+      }
+    }
     if (!virtual) return rows;
     const windowsNames = rows.some((row) => row.windowsNames);
     function name(s: string) {
@@ -148,7 +169,22 @@ function parseSource(source: unknown) {
     }
     // With no checkout prefix, match a complete relative outer path before
     // the first member. An absolute file target must also match exactly.
-    const absolute = windowsPath.test(virtual) || virtual.startsWith("/");
+    const absolute =
+      windowsPath.test(virtual) ||
+      virtual.startsWith("/") ||
+      (windows && virtual.startsWith("\\"));
+    if (!boundary && !absolute && fileTarget && unique.size === 1) {
+      // Match the declared file, even if a directory literally ends in "!".
+      const [key, row] = unique.entries().next().value!;
+      if (row.outer === fileTarget) {
+        for (const { index } of path.matchAll(/!\/|:(?!\/)/gu)) {
+          if (index >= fileTarget.length) break;
+          if (!relativeFileAlias(path.slice(0, index))) continue;
+          owner = key;
+          boundary = index;
+        }
+      }
+    }
     if (!boundary && local && !checkout && absolute) {
       const first = path.search(/!\/|:(?!\/)/u);
       if (first < 0) return unique.values();

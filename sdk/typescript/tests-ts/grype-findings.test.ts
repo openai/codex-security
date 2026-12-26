@@ -313,6 +313,82 @@ test("absolute Java metadata identifies the complete relative file without inven
   expect(ids("//other/share/", [path], "//host/share/" + path)).toHaveLength(1);
 });
 
+test.each([
+  ["/checkout/", "dist/app.war"],
+  ["c:/checkout/", "dist/app.war"],
+  ["//host/share/checkout/", "dist/app.war"],
+  ["/checkout/", "dist!/app.war"],
+] as const)(
+  "file aliases for %s%s preserve each archive member on save and reordered replay",
+  async (root, path) => {
+    await using fixture = await local();
+    const target = root + path;
+    const scan = (locations: object[], outer = target) => ({
+      source: { type: "file", target },
+      matches: ["A.jar", "a.jar"].map((member) =>
+        match({
+          type: "java-archive",
+          name: "parser",
+          locations,
+          metadata: { virtualPath: outer + "!/lib/" + member },
+        }),
+      ),
+    });
+    const absolute = [{ path: target }];
+    const original = scan(absolute);
+    const ids = (r: ReturnType<typeof scan>) =>
+      normalizeGrypeFindings(r).findings.map((row) => row.source_finding_id);
+    const expected = ids(original);
+    expect(expected).toHaveLength(2);
+    await fixture.writeJson(original);
+    expect((await (await fixture.prepare()).import()).counts.created).toBe(2);
+    for (const report of [
+      scan([{ path, accessPath: target }]),
+      scan([{ path: "./" + path, accessPath: target }]),
+      scan([{ path }, { path, accessPath: target }], path),
+      scan(
+        [
+          { path, accessPath: target },
+          { path, accessPath: path },
+        ],
+        path,
+      ),
+      scan(absolute, path),
+    ]) {
+      expect(ids(report)).toEqual(expected);
+      report.matches.reverse();
+      await fixture.writeJson(report);
+      const next = await fixture.prepare();
+      expect((await next.import()).counts.updated).toBe(2);
+      const stored = await fixture.read();
+      expect(stored).toHaveLength(2);
+      for (const [i, record] of report.matches.entries()) {
+        const row = stored.find((r) => r.sourceFindingId === expected[1 - i])!;
+        expect(row.evidence.locations).toEqual([]);
+        expect(row.evidence.source_data?.["match"]).toEqual(record);
+      }
+    }
+    const replay = await fixture.prepareNormalized(
+      (await fixture.prepare()).preview,
+    );
+    expect((await replay.import()).counts.unchanged).toBe(2);
+
+    expect(ids(scan([{ path, accessPath: "/other/" + path }]))).not.toEqual(
+      expected,
+    );
+    for (const outer of [
+      "other/" + path,
+      "dist/App.war",
+      "other.war!/" + path,
+      "\\dist\\app.war",
+    ])
+      expect(ids(scan(absolute, outer))).toHaveLength(1);
+    expect(
+      ids(scan([...absolute, { path: "/other/" + path }], path)),
+    ).toHaveLength(1);
+  },
+);
+
 const windowsArchives = [
   [
     "c:\\checkout\\app.war",
