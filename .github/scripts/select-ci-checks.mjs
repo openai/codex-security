@@ -51,7 +51,8 @@ export function selectLockfileAudits(paths, { event, baseChanged }) {
   const all =
     event !== "pull_request" ||
     baseChanged ||
-    paths.includes(".github/actions/audit-pnpm-lockfiles/action.yml");
+    paths.includes(".github/actions/audit-pnpm-lockfiles/action.yml") ||
+    paths.includes(".github/scripts/install-ci-tool.sh");
   return [
     ["mcp", "plugins/codex-security/mcp-app/pnpm-lock.yaml"],
     ["evals", "evals/triage-finding/pnpm-lock.yaml"],
