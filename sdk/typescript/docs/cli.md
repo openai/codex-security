@@ -4385,6 +4385,17 @@ Both providers return `pullRequest: { branch, url }` and reuse existing
 reviews only for the same project and commit. Supplied issues, including
 Linear imports, require a clean working tree and index.
 
+Standard mode honors Git commit signing settings. During patch publication,
+local Git commands omit named credential environment variables, including
+`GOOGLE_APPLICATION_CREDENTIALS` and AWS session credentials. If your signer
+needs them, `--create-pr` can stop on the patch branch with the edits available.
+Review the working tree, staging, Git configuration, hooks, and filters before
+using a trusted environment with signing credentials. Stage any new patch
+files, then run
+`git commit --only -S -- PATH...` with the reviewed paths. Push the signed commit
+and open the draft manually. A failed signing attempt leaves no `--resume-pr`
+receipt.
+
 Standard mode publishes only changes verified in the same turn as the saved
 finding. If the tree to publish differs from a finding's reviewed tree, the
 CLI checks that finding again in an isolated checkout. It rechecks every

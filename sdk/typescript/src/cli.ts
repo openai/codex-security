@@ -11972,7 +11972,21 @@ async function prepareSavedPatchPublication(
         await withPatchIndex(repository, dependencies, async (run) => {
           await run(["read-tree", tree]);
           signal?.throwIfAborted();
-          await run(["commit", "-m", PATCH_PUBLICATION[status].title]);
+          try {
+            await run(["commit", "-m", PATCH_PUBLICATION[status].title]);
+          } catch (error) {
+            const signing = await run([
+              "config",
+              "--type=bool",
+              "--default=false",
+              "commit.gpgsign",
+            ]).catch(() => "false");
+            if (signing !== "true") throw error;
+            throw new CodexSecurityError(
+              `${errorMessage(error)}\nGit commit signing is enabled. Local Git omits named credential environment variables. If your signer needs them, review the changes and Git configuration on ${branch}. From a trusted environment, stage any new patch files, run "git commit --only -S -- PATH..." with the reviewed paths, and publish manually.`,
+              { cause: error },
+            );
+          }
         });
       }
       // Once Git commits, finish local recovery even if the user cancels.
