@@ -38,7 +38,11 @@ import Papa from "papaparse";
 import { z } from "zod";
 import type { CodexSecurity, ScanOptions } from "./api.js";
 import type { CodexSecurityConfig, JsonObject } from "./config.js";
-import { localToolEnvironment } from "./codex-sdk-environment.js";
+import {
+  awsCredentialKeys,
+  githubTokenKeys,
+  localToolEnvironment,
+} from "./multi-pass/environment.js";
 import {
   ContractSchemaError,
   expectedCoverageMode,
@@ -2171,18 +2175,6 @@ function normalizeRepository(repository: string, directory: string): string {
 // Match regional endpoints, including FIPS and interface VPC endpoints.
 const codeCommitHost =
   /^(?:vpce-[a-z0-9-]+\.)?git-codecommit(?:-fips)?\.[a-z]+(?:-[a-z]+)+-\d+\.(?:vpce\.)?amazonaws\.(?:com(?:\.cn)?|eu)$/u;
-const awsCredentialKeys = new Set([
-  "AWS_ACCESS_KEY_ID",
-  "AWS_SECRET_ACCESS_KEY",
-  "AWS_SESSION_TOKEN",
-  "AWS_SECURITY_TOKEN",
-  "AWS_SHARED_CREDENTIALS_FILE",
-  "AWS_WEB_IDENTITY_TOKEN_FILE",
-  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-  "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-]);
 
 async function checkoutRevision(
   task: MultiscanTask,
@@ -2195,8 +2187,7 @@ async function checkoutRevision(
   const awsCredentials: NodeJS.ProcessEnv = {};
   for (const name of Object.keys(process.env)) {
     const key = name.toUpperCase();
-    if (/^(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN$/u.test(key))
-      githubTokens[name] = process.env[name];
+    if (githubTokenKeys.has(key)) githubTokens[name] = process.env[name];
     else if (awsCredentialKeys.has(key))
       awsCredentials[name] = process.env[name];
     else if (!UNSUPPORTED_GIT_ENVIRONMENT.has(key)) continue;

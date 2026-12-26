@@ -1076,10 +1076,12 @@ describe("multiscan", () => {
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
         "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
       ];
+      const github = ["GH_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
       const keys = [
         ...aws,
-        "GH_TOKEN",
+        ...github,
         "CODEX_API_KEY",
         "AWS_BEARER_TOKEN_BEDROCK",
       ];
@@ -1097,7 +1099,7 @@ describe("multiscan", () => {
           "vpce-example.git-codecommit-fips.us-east-1.vpce.amazonaws.com:443",
           aws,
         ],
-        [host, ["GH_TOKEN"]],
+        [host, github],
         [`${codeCommit}.example.test`, []],
         [`${codeCommit}:8443`, []],
       ] as const) {
