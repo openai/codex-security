@@ -1844,18 +1844,12 @@ describe("skill authentication", () => {
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.launch.environment).toEqual({});
-      if (source === "override") {
-        const override = result.launch.args.findLast((arg: string) =>
-          arg.startsWith("model_providers="),
-        );
-        expect(parseToml(override)["model_providers"]).toEqual({
-          gateway: providerConfig,
-        });
-      } else {
-        expect(parseToml(result.launch.config)["model_providers"]).toEqual({
-          gateway: providerConfig,
-        });
-      }
+      expect(result.launch.args.join(" ")).not.toContain(
+        "SYNTHETIC_BEARER_TOKEN",
+      );
+      expect(parseToml(result.launch.config)["model_providers"]).toEqual({
+        gateway: providerConfig,
+      });
       expect(result.requests.map((request) => request.method)).not.toContain(
         "account/login/start",
       );
@@ -2149,6 +2143,8 @@ describe("skill authentication", () => {
         expect.stringMatching(
           /^responses_api_metadata\.codex_security_attempt_id="[^"]+"$/u,
         ),
+        "--config",
+        expect.stringMatching(/^permissions\.dependency_investigation=/u),
       ]);
       expect(
         parseToml(await readFile(join(runtimeHome, "config.toml"), "utf8")),

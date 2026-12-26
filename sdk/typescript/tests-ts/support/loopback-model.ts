@@ -51,7 +51,10 @@ export interface ModelRequest {
 }
 
 export function loopbackModel(
-  reply: (request: ModelRequest) => Response | Promise<Response>,
+  reply: (
+    request: ModelRequest,
+    headers: Headers,
+  ) => Response | Promise<Response>,
   routes: Record<string, (request: Request) => Promise<Response>> = {},
 ) {
   return Bun.serve({
@@ -73,7 +76,7 @@ export function loopbackModel(
         request.headers.get("content-encoding") === "zstd"
           ? (await Bun.zstdDecompress(await request.arrayBuffer())).toString()
           : await request.text();
-      return reply({ metadata, body });
+      return reply({ metadata, body }, request.headers);
     },
   });
 }

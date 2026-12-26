@@ -146,7 +146,8 @@ describe("CLI skill commands", () => {
         providerFamily: "openai",
       });
       expect(args[args.indexOf("--output-schema") + 1]).toBe(schemaPath);
-      expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
+      expect(args).toContain('default_permissions="dependency_investigation"');
+      expect(args).not.toContain("--sandbox");
       expect(input).toMatch(/return only JSON/i);
       expect(input).not.toMatch(/assessment in prose/i);
       expect(input!.split("\n")).toContain(JSON.stringify(context));
@@ -328,6 +329,7 @@ describe("CLI skill commands", () => {
         for (const flag of [
           "--ignore-user-config",
           "--ephemeral",
+          'default_permissions="dependency_investigation"',
           "--json",
           'web_search="disabled"',
           "--skip-git-repo-check",
@@ -336,7 +338,6 @@ describe("CLI skill commands", () => {
         for (const [flag, value] of [
           ["--cd", directory],
           ["--thread-source", "security_validation"],
-          ["--sandbox", "read-only"],
         ] as const)
           expect(invocation[invocation.indexOf(flag) + 1]).toBe(value);
         expect(invocation.at(-1)).toBe("-");
@@ -1027,7 +1028,7 @@ describe("CLI skill commands", () => {
         model,
         model_reasoning_effort: effort,
         model_provider: "gateway",
-        model_providers: { gateway },
+        ...(command !== "validate" && { model_providers: { gateway } }),
         analytics: { enabled: analytics },
         daybreak,
         approval_policy: command === "verify-fix" ? "on-request" : "never",
