@@ -6,7 +6,7 @@ import { prepareDeepDeadline } from "./deep-deadline";
 import type { finishDeepScan } from "./deep-finish";
 import { scanOwner } from "./scan-owner";
 import { prepareRetention, publishAfterStop } from "./scan-retention";
-import { transaction } from "./transaction";
+import { transaction, type SyncValue } from "./transaction";
 
 export type DeepPublication = NonNullable<
   ReturnType<typeof finishDeepScan> | ReturnType<typeof failDeepScan>
@@ -14,7 +14,7 @@ export type DeepPublication = NonNullable<
 
 // Keep the completion lock across preparation, but release SQLite while
 // reading potentially large worker drafts. Recheck the snapshot before writes.
-export function deferPublication<T>(
+export function deferPublication<T extends SyncValue>(
   db: DatabaseSync,
   scanId: string,
   plan: DeepPublication,

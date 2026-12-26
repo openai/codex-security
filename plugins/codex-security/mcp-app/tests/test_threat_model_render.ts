@@ -1,15 +1,12 @@
 import scanMarkdown from "./fixtures/expected/threat-model-scan.json" with { type: "json" };
 import rendered from "./fixtures/expected/threat-model.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import type { ThreatModelRenderInput as Input } from "../src/threat-model-render.js";
 
-const pluginRoot = join(import.meta.dirname, "../..");
-const { renderThreatModel } = await importSource(
-  join(pluginRoot, "mcp-app/src/threat-model-render.ts"),
-);
+const { renderThreatModel } = await importSource("src/threat-model-render.ts");
+const { scanProvenance } = await importSource("src/sealed-contract.ts");
 const examples: { name: string; input: Input }[] = [];
 function equivalent(
   name: string,
@@ -283,15 +280,7 @@ test("provisional model Markdown matches the accepted scan projection", () => {
   };
   const markdown = renderThreatModel({
     threatModel,
-    provenance: {
-      source: "scan",
-      scanId: scan.id,
-      target: scan.target.displayName,
-      revision: scan.target.revision,
-      status: scan.status,
-      provisional: true,
-      scanScope: scan.scope,
-    },
+    provenance: scanProvenance(scan, false),
   });
   assert.equal(markdown, scanMarkdown);
 });

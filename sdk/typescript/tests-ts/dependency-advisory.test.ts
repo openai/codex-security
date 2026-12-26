@@ -417,6 +417,22 @@ function ecosystemRange<T>(events: T[]) {
   return { ranges: [{ type: "ECOSYSTEM", events }] };
 }
 
+test("Hex and Swift ranges follow SemVer order", () => {
+  const hex = ecosystemRange([{ introduced: "1.0.14" }, { fixed: "1.0.34" }]);
+  for (const version of ["1.0.14", "1.0.33", "1.0.34-rc.1"])
+    expect(affectedByOsvEntry("Hex", version, hex)).toBe(true);
+  for (const version of ["1.0.9", "1.0.34", "1.1.0"])
+    expect(affectedByOsvEntry("Hex", version, hex)).toBe(false);
+  const swift = ecosystemRange([{ introduced: "1.0.0" }, { fixed: "1.1.1" }]);
+  for (const tag of ["1.1.0", "v1.1.0"])
+    expect(affectedByOsvEntry("SwiftURL", tag, swift)).toBe(true);
+  expect(affectedByOsvEntry("SwiftURL", "1.1.1", swift)).toBe(false);
+  expect(affectedByOsvEntry("SwiftURL", "main", swift)).toBeUndefined();
+  // Pub orders build suffixes, which SemVer ignores.
+  const pub = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);
+  expect(affectedByOsvEntry("Pub", "0.3.5", pub)).toBeUndefined();
+});
+
 test("evaluates disjoint OSV intervals in release order", () => {
   const entry = ecosystemRange([
     { fixed: "4.10" },
@@ -480,6 +496,15 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.2.vendor", "1.2")).toBe(false);
   expect(affected("1.2-a", "1.2-beta")).toBe(false);
   expect(affected("1.0000000000.1", "1.1.1")).toBeUndefined();
+  expect(affected("14.10.20", "15.0-rc-1")).toBe(true);
+  expect(affected("15.0", "15.0-rc-1")).toBe(false);
+  expect(affected("15.0-rc1", "15.0-RC-1")).toBe(false);
+  expect(affected("15.0-rc-2", "15.0-rc-10")).toBe(true);
+  expect(affected("1.0-alpha-3", "1.1")).toBe(false);
+  expect(affected("1.0-beta-2", "1.1")).toBe(true);
+  expect(affected("1.0-milestone-2", "1.0-M10")).toBe(true);
+  expect(affected("1.2-CR-1", "1.2-rc1")).toBe(false);
+  expect(affected("1.2", "1.2-sp-1")).toBe(true);
   expect(affected("1.0.1-vendor-2", "1.2")).toBeUndefined();
 });
 

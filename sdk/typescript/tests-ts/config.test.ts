@@ -1,6 +1,5 @@
 import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
-import { InternalSecurity } from "./support/internal-security.js";
 import { policyGit, policyPlugin } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
@@ -23,6 +22,7 @@ import {
   scanModelProvider,
 } from "../src/config.js";
 import {
+  CodexSecurity,
   ConfigurationError,
   DEFAULT_CODEX_CONFIG,
   mergedCodexConfig,
@@ -1012,7 +1012,7 @@ ca-certificate = "~/certificates/ca.pem"
       let overrides: string[] = [];
       let roots: string[] = [];
       let policy = "";
-      await using client = new InternalSecurity(
+      await using client = new CodexSecurity(
         {},
         {
           environment: {

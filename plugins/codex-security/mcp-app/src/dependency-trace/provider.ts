@@ -1,3 +1,4 @@
+import * as z from "zod/v4";
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
@@ -90,6 +91,30 @@ function complete(evidence: TraceEvidence[]): ScopeResult {
 function empty(reason: string): ScopeResult {
   return { evidence: [], next: [], complete: false, reason };
 }
+
+const position = z.object({
+  line: z.int().positive(),
+  col: z.int().positive(),
+  offset: z.int().nonnegative(),
+});
+const nativeOutput = z.object({
+  results: z.array(
+    z.object({
+      path: z.string(),
+      check_id: z.string(),
+      start: position,
+      end: position,
+      extra: z.object({
+        metadata: z.record(z.string(), z.unknown()).optional(),
+        metavars: z
+          .record(z.string(), z.object({ abstract_content: z.string() }))
+          .optional(),
+      }),
+    }),
+  ),
+  errors: z.array(z.unknown()),
+  paths: z.object({ scanned: z.array(z.string()).optional() }).optional(),
+});
 
 function nativeDiagnostics(stdout: string): string {
   try {
@@ -882,20 +907,9 @@ export function localProvider(
         directory,
         signal,
       );
-      const output = JSON.parse(stdout.toString()) as {
-        results: {
-          path: string;
-          check_id: string;
-          start: { line: number; col: number; offset: number };
-          end: { line: number; col: number; offset: number };
-          extra: {
-            metadata?: Record<string, unknown>;
-            metavars?: Record<string, { abstract_content: string }>;
-          };
-        }[];
-        errors: unknown[];
-        paths?: { scanned?: string[] };
-      };
+      const output: unknown = JSON.parse(stdout.toString());
+      if (!nativeOutput.validate(output))
+        throw new Error("Invalid OpenGrep result.");
       const byFile = new Map<string, typeof output.results>();
       for (const finding of output.results) {
         const path = resolve(directory, finding.path);
@@ -917,6 +931,11 @@ export function localProvider(
         const fileEntity = { kind: "file", name: file };
         const callers = new Map<number, string>();
         for (const finding of findings) {
+          if (
+            finding.start.offset > finding.end.offset ||
+            finding.end.offset > contents.length
+          )
+            throw new Error("Invalid OpenGrep result range.");
           const name = finding.extra.metavars?.["$CALLER"]?.abstract_content;
           if (name && identifier.test(name))
             callers.set(finding.start.offset, name);
