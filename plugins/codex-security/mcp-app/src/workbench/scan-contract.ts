@@ -38,7 +38,7 @@ export function isPathList(value: unknown): value is string[] {
 }
 
 // Registration treats empty segments and "." as aliases, but preserves "..".
-export function registeredPathParts(path: string) {
+function registeredPathParts(path: string) {
   return path.split("/").filter((part) => part && part !== ".");
 }
 

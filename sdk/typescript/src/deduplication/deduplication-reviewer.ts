@@ -62,7 +62,7 @@ export function screeningPairSlot(index: number): string {
   return `pair-${index + 1}`;
 }
 
-export function validateReview(
+function validateReview(
   value: unknown,
   findings: readonly (Finding | ImportedFinding)[],
   importedIds?: ReadonlySet<string>,

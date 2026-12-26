@@ -292,7 +292,7 @@ export function validateExternalReport(
   serializeImportJson(report, checkReportNumber);
 }
 
-export function validateCodeLineRange(
+function validateCodeLineRange(
   firstLine: number | null | undefined,
   endLine: number | null | undefined,
 ) {
@@ -448,7 +448,7 @@ export function checkReportNumber(value: unknown): void {
   checkEmittedJsonNumber(value, reportNumber);
 }
 
-export class CloudEvidenceDepthError extends Error {
+class CloudEvidenceDepthError extends Error {
   constructor() {
     super("Evidence exceeds the Cloud JSON depth limit of 20.");
   }

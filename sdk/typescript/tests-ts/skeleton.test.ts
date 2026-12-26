@@ -283,6 +283,7 @@ describe("TypeScript package skeleton", () => {
     for (const [name, job] of [
       ["Check plugin source boundary", "package"],
       ["Typecheck", "static-checks"],
+      ["Check unused files and exports with Knip", "static-checks"],
       ["Check formatting", "static-checks"],
       ["Check MCP formatting", "static-checks"],
       ["Audit production dependencies", "static-checks"],

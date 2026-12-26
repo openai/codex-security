@@ -106,6 +106,8 @@ jobs:
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run lint
+      - name: Check unused files and exports with Knip
+        run: pnpm run knip
       - name: Check formatting
         run: pnpm --dir sdk/typescript run format
       - name: Check MCP formatting

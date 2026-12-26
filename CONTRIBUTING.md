@@ -182,6 +182,13 @@ Install the pinned tools from the repository root with
 return to the repository root and run `pnpm run lint`. For the GitHub Action, use Node 24, run
 `npm ci --prefix github-action --ignore-scripts`, then run `pnpm run lint:action`.
 
+Run `pnpm run knip` from the repository root. Unused production files and
+value exports in the SDK, MCP app, or GitHub Action fail CI. The
+[configuration](knip.ts) counts tests and build scripts as callers and
+lists public and dynamically loaded entry points. Check for indirect callers
+before removing an export. Keep declarations used within their own module
+and remove only the `export` keyword.
+
 Changes to workflows, composite actions, and operational shell scripts run
 `workflow-quality` through `node-ci`. actionlint validates workflow syntax.
 ShellCheck flags warnings and errors in workflow `run` steps. For tracked
