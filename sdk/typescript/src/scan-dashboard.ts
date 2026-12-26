@@ -9,7 +9,7 @@ import {
   type TerminalStream,
 } from "./terminal-stream.js";
 import { fitCell, fitLine, graphemes } from "./terminal-columns.js";
-import { submillisecondDigits } from "./timestamps.js";
+import { timestampParts } from "./timestamps.js";
 import { isRecord } from "./record.js";
 import type { ScanAuthMode, ScanBudget } from "./api.js";
 import type { ScanModelConfiguration } from "./config.js";
@@ -711,18 +711,14 @@ export class ScanDashboard {
 
   public recordDetails(session: ScanSessionEvent): void {
     const timestamp = session.event["timestamp"];
-    const recordedAt =
-      typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+    const time =
+      typeof timestamp === "string" ? timestampParts(timestamp) : null;
+    const recorded = time && Number.isFinite(time.milliseconds) ? time : null;
     const entry = {
       ...session,
       row: 0,
-      recordedAt: Number.isNaN(recordedAt)
-        ? this.#options.clock.now()
-        : recordedAt,
-      fraction:
-        typeof timestamp === "string" && Number.isFinite(recordedAt)
-          ? submillisecondDigits(timestamp)
-          : "",
+      recordedAt: recorded?.milliseconds ?? this.#options.clock.now(),
+      fraction: recorded?.fraction ?? "",
     };
     const detailRows = () => this.#activityLines(this.#width()).length;
     const offset = this.#scrollOffset;

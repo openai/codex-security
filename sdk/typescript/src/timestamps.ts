@@ -1,17 +1,22 @@
-/** Fractional digits beyond Date's precision, normalized for lexical comparison. */
-export function submillisecondDigits(timestamp: string): string {
-  return timestamp.match(/\.\d{3}(\d*[1-9])/u)?.[1] ?? "";
+export function timestampParts(timestamp: string) {
+  // Date.parse can misread long fractions with leading zeros. Give it only
+  // the milliseconds and keep the rest for ordering equivalent clock ticks.
+  let fraction = "";
+  const normalized = timestamp.replace(
+    /(:\d{2}\.\d{3})(\d+)/u,
+    (_, seconds: string, extra: string) => {
+      fraction = extra.replace(/(?<!0)0+$/u, "");
+      return seconds;
+    },
+  );
+  return { milliseconds: Date.parse(normalized), fraction };
 }
 
 /** Compare timestamps without dropping their sub-millisecond digits. */
 export function compareTimestamps(left: string, right: string): number {
-  const timestamp = Date.parse(left) - Date.parse(right);
+  const a = timestampParts(left);
+  const b = timestampParts(right);
+  const timestamp = a.milliseconds - b.milliseconds;
   if (timestamp !== 0) return timestamp;
-  const leftFraction = submillisecondDigits(left);
-  const rightFraction = submillisecondDigits(right);
-  return leftFraction < rightFraction
-    ? -1
-    : leftFraction > rightFraction
-      ? 1
-      : 0;
+  return a.fraction < b.fraction ? -1 : a.fraction > b.fraction ? 1 : 0;
 }

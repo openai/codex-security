@@ -1464,15 +1464,15 @@ test("session details merge duplicate descriptions in timestamp order and keep o
 test("session details order late worker replies within a millisecond and keep ties stable", () => {
   using t = terminal({}, 120, 18);
   t.send("d");
-  toolOutput(t.dashboard, "later reply", 1, "2026-01-01T00:00:00.1234568Z");
+  toolOutput(t.dashboard, "later reply", 1, "2026-01-01T00:00:00.0000101Z");
   expect(t.frame()).toContain("later reply");
   toolOutput(
     t.dashboard,
     "earlier reply",
     2,
-    "2026-01-01T01:00:00.1234567+01:00",
+    "2026-01-01T01:00:00.000010+01:00",
   );
-  toolOutput(t.dashboard, "tied reply", 1, "2026-01-01T00:00:00.123456700Z");
+  toolOutput(t.dashboard, "tied reply", 1, "2026-01-01T00:00:00.000010000000Z");
   expect(t.frame().match(/(?:earlier|tied|later) reply/gu)).toEqual([
     "earlier reply",
     "tied reply",
