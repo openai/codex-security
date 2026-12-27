@@ -1,11 +1,12 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import {
   cp,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -121,6 +122,44 @@ export function localGit(
 
 type Git = ReturnType<typeof localGit>;
 
+async function readShallowFile(path: string) {
+  const entry = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+  if (!entry) return null;
+  if (!entry.isFile() || entry.nlink !== 1n)
+    throw new CodexSecurityError(
+      "Expected a regular, unlinked Git shallow file.",
+    );
+
+  const file = await open(
+    path,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = await file.stat({ bigint: true });
+    const named = await lstat(path, { bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      opened.ino === 0n ||
+      opened.ino !== entry.ino ||
+      // Windows can report different device IDs for paths and handles.
+      (process.platform !== "win32" && opened.dev !== entry.dev) ||
+      !named.isFile() ||
+      named.nlink !== 1n ||
+      named.dev !== entry.dev ||
+      named.ino !== entry.ino
+    )
+      throw new CodexSecurityError(
+        "Git shallow file changed while opening it.",
+      );
+    return await file.readFile();
+  } finally {
+    await file.close();
+  }
+}
+
 async function gitHistory(source: WorkspaceSource) {
   const origin = localGit(source, source.repository);
   // Linked worktrees share both the object store and the shallow boundary.
@@ -137,7 +176,7 @@ async function gitHistory(source: WorkspaceSource) {
     );
   return {
     alternates: alternates.join("\n") + "\n",
-    shallow: await readFile(join(common, "shallow")).catch(nullIfMissingFile),
+    shallow: await readShallowFile(join(common, "shallow")),
   };
 }
 

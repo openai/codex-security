@@ -125,6 +125,28 @@ test("solvers and judges can read the history of a shallow clone", async () => {
   });
 });
 
+test.each(["symbolic", "dangling", "hard"])(
+  "rejects a %s link as the shallow file before running a worker",
+  async (kind) => {
+    const source = await fixture();
+    const outside = join(await temporaryDirectory(), "outside");
+    const shallow = join(source.repository, ".git", "shallow");
+    if (kind !== "dangling") await writeFile(outside, "a".repeat(40) + "\n");
+    if (kind === "hard") await filesystem.link(outside, shallow);
+    else await symlink(outside, shallow, "file");
+
+    let started = false;
+    await expect(
+      withCheckout(source, undefined, async (repo) => {
+        started = true;
+        if (kind !== "dangling")
+          return readFile(join(repo, ".git", "shallow"), "utf8");
+      }),
+    ).rejects.toThrow(/shallow file/i);
+    expect(started).toBe(false);
+  },
+);
+
 test("LF and CRLF edits give cached and fresh reviewers the configured CRLF files", async () => {
   const source = await fixture();
   const { repository } = source;
