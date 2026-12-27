@@ -857,6 +857,7 @@ describe("publish scan", () => {
               scanId: firstId,
               scanDir: first,
               targetPath: join(root, "project"),
+              targetSummary: "Uncommitted changes",
               findingCount: 1,
               completedAt: "20260815T030500+0200",
               progress: complete,

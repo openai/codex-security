@@ -5186,11 +5186,12 @@ export async function main(
               }
               const targetSummary = scan["targetSummary"];
               const targetPath = scan["targetPath"];
+              // The summary can describe the selected changes instead.
               const repository = stripVTControlCharacters(
-                typeof targetSummary === "string" && targetSummary.trim()
-                  ? targetSummary.trim()
-                  : typeof targetPath === "string" && targetPath.trim()
-                    ? basename(targetPath)
+                typeof targetPath === "string" && targetPath.trim()
+                  ? basename(targetPath)
+                  : typeof targetSummary === "string" && targetSummary.trim()
+                    ? targetSummary.trim()
                     : "unknown repository",
               )
                 .replaceAll(/[\u0000-\u001F\u007F-\u009F]/gu, " ")
