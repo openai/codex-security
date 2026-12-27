@@ -2969,31 +2969,6 @@ async function runCodexSkillProcess(
         checkPatchAccount =
           output.appServer?.threadSource ===
           CODEX_SECURITY_THREAD_SOURCES.remediation;
-        if (output.appServer !== undefined) {
-          const { signal, removeSignals } = output.signal
-            ? { signal: output.signal, removeSignals: undefined }
-            : commandSignal(DEFAULT_DEPENDENCIES);
-          try {
-            args = [
-              ...args,
-              ...(await skillStartupConfigOverrides(
-                args,
-                command,
-                selected,
-                directory,
-                ambientConfig,
-                signal,
-                patchDirectory !== undefined &&
-                  !output.appServer.externalSandbox,
-              )),
-            ];
-          } catch (error) {
-            if (signal.aborted) return signal.reason === "SIGINT" ? 130 : 143;
-            throw error;
-          } finally {
-            removeSignals?.();
-          }
-        }
       } else if (authentication.method === "api_key" && requiresOpenAiAuth) {
         apiKey = environmentValue(selected, authentication.source)?.trim();
         // Match the SDK's key selection for native and nested plugin workers.
@@ -3037,6 +3012,31 @@ async function runCodexSkillProcess(
         ];
         if (isolated)
           isolatedHome = await createIsolatedHome(launchRoot, checkHome);
+      }
+      // Native startup validates default_permissions, so supply the profile first.
+      if (stored && output.appServer !== undefined) {
+        const { signal, removeSignals } = output.signal
+          ? { signal: output.signal, removeSignals: undefined }
+          : commandSignal(DEFAULT_DEPENDENCIES);
+        try {
+          args = [
+            ...args,
+            ...(await skillStartupConfigOverrides(
+              args,
+              command,
+              selected,
+              directory,
+              ambientConfig,
+              signal,
+              patchDirectory !== undefined && !output.appServer.externalSandbox,
+            )),
+          ];
+        } catch (error) {
+          if (signal.aborted) return signal.reason === "SIGINT" ? 130 : 143;
+          throw error;
+        } finally {
+          removeSignals?.();
+        }
       }
       if (isolatedHome) {
         if (validationProvider) {

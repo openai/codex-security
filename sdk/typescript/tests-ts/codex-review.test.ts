@@ -2,7 +2,7 @@ import { expect, mock, test, afterEach } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { fileURLToPath } from "node:url";
@@ -19,7 +19,7 @@ import type {
 import { isReviewRefusal } from "../src/deduplication/refusal.js";
 import { waitForRetry } from "../src/deduplication/retry.js";
 import { FindingWorkflow } from "../src/finding-workflow.js";
-import { resolveCodexCommand } from "../src/runtime.js";
+import { canonicalConfigPath, resolveCodexCommand } from "../src/runtime.js";
 import { environmentEntry } from "../src/scan-comparison.js";
 import { VERSION } from "../src/version.js";
 import { parseJsonLines } from "./support/json.js";
@@ -696,6 +696,9 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
       [join(server.root, "state", "workbench.sqlite3")]: literalDeny,
       [join(server.root, "state", "workbench.sqlite3-wal")]: literalDeny,
       [join(server.root, "state", "workbench.sqlite3-shm")]: literalDeny,
+      [await canonicalConfigPath(
+        join(userInfo().homedir, ".codex-security-launches"),
+      )]: literalDeny,
     },
   });
   const messages = session.messages();

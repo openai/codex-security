@@ -14,11 +14,13 @@ import {
 } from "../scan-comparison.js";
 import {
   appServerTurnId,
+  canonicalConfigPath,
   codexSecurityCredentialHome,
   codexSecurityStateDirectory,
   executablePathForSpawn,
   expandHome,
   openCodexStdio,
+  privateLaunchRoot,
   resolveCodexCommand,
   type StartCodex,
 } from "../runtime.js";
@@ -278,6 +280,7 @@ export class CodexReviewRunner {
         stateDatabase,
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
+        await canonicalConfigPath(privateLaunchRoot()),
         directory,
       ]) {
         // A scoped "." keeps paths literal even when they contain glob syntax.

@@ -1925,11 +1925,15 @@ export async function credentialHomePaths(home: string, profile?: unknown) {
   ];
 }
 
-/** Every local model shell masks the same parent, even across different homes and TMPDIRs. */
+/** Shared across Codex homes and temporary directories. */
+export function privateLaunchRoot(): string {
+  return join(userInfo().homedir, ".codex-security-launches");
+}
+
 export async function preparePrivateLaunchRoot(
   protectedRoots: readonly string[],
 ): Promise<string> {
-  const path = join(userInfo().homedir, ".codex-security-launches");
+  const path = privateLaunchRoot();
   requireOutputOutsideRepositories(protectedRoots, path, "runtime");
   const created = await mkdir(path, { recursive: true, mode: 0o700 });
   if (created && (process.umask() & 0o700) !== 0) await chmod(path, 0o700);

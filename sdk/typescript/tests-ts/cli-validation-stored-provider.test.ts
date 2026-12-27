@@ -32,6 +32,10 @@ test(
     const token = "synthetic-private-gateway";
     const managed = join(state, "codex-home");
     await Bun.write(
+      join(home.path, "config.toml"),
+      "[analytics]\nenabled=false\n",
+    );
+    await Bun.write(
       join(home.path, "auth.json"),
       JSON.stringify({
         auth_mode: "chatgpt",

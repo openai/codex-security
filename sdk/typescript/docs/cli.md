@@ -209,7 +209,7 @@ per-launch variable names and clears them in tool shells. The provider
 profile and saved recipe contain variable names. Set the original variables
 again to use their current values when resuming.
 
-Local scans and validation block shell access to
+Local scans, validation and deduplication reviews block shell access to
 `.codex-security-launches` in the OS account's home directory. The directory
 must be writable and private. It holds Deep worker snapshots, validation
 homes, and the contents of profiles with literal credentials or other private
