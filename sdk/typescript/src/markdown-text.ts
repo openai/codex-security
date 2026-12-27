@@ -4,10 +4,12 @@ const prefix = /(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*/u.source;
 const code =
   /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`))*\k<ticks>(?!`)/u
     .source;
-const text = /\\[^\n]|[^\\`\n]|\\$/mu.source;
-const target = /(?<!\\)(?:\]\([^)`\n]*|<[a-z/!?][^>`\n]*|(?:\]\(|<)[^\s`]*)/u
-  .source;
-// A line that closes all of its backticks and has none in a link target.
+// An HTML tag, but not a URL or mailbox in angle brackets.
+const tag = /<(?:[/!?]|[a-z](?![^\s<>]*(?::\/\/|@)))/u.source;
+const text = `\\\\[^\\n]|(?!${tag})[^\\\\\`\\n]|\\\\$`;
+const target = /(?<!\\)(?:\]\([^)`\n]*|(?:\]\(|<)[^\s`]*)/u.source;
+// A line without HTML that closes all of its backticks and has none in a link
+// target.
 const closed = `(?:${text}|(?=\`)(?<!${target})${code.replaceAll("ticks", "run")})*$`;
 // The first two lines of a table. Code cannot continue in the next cell.
 const table = /[^\n]*\n(?=[^\n]*\|)[ \t>]*[|:-][-:| \t]*$/mu.source;
@@ -17,7 +19,7 @@ const skipped = [
     .source,
   // After any other fence or line, the end of the code depends on the text
   // around it. Leave the rest as it is.
-  `^(?:${prefix}(?:~{3}|<[a-z/!?])|${table}|(?!${closed}))[^]*`,
+  `^(?:${prefix}~{3}|${table}|(?!${closed}))[^]*`,
   // An indented block, which can be in a list or quote.
   `^${prefix}(?: {4}|\\t).*`,
   code,
@@ -28,7 +30,14 @@ const skipped = [
   /\\.|[\p{L}\p{N}]_+(?=[\p{L}\p{N}])/u.source,
 ];
 const pattern = new RegExp(`${skipped.join("|")}|_`, "gimu");
+// A link definition. Its label has to stay the same as in the links.
+const definition = new RegExp(
+  `^${prefix}\\[(?:\\\\[^]|[^\\[\\]\\\\])+\\]:`,
+  "mu",
+);
 
 /** Keep names such as `__proto__` literal instead of showing them as bold. */
 export const literalUnderscores = (value: string) =>
-  value.replace(pattern, (token) => (token === "_" ? "\\_" : token));
+  definition.test(value)
+    ? value
+    : value.replace(pattern, (token) => (token === "_" ? "\\_" : token));

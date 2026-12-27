@@ -543,6 +543,8 @@ test("shows names with underscores as written in a Linear issue", async () => {
         "a [link](https://example.test/`) to `__a__`",
         'a [title](https://example.test/ "a ` tick") to `__d__`',
         "__before__\n\nover `__b__\n    ~~~\n` lines",
+        'open <a href="/__admin__">the page</a>',
+        "see [__main__]\n\n[__main__]: https://example.test/main",
       ],
     },
     codeEvidence: [
@@ -598,6 +600,8 @@ test("shows names with underscores as written in a Linear issue", async () => {
     "to <code>__d__</code>",
     "__before__",
     "over <code>__b__ ~~~ </code> lines",
+    '<a href="/__admin__">the page</a>',
+    'see <a href="https://example.test/main">',
     "<h3>__init__</h3>",
     "why __proto__",
     "__all__\n",
