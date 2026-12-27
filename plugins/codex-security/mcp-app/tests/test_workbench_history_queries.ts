@@ -146,6 +146,22 @@ test("repository search finds secondary locations and displays the preferred pat
   );
 });
 
+test("search inside one repository ignores the name of its checkout folder", async (t) => {
+  const { db, findings, targets } = await history(t);
+  const search = async (repository?: string) => {
+    const page = await findings({ query: "needle", repository });
+    return page.findings.map(
+      (row: { occurrenceId: string }) => row.occurrenceId,
+    );
+  };
+  assert.deepEqual(await search(targets[0]), []);
+  db.exec(
+    "UPDATE finding_occurrences SET title='Needle' WHERE id='occurrence-0'",
+  );
+  assert.deepEqual(await search(targets[0]), ["occurrence-0"]);
+  assert.deepEqual(await search(), ["occurrence-0", "occurrence-1"]);
+});
+
 test("scan, repository and finding search, status and target filters precede pagination", async (t) => {
   const { scans, findings, repositories, db } = await history(t);
   db.exec(

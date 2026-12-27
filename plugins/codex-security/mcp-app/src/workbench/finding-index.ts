@@ -143,8 +143,13 @@ export async function listGlobalFindings(
 
     // Load display fields only for the selected occurrence of each component.
     // Queries match the original text before applying preview byte limits.
+    // `repository` is the checkout path, so its name would match every finding.
+    const checkout =
+      request.repository === undefined
+        ? " OR finding_matches(CAST(t.current_path AS BLOB))"
+        : "";
     const filter = query
-      ? ` AND (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`
+      ? ` AND (${findingSearch(database, decoder, query)}${checkout})`
       : "";
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
