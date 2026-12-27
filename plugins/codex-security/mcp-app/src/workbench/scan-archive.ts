@@ -13,10 +13,13 @@ import {
 import { expandHome } from "../helpers/resolve-security-md";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { isRecord } from "../record";
 import { isWithin } from "../trusted-executable";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
 import { openScanReadRoot, requireScanParents } from "../scan-read-root";
+import { readCompletionFile } from "./completion-binding";
+import { completionDocument } from "./completion-parent";
 import { recordedCheckoutRoots } from "./repository-scope";
 import {
   registerResumeIdentity,
@@ -74,6 +77,23 @@ export function previousSibling(dir: string, sibling: string) {
 
 function owner(db: DatabaseSync, dir: string) {
   return db.prepare("SELECT id,status FROM scans WHERE scan_dir=?").get(dir);
+}
+
+// Callers can move the results themselves without registering the new path.
+function hasMovedResults(dir: string, scanId: unknown) {
+  const parent = dirname(dir);
+  return readdirSync(parent, { withFileTypes: true }).some((entry) => {
+    const sibling = join(parent, entry.name);
+    if (!entry.isDirectory() || !previousSibling(dir, sibling)) return false;
+    try {
+      const bytes = readCompletionFile(sibling, "scan-manifest.json");
+      const scan = bytes && completionDocument(bytes)?.scan;
+      return isRecord(scan) && scan.id === scanId;
+    } catch {
+      // Results that cannot be read may still belong to the scan.
+      return true;
+    }
+  });
 }
 
 function relocate(
@@ -264,7 +284,8 @@ export function archiveTransaction<T extends SyncValue>(
         !occupied &&
         db
           .prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=? LIMIT 1")
-          .get(previous.id)
+          .get(previous.id) &&
+        hasMovedResults(dir, previous.id)
       )
         throw new Error(
           "The archived scan directory is required to preserve existing scan artifacts.",

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -95,6 +96,33 @@ test("preserves recorded artifact paths when archiving a completed scan", async 
     { kind: "findings", path: join(archived, "findings.json") },
     { kind: "manifest", path: join(archived, "scan-manifest.json") },
     { kind: "markdownReport", path: join(archived, "report.md") },
+  ]);
+});
+
+test("--archive-existing reuses an output directory after its results were deleted", async () => {
+  const fixture = await startDraftScan();
+  await fixture.run("complete-scan");
+  const { repository, scanDir, scanId } = fixture;
+  // Neither another scan's results nor an unrelated folder hold this scan.
+  const other = scanDir + ".previous-other";
+  await rename(scanDir, other);
+  const manifest = join(other, "scan-manifest.json");
+  const saved = await readFile(manifest, "utf8");
+  await writeFile(manifest, saved.replaceAll(scanId, randomUUID()));
+  await mkdir(scanDir + ".previous-notes", { mode: 0o700 });
+  await mkdir(scanDir, { mode: 0o700 });
+
+  const next = await fixture.workbench([
+    ...scanRegistrationArguments(repository, scanDir),
+    "--archive-existing",
+  ]);
+
+  const archived = next["archivedScanDir"] as string;
+  expect(await readdir(archived)).toEqual([]);
+  const { scans } = await fixture.workbench(["list-scans"]);
+  expect(scans).toEqual([
+    expect.objectContaining({ scanId: next["scanId"], scanDir }),
+    expect.objectContaining({ scanId, scanDir: archived }),
   ]);
 });
 

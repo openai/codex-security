@@ -954,7 +954,8 @@ private to you by default.
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
 the archive uses a short sibling name starting with `.previous-` and a hash of the
-original filename. Both the configured output directory and `--output-dir` support this option. Use `--dry-run` to preview the move. The summary shows the saved directory. Use `scans` to list saved runs and `findings` to list their findings.
+original filename. Use the same option to scan into a directory whose earlier results
+you deleted or moved. Both the configured output directory and `--output-dir` support this option. Use `--dry-run` to preview the move. The summary shows the saved directory. Use `scans` to list saved runs and `findings` to list their findings.
 
 After `--archive-existing`, you can export the previous scan by its original ID.
 
