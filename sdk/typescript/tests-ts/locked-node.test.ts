@@ -62,6 +62,38 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
   ]);
 });
 
+test("npm v1 reads a release from a registry tarball URL in the version", () => {
+  const lock = JSON.stringify({
+    lockfileVersion: 1,
+    dependencies: {
+      esprima: {
+        version: "https://registry.npmjs.org/esprima/-/esprima-4.0.0.tgz",
+      },
+      "@lib/codec": {
+        version: "http://example.org/npm/@lib/codec/-/codec-2.0.0-rc.1.tgz",
+      },
+      fetch: {
+        version: "https://registry.npmjs.org/@lib/fetch/-/fetch-2.6.7.tgz",
+      },
+      "@lib/mirror": {
+        version:
+          "https://example.org/@lib/mirror/download/@lib/mirror-1.2.3.tgz",
+      },
+      remote: { version: "https://example.org/remote-1.0.0.tgz" },
+      other: { version: "https://example.org/build/-/other-1.0.0.tgz" },
+      archive: {
+        version: "https://example.org/build/download/archive-1.0.0.tgz",
+      },
+    },
+  });
+  expect(lockfileParser("package-lock.json")!(lock)).toEqual([
+    { ecosystem: "npm", name: "esprima", version: "4.0.0" },
+    { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-rc.1" },
+    { ecosystem: "npm", name: "@lib/fetch", version: "2.6.7" },
+    { ecosystem: "npm", name: "@lib/mirror", version: "1.2.3" },
+  ]);
+});
+
 test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () => {
   const lock = JSON.stringify({
     lockfileVersion: 1,
