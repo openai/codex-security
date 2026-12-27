@@ -292,6 +292,12 @@ export function findingSection(
     asSection,
   );
   const flow = (key: string) => flows.map((row) => row[key]).find(nonblank);
+  const reach = asSection(attack.reachability);
+  const reproduction = blockText(attack.summary);
+  const reachability = blockText(reach.summary);
+  // Without a reachability summary, that section shows the reproduction.
+  if (reproduction && reachability && reproduction !== reachability)
+    section("Reproduction summary", reproduction);
   section(
     "Dataflow",
     blockText(flow("summary")) ||
@@ -312,14 +318,11 @@ export function findingSection(
   );
   appendEvidence(lines, citations(attack, ...flows));
 
-  const reach = asSection(attack.reachability);
   section(
     "Reachability",
-    blockText(reach.summary) ||
-      blockText(
-        attack.summary,
-        "Reachability was not recorded beyond the canonical finding summary and affected locations.",
-      ),
+    reachability ||
+      reproduction ||
+      "Reachability was not recorded beyond the canonical finding summary and affected locations.",
   );
   field("Attacker", reach.attacker);
   field("Entry point", reach.entrypoint);
