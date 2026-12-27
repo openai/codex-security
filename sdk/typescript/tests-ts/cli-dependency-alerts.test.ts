@@ -147,6 +147,44 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   expect(found.stderr).not.toContain("Skipped");
 });
 
+test("an unresolved Go workspace replacement warns in alerts and fails strict inventory", async () => {
+  await using tmp = await scopedTemporaryDirectory("go-workspace-");
+  await mkdir(join(tmp.path, "api"));
+  const mod = join(tmp.path, "api", "go.mod");
+  await writeFile(
+    mod,
+    "module example.org/api\ngo 1.22\nrequire example.org/lib v1.0.0\nrequire shared v0.0.0\n",
+  );
+  await writeFile(
+    join(tmp.path, "go.work"),
+    "go 1.22\nuse ./api\nreplace shared => example.org/fork v1.2.0\n",
+  );
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = async () =>
+    osvArchive({
+      id: "GHSA-example",
+      affected: [
+        {
+          package: { name: "example.org/lib", ecosystem: "Go" },
+          versions: ["v1.0.0"],
+        },
+      ],
+    });
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  expect(JSON.parse(stdout.text()).runs[0].results).toHaveLength(1);
+  expect(stderr.text()).toMatch(/api\/go\.mod: .*go\.work/u);
+  const strict = () =>
+    installedPackages({
+      repository: tmp.path,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    });
+  await expect(strict()).rejects.toThrow(/api\/go\.mod: .*go\.work/u);
+  await writeFile(mod, "require shared latest\n");
+  await expect(strict()).rejects.toThrow("Could not parse");
+});
+
 test("dependency alerts emits an empty SARIF run offline for an empty repository", async () => {
   await using tmp = await scopedTemporaryDirectory("no-dependencies-");
   const deps = dependencies({ currentDirectory: tmp.path });

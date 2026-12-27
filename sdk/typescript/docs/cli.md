@@ -1582,7 +1582,8 @@ A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. Codex
 does not read `go.work`. If the first part of a module path has no dot and
 `go.mod` supplies no replacement, Codex warns and checks the remaining
-requirements. Check `go.work` for replacements that point to published modules.
+requirements by default. With `--on-lead-resolution-failure=fail`, the scan
+stops because `go.work` could replace that requirement with a published module.
 The reviewer checks how the application uses the affected code before reporting a finding.
 
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`

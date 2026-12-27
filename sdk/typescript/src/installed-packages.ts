@@ -142,7 +142,9 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const lock = external ? undefined : lockfileParser(path, warn);
+      const lock = external
+        ? undefined
+        : lockfileParser(path, name === "go.mod" ? incomplete : warn);
       const skip = !external && !lock && lockfileNames.has(name);
       const project = !external && name === "pom.xml" && !isMavenPom(path);
       if (
@@ -222,7 +224,9 @@ export async function installedPackages({
           return uvPackages(text, (pin, host) =>
             skipped.push({ key: uvKey(pin), path, host }),
           );
-        } catch {
+        } catch (error) {
+          // Strict inventory can reject a valid file with unresolved releases.
+          if (error instanceof ConfigurationError) throw error;
           if (locked) malformed.add(path);
           return [];
         }
