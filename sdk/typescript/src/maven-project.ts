@@ -155,6 +155,24 @@ function interpolator(chain: readonly Project[]) {
 
   const expanded = new Map<string, string | undefined>();
   const reference = /\$\{([^{}]+)\}/gu;
+  function substitute(value: string): string | undefined {
+    // Bound each expanded coordinate or intermediate property before joining.
+    let remaining = 256;
+    let start = 0;
+    const parts: string[] = [];
+    for (const match of value.matchAll(reference)) {
+      const replacement = expanded.get(match[1]!);
+      if (!replacement) return;
+      remaining -= match.index - start + replacement.length;
+      if (remaining < 0) return;
+      parts.push(value.slice(start, match.index), replacement);
+      start = match.index + match[0].length;
+    }
+    if (value.length - start > remaining) return;
+    parts.push(value.slice(start));
+    return parts.join("");
+  }
+
   function expand(value: string | undefined): string | undefined {
     if (!value?.includes("${")) return value || undefined;
     const pending = [{ name: "", value, refs: value.matchAll(reference) }];
@@ -172,15 +190,7 @@ function interpolator(chain: readonly Project[]) {
         }
         continue;
       }
-      let missing = false;
-      const result = current.value.replace(reference, (_, name: string) => {
-        const replacement = expanded.get(name);
-        // Coordinates are short. Nested properties can otherwise double in
-        // length at every level.
-        if (!replacement || replacement.length > 256) missing = true;
-        return missing ? "" : replacement!;
-      });
-      const resolved = missing ? undefined : result;
+      const resolved = substitute(current.value);
       if (!current.name) return resolved;
       expanded.set(current.name, resolved);
       pending.pop();
