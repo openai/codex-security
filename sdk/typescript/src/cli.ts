@@ -9364,13 +9364,12 @@ export async function main(
 
           let patchRisk: PatchRiskAssessment | undefined;
           if (riskReview && git) {
-            // Published trees already contain just the selected changes.
+            // Published trees and supplied issues contain just the patch.
             // For local saved scans, assess only files verified per finding.
-            const scope = publication
-              ? undefined
-              : selected
+            const scope =
+              selected && !publication
                 ? verifiedPatchFiles(selected, patches)
-                : files;
+                : undefined;
             if (
               !selected ||
               (publication ? publication.hasChanges : scope?.length)

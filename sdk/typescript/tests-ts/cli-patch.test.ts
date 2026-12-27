@@ -20,6 +20,7 @@ import {
   link,
   mkdir,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -998,6 +999,37 @@ describe("scan and patch workflow", () => {
 
     expect(outcome.exitCode, outcome.stderr).toBe(0);
     expect(outcome.stderr).toContain("Patch risk assessment:");
+  });
+
+  test("assesses both sides of a rename from a repository subdirectory", async () => {
+    const { currentDirectory: repository } = await publicationFixtures({
+      "app/old.ts": "original\n",
+    });
+    const currentDirectory = join(repository, "app");
+    const outcome = await runWorkflow(
+      ["patch", "Synthetic issue", "--assess-patch-risk"],
+      {
+        currentDirectory,
+        onCodex: async (_args, output) => {
+          const prompt = output!.appServer!.prompt;
+          if (prompt.includes("$codex-security:assess-patch-risk")) {
+            const { patch, receipt } = await readRiskArtifact(prompt);
+            expect(patch).toContain("app/old.ts");
+            expect(patch).toContain("app/new.ts");
+            output!.stdout.write(patchRiskAssessment(summary, receipt));
+          } else {
+            await rename(
+              join(currentDirectory, "old.ts"),
+              join(currentDirectory, "new.ts"),
+            );
+            output!.stdout.write("Patch complete.");
+          }
+          return 0;
+        },
+        onRepositoryCommand: runGitRepositoryCommand,
+      },
+    );
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
   });
 
   const invalidRisk = "Invalid patch risk assessment";
