@@ -252,7 +252,7 @@ export async function installedPackages({
         for (const root of pin.roots) (release.roots ??= []).push(root);
       }
       // Another copy with the same version cannot identify this one's registry.
-      if (pin.unknownPnpmRegistry) release.unknownPnpmRegistry = true;
+      if (pin.unverifiedPnpmRegistry) release.unverifiedPnpmRegistry = true;
       // Lockfiles can identify affected releases but cannot supply source.
       const paths = locked ? (release.lockfiles ??= []) : release.locations;
       if (paths.at(-1) !== path) paths.push(path);

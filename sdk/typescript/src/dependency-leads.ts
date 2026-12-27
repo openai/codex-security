@@ -21,7 +21,7 @@ export const packagePin = z.object({
   version: z.string().trim().min(1),
 });
 export type PackagePin = z.infer<typeof packagePin> & {
-  unknownPnpmRegistry?: true;
+  unverifiedPnpmRegistry?: true;
 };
 export type InstalledPackage = PackagePin & {
   locations: string[];
@@ -328,9 +328,9 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   for (const group of releases.values()) {
     const { key, versions, copies } = group[0]!;
     const records = group.map((entry) => entry.advisory);
-    const uncertain = copies.filter((pin) => pin.unknownPnpmRegistry);
+    const uncertain = copies.filter((pin) => pin.unverifiedPnpmRegistry);
     const registryNote = uncertain.length
-      ? `\nThe registry is unknown for at least one relative pnpm tarball (${uncertain.map((pin) => pin.version).join(", ")}). Verify the configured registry and confirm the installed package matches the public npm release.`
+      ? `\nFor ${uncertain.map((pin) => pin.version).join(", ")}, at least one relative pnpm tarball may come from outside the public npm registry. Verify the configured registry and confirm the installed package matches the public npm release.`
       : "";
     for (const { ids, advisories } of groupOsvAliases(records)) {
       const ruleId =

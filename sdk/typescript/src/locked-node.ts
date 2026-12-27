@@ -199,13 +199,11 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       source = asRecord(entry["resolution"]);
     }
     const { pin, registry } = release;
-    const url = source?.["registry"];
     if (
-      !registry &&
       registryRelativeTarball(source?.["tarball"], pin) &&
-      !(typeof url === "string" && URL.parse(url)?.host)
+      !identifiesPublicNpm(registry, source?.["registry"])
     )
-      pin.unknownPnpmRegistry = true;
+      pin.unverifiedPnpmRegistry = true;
     pins.push(pin);
   }
   if (repeated)
@@ -213,6 +211,16 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       `${repeated} duplicate pnpm package ID${repeated === 1 ? "" : "s"}, ${skipped} skipped.`,
     );
   return pins;
+}
+
+// A registry in the package ID and one in the resolution must agree.
+function identifiesPublicNpm(idRegistry: string, url: unknown) {
+  if (idRegistry && idRegistry !== "registry.npmjs.org/") return false;
+  if (url === undefined) return idRegistry !== "";
+  return (
+    typeof url === "string" &&
+    URL.parse(url)?.href === "https://registry.npmjs.org/"
+  );
 }
 
 function registryResolution(source: unknown, pin: PackagePin) {
@@ -287,7 +295,7 @@ function distinctReleases(pins: PackagePin[]) {
   const unique = new Map<string, PackagePin>();
   for (const pin of pins) {
     const id = pin.name + "@" + pin.version;
-    if (!unique.get(id)?.unknownPnpmRegistry) unique.set(id, pin);
+    if (!unique.get(id)?.unverifiedPnpmRegistry) unique.set(id, pin);
   }
   return [...unique.values()];
 }
