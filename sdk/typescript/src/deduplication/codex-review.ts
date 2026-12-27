@@ -143,6 +143,7 @@ export class CodexReviewRunner {
     } = {},
     private readonly onDiagnostic?: DeduplicationDiagnosticObserver,
     private readonly surface: CodexSecuritySurface = "sdk",
+    private readonly ambientHome = configuredCodexHome(environment),
   ) {}
 
   async run<T>(review: CodexReview<T>): Promise<T> {
@@ -268,6 +269,7 @@ export class CodexReviewRunner {
       );
       const filesystem: JsonObject = {};
       for (const path of [
+        this.ambientHome,
         environmentEntry(environment, "CODEX_HOME") ||
           join(homedir(), ".codex"),
         codexSecurityCredentialHome(environment),

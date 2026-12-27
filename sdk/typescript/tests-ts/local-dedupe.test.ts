@@ -19,7 +19,13 @@ import {
 } from "../src/server/embeddings.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { JsonObject } from "../src/config.js";
-import { runWorkbench } from "../src/runtime.js";
+import {
+  prepareCodexSecurityCredentialHome,
+  runWorkbench,
+  type StartCodex,
+} from "../src/runtime.js";
+import { parse } from "smol-toml";
+import { loopbackCodexEnvironment } from "./support/loopback-model.js";
 import {
   openWorkflowStore,
   storedReviews,
@@ -525,6 +531,49 @@ test.each([
     expect(accountStatus).toHaveBeenCalledTimes(probes);
   },
 );
+
+test("preserves home settings when a review selects the managed login", async () => {
+  const f = await fixture();
+  const ambientHome = join(f.root, "original[1]");
+  const environment = {
+    ...f.environment,
+    ...loopbackCodexEnvironment(ambientHome),
+  };
+  const managedHome = await prepareCodexSecurityCredentialHome(environment);
+  await mkdir(ambientHome);
+  for (const home of [ambientHome, managedHome])
+    await writeFile(
+      join(home, "config.toml"),
+      'cli_auth_credentials_store = "file"\nopenai_base_url = "http://127.0.0.1:1/v1"\n',
+    );
+  await writeFile(
+    join(managedHome, "auth.json"),
+    JSON.stringify({ OPENAI_API_KEY: "synthetic" }),
+    { mode: 0o600 },
+  );
+  await f.insertFinding(neighborOf(f.anchor));
+  const startReviewCodex = mock<StartCodex>(() => {
+    throw new Error("Stopped before starting the review");
+  });
+  await expect(f.dedupe({}, { environment, startReviewCodex })).rejects.toThrow(
+    "Stopped before starting the review",
+  );
+  const [, args, options] = startReviewCodex.mock.calls[0]!;
+  expect(options.env?.["CODEX_HOME"]).toBe(managedHome);
+  const permission = args.find((arg) =>
+    arg.startsWith("permissions.codex_security_review="),
+  )!;
+  expect(parse(permission)).toMatchObject({
+    permissions: {
+      codex_security_review: {
+        filesystem: {
+          [ambientHome]: { ".": "deny" },
+          [managedHome]: { ".": "deny" },
+        },
+      },
+    },
+  });
+});
 
 test("a changed provider endpoint invalidates the saved screening even with the same model and effort", async () => {
   const f = await fixture();
