@@ -4083,6 +4083,17 @@ The CLI loads the requested publication verifier and patch-risk helpers
 before the first patch turn, but a write through a hardlink still changes
 the installation on disk.
 
+For a Git checkout, keep Git and its helper directory outside every
+directory the patch worker can write to. If the CLI reports that Git
+is unavailable on a trusted `PATH`, add the directory containing a
+separate Git installation to `PATH`. Check that links along the path
+are also outside the worker's writable directories.
+
+If the CLI rejects the helper directory, unset `GIT_EXEC_PATH` and
+run `git --exec-path` with that installation to locate its helpers.
+If you need the override, set it to a single absolute directory. Both
+the installed helper directory and the override must pass the check.
+
 Standard patches request Codex's built-in workspace-write policy. The
 CLI stops if the thread has a different active permission profile,
 because the patch policy cannot preserve that profile's restrictions.
