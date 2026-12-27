@@ -119,6 +119,9 @@ function historyTools(
   // Never trust a tool inside a known checkout, even on a cached lookup
   // originally prepared for a different target.
   if (configured === undefined) {
+    // A parent of a saved checkout can since have become a link.
+    for (const root of [...savedRoots])
+      savedRoots.add(canonicalScanRoot(root, true));
     for (const root of savedRoots) paths.add(root);
     for (const target of targets) paths.add(target.path);
   } else {

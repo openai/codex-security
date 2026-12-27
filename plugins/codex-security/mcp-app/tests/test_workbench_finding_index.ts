@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { pipedWorkbench } from "./support/commands.ts";
@@ -44,6 +51,30 @@ for (const other of [false, true])
       assert.throws(() => findings(scanned), /checkout no longer matches/);
     },
   );
+
+test(
+  "findings stay available when the parent of a deleted checkout becomes a link",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { state, targetPath, git, start, scanId } =
+      await createRemediationHistory(t, "finding", "cause");
+    const parent = targetPath + "-projects";
+    const deleted = join(parent, "deleted");
+    git("clone", "--quiet", targetPath, deleted);
+    await start(deleted, "2026-01-02T00:00:00Z");
+    rmSync(deleted, { recursive: true });
+    renameSync(parent, parent + "-moved");
+    symlinkSync(parent + "-moved", parent);
+
+    const { findings } = pipedWorkbench(
+      state,
+      "list-global-findings",
+      { repository: targetPath },
+      { ...process.env, CODEX_SECURITY_GIT: undefined },
+    );
+    assert.equal(findings[0].scanId, scanId);
+  },
+);
 
 test(
   "indexed findings and repository pages stay scoped across checkouts",
