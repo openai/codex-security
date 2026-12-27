@@ -675,6 +675,30 @@ test("rejects invalid inputs, conflicting dependency options and existing report
   expect(await readFile(report, "utf8")).toBe("preserve");
 });
 
+test.skipIf(process.platform === "win32")(
+  "accepts evidence in files with names that Windows reserves",
+  async () => {
+    const { repo, input, validate } = await fixture();
+    const paths = ["aux/src.js", "lib/con.js", "api/v1:render.js"];
+    initGitFixture(
+      repo,
+      Object.fromEntries(paths.map((path) => [path, "render(input);\n"])),
+    );
+    await writeJson(input, finding);
+    const { status, stdout, stderr } = await validate(input, (_, output) => {
+      const cited = paths.map((path) => ({ ...evidence, path }));
+      output!.stdout.write(
+        JSON.stringify({ assessments: [{ ...assessment, evidence: cited }] }),
+      );
+      return 0;
+    });
+    expect(status, stderr).toBe(0);
+    expect(JSON.parse(stdout).vulnerabilities[0].evidence).toMatchObject(
+      paths.map((path) => ({ path })),
+    );
+  },
+);
+
 test("never publishes incomplete, duplicate, unsupported or uncommitted assessments", async () => {
   const { repo, input, report, validate } = await fixture();
   await writeJson(input, finding);

@@ -3,7 +3,6 @@ import { mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { basename, join, posix, relative, sep } from "node:path";
 import Papa from "papaparse";
 import { z } from "zod";
-import { portableRelativePath } from "./contract-values.js";
 import {
   matchDependencies,
   packagePin,
@@ -20,6 +19,7 @@ import {
 } from "./dependency-sources.js";
 import { ConfigurationError } from "./errors.js";
 import { pythonName } from "./validation/package.js";
+import { sourceFilePath } from "./validation/source-identity.js";
 import { findJavaSource } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import {
@@ -264,7 +264,7 @@ export async function readSource(
   source: string,
 ) {
   try {
-    const selected = portableRelativePath(source, "Dependency source");
+    const selected = sourceFilePath(source, "Dependency source");
     let prefix = "";
     if (dependencySources.length && isExternalSource(selected)) {
       const index = dependencySources.findIndex((_, i) =>

@@ -2,7 +2,7 @@ import { createHash, hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
-import { portableRelativePath } from "../contract-values.js";
+import { portableRelativePath, safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
@@ -17,6 +17,10 @@ export const dependencyTargetSchema = z.strictObject({
   sha: dependencyGitCommitSchema,
 });
 export type DependencyTarget = z.infer<typeof dependencyTargetSchema>;
+
+/** Names such as aux.c are only unsafe to open on Windows. */
+export const sourceFilePath =
+  process.platform === "win32" ? portableRelativePath : safeRelativePath;
 
 const localObjects = {
   GIT_NO_LAZY_FETCH: "1",
@@ -96,7 +100,7 @@ export async function readDependencyGitSource(
   signal?: AbortSignal,
 ) {
   const commit = dependencyGitCommitSchema.parse(revision);
-  const path = portableRelativePath(relativePath, "Git source path");
+  const path = sourceFilePath(relativePath, "Git source path");
   const repositoryRoot = await realpath(repository);
   const git = (args: string[]) =>
     gitOutput(repositoryRoot, args, signal, { overrides: localObjects });
@@ -190,9 +194,9 @@ export function createFindingSourceCheck(
   nonSourcePaths: ReadonlySet<string>,
 ) {
   const prefix = relative(repository, sourceRoot).split(sep).join("/");
-  if (prefix) portableRelativePath(prefix, "Finding source root");
+  if (prefix) sourceFilePath(prefix, "Finding source root");
   function gitPath(value: string) {
-    const path = portableRelativePath(value, "Finding evidence path");
+    const path = sourceFilePath(value, "Finding evidence path");
     return prefix ? `${prefix}/${path}` : path;
   }
   return {
