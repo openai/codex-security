@@ -16,7 +16,7 @@ interface Step {
   condition?: string;
   fetchDepth?: number;
   persistCredentials?: boolean;
-  env?: Record<string, string>;
+  env?: Record<string, string | Record<string, string>>;
   inputs?: Record<string, string | boolean>;
 }
 
@@ -123,11 +123,78 @@ test("runs a report-only full scan outside the target checkout", () => {
   ]);
 });
 
-test("passes a diff revision literally, without evaluating shell syntax", () => {
-  const base = "revision with spaces; $(exit 99)";
-  const result = runStep(scan, { SCAN_MODE: "diff", BASE_REVISION: base });
-  expect(result.status).toBe(0);
+// Model the runScan template branch before Azure expands task environment macros.
+function revisionEnv(mode: "full" | "diff", base: string) {
+  const branch =
+    mode === "diff" && !base.includes("$(")
+      ? "${{ if and(eq(parameters.scanMode, 'diff'), not(contains(parameters.baseRevision, '$('))) }}"
+      : "${{ else }}";
+  const env = scan.env!;
+  const selected = env[branch];
+  const template =
+    env["BASE_REVISION"] ??
+    (typeof selected === "object" && selected["BASE_REVISION"]);
+  if (typeof template !== "string") throw new Error("Missing revision binding");
+  const revision = template.replace(
+    "${{ parameters.baseRevision }}",
+    () => base,
+  );
+  return {
+    SCAN_MODE: mode,
+    BASE_REVISION: revision.replaceAll("$(SYNTHETIC)", "synthetic-marker"),
+  };
+}
+
+test.each(["HEAD^", "a".repeat(40), "revision with spaces; `exit 99`"])(
+  "passes diff revision %s literally",
+  (base) => {
+    const result = runStep(scan, revisionEnv("diff", base));
+    expect(result.status).toBe(0);
+    expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
+  },
+);
+
+test("keeps the CLI diagnostic for an unknown ref", () => {
+  const base = "refs/heads/missing";
+  const message = `Unknown revision '${base}'\n`;
+  const result = runStep(scan, {
+    ...revisionEnv("diff", base),
+    MOCK_EXIT_CODE: "2",
+    MOCK_STDERR: message,
+  });
+  expect(result.status).toBe(2);
   expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
+  expect(readFileSync(join(result.directory, "reports/scan.log"), "utf8")).toBe(
+    message,
+  );
+});
+
+test.each(["$(SYNTHETIC)", "prefix-$(SYNTHETIC)"])(
+  "rejects %s before runtime expansion or CLI invocation",
+  (base) => {
+    const env = revisionEnv("diff", base);
+    const result = runStep(scan, env);
+    const invocation = readdirSync(result.directory).includes("arguments")
+      ? argumentsFor(result.directory).slice(-2)
+      : null;
+    expect(invocation).toBeNull();
+    expect(env.BASE_REVISION).toBe("");
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(
+      "Diff scans require a nonempty base revision without Azure macros.\n",
+    );
+    expect(readdirSync(join(result.directory, "reports"))).toEqual([]);
+    expect(readdirSync(join(result.directory, "scan"))).toEqual([]);
+  },
+);
+
+test("ignores the unused base revision in full mode", () => {
+  const env = revisionEnv("full", "$(SYNTHETIC)");
+  const result = runStep(scan, env);
+  expect(result.status).toBe(0);
+  expect(argumentsFor(result.directory)).not.toContain("--diff");
+  expect(env.BASE_REVISION).toBe("");
 });
 
 const diagnostic = "##vso[task.setvariable variable=synthetic]unexpected\n";

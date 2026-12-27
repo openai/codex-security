@@ -99,17 +99,21 @@ jobs:
           workingDirectory: $(targetDirectory)
           inlineScript: |
             set -euo pipefail
-            mkdir -p "$REPORT_DIRECTORY"
             args=(scan "$TARGET_DIRECTORY" --provider amazon-bedrock
               --model "$BEDROCK_MODEL_ID" --mode standard --effort high
               --codex 'responses_api_metadata.codex_security_integration="azure_pipelines"'
               --output-dir "$SCAN_DIRECTORY" --json)
             if [[ "$SCAN_MODE" == diff ]]; then
+              if [[ -z "${BASE_REVISION:-}" ]]; then
+                echo 'Diff scans require a nonempty base revision without Azure macros.' >&2
+                exit 2
+              fi
               args+=(--diff "$BASE_REVISION")
             fi
             if [[ "$FAIL_ON_SEVERITY" != none ]]; then
               args+=(--fail-on-severity "$FAIL_ON_SEVERITY")
             fi
+            mkdir -p "$REPORT_DIRECTORY"
             status=0
             # Reserve the task log for commands emitted by the pipeline.
             codex-security "${args[@]}" > "$REPORT_DIRECTORY/result.json" \
@@ -122,7 +126,11 @@ jobs:
           REPORT_DIRECTORY: $(reportDirectory)
           BEDROCK_MODEL_ID: $(bedrockModelId)
           SCAN_MODE: ${{ parameters.scanMode }}
-          BASE_REVISION: ${{ parameters.baseRevision }}
+          # Check the queue parameter before Azure expands macros in the task environment.
+          ${{ if and(eq(parameters.scanMode, 'diff'), not(contains(parameters.baseRevision, '$('))) }}:
+            BASE_REVISION: ${{ parameters.baseRevision }}
+          ${{ else }}:
+            BASE_REVISION: ''
           FAIL_ON_SEVERITY: ${{ parameters.failOnSeverity }}
 
       - task: Bash@3
