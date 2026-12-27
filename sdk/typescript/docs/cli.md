@@ -1578,6 +1578,10 @@ classifier or system path and dependencies from independent projects.
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.
 
+For npm and pnpm, Codex recognizes the `/packages/` tarball layout on
+`cdn.npmmirror.com` when the path names the locked release. A matching
+`/packages/` path on a private server alone does not identify an npm release.
+
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The
 reviewer checks how the application uses the affected code before reporting a finding.

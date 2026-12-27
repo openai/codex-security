@@ -1,21 +1,26 @@
+import { posix } from "node:path";
 import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
-// The URLs of cnpm and npmmirror's CDN must name this release. An unrelated
-// tarball can declare the same package name and version in its manifest.
+// A mirror's download URL must name this release. An unrelated tarball
+// can declare the same package name and version in its manifest.
 function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string") return false;
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
+  // Private tarball servers can use the same generic packages/ layout.
   const { name, version } = pin;
-  const basename = name.slice(name.lastIndexOf("/") + 1);
+  if (
+    path?.startsWith("packages/") &&
+    path.replace("%40", "@") ===
+      `packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
+  )
+    return URL.parse(url)?.host === "cdn.npmmirror.com";
   return (
     path?.includes("/-/", 1) ||
-    path === `${name}/download/${name}-${version}.tgz` ||
-    path?.replace("%40", "@") ===
-      `packages/${name}/${version}/${basename}-${version}.tgz`
+    path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`
   );
 }
 
@@ -223,7 +228,7 @@ function registryResolution(source: unknown, pin: PackagePin) {
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
   const { name, version } = pin;
-  const basename = name.slice(name.lastIndexOf("/") + 1);
+  const basename = posix.basename(name);
   // pnpm can omit build metadata and can repeat the scope in the filename.
   const published = version.split("+", 1)[0];
   return (

@@ -38,16 +38,21 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
       // npm keeps an npmmirror CDN URL when a package was installed from it.
       "node_modules/cdn": {
         version: "4.0.0",
-        resolved: "https://cdn.example.org/packages/cdn/4.0.0/cdn-4.0.0.tgz",
+        resolved: "https://cdn.npmmirror.com/packages/cdn/4.0.0/cdn-4.0.0.tgz",
       },
       "node_modules/@lib/cdn": {
         version: "4.1.0",
         resolved:
-          "https://cdn.example.org/packages/%40lib/cdn/4.1.0/cdn-4.1.0.tgz",
+          "https://cdn.npmmirror.com/packages/%40lib/cdn/4.1.0/cdn-4.1.0.tgz",
+      },
+      "node_modules/private": {
+        version: "4.0.0",
+        resolved:
+          "https://cdn.example.org/packages/private/4.0.0/private-4.0.0.tgz",
       },
       "node_modules/cdn-fork": {
         version: "4.0.0",
-        resolved: "https://cdn.example.org/packages/cdn/4.0.0/cdn-4.0.0.tgz",
+        resolved: "https://cdn.npmmirror.com/packages/cdn/4.0.0/cdn-4.0.0.tgz",
       },
       "node_modules/fork": {
         version: "1.2.3",
