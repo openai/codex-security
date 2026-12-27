@@ -22,6 +22,8 @@ import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
 import { importModule, importPluginSource } from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
+import { writeJson } from "./support/json.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 import { open } from "./workbench-database-fixture.ts";
 
 const {
@@ -79,7 +81,6 @@ function checkout(t: TestContext, source?: string) {
     execFileSync(tools.git, ["-C", repository, ...args]);
   git("init", "--quiet");
   if (source) {
-    mkdirSync(dirname(join(repository, source)), { recursive: true });
     writeFileSync(join(repository, source), "fixture");
     git("add", source);
   }
@@ -596,21 +597,43 @@ if (process.platform === "win32")
   });
 
 if (process.platform !== "linux")
-  test("local diffs match the inventory after a case-only directory rename", async (t) => {
-    const { repository, git } = checkout(t, "src/file.ts");
-    renameSync(join(repository, "src"), join(repository, "temp"));
-    renameSync(join(repository, "temp"), join(repository, "Src"));
-    writeFileSync(join(repository, "Src/file.ts"), "changed");
+  test("local diffs use the names on disk after case-only renames", async (t) => {
+    const { targetPath, registerDraft, command } =
+      await createWorkbenchFixture(t);
+    const tools = setupTools(targetPath);
+    const git = (...args: string[]) =>
+      execFileSync(tools.git, ["-C", targetPath, ...args]);
+    const path = (name: string) => join(targetPath, name);
+    mkdirSync(path("src"));
+    writeFileSync(path("src/File.ts"), "original");
+    git("init", "--quiet");
+    git("add", ".");
+    git(
+      ...["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"],
+      ...["commit", "--no-gpg-sign", "-qm", "initial"],
+    );
+    renameSync(path("src"), path("temp"));
+    renameSync(path("temp"), path("Src"));
+    renameSync(path("Src/File.ts"), path("temp"));
+    renameSync(path("temp"), path("Src/file.ts"));
+    writeFileSync(path("Src/file.ts"), "changed");
     const target = {
       kind: "working_tree",
       baseRevision: "HEAD",
       headRevision: "HEAD",
     };
-    assert.deepEqual(diffPaths(git, repository, target), ["src/file.ts"]);
+    assert.deepEqual(diffPaths(tools.git, targetPath, target), ["Src/file.ts"]);
     assert.deepEqual(
-      await changedPaths(repository, "HEAD", "HEAD", "worktree"),
-      [["src/file.ts", "M"]],
+      await changedPaths(targetPath, "HEAD", "HEAD", "worktree"),
+      [["Src/file.ts", "M"]],
     );
+    const scan = await registerDraft("renamed", "working_tree");
+    scan.findings[0].locations[0].path = "Src/file.ts";
+    await writeJson(join(scan.scanDir, "findings.json"), {
+      findings: scan.findings,
+    });
+    const completed = await command("complete-scan", { scanId: scan.scanId });
+    assert.equal(completed.scan.findings.length, 1);
   });
 
 test("completion accepts trusted local files and refuses redirected directories", (t) => {

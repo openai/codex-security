@@ -1367,18 +1367,20 @@ async function changed(repo: string, args: string[]) {
 }
 
 /** Check a file from a local diff, or return nothing if a scan leaves it out. */
-export function localStatus(
+export function localChange(
   repo: string,
   path: string,
   status: string,
-): string | undefined {
+): Change | undefined {
   if (isSourceMetadata(path)) return;
-  if (status === "D") return status;
+  if (status === "D") return [path, status];
   const absolute = append(repo, path);
   try {
-    if ((status === "M" || status === "R") && linkedParent(repo, absolute))
-      return status === "M" ? "D" : undefined;
-    return regular(absolute) ? status : undefined;
+    const linked = linkedParent(repo, absolute);
+    if (linked && status === "M") return [path, "D"];
+    if ((linked && status === "R") || !regular(absolute)) return;
+    // Git can keep an old spelling. Findings use the name on disk.
+    return [linked ? path : inside(repo, canonical(absolute)), status];
   } catch (error) {
     if (!isMissingPathError(error)) throw error;
   }
@@ -1391,22 +1393,25 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  const selected = worktreeDiff(
+  const selected = new Map<string, string>();
+  const select = (path: string, status: string) => {
+    const change = localChange(repo, path, status);
+    // A deleted file can share its name with one that is still there.
+    if (change && (change[1] !== "D" || !selected.has(change[0])))
+      selected.set(...change);
+  };
+  for (const change of worktreeDiff(
     await changed(repo, ["--cached", base]),
     await changed(repo, [base]),
-  );
-  for (const [path, status] of selected) {
-    const chosen = localStatus(repo, path, status);
-    if (chosen) selected.set(path, chosen);
-    else selected.delete(path);
-  }
+  ))
+    select(...change);
   for (const path of paths(
     requireSuccess(
       await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ),
   )) {
     if (!path.endsWith("/")) {
-      if (localStatus(repo, path, "A")) selected.set(path, "A");
+      select(path, "A");
       continue;
     }
     // Git reports an untracked nested repository as a single directory.
@@ -1418,10 +1423,7 @@ export async function changedPaths(
     const files = await directoryPaths(directory);
     if (!files)
       throw new Error("Could not inspect untracked directory: " + path);
-    for (const child of files) {
-      const name = inside(repo, child);
-      if (localStatus(repo, name, "A")) selected.set(name, "A");
-    }
+    for (const child of files) select(inside(repo, child), "A");
   }
   return [...selected];
 }

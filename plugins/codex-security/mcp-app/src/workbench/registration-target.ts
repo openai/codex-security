@@ -5,7 +5,7 @@ import {
   diffArgs,
   diffEntries,
   inventoryEntry,
-  localStatus,
+  localChange,
   worktreeDiff,
 } from "../helpers/inventory-git";
 import { isSourceMetadata } from "../helpers/inventory-paths";
@@ -83,8 +83,9 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
   const selected = new Set<string>();
   for (const [name, status] of files) {
-    if (localStatus(root, name, status)) {
-      selected.add(name);
+    const change = localChange(root, name, status);
+    if (change) {
+      selected.add(change[0]);
       continue;
     }
     // Git reports an untracked repository as a single directory. Expand it
