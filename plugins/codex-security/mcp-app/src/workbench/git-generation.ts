@@ -274,7 +274,7 @@ function registeredWorktree(root: string, common: string, probe: GitProbe) {
     return registeredByMetadata(root, common, probe);
   }
   // A sibling may have a non-UTF-8 path. Never resolve its bytes as U+FFFD.
-  return decodePosixBytes(registered)
+  const listed = decodePosixBytes(registered)
     .split("\0")
     .some((record) => {
       if (!record.startsWith("worktree ")) return false;
@@ -286,6 +286,8 @@ function registeredWorktree(root: string, common: string, probe: GitProbe) {
         return false; // A prunable sibling worktree can be absent.
       }
     });
+  // Git lists a submodule by its Git directory instead of its checkout.
+  return listed || registeredByMetadata(root, common, probe);
 }
 
 // Older macOS scans stored birth time as floating-point seconds before

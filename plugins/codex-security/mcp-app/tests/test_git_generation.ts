@@ -153,6 +153,34 @@ exec /usr/bin/git "$@"
 );
 
 test(
+  "a submodule belongs only to the checkout its Git directory names",
+  posix,
+  async () => {
+    const { dir, repo, linked } = await worktrees();
+    const generation = (path: string) =>
+      gitGeneration(path, "/usr/bin/git", "/usr/bin/stat")?.generation;
+    for (const parent of [repo, linked]) {
+      const allowFile = ["-c", "protocol.file.allow=always"];
+      const add = ["submodule", "--quiet", "add", repo, "module"];
+      git("-C", parent, ...allowFile, ...add);
+      const module = join(parent, "module");
+      const expected = generation(module);
+      assert.ok(expected);
+      assert.notEqual(expected, generation(parent));
+
+      const forged = join(dir, "forged");
+      mkdirSync(forged, { recursive: true });
+      const gitDir = git("-C", parent, "rev-parse", "--absolute-git-dir");
+      writeFileSync(join(forged, ".git"), `gitdir: ${gitDir}`);
+      assert.equal(generation(forged), undefined);
+      const moved = join(parent, "moved");
+      renameSync(module, moved);
+      assert.equal(generation(moved), undefined);
+    }
+  },
+);
+
+test(
   "macOS history upgrades floating-point birth times only for the original owner",
   posix,
   async (t) => {
