@@ -332,27 +332,31 @@ test("an interrupted source write leaves the same import retryable", async () =>
 });
 
 const permissionsTest =
-  "imports keep the source and drafts private in an existing output directory";
+  "imports keep the source, drafts, and completed files private in an existing output directory";
 test.skipIf(process.platform === "win32")(permissionsTest, async () => {
   if (isolated(permissionsTest)) return;
   const context = await fixture();
   const outputDir = join(context.root, "results");
   const mode = async (path: string) => (await stat(path)).mode & 0o777;
+  const expectPrivateDocuments = async () => {
+    for (const name of ["findings.json", "scan-manifest.json"])
+      expect(await mode(join(outputDir, name))).toBe(0o600);
+  };
   const previous = process.umask(0o022);
   try {
     await mkdir(outputDir, { mode: 0o755 });
-    await context.run(
+    const result = await context.run(
       { outputDir },
       {
         runWorkbench: async (options, args, input) => {
-          if (args[0] === "prepare-scan-completion") {
-            for (const name of ["findings.json", "scan-manifest.json"])
-              expect(await mode(join(outputDir, name))).toBe(0o600);
-          }
+          if (args[0] === "prepare-scan-completion")
+            await expectPrivateDocuments();
           return runWorkbench(options, args, input);
         },
       },
     );
+    completed(result);
+    await expectPrivateDocuments();
   } finally {
     process.umask(previous);
   }
