@@ -4,10 +4,8 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  repositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { validateExternalEvidence } from "./external-import-contract.js";
+import { hostedRepositoryMatches } from "./hosted-git-repository.js";
 import { asRecord, isRecord } from "./record.js";
 import {
   array,
@@ -48,6 +46,13 @@ function reportRisks(input: unknown) {
 
 function riskRepository(risk: Risk) {
   return asRecord(asRecord(risk["entity"])?.["details"]);
+}
+
+function sameRepository(url: string, claim: unknown) {
+  return hostedRepositoryMatches(
+    { url },
+    declaredScannerRepositoryUrl(claim, "Apiiro", "local"),
+  );
 }
 
 function isSecret(risk: Risk) {
@@ -376,7 +381,6 @@ export async function readApiiroFindings(
     without_vulnerabilities: 0,
   };
   const { risks: rows, hasNext } = reportRisks(await readScannerJson(path));
-  const expected = repositoryUrlKey(repositoryUrl);
   let repositoryKey: string | null = null;
   const risks: Risk[] = [];
   // Check every row, including skipped risks. A key names one monitored branch.
@@ -387,7 +391,7 @@ export async function readApiiroFindings(
     const key = text(repository?.["key"]);
     repositoryKey ??= key;
     if (
-      (url && repositoryUrlKey(url) !== expected) ||
+      (url && !sameRepository(repositoryUrl, url)) ||
       (key && key !== repositoryKey)
     )
       throw new CodexSecurityError(
@@ -469,13 +473,9 @@ export function apiiroSourceRepository(
     throw new CodexSecurityError(
       "The Apiiro source key must end with the exported repository key, such as apiiro/REPOSITORY_KEY.",
     );
-  const expected = repositoryUrlKey(url);
-  const sameRepository = (claim: unknown) =>
-    repositoryUrlKey(declaredScannerRepositoryUrl(claim, "Apiiro", "local")) ===
-    expected;
   if (
-    !sameRepository(input.report["repositoryUrl"]) ||
-    references.some((ref) => !sameRepository(ref.url))
+    !sameRepository(url, input.report["repositoryUrl"]) ||
+    references.some((ref) => !sameRepository(url, ref.url))
   )
     throw new CodexSecurityError(
       "Apiiro repository URL does not match --source-repository-url.",
@@ -487,7 +487,7 @@ export function apiiroSourceRepository(
       risk["id"] !== source_finding_id ||
       !repositoryKey ||
       repository?.["key"] !== repositoryKey ||
-      !sameRepository(repository["url"])
+      !sameRepository(url, repository["url"])
     )
       throw new CodexSecurityError(
         "Apiiro findings must retain their native identity and repository.",

@@ -464,6 +464,35 @@ test("Apiiro excludes risks without a repository and rejects another repository"
     );
 });
 
+test.each(["git.example.test", "github.com"])(
+  "Apiiro respects %s repository suffixes on import and replay",
+  async (host) => {
+    const url = `https://${host}/example/project`;
+    await using fixture = await localReportFixture(
+      "apiiro.json",
+      { ...source, sourceRepositoryUrl: url },
+      { remote: url },
+    );
+    const risk = structuredClone(sast) as { entity: { details: Risk } };
+    risk.entity.details["url"] = url + ".git";
+    await fixture.writeJson([risk]);
+    const input = await readApiiroFindings(fixture.file, url + ".git");
+    if (host === "github.com") {
+      await fixture.prepare();
+      await fixture.prepareNormalized(input);
+    } else {
+      await expect(fixture.prepare()).rejects.toThrow(/one repository/u);
+      await expect(fixture.prepareNormalized(input)).rejects.toThrow(
+        /repository URL/u,
+      );
+      input.report!["repositoryUrl"] = url;
+      await expect(fixture.prepareNormalized(input)).rejects.toThrow(
+        /identity/u,
+      );
+    }
+  },
+);
+
 test("Apiiro imports SAST risks without an issue title", async () => {
   const { findingName: _, ...unnamed } = sast;
   const result = await read([
