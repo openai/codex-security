@@ -80,7 +80,7 @@ export async function importLinearIssues(options: {
       const filter = Object.hasOwn(suppliedFilter, "state")
         ? suppliedFilter
         : {
-            state: { type: { nin: ["completed", "canceled"] } },
+            state: { type: { nin: ["completed", "canceled", "duplicate"] } },
             ...suppliedFilter,
           };
       const projects = await client.projects({

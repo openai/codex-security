@@ -4503,8 +4503,8 @@ without a digest use the current settings.
 ### Patch Linear issues
 
 Repeat `--linear-issue ISSUE` (ID or URL), or select `--linear-project "PROJECT"`
-with optional native JSON `--linear-filter`. Completed/canceled issues are
-excluded unless the filter sets `state`.
+with optional native JSON `--linear-filter`. Completed, canceled and duplicate
+issues are excluded unless the filter sets `state`.
 
 Use `CODEX_SECURITY_LINEAR_API_KEY` or `LINEAR_API_KEY` for an API key, or
 `LINEAR_ACCESS_TOKEN` for OAuth. Prefer environment variables over
