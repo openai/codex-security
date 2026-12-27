@@ -119,7 +119,7 @@ export function pnpmVersions(name: string, excerpt: string) {
   // References cannot override a contradictory source for the same ID.
   const versions = new Set<string>();
   for (const { pin, records } of packages.values())
-    if (sameRegistrySource(records, pin)) versions.add(pin.version);
+    if (mergedRegistrySource(records, pin)) versions.add(pin.version);
   return [...versions];
 }
 
@@ -182,18 +182,30 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let skipped = 0;
   for (const [id, entry] of entries) {
     const pairs = groups?.get(id);
-    const pin = pnpmRelease(id)?.pin;
+    const release = pnpmRelease(id);
+    let source: Record<string, unknown> | undefined;
     if (pairs && pairs.length > 1) {
       repeated++;
       const records = pairs.map((p) => p.value?.toJS(document, noAliases));
-      if (!pin || !sameRegistrySource(records, pin)) {
+      source = release && mergedRegistrySource(records, release.pin);
+      if (!release || !source) {
         skipped++;
         continue;
       }
     } else {
       if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
-      if (!pin || !registryResolution(entry["resolution"], pin)) continue;
+      if (!release || !registryResolution(entry["resolution"], release.pin))
+        continue;
+      source = asRecord(entry["resolution"]);
     }
+    const { pin, registry } = release;
+    const url = source?.["registry"];
+    if (
+      !registry &&
+      registryRelativeTarball(source?.["tarball"], pin) &&
+      !(typeof url === "string" && URL.parse(url)?.host)
+    )
+      pin.unknownPnpmRegistry = true;
     pins.push(pin);
   }
   if (repeated)
@@ -252,27 +264,30 @@ function normalizedSourceValue(key: string, value: string) {
 
 // Peer and development flags do not identify a release. pnpm can omit the
 // tarball URL, but two explicit values for the same field must agree.
-function sameRegistrySource(records: unknown[], pin: PackagePin) {
-  const known = new Map<string, string>();
+function mergedRegistrySource(records: unknown[], pin: PackagePin) {
+  const known: Record<string, string> = {};
   for (const record of records) {
-    if (!isRecord(record)) return false;
+    if (!isRecord(record)) return;
     const source = record["resolution"];
     if (source === undefined) continue;
-    if (!isRecord(source) || !registryResolution(source, pin)) return false;
+    if (!isRecord(source) || !registryResolution(source, pin)) return;
     for (const key of ["integrity", "tarball", "registry"]) {
       const value = source[key];
       if (value === undefined) continue;
-      if (typeof value !== "string") return false;
+      if (typeof value !== "string") return;
       const normalized = normalizedSourceValue(key, value);
-      if (known.has(key) && known.get(key) !== normalized) return false;
-      known.set(key, normalized);
+      if (key in known && known[key] !== normalized) return;
+      known[key] = normalized;
     }
   }
-  return true;
+  return known;
 }
 
 function distinctReleases(pins: PackagePin[]) {
   const unique = new Map<string, PackagePin>();
-  for (const pin of pins) unique.set(pin.name + "@" + pin.version, pin);
+  for (const pin of pins) {
+    const id = pin.name + "@" + pin.version;
+    if (!unique.get(id)?.unknownPnpmRegistry) unique.set(id, pin);
+  }
   return [...unique.values()];
 }

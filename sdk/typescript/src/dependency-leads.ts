@@ -20,7 +20,9 @@ export const packagePin = z.object({
   name: z.string().trim().min(1),
   version: z.string().trim().min(1),
 });
-export type PackagePin = z.infer<typeof packagePin>;
+export type PackagePin = z.infer<typeof packagePin> & {
+  unknownPnpmRegistry?: true;
+};
 export type InstalledPackage = PackagePin & {
   locations: string[];
   roots?: string[];
@@ -326,6 +328,10 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   for (const group of releases.values()) {
     const { key, versions, copies } = group[0]!;
     const records = group.map((entry) => entry.advisory);
+    const uncertain = copies.filter((pin) => pin.unknownPnpmRegistry);
+    const registryNote = uncertain.length
+      ? `\nThe registry is unknown for at least one relative pnpm tarball (${uncertain.map((pin) => pin.version).join(", ")}). Verify the configured registry and confirm the installed package matches the public npm release.`
+      : "";
     for (const { ids, advisories } of groupOsvAliases(records)) {
       const ruleId =
         ids.find((id) => id.startsWith("CVE-")) ??
@@ -336,7 +342,11 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         ids,
         versions,
         copies,
-        message: { text: advisories[0]!.summary || `${ruleId} affects ${key}` },
+        message: {
+          text:
+            (advisories[0]!.summary || `${ruleId} affects ${key}`) +
+            registryNote,
+        },
         properties: { package: key, advisories },
       });
     }

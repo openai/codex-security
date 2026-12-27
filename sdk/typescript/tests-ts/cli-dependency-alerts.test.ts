@@ -73,6 +73,70 @@ test("dependency alerts exports locked releases without inference or source gran
   ]);
 });
 
+test("pnpm alerts identify matched versions with an unknown registry, even across lockfiles", async () => {
+  await using tmp = await scopedTemporaryDirectory("pnpm-alerts-");
+  await mkdir(join(tmp.path, "app"));
+  await writeFile(
+    join(tmp.path, "pnpm-lock.yaml"),
+    `packages:
+  codec@1.0.0: {resolution: {tarball: https://example.org/codec/download/codec-1.0.0.tgz}}
+`,
+  );
+  await writeFile(
+    join(tmp.path, "app", "pnpm-lock.yaml"),
+    `packages:
+  codec@1.0.0: {resolution: {tarball: codec/download/codec-1.0.0.tgz}}
+  example.org/codec/1.0.0: {resolution: {tarball: codec/download/codec-1.0.0.tgz}}
+  codec@2.0.0: {resolution: {tarball: codec/-/codec-2.0.0.tgz}}
+  # Repeated entries for the same ID can supply the registry and tarball separately.
+  codec@3.0.0: {resolution: {registry: https://example.org}}
+  codec@3.0.0: {resolution: {tarball: codec/download/codec-3.0.0.tgz}}
+  example.org/codec/4.0.0: {resolution: {tarball: codec/-/codec-4.0.0.tgz}}
+`,
+  );
+  const advisory = (id: string, versions: string[]) => ({
+    id,
+    summary: "Unsafe decoding",
+    affected: [{ package: { name: "codec", ecosystem: "npm" }, versions }],
+  });
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = async () =>
+    osvArchive(
+      advisory("GHSA-mixed", ["1.0.0", "2.0.0", "3.0.0"]),
+      advisory("GHSA-known", ["3.0.0", "4.0.0"]),
+    );
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
+  const { results } = JSON.parse(stdout.text()).runs[0];
+  expect(results).toHaveLength(2);
+  const result = (id: string) => {
+    const alert = results.find(
+      ({ ruleId }: { ruleId: string }) => ruleId === id,
+    );
+    const matches: { version: string; lockfiles: string[] }[] =
+      alert.properties.advisories[0].affected[0].matches;
+    return {
+      text: alert.message.text,
+      versions: matches.map(({ version }) => version).sort(),
+      matches,
+    };
+  };
+  const known = result("GHSA-known");
+  expect(known.text).toBe("Unsafe decoding");
+  expect(known.versions).toEqual(["3.0.0", "4.0.0"]);
+  const { text, versions, matches } = result("GHSA-mixed");
+  expect(text).toContain("Unsafe decoding");
+  expect(text).toMatch(/registry is unknown/i);
+  expect(text).toContain("1.0.0");
+  expect(text).toContain("2.0.0");
+  expect(text).not.toContain("3.0.0");
+  expect(text).toMatch(/verify/i);
+  expect(versions).toEqual(["1.0.0", "2.0.0", "3.0.0"]);
+  expect(
+    matches.find(({ version }) => version === "1.0.0")?.lockfiles.sort(),
+  ).toEqual(["app/pnpm-lock.yaml", "pnpm-lock.yaml"]);
+});
+
 test("dependency alerts names uv releases it skipped until they are installed", async () => {
   await using tmp = await scopedTemporaryDirectory("uv-mirror-");
   const pin = (name: string, source: string, version = "1.0") =>

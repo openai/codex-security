@@ -64,10 +64,13 @@ had readable source. By default, the scan warns once and skips matches without
 source. Use `--on-lead-resolution-failure=fail` to stop before Standard starts
 if any match lacks source.
 
-A relative pnpm tarball URL does not identify its registry. If the path
-matches the locked npm name and version, Codex checks that release against
-public advisories. For a private registry, verify the package source before
-acting on a match.
+For a relative pnpm tarball path such as `codec/download/codec-1.0.0.tgz`,
+Codex checks the locked name and version against public npm advisories when
+both match the path. If neither the package ID nor the resolution identifies
+the registry, the alert lists the affected versions with an unknown registry.
+This applies even if another lockfile identifies a registry for the same
+release. Check the registry configured for that project and confirm the
+installed package matches the public release before acting on the advisory.
 
 `uv.lock` records the index that each release came from. Only releases from PyPI
 are checked, because a private index can reuse a public package name. If your
