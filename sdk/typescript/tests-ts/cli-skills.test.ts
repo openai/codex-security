@@ -205,6 +205,34 @@ describe("CLI skill commands", () => {
   );
 
   test.each([0, 7])(
+    "forwards a BOM-free schema to Codex and cleans up after exit %d",
+    async (status) => {
+      const directory = await skillState.temporaryDirectory();
+      const original = join(directory, "schema.json");
+      const schema = '{"type":"object","description":"embedded\uFEFFmark"}';
+      await writeFile(original, "\uFEFF" + schema);
+      let forwarded: string | undefined;
+      const onCodex: OnCodex = async (args) => {
+        forwarded = args[args.indexOf("--output-schema") + 1]!;
+        expect(await filesystem.readFile(forwarded, "utf8")).toBe(schema);
+        return status;
+      };
+      await expectCliExit(
+        status,
+        ["validate", "Candidate", "--output-schema", "schema.json"],
+        dependencies({ currentDirectory: directory, onCodex }),
+      );
+      expect(await filesystem.readFile(original, "utf8")).toBe(
+        "\uFEFF" + schema,
+      );
+      expect(forwarded).toBeDefined();
+      await expect(filesystem.stat(forwarded!)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    },
+  );
+
+  test.each([0, 7])(
     "combines inline, file, and directory context and cleans up after exit %d",
     async (status) => {
       const directory = await skillState.temporaryDirectory();
