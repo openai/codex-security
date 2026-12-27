@@ -1740,6 +1740,38 @@ test("plans from a Git inventory without tools or ignored files", async () => {
   }
 });
 
+test.each(["Git", "plain directory"])(
+  "preserves exact UTF-8 paths in a %s inventory",
+  async (kind) => {
+    const repository = join(await temporaryDirectory(), "repository");
+    await mkdir(repository);
+    if (kind === "Git") execFileSync("git", ["-C", repository, "init", "-q"]);
+    const paths = ["name-\uFFFD.ts", "\uFEFF来源.ts", "résumé.ts", "🙂.ts"];
+    for (const path of paths)
+      await writeFile(join(repository, path), "export {};\n");
+    const proposed = { components: [{ name: "Sources", paths }] };
+    const response = mock(() => proposed);
+    const options = { codex: fakeCodex(response) };
+    // Windows and macOS cannot represent the synthetic 0xff filename.
+    if (!["win32", "darwin"].includes(process.platform)) {
+      const invalid = Buffer.concat([
+        Buffer.from(join(repository, "name-")),
+        Buffer.from([0xff]),
+        Buffer.from(".ts"),
+      ]);
+      await writeFile(invalid, "export {};\n");
+      await expect(planComponents(repository, options)).rejects.toBeInstanceOf(
+        TypeError,
+      );
+      expect(response).not.toHaveBeenCalled();
+      await unlink(invalid);
+      await symlink("missing.ts", invalid);
+    }
+    expect(await planComponents(repository, options)).toEqual(proposed);
+    expect(response).toHaveBeenCalledTimes(1);
+  },
+);
+
 test("leaves configured exclusions out of automatic components", async () => {
   const paths = await fixture();
   git(paths.repository, "init", "-q");
@@ -1771,34 +1803,46 @@ test("leaves configured exclusions out of automatic components", async () => {
 });
 
 test.each(["Git", "plain directory"])(
-  "preserves exact UTF-8 paths in a %s inventory",
+  "prunes excluded trees before inspecting descendants in a %s inventory",
   async (kind) => {
-    const repository = join(await temporaryDirectory(), "repository");
-    await mkdir(repository);
-    if (kind === "Git") execFileSync("git", ["-C", repository, "init", "-q"]);
-    const paths = ["name-\uFFFD.ts", "\uFEFF来源.ts", "résumé.ts", "🙂.ts"];
-    for (const path of paths)
-      await writeFile(join(repository, path), "export {};\n");
-    const proposed = { components: [{ name: "Sources", paths }] };
-    const response = mock(() => proposed);
-    const options = { codex: fakeCodex(response) };
-    // Windows and macOS cannot represent the synthetic 0xff filename.
-    if (!["win32", "darwin"].includes(process.platform)) {
-      const invalid = Buffer.concat([
-        Buffer.from(join(repository, "name-")),
-        Buffer.from([0xff]),
-        Buffer.from(".ts"),
-      ]);
-      await writeFile(invalid, "export {};\n");
-      await expect(planComponents(repository, options)).rejects.toBeInstanceOf(
-        TypeError,
-      );
-      expect(response).not.toHaveBeenCalled();
-      await unlink(invalid);
-      await symlink("missing.ts", invalid);
+    const repository = await temporaryDirectory();
+    if (kind === "Git") git(repository, "init", "-q");
+    const skip = "来源-src";
+    const keep = skip + "-public";
+    for (const path of [skip, keep]) {
+      await mkdir(join(repository, path));
+      await writeFile(join(repository, path, "package.json"), "{}");
     }
-    expect(await planComponents(repository, options)).toEqual(proposed);
-    expect(response).toHaveBeenCalledTimes(1);
+    // A valid excluded ancestor may contain names that cannot be decoded.
+    if (!["darwin", "win32"].includes(process.platform))
+      await writeFile(
+        Buffer.concat([
+          Buffer.from(join(repository, skip, "bad-")),
+          Buffer.from([0xff]),
+        ]),
+        "",
+      );
+
+    // On case-insensitive volumes the configured spelling may differ.
+    const upper = skip.toUpperCase();
+    const alias = await stat(join(repository, upper)).catch(nullIfMissingFile);
+    const proposed = { components: [{ name: "Public", paths: [keep] }] };
+    const options = {
+      codex: codexWithRun(async (prompt: string) => {
+        const { manifests } = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(manifests).toEqual([keep + "/package.json"]);
+        return { finalResponse: JSON.stringify(proposed) };
+      }),
+    };
+    expect(
+      await planComponents(repository, {
+        ...options,
+        excludePaths: [`./${alias ? upper : skip}/`],
+      }),
+    ).toEqual(proposed);
+    await expect(
+      planComponents(repository, { ...options, excludePaths: ["."] }),
+    ).rejects.toThrow("No files found");
   },
 );
 
