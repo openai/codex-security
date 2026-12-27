@@ -584,25 +584,22 @@ export function PatchTui({
     if (key.shift && !key.tab && latest.current.draft === null) return;
     if (input.length <= 1) return handleKey(input, key);
 
-    // Ink can deliver shortcuts, editor text and Enter in one read.
-    // Bracketed paste reaches usePaste only. Keep "p" a standalone shortcut.
-    for (let i = 0; i < input.length && !finished.current;) {
+    // Once editing starts, the rest of this event may be unbracketed paste.
+    // Only a separate Enter can save the draft.
+    for (let i = 0; i < input.length && !finished.current; i++) {
+      if (latest.current.draft !== null) {
+        update({ draft: latest.current.draft + input.slice(i) });
+        return;
+      }
       const shortcut = input[i]!;
       if (shortcut === "\r") {
         handleKey("", { ...key, return: true });
-      } else if (latest.current.draft !== null) {
-        const enter = input.indexOf("\r", i);
-        const end = enter === -1 ? input.length : enter;
-        handleKey(input.slice(i, end), key);
-        i = end;
-        continue;
       } else if (shortcut === "\t") {
         handleKey("", { ...key, tab: true });
       } else {
         if (!" an1234dijkrq".includes(shortcut)) break;
         handleKey(shortcut, key);
       }
-      i++;
     }
   });
 
