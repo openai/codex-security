@@ -1,15 +1,23 @@
+// What can stand before a block: indentation, quotes and list markers.
+const prefix = /(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*/u.source;
+const fence = /(?:`{3,}(?!.*`)|~{3})/u.source;
+// The rest of a paragraph. A blank line or a fence ends it.
+const paragraph = `(?:[^\\n]|\\n(?!${prefix}(?:$|${fence})))*`;
 const skipped = [
   // A fenced block with the same indentation on all of its lines.
   /^(?<indent> *)(?<fence>(?<mark>[`~])\k<mark>{2,})(?!\k<mark>|(?<=`).*`).*\n(?:(?:[ \t\r]*|\k<indent>(?! *\k<fence>\k<mark>*[ \t\r]*$)(?=.*\S).*)\n)*\k<indent>\k<fence>\k<mark>*[ \t\r]*$/mu
     .source,
   // The end of any other fenced block depends on the list or quote around it.
   // Leave the rest of the text as it is.
-  /^(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*(?:`{3,}(?!.*`)|~{3})[^]*/mu.source,
+  `^${prefix}${fence}[^]*`,
   // An indented block, which can be in a list or quote.
-  /^(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*(?: {4}|\t).*/mu.source,
-  // A code span. It ends at an equally long run of backticks in the same block.
-  /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`)|(?<!^[ \t>]*#{1,6}[ \t].*)\n(?![ \t>]*(?:$|`{3}|~{3}|#{1,6}[ \t]|[-+*][ \t]|\d+[.)][ \t])))*\k<ticks>(?!`)|`+/mu
+  `^${prefix}(?: {4}|\\t)${paragraph}`,
+  // A code span on one line. It ends at an equally long run of backticks.
+  /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`))*\k<ticks>(?!`)/u
     .source,
+  // The end of a longer code span depends on the blocks around it as well.
+  // Leave the rest of the paragraph as it is.
+  `(?<run>\`+)(?!\`)(?=${paragraph}?(?<!\`)\\k<run>(?!\`))${paragraph}|\`+`,
   // An autolink. A mailbox can start just after inline code, and a URL can
   // contain escapes or whole code spans.
   /(?::\/\/|www\.|(?<=^|[\s`])[^\s`]+@)(?:\\.|[^\s`]|`[^\s`]+`)*/mu.source,
