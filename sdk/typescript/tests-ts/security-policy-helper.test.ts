@@ -280,28 +280,36 @@ test("an inventory frames supplementary paths as ASCII JSON sorted by UTF-16 cod
 
 test("an inventory leaves out Git-ignored dependencies", () => {
   const { root } = fixture();
+  const component = join(root, "services/api");
   const nested = join(root, "vendor/tool");
-  write(root, ".gitignore", "/SECURITY.md\nnode_modules/\n");
-  // The first rule also matches the root of the repository.
-  write(nested, ".gitignore", "*\n!SECURITY.md\n");
+  write(root, ".gitignore", "/SECURITY.md\nnode_modules/\nbuild/\n");
+  // The first rule also matches "." in the directory that contains it.
+  for (const directory of [component, nested])
+    write(directory, ".gitignore", "*\n!SECURITY.md\n");
   for (const path of [
     "SECURITY.md",
     "node_modules/dependency/SECURITY.md",
     "node_modules/tracked/SECURITY.md",
     "services/api/SECURITY.md",
+    "services/api/node_modules/dependency/SECURITY.md",
     "vendor/tool/SECURITY.md",
     "vendor/tool/build/SECURITY.md",
+    "vendor/tool/ignored/SECURITY.md",
+    "vendor/tool/source.ts",
   ])
     write(root, path, "policy");
   git(root, "init", "-q");
+  git(root, "add", "--force", "node_modules/tracked", "vendor/tool/source.ts");
   git(nested, "init", "-q");
-  git(root, "add", "--force", "node_modules/tracked");
+  git(nested, "add", "--force", "build");
   expect(JSON.parse(inventory(root))).toEqual([
     "SECURITY.md",
     "node_modules/tracked/SECURITY.md",
     "services/api/SECURITY.md",
     "vendor/tool/SECURITY.md",
+    "vendor/tool/build/SECURITY.md",
   ]);
+  expect(JSON.parse(inventory(component))).toEqual(["SECURITY.md"]);
   expect(JSON.parse(inventory(join(root, "node_modules")))).toEqual([
     "dependency/SECURITY.md",
     "tracked/SECURITY.md",

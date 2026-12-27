@@ -210,15 +210,15 @@ async function ignoredPaths(
 ): Promise<string[]> {
   const path = decodePath(directory);
   // Git ignores everything below an ignored directory. List it when selected.
-  // Rules such as "*" match the repository root too, but do not ignore it.
+  // Ask from its parent. Its own rules, such as "*", can match "." instead.
   if (!repositoryRoot) {
-    const selected = await git(path, [
+    const selected = await git(dirname(path), [
       // check-ignore fails if the literal pathspec setting is on.
       "--no-literal-pathspecs",
       "check-ignore",
       "-q",
       "--no-index",
-      ".",
+      `./${basename(path)}`,
     ]);
     if (selected.status === 0) return [];
   }
@@ -240,8 +240,11 @@ async function listSecurityMd(
 ): Promise<string[]> {
   const root = resolveRoot(repo, posixHome);
   const policies: string[] = [];
-  const ignored = new Set<string>();
-  async function walk(directory: Buffer, prefix: string): Promise<void> {
+  async function walk(
+    directory: Buffer,
+    prefix: string,
+    ignored: Set<string>,
+  ): Promise<void> {
     const entries = readdirSync(directory, {
       encoding: "buffer",
       withFileTypes: true,
@@ -252,11 +255,11 @@ async function listSecurityMd(
       const listedDirectory = !raw && listed.isDirectory();
       return { raw, bytes, name: decodePath(bytes), listedDirectory };
     });
-    // Nested repositories have their own ignore rules.
+    // Only the rules of a nested repository apply to its files.
     const repositoryRoot = entries.some(({ name }) => name === ".git");
     if (prefix === "" || repositoryRoot) {
-      for (const path of await ignoredPaths(directory, repositoryRoot))
-        ignored.add(posix.join(prefix, path));
+      const paths = await ignoredPaths(directory, repositoryRoot);
+      ignored = new Set(paths.map((path) => posix.join(prefix, path)));
     }
     for (const { raw, bytes, name, listedDirectory } of entries) {
       if (name === ".git") continue;
@@ -278,22 +281,20 @@ async function listSecurityMd(
       if (entry === undefined) continue;
       if (listedDirectory && !entry.isDirectory()) continue;
       if (entry.isDirectory()) {
-        if (!ignored.has(source + "/")) await walk(path, source);
+        if (!ignored.has(source + "/")) await walk(path, source, ignored);
       } else if (
         name === "SECURITY.md" &&
         (entry.isFile() || entry.isSymbolicLink())
       ) {
         // Directory links, including junctions named SECURITY.md, are not policies.
         if (entry.isSymbolicLink() && fileStat(path)?.isDirectory()) continue;
-        policies.push(source);
+        // The selected directory's own policy applies even when Git ignores it.
+        if (prefix === "" || !ignored.has(source)) policies.push(source);
       }
     }
   }
-  await walk(root, "");
-  // The selected directory's own policy applies even when Git ignores it.
-  return policies
-    .filter((path) => path === "SECURITY.md" || !ignored.has(path))
-    .sort();
+  await walk(root, "", new Set());
+  return policies.sort();
 }
 
 function policySection(
