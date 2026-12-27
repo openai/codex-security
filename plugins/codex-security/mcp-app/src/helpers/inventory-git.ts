@@ -1379,8 +1379,9 @@ export function localChange(
     const linked = linkedParent(repo, absolute);
     if (linked && status === "M") return [path, "D"];
     if ((linked && status === "R") || !regular(absolute)) return;
-    // Git can keep an old spelling. Findings use the name on disk.
-    return [linked ? path : inside(repo, canonical(absolute)), status];
+    // Findings use the name on disk, which can differ from the name in Git.
+    const file = canonical(absolute);
+    return [isWithin(repo, file) ? inside(repo, file) : path, status];
   } catch (error) {
     if (!isMissingPathError(error)) throw error;
   }

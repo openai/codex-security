@@ -22,7 +22,7 @@ import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
-import { normalizeScanScope } from "../src/targets.js";
+import { DiffTarget, normalizeScanScope } from "../src/targets.js";
 import { TestClient } from "./support/api-client.js";
 
 const inventory = "generate-in-scope-files";
@@ -347,6 +347,31 @@ test("SDK saves the same stored spelling for overlapping selections and exclusio
     scope.excludePaths,
   );
   expect(f.paths(...scope.normalized.paths)).toEqual(same ? [] : [stored]);
+});
+
+test("working-tree exclusions apply after a case-only rename", async () => {
+  const f = fixture();
+  f.write("src/File.ts", "original");
+  const base = f.commit();
+  renameSync(join(f.repo, "src/File.ts"), join(f.repo, "renamed"));
+  renameSync(join(f.repo, "renamed"), join(f.repo, "src/file.ts"));
+  const same = existsSync(join(f.repo, "src/File.ts"));
+  f.write("src/file.ts", "changed");
+  f.write("src/keep.ts", "added");
+  const { excludePaths } = await normalizeScanScope(
+    f.repo,
+    DiffTarget.workingTree({ base }),
+    ["src/File.ts"],
+  );
+  f.toolEnvironment["CODEX_SECURITY_LITERAL_EXCLUSIONS"] = "1";
+  f.toolEnvironment["CODEX_SECURITY_EXCLUDE_PATHS"] =
+    JSON.stringify(excludePaths);
+  const rows = f.rows("make-diff-rank-input", [
+    ...["--base", base, "--mode", "local-patch"],
+  ]);
+  expect(rows.map(({ path }) => path)).toEqual(
+    same ? ["src/keep.ts"] : ["src/file.ts", "src/keep.ts"],
+  );
 });
 
 test("exclusions preserve Unicode composition after case conversion", async () => {
@@ -1567,12 +1592,12 @@ fs.openSync = (path, ...args) => {
 `);
   const ranked = f.rows(ranking, rankArgs(base, "local-patch"), env);
   expect(ranked.map(({ path, preview }) => [path, preview])).toEqual([
-    ["inside/source", "allowed"],
     ["outside/changed", ""],
     ["outside/source", ""],
+    ["target/source", "allowed"],
   ]);
   const files = f.success(inventory, diffScopeArgs(base, "local-patch"), env);
-  expect(lines(files)).toEqual(["inside/source", "outside/changed"]);
+  expect(lines(files)).toEqual(["outside/changed", "target/source"]);
   expect(readFileSync(marker, "utf8")).toBe("untouched");
 });
 

@@ -853,8 +853,8 @@ project config. CLI exclusions replace that configured list. Excluded files rema
 readable as context, but findings whose locations are all excluded are removed
 from scan results.
 
-New local repository and path scans also record the spelling on disk when names
-differ in case or Unicode normalization and identify the same entry.
+New local repository, path and working-tree scans also record the spelling on
+disk when names differ in case or Unicode normalization and identify the same entry.
 If `alias` links to `src`, then
 `--path alias --exclude-path alias/skip` also excludes `src/skip`.
 With `--path src`, the same exclusion leaves `src/skip` in scope.

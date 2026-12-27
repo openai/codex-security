@@ -808,11 +808,7 @@ export async function normalizeScanScope(
     pathAncestors(posix.dirname(path)).some((parent) => exclusions.has(parent));
   // Findings are matched against the saved names without reading the checkout.
   // Keep missing paths literal and never follow links supplied as exclusions.
-  if (
-    exclusions.size &&
-    !exclusions.has(".") &&
-    (resolved.kind === "paths" || resolved.kind === "repository")
-  ) {
+  if (exclusions.size && !exclusions.has(".") && resolved.kind !== "refs") {
     const variants = Map.groupBy(exclusions, foldExclusion);
     const selections = overlapIndex(resolved.paths);
     const directories = new Map<string, Map<string, string[]>>();
