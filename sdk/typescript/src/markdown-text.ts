@@ -1,23 +1,23 @@
 // What can stand before a block: indentation, quotes and list markers.
 const prefix = /(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*/u.source;
-const fence = /(?:`{3,}(?!.*`)|~{3})/u.source;
-// The rest of a paragraph. A blank line or a fence ends it.
-const paragraph = `(?:[^\\n]|\\n(?!${prefix}(?:$|${fence})))*`;
+// A code span on one line. It ends at an equally long run of backticks.
+const code =
+  /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`))*\k<ticks>(?!`)/u
+    .source;
+const text = /\\[^\n]|[^\\`\n]|\\$/mu.source;
+const target = /(?<!\\)(?:\]\(|<)[^\s`]*/u.source;
+// A line that closes all of its backticks and has none in a link target.
+const closed = `(?:${text}|(?=\`)(?<!${target})${code.replaceAll("ticks", "run")})*$`;
 const skipped = [
   // A fenced block with the same indentation on all of its lines.
   /^(?<indent> *)(?<fence>(?<mark>[`~])\k<mark>{2,})(?!\k<mark>|(?<=`).*`).*\n(?:(?:[ \t\r]*|\k<indent>(?! *\k<fence>\k<mark>*[ \t\r]*$)(?=.*\S).*)\n)*\k<indent>\k<fence>\k<mark>*[ \t\r]*$/mu
     .source,
-  // The end of any other fenced block depends on the list or quote around it.
-  // Leave the rest of the text as it is.
-  `^${prefix}${fence}[^]*`,
+  // After any other fence or line, the end of the code depends on the text
+  // around it. Leave the rest as it is.
+  `^(?:${prefix}~{3}|(?!${closed}))[^]*`,
   // An indented block, which can be in a list or quote.
-  `^${prefix}(?: {4}|\\t)${paragraph}`,
-  // A code span on one line. It ends at an equally long run of backticks.
-  /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`))*\k<ticks>(?!`)/u
-    .source,
-  // The end of a longer code span depends on the blocks around it as well.
-  // Leave the rest of the paragraph as it is.
-  `(?<run>\`+)(?!\`)(?=${paragraph}?(?<!\`)\\k<run>(?!\`))${paragraph}|\`+`,
+  `^${prefix}(?: {4}|\\t).*`,
+  code,
   // An autolink. A mailbox can start just after inline code, and a URL can
   // contain escapes or whole code spans.
   /(?::\/\/|www\.|(?<=^|[\s`])[^\s`]+@)(?:\\.|[^\s`]|`[^\s`]+`)*/mu.source,

@@ -525,7 +525,7 @@ test("shows names with underscores as written in a Linear issue", async () => {
     summary: "summary __proto__, https://example.test/_next_/page",
     rootCause: { summary: "root cause __proto__", code: "x.__proto__" },
     remediation:
-      '1. remediation __proto__\n2. test `merge_deep` and _only_\n   ```py\n   ticks = "```" + __doc__\n   ```\n\n```py\n```~\nprint(__name__)\n````\n\nafter __slots__ and a ` tick\n\n```js\ntick = "`";\nmodule.__esModule\n```\n\n> quoted\n>\n>     __main__()',
+      '1. remediation __proto__\n2. test `merge_deep` and _only_\n   ```py\n   ticks = "```" + __doc__\n   ```\n\n```py\n```~\nprint(__name__)\n````\n\nafter __slots__\n\n```js\ntick = "`";\nmodule.__esModule\n```\n\n> quoted\n>\n>     __main__()\n\na ` tick',
     validation: {
       summary: "validation __proto__\n\nin `code\n2. __all__`",
       method: "run __main__.py",
@@ -533,7 +533,11 @@ test("shows names with underscores as written in a Linear issue", async () => {
     attackPath: {
       summary:
         "reproduction __proto__ ``a`__b__``\n\n```js\n`${__dirname}`\n```\n\n~~~\n__file__\n~~~\n\n    __dict__",
-      limitations: ["limit __proto__"],
+      limitations: [
+        "limit __proto__",
+        "a [link](https://example.test/`) to `__a__`",
+        "__before__\n\nover `__b__\n    ~~~\n` lines",
+      ],
     },
     codeEvidence: [
       {
@@ -570,9 +574,10 @@ test("shows names with underscores as written in a Linear issue", async () => {
     "<li>test <code>merge_deep</code> and _only_",
     " + __doc__\n",
     "print(__name__)\n",
-    "after __slots__ and a ` tick",
+    "after __slots__",
     "module.__esModule\n",
     "__main__()",
+    "a ` tick",
     "validation __proto__",
     "in <code>code 2. __all__</code>",
     "run __main__.py",
@@ -581,6 +586,9 @@ test("shows names with underscores as written in a Linear issue", async () => {
     "__file__\n",
     "__dict__\n",
     "limit __proto__",
+    "to <code>__a__</code>",
+    "__before__",
+    "over <code>__b__ ~~~ </code> lines",
     "<h3>__init__</h3>",
     "why __proto__",
     "__all__\n",
