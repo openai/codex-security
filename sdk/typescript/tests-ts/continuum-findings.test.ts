@@ -513,7 +513,7 @@ test("a Continuum issue lists the weaknesses of its linked findings", async () =
   const report = withIssue({
     findings: [{ ...second, subCategory: "CWE-89: SQL Injection" }, first],
   });
-  const weaknesses = (finding?: ExternalFinding) =>
+  const weaknesses = (finding?: Pick<ExternalFinding, "evidence">) =>
     finding?.evidence.details?.weakness_ids;
   const expected = ["CWE-20", "CWE-89"];
   expect(weaknesses(normalize(report).findings[0])).toEqual(expected);
