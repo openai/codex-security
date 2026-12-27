@@ -380,7 +380,14 @@ function remoteRepository(
   // hosts too; other providers can refer to VCS hosts with case-sensitive paths.
   const key = platform === "github" ? cloudRepositoryUrlKey : repositoryUrlKey;
   const origin = `${protocol}//${hostname}${port ? `:${port}` : ""}/`;
-  if (!bound) return { key: key(origin + path) };
+  if (!bound)
+    return {
+      // Azure Repos uses another host and path for SSH.
+      key: key(origin + path).replace(
+        /^https:\/\/ssh\.dev\.azure\.com\/v3\/([^/]+)\/([^/]+)\/([^/]+)$/u,
+        "https://dev.azure.com/$1/$2/_git/$3",
+      ),
+    };
 
   if (!ssh && url.protocol !== "git:") {
     if (url.protocol === "http:" || url.protocol === "https:") {

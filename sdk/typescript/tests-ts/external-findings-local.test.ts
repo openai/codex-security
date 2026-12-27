@@ -1327,6 +1327,22 @@ describe("local normalized scanner findings", () => {
     },
   );
 
+  test.each([
+    "git@ssh.dev.azure.com:v3/example/My%20Project/repo",
+    "ssh://git@ssh.dev.azure.com/v3/example/My%20Project/repo",
+  ])(
+    "matches the Azure Repos SSH remote %s to its HTTPS URL",
+    async (remote) => {
+      const { match } = await fixture({ remote });
+      const url = "https://dev.azure.com/example/My%20Project/_git/repo";
+      const sshUrl = "https://ssh.dev.azure.com/v3/example/My%20Project/repo";
+      for (const source of [url, sshUrl]) {
+        expect((await match(source)).matchesRepositoryRemote).toBe(true);
+        await expect(match(source + "-other")).rejects.toThrow(mismatch);
+      }
+    },
+  );
+
   test("matches all fetch URLs after local and global Git rewrites", async () => {
     const { git, match } = await fixture({
       remote: "gh:example/project.git",
