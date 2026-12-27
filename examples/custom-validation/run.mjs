@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp } from "node:fs/promises";
+import {
+  constants,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +16,36 @@ const target = join(root, "target");
 const output = join(root, "scan");
 await mkdir(target);
 for (const name of ["app.mts", "validate.mts"]) {
-  await copyFile(new URL(name, import.meta.url), join(target, name));
+  const source = new URL(name, import.meta.url);
+  const selected = await lstat(source, { bigint: true });
+  if (!selected.isFile() || selected.nlink !== 1n)
+    throw new Error(`Expected a regular, single-link example file: ${name}`);
+
+  const file = await open(
+    source,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = await file.stat({ bigint: true });
+    const current = await lstat(source, { bigint: true });
+    // Windows can report different volume serial widths for paths and handles.
+    if (
+      !current.isFile() ||
+      current.nlink !== 1n ||
+      current.dev !== selected.dev ||
+      current.ino !== selected.ino ||
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      (process.platform !== "win32" && opened.dev !== selected.dev) ||
+      opened.ino !== selected.ino
+    )
+      throw new Error(`Example file changed while opening: ${name}`);
+    await writeFile(join(target, name), await file.readFile());
+  } finally {
+    await file.close();
+  }
 }
 
 const build = spawnSync(
