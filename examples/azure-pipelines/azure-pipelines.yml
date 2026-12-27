@@ -143,15 +143,6 @@ jobs:
           SCAN_DIRECTORY: $(scanDirectory)
           REPORT_DIRECTORY: $(reportDirectory)
 
-      - ${{ if parameters.publishToAdvancedSecurity }}:
-          - task: AdvancedSecurity-Publish@1
-            displayName: Publish SARIF to the target repository
-            condition: and(succeededOrFailed(), eq(variables['sarifReady'], 'true'))
-            inputs:
-              SarifsInputDirectory: $(reportDirectory)
-              Category: codex-security/${{ parameters.scanMode }}
-              WaitForProcessing: true
-
       - task: Bash@3
         name: stageReports
         displayName: Collect reports without raw scan state
@@ -181,6 +172,13 @@ jobs:
                 return fd
 
             reports = open_directory(os.environ["REPORT_DIRECTORY"])
+            # Both publishers read this directory, even after a partial run.
+            for name in os.listdir(reports):
+                if name not in ("result.json", "scan.log", "export.log", "results.sarif"):
+                    raise SystemExit("Unexpected file in the report directory.")
+                info = os.stat(name, dir_fd=reports, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise SystemExit("Expected a regular, unlinked report file.")
             try:
                 scan = open_directory(os.environ["SCAN_DIRECTORY"])
             except FileNotFoundError:
@@ -205,6 +203,15 @@ jobs:
         env:
           SCAN_DIRECTORY: $(scanDirectory)
           REPORT_DIRECTORY: $(reportDirectory)
+
+      - ${{ if parameters.publishToAdvancedSecurity }}:
+          - task: AdvancedSecurity-Publish@1
+            displayName: Publish SARIF to the target repository
+            condition: and(succeededOrFailed(), eq(variables['sarifReady'], 'true'), eq(variables['reportsReady'], 'true'))
+            inputs:
+              SarifsInputDirectory: $(reportDirectory)
+              Category: codex-security/${{ parameters.scanMode }}
+              WaitForProcessing: true
 
       - task: PublishPipelineArtifact@1
         displayName: Retain scan reports

@@ -79,7 +79,11 @@ bypass the findings policy; exit `2` indicates an execution error.
 Download the artifact to read scan progress and errors in `scan.log` and,
 if export ran, its output in `export.log`. Keep both CLI streams out of the
 task log. Do not print or replay these files into another task log.
-If you already copied the template, update both the scan and export steps.
+When updating a copy of the template, include the scan, export, staging, and
+publication steps together. Keep the report directory private to this job.
+Staging skips linked scan reports and checks the existing diagnostics and SARIF
+before either publisher runs. Unexpected files or links in the report directory
+stop publication, including after a failed scan.
 
 | Scan exit     | Pipeline behavior                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------- |

@@ -202,8 +202,9 @@ test("exports fingerprints and only signals readiness after a successful export"
     (step) => step.task === "AdvancedSecurity-Publish@1",
   )!;
   expect(publisher.condition).toBe(
-    "and(succeededOrFailed(), eq(variables['sarifReady'], 'true'))",
+    "and(succeededOrFailed(), eq(variables['sarifReady'], 'true'), eq(variables['reportsReady'], 'true'))",
   );
+  expect(steps.indexOf(publisher)).toBeGreaterThan(steps.indexOf(collect));
 });
 
 // The Ubuntu staging step uses POSIX directory descriptors.
@@ -282,6 +283,39 @@ stageTest("refuses a linked artifact directory even without a scan", () => {
   expect(result.status).not.toBe(0);
   expect(result.stdout).toBe("");
 });
+
+stageTest("checks existing output before publishing a partial run", () => {
+  const root = temporaryDirectories.create("azure diagnostics ");
+  const reports = join(root, "reports");
+  mkdirSync(reports);
+  const marker = join(root, "fixture");
+  writeFileSync(marker, "synthetic");
+  const collectPartial = () =>
+    runStep(collect, {
+      SCAN_DIRECTORY: join(root, "missing"),
+      REPORT_DIRECTORY: reports,
+    });
+  for (const name of ["scan.log", "result.json", "export.log"])
+    writeFileSync(join(reports, name), "synthetic");
+  expect(collectPartial().stdout).toBe(reportsReady);
+  symlinkSync(marker, join(reports, "results.sarif"));
+  const result = collectPartial();
+  expect(result.status).not.toBe(0);
+  expect(result.stdout).toBe("");
+});
+
+stageTest(
+  "refuses unexpected output instead of publishing the whole directory",
+  () => {
+    const reports = temporaryDirectories.create("azure extra ");
+    writeFileSync(join(reports, "other.json"), "{}");
+    const result = runStep(collect, { REPORT_DIRECTORY: reports }, [
+      "report.md",
+    ]);
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe("");
+  },
+);
 
 test("publishes after a failed scan only if staging succeeds", () => {
   expect(collect.condition).toBe(
