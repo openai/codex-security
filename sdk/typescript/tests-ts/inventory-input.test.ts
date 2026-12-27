@@ -16,6 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, join, parse, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { gitText, nodeCommand } from "./support/shell.js";
 import { git } from "./git-fixture.js";
@@ -1431,6 +1432,37 @@ for (const mode of ["revisions", "local-patch"]) {
     },
   );
 }
+test("selected revisions list deleted and renamed files in a partial clone", () => {
+  const f = fixture();
+  git(f.repo, "config", "uploadpack.allowFilter", "true");
+  f.write("deleted.py", "delete\n");
+  f.write("renamed.py", "const value = 1;\n".repeat(20));
+  const base = f.commit();
+  rmSync(join(f.repo, "deleted.py"));
+  git(f.repo, "mv", "renamed.py", "moved.py");
+  f.write("moved.py", "const value = 1;\n".repeat(20) + "edited\n");
+  f.commit();
+  // The clone has the selected revision's files, but none of the base blobs.
+  const clone = join(f.root, "partial");
+  git(
+    f.root,
+    "clone",
+    "-q",
+    "--filter=blob:none",
+    pathToFileURL(f.repo).href,
+    clone,
+  );
+  const missing = git(clone, "rev-list", "--objects", "--missing=print", base);
+  expect(missing.match(/^\?/gmu)).toHaveLength(2);
+
+  const files = f.success(inventory, [
+    "--repo",
+    clone,
+    ...diffScopeArgs(base, "revisions"),
+  ]);
+  expect(lines(files)).toEqual(["deleted.py", "moved.py", "renamed.py"]);
+});
+
 test("local diff retains the historical text when a rename destination cannot be reviewed", () => {
   const f = fixture();
   f.write("moved.py", "still selectable\n");

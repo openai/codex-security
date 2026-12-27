@@ -505,12 +505,13 @@ export async function generateInventory(
       let preview = "";
       if (samples.has(path)) {
         const sample = blobs[samples.get(path)!];
-        if (!sample)
+        // A partial clone can omit a deleted file, which has no preview anyway.
+        if (!sample && status !== "D")
           throw new Error(
-            `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
+            `Unable to read committed diff blob: ${head}:${path}`,
           );
-        if (sample.binary) continue;
-        preview = sample.preview;
+        if (sample?.binary) continue;
+        preview = sample?.preview ?? "";
       } else {
         const absolute = append(repo, path);
         if (!regular(absolute)) continue;

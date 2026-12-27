@@ -1320,7 +1320,9 @@ export function diffArgs(args: string[]) {
     "--ignore-submodules=all",
     "--raw",
     "-z",
-    "--diff-filter=ACMRDT",
+    // Rename detection reads base blobs, which a partial clone can omit.
+    "--no-renames",
+    "--diff-filter=AMDT",
     ...args,
     "--",
   ];
@@ -1331,10 +1333,7 @@ export function diffEntries(fields: string[]) {
   for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
     const status = operation[0];
-    // Keep the removed regular path even when Git detects a rename.
     const regular = before.startsWith(":100");
-    if (status === "R" && regular) entries.push([fields[index], "D"]);
-    if (status === "R" || status === "C") index++;
     const path = fields[index++];
     if (!path) throw new Error("Missing path in Git diff");
     if (after.startsWith("100")) entries.push([path, status]);
@@ -1378,8 +1377,7 @@ export async function changedPaths(
     if (status === "D") return status;
     const absolute = append(repo, path);
     try {
-      if ((status === "M" || status === "R") && linkedParent(repo, absolute))
-        return status === "M" ? "D" : undefined;
+      if (status === "M" && linkedParent(repo, absolute)) return "D";
       return regular(absolute) ? status : undefined;
     } catch (error) {
       if (!isMissingPathError(error)) throw error;
