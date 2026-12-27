@@ -568,6 +568,18 @@ describe("Cloud publication", () => {
     });
   });
 
+  test("accepts a ChatGPT login that Codex saved with an API key", async () => {
+    const { home, environment } = await credentialFixture();
+    await writeFile(
+      join(home, "auth.json"),
+      JSON.stringify({ ...login, OPENAI_API_KEY: "synthetic-secret" }),
+    );
+    expect(await readCloudCredentials(environment)).toEqual({
+      access_token: login.tokens.access_token,
+      account_id: login.tokens.account_id,
+    });
+  });
+
   test("reports the same login guidance for absent, invalid and unsupported credentials", async () => {
     const { home, environment } = await credentialFixture();
     const path = join(home, "auth.json");
@@ -579,7 +591,13 @@ describe("Cloud publication", () => {
     expect((missing as Error).message).toContain(loginRequired);
     for (const data of [
       "malformed-synthetic-secret",
-      JSON.stringify({ ...login, OPENAI_API_KEY: "synthetic-secret" }),
+      ...["apikey", undefined].map((auth_mode) =>
+        JSON.stringify({
+          ...login,
+          auth_mode,
+          OPENAI_API_KEY: "synthetic-secret",
+        }),
+      ),
       JSON.stringify({ ...login, auth_mode: "personal_access_token" }),
       JSON.stringify({
         ...login,
