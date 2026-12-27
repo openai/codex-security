@@ -5,19 +5,21 @@ import {
   type ScanAuthMode,
   type ScanAuthentication,
 } from "./api.js";
-import { environmentEntry } from "./auth.js";
+import { environmentEntry, withoutProviderKeys } from "./auth.js";
 import {
   deepMerge,
   parseCodexSettings,
   jsonCodexConfig,
   isConfigTable,
   EXTERNAL_CODEX_PROVIDERS,
+  isBedrockProvider,
   isExternalModelProvider,
   modelProviderConfigOverride,
   scanModelProvider,
   type JsonObject,
 } from "./config.js";
 import { AuthenticationRequiredError } from "./errors.js";
+import { declaredProviderEnvironment } from "./scan-environment.js";
 
 /** Resolve a skill's authentication before preparing homes or launching Codex. */
 export function resolveSkillAuthentication(
@@ -92,11 +94,29 @@ export function resolveSkillAuthentication(
       `Set ${providerEnvKey ?? externalProvider.env_key} to run ${options.command} through ${externalProvider.name}.`,
     );
   }
+  const customKey =
+    !commandAuth &&
+    !explicitChatgpt &&
+    !isExternalModelProvider(provider) &&
+    !isBedrockProvider(provider)
+      ? providerEnvKey
+      : undefined;
   let selected = selectedScanEnvironment(
     processEnvironment,
     authentication.method === "command" ? "chatgpt" : options.auth,
     provider,
+    customKey,
   );
+  if (customKey !== undefined) {
+    // Restore only the selected provider's declared spellings and headers.
+    selected = {
+      ...withoutProviderKeys(selected, customKey),
+      ...declaredProviderEnvironment(
+        { selected: providerConfiguration },
+        processEnvironment,
+      ),
+    };
+  }
   if (
     explicitChatgpt &&
     !commandAuth &&
