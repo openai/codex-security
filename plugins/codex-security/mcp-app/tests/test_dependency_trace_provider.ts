@@ -462,56 +462,44 @@ test(
     assert.deepEqual(flow.next, []);
   },
 );
-test("source and manifest discovery exclude matching documentation", async (t) => {
+test("discovery skips docs and keeps container filename variants as text leads", async (t) => {
   if (!rg) return t.skip("rg required");
   const root = await testDirectories(t).create("trace-discovery-");
-  await writeSources(root, {
-    "docs/guide.md": "image_lib decode\n",
-    "batch/consumer.js": "decoder.decode(input);\n",
-    "preview/consumer.js": "decoder.decode(input);\n",
-    "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
-    "preview/package.json": '{"dependencies":{"image_lib":"1"}}\n',
-  });
-  const provider = localProvider(root);
-  for (const [scope, filename] of [
-    [search, "consumer.js"],
-    [{ ...search, symbol: undefined }, "package.json"],
-  ] as const) {
-    const result = await provider.run(scope, signal);
-    const expected = [`batch/${filename}`, `preview/${filename}`];
-    assert.equal(result.complete, true, result.reason ?? "incomplete search");
-    assert.deepEqual(result.next.map(({ path }) => path).sort(), expected);
-    assert.deepEqual(
-      result.textMatches?.map(({ source }) => source).sort(),
-      expected,
-    );
-  }
-});
-
-test("manifest discovery treats container filename variants as text leads", async (t) => {
-  if (!rg) return t.skip("rg required");
-  const root = await testDirectories(t).create("trace-container-files-");
   const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
-  const files = {
+  const containers = {
     Dockerfile: recipe,
     "ci.Containerfile": recipe,
     "deploy/Containerfile.ci": recipe,
     "deploy/Dockerfile.prod": recipe,
     "prod.Dockerfile": recipe,
   };
-  await writeSources(root, files);
-  const result = await localProvider(root).run(
+  await writeSources(root, {
+    ...containers,
+    "docs/guide.md": "image_lib decode ffmpeg\n",
+    "batch/consumer.js": "decoder.decode(input);\n",
+    "preview/consumer.js": "decoder.decode(input);\n",
+    "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
+    "preview/package.json": '{"dependencies":{"image_lib":"1"}}\n',
+  });
+  const provider = localProvider(root);
+  async function check(scope: TraceScope, next: string[], matches = next) {
+    const result = await provider.run(scope, signal);
+    assert.equal(result.complete, true, result.reason ?? "incomplete search");
+    assert.deepEqual(result.next.map(({ path }) => path).sort(), next);
+    assert.deepEqual(
+      result.textMatches?.map(({ source }) => source).sort(),
+      matches,
+    );
+  }
+  await check(search, ["batch/consumer.js", "preview/consumer.js"]);
+  await check({ ...search, symbol: undefined }, [
+    "batch/package.json",
+    "preview/package.json",
+  ]);
+  await check(
     { kind: "manifests", package: "ffmpeg", path: "." },
-    signal,
-  );
-  assert.equal(result.complete, true, result.reason ?? "incomplete search");
-  assert.deepEqual(
-    result.next.map(({ path }) => path),
     ["Dockerfile"],
-  );
-  assert.deepEqual(
-    result.textMatches?.map(({ source }) => source).sort(),
-    Object.keys(files).sort(),
+    Object.keys(containers).sort(),
   );
 });
 
