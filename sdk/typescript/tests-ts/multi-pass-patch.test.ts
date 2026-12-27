@@ -1426,6 +1426,33 @@ test.each([true, false])(
   },
 );
 
+test.each([true, false])(
+  "multi-pass compares hydrated LFS assets by identity (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    const repo = f.repository;
+    const file = join(repo, "asset.bin");
+    const data = trackLfsPointers(repo);
+    await writeFile(file, data);
+    const run = () =>
+      f.cli([...checkExisting, ...(publish ? ["--create-pr"] : [])], {
+        runCodex: existingFixRun(f.codex),
+      });
+    const clean = await run();
+    expect(clean.exitCode, clean.stderr).toBe(0);
+    expect(clean.result.patches[0].status).toBe("already_fixed");
+    expect(await readFile(file)).toEqual(data);
+    data[0] = 11;
+    await writeFile(file, data);
+    const edited = await run();
+    expect(edited.exitCode).toBe(2);
+    expect(edited.result.error.message).toContain(
+      publish ? "clean working tree" : "checkout changed",
+    );
+    expect(await readFile(file)).toEqual(data);
+  },
+);
+
 test("multi-pass keeps files left out of a sparse checkout", async () => {
   const f = await fixture();
   const repo = f.repository;
@@ -1518,33 +1545,6 @@ test.each([
     });
     expect(batch.exitCode, batch.stderr).toBe(0);
     expect(git(repo, "status", "--porcelain")).toBe(status);
-  },
-);
-
-test.each([true, false])(
-  "multi-pass compares hydrated LFS assets by identity (publish=%p)",
-  async (publish) => {
-    const f = await fixture();
-    const repo = f.repository;
-    const file = join(repo, "asset.bin");
-    const data = trackLfsPointers(repo);
-    await writeFile(file, data);
-    const run = () =>
-      f.cli([...checkExisting, ...(publish ? ["--create-pr"] : [])], {
-        runCodex: existingFixRun(f.codex),
-      });
-    const clean = await run();
-    expect(clean.exitCode, clean.stderr).toBe(0);
-    expect(clean.result.patches[0].status).toBe("already_fixed");
-    expect(await readFile(file)).toEqual(data);
-    data[0] = 11;
-    await writeFile(file, data);
-    const edited = await run();
-    expect(edited.exitCode).toBe(2);
-    expect(edited.result.error.message).toContain(
-      publish ? "clean working tree" : "checkout changed",
-    );
-    expect(await readFile(file)).toEqual(data);
   },
 );
 
