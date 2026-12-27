@@ -119,12 +119,8 @@ test("local diffs match the inventory when a link replaces a directory", async (
   git("add", "src");
   cpSync(source, join(dir, "outside"), { recursive: true });
   renameSync(source, join(root, "moved"));
-  const moved = ["moved/new.ts", "moved/old.ts"];
-  for (const [destination, expected] of [
-    ["moved", [...moved, "src/old.ts"]],
-    [join(dir, "outside"), [...moved, "src/new.ts", "src/old.ts"]],
-    ["src", [...moved, "src/old.ts"]],
-  ] as const) {
+  const expected = ["moved/new.ts", "moved/old.ts", "src/old.ts"];
+  for (const destination of ["moved", join(dir, "outside"), "src"]) {
     symlinkSync(destination, source);
     assert.deepEqual(diffPaths(gitPath, root, working), expected);
     const inventory = await changedPaths(root, "HEAD", "HEAD", "worktree");

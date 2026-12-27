@@ -1376,12 +1376,11 @@ export function localChange(
   if (status === "D") return [path, status];
   const absolute = append(repo, path);
   try {
-    const linked = linkedParent(repo, absolute);
-    if (linked && status === "M") return [path, "D"];
-    if ((linked && status === "R") || !regular(absolute)) return;
+    // Files below a directory that became a link are gone, even if staged.
+    if (linkedParent(repo, absolute))
+      return status === "M" ? [path, "D"] : undefined;
     // Findings use the name on disk, which can differ from the name in Git.
-    const file = canonical(absolute);
-    return [isWithin(repo, file) ? inside(repo, file) : path, status];
+    if (regular(absolute)) return [inside(repo, canonical(absolute)), status];
   } catch (error) {
     if (!isMissingPathError(error)) throw error;
   }

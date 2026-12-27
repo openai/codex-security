@@ -1593,11 +1593,9 @@ fs.openSync = (path, ...args) => {
   const ranked = f.rows(ranking, rankArgs(base, "local-patch"), env);
   expect(ranked.map(({ path, preview }) => [path, preview])).toEqual([
     ["outside/changed", ""],
-    ["outside/source", ""],
-    ["target/source", "allowed"],
   ]);
   const files = f.success(inventory, diffScopeArgs(base, "local-patch"), env);
-  expect(lines(files)).toEqual(["outside/changed", "target/source"]);
+  expect(lines(files)).toEqual(["outside/changed"]);
   expect(readFileSync(marker, "utf8")).toBe("untouched");
 });
 
