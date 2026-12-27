@@ -3694,6 +3694,7 @@ export async function main(
   let renderedOutput: string | undefined;
   let structuredError = false;
   let scanOutput: ScanOutput | undefined;
+  let terminalScanToon = false;
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
@@ -3770,6 +3771,8 @@ export async function main(
         !!jsonFormat &&
         filters.length > 0;
       const outputFormat = keepTotals ? jsonFormat : scanFormat;
+      terminalScanToon =
+        output.isTTY === true && (outputFormat ?? format) === "toon";
       if (!outputFormat) return data;
       // Incur can't return data and an error together. Give it no scan data
       // to format, and use only its command metadata (including notices).
@@ -10557,20 +10560,25 @@ export async function main(
   )
     return exitCode;
   try {
-    if (scanOutput) {
-      const response = fullOutput
-        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
-        : { data: scanOutput.data };
-      await writeCliOutput(
-        output,
-        formatOutputView(
+    if (scanOutput || terminalScanToon) {
+      // Incur already formatted and paginated compact scan results.
+      let formatted = frameworkOutput;
+      if (scanOutput) {
+        const response = fullOutput
+          ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+          : { data: scanOutput.data };
+        formatted = formatOutputView(
           response,
           scanOutput.format,
           fullOutput,
           frameworkFlags.tokenView,
-        ),
+        );
+      }
+      await writeCliOutput(
+        output,
+        terminalScanToon ? escapeReportOutput(formatted, "toon") : formatted,
       );
-      return scanOutput.exitCode;
+      return scanOutput?.exitCode ?? exitCode;
     }
     // Incur can add a stale-skills CTA after the logs handler returns.
     const logOutput =

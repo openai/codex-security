@@ -306,6 +306,39 @@ test("accepts token-truncated full-output data", async () => {
   expect(output.data).toContain("[truncated: showing tokens 2");
 });
 
+test("escapes controls only in terminal TOON scan output after pagination", async () => {
+  const result = fakeResult(["high"]);
+  const title = "C1\u009b0mMARK";
+  result.findings.findings[0]!.title = title;
+  async function scan(tty: boolean, ...flags: string[]) {
+    const { stdout } = await expectCliExit(
+      0,
+      ["scan", ...flags],
+      dependencies({ result }),
+      { stdout: tty },
+    );
+    return stdout;
+  }
+  const toon = "--format=toon";
+  const piped = await scan(false, toon);
+  expect(piped.includes(title)).toBe(true);
+  const json = await scan(false, "--json");
+  expect((await scan(true, "--json")) === json).toBe(true);
+  const count = Number(await scan(false, toon, "--token-count"));
+  expect(Number(await scan(true, toon, "--token-count"))).toBe(count);
+
+  const window = ["--token-offset=1", `--token-limit=${count - 2}`];
+  for (const flags of [[], window, [...window, "--full-output"]]) {
+    const displayed = await scan(true, toon, ...flags);
+    expect(displayed.includes("\u009b")).toBe(false);
+    expect(displayed).toContain("C1\\u009b0mMARK");
+    if (flags.length === 0)
+      expect(displayed).toBe(piped.replace(title, '"C1\\u009b0mMARK"'));
+    else
+      expect(displayed).toContain(`showing tokens 1–${count - 1} of ${count}`);
+  }
+});
+
 async function runInvalid(args: string[]) {
   const onConfig = mock(throwing("Invalid arguments reached the scanner."));
   const output = await run(args, { onConfig }, 2);
