@@ -1384,6 +1384,11 @@ codex-security scan-components . \
   --output-dir /path/outside/project/results
 ```
 
+Automatic planning skips `scan.exclude_paths` when building the inventory.
+A component such as `Other files` can still name a parent directory that
+contains excluded paths. Use the same configuration when scanning a saved plan
+to keep those exclusions in effect.
+
 Automatic planning and finding matching use the scan's provider and proxy
 settings. With an OpenAI API key, they check the dedicated Codex Security
 home for workspace policy, including on the first run.
