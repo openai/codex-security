@@ -68,10 +68,13 @@ test("npm and pnpm require the npmmirror CDN host and the locked release", () =>
   const tarball = "codec/1.0.0/codec-1.0.0.tgz";
   for (const [name, resolved, matches] of [
     ["codec", `${cdn}/${tarball}`, true],
+    ["@lib/codec", `${cdn}/@lib/${tarball}?cache=1`, true],
     ["@lib/codec", `${cdn}/%40lib/${tarball}`, true],
     ["fork", `${cdn}/${tarball}`, false],
     ["codec", `${cdn}/codec/2.0.0/codec-2.0.0.tgz`, false],
     ["codec", `https://example.org/packages/${tarball}`, false],
+    ["codec", `https://cdn.npmmirror.com:8443/packages/${tarball}`, false],
+    ["codec", `https://cdn.npmmirror.com\\fork/packages/${tarball}`, false],
   ] as const) {
     const expected: PackagePin[] = matches
       ? [{ ecosystem: "npm", name, version }]

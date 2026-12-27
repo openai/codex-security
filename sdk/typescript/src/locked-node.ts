@@ -11,13 +11,16 @@ function registryTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
   // Private tarball servers can use the same generic packages/ layout.
-  const { name, version } = pin;
-  if (
-    path?.startsWith("packages/") &&
-    path.replace("%40", "@") ===
-      `packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
-  )
-    return URL.parse(url)?.host === "cdn.npmmirror.com";
+  if (path?.startsWith("packages/")) {
+    const cdn = URL.parse(url);
+    const { name, version } = pin;
+    if (
+      cdn?.host === "cdn.npmmirror.com" &&
+      cdn.pathname.replace("%40", "@") ===
+        `/packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
+    )
+      return true;
+  }
   return (
     path?.includes("/-/", 1) ||
     path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`
