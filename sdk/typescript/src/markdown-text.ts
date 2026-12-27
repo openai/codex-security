@@ -1,15 +1,14 @@
-// Quotes and list items can contain every kind of block.
-const start = /^(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*/u.source;
 const skipped = [
-  // An indented block.
-  start + /(?: {4}|\t).*/u.source,
-  // A fenced block. It ends at a line with only a fence that is at least as
-  // long, or at the end of the text.
-  start +
-    /(?<fence>`{3,}(?!.*`)|~{3,}).*(?:\r?\n[^]*?^[ \t>]*\k<fence>[`~]*[ \t]*$|[^]*)/mu
-      .source,
+  // A fenced block with the same indentation on all of its lines.
+  /^(?<indent> *)(?<fence>(?<mark>[`~])\k<mark>{2,})(?!\k<mark>|(?<=`).*`).*\n(?:(?:[ \t\r]*|\k<indent>(?! *\k<fence>\k<mark>*[ \t\r]*$)(?=.*\S).*)\n)*\k<indent>\k<fence>\k<mark>*[ \t\r]*$/mu
+    .source,
+  // The end of any other fenced block depends on the list or quote around it.
+  // Leave the rest of the text as it is.
+  /^(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*(?:`{3,}(?!.*`)|~{3})[^]*/mu.source,
+  // An indented block, which can be in a list or quote.
+  /^(?:[ \t>]|[-+*][ \t]|\d+[.)][ \t])*(?: {4}|\t).*/mu.source,
   // A code span. It ends at an equally long run of backticks in the same block.
-  /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`)|\n(?![ \t>]*(?:$|`{3}|~{3}|#{1,6}[ \t]|[-+*][ \t]|\d+[.)][ \t])))*\k<ticks>(?!`)|`+/mu
+  /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`)|(?<!^[ \t>]*#{1,6}[ \t].*)\n(?![ \t>]*(?:$|`{3}|~{3}|#{1,6}[ \t]|[-+*][ \t]|\d+[.)][ \t])))*\k<ticks>(?!`)|`+/mu
     .source,
   // An autolink. A mailbox can start just after inline code, and a URL can
   // contain escapes or whole code spans.

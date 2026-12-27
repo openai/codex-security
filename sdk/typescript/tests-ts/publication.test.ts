@@ -525,7 +525,7 @@ test("shows names with underscores as written in a Linear issue", async () => {
     summary: "summary __proto__, https://example.test/_next_/page",
     rootCause: { summary: "root cause __proto__", code: "x.__proto__" },
     remediation:
-      '1. remediation __proto__\n2. test `merge_deep` and _only_\n   ```py\n   ticks = "```" + __doc__\n   ```\n\n```py\nprint(__name__)\n````\n\nafter __slots__ and a ` tick\n\n```js\ntick = "`";\nmodule.__esModule\n```\n\n> quoted\n>\n>     __main__()',
+      '1. remediation __proto__\n2. test `merge_deep` and _only_\n   ```py\n   ticks = "```" + __doc__\n   ```\n\n```py\n```~\nprint(__name__)\n````\n\nafter __slots__ and a ` tick\n\n```js\ntick = "`";\nmodule.__esModule\n```\n\n> quoted\n>\n>     __main__()',
     validation: { summary: "validation __proto__", method: "run __main__.py" },
     attackPath: {
       summary:
@@ -533,7 +533,11 @@ test("shows names with underscores as written in a Linear issue", async () => {
       limitations: ["limit __proto__"],
     },
     codeEvidence: [
-      { ...canonical("a()"), label: "__init__", explanation: "why __proto__" },
+      {
+        ...canonical("a()"),
+        label: "__init__",
+        explanation: "why __proto__\n\n- run\n\n    ```py\n  __all__\n  ```",
+      },
     ],
   } satisfies Partial<Finding>);
   await writeJson(findings, document);
@@ -575,6 +579,7 @@ test("shows names with underscores as written in a Linear issue", async () => {
     "limit __proto__",
     "<h3>__init__</h3>",
     "why __proto__",
+    "__all__\n",
     "src, pkg/__init__.py",
     "src/__tests__, app/[id]/page.tsx",
   ])
