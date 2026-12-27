@@ -522,8 +522,13 @@ test("shows names with underscores as written in a Linear issue", async () => {
   const findings = join(directory, "findings.json");
   const document = await readJson<FindingsDocument>(findings);
   Object.assign(document.findings[0]!, {
-    summary: "summary __proto__, https://example.test/_next_/page",
-    rootCause: { summary: "root cause __proto__", code: "x.__proto__" },
+    summary:
+      "summary __proto__, https://example.test/_next_/page\n\n<pre>\n__b__\n</pre>",
+    rootCause: {
+      summary:
+        "root cause __proto__\n\na | b\n--- | ---\n1 ` | `__c__` and 2 `",
+      code: "x.__proto__",
+    },
     remediation:
       '1. remediation __proto__\n2. test `merge_deep` and _only_\n   ```py\n   ticks = "```" + __doc__\n   ```\n\n```py\n```~\nprint(__name__)\n````\n\nafter __slots__\n\n```js\ntick = "`";\nmodule.__esModule\n```\n\n> quoted\n>\n>     __main__()\n\na ` tick',
     validation: {
@@ -536,6 +541,7 @@ test("shows names with underscores as written in a Linear issue", async () => {
       limitations: [
         "limit __proto__",
         "a [link](https://example.test/`) to `__a__`",
+        'a [title](https://example.test/ "a ` tick") to `__d__`',
         "__before__\n\nover `__b__\n    ~~~\n` lines",
       ],
     },
@@ -568,7 +574,9 @@ test("shows names with underscores as written in a Linear issue", async () => {
   for (const text of [
     "summary __proto__",
     'href="https://example.test/_next_/page"',
+    "<pre>\n__b__\n</pre>",
     "root cause __proto__",
+    "<code>__c__</code> and 2 `",
     "x.__proto__",
     "<li>remediation __proto__</li>",
     "<li>test <code>merge_deep</code> and _only_",
@@ -587,6 +595,7 @@ test("shows names with underscores as written in a Linear issue", async () => {
     "__dict__\n",
     "limit __proto__",
     "to <code>__a__</code>",
+    "to <code>__d__</code>",
     "__before__",
     "over <code>__b__ ~~~ </code> lines",
     "<h3>__init__</h3>",

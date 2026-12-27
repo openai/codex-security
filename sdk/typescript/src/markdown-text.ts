@@ -5,16 +5,19 @@ const code =
   /(?<ticks>`+)(?!`)(?:[^`\n]|(?!\k<ticks>(?!`))`+(?!`))*\k<ticks>(?!`)/u
     .source;
 const text = /\\[^\n]|[^\\`\n]|\\$/mu.source;
-const target = /(?<!\\)(?:\]\(|<)[^\s`]*/u.source;
+const target = /(?<!\\)(?:\]\([^)`\n]*|<[a-z/!?][^>`\n]*|(?:\]\(|<)[^\s`]*)/u
+  .source;
 // A line that closes all of its backticks and has none in a link target.
 const closed = `(?:${text}|(?=\`)(?<!${target})${code.replaceAll("ticks", "run")})*$`;
+// The first two lines of a table. Code cannot continue in the next cell.
+const table = /[^\n]*\n(?=[^\n]*\|)[ \t>]*[|:-][-:| \t]*$/mu.source;
 const skipped = [
   // A fenced block with the same indentation on all of its lines.
   /^(?<indent> *)(?<fence>(?<mark>[`~])\k<mark>{2,})(?!\k<mark>|(?<=`).*`).*\n(?:(?:[ \t\r]*|\k<indent>(?! *\k<fence>\k<mark>*[ \t\r]*$)(?=.*\S).*)\n)*\k<indent>\k<fence>\k<mark>*[ \t\r]*$/mu
     .source,
   // After any other fence or line, the end of the code depends on the text
   // around it. Leave the rest as it is.
-  `^(?:${prefix}~{3}|(?!${closed}))[^]*`,
+  `^(?:${prefix}(?:~{3}|<[a-z/!?])|${table}|(?!${closed}))[^]*`,
   // An indented block, which can be in a list or quote.
   `^${prefix}(?: {4}|\\t).*`,
   code,
