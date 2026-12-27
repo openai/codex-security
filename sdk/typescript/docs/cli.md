@@ -2340,6 +2340,11 @@ Run `gh auth login`, then `codex-security bulk-scan` for interactive GitHub
 selection. It lists repositories pushed in the last 90 days, excluding forks
 and archives, asks where to save results, and saves the selection as `repositories.csv`.
 Pass `--output-dir DIR` to set the initial answer in the wizard.
+Use a directory you control. The wizard shows the resolved destination and
+stops if the directory changes during confirmation. On Windows, saving the
+inventory requires Windows PowerShell and a volume that supports private file
+permissions. The first scan uses your confirmed selection. Keep the CSV for
+subsequent runs and recovery.
 Private checkouts use your GitHub CLI login.
 
 For CI, provide a UTF-8 CSV with `id`, `repository`, and a full commit `revision`.

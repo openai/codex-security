@@ -8004,6 +8004,7 @@ export async function main(
             currentDirectory,
           );
           let inputPath: string;
+          let inventory: string | undefined;
           let outputDir: string;
           let githubHost: string | undefined;
           if (args.input === undefined) {
@@ -8019,6 +8020,7 @@ export async function main(
             );
             if (wizard === null) return;
             inputPath = wizard.inputPath;
+            inventory = wizard.inventory;
             outputDir = wizard.outputDir;
             githubHost = wizard.githubHost;
           } else {
@@ -8048,6 +8050,7 @@ export async function main(
           let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
             inputPath,
+            inventory,
             outputDir,
             environment: dependencies.environment,
             ...(githubHost === undefined ? {} : { githubHost }),

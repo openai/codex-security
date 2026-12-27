@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   chmod,
   lstat,
@@ -9,9 +10,11 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { renameSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import Papa from "papaparse";
 import { Octokit } from "@octokit/core";
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   pickerSource,
   runBulkScanWizard,
@@ -179,11 +182,31 @@ describe("bulk scan repository discovery", () => {
     );
     const outputDir = join(root, "security-scans");
     expect(result).toEqual({
+      inventory: await readFile(join(outputDir, "repositories.csv"), "utf8"),
       inputPath: join(outputDir, "repositories.csv"),
       outputDir,
       githubHost: "github.acme.example",
     });
     const csv = await readFile(result!.inputPath, "utf8");
+    if (process.platform === "win32") {
+      const acl = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "[IO.File]::GetAccessControl($env:INVENTORY).AreAccessRulesProtected",
+        ],
+        {
+          env: { ...process.env, INVENTORY: result!.inputPath },
+          encoding: "utf8",
+        },
+      );
+      expect(acl.status, acl.stderr).toBe(0);
+      expect(acl.stdout.trim()).toBe("True");
+    } else {
+      expect((await lstat(result!.inputPath)).mode & 0o077).toBe(0);
+    }
     expect(csv.trim().split(/\r?\n/u).slice(1)).toEqual([
       `team--one,https://github.acme.example/team/one.git,${REVISION}`,
       `team--two,https://github.acme.example/team/two.git,${REVISION}`,
@@ -339,6 +362,117 @@ describe("bulk scan repository discovery", () => {
         "changed during confirmation",
       );
       expect(await readdir(other)).toEqual([]);
+    },
+  );
+
+  test("a late directory swap cannot redirect inventory creation", async () => {
+    const root = await temporaryDirectory();
+    const other = await temporaryDirectory();
+    const output = join(root, "security-scans");
+    await mkdir(output, { mode: 0o700 });
+    const { dependencies } = wizard(root);
+    const serialize = Papa.unparse;
+    using _swap = spyOn(Papa, "unparse").mockImplementationOnce((...args) => {
+      renameSync(output, join(root, "original"));
+      symlinkSync(other, output, "junction");
+      return serialize(...args);
+    });
+
+    const error = await runBulkScanWizard(dependencies).catch((e) => e);
+    expect(await readdir(other)).toEqual([]);
+    expect(error).toBeInstanceOf(Error);
+  });
+
+  test.each([
+    "inventory",
+    "nested inventory",
+    "subdirectory",
+    ...(process.platform === "win32" ? ["redirected stream"] : []),
+  ])(
+    "binds %s creation even across a temporary directory replacement",
+    async (target) => {
+      const reviewed = await temporaryDirectory();
+      const replacement = await temporaryDirectory();
+      const moved = join(await temporaryDirectory(), "moved");
+      const nested = target === "nested inventory" ? "parent/child" : "";
+      const anchor = join(reviewed, nested);
+      const other = join(replacement, nested);
+      if (nested) {
+        await mkdir(anchor, { recursive: true, mode: 0o700 });
+        await mkdir(other, { recursive: true, mode: 0o700 });
+      }
+      const outputDir =
+        target === "subdirectory" ? join(anchor, "nested") : anchor;
+      // Intercept the real creation syscall after all checks, then restore
+      // the name before any subsequent identity checks can detect the swap.
+      const hook = `
+        import fs from "node:fs";
+        import cp from "node:child_process";
+        import {syncBuiltinESMExports} from "node:module";
+        const {reviewed, replacement, moved, target} = process.env;
+        const windows = process.platform === "win32";
+        const operation = target === "subdirectory" ? "mkdirSync" :
+          windows ? "execFileSync" : "writeFileSync";
+        const api = operation === "execFileSync" ? cp : fs;
+        const original = api[operation];
+        api[operation] = (...args) => {
+          if (target === "redirected stream") {
+            // Exercise a different opened target while keeping the expected path.
+            process.stderr.write("redirected");
+            args[2].env.INVENTORY = replacement + "/repositories.csv";
+            return original(...args);
+          }
+          try { fs.renameSync(reviewed, moved); }
+          catch (error) {
+            if (!windows || !["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error;
+            process.stderr.write("locked");
+            return original(...args);
+          }
+          process.stderr.write("swapped");
+          fs.renameSync(replacement, reviewed);
+          try { return original(...args); }
+          finally {
+            fs.renameSync(reviewed, replacement);
+            fs.renameSync(moved, reviewed);
+          }
+        };
+        syncBuiltinESMExports();
+      `;
+      const { dev, ino } = await lstat(anchor, { bigint: true });
+      const child = spawnSync(
+        "node",
+        [
+          "--import",
+          "data:text/javascript," + encodeURIComponent(hook),
+          join(import.meta.dirname, "../src/bulk-inventory-writer.ts"),
+          "create-inventory",
+        ],
+        {
+          env: { ...process.env, reviewed, replacement, moved, target },
+          input: JSON.stringify({
+            anchor,
+            outputDir,
+            expected: `${dev}:${ino}`,
+            csv: REVISION,
+          }),
+          encoding: "utf8",
+        },
+      );
+      expect(child.status, child.stderr).toBe(0);
+      if (target === "redirected stream") {
+        expect(child.stderr).toContain("redirected");
+        expect(child.stdout).toContain("Scan output directory changed");
+        expect(await readdir(other)).toEqual([]);
+        return;
+      }
+      expect(child.stderr).toContain(
+        process.platform === "win32" ? "locked" : "swapped",
+      );
+      expect(child.stdout).toBe("created");
+      expect(await readdir(other)).toEqual([]);
+      expect(await readFile(join(outputDir, "repositories.csv"), "utf8")).toBe(
+        REVISION,
+      );
     },
   );
 

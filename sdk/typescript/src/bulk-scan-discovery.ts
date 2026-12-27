@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
+import { createInventory } from "./bulk-inventory-writer.js";
 import { createAuthenticatedGitHub } from "./github.js";
 import {
   requireTrustedOutputAncestor,
@@ -95,6 +97,7 @@ export interface BulkScanDiscoveryDependencies {
 
 export interface BulkScanWizardResult {
   inputPath: string;
+  inventory: string;
   outputDir: string;
   githubHost: string;
 }
@@ -178,54 +181,76 @@ export async function runBulkScanWizard(
       entry: await lstat(path, { bigint: true }).catch(nullIfMissingFile),
     })),
   );
-  await validateWizardOutput(outputDir);
-  prompt.write(
-    `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
-      `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
+  const anchor = reviewed.findLast((item) => item.entry?.isDirectory())!;
+  // Keep the reviewed directory alive across the prompt so its identity cannot be reused.
+  // Linux O_PATH also permits a parent with search but no read permission.
+  const held = await open(
+    anchor.path,
+    process.platform === "win32"
+      ? constants.O_RDONLY
+      : constants.O_DIRECTORY |
+          constants.O_NOFOLLOW |
+          (process.platform === "linux" ? 0x200000 : 0),
   );
-  if (!(await prompt.confirm("Start scanning?", false, signal))) {
-    prompt.write("\nScan canceled.\n");
-    return null;
-  }
-  signal?.throwIfAborted();
-
-  // Walk the reviewed physical path from the root. Exclusive mkdir prevents
-  // following a link that appeared in place of a missing directory.
-  for (const { path, entry } of reviewed) {
-    if (!entry) {
-      await mkdir(path, { mode: 0o700 });
-      continue;
-    }
-    const current = await lstat(path, { bigint: true });
+  try {
+    const info = await held.stat({ bigint: true });
     if (
-      !current.isDirectory() ||
-      current.dev !== entry.dev ||
-      current.ino !== entry.ino
+      !info.isDirectory() ||
+      info.ino !== anchor.entry!.ino ||
+      (process.platform !== "win32" && info.dev !== anchor.entry!.dev)
     ) {
-      throw new Error(
-        `Scan output directory changed during confirmation: ${path}`,
-      );
+      throw new Error(`Scan output directory changed: ${anchor.path}`);
     }
-    if (process.platform !== "win32") {
-      requireTrustedOutputAncestor(
-        { uid: Number(current.uid), mode: Number(current.mode) },
-        path,
-      );
+    await validateWizardOutput(outputDir);
+    prompt.write(
+      `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
+        `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
+    );
+    if (!(await prompt.confirm("Start scanning?", false, signal))) {
+      prompt.write("\nScan canceled.\n");
+      return null;
     }
-  }
-  await validateWizardOutput(outputDir);
-  await writeFile(
-    inputPath,
-    `${Papa.unparse(
+    signal?.throwIfAborted();
+
+    // Recheck the reviewed path and its permissions before creating anything.
+    for (const { path, entry } of reviewed) {
+      if (!entry) continue;
+      const current = await lstat(path, { bigint: true });
+      if (
+        !current.isDirectory() ||
+        current.dev !== entry.dev ||
+        current.ino !== entry.ino
+      ) {
+        throw new Error(
+          `Scan output directory changed during confirmation: ${path}`,
+        );
+      }
+      if (process.platform !== "win32") {
+        requireTrustedOutputAncestor(
+          { uid: Number(current.uid), mode: Number(current.mode) },
+          path,
+        );
+      }
+    }
+    await validateWizardOutput(outputDir);
+    const inventory = `${Papa.unparse(
       repositories.map(({ fullName, url, revision }) => ({
         id: repositoryId(fullName),
         repository: url,
         revision,
       })),
-    )}\n`,
-    { flag: "wx", mode: 0o600, ...(signal === undefined ? {} : { signal }) },
-  );
-  return { inputPath, outputDir, githubHost };
+    )}\n`;
+    await createInventory(
+      anchor.path,
+      anchor.entry!,
+      outputDir,
+      inventory,
+      signal,
+    );
+    return { inputPath, inventory, outputDir, githubHost };
+  } finally {
+    await held.close();
+  }
 }
 
 async function selectGitHubOwner(

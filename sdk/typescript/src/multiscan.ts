@@ -220,6 +220,8 @@ type BulkAttemptResult = RecoveryResult &
 
 export interface MultiscanOptions extends ScanPromptSettings {
   inputPath: string;
+  /** @internal Use the approved rows directly for the first interactive scan. */
+  inventory?: string;
   outputDir: string;
   githubHost?: string;
   knowledgeBasePaths?: string[];
@@ -291,7 +293,7 @@ export async function runMultiscan(
     throw new Error("Multiscan max attempts must be a positive integer.");
   }
   const tasks = parseInventory(
-    await readUtf8File(options.inputPath),
+    options.inventory ?? (await readUtf8File(options.inputPath)),
     dirname(resolveTargetPath(options.inputPath)),
     options.mode,
   );

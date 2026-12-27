@@ -11,6 +11,7 @@ const distModules = [
   "artifact-export",
   "artifact-format",
   "auth",
+  "bulk-inventory-writer",
   "bulk-scan-discovery",
   "bundled-plugin",
   "cli",
