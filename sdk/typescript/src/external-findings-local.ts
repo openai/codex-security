@@ -26,6 +26,7 @@ import {
   matchTrivyCheckout,
 } from "./trivy-import.js";
 import {
+  missingGitValue,
   readGitRemoteNames,
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
@@ -647,17 +648,27 @@ export async function configuredFetchRemotes(
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);
   if (remoteNames === undefined) return [];
-  // Git lists a remote from the user's own config, but get-url rejects it.
-  // Without a URL, ls-remote prints the name, which matches no repository.
-  const readUrls = (name: string, ...options: string[]) =>
-    readGit(["remote", "get-url", ...options, "--", name]).catch(
-      (error: unknown) => {
-        signal?.throwIfAborted();
-        if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
-          throw error;
-        return readGit(["ls-remote", "--get-url", "--", name]);
-      },
-    );
+  const readUrls = async (name: string, ...options: string[]) => {
+    try {
+      return await readGit(["remote", "get-url", ...options, "--", name]);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
+        throw error;
+    }
+    // Git lists a remote from the user's own config, but get-url rejects it.
+    // ls-remote prints only the first URL of a name, but rewrites any URL.
+    // Without a URL it prints the name, which matches no repository.
+    const urls = options.includes("--all")
+      ? await readGit(["config", "--get-all", `remote.${name}.url`]).catch(
+          missingGitValue,
+        )
+      : name;
+    const fetchUrls = urls
+      .split(/\r?\n/u)
+      .map((url) => readGit(["ls-remote", "--get-url", "--", url || name]));
+    return (await Promise.all(fetchUrls)).join("\n");
+  };
   const remotes: ConfiguredFetchRemote[] = [];
   const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
   for (const name of remoteNames.split(/\r?\n/u).filter(Boolean)) {

@@ -1357,10 +1357,25 @@ describe("local normalized scanner findings", () => {
     await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
 
     git("remote", "remove", "upstream");
+    git("config", "--global", "url.https://github.com/.insteadOf", "gh:");
     git("config", "--global", "remote.origin.url", githubUrl);
-    expect((await match(githubUrl)).matchesRepositoryRemote).toBe(true);
+    git("config", "--global", "--add", "remote.origin.url", "gh:example/two");
+    const second = "https://github.com/example/two";
+    expect((await match(githubUrl, second)).matchesRepositoryRemote).toBe(true);
     await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
   });
+
+  test.skipIf(process.platform === "win32")(
+    "refuses invalid UTF-8 in a remote URL of the global Git config",
+    async () => {
+      const { environment, match, prepareSonar } = await fixture();
+      const config = `[remote "origin"]\nurl = ${githubUrl}\xff\n`;
+      await writeFile(environment.GIT_CONFIG_GLOBAL, config, "latin1");
+      const url = githubUrl + "\ufffd";
+      for (const read of [() => match(url), () => prepareSonar({ url })])
+        await expect(read()).rejects.toThrow("valid UTF-8 Git fetch URL");
+    },
+  );
 
   test.each(["HOME", "GIT_CONFIG_GLOBAL"])(
     "isolates concurrent injected %s configurations without redirecting the selected repository",
