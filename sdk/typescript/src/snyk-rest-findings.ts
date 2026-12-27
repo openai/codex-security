@@ -543,24 +543,18 @@ function pageLinkCursor(
 
 function nextCursor(value: unknown, endpoint: URL, current: string | null) {
   if (value === undefined) return null;
-  const links = record(value, "Snyk issue page links");
-  // Snyk also sends this link with the first page.
-  if (links["prev"] != null) {
-    pageLinkCursor(
-      links["prev"],
-      endpoint,
-      "Snyk previous page link",
-      "ending_before",
-    );
-  }
+  const { prev, self, next } = record(value, "Snyk issue page links");
+  // Snyk can include prev on the first page. Check its scope without following it.
+  if (prev != null)
+    pageLinkCursor(prev, endpoint, "Snyk previous page link", "ending_before");
   if (
-    links["self"] != null &&
-    pageLinkCursor(links["self"], endpoint, "Snyk self page link") !== current
+    self != null &&
+    pageLinkCursor(self, endpoint, "Snyk self page link") !== current
   )
     throw new Error("Snyk self page link does not match the requested cursor.");
-  if (links["next"] == null) return null;
+  if (next == null) return null;
   return requiredText(
-    pageLinkCursor(links["next"], endpoint, "Snyk next page link"),
+    pageLinkCursor(next, endpoint, "Snyk next page link"),
     "Snyk next page starting_after cursor",
   );
 }
