@@ -36,7 +36,7 @@
     "strict": true,
     "strictNullChecks": true,
     "target": "ESNext",
-    "types": ["node", "bun"],
+    "types": ["node", "bun-types"],
     "rewriteRelativeImportExtensions": true
   }
 }

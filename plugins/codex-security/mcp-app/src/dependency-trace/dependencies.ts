@@ -140,9 +140,11 @@ function buildDeclarations(
     const [word, ...args] = line.split(/[ \t]+/u);
     const instruction = word.toUpperCase();
     if (instruction === "FROM") {
+      // Flags are case-sensitive. Quotes and escapes must not consume the image.
+      if (/^--platform=(["']?)[^"'\\\s]+\1$/u.test(args[0])) args.shift();
       const from =
-        /^FROM[ \t]+[a-z0-9][a-z0-9._:/@-]*(?:[ \t]+AS[ \t]+([a-z][a-z0-9._-]*))?$/iu.exec(
-          line,
+        /^[a-z0-9][a-z0-9._:/@-]*(?: AS ([a-z][a-z0-9._-]*))?$/iu.exec(
+          args.join(" "),
         );
       stage = from
         ? {

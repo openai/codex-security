@@ -1,4 +1,6 @@
 import {
+  InvalidWorkerDraft,
+  toolMessages,
   WORKER_DRAFT_TOOL,
   writerSettings,
   unavailableWriterError,
@@ -40,7 +42,7 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { writePrivateFile } from "./artifacts.js";
+import { finishWorkerDrafts, writePrivateFile } from "./artifacts.js";
 import { exclusionReference, inlineExclusions } from "../exclusion-alias.js";
 import { jsonForPrompt } from "../codex-prompt.js";
 import {
@@ -53,6 +55,7 @@ import {
   classifyCodexWorkerError,
   codexWorkerStartupError,
   codexWorkerTurnError,
+  deepScanErrorMessage,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import {
@@ -463,7 +466,11 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
         discovery &&
-        this.compactArtifactServer(discovery, includePaths && includePathsFile);
+        this.compactArtifactServer(
+          discovery,
+          includePaths && includePathsFile,
+          deepConfigFile,
+        );
       const preflight = await preflightDeepScanWorkerPermissionProfile({
         ...launchOptions(),
         worker: { model: this.modelSettings.model },
@@ -540,17 +547,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         nativeProfile = profile.name;
         overlayPath = profile.path;
       }
-      const codex =
-        nativeProfile === undefined
-          ? new Codex(codexOptions)
-          : createCodexProfileClient({
-              ...codexOptions,
-              profileName: nativeProfile,
-            });
-      // The pinned SDK defaults missing cache writes to zero; native profiles
-      // preserve field presence before defaulting in our profile adapter.
-      const readUsage = (value: unknown) =>
-        workerTokenUsage(value, nativeProfile === undefined);
+      const limit = artifactServer && config?.stopAfterConsecutiveErrors;
+      // The SDK iterator sends SIGTERM without waiting. A capped worker must
+      // exit before another attempt can resume its thread and reuse its output.
+      const useSdk = nativeProfile === undefined && !limit;
+      const codex = useSdk
+        ? new Codex(codexOptions)
+        : createCodexProfileClient({
+            ...codexOptions,
+            profileName: nativeProfile,
+          });
+      // Only the SDK defaults missing cache writes to zero without marking them.
+      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -597,6 +605,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         let draftCall: CodexWorkerResult["draftCall"] = artifactServer
           ? "unobserved"
           : undefined;
+        let failures = 0;
+        let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
@@ -612,6 +622,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               event.item.tool === WORKER_DRAFT_TOOL
             ) {
               draftCall = event.item.status;
+              if (event.type === "item.completed" && limit) {
+                if (draftCall === "completed") failures = 0;
+                if (draftCall === "failed" && ++failures === limit) {
+                  draftSubmissionFailure = InvalidWorkerDraft.classify(
+                    event.item,
+                  );
+                  await events.return(undefined);
+                }
+              }
             }
             if (
               (event.type === "turn.started" ||
@@ -672,7 +691,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             }
           },
         });
-        if (turn.status !== "completed") {
+        if (turn.status !== "completed" && !draftSubmissionFailure) {
           const detail = turn.lastStreamError
             ? `: ${turn.lastStreamError}`
             : "";
@@ -685,7 +704,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           turnId,
-          usage: readUsage(turn.usage),
+          // A stopped turn has no final usage. Preserve any usage already observed.
+          ...(draftSubmissionFailure
+            ? { draftSubmissionFailure }
+            : { usage: readUsage(turn.usage) }),
           ...(diagnostics.length > 0 && { diagnostics }),
         };
       } catch (error) {
@@ -705,8 +727,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
-      for (const path of [overlayPath, includePathsFile, deepConfigFile]) {
-        if (path !== undefined) await fs.rm(path, { force: true });
+      // A failed revocation must not leave provider credentials behind.
+      // Wait for every cleanup before the coordinator can reuse this output.
+      const cleanup = await Promise.allSettled([
+        overlayPath && fs.rm(overlayPath, { force: true }),
+        deepConfigFile && finishWorkerDrafts(deepConfigFile),
+        includePathsFile && fs.rm(includePathsFile, { force: true }),
+      ]);
+      for (const result of cleanup) {
+        if (result.status === "rejected")
+          throw new DeepScanNonRetryableError(
+            `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
+            { cause: result.reason },
+          );
       }
     }
   }
@@ -714,6 +747,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   private compactArtifactServer(
     request: CodexWorkerRequest,
     includePathsFile?: string,
+    attemptFile?: string,
   ) {
     const scan = this.modelSettings.artifactContext;
     if (!scan) return;
@@ -735,6 +769,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         ],
         env: {
           CODEX_SECURITY_ARTIFACT_ROOT: assigned.root,
+          ...(attemptFile && { CODEX_SECURITY_DRAFT_ATTEMPT: attemptFile }),
           CODEX_SECURITY_REPO_ROOT: scan.repoRoot,
           CODEX_SECURITY_ARTIFACT_LAYOUT: assigned.layout,
           CODEX_SECURITY_SCAN_ID: scan.scanId,
@@ -883,17 +918,7 @@ export function appendItemDiagnostic(
       item.server === "codex_security_artifacts") &&
     typeof item.tool === "string"
   ) {
-    const messages = [
-      ...(isRecord(item.error) ? [item.error.message] : []),
-      ...(isRecord(item.result) && Array.isArray(item.result.content)
-        ? item.result.content.flatMap((content) =>
-            isRecord(content) && content.type === "text" ? [content.text] : [],
-          )
-        : []),
-    ].filter(
-      (message): message is string =>
-        typeof message === "string" && message.length > 0,
-    );
+    const messages = toolMessages(item.result, item.error);
     const reason = isRecord(item.result)
       ? "returned an error"
       : isRecord(item.error)
