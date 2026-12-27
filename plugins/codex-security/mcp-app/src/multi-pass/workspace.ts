@@ -47,7 +47,7 @@ export interface WorkspaceSource {
     ): Promise<Workspace>;
   };
   cache?: {
-    alternates?: Promise<string>;
+    history?: ReturnType<typeof gitHistory>;
     slots?: Map<number, Promise<Workspace>>;
   };
   git: string;
@@ -121,11 +121,13 @@ export function localGit(
 
 type Git = ReturnType<typeof localGit>;
 
-async function gitAlternates(source: WorkspaceSource) {
+async function gitHistory(source: WorkspaceSource) {
   const origin = localGit(source, source.repository);
-  const objects = (
-    await origin("rev-parse", "--path-format=absolute", "--git-path", "objects")
+  // Linked worktrees share both the object store and the shallow boundary.
+  const common = (
+    await origin("rev-parse", "--path-format=absolute", "--git-common-dir")
   ).replace(/\r?\n$/u, "");
+  const objects = join(common, "objects");
   const alternates = source.snapshotObjects
     ? [objects, source.snapshotObjects]
     : [objects];
@@ -133,7 +135,10 @@ async function gitAlternates(source: WorkspaceSource) {
     throw new CodexSecurityError(
       "Git object directory cannot contain a line break.",
     );
-  return alternates.join("\n") + "\n";
+  return {
+    alternates: alternates.join("\n") + "\n",
+    shallow: await readFile(join(common, "shallow")).catch(nullIfMissingFile),
+  };
 }
 
 export interface SubmoduleSnapshot {
@@ -361,7 +366,8 @@ export async function checkout(
     const metadata = join(worktree, ".git");
     const command = localGit(source, worktree, metadata);
     const cache = source.cache ?? {};
-    const alternates = await (cache.alternates ??= gitAlternates(source));
+    const { alternates, shallow } = await (cache.history ??=
+      gitHistory(source));
     // Borrow immutable Git objects only. Refs, index and working files are private.
     await command(
       "init",
@@ -372,6 +378,8 @@ export async function checkout(
     if (source.autocrlf)
       await command("config", "core.autocrlf", source.autocrlf);
     await writeFile(join(metadata, "objects/info/alternates"), alternates);
+    // The oldest commits of a shallow clone name parents that it does not have.
+    if (shallow) await writeFile(join(metadata, "shallow"), shallow);
   }
 
   const reusePatch = previous && !solver && patch === previous.patch;

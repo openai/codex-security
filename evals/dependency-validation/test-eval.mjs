@@ -560,6 +560,16 @@ test("the optional suite grades a caller's actual route and config in the same a
   const gradeHosted = () =>
     gradeSnapshot(hosted, scenario, repo, commit, { hosted: true });
   assert.equal(gradeHosted().pass, true);
+  issue.analyses[0].coverage.limitations.push("Unchecked caller");
+  assert.equal(gradeHosted().pass, false);
+  issue.analyses[0].coverage.limitations.pop();
+  const unknown = { ...complete, location: "worker", verdict: "unknown" };
+  assert.equal(grade([complete, unknown]).pass, true);
+  issue.findings.push({ ...issue.findings[0], ...unknown });
+  issue.result.findingRefs.push(1);
+  assert.equal(gradeHosted().verdictLabelCorrect, false);
+  issue.findings.pop();
+  issue.result.findingRefs.pop();
   assert.throws(
     () => gradeSnapshot(hosted, scenario, repo, commit),
     /final result review/u,
@@ -574,6 +584,22 @@ test("the optional suite grades a caller's actual route and config in the same a
   assert.equal(untraced.pass, false);
   assert.match(untraced.errors.join(" "), /checkout tracer outcome/);
   assert.equal(untraced.verdictLabelCorrect, true);
+  const other = { ...complete, location: "worker" };
+  assert.equal(grade([complete, other]).pass, true);
+  const positive = { ...other, verdict: "potentially_exploitable" };
+  assert.deepEqual(grade([complete, positive]).errors, [
+    "final result contradicts findings or coverage",
+  ]);
+  const falseAlarm = grade([positive, complete]);
+  assert.equal(falseAlarm.pass, false);
+  assert.equal(falseAlarm.verdictLabelCorrect, false);
+  assert.equal(falseAlarm.location, "inbox");
+  assert.deepEqual(falseAlarm.errors, ["expected final result ruled_out"]);
+  const undecided = buildReport([complete]);
+  undecided.vulnerabilities[0].result.verdict = "unknown";
+  assert.deepEqual(gradeSnapshot(undecided, scenario, repo, commit).errors, [
+    "expected final result ruled_out",
+  ]);
   const split = grade([
     { ...caller, evidence: [guard] },
     { ...caller, location: "other", evidence: [config] },

@@ -255,7 +255,8 @@ async function runHelper(): Promise<void> {
       console.log(workbenchHelp(command));
       return;
     }
-    const input = decodeUtf8(readFileSync(0));
+    // PowerShell can prefix piped input with a BOM; 5.1 can add two.
+    const input = decodeUtf8(readFileSync(0)).replace(/^\uFEFF+/u, "");
     let result: unknown;
     if (command === "workbench-cli") {
       const { workbenchCli } = await import("./src/workbench/cli");

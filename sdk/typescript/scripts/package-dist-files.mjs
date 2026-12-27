@@ -225,6 +225,7 @@ const distModules = [
   "lead-tools",
   "locked-node",
   "locked-packages",
+  "maven-project",
   "linear",
   "models",
   "multiscan",

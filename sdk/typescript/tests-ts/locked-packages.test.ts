@@ -100,6 +100,10 @@ name = "codec"
 version = ">=2.0"
 source = {registry = "https://pypi.org/simple"}`,
     ],
+    [
+      "uv.lock",
+      '[[package]]\nname = "private"\nsource = { registry = "https://private.example" }',
+    ],
     ["Cargo.lock", "package = 1"],
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
