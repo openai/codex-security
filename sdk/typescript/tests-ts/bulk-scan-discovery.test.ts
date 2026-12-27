@@ -358,9 +358,20 @@ describe("bulk scan repository discovery", () => {
         return true;
       };
 
-      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
-        "changed during confirmation",
-      );
+      const error = await runBulkScanWizard(dependencies).catch((e) => e);
+      expect(error).toBeInstanceOf(Error);
+      if (
+        process.platform === "win32" &&
+        target === "parent" &&
+        error.syscall === "rename" &&
+        ["EPERM", "EBUSY", "EACCES"].includes(error.code)
+      ) {
+        // Windows can deny the rename until the output handle closes.
+        expect(await readdir(output)).toEqual([]);
+        await rename(parent, join(root, "original"));
+      } else {
+        expect(error.message).toContain("changed during confirmation");
+      }
       expect(await readdir(other)).toEqual([]);
     },
   );
