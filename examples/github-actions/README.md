@@ -72,8 +72,14 @@ scan job on high or critical findings.
 To block merges until the scan job succeeds, require
 **Codex Security scan completion** in your repository rules. Requiring `scan`
 alone allows skipped jobs to satisfy the rule. The completion check has no
-token permissions and fails if `scan` fails, is cancelled, or is skipped,
-even when findings are report-only.
+token permissions. It requires a successful job and exit code `0` from the
+scan step, even when findings are report-only. Manual and scheduled runs use
+**Codex Security full scan completion** so a full scan cannot satisfy the PR
+check.
+
+Enable **Require branches to be up to date before merging**. If a PR changes
+target branches, confirm a new PR scan against the intended base before
+merging. A previous success only covers the comparison in that run.
 
 Draft, fork, and Dependabot-triggered PRs therefore get a failing completion
 check. Marking a draft ready for review triggers a new run. Before requiring
