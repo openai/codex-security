@@ -1474,6 +1474,87 @@ describe("scan and patch workflow", () => {
   });
 
   describe("saved-finding Git publication", () => {
+    test("keeps the patch recoverable when commit signing needs excluded credentials", async () => {
+      const fixture = await publicationFixtures(initialPatchFiles);
+      const { currentDirectory: repository, git } = fixture;
+      const parent = git("rev-parse", "HEAD");
+      const signer = join(dirname(repository), "signer");
+      await writeFile(
+        signer,
+        `#!/bin/sh
+if test "$GOOGLE_APPLICATION_CREDENTIALS" != synthetic-credential; then
+  echo 'synthetic signer requires GOOGLE_APPLICATION_CREDENTIALS' >&2
+  exit 1
+fi
+cat >/dev/null
+printf '%s\\n' '-----BEGIN PGP SIGNATURE-----' 'c3ludGhldGlj' '-----END PGP SIGNATURE-----'
+printf '[GNUPG:] SIG_CREATED D 1 10 00 0 0000000000000000000000000000000000000000\\n' >&2
+`,
+        { mode: 0o755 },
+      );
+      git("config", "commit.gpgsign", "true");
+      git("config", "gpg.format", "openpgp");
+      git("config", "gpg.openpgp.program", signer);
+      await writeFile(join(repository, "unrelated.ts"), "staged user edit\n");
+      git("add", "--", "unrelated.ts");
+      const credentials = {
+        GOOGLE_APPLICATION_CREDENTIALS: "synthetic-credential",
+      };
+
+      const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+        ...fixture,
+        onCodex: (...args) =>
+          args[1]?.command === "verify-fix"
+            ? finalVerdict(args[1])
+            : fixture.onCodex(...args),
+        onRepositoryCommand: (command, args, cwd, options) =>
+          runGitRepositoryCommand(command, args, cwd, {
+            ...options,
+            environment: { ...options?.environment, ...credentials },
+          }),
+      });
+      expect(outcome.exitCode).toBe(2);
+      expect(outcome.stderr).toContain(
+        "synthetic signer requires GOOGLE_APPLICATION_CREDENTIALS",
+      );
+      expect(outcome.stderr).toContain("git commit --only -S -- PATH...");
+      expect(outcome.stderr).toContain("publish manually");
+      expect(outcome.stderr).toContain(branch);
+      expect(outcome.stderr).not.toContain("--resume-pr");
+      expect(git("branch", "--show-current")).toBe(branch);
+      expect(git("rev-parse", "HEAD")).toBe(parent);
+      expect(git("diff", "--name-only")).toBe("src/finding-1.ts");
+      expect(git("show", ":unrelated.ts")).toBe("staged user edit");
+      expect(repositoryGit(fixture.remote)("for-each-ref")).toBe("");
+
+      gitText(
+        [
+          "commit",
+          "--only",
+          "-S",
+          "-m",
+          "Manual recovery",
+          "--",
+          "src/finding-1.ts",
+        ],
+        {
+          cwd: repository,
+          env: {
+            ...exportEnvironment(),
+            HOME: dirname(repository),
+            USERPROFILE: dirname(repository),
+            ...credentials,
+          },
+        },
+      );
+      expect(git("cat-file", "-p", "HEAD")).toContain(
+        "gpgsig -----BEGIN PGP SIGNATURE-----",
+      );
+      expect(git("show", "HEAD:src/finding-1.ts")).toBe("fixed");
+      expect(git("show", "HEAD:unrelated.ts")).toBe("original");
+      expect(git("show", ":unrelated.ts")).toBe("staged user edit");
+    });
+
     test.each(["hardlink", "copy"])(
       "uses the original publication verifier and risk helpers after a worker edits an ignored %s",
       async (layout) => {

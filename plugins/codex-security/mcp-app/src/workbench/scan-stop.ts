@@ -14,7 +14,7 @@ import {
   scanOwner,
 } from "./scan-owner";
 import { optionalText } from "./scan-text";
-import { collectScanUsage } from "./scan-usage";
+import { collectTerminalUsage } from "./scan-usage";
 import { transaction } from "./transaction";
 import {
   encodeScanCost,
@@ -132,20 +132,13 @@ async function stoppedCost(
   completedAt: string,
   receipt: ReturnType<typeof parseScanCost>,
 ) {
+  const usage = await collectTerminalUsage(db, state, id, completedAt);
   const value = db
     .prepare("SELECT json_quote(cost_json) AS cost FROM scans WHERE id=?")
     .get(id);
   const cost = JSON.parse(String(value!.cost)) as string | null;
   const raw = cost === null ? undefined : parseUsageJson(cost, true);
   const previous = !isRecord(raw) ? {} : "usage" in raw ? raw : { cost: raw };
-  const usage = await collectScanUsage(
-    db,
-    state,
-    { scanId: id, threadId: "" },
-    process.env,
-    BigInt(Date.now()) * 1000n,
-    completedAt,
-  );
   return encodeScanCost(mergeScanUsageFields(previous, { usage }, receipt));
 }
 

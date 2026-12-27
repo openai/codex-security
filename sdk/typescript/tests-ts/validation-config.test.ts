@@ -187,6 +187,10 @@ test.each([
       expect(parse(route!)["model_providers"]).toEqual({
         fixture: {
           base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/u),
+          env_http_headers: {
+            "x-codex-security-adapter-token":
+              "CODEX_SECURITY_XAI_ADAPTER_TOKEN",
+          },
         },
       });
     else expect(route).toBeUndefined();

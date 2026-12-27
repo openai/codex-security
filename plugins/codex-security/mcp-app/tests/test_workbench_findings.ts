@@ -122,6 +122,34 @@ test("finding helper help exits without reading stdin", async () => {
   for (const command of commands) assert.ok(usage.stderr.includes(command));
 });
 
+test("finding helpers ignore only leading UTF-8 BOMs on stdin", async () => {
+  const helper = fileURLToPath(bundledMcpUrl("helpers"));
+  const stateDirectory = await temporary.create("finding-helper-bom-");
+  const run = (command: string, input: string | Buffer) =>
+    spawnSync(process.execPath, [helper, command], {
+      input,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+  const saved = entry("bom-finding");
+  const title = "Synthetic\uFEFFfinding";
+  saved.finding.title = title;
+  const request = (payload: object) =>
+    JSON.stringify({ stateDirectory, payload });
+  const store = request({ entries: [saved] });
+  const list = request({ limit: 1, offset: 0 });
+  const stored = run("store-findings", "\uFEFF" + store);
+  assert.equal(stored.status, 0, stored.stderr);
+  // Invalid UTF-8 inside a JSON string must fail before it can overwrite the finding.
+  const malformed = Buffer.from("\uFEFF" + store);
+  malformed[malformed.indexOf(title)] = 0xff;
+  assert.equal(run("store-findings", malformed).status, 1);
+  const listed = run("list-stored-findings", "\uFEFF\uFEFF" + list);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).findings, [saved.finding]);
+  assert.equal(run("list-stored-findings", list + "\uFEFF").status, 1);
+});
+
 test("import batches preserve identity, repository memberships and stable pages", (t) => {
   const database = open(t);
   const [a, b, c] = ["a", "b", "c"].map(entry);
