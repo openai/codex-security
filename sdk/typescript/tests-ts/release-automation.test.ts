@@ -1701,6 +1701,18 @@ ${script}`,
     );
     expect(recovery.filter(isGuard)).toEqual([compare]);
     expect(recovery.findIndex(isGuard)).toBeLessThan(recovery.indexOf(audit));
+    const macos = protectedReleaseWorkflow.jobs["macos-review-items"]!.steps!;
+    const exercise = namedStep(
+      macos,
+      "Exercise packaged review items on macOS arm64",
+    );
+    const macGuard = namedStep(macos, "Check inspected SDK checksum");
+    expect(macGuard.run).toBe(compare.run);
+    expect(macGuard.if).toBeUndefined();
+    expect(macGuard["continue-on-error"]).toBeFalsy();
+    expect(
+      macos.slice(macos.indexOf(exercise) - 1, macos.indexOf(exercise) + 2),
+    ).toEqual([macGuard, exercise, macGuard]);
     for (const jobSteps of [installed, steps, recovery]) {
       const lastDownload = jobSteps.findLastIndex((step) =>
         step.uses?.startsWith("actions/download-artifact@"),
@@ -1768,11 +1780,20 @@ ${script}`,
           sha256,
         );
       expect(check().status).toBe(0);
+      const checkMac = () =>
+        publish(
+          protectedReleaseWorkflow,
+          "macos-review-items",
+          "Check inspected SDK checksum",
+        );
+      expect(checkMac().status).toBe(0);
       expect(check({ CHECKSUM: "" }).status).not.toBe(0);
       if (paired) expect(check({ DAYBREAK_CHECKSUM: "" }).status).not.toBe(0);
       for (const path of paths) {
         writeSource(root, path, "replaced");
         expect(check().status).not.toBe(0);
+        // macOS only downloads and exercises the SDK, including in paired releases.
+        expect(checkMac().status === 0).toBe(path !== "dist/sdk.tgz");
         writeSource(root, path, "original");
       }
       writeSource(root, "dist/extra.tgz", "original");

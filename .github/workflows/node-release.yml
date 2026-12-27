@@ -338,8 +338,11 @@ jobs:
           CHECKSUM: ${{ needs.verify.outputs.checksum }}
           PAIRED: ${{ needs.verify.outputs.paired }}
           DAYBREAK_CHECKSUM: ${{ needs.verify.outputs.daybreak-checksum }}
-        run: |
+        run: &compare-archives |
           set -euo pipefail
+          if ! command -v sha256sum >/dev/null; then
+            sha256sum() { shasum -a 256 "$@"; }
+          fi
           check() {
             local expected="$1"
             shift
@@ -449,9 +452,18 @@ jobs:
       - *checkout-release
       - *require-verified-package
       - *download-verified-package
+      - &check-macos-package
+        name: Check inspected SDK checksum
+        shell: bash
+        env:
+          CHECKSUM: ${{ needs.verify.outputs.checksum }}
+          PAIRED: "false"
+          DAYBREAK_CHECKSUM: ""
+        run: *compare-archives
       - name: Exercise packaged review items on macOS arm64
         shell: bash
         run: .github/scripts/test-macos-review-items.sh dist/*.tgz
+      - *check-macos-package
 
   publish:
     needs: [verify, smoke, test, macos-review-items]

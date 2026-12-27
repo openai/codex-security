@@ -307,8 +307,9 @@ for that exact commit:
    a separate job runs smoke tests on downloaded copies. The publisher downloads
    the same artifact IDs, checks the original checksums and reinspects each
    archive before publishing either package.
-   An arm64 macOS runner extracts the packed npm archive and prepares a
-   diff inventory with a released desktop Node that enforces library validation.
+   An arm64 macOS runner checks the SDK archive checksum before extraction and
+   after preparing a diff inventory with a released desktop Node that enforces
+   library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
    After every shard and package check passes, approve the **npm** deployment
    for **Publish npm and container images**. This authorizes the npm archive
