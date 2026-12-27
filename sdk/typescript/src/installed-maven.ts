@@ -125,6 +125,15 @@ export async function findJavaSource(
   }
 }
 
+function isEmbeddedArchive(name: string, ear: boolean) {
+  if (/^(BOOT|WEB)-INF\/lib\/[^/]+\.jar$/i.test(name)) return true;
+  if (!ear) return false;
+  return (
+    /^(?:APP-INF\/)?lib\/[^/]+\.jar$/i.test(name) ||
+    /^[^/]+\.(?:war|jar)$/i.test(name)
+  );
+}
+
 export async function mavenPackages(
   path: string,
   bytesOrFd: Buffer | number,
@@ -155,17 +164,7 @@ export async function mavenPackages(
           /^META-INF\/maven\/[^/]+\/[^/]+\/pom\.properties$/.test(
             entry.fileName,
           );
-        if (
-          !metadata &&
-          !/^(BOOT|WEB)-INF\/lib\/[^/]+\.jar$/i.test(entry.fileName) &&
-          !(
-            ear &&
-            /^(?:(?:APP-INF\/)?lib\/[^/]+\.jar|[^/]+\.(?:war|jar))$/i.test(
-              entry.fileName,
-            )
-          )
-        )
-          continue;
+        if (!metadata && !isEmbeddedArchive(entry.fileName, ear)) continue;
         if (
           !entry.canDecodeFileData() ||
           entry.uncompressedSize > MAX_ZIP_ENTRY_SIZE ||
