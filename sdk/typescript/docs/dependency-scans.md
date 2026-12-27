@@ -64,6 +64,11 @@ had readable source. By default, the scan warns once and skips matches without
 source. Use `--on-lead-resolution-failure=fail` to stop before Standard starts
 if any match lacks source.
 
+A relative pnpm tarball URL does not identify its registry. If the path
+matches the locked npm name and version, Codex checks that release against
+public advisories. For a private registry, verify the package source before
+acting on a match.
+
 `uv.lock` records the index that each release came from. Only releases from PyPI
 are checked, because a private index can reuse a public package name. If your
 project locks through a mirror or a company index, a warning counts the skipped

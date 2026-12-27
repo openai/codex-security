@@ -11,7 +11,7 @@ function registryTarball(url: unknown, pin: PackagePin) {
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
   return (
     path?.includes("/-/", 1) ||
-    path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`
+    (path !== undefined && matchesCnpmTarball(path, pin))
   );
 }
 
@@ -215,11 +215,18 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
+// A scoped name occurs twice and either @ can be URL-encoded.
+function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
+  return (
+    path.replaceAll("%40", "@") === `${name}/download/${name}-${version}.tgz`
+  );
+}
+
 // pnpm resolves a relative tarball against the configured registry. A cnpm
 // registry has its own path and can add a query.
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
-  const path = url.split("?", 1)[0];
+  const path = url.split("?", 1)[0]!;
   const { name, version } = pin;
   const basename = name.slice(name.lastIndexOf("/") + 1);
   // pnpm can omit build metadata and can repeat the scope in the filename.
@@ -227,7 +234,7 @@ function registryRelativeTarball(url: unknown, pin: PackagePin) {
   return (
     path === `${name}/-/${basename}-${published}.tgz` ||
     path === `${name}/-/${name}-${published}.tgz` ||
-    path === `${name}/download/${name}-${version}.tgz`
+    matchesCnpmTarball(path, pin)
   );
 }
 
