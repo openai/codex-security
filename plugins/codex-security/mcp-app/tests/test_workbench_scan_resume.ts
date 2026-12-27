@@ -155,6 +155,13 @@ test(
     await unlink(extra);
     await writeFile(join(repository, "fixture.py"), "edited");
     assert.match((await compare()).unavailable, /contents changed/);
+    git("config", "filter.broken.clean", "false");
+    git("config", "filter.broken.required", "true");
+    await writeFile(
+      join(repository, ".git/info/attributes"),
+      "* filter=broken\n",
+    );
+    assert.match((await compare()).unavailable, /fixture\.py.*'broken'/);
     await rename(repository, repository + "-moved");
     await symlink(repository + "-moved", repository);
     assert.match((await compare()).unavailable, /replaced/);

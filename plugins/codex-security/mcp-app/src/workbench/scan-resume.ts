@@ -216,8 +216,15 @@ export async function resumeCliScan(
         throw new Error(retry);
     });
   };
-  const digest = await checkout.digest(String(scan.target_snapshot_digest));
-  checkSavedScan();
+  let digest;
+  try {
+    digest = await checkout.digest(String(scan.target_snapshot_digest));
+  } catch (error) {
+    if (!(error instanceof Error) || "code" in error) throw error;
+    return unavailable(error.message);
+  } finally {
+    checkSavedScan();
+  }
   if (!alive()) return unavailable(replaced);
   if (!digest || digest !== scan.target_snapshot_digest || !checkout.current())
     return unavailable(changed);

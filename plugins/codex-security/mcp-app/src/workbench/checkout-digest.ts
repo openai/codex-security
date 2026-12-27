@@ -768,8 +768,16 @@ export async function worktreeContentDigest(
 ) {
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
+  // Pass empty input to capture stderr.
   const run = (args: string[], env?: NodeJS.ProcessEnv, output?: number) =>
-    checkoutGit(git, root, args, { ...replay, ...env }, undefined, output);
+    checkoutGit(
+      git,
+      root,
+      args,
+      { ...replay, ...env },
+      Buffer.alloc(0),
+      output,
+    );
   // A replay contains only files already checked in the original worktree.
   if (!replay) checkSubmodules(git, root, pathspec);
   const drivers = run(
@@ -857,7 +865,14 @@ export async function worktreeContentDigest(
         stable ? { GIT_DIFF_OPTS: "" } : undefined,
         output,
       );
-      if (diff.status === 0) return trackedHash(output, stable, hash);
+      if (diff.status !== 0) {
+        const reason = diff.stderr?.toString().trim().replace(/\r?\n/gu, "; ");
+        throw new Error(
+          "Could not snapshot the selected working-tree changes" +
+            (reason ? ": " + reason : "."),
+        );
+      }
+      return trackedHash(output, stable, hash);
     } finally {
       if (output !== undefined) closeSync(output);
       rmSync(temporary, { recursive: true, force: true });
@@ -870,7 +885,6 @@ export async function worktreeContentDigest(
     const hash = createHash("sha256");
     field(hash, "format", format);
     const diff = trackedDiff(stable, hash);
-    if (!diff) return;
     const names = untrackedNames(git, root, paths, replay);
     if (!names) return;
     if (!(await appendUntracked(hash, root, names, git, copy, order))) return;
