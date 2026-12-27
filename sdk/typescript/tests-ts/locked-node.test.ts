@@ -89,6 +89,49 @@ test("npm and pnpm require the npmmirror CDN host and the locked release", () =>
   }
 });
 
+test("pnpm direct CDN installs need a matching URL key, version and tarball", () => {
+  const name = "@lib/codec";
+  const url =
+    "https://cdn.npmmirror.com/packages/%40lib/codec/1.0.0/codec-1.0.0.tgz";
+  const entry = `  '${name}@${url}':
+    resolution: {tarball: ${url}}
+    version: 1.0.0`;
+  const refs = `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      '${name}':
+        specifier: ${url}
+        version: ${url}(peer@2.0.0)
+snapshots:
+  '${name}@${url}(peer@2.0.0)': {}
+`;
+  const lock = refs + "packages:\n" + entry;
+  expect(pnpmPackages(lock)).toEqual([
+    { ecosystem: "npm", name, version: "1.0.0" },
+  ]);
+  expect(pnpmVersions(name, lock)).toEqual(["1.0.0"]);
+  expect(pnpmVersions(name, entry)).toEqual(["1.0.0"]);
+  expect(pnpmVersions(name, refs)).toEqual([]);
+  const wrongVersion = entry.replace("version: 1.0.0", "version: 2.0.0");
+  for (const invalid of [
+    wrongVersion,
+    entry.replace("version: 1.0.0", ""),
+    entry.replace("tarball:", "other:"),
+    entry.replace(url, url + "?different"),
+    entry.replaceAll("%40lib", "%40fork"),
+    entry + "\n    name: fork",
+    entry.replaceAll("cdn.npmmirror.com", "example.org"),
+    entry.replaceAll(url, "https://example.org/codec/-/codec-1.0.0.tgz"),
+    entry + "\n" + wrongVersion,
+    wrongVersion + "\n" + entry,
+  ]) {
+    const rejected = refs + "packages:\n" + invalid;
+    expect(pnpmPackages(rejected, false, () => {})).toEqual([]);
+    expect(pnpmVersions(name, rejected)).toEqual([]);
+  }
+});
+
 test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () => {
   const lock = JSON.stringify({
     lockfileVersion: 1,
