@@ -36,6 +36,8 @@ const {
   checkoutFailure,
   directoryContentDigest,
   worktreeContentDigest,
+  diffPaths,
+  changedPaths,
 } = await importModule({
   stdin: {
     contents: `
@@ -47,7 +49,9 @@ const {
       export { compareScans, listUnmatchedScanPairs } from "./scan-comparison";
       export { listScans } from "./scan-list";
       export { checkoutFailure } from "./scan-target";
-      export { directoryContentDigest, worktreeContentDigest } from "./checkout-digest";`,
+      export { directoryContentDigest, worktreeContentDigest } from "./checkout-digest";
+      export { diffPaths } from "./registration-target";
+      export { changedPaths } from "../helpers/inventory-git";`,
     resolveDir: resolve(import.meta.dirname, "../src/workbench"),
   },
 });
@@ -75,6 +79,7 @@ function checkout(t: TestContext, source?: string) {
     execFileSync(tools.git, ["-C", repository, ...args]);
   git("init", "--quiet");
   if (source) {
+    mkdirSync(dirname(join(repository, source)), { recursive: true });
     writeFileSync(join(repository, source), "fixture");
     git("add", source);
   }
@@ -588,6 +593,24 @@ if (process.platform === "win32")
     assert.equal(await snapshot(), saved);
     writeFileSync(command, "y");
     assert.notEqual(await snapshot(), saved);
+  });
+
+if (process.platform !== "linux")
+  test("local diffs match the inventory after a case-only directory rename", async (t) => {
+    const { repository, git } = checkout(t, "src/file.ts");
+    renameSync(join(repository, "src"), join(repository, "temp"));
+    renameSync(join(repository, "temp"), join(repository, "Src"));
+    writeFileSync(join(repository, "Src/file.ts"), "changed");
+    const target = {
+      kind: "working_tree",
+      baseRevision: "HEAD",
+      headRevision: "HEAD",
+    };
+    assert.deepEqual(diffPaths(git, repository, target), ["src/file.ts"]);
+    assert.deepEqual(
+      await changedPaths(repository, "HEAD", "HEAD", "worktree"),
+      [["src/file.ts", "M"]],
+    );
   });
 
 test("completion accepts trusted local files and refuses redirected directories", (t) => {

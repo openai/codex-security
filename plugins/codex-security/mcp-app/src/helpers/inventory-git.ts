@@ -1366,6 +1366,24 @@ async function changed(repo: string, args: string[]) {
   return diffEntries(paths(requireSuccess(result)));
 }
 
+/** Check a file from a local diff, or return nothing if a scan leaves it out. */
+export function localStatus(
+  repo: string,
+  path: string,
+  status: string,
+): string | undefined {
+  if (isSourceMetadata(path)) return;
+  if (status === "D") return status;
+  const absolute = append(repo, path);
+  try {
+    if ((status === "M" || status === "R") && linkedParent(repo, absolute))
+      return status === "M" ? "D" : undefined;
+    return regular(absolute) ? status : undefined;
+  } catch (error) {
+    if (!isMissingPathError(error)) throw error;
+  }
+}
+
 export async function changedPaths(
   repo: string,
   base: string,
@@ -1373,25 +1391,12 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  function localStatus(path: string, status: string): string | undefined {
-    if (isSourceMetadata(path)) return;
-    if (status === "D") return status;
-    const absolute = append(repo, path);
-    try {
-      if ((status === "M" || status === "R") && linkedParent(repo, absolute))
-        return status === "M" ? "D" : undefined;
-      return regular(absolute) ? status : undefined;
-    } catch (error) {
-      if (!isMissingPathError(error)) throw error;
-    }
-  }
-
   const selected = worktreeDiff(
     await changed(repo, ["--cached", base]),
     await changed(repo, [base]),
   );
   for (const [path, status] of selected) {
-    const chosen = localStatus(path, status);
+    const chosen = localStatus(repo, path, status);
     if (chosen) selected.set(path, chosen);
     else selected.delete(path);
   }
@@ -1401,7 +1406,7 @@ export async function changedPaths(
     ),
   )) {
     if (!path.endsWith("/")) {
-      if (localStatus(path, "A")) selected.set(path, "A");
+      if (localStatus(repo, path, "A")) selected.set(path, "A");
       continue;
     }
     // Git reports an untracked nested repository as a single directory.
@@ -1415,7 +1420,7 @@ export async function changedPaths(
       throw new Error("Could not inspect untracked directory: " + path);
     for (const child of files) {
       const name = inside(repo, child);
-      if (localStatus(name, "A")) selected.set(name, "A");
+      if (localStatus(repo, name, "A")) selected.set(name, "A");
     }
   }
   return [...selected];

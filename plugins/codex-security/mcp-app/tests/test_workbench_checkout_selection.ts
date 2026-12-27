@@ -26,6 +26,7 @@ const { diffPaths } = await importSource(
 const { directoryContentDigest, worktreeContentDigest } = await importSource(
   "src/workbench/checkout-digest.ts",
 );
+const { changedPaths } = await importSource("src/helpers/inventory-git.ts");
 const { gitGeneration } = await importSource("src/workbench/git-generation.ts");
 const { inspectTarget } = await importSource(
   "src/workbench/setup-inspection.ts",
@@ -105,6 +106,31 @@ test("local diffs keep a file replacing a staged directory", async (t) => {
   rmSync(dir, { recursive: true });
   writeFileSync(dir, "replacement");
   assert.deepEqual(diffPaths(gitPath, root, working), ["new"]);
+});
+
+test("local diffs match the inventory when a link replaces a directory", async (t) => {
+  const { dir, root, git } = await checkout(t);
+  const source = join(root, "src");
+  mkdirSync(source);
+  writeFileSync(join(source, "old.ts"), "original");
+  git("add", "src");
+  git("commit", "--no-gpg-sign", "-qm", "add source");
+  writeFileSync(join(source, "new.ts"), "staged");
+  git("add", "src");
+  renameSync(source, join(dir, "moved"));
+  for (const [destination, expected] of [
+    [join(dir, "moved"), ["src/new.ts", "src/old.ts"]],
+    [source, ["src/old.ts"]],
+  ] as const) {
+    symlinkSync(destination, source);
+    assert.deepEqual(diffPaths(gitPath, root, working), expected);
+    const inventory = await changedPaths(root, "HEAD", "HEAD", "worktree");
+    assert.deepEqual(
+      inventory.map(([path]: string[]) => path).sort(),
+      expected,
+    );
+    unlinkSync(source);
+  }
 });
 
 test("an untracked replacement cannot hide a tracked deletion", async (t) => {

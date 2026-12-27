@@ -1,11 +1,11 @@
-import { lstatSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
   decodeGitPath,
   diffArgs,
   diffEntries,
+  inventoryEntry,
+  localStatus,
   worktreeDiff,
 } from "../helpers/inventory-git";
 import { isSourceMetadata } from "../helpers/inventory-paths";
@@ -83,30 +83,20 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
   const selected = new Set<string>();
   for (const [name, status] of files) {
-    if (isSourceMetadata(name)) continue;
-    if (status !== "D") {
-      const file = join(root, name);
-      const parent = dirname(file);
-      let entry;
-      try {
-        if (resolvedPathText(parent) !== parent) return;
-        entry = lstatSync(fsPath(file));
-      } catch (error) {
-        // A staged file or one of its parent directories can be gone.
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") continue;
-        throw error;
-      }
-      // Git reports an untracked repository as a single directory. Expand it
-      // using its own index and exclusions, including any nested repositories.
-      if (entry.isDirectory() && status === "A") {
-        for (const child of gitSelection(git, file).names)
-          files.push([name + "/" + child, "A"]);
-        continue;
-      }
-      if (!entry.isFile()) continue;
+    if (localStatus(root, name, status)) {
+      selected.add(name);
+      continue;
     }
-    selected.add(name);
+    // Git reports an untracked repository as a single directory. Expand it
+    // using its own index and exclusions, including any nested repositories.
+    const file = join(root, name);
+    if (
+      status === "A" &&
+      !isSourceMetadata(name) &&
+      inventoryEntry(root, file)?.isDirectory()
+    )
+      for (const child of gitSelection(git, file).names)
+        files.push([name + "/" + child, "A"]);
   }
   // Sort path components individually so a directory precedes a sibling
   // with the same prefix even if the next character sorts before '/'.
