@@ -1,7 +1,8 @@
 import { comparePythonVersions } from "./python-version.js";
 
-// At most one qualifier after the dotted numeric core, such as Final, jre8 or M1.
-const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?$/u;
+// At most one qualifier after the dotted numeric core, such as Final, jre8 or M1,
+// then at most one build number, as in 4.7.0-3 or 7.2.10.fp1-1.
+const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?(?:-(\d+))?$/u;
 // Stop only at a qualifier or the end. Empty dotted components and non-ASCII
 // digits can extend Maven's numeric core beyond what we can parse.
 const leadingNumbers = /^\d+(?:\.\d+)*(?=$|-|\.?[A-Za-z])/u;
@@ -19,7 +20,7 @@ const aliases = new Map([
 function parseQualifier(text: string) {
   const parts = suffix.exec(text);
   if (!parts) return;
-  const [, prefix, label, separator, digits] = parts;
+  const [, prefix, label, separator, digits, buildDigits] = parts;
   let qualifier = label?.toLowerCase() ?? "";
   if (
     separator &&
@@ -30,14 +31,22 @@ function parseQualifier(text: string) {
   if (qualifier.length > 1 || digits !== undefined)
     qualifier = aliases.get(qualifier) ?? qualifier;
   const serial = BigInt(digits ?? 0);
+  const build = BigInt(buildDigits ?? 0);
+  // Final1-1 and rc.0-1 stay unsupported. Maven drops the alias or the zero,
+  // and the build number then sorts differently.
+  if (label && buildDigits && (!qualifier || (separator === "." && !serial)))
+    return;
   let rank = qualifiers.indexOf(qualifier);
   if (rank < 0) rank = qualifiers.length;
   // In Final1 the alias disappears, leaving a number. Maven sorts that
   // after all named qualifiers. A trailing zero disappears as well.
   if (!qualifier && serial !== 0n) rank = qualifiers.length + 1;
+  // 1.0-1 has a number there too, but Maven releases disagree on its order
+  // against Final1. A zero disappears.
+  if (!label && build !== 0n) rank = qualifiers.length + 2;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
   const dotted = separator === "." && serial !== 0n;
-  return { qualifier, serial, rank, dotted };
+  return { qualifier, serial, build, rank, dotted };
 }
 
 function numbers(version: string) {
@@ -68,9 +77,13 @@ export function compareMavenVersions(left: string, right: string) {
   const a = parseQualifier(left.slice(x.length));
   const b = parseQualifier(right.slice(y.length));
   if (!a || !b) return;
-  if (a.rank !== b.rank) return a.rank - b.rank;
+  if (a.rank !== b.rank) {
+    if (Math.min(a.rank, b.rank) > qualifiers.length) return;
+    return a.rank - b.rank;
+  }
   if (a.qualifier !== b.qualifier) return a.qualifier < b.qualifier ? -1 : 1;
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
   if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
-  return a.serial < b.serial ? -1 : a.serial > b.serial ? 1 : 0;
+  if (a.serial !== b.serial) return a.serial < b.serial ? -1 : 1;
+  return a.build < b.build ? -1 : a.build > b.build ? 1 : 0;
 }

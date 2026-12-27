@@ -607,6 +607,37 @@ test("uses Maven's qualifier order to decide which releases include a fix", () =
   expect(affected("1.0.1-vendor-2", "1.2")).toBe(true);
 });
 
+test("Maven build numbers sort after the release they rebuild", () => {
+  const affected = (version: string, fixed: string) =>
+    affectedByOsvEntry(
+      "Maven",
+      version,
+      ecosystemRange([{ introduced: "0" }, { fixed }]),
+    );
+  expect(affected("4.7.0-3", "4.7.0-4")).toBe(true);
+  expect(affected("4.7.0-4", "4.7.0-4")).toBe(false);
+  expect(affected("4.7.0-10", "4.7.0-9")).toBe(false);
+  expect(affected("4.7.0", "4.7.0-1")).toBe(true);
+  expect(affected("4.7.0-1", "4.7.0")).toBe(false);
+  expect(affected("4.7.0-0", "4.7.0")).toBe(false);
+  expect(affected("4.7-1", "4.7.0-1")).toBe(false);
+  expect(affected("4.7.0-3", "4.7.0.1")).toBe(true);
+  expect(affected("4.7.0-sp9", "4.7.0-1")).toBe(true);
+  expect(affected("4.7.0-vendor9", "4.7.0-1")).toBe(true);
+  expect(affected("7.2.10.fp1-1", "7.2.10.fp10")).toBe(true);
+  expect(affected("7.2.10.fp10-1", "7.2.10.fp10")).toBe(false);
+  expect(affected("7.2.10.fp1-1", "7.2.10.fp1-2")).toBe(true);
+  expect(affected("7.2.10.fp9", "7.2.10-1")).toBe(true);
+  expect(affected("1.0-rc1-1", "1.0-rc-1-1")).toBe(false);
+  expect(affected("1.0-rc1-9", "1.0-rc.1")).toBe(true);
+  // Maven 3.6 and 3.9 disagree on these, so neither order is safe.
+  expect(affected("7.4.2-1", "7.4.2-ga3")).toBeUndefined();
+  expect(affected("7.4.2-ga3", "7.4.2-1")).toBeUndefined();
+  expect(affected("1.0.Final1-1", "1.0.Final2")).toBeUndefined();
+  expect(affected("1.0-rc.0-1", "1.0-rc1")).toBeUndefined();
+  expect(affected("1.0-1-2", "1.0-3")).toBeUndefined();
+});
+
 test("Maven's leading numbers order releases with unsupported qualifiers", () => {
   type Event = { introduced: string } | { fixed: string };
   function affected(version: string, ...events: Event[]) {
