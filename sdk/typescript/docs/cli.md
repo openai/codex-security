@@ -1570,7 +1570,13 @@ dependencies using each child's overrides. It supports exact parent versions
 and common parent version ranges, and warns when a ranged parent is unresolved.
 It never downloads a remote parent or an imported BOM. If a dependency's version
 comes from one, or from a version range, the CLI warns that it did not check
-that dependency. It reads each top-level build's explicit `modules` and skips
+that dependency. Codex accepts project and parent coordinates such as
+`${project.version}` and `${pom.parent.artifactId}`. For a bare name like
+`${version}`, a POM property takes precedence. Without a known property, Codex
+uses the coordinate only if it can read every parent and no profile in those
+POMs defines that property.
+
+Codex reads each top-level build's explicit `modules` and skips
 matching POMs and main artifacts they supply. A module shared by multiple
 builds skips an artifact only when all of them supply it. This assumes the
 build starts at the top-level POM. Codex still checks dependencies with a
