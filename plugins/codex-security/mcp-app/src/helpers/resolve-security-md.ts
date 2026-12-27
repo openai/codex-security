@@ -204,18 +204,24 @@ function fileStat(path: Buffer): Stats | undefined {
 }
 
 /** List Git-ignored paths, such as installed dependencies, relative to a directory. */
-async function ignoredPaths(directory: Buffer): Promise<string[]> {
+async function ignoredPaths(
+  directory: Buffer,
+  repositoryRoot: boolean,
+): Promise<string[]> {
   const path = decodePath(directory);
   // Git ignores everything below an ignored directory. List it when selected.
-  const selected = await git(path, [
-    // check-ignore fails if the literal pathspec setting is on.
-    "--no-literal-pathspecs",
-    "check-ignore",
-    "-q",
-    "--no-index",
-    ".",
-  ]);
-  if (selected.status === 0) return [];
+  // Rules such as "*" match the repository root too, but do not ignore it.
+  if (!repositoryRoot) {
+    const selected = await git(path, [
+      // check-ignore fails if the literal pathspec setting is on.
+      "--no-literal-pathspecs",
+      "check-ignore",
+      "-q",
+      "--no-index",
+      ".",
+    ]);
+    if (selected.status === 0) return [];
+  }
   const { status, stdout } = await git(path, [
     "ls-files",
     "--others",
@@ -247,8 +253,9 @@ async function listSecurityMd(
       return { raw, bytes, name: decodePath(bytes), listedDirectory };
     });
     // Nested repositories have their own ignore rules.
-    if (prefix === "" || entries.some(({ name }) => name === ".git")) {
-      for (const path of await ignoredPaths(directory))
+    const repositoryRoot = entries.some(({ name }) => name === ".git");
+    if (prefix === "" || repositoryRoot) {
+      for (const path of await ignoredPaths(directory, repositoryRoot))
         ignored.add(posix.join(prefix, path));
     }
     for (const { raw, bytes, name, listedDirectory } of entries) {

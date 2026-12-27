@@ -282,7 +282,8 @@ test("an inventory leaves out Git-ignored dependencies", () => {
   const { root } = fixture();
   const nested = join(root, "vendor/tool");
   write(root, ".gitignore", "/SECURITY.md\nnode_modules/\n");
-  write(nested, ".gitignore", "build/\n");
+  // The first rule also matches the root of the repository.
+  write(nested, ".gitignore", "*\n!SECURITY.md\n");
   for (const path of [
     "SECURITY.md",
     "node_modules/dependency/SECURITY.md",
