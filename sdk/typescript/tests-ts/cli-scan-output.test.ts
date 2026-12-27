@@ -339,6 +339,24 @@ test("escapes controls only in terminal TOON scan output after pagination", asyn
   }
 });
 
+test("quotes a filtered terminal TOON scan string as a single value", async () => {
+  const result = fakeResult();
+  result.ownerSuggestionsError = "first,\u009blast";
+  const args = [
+    "scans",
+    "rerun",
+    "scan-original",
+    "--format=toon",
+    "--filter-output=ownerSuggestionsError",
+  ];
+  const display = async (tty: boolean) => {
+    const deps = dependencies({ result, onWorkbench: () => savedRecipe() });
+    return (await expectCliExit(0, args, deps, { stdout: tty })).stdout;
+  };
+  expect(await display(false)).toBe(result.ownerSuggestionsError + "\n");
+  expect(await display(true)).toBe('"first,\\u009blast"\n');
+});
+
 async function runInvalid(args: string[]) {
   const onConfig = mock(throwing("Invalid arguments reached the scanner."));
   const output = await run(args, { onConfig }, 2);
