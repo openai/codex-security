@@ -488,29 +488,30 @@ test("source and manifest discovery exclude matching documentation", async (t) =
   }
 });
 
-test("manifest discovery finds suffixed Dockerfiles and Containerfiles", async (t) => {
+test("manifest discovery treats container filename variants as text leads", async (t) => {
   if (!rg) return t.skip("rg required");
   const root = await testDirectories(t).create("trace-container-files-");
-  const files = [
-    "Containerfile.ci",
-    "Dockerfile.prod",
-    "ci.Containerfile",
-    "prod.Dockerfile",
-  ];
-  await writeSources(
-    root,
-    Object.fromEntries(
-      files.map((name) => [name, "RUN apt-get install -y image_lib\n"]),
-    ),
-  );
+  const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
+  const files = {
+    Dockerfile: recipe,
+    "ci.Containerfile": recipe,
+    "deploy/Containerfile.ci": recipe,
+    "deploy/Dockerfile.prod": recipe,
+    "prod.Dockerfile": recipe,
+  };
+  await writeSources(root, files);
   const result = await localProvider(root).run(
-    { kind: "manifests", package: "image_lib", path: "." },
+    { kind: "manifests", package: "ffmpeg", path: "." },
     signal,
   );
   assert.equal(result.complete, true, result.reason ?? "incomplete search");
   assert.deepEqual(
+    result.next.map(({ path }) => path),
+    ["Dockerfile"],
+  );
+  assert.deepEqual(
     result.textMatches?.map(({ source }) => source).sort(),
-    files,
+    Object.keys(files).sort(),
   );
 });
 
