@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -596,45 +597,45 @@ if (process.platform === "win32")
     assert.notEqual(await snapshot(), saved);
   });
 
-if (process.platform !== "linux")
-  test("local diffs use the names on disk after case-only renames", async (t) => {
-    const { targetPath, registerDraft, command } =
-      await createWorkbenchFixture(t);
-    const tools = setupTools(targetPath);
-    const git = (...args: string[]) =>
-      execFileSync(tools.git, ["-C", targetPath, ...args]);
-    const path = (name: string) => join(targetPath, name);
-    mkdirSync(path("src"));
-    writeFileSync(path("src/File.ts"), "original");
-    git("init", "--quiet");
-    git("add", ".");
-    git(
-      ...["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"],
-      ...["commit", "--no-gpg-sign", "-qm", "initial"],
-    );
-    renameSync(path("src"), path("temp"));
-    renameSync(path("temp"), path("Src"));
-    renameSync(path("Src/File.ts"), path("temp"));
-    renameSync(path("temp"), path("Src/file.ts"));
-    writeFileSync(path("Src/file.ts"), "changed");
-    const target = {
-      kind: "working_tree",
-      baseRevision: "HEAD",
-      headRevision: "HEAD",
-    };
-    assert.deepEqual(diffPaths(tools.git, targetPath, target), ["Src/file.ts"]);
-    assert.deepEqual(
-      await changedPaths(targetPath, "HEAD", "HEAD", "worktree"),
-      [["Src/file.ts", "M"]],
-    );
-    const scan = await registerDraft("renamed", "working_tree");
-    scan.findings[0].locations[0].path = "Src/file.ts";
-    await writeJson(join(scan.scanDir, "findings.json"), {
-      findings: scan.findings,
-    });
-    const completed = await command("complete-scan", { scanId: scan.scanId });
-    assert.equal(completed.scan.findings.length, 1);
+test("local diffs use the names on disk after case-only renames", async (t) => {
+  const { targetPath, registerDraft, command } =
+    await createWorkbenchFixture(t);
+  const tools = setupTools(targetPath);
+  const git = (...args: string[]) =>
+    execFileSync(tools.git, ["-C", targetPath, ...args]);
+  const path = (name: string) => join(targetPath, name);
+  mkdirSync(path("src"));
+  writeFileSync(path("src/File.ts"), "original");
+  if (!existsSync(path("Src/file.ts")))
+    return t.skip("The filesystem is case-sensitive");
+  git("init", "--quiet");
+  git("add", ".");
+  git(
+    ...["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"],
+    ...["commit", "--no-gpg-sign", "-qm", "initial"],
+  );
+  renameSync(path("src"), path("temp"));
+  renameSync(path("temp"), path("Src"));
+  renameSync(path("Src/File.ts"), path("temp"));
+  renameSync(path("temp"), path("Src/file.ts"));
+  writeFileSync(path("Src/file.ts"), "changed");
+  const target = {
+    kind: "working_tree",
+    baseRevision: "HEAD",
+    headRevision: "HEAD",
+  };
+  assert.deepEqual(diffPaths(tools.git, targetPath, target), ["Src/file.ts"]);
+  assert.deepEqual(await changedPaths(targetPath, "HEAD", "HEAD", "worktree"), [
+    ["Src/file.ts", "M"],
+  ]);
+  const scan = await registerDraft("renamed", "working_tree");
+  scan.findings[0].locations[0].path = "Src/file.ts";
+  await writeJson(join(scan.scanDir, "findings.json"), {
+    findings: scan.findings,
   });
+  const completed = await command("complete-scan", { scanId: scan.scanId });
+  assert.equal(completed.scan.findings.length, 1);
+});
 
 test("completion accepts trusted local files and refuses redirected directories", (t) => {
   const root = realpathSync.native(
