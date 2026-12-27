@@ -617,6 +617,27 @@ describe("multiscan", () => {
     expect(await readFile(ledger)).toEqual(original);
   });
 
+  test("a moved campaign requires authorization to repeat completed scans", async () => {
+    const { paths } = await repositoryFixture("moved");
+    const { configured, ledger, run } = await sealed(paths);
+    const original = await readFile(ledger);
+    const outputDir = join(paths.root, "moved-output");
+    await rename(paths.output, outputDir);
+    const moved = { ...configured, outputDir };
+    await expect(runMultiscan(moved)).rejects.toThrow("--recover");
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(outputDir, basename(ledger)))).toEqual(original);
+
+    const recoverScan = mock(async () => undefined);
+    expect(await runMultiscan({ ...moved, recoverScan })).toMatchObject({
+      completed: 1,
+      failed: 0,
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(await runMultiscan(moved)).toMatchObject({ skipped: 1 });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   test("rescans corrupt, modified, and mismatched sealed repository artifacts", async () => {
     const paths = await fixture();
     const source = await repository(paths.root, "resume-integrity");

@@ -173,7 +173,6 @@ type SavedAttempt = Pick<
   | "cleanupPending"
   | "deferredCount"
 > & {
-  outputDir?: string;
   warnings: string[];
   completed: boolean;
   matches: boolean;
@@ -593,16 +592,12 @@ async function runCampaign(
       continue;
     }
     const { attempt } = receipt;
-    const name = `attempt-${attempt}`;
-    const artifactOutput = join(await ensureOutputDirectory(root), name);
+    const artifactOutput = join(
+      await ensureOutputDirectory(root),
+      `attempt-${attempt}`,
+    );
     if (!receipt.matches) rejectedCompleted.add(artifactOutput);
-    if (
-      !receipt.matches ||
-      !receipt.completed ||
-      (receipt.outputDir !== artifactOutput &&
-        receipt.outputDir !==
-          join(options.outputDir, "artifacts", task.id, name))
-    ) {
+    if (!receipt.matches || !receipt.completed) {
       pending.push(task);
       continue;
     }
@@ -1631,7 +1626,6 @@ function historyEntry(
         (!saved["repository"] && operationId === previous?.scan?.operationId))
         ? operationId
         : undefined,
-    outputDir: typeof outputDir === "string" ? outputDir : undefined,
     cleanupPending,
     warnings: messages,
     deferredCount: isSafeNonNegativeInteger(deferredCount)

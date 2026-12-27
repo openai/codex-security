@@ -2457,6 +2457,8 @@ request and manifest seal against the private scan registration. If the original
 request cannot be verified, restore the registration and receipt or use
 `--recover` to authorize a new attempt that may incur charges. New attempts use
 the original revision and scope and leave earlier artifacts available.
+The registration records the output directory. If you moved it, move it back to
+reuse completed results.
 When reusing an older completed result, the CLI shows its saved coverage warning
 alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
