@@ -14,6 +14,7 @@ import {
 } from "../scan-comparison.js";
 import {
   appServerTurnId,
+  canonicalConfigPath,
   codexSecurityCredentialHome,
   codexSecurityStateDirectory,
   executablePathForSpawn,
@@ -131,6 +132,19 @@ export function reviewSqliteHome(
       );
 }
 
+function githubConfigDirectories(environment: NodeJS.ProcessEnv): string[] {
+  const override = environmentEntry(environment, "GH_CONFIG_DIR");
+  if (override) return [override];
+  // Keep the default protected even if gh now uses another location.
+  const fallback = join(homedir(), ".config", "gh");
+  const xdg = environmentEntry(environment, "XDG_CONFIG_HOME");
+  if (xdg) return [fallback, join(xdg, "gh")];
+  const appData = environmentEntry(environment, "APPDATA");
+  if (process.platform === "win32" && appData)
+    return [fallback, join(appData, "GitHub CLI")];
+  return [fallback, join(expandHome("~", environment), ".config", "gh")];
+}
+
 export class CodexReviewRunner {
   constructor(
     private readonly environment: NodeJS.ProcessEnv = process.env,
@@ -143,6 +157,7 @@ export class CodexReviewRunner {
     } = {},
     private readonly onDiagnostic?: DeduplicationDiagnosticObserver,
     private readonly surface: CodexSecuritySurface = "sdk",
+    private readonly originalCodexHome?: string,
   ) {}
 
   async run<T>(review: CodexReview<T>): Promise<T> {
@@ -218,6 +233,9 @@ export class CodexReviewRunner {
     const workingDirectory = resolve(this.workingDirectory);
     const directory = await mkdtemp(join(tmpdir(), "codex-security-dedupe-"));
     try {
+      // Managed authentication can replace CODEX_HOME before or during launch.
+      const originalHome =
+        this.originalCodexHome ?? configuredCodexHome(this.environment);
       const environment = await comparisonEnvironment(
         this.environment,
         undefined,
@@ -268,20 +286,22 @@ export class CodexReviewRunner {
       );
       const filesystem: JsonObject = {};
       for (const path of [
+        originalHome,
         environmentEntry(environment, "CODEX_HOME") ||
           join(homedir(), ".codex"),
         codexSecurityCredentialHome(environment),
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
-        environmentEntry(environment, "GH_CONFIG_DIR") ||
-          join(homedir(), ".config", "gh"),
+        ...githubConfigDirectories(environment),
         stateDatabase,
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
         directory,
       ]) {
         // A scoped "." keeps paths literal even when they contain glob syntax.
-        filesystem[resolve(expandHome(path, environment))] = { ".": "deny" };
+        filesystem[await canonicalConfigPath(expandHome(path, environment))] = {
+          ".": "deny",
+        };
       }
       const permissions = { extends: ":read-only", filesystem };
       args.push(

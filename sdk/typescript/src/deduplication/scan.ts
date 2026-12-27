@@ -336,6 +336,7 @@ async function deduplicateResolvedScan(
       return result;
     }
     const { reviewer } = dependencies;
+    const originalCodexHome = configuredCodexHome(environment);
     const reviewEnvironment = reviewer
       ? environment
       : await (dependencies.resolveReviewEnvironment ?? comparisonEnvironment)(
@@ -360,6 +361,7 @@ async function deduplicateResolvedScan(
         undefined,
         options.onDiagnostic,
         dependencies.surface ?? "sdk",
+        originalCodexHome,
       );
     const privateStatePaths: string[] = [];
     if (workflow && !reviewer) {
