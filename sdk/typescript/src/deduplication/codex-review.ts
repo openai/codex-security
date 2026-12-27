@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -33,6 +33,8 @@ import {
   errorMessage,
 } from "../errors.js";
 import { configuredCodexHome, readCodexHomeConfig } from "../auth.js";
+import { nullIfMissingPath } from "../targets.js";
+import { isWithin } from "../trusted-executable.js";
 import {
   DEFAULT_CODEX_CONFIG,
   inlineToml,
@@ -285,14 +287,17 @@ export class CodexReviewRunner {
         "workbench.sqlite3",
       );
       const filesystem: JsonObject = {};
-      for (const path of [
+      const codexHomes = new Set([
         originalHome,
-        environmentEntry(environment, "CODEX_HOME") ||
-          join(homedir(), ".codex"),
+        configuredCodexHome(environment),
         codexSecurityCredentialHome(environment),
+      ]);
+      const ghHomes = new Set(githubConfigDirectories(environment));
+      for (const path of [
+        ...codexHomes,
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
-        ...githubConfigDirectories(environment),
+        ...ghHomes,
         stateDatabase,
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
@@ -303,6 +308,21 @@ export class CodexReviewRunner {
           ".": "deny",
         };
       }
+      // A directory denial doesn't hide a linked file at its outside path.
+      const denied = Object.keys(filesystem);
+      const denyLinkedFiles = async (homes: Set<string>, names: string[]) => {
+        for (const home of homes) {
+          for (const name of names) {
+            const target = await realpath(
+              join(expandHome(home, environment), name),
+            ).catch(nullIfMissingPath);
+            if (target && !denied.some((root) => isWithin(root, target)))
+              filesystem[target] = { ".": "deny" };
+          }
+        }
+      };
+      await denyLinkedFiles(codexHomes, ["auth.json", "config.toml"]);
+      await denyLinkedFiles(ghHomes, ["hosts.yml", "config.yml"]);
       const permissions = { extends: ":read-only", filesystem };
       args.push(
         "--config",

@@ -5,6 +5,7 @@ import { environmentEntry } from "../auth.js";
 import {
   bundledPluginRoot,
   type runWorkbench,
+  type StartCodex,
   codexSecurityStateDirectory,
   canonicalizeModelSafePath,
 } from "../runtime.js";
@@ -113,6 +114,7 @@ type DeduplicateScanDependencies = Partial<SavedScanDependencies> & {
   environment?: NodeJS.ProcessEnv;
   reviewer?: DeduplicationReviewer<StoredFinding>;
   reviewRunner?: Pick<CodexReviewRunner, "run">;
+  startReviewCodex?: StartCodex;
   resolveReviewEnvironment?: typeof comparisonEnvironment;
   fetch?: FindingsRequest;
   waitForRetry?: typeof waitForRetry;
@@ -355,7 +357,7 @@ async function deduplicateResolvedScan(
       dependencies.reviewRunner ??
       new CodexReviewRunner(
         reviewEnvironment,
-        undefined,
+        dependencies.startReviewCodex,
         options.signal,
         repositoryPath,
         undefined,
