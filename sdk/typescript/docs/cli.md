@@ -1384,6 +1384,11 @@ codex-security scan-components . \
   --output-dir /path/outside/project/results
 ```
 
+Automatic planning skips `scan.exclude_paths` when building the inventory.
+A component such as `Other files` can still name a parent directory that
+contains excluded paths. Use the same configuration when scanning a saved plan
+to keep those exclusions in effect.
+
 Automatic planning and finding matching use the scan's provider and proxy
 settings. With an OpenAI API key, they check the dedicated Codex Security
 home for workspace policy, including on the first run.
@@ -1409,8 +1414,10 @@ Existing absolute paths inside the repository are also accepted.
 ```
 
 Automatic planning respects Git ignore rules and includes omitted inventory
-files in `Other files` components. Large inventories require multiple planning
-calls and may produce more components. Planning leaves source unchanged.
+files in `Other files` components. Files in initialized submodules and nested Git
+repositories are included, using each repository's own ignore rules. Large
+inventories require multiple planning calls and may produce more components.
+Planning leaves source unchanged.
 
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
@@ -1558,11 +1565,25 @@ ignores directory symlinks.
 | PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`                                                  |
 | Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
-| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
+| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | Direct dependencies in the project’s `pom.xml` files                        |
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
 (`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
 reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
+
+For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
+and parent POMs that are in the checkout. It checks inherited direct
+dependencies using each child's overrides. It supports exact parent versions
+and common parent version ranges, and warns when a ranged parent is unresolved.
+It never downloads a remote parent or an imported BOM. If a dependency's version
+comes from one, or from a version range, the CLI warns that it did not check
+that dependency. It reads each top-level build's explicit `modules` and skips
+matching POMs and main artifacts they supply. A module shared by multiple
+builds skips an artifact only when all of them supply it. This assumes the
+build starts at the top-level POM. Codex still checks dependencies with a
+classifier or system path and dependencies from independent projects.
+Dependencies declared in profiles, dependencies of plugins and transitive
+dependencies are not read.
 
 A lockfile can include versions for other platforms or development tools.
 A Go build can select a higher version than a `go.mod` requirement. The
