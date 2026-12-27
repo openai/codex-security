@@ -120,8 +120,9 @@ On deployments that omit the checkpoint, changed evidence can return
 
 Issue imports use the issue ARN. The primary location can show its linked
 finding's snippet and end line. When the issue summary is empty, the first
-linked mitigation in issue order supplies remediation instructions. Validation
-is stored alongside each contributing finding in `evidence.source_data.findings`.
+linked mitigation in issue order supplies remediation instructions. The issue also
+lists the CWEs of its linked findings. Validation is stored alongside each
+contributing finding in `evidence.source_data.findings`.
 
 The export keeps the AWS artifact responses in `issues[].issue.artifacts`.
 The importer checks patch SHA-256 and byte count and stores matching patches

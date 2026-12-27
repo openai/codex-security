@@ -376,6 +376,11 @@ function subcategoryCwe(row: Record<string, unknown>) {
   return /^(CWE-[1-9]\d*):/u.exec(text(row["subCategory"]) ?? "")?.[1];
 }
 
+function findingCwes(row: Record<string, unknown>) {
+  const ids = strings(row["cweIds"]);
+  return ids.length ? ids : strings([subcategoryCwe(row)]);
+}
+
 function statusUpdatedAt(value: unknown) {
   const seconds = Math.floor(awsTimestampSeconds(value));
   return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : null;
@@ -465,6 +470,7 @@ function issueFindingEvidence(
     includeReviewEvidence && text(finding["vulnerableCode"]);
   const mitigation = includeReviewEvidence && text(finding["mitigation"]);
   const validation = finding["validation"];
+  const cweIds = includeReviewEvidence ? findingCwes(finding) : [];
   // Retain the inputs needed to replay the stored issue. The export on disk
   // retains the full finding details.
   return {
@@ -476,6 +482,7 @@ function issueFindingEvidence(
         ? "APPLICATION_SECURITY_POSTURE_FINDING"
         : text(finding["ocsfClass"]),
     ...dependencyFields(finding),
+    ...(cweIds.length && { cweIds }),
     filePath: text(finding["filePath"]),
     lineNumber: locationLine(finding["lineNumber"]),
     endLine: locationLine(finding["endLine"]),
@@ -613,6 +620,9 @@ function normalizeContinuumIssues(
             details.details.remediation_instructions ??
             findings.find(({ mitigation }) => mitigation)?.mitigation ??
             null,
+          weakness_ids: [
+            ...new Set(findings.flatMap(({ cweIds }) => cweIds ?? [])),
+          ],
           code,
         },
       };

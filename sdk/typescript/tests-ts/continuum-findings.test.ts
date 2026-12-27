@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { normalizeContinuumFindings } from "../src/continuum-findings.js";
+import type { ExternalFinding } from "../src/external-findings.js";
 import { projectStoredFinding } from "../src/stored-finding-projection.js";
 import {
   createAndReplayFinding,
@@ -505,6 +506,32 @@ test("reads the weakness Continuum names in subCategory for its own findings", (
   // Explicit IDs win, and other category text is not a weakness.
   expect(weaknesses({ ...native, cweIds: ["CWE-20"] })).toEqual(["CWE-20"]);
   expect(weaknesses({ ...native, subCategory: "Injection" })).toEqual([]);
+});
+
+test("a Continuum issue lists the weaknesses of its linked findings", async () => {
+  const [second, first] = issueRow.findings;
+  const report = withIssue({
+    findings: [{ ...second, subCategory: "CWE-89: SQL Injection" }, first],
+  });
+  const weaknesses = (finding?: ExternalFinding) =>
+    finding?.evidence.details?.weakness_ids;
+  const expected = ["CWE-20", "CWE-89"];
+  expect(weaknesses(normalize(report).findings[0])).toEqual(expected);
+
+  // A stored issue keeps them when it is published later.
+  await using fixture = await localReportFixture(
+    "issues.json",
+    { provider: "continuum", sourceKey: "continuum/example/project" },
+    { remote: continuumRepository },
+  );
+  await fixture.writeJson({
+    ...report,
+    sourceRepositoryUrl: continuumRepository,
+  });
+  const stored = await createAndReplayFinding(fixture);
+  expect(weaknesses(stored)).toEqual(expected);
+  const [published] = projectStoredFinding(stored, []).findings;
+  expect(weaknesses(published)).toEqual(expected);
 });
 
 test("an inferred weakness cannot exclude a Cloud finding at its evidence limit", () => {
