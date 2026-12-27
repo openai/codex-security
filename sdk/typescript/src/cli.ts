@@ -14148,17 +14148,15 @@ async function runSkill(
     options.outputSchema === undefined
       ? undefined
       : resolveCliPath(directory, options.outputSchema);
-  const responseSchema =
+  const originalSchema =
     schemaPath === undefined
       ? undefined
-      : new Ajv2020({ strict: false }).compile(
-          JSON.parse(
-            (await readUtf8InputFile(schemaPath, directory)).replace(
-              /^\uFEFF/u,
-              "",
-            ),
-          ),
-        );
+      : await readUtf8InputFile(schemaPath, directory);
+  const schema = originalSchema?.replace(/^\uFEFF/u, "");
+  const responseSchema =
+    schema === undefined
+      ? undefined
+      : new Ajv2020({ strict: false }).compile(JSON.parse(schema));
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
   const patch = skill === "fix-finding";
@@ -14257,7 +14255,17 @@ async function runSkill(
       },
       standaloneFileContents,
     ));
+  let schemaDirectory: string | undefined;
   try {
+    // Codex exec reopens the file and rejects a leading byte order mark.
+    let outputSchemaPath = schemaPath;
+    if (schema !== undefined && schema !== originalSchema) {
+      schemaDirectory = await mkdtemp(
+        join(await realpath(tmpdir()), "codex-security-schema-"),
+      );
+      outputSchemaPath = resolveCliPath(schemaDirectory, "schema.json");
+      await writeFile(outputSchemaPath, schema, { mode: 0o600, flag: "wx" });
+    }
     const { prompt } = preparedPrompt;
     const appServer = patch || verify || assess;
     const threadSource =
@@ -14319,7 +14327,8 @@ async function runSkill(
       if (validate) {
         args.push("--sandbox", "read-only");
         configure('web_search="disabled"');
-        if (schemaPath !== undefined) args.push("--output-schema", schemaPath);
+        if (outputSchemaPath !== undefined)
+          args.push("--output-schema", outputSchemaPath);
         args.push("--skip-git-repo-check", "--cd", directory, "-");
       }
       return args;
@@ -14387,6 +14396,10 @@ async function runSkill(
       appServer ? undefined : prompt,
     );
   } finally {
+    if (schemaDirectory)
+      await rm(schemaDirectory, { recursive: true, force: true }).catch(
+        () => {},
+      );
     if (Symbol.asyncDispose in preparedPrompt)
       await preparedPrompt[Symbol.asyncDispose]();
   }
