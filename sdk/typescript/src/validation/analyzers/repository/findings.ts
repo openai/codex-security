@@ -19,19 +19,26 @@ import {
   firstPartyReportSchema,
   type FirstPartyReport,
 } from "../../report/schema.js";
-import { parseModelJson, text } from "../../schemas.js";
+import { parseModelJson } from "../../schemas.js";
 import {
   createFindingSourceCheck,
   readDependencyTarget,
 } from "../../source-identity.js";
 
+// Exports from other tools can leave optional fields null or empty.
+const optionalText = z
+  .string()
+  .nullish()
+  .transform((value) => value?.trim() || undefined);
+// JSON.parse rounds integers above 2^53, which would change the ID.
+const optionalId = optionalText.or(z.int().transform(String));
 const finding = z.looseObject({
-  occurrenceId: text.optional(),
-  findingId: text.optional(),
-  id: text.optional(),
-  title: text.optional(),
-  summary: text.optional(),
-  description: text.nullish(),
+  occurrenceId: optionalId,
+  findingId: optionalId,
+  id: optionalId,
+  title: optionalText,
+  summary: optionalText,
+  description: optionalText,
 });
 
 export type FindingInput = { contents: string; json: boolean; path?: string };
@@ -90,7 +97,7 @@ function readFindings(inputs: FindingInput[]) {
     const parsed = finding.safeParse(fields);
     if (!parsed.success)
       throw new CodexSecurityError(
-        `Invalid finding at index ${index}. Expected an object with text fields.`,
+        `Invalid finding at index ${index}. Expected an object with text fields and text or integer IDs.`,
       );
     const data = parsed.data;
     const title = data.title ?? data.summary ?? data.description;
