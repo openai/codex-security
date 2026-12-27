@@ -279,6 +279,25 @@ test("maps the selected instance and applies repository-wide dismissal", () => {
   });
 });
 
+test("reads the CWE tags of CodeQL and Semgrep rules", () => {
+  const imported = importedAlert();
+  imported.alert.rule.tags = [
+    "security",
+    "external/cwe/cwe-089",
+    "external/cwe/cwe-1004",
+    "CWE-79: Improper Neutralization of Input",
+    "CWE-89: SQL Injection",
+    "OWASP-A03:2021 - Injection",
+    "LOW CONFIDENCE",
+  ];
+  const { evidence } = alerts([imported]).findings[0]!;
+  expect(evidence.details?.weakness_ids).toEqual([
+    "CWE-89",
+    "CWE-1004",
+    "CWE-79",
+  ]);
+});
+
 test("identities distinguish the selected ref and repository across legacy HTML routes", () => {
   const id = (input: ImportedGitHubCodeScanningAlert) =>
     alerts([input]).findings[0]!.source_finding_id;

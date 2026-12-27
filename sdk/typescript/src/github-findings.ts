@@ -16,6 +16,7 @@ import {
   isGitHubDependabotAlert,
   normalizeGitHubDependabotAlerts,
 } from "./github-dependabot-findings.js";
+import { weaknessIds } from "./native-json-findings.js";
 import { asRecord } from "./record.js";
 import {
   calendarTimestampSeconds,
@@ -23,6 +24,7 @@ import {
   parseJsonOrJsonl,
   readScannerText,
   scannerSeverity,
+  strings,
   text,
 } from "./scanner-import.js";
 
@@ -109,18 +111,10 @@ function codeScanningFinding(record: Record<string, unknown>): {
   const message = text(asRecord(instance?.["message"])?.["text"]);
   const description =
     text(rule?.["full_description"]) ?? text(rule?.["description"]);
-  const tags = Array.isArray(rule?.["tags"]) ? rule["tags"] : [];
-  const weaknessIds = [
-    ...new Set(
-      tags.flatMap((tag: unknown) => {
-        const match =
-          typeof tag === "string"
-            ? /^external\/cwe\/cwe-(\d+)$/iu.exec(tag)
-            : null;
-        return match ? [`CWE-${Number(match[1])}`] : [];
-      }),
-    ),
-  ];
+  // CodeQL tags a rule with "external/cwe/cwe-079" and Semgrep with "CWE-79: ...".
+  const tags = strings(rule?.["tags"]).map((tag) =>
+    tag.replace(/^external\/cwe\/cwe-0*(?=\d)/iu, "CWE-"),
+  );
   const path = text(location?.["path"]);
   return {
     source_finding_id: prefix + hash("sha256", ref),
@@ -150,7 +144,7 @@ function codeScanningFinding(record: Record<string, unknown>): {
             : (text(instance?.["state"]) ?? text(alert["state"])),
         scanner_origin: text(tool?.["name"]),
         rule: { id: text(rule?.["id"]), name: text(rule?.["name"]) },
-        weakness_ids: weaknessIds,
+        weakness_ids: weaknessIds(tags),
         remediation_instructions: text(rule?.["help"]),
         code: path ? { end_line: location?.["end_line"] ?? null } : null,
       },
