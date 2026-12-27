@@ -116,6 +116,9 @@ test("solvers and judges can read the history of a shallow clone", async () => {
   await withCheckout(source, undefined, async (repo) => {
     expect(git(repo, "log", "--format=%s")).toBe("latest");
   });
+  const linked = join(dirname(clone), "linked");
+  git(clone, "worktree", "add", "--quiet", "--detach", linked);
+  source.repository = linked;
   await withJudge(source, {}, async (directory, _patches, base) => {
     const [, ...command] = base.inspection_command.split(" ");
     expect(git(directory, ...command)).toContain(base.tree);
