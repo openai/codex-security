@@ -42,9 +42,18 @@ export function nameSeparator(ecosystem: string | undefined) {
   return nameSeparators.get(ecosystem ?? "");
 }
 
+// NuGet resolves package IDs without regard to case, and Composer names are
+// lowercase. Advisories can still spell one package in more than one case.
+const caseInsensitive = new Set([
+  ...nameSeparators.keys(),
+  "NuGet",
+  "Packagist",
+]);
+
 function canonicalName(name: string, ecosystem: string | undefined) {
+  if (!caseInsensitive.has(ecosystem ?? "")) return name;
   const separator = nameSeparator(ecosystem);
-  return separator ? name.replace(separator, "-").toLowerCase() : name;
+  return (separator ? name.replace(separator, "-") : name).toLowerCase();
 }
 
 // Match aliases without changing the installed names used in reports.
@@ -71,15 +80,14 @@ export function matchesPackage(
   );
 }
 
-// A frame without an ecosystem can match another spelling on PyPI or crates.io
-// and an exact name in another ecosystem. Group those candidates together to
-// detect ambiguity.
+// A frame without an ecosystem can match another spelling in an ecosystem
+// that ignores case and an exact name in another ecosystem. Group those
+// candidates together to detect ambiguity.
 export function unqualifiedPackageKey(
   packages: Iterable<{ ecosystem: string; name: string | null } | undefined>,
 ) {
   const known = new Map<string, Set<string>>();
-  for (const ecosystem of nameSeparators.keys())
-    known.set(ecosystem, new Set());
+  for (const ecosystem of caseInsensitive) known.set(ecosystem, new Set());
   for (const pkg of packages)
     if (pkg?.name)
       known.get(pkg.ecosystem)?.add(canonicalName(pkg.name, pkg.ecosystem));
