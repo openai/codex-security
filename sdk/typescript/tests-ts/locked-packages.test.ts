@@ -85,10 +85,21 @@ require (
   fork v0.0.0
 )
 replace fork => example.org/fork v1.2.0`;
-  expect(lockfileParser("api/go.mod")!(mod)).toEqual([
+  const warnings: string[] = [];
+  const parse = lockfileParser("api/go.mod", (message) =>
+    warnings.push(message),
+  )!;
+  expect(parse(mod)).toEqual([
     { ecosystem: "Go", name: "example.org/lib", version: "v1.0.0" },
     { ecosystem: "Go", name: "example.org/fork", version: "v1.2.0" },
   ]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("api/go.mod");
+  expect(warnings[0]).toContain("2 requirements");
+  expect(warnings[0]).toContain("go.work");
+  warnings.length = 0;
+  parse(mod + "\nexclude shared v0.0.0\nreplace tools/gen.v2 => ../gen");
+  expect(warnings).toEqual([]);
 });
 
 test("go.mod matches escaped names and versions before applying replacements", () => {
