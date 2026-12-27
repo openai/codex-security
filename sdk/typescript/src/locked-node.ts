@@ -15,6 +15,22 @@ function registryTarball(url: unknown, pin: PackagePin) {
   );
 }
 
+// Old npm lockfiles can hold a registry tarball URL where the version
+// belongs. npm reads the release from the file name.
+function tarballRelease(name: string, url: unknown) {
+  if (typeof url !== "string") return;
+  const path = /^https?:\/\/[^/?#]+\/([^?#]+)\.tgz$/u.exec(url)?.[1];
+  if (!path) return;
+  const published =
+    /(?:^|\/)((?:@[^/]+\/)?[^/]+)\/-\/[^/]+$/u.exec(path)?.[1] ?? name;
+  const prefix = published.slice(published.lastIndexOf("/") + 1) + "-";
+  const file = path.slice(path.lastIndexOf("/") + 1);
+  if (!file.startsWith(prefix)) return;
+  const version = file.slice(prefix.length);
+  const release = { ecosystem: "npm" as const, name: published, version };
+  if (registryTarball(url, release)) return release;
+}
+
 export function npmPackages(text: string) {
   const lock = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
   if (!lock) throw new Error("Expected an npm lockfile.");
@@ -35,9 +51,10 @@ export function npmPackages(text: string) {
           typeof version === "string"
             ? /^npm:(.+)@([^@]+)$/u.exec(version)
             : null;
+        const tarball = legacy ? tarballRelease(name, version) : undefined;
         const [pin] = packageRelease("npm", {
-          name: alias?.[1] ?? pkg["name"] ?? name,
-          version: alias?.[2] ?? version,
+          name: alias?.[1] ?? tarball?.name ?? pkg["name"] ?? name,
+          version: alias?.[2] ?? tarball?.version ?? version,
         });
         if (pin && registryTarball(pkg["resolved"], pin)) pins.push(pin);
       }
