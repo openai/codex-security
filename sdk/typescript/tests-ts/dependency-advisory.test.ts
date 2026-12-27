@@ -460,9 +460,29 @@ test("Hex and Swift ranges follow SemVer order", () => {
     expect(affectedByOsvEntry("SwiftURL", tag, swift)).toBe(true);
   expect(affectedByOsvEntry("SwiftURL", "1.1.1", swift)).toBe(false);
   expect(affectedByOsvEntry("SwiftURL", "main", swift)).toBeUndefined();
-  // Pub orders build suffixes, which SemVer ignores.
-  const pub = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);
-  expect(affectedByOsvEntry("Pub", "0.3.5", pub)).toBeUndefined();
+});
+
+test("Pub ranges follow pub_semver order", () => {
+  // GHSA-vm9r-h74p-hg97 is fixed by a build suffix, which SemVer ignores.
+  const jose = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);
+  for (const version of ["0.3.4+9", "0.3.5-dev.1+2", "0.3.5", "0.3.5+0"])
+    expect(affectedByOsvEntry("Pub", version, jose)).toBe(true);
+  for (const version of ["0.3.5+1", "0.3.5+1.1", "0.3.5+10", "0.3.5+hotfix"])
+    expect(affectedByOsvEntry("Pub", version, jose)).toBe(false);
+  const agent = ecosystemRange([
+    { introduced: "0" },
+    { fixed: "1.0.0-dev.29" },
+  ]);
+  for (const version of ["0.1.24", "1.0.0-dev.3", "1.0.0-dev.28+5"])
+    expect(affectedByOsvEntry("Pub", version, agent)).toBe(true);
+  for (const version of ["1.0.0-dev.29", "1.0.0-dev.x", "1.0.0"])
+    expect(affectedByOsvEntry("Pub", version, agent)).toBe(false);
+  for (const version of ["v0.3.5", "0.3", "0.3.5+", "main"])
+    expect(affectedByOsvEntry("Pub", version, jose)).toBeUndefined();
+  // Listed releases with different build suffixes are different releases.
+  const listed = { versions: ["0.3.5"] };
+  expect(affectedByOsvEntry("Pub", "0.3.5", listed)).toBe(true);
+  expect(affectedByOsvEntry("Pub", "0.3.5+1", listed)).toBe(false);
 });
 
 test("evaluates disjoint OSV intervals in release order", () => {
@@ -903,6 +923,7 @@ test.each([
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
   ["erlang", "Hex", ">= 1.2.0", "1.2.0", "1.2.0-rc.1"],
   ["swift", "SwiftURL", "<= 1.4", "1.4.0", "1.4.1"],
+  ["pub", "Pub", "<= 0.3.5", "0.3.5", "0.3.5+1"],
   // `= 0` names one release. `>= 0` also covers Go releases below v0.0.0.
   ["maven", "Maven", "= 0", "0", "0-rc1"],
   ["nuget", "NuGet", "= 0", "0.0.0", "0.0.0-rc.1"],
