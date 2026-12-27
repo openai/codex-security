@@ -191,23 +191,28 @@ test("an explicit token can select a new region only if it differs from the envi
 });
 
 test("collects issues when the first page links to a previous page", async () => {
-  // Snyk sends this link even if the first page holds every issue.
-  const prev = "?ending_before=first-row";
-  const single = transport(project(), { data: [issue()], links: { prev } });
-  const { pages } = await single.collect();
-  expect(pages).toHaveLength(1);
+  // A single-page response can link back with an empty cursor.
+  const self = `/rest/orgs/${options.organizationId}/issues`;
+  const single = transport(project(), {
+    data: [issue()],
+    links: { self, prev: self + "?ending_before=" },
+  });
+  const first = normalizeSnykIssues(await single.collect());
+  expect(first.findings).toHaveLength(1);
 
   const other = issue();
   other.id = "55555555-5555-4555-8555-555555555555";
   other.attributes.key = "second-key";
+  const prev = "?ending_before=first-row";
   const next = "?starting_after=last-row";
   const paged = transport(
     project(),
     { data: [issue()], links: { prev, next } },
     { data: [other], links: { self: next, prev } },
   );
-  const report = await paged.collect();
-  expect(normalizeSnykIssues(report).findings).toHaveLength(2);
+  const { findings } = normalizeSnykIssues(await paged.collect());
+  expect(findings).toHaveLength(2);
+  expect(findings[0]).toEqual(first.findings[0]);
 });
 
 test("rejects malformed cursors and links that leave the scoped Issues endpoint", async () => {
