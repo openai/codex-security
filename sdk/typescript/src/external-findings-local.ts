@@ -241,6 +241,10 @@ export interface LocalExternalImportDependencies {
   sourceRepositories?: readonly ExternalSourceRepository[];
 }
 
+interface ReaderDependencies extends LocalExternalImportDependencies {
+  verifyRepository?: (repository: string) => Promise<void>;
+}
+
 export interface LocalExternalImportPreview extends ExternalFindings {
   repository: string;
   source: {
@@ -772,7 +776,7 @@ export async function requireMatchingRepository(
 /** @internal Resolve and protect the local checkout and workbench state directory. */
 async function localContext<Mode extends "read" | "import">(
   selectedRepository: string,
-  dependencies: LocalExternalImportDependencies,
+  dependencies: ReaderDependencies,
   mode: Mode,
 ) {
   dependencies.signal?.throwIfAborted();
@@ -845,6 +849,8 @@ async function localContext<Mode extends "read" | "import">(
           signal,
         );
         roots = await protect([...roots, ...current]);
+        // Confirmation may be deferred. Check the checkout named in the saved payload.
+        await dependencies.verifyRepository?.(repository);
       }
       return abortable(() => {
         signal?.throwIfAborted();
@@ -1090,7 +1096,7 @@ export async function prepareCrowdStrikeCloudReport(
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
   options: NormalizedLocalImportOptions & { provider: LocalFindingProvider },
-  dependencies: LocalExternalImportDependencies,
+  dependencies: ReaderDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
   ),

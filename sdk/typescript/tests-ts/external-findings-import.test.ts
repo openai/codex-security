@@ -1,7 +1,7 @@
 import { endorSarif } from "./support/endor-import-fixtures.js";
 import { snykJson } from "./support/snyk-import-fixtures.js";
 import { gzipSync } from "node:zlib";
-import { access, symlink, unlink, writeFile } from "node:fs/promises";
+import { access, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, spyOn, test } from "bun:test";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
@@ -78,6 +78,21 @@ test("cancels preparation while the source file read is pending", async () => {
     f.prepare({ signal: controller.signal }),
   );
   await absent(f.stateDirectory);
+});
+
+test("a deferred import rechecks the previewed checkout before storing findings", async () => {
+  await using f = await report();
+  await using other = await report();
+  await f.writeJson([packageRecord]);
+  const prepared = await f.prepare();
+  const original = join(f.root, "original");
+  await rename(f.repository, original);
+  await rename(other.repository, f.repository);
+  await expect(prepared.import()).rejects.toThrow("Repository path changed");
+  await absent(f.stateDirectory);
+  await rename(f.repository, other.repository);
+  await rename(original, f.repository);
+  expect((await prepared.import()).counts.created).toBe(1);
 });
 
 test("rejects a repository link that changes after the scanner findings are read", async () => {

@@ -113,7 +113,7 @@ export async function prepareLocalExternalImport(
   const prepared = await prepareLocalImport(
     parsed.findings,
     normalizedOptions,
-    { environment, runWorkbench, signal },
+    { environment, runWorkbench, signal, verifyRepository },
     readerSources,
     sourceRepositories,
   );
