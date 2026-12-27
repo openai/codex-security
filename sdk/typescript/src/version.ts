@@ -90,10 +90,11 @@ function resolveUpdate(
     entrypoint = launched;
   const windowsPath =
     !entrypoint.startsWith("/") && win32.isAbsolute(entrypoint);
-  const path =
+  const normalize = (value: string) =>
     process.platform === "linux" && !windowsPath
-      ? entrypoint
-      : entrypoint.replaceAll("\\", "/").toLowerCase();
+      ? value
+      : value.replaceAll("\\", "/").toLowerCase();
+  const path = normalize(entrypoint);
 
   if (invokedWithNpx(environment, path)) {
     return { command: `npx ${LATEST_PACKAGE}` } as const;
@@ -138,9 +139,13 @@ function resolveUpdate(
     ["/yarn/global/", "yarn"],
     ["/yarn/data/global/", "yarn"],
   ] as const;
-  const globalManager = globalLayouts.find(([part]) =>
-    installRoot.includes(part),
-  )?.[1];
+  const pnpmHome = environment["PNPM_HOME"];
+  const globalManager =
+    pnpmStore &&
+    pnpmHome &&
+    installRoot.startsWith(normalize(join(pnpmHome, "global")) + "/")
+      ? "pnpm"
+      : globalLayouts.find(([part]) => installRoot.includes(part))?.[1];
   const global =
     Boolean(globalManager) ||
     (installRoot.endsWith("/lib/") && manifest === undefined) ||

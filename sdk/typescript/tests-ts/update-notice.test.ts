@@ -197,16 +197,19 @@ test("updates from a shared pnpm store follow the launched installation", async 
   const modules = join("node_modules", name);
   const store = join("/pnpm/store/v11/links", name, "0.9.0", "a1".repeat(32));
   const entrypoint = join(store, modules, "dist/version.js");
+  const env = { PNPM_HOME: join(dir.path, "custom home") };
   const launched = process.argv[1]!;
   try {
     for (const [root, command] of [
       ["/pnpm/global/v11/1f-2e", "pnpm add -g"],
+      [join(env.PNPM_HOME, "global/v11/1f-2e"), "pnpm add -g"],
+      [join(env.PNPM_HOME, "global-project"), "pnpm add"],
       [dir.path, "pnpm add --save-dev"],
       // Project launchers from pnpm 11 can name the store too.
       [store, "pnpm add"],
     ] as const) {
       process.argv[1] = join(root, modules, "bin/codex-security.mjs");
-      expect(updateCommand({}, entrypoint), root).toBe(command + " " + latest);
+      expect(updateCommand(env, entrypoint), root).toBe(command + " " + latest);
     }
     process.argv[1] = "/usr/local/bin/launcher.mjs";
     expect(updateCommand({}, entrypoint)).toBe("pnpm add " + latest);
