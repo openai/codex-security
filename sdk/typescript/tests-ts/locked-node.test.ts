@@ -35,25 +35,6 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
         resolved:
           "https://registry.example.org/@lib/decoder/download/@lib/decoder-3.1.0.tgz",
       },
-      // npm keeps an npmmirror CDN URL when a package was installed from it.
-      "node_modules/cdn": {
-        version: "4.0.0",
-        resolved: "https://cdn.npmmirror.com/packages/cdn/4.0.0/cdn-4.0.0.tgz",
-      },
-      "node_modules/@lib/cdn": {
-        version: "4.1.0",
-        resolved:
-          "https://cdn.npmmirror.com/packages/%40lib/cdn/4.1.0/cdn-4.1.0.tgz",
-      },
-      "node_modules/private": {
-        version: "4.0.0",
-        resolved:
-          "https://cdn.example.org/packages/private/4.0.0/private-4.0.0.tgz",
-      },
-      "node_modules/cdn-fork": {
-        version: "4.0.0",
-        resolved: "https://cdn.npmmirror.com/packages/cdn/4.0.0/cdn-4.0.0.tgz",
-      },
       "node_modules/fork": {
         version: "1.2.3",
         resolved: "git+https://example.org/pkg",
@@ -78,9 +59,31 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
     { ecosystem: "npm", name: "decoder", version: "3.0.0" },
     { ecosystem: "npm", name: "@lib/decoder", version: "3.1.0" },
-    { ecosystem: "npm", name: "cdn", version: "4.0.0" },
-    { ecosystem: "npm", name: "@lib/cdn", version: "4.1.0" },
   ]);
+});
+
+test("npm and pnpm require the npmmirror CDN host and the locked release", () => {
+  const cdn = "https://cdn.npmmirror.com/packages";
+  const version = "1.0.0";
+  const tarball = "codec/1.0.0/codec-1.0.0.tgz";
+  for (const [name, resolved, matches] of [
+    ["codec", `${cdn}/${tarball}`, true],
+    ["@lib/codec", `${cdn}/%40lib/${tarball}`, true],
+    ["fork", `${cdn}/${tarball}`, false],
+    ["codec", `${cdn}/codec/2.0.0/codec-2.0.0.tgz`, false],
+    ["codec", `https://example.org/packages/${tarball}`, false],
+  ] as const) {
+    const expected: PackagePin[] = matches
+      ? [{ ecosystem: "npm", name, version }]
+      : [];
+    const npm = JSON.stringify({
+      packages: { [`node_modules/${name}`]: { version, resolved } },
+    });
+    const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: ${resolved}}}`;
+    expect(lockfileParser("package-lock.json")!(npm)).toEqual(expected);
+    expect(pnpmPackages(pnpm)).toEqual(expected);
+    expect(pnpmVersions(name, pnpm)).toEqual(matches ? [version] : []);
+  }
 });
 
 test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () => {
