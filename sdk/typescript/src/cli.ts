@@ -14061,7 +14061,9 @@ async function runMultiPassPatches(
       local,
       patchRisk,
       [...descriptions.values()]
-        .map(({ body, reviewNote }) => `${body}\n\n${reviewNote}`)
+        .map(({ body, reviewNote }) =>
+          excludesEdits ? body : `${body}\n\n${reviewNote}`,
+        )
         .join("\n\n---\n\n"),
       signal,
     );
