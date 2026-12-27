@@ -86,14 +86,14 @@ test("pnpm alerts identify relative tarballs without a public npm source, even a
     join(tmp.path, "app", "pnpm-lock.yaml"),
     `packages:
   codec@1.0.0: {resolution: {tarball: codec/download/codec-1.0.0.tgz}}
-  registry.npmjs.org/codec/1.0.0: {resolution: {tarball: codec/-/codec-1.0.0.tgz}}
-  codec@2.0.0: {resolution: {tarball: codec/-/codec-2.0.0.tgz}}
+  registry.npmjs.org/codec/1.0.0: {resolution: {registry: https://registry.npmjs.org, tarball: codec/-/codec-1.0.0.tgz}}
+  registry.npmjs.org/codec/2.0.0: {resolution: {tarball: codec/-/codec-2.0.0.tgz}}
   # Repeated entries for the same ID can supply the registry and tarball separately.
   codec@3.0.0: {resolution: {registry: https://REGISTRY.NPMJS.ORG:443}}
   codec@3.0.0: {resolution: {tarball: codec/-/codec-3.0.0.tgz}}
-  registry.npmjs.org/codec/4.0.0: {resolution: {tarball: codec/-/codec-4.0.0.tgz}}
-  example.org/codec/5.0.0: {resolution: {tarball: codec/download/codec-5.0.0.tgz}}
-  codec@6.0.0: {resolution: {registry: https://example.org, tarball: codec/-/codec-6.0.0.tgz}}
+  registry.npmjs.org/codec/4.0.0: {resolution: {registry: https://registry.npmjs.org/, tarball: codec/-/codec-4.0.0.tgz}}
+  example.org/codec/5.0.0: {resolution: {registry: https://registry.npmjs.org/, tarball: codec/download/codec-5.0.0.tgz}}
+  codec@6.0.0: {resolution: {registry: https://registry.npmjs.org/mirror/, tarball: codec/-/codec-6.0.0.tgz}}
   registry.npmjs.org/codec/7.0.0: {resolution: {registry: https://example.org, tarball: codec/-/codec-7.0.0.tgz}}
 `,
   );

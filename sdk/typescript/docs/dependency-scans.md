@@ -66,12 +66,12 @@ if any match lacks source.
 
 For a relative pnpm tarball path such as `codec/download/codec-1.0.0.tgz`,
 Codex checks the locked name and version against public npm advisories when
-both match the path. The alert flags versions for which the package ID and
-resolution leave the registry unknown, name a mirror or private registry,
-or disagree. This applies even if another copy of the same release names
-the public npm registry. Check the registry configured for that project and
-confirm the installed package matches the public release before acting on
-the advisory.
+both match the path. To establish the public npm source, `resolution.registry`
+must point to `https://registry.npmjs.org/` and any host in the package ID
+must agree. A host alone does not identify the base URL for a relative path.
+The alert flags the version if any copy with a relative tarball lacks this
+evidence. Check the project's registry and confirm the installed package
+matches the public release before acting on the advisory.
 
 `uv.lock` records the index that each release came from. Only releases from PyPI
 are checked, because a private index can reuse a public package name. If your

@@ -181,27 +181,25 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let repeated = 0;
   let skipped = 0;
   for (const [id, entry] of entries) {
-    const pairs = groups?.get(id);
-    const release = pnpmRelease(id);
     let source: Record<string, unknown> | undefined;
+    const pairs = groups?.get(id);
+    const pin = pnpmRelease(id)?.pin;
     if (pairs && pairs.length > 1) {
       repeated++;
       const records = pairs.map((p) => p.value?.toJS(document, noAliases));
-      source = release && mergedRegistrySource(records, release.pin);
-      if (!release || !source) {
+      source = pin && mergedRegistrySource(records, pin);
+      if (!pin || !source) {
         skipped++;
         continue;
       }
     } else {
       if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
-      if (!release || !registryResolution(entry["resolution"], release.pin))
-        continue;
+      if (!pin || !registryResolution(entry["resolution"], pin)) continue;
       source = asRecord(entry["resolution"]);
     }
-    const { pin, registry } = release;
     if (
       registryRelativeTarball(source?.["tarball"], pin) &&
-      !identifiesPublicNpm(registry, source?.["registry"])
+      !identifiesPublicNpm(id, source?.["registry"])
     )
       pin.unverifiedPnpmRegistry = true;
     pins.push(pin);
@@ -213,14 +211,15 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   return pins;
 }
 
-// A registry in the package ID and one in the resolution must agree.
-function identifiesPublicNpm(idRegistry: string, url: unknown) {
-  if (idRegistry && idRegistry !== "registry.npmjs.org/") return false;
-  if (url === undefined) return idRegistry !== "";
-  return (
-    typeof url === "string" &&
-    URL.parse(url)?.href === "https://registry.npmjs.org/"
-  );
+// A host in the package ID alone cannot establish the tarball's base URL.
+function identifiesPublicNpm(id: string, url: unknown) {
+  if (
+    typeof url !== "string" ||
+    URL.parse(url)?.href !== "https://registry.npmjs.org/"
+  )
+    return false;
+  const registry = pnpmRelease(id)?.registry;
+  return registry === "" || registry === "registry.npmjs.org/";
 }
 
 function registryResolution(source: unknown, pin: PackagePin) {
