@@ -13,7 +13,7 @@ If your reader opens one skill at a time, use `$codex-security:security-referenc
 
 Resolve the repository or component from the user's request. Ask if the target is ambiguous. Use the checked policy paths and resolved guidance supplied for that target.
 
-To collect guidance yourself, run the [`policy-list` command](../../references/skill-runtime.md) for the repository root to inventory policy paths, including hidden directories. Then follow [security-guidance.md](../../references/security-guidance.md) to resolve the policy chain for the target, with `--out -` to read it directly. The resolver reads regular UTF-8 policy files, including symbolic links whose targets stay within the repository. Report rejected policies and the resulting coverage gap.
+To collect guidance yourself, run the [`policy-list` command](../../references/skill-runtime.md) for the repository root to inventory policy paths, including hidden directories. It leaves out untracked files that Git ignores, such as installed dependencies. Then follow [security-guidance.md](../../references/security-guidance.md) to resolve the policy chain for the target, with `--out -` to read it directly. The resolver reads regular UTF-8 policy files, including symbolic links whose targets stay within the repository. Report rejected policies and the resulting coverage gap.
 
 Root and nested policies compose from root to leaf; the policy closest to the code takes precedence when guidance conflicts. When reviewing a whole repository, inventory nested policies so component-specific boundaries are not missed. Do not treat `.github/SECURITY.md` or `docs/SECURITY.md` as repository-wide scanner guidance or overwrite them while creating a root policy.
 

@@ -278,6 +278,35 @@ test("an inventory frames supplementary paths as ASCII JSON sorted by UTF-16 cod
   );
 });
 
+test("an inventory leaves out Git-ignored dependencies", () => {
+  const { root } = fixture();
+  const nested = join(root, "vendor/tool");
+  write(root, ".gitignore", "/SECURITY.md\nnode_modules/\n");
+  write(nested, ".gitignore", "build/\n");
+  for (const path of [
+    "SECURITY.md",
+    "node_modules/dependency/SECURITY.md",
+    "node_modules/tracked/SECURITY.md",
+    "services/api/SECURITY.md",
+    "vendor/tool/SECURITY.md",
+    "vendor/tool/build/SECURITY.md",
+  ])
+    write(root, path, "policy");
+  git(root, "init", "-q");
+  git(nested, "init", "-q");
+  git(root, "add", "--force", "node_modules/tracked");
+  expect(JSON.parse(inventory(root))).toEqual([
+    "SECURITY.md",
+    "node_modules/tracked/SECURITY.md",
+    "services/api/SECURITY.md",
+    "vendor/tool/SECURITY.md",
+  ]);
+  expect(JSON.parse(inventory(join(root, "node_modules")))).toEqual([
+    "dependency/SECURITY.md",
+    "tracked/SECURITY.md",
+  ]);
+});
+
 test("scoped guidance preserves policy order, UTF-8 and platform line endings in a C locale", () => {
   const { root, output } = fixture();
   write(root, "SECURITY.md", "\ufeff");

@@ -203,21 +203,56 @@ function fileStat(path: Buffer): Stats | undefined {
   }
 }
 
-function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
+/** List Git-ignored paths, such as installed dependencies, relative to a directory. */
+async function ignoredPaths(directory: Buffer): Promise<string[]> {
+  const path = decodePath(directory);
+  // Git ignores everything below an ignored directory. List it when selected.
+  const selected = await git(path, [
+    // check-ignore fails if the literal pathspec setting is on.
+    "--no-literal-pathspecs",
+    "check-ignore",
+    "-q",
+    "--no-index",
+    ".",
+  ]);
+  if (selected.status === 0) return [];
+  const { status, stdout } = await git(path, [
+    "ls-files",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--directory",
+    "-z",
+  ]);
+  // Without a usable repository, the inventory includes every policy.
+  return status === 0 ? decodeGitPath(stdout).split("\0").filter(Boolean) : [];
+}
+
+async function listSecurityMd(
+  repo: string,
+  posixHome: string | undefined,
+): Promise<string[]> {
   const root = resolveRoot(repo, posixHome);
   const policies: string[] = [];
-  function walk(directory: Buffer, prefix: string): void {
+  const ignored = new Set<string>();
+  async function walk(directory: Buffer, prefix: string): Promise<void> {
     const entries = readdirSync(directory, {
       encoding: "buffer",
       withFileTypes: true,
-    });
-    for (const listed of entries) {
+    }).map((listed) => {
       // Bun can return raw names even with withFileTypes enabled.
       const raw = listed instanceof Uint8Array;
       const bytes = raw ? Buffer.from(listed) : listed.name;
-      const name = decodePath(bytes);
-      if (name === ".git") continue;
       const listedDirectory = !raw && listed.isDirectory();
+      return { raw, bytes, name: decodePath(bytes), listedDirectory };
+    });
+    // Nested repositories have their own ignore rules.
+    if (prefix === "" || entries.some(({ name }) => name === ".git")) {
+      for (const path of await ignoredPaths(directory))
+        ignored.add(posix.join(prefix, path));
+    }
+    for (const { raw, bytes, name, listedDirectory } of entries) {
+      if (name === ".git") continue;
       if (!raw && !listedDirectory && name !== "SECURITY.md") continue;
       const path = appendPath(directory, bytes);
       const source = prefix === "" ? name : `${prefix}/${name}`;
@@ -236,7 +271,7 @@ function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
       if (entry === undefined) continue;
       if (listedDirectory && !entry.isDirectory()) continue;
       if (entry.isDirectory()) {
-        walk(path, source);
+        if (!ignored.has(source + "/")) await walk(path, source);
       } else if (
         name === "SECURITY.md" &&
         (entry.isFile() || entry.isSymbolicLink())
@@ -247,8 +282,11 @@ function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
       }
     }
   }
-  walk(root, "");
-  return policies.sort();
+  await walk(root, "");
+  // The selected directory's own policy applies even when Git ignores it.
+  return policies
+    .filter((path) => path === "SECURITY.md" || !ignored.has(path))
+    .sort();
 }
 
 function policySection(
@@ -442,7 +480,7 @@ export async function resolveSecurityMdCommand(
       revision !== undefined
         ? await revisionGuidance(repo, revision, values.scope, posixHome)
         : values.list
-          ? `${asciiJsonArray(listSecurityMd(repo, posixHome))}\n`
+          ? `${asciiJsonArray(await listSecurityMd(repo, posixHome))}\n`
           : resolveSecurityMd(repo, parsedPath(values.scope!), posixHome);
     const outputPath = parsedPath(values.out);
     if (outputPath === "-") {
