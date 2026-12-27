@@ -728,6 +728,11 @@ test.each([
   ["NuGet", "1.2.3+build..5", "1.2.4", undefined],
   ["NuGet", "1.0.0.0.1", "2.0", undefined],
   ["NuGet", "1.0-\u212a", "2.0", undefined],
+  ["Pub", "0.3.5+1", " 0.3.5+1", undefined],
+  // Dart rejects overflow in the core but treats overflowing labels as text.
+  ["Pub", "9223372036854775808.0.0", "1.0.0", undefined],
+  ["Pub", "1.0.0+9223372036854775807", "1.0.0+10000000000000000000", true],
+  ["Pub", "1.0.0+9223372036854775808", "1.0.0+10000000000000000000", false],
   ["RubyGems", "2.2.6.1", "2.2.6.2", true],
   ["RubyGems", "2.2.6.4", "2.2.6.2", false],
   ["RubyGems", "3.0.0.rc1", "3.0", true],
@@ -947,6 +952,16 @@ test.each([
       expect(affected(vulnerable, unclear)).toBeUndefined();
   },
 );
+
+test("a GitHub Pub range leaves the gap before the first patched build inconclusive", () => {
+  const pkg = { ecosystem: "Pub", name: "example" };
+  const advisory = githubRange("pub", "<= 0.3.5", "0.3.5+1");
+  const check = (version: string) =>
+    affectedByFrozenVersion(pkg, version, [advisory]);
+  expect(check("0.3.5")).toBe(true);
+  expect(check("0.3.5+0")).toBeUndefined();
+  expect(check("0.3.5+1")).toBe(false);
+});
 
 test("GitHub bounds must describe a nonempty interval in either order", () => {
   const matches = (range: string) =>

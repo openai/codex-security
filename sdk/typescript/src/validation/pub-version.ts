@@ -2,19 +2,21 @@
 const release =
   /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u;
 
-// Dart integers have 64 bits. Longer numeric labels sort as text.
+// Dart's pub_semver keeps labels outside the signed 64-bit range as text.
 const maxInteger = 2n ** 63n - 1n;
 
 function labels(text: string | undefined) {
-  return (text?.split(".") ?? []).map((label) =>
-    /^\d+$/u.test(label) && BigInt(label) <= maxInteger ? BigInt(label) : label,
-  );
+  return (text?.split(".") ?? []).map((label) => {
+    if (!/^\d+$/u.test(label)) return label;
+    const value = BigInt(label);
+    return value <= maxInteger ? value : label;
+  });
 }
 
 type Labels = ReturnType<typeof labels>;
 
 function parse(version: string) {
-  const parts = release.exec(version.trim());
+  const parts = release.exec(version);
   if (!parts) return;
   const core = parts.slice(1, 4).map(BigInt);
   if (core.some((part) => part > maxInteger)) return;
@@ -40,8 +42,8 @@ export function comparePubVersions(left: string, right: string) {
   const order = compareLabels(a.core, b.core);
   if (order) return order;
   // A stable release sorts after its prereleases.
-  if (!a.prerelease.length !== !b.prerelease.length)
-    return a.prerelease.length ? -1 : 1;
+  if (a.prerelease.length && !b.prerelease.length) return -1;
+  if (!a.prerelease.length && b.prerelease.length) return 1;
   return (
     compareLabels(a.prerelease, b.prerelease) || compareLabels(a.build, b.build)
   );
