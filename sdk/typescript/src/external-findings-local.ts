@@ -647,19 +647,30 @@ export async function configuredFetchRemotes(
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);
   if (remoteNames === undefined) return [];
+  // Git lists a remote from the user's own config, but get-url rejects it.
+  // Without a URL, ls-remote prints the name, which matches no repository.
+  const readUrls = (name: string, ...options: string[]) =>
+    readGit(["remote", "get-url", ...options, "--", name]).catch(
+      (error: unknown) => {
+        signal?.throwIfAborted();
+        if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
+          throw error;
+        return readGit(["ls-remote", "--get-url", "--", name]);
+      },
+    );
   const remotes: ConfiguredFetchRemote[] = [];
   const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
   for (const name of remoteNames.split(/\r?\n/u).filter(Boolean)) {
     if (firstUrlOnly) {
       // Git fetches from only the first URL, after insteadOf rewrites.
-      const url = await readGit(["remote", "get-url", "--", name]);
+      const url = await readUrls(name);
       if (/[\r\n]/u.test(url))
         throw new CodexSecurityError(
           "A configured Git remote URL contains a line break. Configure each fetch URL as a separate Git value.",
         );
       remotes.push({ name, url });
     } else {
-      const urls = await readGit(["remote", "get-url", "--all", "--", name]);
+      const urls = await readUrls(name, "--all");
       for (const url of urls.split(/\r?\n/u)) remotes.push({ name, url });
     }
   }

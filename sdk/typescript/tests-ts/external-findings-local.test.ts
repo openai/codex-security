@@ -1347,6 +1347,21 @@ describe("local normalized scanner findings", () => {
     await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
   });
 
+  test("reads a remote that is only in the global Git config", async () => {
+    const { git, match, prepareSonar } = await fixture();
+    git("remote", "add", "upstream", githubUrl);
+    git("config", "--global", "remote.origin.prune", "true");
+    expect((await match(githubUrl)).matchesRepositoryRemote).toBe(true);
+    const sonar = await prepareSonar({ url: githubUrl });
+    expect(sonar.matchesRepositoryRemote).toBe(true);
+    await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
+
+    git("remote", "remove", "upstream");
+    git("config", "--global", "remote.origin.url", githubUrl);
+    expect((await match(githubUrl)).matchesRepositoryRemote).toBe(true);
+    await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
+  });
+
   test.each(["HOME", "GIT_CONFIG_GLOBAL"])(
     "isolates concurrent injected %s configurations without redirecting the selected repository",
     async (setting) => {
