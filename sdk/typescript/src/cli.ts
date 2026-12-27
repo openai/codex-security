@@ -13891,9 +13891,25 @@ async function runMultiPassPatches(
     } finally {
       progress.stop();
     }
+    const additionalFindings = result.additional_findings ?? [];
+    if (additionalFindings.length)
+      notify(() => {
+        stderr.write("Additional security findings for separate triage\n");
+        for (const { location, title, evidence } of additionalFindings)
+          stderr.write(
+            safePatchReport(`  • ${location} — ${title}. ${evidence}`) + "\n",
+          );
+      });
     if (result.status === "already_fixed") {
       const { status, rounds, report } = result;
-      patches.push({ ...id, status, rounds, files: [], ...report });
+      patches.push({
+        ...id,
+        status,
+        rounds,
+        files: [],
+        ...report,
+        additionalFindings,
+      });
       notify(() => progress.reportRepair(report.summary, report.limitations));
       continue;
     }
@@ -13901,7 +13917,14 @@ async function runMultiPassPatches(
       rejected++;
       const reason =
         "No patch was proposed and the judge could not confirm an existing fix.";
-      patches.push({ ...id, ...result, reason, files: [] });
+      patches.push({
+        ...id,
+        status: result.status,
+        rounds: result.rounds,
+        reason,
+        files: [],
+        additionalFindings,
+      });
       progress.note(reason);
       continue;
     }
@@ -13935,6 +13958,7 @@ async function runMultiPassPatches(
       files: changed,
       rounds,
       acceptedRound: accepted_round,
+      additionalFindings,
       ...rating,
       justification,
       ...candidate.report,

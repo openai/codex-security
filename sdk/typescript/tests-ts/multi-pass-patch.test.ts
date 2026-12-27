@@ -269,6 +269,51 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
+test.each([6, 9])(
+  "independent leads are reported separately for a %i/10 patch",
+  async (score) => {
+    const f = await fixture();
+    const lead = {
+      location: "b.c:write",
+      title: "Unchecked length",
+      evidence: "Also fails on base",
+    };
+    const run = f.script.run.bind(f.script);
+    f.script.scores = Array(5).fill(score);
+    f.script.run = async (...args) => {
+      const response = await run(...args);
+      if ("ratings" in response || response.assessment_md) {
+        expect(args[0].outputSchema["required"]).toContain(
+          "additional_findings",
+        );
+        return { ...response, additional_findings: [lead] };
+      }
+      return response;
+    };
+    f.remote();
+    let draft = "";
+    const { exitCode, result, stderr } = await f.cli(
+      [...serial, "--create-pr"],
+      {
+        async runRepositoryCommand(cmd, args, cwd, options) {
+          if (cmd !== "gh")
+            return runRepositoryCommand(cmd, args, cwd, options);
+          if (args[1] === "list") return "[]";
+          draft = args.join(" ");
+          return "https://example.test/review/1";
+        },
+      },
+    );
+    expect(exitCode, stderr).toBe(0);
+    expect(draft).toContain("Change the value.");
+    expect(draft).not.toContain(lead.title);
+    expect(result.patches[0].score).toBe(score);
+    expect(result.patches[0].additionalFindings).toEqual([lead]);
+    expect(stderr).toContain(lead.title);
+    expect(result.patches[0].feedback ?? "").not.toContain(lead.title);
+  },
+);
+
 test("publishes the best reassessed patch even when all final scores fall below 7", async () => {
   const f = await fixture();
   f.script.scores = [8, 5, 4, 5, 6];
@@ -490,6 +535,7 @@ test.each([1, 2])(
           status: "already_fixed",
           rounds: 1,
           files: [],
+          additionalFindings: [],
           summary: "Verified the existing fix on the base.",
           checks: Array(count).fill(fixedReport.checks[0]),
           limitations: [],

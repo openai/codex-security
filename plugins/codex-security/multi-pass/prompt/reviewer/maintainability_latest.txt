@@ -20,6 +20,14 @@ and evidence without trusting unsupported claims. Do not modify the
 repository. Respect task execution constraints; do not execute kernel proof
 of concept programs against the host kernel.
 
+Keep the verdict and correction requests focused on the reported root cause,
+bypasses and the patch's own effects. Compare against the pinned base. A
+defect the patch introduces, makes reachable or worsens remains in scope.
+If you notice an independent pre-existing security issue, report it only in
+additional_findings. Give its location (base file and symbol), a short title,
+and evidence of the trigger, impact and why it is independent. Distinguish
+observations from inference. Use [] if none. Do not start a wider audit.
+
 Return one Markdown assessment in assessment_md. Explain whether the
 candidate is ready for human review. Support concerns with code locations,
 nearby conventions, and their practical cost. Separate material risks and

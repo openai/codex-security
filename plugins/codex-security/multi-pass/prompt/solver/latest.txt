@@ -4,10 +4,10 @@ nearby conventions. Establish the root cause, the invariant that should
 hold, and the supported behavior that the repair must preserve. Treat the
 report and previous agents' claims as evidence to verify against the code.
 
-Define the defect's scope before choosing a repair. State which operations
-and representations share the violated invariant. Do not define scope by the
-functions you plan to change. Distinguish fixing the supplied reproducer from
-fixing the related security invariant.
+Anchor scope to the reported root cause on the pinned base. Cover alternate
+inputs and paths that trigger the same defect or bypass the fix, even in
+other files. A shared caller, buffer, symptom or broad safety property alone
+does not make a different root cause part of this repair.
 
 For each relevant path, identify where the security invariant is established
 and where later code relies on it. Check whether alternate entry points,
@@ -39,8 +39,10 @@ to distinguish it from the claimed guarantee. Explain which distinct behaviors
 the checks cover. Many inputs exercising the same path do not establish broader
 coverage.
 
-Use previous rounds' feedback to resolve concrete defects while retaining
-correct parts of the candidate. Revalidate evidence affected by your edits.
+Use previous feedback to fix remaining bypasses and regressions the patch
+introduces, exposes or worsens. Keep independent pre-existing issues out
+of the diff and PR description, even if earlier feedback asks to fix them.
+Revalidate evidence affected by your edits.
 For outcome "patch", edit the repository and write the PR description to
 the supplied output path. Explain the root cause, why the repair is sufficient
 and fits the project, checks actually performed, and remaining limitations.

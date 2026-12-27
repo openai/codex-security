@@ -66,6 +66,9 @@ reviewed patch regardless of score. Include `candidate.output.patch` and
 review evidence. Give `rating.score` out of 10 and quote `rating.feedback`
 verbatim. If `failed`, report `reason`.
 
+Report `additional_findings` separately when present. Keep these leads out of
+the proposed change and its PR description.
+
 Include any gaps in isolation or verification. The CLI checks
 trees but cannot authenticate agent commands. Get separate authorization
 before applying or publishing the patch or closing a finding.

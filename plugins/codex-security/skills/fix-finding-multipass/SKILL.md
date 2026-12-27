@@ -38,7 +38,11 @@ After judging, add the round's finalized patches, reviews, ratings and selection
    - For `refine`, start from the selected patch or the rejected serial patch. For `restart` or if there is no patch to refine, start from the pinned base. Use one solver and repeat all reviews.
    - For `reassess`, go straight to selection after a single round. Otherwise have the judge rescore each earlier proposal separately against the same complete history, replacing its original score.
 
+Keep reviewers’ `additional_findings` available to the judge. Omit these lists from solver history, including unselected attempts. Collect the judge’s separate findings across all rounds and reassessments. Keep the latest evidence for each location and title pair.
+
 ## Return the result
+
+For every outcome, include a separate “Additional security findings” list with the location, title and evidence for each lead, or “None reported”. Keep these leads out of the PR description.
 
 Choose the highest-scoring patch across all rounds, even if none qualified. Use reassessed scores when available. Break ties by earlier round, then lowest patch ID. If no patch was reviewed, explain why and stop.
 

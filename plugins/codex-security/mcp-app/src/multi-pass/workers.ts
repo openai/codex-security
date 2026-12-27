@@ -197,7 +197,7 @@ export function createBackend(
             role,
             repo,
             context,
-            reviewSchema,
+            reviewSchema.required().meta({ title: "ReviewResult" }),
           );
           return JSON.parse(message) as unknown;
         },
@@ -261,6 +261,7 @@ export function createBackend(
           };
           // Codex requires explicit properties for every submitted ID.
           const schema = (hasReports ? initialJudgmentSchema : judgmentSchema)
+            .required()
             .extend({
               ratings: z.strictObject(
                 Object.fromEntries(

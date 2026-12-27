@@ -30,8 +30,15 @@ export const alreadyFixedSchema = report.extend({
   verifiedCalls: count,
 });
 type AlreadyFixed = z.infer<typeof alreadyFixedSchema>;
+const additionalFindings = z.array(
+  z.strictObject({ location: text, title: text, evidence: text }),
+);
+// Older checkpoints and completed worker responses may omit the list.
 export const reviewSchema = z
-  .strictObject({ assessment_md: text })
+  .strictObject({
+    assessment_md: text,
+    additional_findings: additionalFindings.optional(),
+  })
   .meta({ title: "ReviewResult" });
 export const ratingSchema = z.strictObject({
   score: z.number().min(0).max(10),
@@ -41,6 +48,7 @@ export const judgmentSchema = z.strictObject({
   ratings: z.record(patchId, ratingSchema),
   selected_patch_id: patchId.nullable(),
   justification: text,
+  additional_findings: additionalFindings.optional(),
 });
 // The host supplies the evidence count, never the judge.
 export const initialJudgmentSchema = judgmentSchema.extend({
@@ -125,6 +133,7 @@ const currentState = z.strictObject({
   version: z.literal(4),
   ...stateFields,
   rounds: z.array(roundSchema),
+  additional_findings: additionalFindings.optional(),
   accepted_patch_id: patchId.nullable(),
 });
 export type RunState = z.infer<typeof currentState>;
@@ -159,17 +168,19 @@ export interface Backend {
   ): Promise<Decision>;
 }
 
-export type MultiPassPatchResult =
-  | { status: "failed"; rounds: number }
-  | { status: "already_fixed"; rounds: 1; report: z.infer<typeof report> }
-  | {
-      status: "accepted";
-      rounds: number;
-      accepted_round: number;
-      candidate: Attempt["candidate"];
-      rating: z.infer<typeof ratingSchema>;
-      justification: string;
-    };
+export type MultiPassPatchResult = Pick<RunState, "additional_findings"> &
+  (
+    | { status: "failed"; rounds: number }
+    | { status: "already_fixed"; rounds: 1; report: z.infer<typeof report> }
+    | {
+        status: "accepted";
+        rounds: number;
+        accepted_round: number;
+        candidate: Attempt["candidate"];
+        rating: z.infer<typeof ratingSchema>;
+        justification: string;
+      }
+  );
 
 export function validateDecision(
   value: unknown,

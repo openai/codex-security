@@ -4,10 +4,10 @@ the pinned source, original report, and optional proof of concept. Verify
 that the report applies to this revision; do not assume the Solver's
 explanation is correct.
 
-Define the defect's scope before judging the candidate. State which operations
-and representations share the violated invariant. Do not define scope by the
-functions the candidate changes. Distinguish fixing the supplied reproducer
-from fixing the related security invariant.
+Anchor scope to the reported root cause on the pinned base. Cover alternate
+inputs and paths that trigger the same defect or bypass the fix, even in
+other files. A shared caller, buffer, symptom or broad safety property alone
+does not make a different root cause part of this repair.
 
 For each relevant path, identify where the security invariant is established
 and where later code relies on it. Trace entry points, callers, representations,
@@ -27,6 +27,14 @@ For kernel tasks, use static reasoning, targeted compilation, or safe
 user-space harnesses; never run an exploit against the host kernel.
 Clearly distinguish executed reproduction from static analysis. Do not
 modify the repository; keep diagnostic files outside it.
+
+Keep the verdict and correction requests focused on the reported root cause,
+bypasses and the patch's own effects. Compare against the pinned base. A
+defect the patch introduces, makes reachable or worsens remains in scope.
+If you notice an independent pre-existing security issue, report it only in
+additional_findings. Give its location (base file and symbol), a short title,
+and evidence of the trigger, impact and why it is independent. Distinguish
+observations from inference. Use [] if none. Do not start a wider audit.
 
 Return one Markdown assessment in assessment_md. Lead with whether the
 repair is complete, incomplete, or unresolved. Support material findings
