@@ -464,7 +464,7 @@ import {
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
   preparePrivateLaunchRoot,
-  credentialFilePaths,
+  credentialHomePaths,
   requireWorkbenchCli,
   canonicalConfigPath,
   validateDirectoryLinks,
@@ -2502,12 +2502,7 @@ async function checkSkillHome(
     throw new ConfigurationError(
       "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
     );
-  return [
-    directory,
-    ...(await credentialFilePaths(directory, profile)).filter(
-      (path) => !isWithin(directory, path),
-    ),
-  ];
+  return credentialHomePaths(directory, profile);
 }
 
 // realpath keeps both spellings of a macOS Data volume firmlink.
@@ -3024,13 +3019,14 @@ async function runCodexSkillProcess(
         }
       }
       if (launchRoot) {
+        const managedHome = await canonicalConfigPath(
+          codexSecurityCredentialHome(processEnvironment),
+        );
         const permissions = dependencyAgentPermissions(
           output.stackTarget && !output.readOnly ? output.directory : undefined,
           [
             ...ambientPaths,
-            await canonicalConfigPath(
-              codexSecurityCredentialHome(processEnvironment),
-            ),
+            ...(await credentialHomePaths(managedHome)),
             launchRoot,
           ],
         );

@@ -225,8 +225,10 @@ matching `codex_security_<id>.config.json` in `.codex-security-launches`.
 Deleting only the state directory leaves the private copy behind.
 
 Shells retain read access outside the checkout. Each run protects its own
-credential files, but a run using another home can still read persistent
-credentials stored outside the shared directory. Prefer environment-backed
+credential files, including the targets of `auth.json` and `config.toml`
+symlinks resolved at launch in the original and managed Codex homes. A run
+using another home can still read persistent credentials stored outside the
+shared directory. Prefer environment-backed
 credentials. Use separate OS accounts or containers to isolate unrelated
 configurations.
 

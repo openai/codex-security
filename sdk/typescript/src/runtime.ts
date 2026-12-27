@@ -1915,6 +1915,16 @@ export async function credentialFilePaths(
   return paths.filter((path) => path !== null);
 }
 
+/** A home denial also needs the real targets of links that leave the home. */
+export async function credentialHomePaths(home: string, profile?: unknown) {
+  return [
+    home,
+    ...(await credentialFilePaths(home, profile)).filter(
+      (path) => !isWithin(home, path),
+    ),
+  ];
+}
+
 /** Every local model shell masks the same parent, even across different homes and TMPDIRs. */
 export async function preparePrivateLaunchRoot(
   protectedRoots: readonly string[],

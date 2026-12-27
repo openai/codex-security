@@ -90,6 +90,9 @@ async function check(name: string, providers: string[]) {
     const ambient = join(home, "config.toml");
     const linkedConfig = join(tmp.path, provider + "-dotfiles.toml");
     const managed = join(state, "codex-home", "config.toml");
+    const linkedManaged = join(tmp.path, provider + "-saved.toml");
+    const linkedAuth =
+      scan && provider === "blue" ? join(tmp.path, "blue-auth.json") : null;
     const token = "synthetic-credential-" + provider;
     const literal =
       scan && provider === "blue" ? "synthetic-credential-literal" : null;
@@ -136,9 +139,9 @@ async function check(name: string, providers: string[]) {
           ...launches.map((s) => s.profile),
           ...(name === mixed ? [] : [ambient, managed]),
           ...(scan
-            ? [ambient, linkedConfig]
+            ? [ambient, linkedConfig, ...(linkedAuth ? [linkedAuth] : [])]
             : name === custom
-              ? [linkedConfig]
+              ? [linkedConfig, linkedManaged]
               : []),
           ...launches.flatMap((s) => s.extra),
         ];
@@ -203,6 +206,11 @@ async function check(name: string, providers: string[]) {
       await mkdir(home);
       await Bun.write(linkedConfig, "# synthetic-credential-private-config");
       await symlink(linkedConfig, ambient);
+      if (linkedAuth) {
+        await mkdir(dirname(managed), { recursive: true, mode: 0o700 });
+        await Bun.write(linkedAuth, JSON.stringify({ OPENAI_API_KEY: token }));
+        await symlink(linkedAuth, join(dirname(managed), "auth.json"));
+      }
       await using client = new TestClient(
         {
           pluginPath: PLUGIN_ROOT,
@@ -242,8 +250,13 @@ async function check(name: string, providers: string[]) {
           await mkdir(home);
           await Bun.write(linkedConfig, config);
           await symlink(linkedConfig, ambient);
-        } else await Bun.write(ambient, config);
-        await Bun.write(managed, config);
+          await mkdir(dirname(managed), { recursive: true });
+          await Bun.write(linkedManaged, config);
+          await symlink(linkedManaged, managed);
+        } else {
+          await Bun.write(ambient, config);
+          await Bun.write(managed, config);
+        }
       }
       const cli = createCliTest(main);
       const status = await cli.runCli(
@@ -272,9 +285,11 @@ async function check(name: string, providers: string[]) {
       if (scan) {
         expect(reply).toContain(`BLOCKED ${files.indexOf(ambient)}`);
         expect(reply).toContain(`BLOCKED ${files.indexOf(linkedConfig)}`);
+        if (linkedAuth)
+          expect(reply).toContain(`BLOCKED ${files.indexOf(linkedAuth)}`);
       }
       expect(reply.match(/(?:READ|BLOCKED) \d+/g)).toHaveLength(files.length);
-    } else expect(reply.match(/BLOCKED/g)).toHaveLength(4);
+    } else expect(reply.match(/BLOCKED/g)).toHaveLength(files.length);
   }
 
   await Promise.all(providers.map(launch));

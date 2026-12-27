@@ -353,6 +353,7 @@ import {
   prepareCodexSecurityCredentialHome,
   preparePrivateLaunchRoot,
   credentialFilePaths,
+  credentialHomePaths,
   preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
   SDK_NODE_SEARCH_PATH,
@@ -5615,7 +5616,7 @@ export class CodexSecurity {
         delete runtime.providerProfile;
       }
       const credentialPaths = [
-        runtimeHome,
+        ...(await credentialHomePaths(runtimeHome)),
         launchRoot,
         ...(
           await credentialFilePaths(ambientHome, effectiveConfig["profile"])

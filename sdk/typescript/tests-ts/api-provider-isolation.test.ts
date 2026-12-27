@@ -27,7 +27,7 @@ import {
 import { dependencies } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
@@ -287,6 +287,9 @@ test.each([
     await mkdir(repository);
     await mkdir(sourceHome, { mode: 0o700 });
     await mkdir(sharedHome, { recursive: true, mode: 0o700 });
+    const login = join(root, "saved-login.json");
+    await writeFile(login, "{}", { mode: 0o600 });
+    await symlink(login, join(sharedHome, "auth.json"), "file");
     const ready = [
       Promise.withResolvers<void>(),
       Promise.withResolvers<void>(),
@@ -433,6 +436,7 @@ test.each([
                   codex_security_scan: {
                     filesystem: {
                       [sharedHome]: { ".": "deny" },
+                      [login]: { ".": "deny" },
                       [launchRoot]: { ".": "deny" },
                     },
                   },
