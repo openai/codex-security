@@ -17,6 +17,7 @@ import {
 import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions, mavenVersionParts } from "./maven-version.js";
 import { compareNugetVersions, nugetVersionMatches } from "./nuget-version.js";
+import { comparePubVersions } from "./pub-version.js";
 import { compareRubyVersions } from "./ruby-version.js";
 import { dependencyRecordHash } from "./record-hash.js";
 import { evidenceJsonValue } from "./evidence.js";
@@ -636,6 +637,7 @@ const releaseOrder = new Map([
   ["Maven", compareMavenVersions],
   ["NuGet", compareNugetVersions],
   ["Packagist", compareComposerVersions],
+  ["Pub", comparePubVersions],
   ["RubyGems", compareRubyVersions],
 ]);
 
