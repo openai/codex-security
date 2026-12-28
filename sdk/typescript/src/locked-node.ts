@@ -1,14 +1,26 @@
+import { posix } from "node:path";
 import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
-// cnpm's download URL must name this release. An unrelated tarball
+// Private tarball servers can use the same generic packages/ layout.
+function matchesNpmmirror(url: string, { name, version }: PackagePin) {
+  const cdn = URL.parse(url);
+  return (
+    cdn?.host === "cdn.npmmirror.com" &&
+    cdn.pathname.replace("%40", "@") ===
+      `/packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
+  );
+}
+
+// A mirror's download URL must name this release. An unrelated tarball
 // can declare the same package name and version in its manifest.
 function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string") return false;
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
+  if (path?.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
   return (
     path?.includes("/-/", 1) ||
     path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`
@@ -64,9 +76,32 @@ function pnpmRelease(id: string) {
   if (hosted) return { pin: hosted, registry: host.toLowerCase() };
 }
 
+// Direct installs use name@URL and put the release version in the package
+// record. Importer and snapshot references alone cannot identify the release.
+function pnpmCdnPin(id: string, records: unknown[]) {
+  const at = id.indexOf("@https://");
+  if (at < 1) return;
+  const name = id.slice(0, at);
+  const url = id.slice(at + 1);
+  const version = asRecord(records[0])?.["version"];
+  const [pin] = packageRelease("npm", { name, version });
+  if (!pin || !matchesNpmmirror(url, pin)) return;
+  for (const record of records) {
+    if (
+      !isRecord(record) ||
+      (record["name"] !== undefined && record["name"] !== name) ||
+      record["version"] !== pin.version ||
+      asRecord(record["resolution"])?.["tarball"] !== url
+    )
+      return;
+  }
+  return pin;
+}
+
 // A citation can include package keys, importer versions, or just one entry.
 export function pnpmVersions(name: string, excerpt: string) {
   const packages = new Map<string, { pin: PackagePin; records: unknown[] }>();
+  const direct = new Map<string, unknown[]>();
   visit(parseDocument(excerpt, { schema: "failsafe" }), {
     Pair(_, { key, value }, path) {
       if (!isScalar(key) || typeof key.value !== "string") return;
@@ -101,6 +136,15 @@ export function pnpmVersions(name: string, excerpt: string) {
           (section !== "packages" && section !== "snapshots")
         )
           return;
+        if (
+          section !== "snapshots" &&
+          key.value.startsWith(name + "@https://")
+        ) {
+          let records = direct.get(key.value);
+          if (!records) direct.set(key.value, (records = []));
+          records.push(isMap(value) ? value.toJSON() : null);
+          return;
+        }
         release = pnpmRelease(key.value);
       }
       if (release?.pin.name !== name) return;
@@ -116,6 +160,10 @@ export function pnpmVersions(name: string, excerpt: string) {
         });
     },
   });
+  for (const [id, records] of direct) {
+    const pin = pnpmCdnPin(id, records);
+    if (pin) packages.set(id, { pin, records });
+  }
   // References cannot override a contradictory source for the same ID.
   const versions = new Set<string>();
   for (const { pin, records } of packages.values())
@@ -182,7 +230,12 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let skipped = 0;
   for (const [id, entry] of entries) {
     const pairs = groups?.get(id);
-    const pin = pnpmRelease(id)?.pin;
+    const pin =
+      pnpmRelease(id)?.pin ??
+      pnpmCdnPin(
+        id,
+        pairs?.map((p) => p.value?.toJS(document, noAliases)) ?? [entry],
+      );
     if (pairs && pairs.length > 1) {
       repeated++;
       const records = pairs.map((p) => p.value?.toJS(document, noAliases));
@@ -219,7 +272,7 @@ function registryResolution(source: unknown, pin: PackagePin) {
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
   const { name, version } = pin;
-  const basename = name.slice(name.lastIndexOf("/") + 1);
+  const basename = posix.basename(name);
   // pnpm can omit build metadata and can repeat the scope in the filename.
   const published = version.split("+", 1)[0];
   return (
