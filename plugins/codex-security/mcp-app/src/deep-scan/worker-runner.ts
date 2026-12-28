@@ -210,7 +210,6 @@ export class DeepScanWorkerRunner {
       };
       if (signal.aborted) return await cancel(lastThreadId);
       let validating: CodexWorkerResult | undefined;
-      let accepting = false;
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
         ...worker,
@@ -361,7 +360,7 @@ export class DeepScanWorkerRunner {
         receipt.threadId = result.threadId ?? receipt.threadId;
         receipt.turnId = result.turnId ?? receipt.turnId;
         if (result.usage !== undefined) receipt.usage = result.usage;
-        if (terminalFailure) return terminalFailure;
+        if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         await persistUsage();
         validating = result;
@@ -374,9 +373,6 @@ export class DeepScanWorkerRunner {
         ).catch((cause) => {
           throw withWorkerDiagnostics(cause, result, artifactDir);
         });
-        if (signal.aborted) return await cancel(receipt.threadId);
-        accepting = true;
-
         // Give pending cancellation a turn after validation. Once acceptance
         // begins, a failed write must not dispatch a replacement worker.
         await Promise.resolve();
@@ -402,17 +398,16 @@ export class DeepScanWorkerRunner {
           },
         };
       } catch (error) {
-        if (accepting) {
-          if (confirmedOwnershipChange(error, scanId) || !signal.aborted)
-            throw error;
+        if (confirmedOwnershipChange(error, scanId)) throw error;
+        if (draft) {
+          if (!signal.aborted) throw error;
           outcome = "canceled";
           return { status: "canceled", validated: true };
         }
         finishedAt = this.options.clock.now();
-        if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (error instanceof DeepScanNonRetryableError)
           onNonRetryableError(error);
-        if (terminalFailure) return terminalFailure;
+        if (terminalFailure) return await terminalFailure;
         if (signal.aborted) return await cancel(receipt.threadId);
         const normalized = asError(error);
         const failure = retryReason(normalized, validating);

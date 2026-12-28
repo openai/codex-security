@@ -5107,7 +5107,11 @@ export async function main(
               ),
             ),
           );
-          type Selection = { scanDir: string; scanId?: string };
+          type Selection = {
+            scanDir: string;
+            scanId?: string;
+            repository?: string;
+          };
           let selectedScans: Selection[] = directories.map((scanDir) => ({
             scanDir,
           }));
@@ -5126,7 +5130,6 @@ export async function main(
               await resolveWorkflowScan(options.workflowId, scanDependencies),
             );
           }
-          let publicationRepository: string | undefined;
           if (!selectedScans.length) {
             const prompt =
               dependencies.publishPrompt ?? createTerminalPrompt(errorOutput);
@@ -5191,7 +5194,8 @@ export async function main(
                 findings,
                 age: publicationScanAge(timestamp ?? "unknown date", now),
                 shortId: `...${publicationLabel(scanId).slice(-6)}`,
-                selection: { scanId, scanDir },
+                scanId,
+                scanDir,
               };
             });
             if (rows.length === 0) {
@@ -5250,7 +5254,7 @@ export async function main(
                     ? "\n  " + fitLine(row.findings + " · " + row.age, width)
                     : ""),
                 short: `${repository} · ${row.shortId}`,
-                value: row.selection.scanId,
+                value: row.scanId,
               };
             });
             let ids: string[];
@@ -5279,13 +5283,8 @@ export async function main(
               ];
             }
             controller.signal.throwIfAborted();
-            const byId = new Map(
-              rows.map(({ selection }) => [selection.scanId, selection]),
-            );
+            const byId = new Map(rows.map((row) => [row.scanId, row]));
             selectedScans = ids.map((id) => byId.get(id)!);
-            publicationRepository = rows.findLast(
-              (row) => row.selection.scanDir === selectedScans[0]!.scanDir,
-            )?.repository;
           }
 
           const publishOptions = ({ scanId }: Selection) => ({
@@ -5295,23 +5294,20 @@ export async function main(
           });
           if (options.to === "cloud") {
             const unique = new Map<string, Selection>();
-            for (const selected of selectedScans) {
-              const canonical = await realpath(selected.scanDir).catch(
-                () => selected.scanDir,
-              );
+            for (const { scanId, scanDir } of selectedScans) {
+              const path = resolveCliPath(currentDirectory, scanDir);
+              const canonical = await realpath(path).catch(() => path);
               // A stale history entry can point at another scan's directory.
               // Validate each distinct saved ID against the sealed artifacts.
               const identity =
-                selected.scanId ??
+                scanId ??
                 (process.platform === "win32"
                   ? canonical.toLowerCase()
                   : canonical);
               if (!unique.has(identity))
                 unique.set(identity, {
                   scanDir: canonical,
-                  ...(selected.scanId !== undefined && {
-                    scanId: selected.scanId,
-                  }),
+                  ...(scanId !== undefined && { scanId }),
                 });
             }
             const scans = [...unique.values()];
@@ -5332,10 +5328,7 @@ export async function main(
             if (scans.length === 1) {
               const scan = scans[0]!;
               singleCloudScanId = scan.scanId;
-              const result = await publish({
-                ...scan,
-                scanDir: resolveCliPath(currentDirectory, scan.scanDir),
-              });
+              const result = await publish(scan);
               return { ...result };
             }
 
@@ -5398,7 +5391,7 @@ export async function main(
           const progress = publicationProgress(
             errorOutput,
             dependencies,
-            publicationRepository ?? basename(scan.scanDir),
+            scan.repository ?? basename(scan.scanDir),
           );
           presentation = progress;
           if (!options.dryRun) {

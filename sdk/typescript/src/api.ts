@@ -2812,15 +2812,8 @@ export class CodexSecurity {
           filesTotal,
           ...(reviewItems === undefined ? {} : { reviewItems }),
         };
+        if (isDeepStrictEqual(previous, update)) return;
         lastProgress = update;
-        if (
-          previous?.phase === update.phase &&
-          previous.filesCompleted === update.filesCompleted &&
-          previous.filesTotal === update.filesTotal &&
-          previous.reviewItems?.completed === update.reviewItems?.completed &&
-          previous.reviewItems?.total === update.reviewItems?.total
-        )
-          return;
         notifyObserver(options, "onProgress")(update);
       };
       const reportPhase = (phase: ScanPhase, estimate?: number | null) => {
