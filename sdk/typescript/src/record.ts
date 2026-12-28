@@ -26,16 +26,15 @@ export function canonicalNumber(token: string, fixedDigits = 21): string {
   const digits = significant.slice(0, end);
   const point = BigInt(exponent) + BigInt(significant.length - fraction.length);
   // Ordinary evidence follows JSON.stringify’s fixed/scientific notation thresholds.
-  if (point > -6n && point <= BigInt(fixedDigits)) {
-    const split = Number(point);
-    if (split <= 0) return sign + "0." + "0".repeat(-split) + digits;
-    if (split >= digits.length) return sign + digits.padEnd(split, "0");
-    return sign + digits.slice(0, split) + "." + digits.slice(split);
-  }
-  const coefficient =
-    digits.length === 1 ? digits : digits[0] + "." + digits.slice(1);
-  const power = point - 1n;
-  return `${sign}${coefficient}e${power >= 0n ? "+" : ""}${power}`;
+  const fixed = point > -6n && point <= BigInt(fixedDigits);
+  const split = fixed ? Number(point) : 1;
+  if (split <= 0) return sign + "0." + "0".repeat(-split) + digits;
+  const mantissa =
+    split >= digits.length
+      ? digits.padEnd(split, "0")
+      : digits.slice(0, split) + "." + digits.slice(split);
+  const suffix = fixed ? "" : `e${point > 0n ? "+" : ""}${point - 1n}`;
+  return sign + mantissa + suffix;
 }
 
 /** Check the numeric value JSON emits before parsing can round a raw decimal. */
