@@ -1045,7 +1045,7 @@ export async function prepareCrowdStrikeCloudReport(
     input,
     declared,
     references,
-    context.repository,
+    context,
     dependencies.signal,
     prefix,
   );
@@ -1145,15 +1145,13 @@ export async function prepareLocalImport(
   const references = [...readerSources, ...parsedSources];
   if (needsCheckout(provider)) {
     const local = checkoutReaders[provider];
-    const args = [current, options.sourceRepositoryUrl, references] as const;
-    const source =
-      provider === "apiiro"
-        ? checkoutReaders.apiiro.checkout(...args, options.sourceKey)
-        : await checkoutReaders[provider].checkout(
-            ...args,
-            context.repository,
-            dependencies.signal,
-          );
+    const source = await local.checkout(
+      current,
+      options.sourceRepositoryUrl,
+      references,
+      { repository: context.repository, sourceKey: options.sourceKey },
+      dependencies.signal,
+    );
     const bound = source
       ? await bindScannerCheckout(
           source,

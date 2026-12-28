@@ -1,5 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import examplePages from "../../../examples/apiiro/findings.json";
 import {
   apiiroReportNotes,
@@ -19,6 +20,8 @@ import {
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
 import { createCliTest } from "./support/cli-run.js";
+import { writeJson } from "./support/json.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const source = {
@@ -42,9 +45,33 @@ function checkout() {
 }
 
 async function read(report: unknown) {
-  await using fixture = await checkout();
-  await fixture.writeJson(report);
-  return await readApiiroFindings(fixture.file, repositoryUrl);
+  await using dir = await scopedTemporaryDirectory("apiiro-");
+  const file = join(dir.path, "risks.json");
+  await writeJson(file, report);
+  return await readApiiroFindings(file, repositoryUrl);
+}
+
+async function publish(
+  fixture: Awaited<ReturnType<typeof checkout>>,
+  ...flags: string[]
+) {
+  const cli = createCliTest(main);
+  const status = await cli.runCli(
+    [
+      "publish",
+      "findings",
+      fixture.file,
+      "--provider=apiiro",
+      "--to=local",
+      `--repository=${fixture.repository}`,
+      `--source-repository-url=${repositoryUrl}`,
+      `--source-key=${source.sourceKey}`,
+      ...flags,
+    ],
+    cliDependencies({ environment: fixture.environment }),
+  );
+  expect(status, cli.stderr.text()).toBe(0);
+  return { stdout: cli.stdout.text(), stderr: cli.stderr.text() };
 }
 
 test("Apiiro reads every page and leaves out license risks", async () => {
@@ -359,28 +386,10 @@ test("Apiiro keeps only listed fields of a secrets risk", async () => {
   // The JSON preview prints the same retained risk.
   await using fixture = await checkout();
   await fixture.writeJson([extended]);
-  const cli = createCliTest(main);
-  expect(
-    await cli.runCli(
-      [
-        "publish",
-        "findings",
-        fixture.file,
-        "--provider=apiiro",
-        "--to=local",
-        `--repository=${fixture.repository}`,
-        `--source-repository-url=${repositoryUrl}`,
-        `--source-key=${source.sourceKey}`,
-        "--dry-run",
-        "--format=json",
-      ],
-      cliDependencies({ environment: fixture.environment }),
-    ),
-    cli.stderr.text(),
-  ).toBe(0);
-  expect(JSON.parse(cli.stdout.text()).findings).toHaveLength(1);
+  const { stdout } = await publish(fixture, "--dry-run", "--format=json");
+  expect(JSON.parse(stdout).findings).toHaveLength(1);
   for (const dropped of ["synthetic-unlisted", "futureField", "secretDigest"])
-    expect(cli.stdout.text()).not.toContain(dropped);
+    expect(stdout).not.toContain(dropped);
   // SAST and OSS risks keep their other fields.
   const others = await read([
     { ...sast, futureField: "synthetic-kept" },
@@ -523,51 +532,27 @@ test("Apiiro imports SAST risks without an issue title", async () => {
 test("the CLI imports Apiiro pages without exclusions and updates on replay", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(examplePages);
-  const cli = createCliTest(main);
-  const args = [
-    "publish",
-    "findings",
-    fixture.file,
-    "--provider=apiiro",
-    "--to=local",
-    `--repository=${fixture.repository}`,
-    `--source-repository-url=${repositoryUrl}`,
-    `--source-key=${source.sourceKey}`,
-    "--dry-run",
-  ];
-  const dependencies = cliDependencies({ environment: fixture.environment });
-  expect(await cli.runCli(args, dependencies), cli.stderr.text()).toBe(0);
-  expect(cli.stderr.text()).toContain("Read: 5  Ready: 5  Excluded: 0");
-  expect(cli.stderr.text()).toContain("Left out: 1 OSS license risk\n");
+  const cli = await publish(fixture, "--dry-run");
+  expect(cli.stderr).toContain("Read: 5  Ready: 5  Excluded: 0");
+  expect(cli.stderr).toContain("Left out: 1 OSS license risk\n");
   // A preview, also of a false positive, does not create the local store.
   expect(existsSync(fixture.stateDirectory)).toBe(false);
-  expect(cli.stderr.text()).not.toContain("Warning:");
+  expect(cli.stderr).not.toContain("Warning:");
 
   // An export of malicious packages alone is not an error: it exits 0 and the
   // summary says what was left out.
   const malware = { ...oss, vulnerabilities: [], malware: [{ name: "x" }] };
   await fixture.writeJson({ items: [malware, malware], next: "token" });
-  for (const dryRun of [true, false]) {
-    const empty = createCliTest(main);
-    expect(
-      await empty.runCli(
-        dryRun ? args : [...args.slice(0, -1), "--yes"],
-        dependencies,
-      ),
-      empty.stderr.text(),
-    ).toBe(0);
-    expect(empty.stderr.text()).toContain("Read: 0  Ready: 0  Excluded: 0");
-    expect(empty.stderr.text()).toContain(
+  for (const flag of ["--dry-run", "--yes"]) {
+    const empty = await publish(fixture, flag);
+    expect(empty.stderr).toContain("Read: 0  Ready: 0  Excluded: 0");
+    expect(empty.stderr).toContain(
       "Left out: 2 malicious packages with no vulnerability\n",
     );
-    expect(empty.stderr.text()).toContain("Warning: the last Apiiro page");
+    expect(empty.stderr).toContain("Warning: the last Apiiro page");
   }
-  const emptyJson = createCliTest(main);
-  expect(
-    await emptyJson.runCli([...args, "--format=json"], dependencies),
-    emptyJson.stderr.text(),
-  ).toBe(0);
-  expect(JSON.parse(emptyJson.stdout.text())).toMatchObject({
+  const emptyJson = await publish(fixture, "--dry-run", "--format=json");
+  expect(JSON.parse(emptyJson.stdout)).toMatchObject({
     read: 0,
     findings: [],
     report: { skipped: { malicious_packages: 2 }, lastPageHasNext: true },
@@ -575,12 +560,8 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
 
   // A false positive is imported with the verdict Apiiro gave it.
   await fixture.writeJson([falsePositive, license]);
-  const json = createCliTest(main);
-  expect(
-    await json.runCli([...args, "--format=json"], dependencies),
-    json.stderr.text(),
-  ).toBe(0);
-  const preview = JSON.parse(json.stdout.text());
+  const json = await publish(fixture, "--dry-run", "--format=json");
+  const preview = JSON.parse(json.stdout);
   expect(preview.report.skipped).toEqual({
     license_risks: 1,
     malicious_packages: 0,
@@ -610,27 +591,20 @@ test("Apiiro previews and replays a file with a false positive and an exclusion"
     sast,
   ]);
   const { preview } = await fixture.prepare();
-  const selection = {
+  expect(preview).toMatchObject({
     read: 3,
-    findings: [falsePositive["id"] as string, sast["id"] as string],
-    excluded: [{ position: 2, source_finding_id: "no-repository" }],
-  };
-  const selected = (input: typeof preview) => ({
-    read: input.read,
-    findings: input.findings.map((row) => row.source_finding_id),
-    excluded: input.excluded.map(({ position, source_finding_id }) => ({
-      position,
-      source_finding_id,
+    findings: [falsePositive, sast].map((risk) => ({
+      source_finding_id: risk["id"],
     })),
+    excluded: [{ position: 2, source_finding_id: "no-repository" }],
   });
-  expect(selected(preview)).toEqual(selection);
   expect(
     preview.findings.map((row) => row.evidence.details?.scanner_verdict),
   ).toEqual(["FalsePositive", "TruePositive"]);
   const replay = await fixture.prepareNormalized(
     JSON.parse(JSON.stringify(preview)),
   );
-  expect(selected(replay.preview)).toEqual(selection);
+  expect(replay.preview).toEqual(preview);
   expect((await replay.import()).counts).toEqual({
     created: 2,
     updated: 0,

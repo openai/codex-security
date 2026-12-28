@@ -25,23 +25,11 @@ export const apiiroReportFormat = "apiiro-risks/v1";
 
 type Risk = Record<string, unknown>;
 
-function reportRisks(input: unknown) {
-  const pages = Array.isArray(input) ? input : [input];
-  if (
-    Array.isArray(input) &&
-    !pages.some((row) => isRecord(row) && "items" in row)
-  )
-    return { risks: input as unknown[], hasNext: false };
-  let hasNext = false;
-  const risks = pages.flatMap((entry) => {
-    const page = record(entry, "Apiiro page");
-    const next = page["next"];
-    if (next != null && typeof next !== "string")
-      throw new CodexSecurityError("Invalid Apiiro page cursor.");
-    hasNext = !!next;
-    return array(page["items"], "Apiiro risks page");
-  });
-  return { risks, hasNext };
+function reportPages(input: unknown): unknown[] {
+  if (!Array.isArray(input)) return [input];
+  return input.some((row) => isRecord(row) && "items" in row)
+    ? input
+    : [{ items: input }];
 }
 
 function riskRepository(risk: Risk) {
@@ -195,10 +183,10 @@ function unique(values: string[]) {
 }
 
 /** `CWE-79: Improper Neutralization...` and `cwe-79` both name CWE-79. */
-function weaknessId(value: string, exact = false) {
-  return (exact ? /^CWE-\d+$/iu : /^CWE-\d+/iu)
-    .exec(value.trim())?.[0]
-    .toUpperCase();
+function weaknesses(row: Risk) {
+  return strings(row["cweIdentifiers"]).flatMap(
+    (id) => /^CWE-\d+/iu.exec(id.trim())?.[0].toUpperCase() ?? [],
+  );
 }
 
 function sastEvidence(risk: Risk) {
@@ -212,11 +200,7 @@ function sastEvidence(risk: Risk) {
     details: {
       kind: "sast",
       scanner_verdict: text(risk["triageResult"]),
-      weakness_ids: unique(
-        strings(risk["cweIdentifiers"]).flatMap(
-          (value) => weaknessId(value) ?? [],
-        ),
-      ),
+      weakness_ids: unique(weaknesses(risk)),
       remediation_instructions: text(risk["remediationInfo"]),
     },
   };
@@ -243,15 +227,14 @@ function ossEvidence(risk: Risk, manifestPath: string | null) {
     .map((row) => {
       const ids: string[] = [];
       for (const id of strings(row["identifiers"])) {
-        const cwe = weaknessId(id, true);
-        if (cwe) weaknessIds.push(cwe);
-        else ids.push(id);
+        if (/^CWE-\d+$/iu.test(id.trim()))
+          weaknessIds.push(id.trim().toUpperCase());
+        else {
+          ids.push(id);
+          advisoryIds.push(id);
+        }
       }
-      for (const id of strings(row["cweIdentifiers"])) {
-        const cwe = weaknessId(id);
-        if (cwe) weaknessIds.push(cwe);
-      }
-      for (const id of ids) advisoryIds.push(id);
+      for (const id of weaknesses(row)) weaknessIds.push(id);
       const fix = text(row["nearestFixedVersion"]);
       if (fix) fixes.push(fix);
       return `- ${text(row["id"]) ?? "Vulnerability"}${ids.length ? ` (${ids.join(", ")})` : ""}`;
@@ -317,10 +300,10 @@ function riskEvidence(input: Risk) {
   const risk = retainedRisk(input);
   const repository = riskRepository(risk);
   const repositoryUrl = text(repository?.["url"]);
+  const key = text(repository?.["key"]);
   if (!repositoryUrl) throw new Error("Apiiro risk has no repository URL.");
   // The key names the monitored branch that the source key is bound to.
-  if (!text(repository?.["key"]))
-    throw new Error("Apiiro risk has no repository key.");
+  if (!key) throw new Error("Apiiro risk has no repository key.");
   const sourceCode = asRecord(risk["sourceCode"]);
   // Third-party scanner paths can start with a slash and still be repository-relative.
   const path = relativePath(
@@ -351,7 +334,7 @@ function riskEvidence(input: Risk) {
       details: {
         repository: {
           url: repositoryUrl,
-          id: text(repository?.["key"]),
+          id: key,
           name: text(repository?.["name"]),
         },
         source_status: text(risk["riskStatus"]),
@@ -380,26 +363,33 @@ export async function readApiiroFindings(
     malicious_packages: 0,
     without_vulnerabilities: 0,
   };
-  const { risks: rows, hasNext } = reportRisks(await readScannerJson(path));
+  let lastPageHasNext = false;
   let repositoryKey: string | null = null;
   const risks: Risk[] = [];
   // Check every row, including skipped risks. A key names one monitored branch.
-  for (const row of rows) {
-    const risk = record(row, "Apiiro risk");
-    const repository = riskRepository(risk);
-    const url = text(repository?.["url"]);
-    const key = text(repository?.["key"]);
-    repositoryKey ??= key;
-    if (
-      (url && !sameRepository(repositoryUrl, url)) ||
-      (key && key !== repositoryKey)
-    )
-      throw new CodexSecurityError(
-        "Apiiro risks must belong to --source-repository-url and one monitored repository. Export one repository per file with filters[RepositoryID].",
-      );
-    const reason = skipReason(risk);
-    if (reason) skipped[reason]++;
-    else risks.push(risk);
+  for (const entry of reportPages(await readScannerJson(path))) {
+    const page = record(entry, "Apiiro page");
+    const next = page["next"];
+    if (next != null && typeof next !== "string")
+      throw new CodexSecurityError("Invalid Apiiro page cursor.");
+    lastPageHasNext = !!next;
+    for (const row of array(page["items"], "Apiiro risks page")) {
+      const risk = record(row, "Apiiro risk");
+      const repository = riskRepository(risk);
+      const url = text(repository?.["url"]);
+      const key = text(repository?.["key"]);
+      repositoryKey ??= key;
+      if (
+        (url && !sameRepository(repositoryUrl, url)) ||
+        (key && key !== repositoryKey)
+      )
+        throw new CodexSecurityError(
+          "Apiiro risks must belong to --source-repository-url and one monitored repository. Export one repository per file with filters[RepositoryID].",
+        );
+      const reason = skipReason(risk);
+      if (reason) skipped[reason]++;
+      else risks.push(risk);
+    }
   }
   return normalizeRecords(
     risks,
@@ -412,7 +402,7 @@ export async function readApiiroFindings(
         repositoryUrl,
         repositoryKey,
         skipped,
-        lastPageHasNext: hasNext,
+        lastPageHasNext,
       },
     },
   );
@@ -455,7 +445,7 @@ export function apiiroSourceRepository(
   input: ExternalFindings,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
-  sourceKey: string,
+  { sourceKey }: { sourceKey: string },
 ): ExternalSourceRepository {
   const url = declaredScannerRepositoryUrl(declared, "Apiiro", "local");
   if (input.report?.["format"] !== apiiroReportFormat)
