@@ -204,23 +204,20 @@ function matchingClassification(
     throw new CodexSecurityError(
       "Unexpected or duplicate finding ID in severity classification.",
     );
-  return severityClassificationSchema.parse({
-    ...result,
-    assessments: stored
-      .filter(
-        (row) =>
-          (row.classificationRuns ?? undefined) === result.classificationRuns &&
-          row.rubricSha256 === rubricCheckpointSha256 &&
-          row.knowledgeBaseSha256 === result.knowledgeBaseSha256,
-      )
-      .map(
-        ({
-          assessedAt: _assessedAt,
-          classificationRuns: _runs,
-          rubricSha256: _rubric,
-          knowledgeBaseSha256: _knowledge,
-          ...assessment
-        }) => assessment,
-      ),
-  });
+  const assessments = [];
+  for (const {
+    assessedAt: _time,
+    classificationRuns,
+    rubricSha256,
+    knowledgeBaseSha256,
+    ...assessment
+  } of stored) {
+    if (
+      (classificationRuns ?? undefined) === result.classificationRuns &&
+      rubricSha256 === rubricCheckpointSha256 &&
+      knowledgeBaseSha256 === result.knowledgeBaseSha256
+    )
+      assessments.push(assessment);
+  }
+  return severityClassificationSchema.parse({ ...result, assessments });
 }
