@@ -6084,6 +6084,7 @@ export async function main(
       .array(
         z.object({
           source: z.literal("github-code-scanning"),
+          githubHost: z.string().optional(),
           repository: z.string(),
           number: positiveInteger,
           url: z.string(),

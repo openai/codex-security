@@ -1318,6 +1318,7 @@ export async function prepareLocalImport(
     if (provider === "github") {
       const source = retainedGitHubRepository(
         finding,
+        "local",
         (url) => identify(url).key,
       );
       if (source) sources.set(source, { url: source, platform: "github" });

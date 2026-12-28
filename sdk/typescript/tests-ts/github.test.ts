@@ -313,6 +313,7 @@ test("CLI exports the requested numbers on the selected ref for later file valid
   expect(JSON.parse(stdout)).toEqual(
     [12, 7].map((number) => ({
       source: "github-code-scanning",
+      githubHost: "github.com",
       repository,
       number,
       url: alert(number).html_url,

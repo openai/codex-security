@@ -65,7 +65,10 @@ function codeScanningPrefix(
     return `${host}/${name}/${alert}/`;
 }
 
-function codeScanningSource(record: Record<string, unknown>) {
+function codeScanningSource(
+  record: Record<string, unknown>,
+  target: ExternalImportTarget,
+) {
   const name = repositoryName(record["repository"]);
   const alert = asRecord(record["alert"]);
   const number = record["number"];
@@ -83,6 +86,14 @@ function codeScanningSource(record: Record<string, unknown>) {
   if (!url || url !== alert["html_url"])
     throw new Error("GitHub alert URL must match the original alert.");
   const link = sourceUrl(url);
+  if (record["githubHost"] === undefined) {
+    if (target === "cloud")
+      throw new Error(
+        "GitHub alert is missing the selected host. Collect it again with import github before publishing to Cloud.",
+      );
+  } else if (text(record["githubHost"])?.toLowerCase() !== link.host) {
+    throw new Error("GitHub alert URL does not match the selected host.");
+  }
   const prefix = codeScanningPrefix(link, name, number);
   if (!prefix)
     throw new Error(
@@ -92,11 +103,17 @@ function codeScanningSource(record: Record<string, unknown>) {
   return { alert, number, prefix, url, repository };
 }
 
-function codeScanningFinding(record: Record<string, unknown>): {
+function codeScanningFinding(
+  record: Record<string, unknown>,
+  target: ExternalImportTarget,
+): {
   source_finding_id: string;
   evidence: unknown;
 } {
-  const { alert, number, prefix, url, repository } = codeScanningSource(record);
+  const { alert, number, prefix, url, repository } = codeScanningSource(
+    record,
+    target,
+  );
   const rule = asRecord(alert["rule"]);
   const instance = asRecord(alert["most_recent_instance"]);
   const ref = text(instance?.["ref"]);
@@ -280,19 +297,17 @@ function advisoryFinding(record: Record<string, unknown>): {
 /** Keep the repository from a retained collector export when SDK callers supply their own projection. */
 export function retainedGitHubRepository(
   { evidence }: ExternalFinding,
+  target: ExternalImportTarget,
   repositoryKey = cloudRepositoryUrlKey,
 ): string | undefined {
   const data = evidence.source_data;
-  if (!data?.["url"] || !data["repository"]) return;
   let source;
-  if (
-    data["source"] === "github-code-scanning" &&
-    data["number"] !== undefined &&
-    asRecord(data["alert"])?.["html_url"]
-  ) {
-    source = codeScanningSource(data);
+  if (data?.["source"] === "github-code-scanning") {
+    source = codeScanningSource(data, target);
   } else if (
-    data["source"] === "github-security-advisory" &&
+    data?.["source"] === "github-security-advisory" &&
+    data["url"] &&
+    data["repository"] &&
     data["ghsaId"] &&
     data["githubHost"] &&
     data["selection"] &&
@@ -316,11 +331,11 @@ export function retainedGitHubRepository(
   return native;
 }
 
-function mapRecord(input: unknown) {
+function mapRecord(input: unknown, target: ExternalImportTarget) {
   const record = asRecord(input);
   if (!record) throw new Error("GitHub finding must be an object.");
   if (record["source"] === "github-code-scanning")
-    return codeScanningFinding(record);
+    return codeScanningFinding(record, target);
   if (record["source"] === "github-security-advisory")
     return advisoryFinding(record);
   throw new Error(
@@ -353,7 +368,10 @@ export function normalizeGitHubRecords(
         exported = capture.record;
         if (capture.invalid) throw capture.invalid;
       }
-      const { source_finding_id: id, evidence: mapped } = mapRecord(exported);
+      const { source_finding_id: id, evidence: mapped } = mapRecord(
+        exported,
+        target,
+      );
       const evidence = validateExternalEvidence(mapped, target);
       if (identities.has(id))
         throw new CodexSecurityError(

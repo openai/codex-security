@@ -40,6 +40,8 @@ export interface GitHubCodeScanningImportOptions extends GitHubImportConnectionO
 
 export interface ImportedGitHubCodeScanningAlert {
   source: "github-code-scanning";
+  /** Selected collector host. Older local exports may omit it. */
+  githubHost?: string;
   repository: string;
   number: number;
   url: string;
@@ -209,7 +211,7 @@ export async function importGitHubCodeScanningAlerts(
   }
   const fullRef = ref && qualifiedBranch(ref);
   try {
-    const { github } = await connectGitHubImport(options, dependencies);
+    const { host, github } = await connectGitHubImport(options, dependencies);
     const selected = new Map<number, GitHubAlert["most_recent_instance"]>();
     if (numbers.size === 0 || ref !== undefined) {
       let page = 1;
@@ -265,6 +267,7 @@ export async function importGitHubCodeScanningAlerts(
       const instance = selected.get(number);
       alerts.push({
         source: "github-code-scanning",
+        githubHost: host,
         repository,
         number,
         url: alert.html_url,

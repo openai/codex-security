@@ -439,6 +439,37 @@ test("external evidence requires the repository context appropriate to the discl
     ).toThrow(error);
 });
 
+test("code scanning binds the returned URL to the selected GitHub host and port", async () => {
+  const selected = "git.example.test:443";
+  for (const host of ["other.example.test:443", "git.example.test"]) {
+    const records = await importGitHubCodeScanningAlerts(
+      { repository: "example/project", alertNumbers: [12] },
+      {
+        environment: { GH_HOST: selected },
+        createGitHub: async () =>
+          githubClient(() =>
+            Response.json(importedAlert(undefined, host).alert),
+          ),
+      },
+    );
+    expect(records[0]?.githubHost).toBe(selected);
+    for (const target of ["cloud", "local"] as const) {
+      const result = alerts(records, target);
+      expect(result.findings).toHaveLength(0);
+      expect(result.excluded[0]?.reason).toContain("selected host");
+    }
+  }
+});
+
+test("older code-scanning exports keep their local identity but require recollection for Cloud", () => {
+  const row = importedAlert();
+  row.githubHost = "GitHub.Com";
+  expect(alerts([row]).findings[0]?.source_finding_id).toBe(mainId);
+  delete row.githubHost;
+  expect(alerts([row], "local").findings[0]?.source_finding_id).toBe(mainId);
+  expect(alerts([row]).excluded[0]?.reason).toContain("Collect it again");
+});
+
 test("GitHub collection preserves an explicit HTTPS default port through finding identity", async () => {
   const host = "git.example.test:443";
   const alert = importedAlert("refs/heads/main", host);

@@ -17,6 +17,11 @@ source_key="${GH_HOST:-github.com}/$repo/code-scanning"
 **Saved report.** Set `report=/private/path/alerts.json` if you already have
 the collector's complete JSON array. Continue with [Preview the report](#preview-the-report).
 
+The collector saves the selected host in each record's `githubHost` field.
+The alert URL must match that host, including any explicit port. You can still
+import older records without `githubHost` locally. To publish those alerts to
+Cloud, collect them again from GitHub.
+
 ### Export from GitHub
 
 Sign in to the selected host with `gh auth login`.

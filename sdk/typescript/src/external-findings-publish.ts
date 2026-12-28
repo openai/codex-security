@@ -1832,6 +1832,14 @@ async function preparePublicationInput(
         : projectedBlackDuckRepositoryUrl(finding, "cloud");
       const hasProjection =
         !!blackDuckUrl || checkmarx.projections.has(finding);
+      if (evidence.source_data?.["source"] === "github-code-scanning") {
+        if (provider !== "github")
+          throw new CodexSecurityError(
+            "GitHub code-scanning evidence requires the github provider.",
+          );
+        // Immutable retries can outlive a repository rename, but still need a verified host.
+        if (historical) retainedGitHubRepository(finding, "cloud");
+      }
       if (checkOnlyProjected && !hasProjection) continue;
       let urls = [
         blackDuckUrl,
@@ -1863,7 +1871,7 @@ async function preparePublicationInput(
           ),
         );
       } else if (provider === "github") {
-        if (!historical) urls.push(retainedGitHubRepository(finding));
+        if (!historical) urls.push(retainedGitHubRepository(finding, "cloud"));
         urls.push(dependabotRepository(finding));
       }
       for (const url of urls) requireDestination(id, url);

@@ -5118,6 +5118,25 @@ test.each([
   },
 );
 
+test("Cloud rechecks the selected host on retained code-scanning records before uploading", async () => {
+  const input = normalizeGitHubCodeScanningAlerts([importedAlert()], "local");
+  const data = input.findings[0]!.evidence.source_data!;
+  const f = await hostedFixture("github");
+  const prepare = () => f.prepareNormalized(input);
+  const other = await hostedFixture("semgrep");
+  await expect(other.prepareNormalized(input)).rejects.toThrow(
+    "requires the github provider",
+  );
+  expect(other.posts).toHaveLength(0);
+  data["githubHost"] = "git.example.test";
+  await expect(prepare()).rejects.toThrow("selected host");
+  delete data["githubHost"];
+  await expect(prepare()).rejects.toThrow("Collect it again");
+  delete data["url"];
+  await expect(prepare()).rejects.toThrow("match the original alert");
+  expect(f.posts).toHaveLength(0);
+});
+
 test("GitHub imports reject a different Cloud destination before uploading", async () => {
   const imported = importedAlert("refs/heads/main", "git.example.test");
   const f = await hostedFixture("github", [imported]);
