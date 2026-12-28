@@ -122,32 +122,34 @@ export function localGit(
 
 type Git = ReturnType<typeof localGit>;
 
-async function readShallowFile(path: string) {
+async function readShallowFile(path: string, signal: AbortSignal) {
   const lookup = () => lstat(path, { bigint: true });
   const entry = await lookup().catch(nullIfMissingFile);
   if (!entry) return null;
-  const regular = (s: BigIntStats) => s.isFile() && s.nlink === 1n;
-  if (!regular(entry) || entry.ino === 0n)
-    throw new CodexSecurityError(
-      "Expected a regular, single-link Git shallow file with a known identity.",
-    );
-
+  const verify = (stat: BigIntStats, handle = false) => {
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1n ||
+      stat.ino === 0n ||
+      stat.ino !== entry.ino ||
+      stat.size !== entry.size ||
+      stat.mtimeNs !== entry.mtimeNs ||
+      // Windows can report different device IDs for paths and handles.
+      (stat.dev !== entry.dev && !(handle && process.platform === "win32"))
+    )
+      throw new CodexSecurityError(
+        "Expected a stable regular, single-link Git shallow file with a known identity.",
+      );
+  };
+  verify(entry);
   const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = constants;
   const file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
-    const opened = await file.stat({ bigint: true });
-    const named = await lookup();
-    if (
-      !regular(opened) ||
-      !regular(named) ||
-      opened.ino !== entry.ino ||
-      named.ino !== entry.ino ||
-      named.dev !== entry.dev ||
-      // Windows can report different device IDs for paths and handles.
-      (process.platform !== "win32" && opened.dev !== entry.dev)
-    )
-      throw new CodexSecurityError("Git shallow file changed while opening.");
-    return await file.readFile();
+    verify(await file.stat({ bigint: true }), true);
+    verify(await lookup());
+    const bytes = await readFile(file, { signal });
+    verify(await lookup());
+    return bytes;
   } finally {
     await file.close();
   }
@@ -169,7 +171,7 @@ async function gitHistory(source: WorkspaceSource) {
     );
   return {
     alternates: alternates.join("\n") + "\n",
-    shallow: await readShallowFile(join(common, "shallow")),
+    shallow: await readShallowFile(join(common, "shallow"), source.signal),
   };
 }
 

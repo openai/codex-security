@@ -144,6 +144,23 @@ test.each(["symlink", "dangling symlink", "hard link", "directory"])(
   },
 );
 
+test("rejects a shallow file rewritten during the read", async () => {
+  const source = await fixture();
+  const shallow = join(source.repository, ".git", "shallow");
+  await writeFile(shallow, source.commit + "\n");
+  const read = filesystem.readFile;
+  using _hook = spyOn(filesystem, "readFile").mockImplementationOnce((async (
+    ...args: Parameters<typeof read>
+  ) => {
+    const bytes = await read(...args);
+    await writeFile(shallow, "");
+    return bytes;
+  }) as typeof read);
+  await expect(proposal(source)).rejects.toThrow(
+    /single-link Git shallow file/,
+  );
+});
+
 test("LF and CRLF edits give cached and fresh reviewers the configured CRLF files", async () => {
   const source = await fixture();
   const { repository } = source;
