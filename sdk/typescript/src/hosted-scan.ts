@@ -140,6 +140,13 @@ function missingScope(path: string) {
   );
 }
 
+function scopeAlias(reason: string) {
+  return new HostedScanPreparationError(
+    "scope_alias",
+    `${reason}. Use the canonical repository path and start a new scan.`,
+  );
+}
+
 // Leave room for Git, the checkout and quoting within Windows' 32K command line.
 function* scopeBatches(paths: readonly string[]) {
   // A tracked child proves its parents exist. Asking ls-tree for both
@@ -189,10 +196,7 @@ async function prepareHostedRepository(
     for (const part of path.split("/")) {
       selected = join(selected, part);
       if ((await lookup(() => lstat(selected))).isSymbolicLink())
-        throw new HostedScanPreparationError(
-          "scope_alias",
-          `${path} contains a symbolic link. Use the canonical repository path and start a new scan.`,
-        );
+        throw scopeAlias(`${path} contains a symbolic link`);
     }
     const target = await lookup(() => realpath(selected));
     const local = relativeWithin(repository, target);
@@ -201,13 +205,10 @@ async function prepareHostedRepository(
         "scope_outside_repository",
         `${path} resolves outside the repository.`,
       );
-    if (target !== selected) {
-      const canonical = local.split(sep).join("/") || ".";
-      throw new HostedScanPreparationError(
-        "scope_alias",
-        `${path} resolves to ${canonical}. Use the canonical repository path and start a new scan.`,
+    if (target !== selected)
+      throw scopeAlias(
+        `${path} resolves to ${local.replaceAll(sep, "/") || "."}`,
       );
-    }
   }
   if (input.scope.paths[0] === ".") return repository;
   for (const paths of scopeBatches(input.scope.paths)) {
