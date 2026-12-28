@@ -3878,11 +3878,8 @@ describe("live scan cost tracking", () => {
   test("retries a temporarily denied session receipt replacement only on Windows", async () => {
     const home = await codexHome();
     const { workerReceipts } = await receiptStore(home);
-    const errors: unknown[] = [];
-    const tracker = costTracker(home, {
-      workerReceipts,
-      onError: (error) => errors.push(error),
-    });
+    const onError = jest.fn();
+    const tracker = costTracker(home, { workerReceipts, onError });
     tracker.recordUsage(null, scanThreadId);
     await tracker.refresh();
     const name = (await filesystem.readdir(workerReceipts.directory))[0]!;
@@ -3892,7 +3889,7 @@ describe("live scan cost tracking", () => {
     tracker.recordUsage(usage, scanThreadId);
     await tracker.stop();
     const windows = process.platform === "win32";
-    expect(errors).toEqual(windows ? [] : [denied]);
+    expect(onError.mock.calls).toEqual(windows ? [] : [[denied]]);
     expect(await filesystem.readdir(workerReceipts.directory)).toEqual([name]);
     const receipt = await Bun.file(join(workerReceipts.directory, name)).json();
     expect(receipt.usage).toEqual(windows ? tokenUsage(usage) : null);

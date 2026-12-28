@@ -177,6 +177,7 @@ interface SessionReceipt {
   threadId: string;
   attemptId: string;
   startedAt: string;
+  observedAt: string;
   usage: ScanTokenUsage | null;
 }
 
@@ -1849,10 +1850,12 @@ export class ScanCostTracker {
       (!normalized || !shouldReplaceUsage(previous.usage, normalized, true))
     )
       return;
+    const observedAt = new Date().toISOString();
     const receipt = {
       kind,
       threadId,
-      startedAt: previous?.startedAt ?? new Date().toISOString(),
+      observedAt,
+      startedAt: previous?.startedAt ?? observedAt,
       attemptId: previous?.attemptId ?? `session-${randomUUID()}`,
       usage: normalized,
     };
@@ -1860,11 +1863,7 @@ export class ScanCostTracker {
     const store = this.#options.workerReceipts;
     if (store)
       this.#pendingUsage = this.#pendingUsage
-        // Windows readers can briefly prevent replacement. Recheck the usage
-        // directories and stage a fresh private file on each attempt.
-        .then(() =>
-          retryWindowsRename(() => writeSessionReceipt(store, receipt)),
-        )
+        .then(() => writeSessionReceipt(store, receipt))
         .catch((error) => this.#options.onError?.(error));
   }
 
@@ -2775,20 +2774,22 @@ async function writeSessionReceipt(
 ): Promise<void> {
   if (basename(directory) !== scanId)
     throw new Error("Invalid scan usage directory.");
-  for (const path of [dirname(directory), directory]) {
-    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
+  // Recheck the directories before staging each replacement.
+  return retryWindowsRename(async () => {
+    for (const path of [dirname(directory), directory]) {
+      await mkdir(path, { mode: 0o700 }).catch((error) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+      if (!(await lstat(path)).isDirectory())
+        throw new Error(`Expected a real usage directory: ${path}`);
+    }
+    return writeAtomicJson(join(directory, `${receipt.attemptId}.json`), {
+      schemaVersion: 1,
+      source: "codex_sdk",
+      usageScope: "thread_cumulative",
+      scanId,
+      ...receipt,
     });
-    if (!(await lstat(path)).isDirectory())
-      throw new Error(`Expected a real usage directory: ${path}`);
-  }
-  await writeAtomicJson(join(directory, `${receipt.attemptId}.json`), {
-    schemaVersion: 1,
-    source: "codex_sdk",
-    usageScope: "thread_cumulative",
-    scanId,
-    ...receipt,
-    observedAt: new Date().toISOString(),
   });
 }
 
