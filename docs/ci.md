@@ -68,10 +68,10 @@ job named in the gate output.
 
 ## Diagnostics and local checks
 
-The workflow-selection and gate tests run without installing dependencies:
+Static checks run the workflow, release and npm archive tests without extra dependencies.
 
 ```bash
-node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
+node --experimental-strip-types --test .github/scripts/test-*.mjs .github/scripts/test_release_progress.mjs .github/scripts/test_compare_npm_capabilities.mts
 ```
 
 The [SDK testing guide](../sdk/typescript/TESTING.md) describes local behavioral
