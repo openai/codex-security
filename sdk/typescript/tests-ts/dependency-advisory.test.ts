@@ -818,11 +818,17 @@ test.each([
   "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
   (platform) => {
     const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
-    const affected = (v: string) =>
-      affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
-    expect(affected("1.2.3")).toBe(true);
-    expect(affected("1.2.4-rc1")).toBe(true);
-    expect(affected("1.2.4")).toBe(false);
+    const github = githubRange("rubygems", ">= 1.2.3, < 1.2.4");
+    const pkg = { ecosystem: "RubyGems", name: "example" };
+    function check(release: string, affected: boolean) {
+      const gem = `${release}-${platform}`;
+      expect(affectedByOsvEntry(pkg.ecosystem, gem, entry)).toBe(affected);
+      expect(affectedByFrozenVersion(pkg, gem, [github])).toBe(affected);
+    }
+    check("1.2.3-rc1", false);
+    check("1.2.3", true);
+    check("1.2.4-rc1", true);
+    check("1.2.4", false);
   },
 );
 
@@ -925,13 +931,6 @@ test.each([
   ["maven", "Maven", ">= 2.0-beta9, < 2.3.1", "2.0-rc1", "2.0-beta8"],
   ["nuget", "NuGet", "< 13.0.1", "12.0.3", "13.0.1"],
   ["nuget", "NuGet", "> 2.0, <= 3.0", "3.0", "2.0"],
-  [
-    "rubygems",
-    "RubyGems",
-    ">= 1.2.4, < 1.2.5",
-    "1.2.4-arm64-java",
-    "1.2.5-arm64-java",
-  ],
   ["rubygems", "RubyGems", ">= 7.0.0.0, <= 7.0.2.1", "7.0.2.1", "7.0.2.2"],
   ["composer", "Packagist", "< 1.9.1", "1.9.1-RC1", "v1.9.1"],
   ["go", "Go", "< 0.17.0", "v0.16.0", "v0.17.0"],
