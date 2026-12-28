@@ -255,7 +255,7 @@ test(
     assert.match(warnings.join("\n"), /finding 4: duplicate logical finding/);
     assert.deepEqual(saved.findings[0].taxonomy.cwe, []);
     assert.equal(saved.findings[0].writeup, undefined);
-    assert.equal(saved.findings[0].identity.anchor, "validated-1");
+    assert.match(saved.findings[0].identity.anchor, /^validated-1-unsafe-/);
     assert.equal(review.surfaces[0].disposition, "needs_follow_up");
     assert.deepEqual(
       review.deferred.map((row: { id: string }) => row.id),

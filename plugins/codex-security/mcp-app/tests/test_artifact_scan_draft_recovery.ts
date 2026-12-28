@@ -479,6 +479,31 @@ test("a conflicting checkpoint cannot vouch for its own revised evidence", async
   );
 });
 
+for (const older of [false, true])
+  test(`a task can use the new number of a finding${older ? " saved by an older version" : ""}`, async (t) => {
+    const f = await fixture(t, "standard");
+    const task = (candidateId: string) => ({
+      deferred: [{ id: "review", ...generic, candidate: { candidateId } }],
+    });
+    const published: FixtureFinding[] = [];
+    for (const [i, id] of ["CAND-001", "CAND-003"].entries()) {
+      const row = findingFor(id);
+      const review = i === 0 ? task(id) : {};
+      const draft = { ...f.draft(review), findings: [row] };
+      if (older) {
+        // Older versions published anchors without the title.
+        published.push({ ...row, identity: { anchor: id.toLowerCase() } });
+        await f.checkpoint(draft);
+        const projection = f.draft({ ...review, mode: "repository" });
+        await f.checkpoint({ ...projection, findings: published });
+      } else await f.write(draft);
+      await dateDraftFiles(f.root, 100 * (i + 1), true);
+    }
+    await f.writeReviewState(task("CAND-003"));
+    const { findings } = await readJson(f.findingsPath);
+    assert.equal(findings.length, 1);
+  });
+
 test("an authored task-like anchor is ambiguous, even if it looks generated", async (t) => {
   const f = await fixture(t, "standard");
   const old = await fixture(t, "standard");

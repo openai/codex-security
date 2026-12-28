@@ -3059,9 +3059,12 @@ function reconcileStandardCandidates(
       );
       const generated =
         projections.has(draft) &&
-        isDeepStrictEqual(row.identity, {
-          anchor: semanticIdentifier(wrong, wrong),
-        });
+        // Drafts from older versions have anchors without the title.
+        [wrong, candidateAnchor(wrong, row.title)].some((anchor) =>
+          isDeepStrictEqual(row.identity, {
+            anchor: semanticIdentifier(anchor, wrong),
+          }),
+        );
       if (
         !unanchored ||
         !originals.length ||
@@ -3873,6 +3876,12 @@ function buildScope(
   };
 }
 
+// Another finding can be "candidate-1" in the next scan and would inherit the
+// triage of this one. Add the title if the only number of an ID is at its end.
+function candidateAnchor(id: string, title: string) {
+  return /^\P{N}*\p{N}+\s*$/u.test(id) ? `${id} ${title}` : id;
+}
+
 export function buildFindings<Row extends JsonObject>(
   findings: Row[],
   mode?: string,
@@ -3882,10 +3891,11 @@ export function buildFindings<Row extends JsonObject>(
     const fallback = `finding-${index + 1}`;
     const title = finding.title as string;
     const supplied = finding.identity as Finding["identity"] | undefined;
+    const candidate = findingIdentityCandidate(finding);
     const anchor =
       supplied === undefined
         ? semanticIdentifier(
-            findingIdentityCandidate(finding) ?? title,
+            candidate ? candidateAnchor(candidate, title) : title,
             fallback,
           )
         : supplied.anchor;

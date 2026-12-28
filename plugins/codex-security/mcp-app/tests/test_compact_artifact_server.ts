@@ -872,7 +872,12 @@ test("standard corrections without anchors preserve triage through Stop, complet
   }
 });
 
-test("dismissing a finding titled in another script does not hide the next one", async (t) => {
+async function dismissBetweenScans(
+  t: TestContext,
+  dismissed: string,
+  next: string[],
+  candidateId?: string,
+) {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
   async function scan(titles: string[]) {
@@ -889,14 +894,13 @@ test("dismissing a finding titled in another script does not hide the next one",
         ...finding("output", fixtureFile),
         identity: undefined,
         title,
+        extensions: { candidateId },
       })),
     });
     await tools.call(complete, claim);
     const result = await tools.call<CompletedResult>(getCompleted, claim);
     return result.findings.findings;
   }
-  const dismissed = "缺少鉴权：/用户/订单";
-  const added = "缺少鉴权：/用户订单";
   const [first] = await scan([dismissed]);
   await tools.call("set_codex_security_finding_triage", {
     occurrenceId: first!.occurrenceId,
@@ -904,15 +908,26 @@ test("dismissing a finding titled in another script does not hide the next one",
     closeReason: "false_positive",
     note: "Only administrators can access this route.",
   });
-  await scan([added, dismissed]);
+  await scan(next);
   const page = await tools.call<{ findings: { title: string }[] }>(
     "list_codex_security_global_findings",
     { status: "open" },
   );
-  assert.deepEqual(
-    page.findings.map((row) => row.title),
-    [added],
-  );
+  return page.findings.map((row) => row.title);
+}
+
+test("dismissing a finding titled in another script does not hide the next one", async (t) => {
+  const dismissed = "缺少鉴权：/用户/订单";
+  const added = "缺少鉴权：/用户订单";
+  const open = await dismissBetweenScans(t, dismissed, [added, dismissed]);
+  assert.deepEqual(open, [added]);
+});
+
+test("dismissing a finding does not hide the next one with the same number", async (t) => {
+  const dismissed = "Order export lacks an owner check";
+  const next = ["User search lacks an owner check"];
+  const open = await dismissBetweenScans(t, dismissed, next, "CAND-001");
+  assert.deepEqual(open, next);
 });
 
 test("a final draft can resolve a task from an overlapping progress save", async (t) => {

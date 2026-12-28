@@ -1786,6 +1786,28 @@ test("derived IDs tell titles in every script apart and ignore list order", () =
   assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
 });
 
+test("a candidate ID that only counts identifies a finding together with its title", () => {
+  const anchors = (...rows: [id: string, title: string][]) =>
+    draftApi
+      .buildFindings(
+        rows.map(([candidateId, title]) => ({
+          ruleId: "example",
+          title,
+          provenance: { candidateId },
+        })),
+      )
+      .map((row: RecoveredFinding) => row.identity.anchor);
+  const counted = ["7", "#2", "CAND-001", " Finding #3 ", "xss-1", "候选-1"];
+  for (const id of counted)
+    assert.notDeepEqual(anchors([id, "Export"]), anchors([id, "Search"]));
+  for (const id of ["cve-2026-1234", "candidate-b5b7a3d1", "export-owner"])
+    assert.deepEqual(anchors([id, "Export"]), [id]);
+
+  const siblings = anchors(["CAND-001", "Export"], ["CAND-002", "Export"]);
+  assert.deepEqual(siblings, ["cand-001-export", "cand-002-export"]);
+  assert.deepEqual(anchors(["CAND-002", "Export"]), [siblings[1]]);
+});
+
 test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {
   const rows = [
     undefined,
