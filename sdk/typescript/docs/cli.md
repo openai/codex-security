@@ -1577,7 +1577,13 @@ dependencies using each child's overrides. It supports exact parent versions
 and common parent version ranges, and warns when a ranged parent is unresolved.
 It never downloads a remote parent or an imported BOM. If a dependency's version
 comes from one, or from a version range, the CLI warns that it did not check
-that dependency. It reads each top-level build's explicit `modules` and skips
+that dependency. Codex accepts project and parent coordinates such as
+`${project.version}` and `${pom.parent.artifactId}`. For a bare name like
+`${version}`, a POM property takes precedence. Without a known property, Codex
+uses the coordinate only if it can read every parent and no profile in those
+POMs defines that property.
+
+Codex reads each top-level build's explicit `modules` and skips
 matching POMs and main artifacts they supply. A module shared by multiple
 builds skips an artifact only when all of them supply it. This assumes the
 build starts at the top-level POM. Codex still checks dependencies with a
@@ -1585,9 +1591,20 @@ classifier or system path and dependencies from independent projects.
 Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.
 
+For npm and pnpm, Codex recognizes the `/packages/` tarball layout on
+`cdn.npmmirror.com` when the path names the locked package and version.
+For a pnpm direct install keyed by `name@https://…`, the `packages` entry
+must include that version and repeat the same URL in `resolution.tarball`.
+An importer or snapshot URL alone is insufficient. The same `/packages/`
+layout on a private server does not establish a public npm release.
+
 A lockfile can include versions for other platforms or development tools.
-A Go build can select a higher version than a `go.mod` requirement. The
-reviewer checks how the application uses the affected code before reporting a finding.
+A Go build can select a higher version than a `go.mod` requirement. Codex
+does not read `go.work`. If the first part of a module path has no dot and
+`go.mod` supplies no replacement, Codex warns and checks the remaining
+requirements by default. With `--on-lead-resolution-failure=fail`, the scan
+stops because `go.work` could replace that requirement with a published module.
+The reviewer checks how the application uses the affected code before reporting a finding.
 
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
 and matches versions locally. It sends no package names or versions to OSV
@@ -2276,7 +2293,10 @@ cs dependency alerts ./project > alerts.sarif
 The command writes SARIF 2.1.0 to standard output and warnings to standard
 error. It counts repeated pnpm releases once and skips conflicting IDs.
 Each result points to the files that establish the affected version. Review
-the match to determine whether the vulnerable code is reachable.
+the match to determine whether the vulnerable code is reachable. For
+[relative pnpm tarballs](dependency-scans.md#check-coverage), the SARIF
+message lists versions whose lockfile does not establish that they came
+from the public npm registry.
 
 ## Review one system across repositories
 
