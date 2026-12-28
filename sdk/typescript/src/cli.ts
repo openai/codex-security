@@ -11710,12 +11710,8 @@ async function publishPatchBranch(
       publisher,
       pushBranch: async (branch) => {
         const ref = `refs/heads/${branch}`;
-        await run("git", [
-          "push",
-          "--no-follow-tags",
-          "origin",
-          `${commit}:${ref}`,
-        ]);
+        const refspec = `${commit}:${ref}`;
+        await run("git", ["push", "--no-follow-tags", "origin", refspec]);
         // A SHA refspec cannot set upstream implicitly.
         const key = `branch.${branch}`;
         await run("git", ["config", "--local", `${key}.remote`, "origin"]);

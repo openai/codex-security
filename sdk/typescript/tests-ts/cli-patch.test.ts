@@ -2239,7 +2239,8 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
           pullRequest: { branch, url },
         });
         expect(remote("rev-parse", branch)).toBe(commit);
-        expect(remote("tag", "--list", "local-tag")).toBe("");
+        expect(remote("tag")).toBe("");
+        expect(git("config", "push.followTags")).toBe("true");
         expect(git("cat-file", "-t", "refs/tags/local-tag")).toBe("tag");
         expect(git("diff", "--name-only")).toBe("unrelated.ts");
         expect(descriptions.at(-1)).toBe(resumedBody);
