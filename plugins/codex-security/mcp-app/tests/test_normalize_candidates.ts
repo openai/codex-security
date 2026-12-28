@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { readJson } from "./support/json.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
 const { normalizeCandidateBatch, normalizeCandidatesCommand } =
@@ -54,10 +55,7 @@ test("normalizer preserves filename whitespace and accepts a missing scope file 
     normalizeCandidatesCommand([...args, "--allow-missing-in-scope"]),
     0,
   );
-  assert.equal(
-    JSON.parse(await readFile(output, "utf8")).locations[0].path,
-    file,
-  );
+  assert.equal((await readJson(output)).locations[0].path, file);
   await writeFile(inventory, file + "\r\n");
   assert.equal(normalizeCandidatesCommand(args), 0);
 });
@@ -77,14 +75,7 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
         inventory,
         sources,
         allowMissing: false,
-        candidates: [
-          {
-            cwe_ids: ["CWE-862"],
-            locations: [{ path, start_line: line, role: "entrypoint" }],
-            summary: "The empty policy disables access checks.",
-            evidence: "The deny rule was removed.",
-          },
-        ],
+        candidates: [candidate(path, line)],
       });
     assert.doesNotThrow(() => submit(1));
     assert.throws(() => submit(2), /exceeds/);
@@ -95,7 +86,7 @@ test("reports the candidate field that invalidates the second batch row", async 
   const root = await testDirectories(t, false).create("normalize-candidates-");
   const inventory = Buffer.from("source.ts\n");
   await writeFile(join(root, "source.ts"), "one\ntwo\n");
-  const valid = { ...candidate("source.ts", 2), cwe_ids: ["CWE-89"] };
+  const valid = candidate("source.ts", 2);
   const location = valid.locations[0];
 
   for (const [change, error] of [
