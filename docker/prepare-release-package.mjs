@@ -11,7 +11,7 @@ export function prepareReleasePackage(archive, runtimeLock, directory) {
   const key = "node_modules/@openai/codex-security";
   const bytes = readFileSync(archive);
   assert.equal(
-    packages[key].integrity,
+    packages[key]?.integrity,
     "sha512-" + hash("sha512", bytes, "base64"),
     "Scanner archive differs from the release runtime lock",
   );
@@ -27,4 +27,5 @@ export function prepareReleasePackage(archive, runtimeLock, directory) {
   return { original, packages };
 }
 
-if (import.meta.main) prepareReleasePackage(...process.argv.slice(2));
+if (import.meta.main ?? import.meta.filename === process.argv[1])
+  prepareReleasePackage(...process.argv.slice(2));
