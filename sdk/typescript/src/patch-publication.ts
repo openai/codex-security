@@ -323,14 +323,17 @@ function createGitHubPatchPublisher(
 
 function createGitLabPatchPublisher(
   run: RunPatchReviewCommand,
-  { url, path, scpStyle }: GitRemote,
+  destination: GitRemote,
 ): PatchReviewPublisher {
   // glab authenticates separately. Never put HTTP userinfo in its argv.
-  const repository = scpStyle
-    ? `${url}/${path}`
-    : url.protocol === "https:" || url.protocol === "http:"
+  const { url } = destination;
+  const project =
+    url.protocol === "https:" || url.protocol === "http:"
       ? url.origin + url.pathname
       : url.href;
+  const repository = destination.scpStyle
+    ? `${destination.url}/${destination.path}`
+    : project;
   return {
     label: "Merge request",
     findExisting: async (branch, commit) =>
