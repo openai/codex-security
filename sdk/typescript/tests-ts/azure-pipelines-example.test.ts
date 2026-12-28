@@ -98,7 +98,7 @@ function runStep(
 }
 
 test("runs a report-only full scan outside the target checkout", () => {
-  const result = runStep(scan);
+  const result = runStep(scan, { BASE_REVISION: "$(unused)" });
   expect(result.status).toBe(0);
   expect(result.stdout).toContain(
     "##vso[task.setvariable variable=scanExitCode]0\n",
