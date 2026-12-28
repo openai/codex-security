@@ -5,6 +5,7 @@ import {
   type ReviewClaim,
 } from "./support/dependency-review-fixture.js";
 import { byteBudget } from "../src/validation/schemas.js";
+import { issueScopes } from "../src/validation/analyzers/repository/scopes.js";
 import { expect, test } from "bun:test";
 import { git as runGit, initGitFixture } from "./git-fixture.js";
 import { readFile, writeFile } from "node:fs/promises";
@@ -1404,6 +1405,7 @@ importers:
 `,
     "packages.lock.json":
       '{"Fixture-Parser":{"type":"Direct","requested":"[1.0.0, )","resolved":"4.0.5"},"helper":{"type":"Transitive","resolved":"1.0.0"}}',
+    "composer.lock": '{"packages":[{"name":"sample/codec","version":"4.2.8"}]}',
     "requirements.txt": "fixture-parser[fast]==4.0.9\nhelper[io]==1.0.0\n",
     "Pipfile.lock":
       '{"default":{"fixture_parser":{"version":"==4.0.6"},"helper":{"version":"==1.0.0"}}}',
@@ -1504,6 +1506,29 @@ dependencies:
         ],
       }),
     ).rejects.toThrow("version");
+  // A merged Packagist scope keeps the spelling of the first advisory.
+  const advisories = ["Sample/Codec", "sample/codec"].map((name, i) => ({
+    id: `SAMPLE-${i}`,
+    url: "https://example.invalid/advisory",
+    affected: [{ package: { ecosystem: "Packagist", name } }],
+  }));
+  for (const order of [advisories, advisories.toReversed()]) {
+    const scopes = issueScopes(order, f.revision);
+    expect(scopes).toHaveLength(1);
+    const selection = {
+      scope: scopes[0]!,
+      version: "4.2.8",
+      evidence: [
+        positive.evidence[0]!,
+        { ...positive.evidence[1]!, path: "composer.lock" },
+      ],
+    };
+    await verify(deployed, selection);
+    // A different deployed version still outranks the lockfile.
+    await expect(
+      verify(`${deployed} with sample/codec@4.2.9`, selection),
+    ).rejects.toThrow("version");
+  }
   await verify(deployed, {
     caller: `${deployed} accepts unauthenticated calls.`,
   });

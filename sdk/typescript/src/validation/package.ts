@@ -50,8 +50,12 @@ const caseInsensitive = new Set([
   "Packagist",
 ]);
 
+export function ignoresPackageCase(ecosystem: string | undefined) {
+  return caseInsensitive.has(ecosystem ?? "");
+}
+
 function canonicalName(name: string, ecosystem: string | undefined) {
-  if (!caseInsensitive.has(ecosystem ?? "")) return name;
+  if (!ignoresPackageCase(ecosystem)) return name;
   const separator = nameSeparator(ecosystem);
   return (separator ? name.replace(separator, "-") : name).toLowerCase();
 }

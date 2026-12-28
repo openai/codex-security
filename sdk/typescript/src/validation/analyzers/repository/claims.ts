@@ -60,7 +60,7 @@ import {
   selectedReceiptValue,
   type DependencyReceiptSelection,
 } from "../../evidence.js";
-import { nameSeparator } from "../../package.js";
+import { ignoresPackageCase, nameSeparator } from "../../package.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
@@ -241,23 +241,24 @@ type FindingContext = {
   decidingPremiseEvidence: DecidingPremiseEvidence;
 };
 
-function identifier(value: string, separator?: RegExp) {
+function identifier(value: string, ecosystem?: string) {
+  const separator = nameSeparator(ecosystem);
   const parts = separator ? value.split(separator) : [value];
   const escaped = parts
     .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
     .join(separator?.source);
   return new RegExp(
     `(?<![\\p{L}\\p{N}_/+~-]|[\\p{L}\\p{N}]\\.)${escaped}(?![\\p{L}\\p{N}_/+~-]|\\.[\\p{L}\\p{N}])`,
-    separator ? "iu" : "u",
+    ignoresPackageCase(ecosystem) ? "iu" : "u",
   );
 }
 
 // Keep each quoted version associated with its own dependency, even in a
 // multi-package deployment reply or a multi-entry lockfile excerpt.
 function packageVersions(pkg: { name: string; ecosystem?: string }) {
-  const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
+  const name = identifier(pkg.name, pkg.ecosystem);
   const nuget = pkg.ecosystem === "NuGet";
-  const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
+  const exact = new RegExp(`^${name.source}$`, name.flags);
   const inline = new RegExp(
     name.source +
       (pkg.ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
