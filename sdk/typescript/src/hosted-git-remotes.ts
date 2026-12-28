@@ -23,8 +23,7 @@ function utf8(raw: string): string | undefined {
   return isUtf8(bytes) ? bytes.toString("utf8") : undefined;
 }
 
-/** @internal */
-export function missingGitValue(error: unknown): string {
+function missingGitValue(error: unknown): string {
   if (error instanceof Error && "code" in error && error.code === 1) return "";
   throw error;
 }

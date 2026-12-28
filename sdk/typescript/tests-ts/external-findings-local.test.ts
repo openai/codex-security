@@ -1364,6 +1364,14 @@ describe("local normalized scanner findings", () => {
     await expect(match(githubUrl)).rejects.toThrow("No such remote 'origin'");
   });
 
+  test("refuses a remote whose name is not valid UTF-8", async () => {
+    const { match, repository } = await fixture();
+    const section = `[remote "\xff"]\n\turl = ${githubUrl}\n`;
+    const config = join(repository, ".git", "config");
+    await appendFile(config, Buffer.from(section, "latin1"));
+    await expect(match(githubUrl + "-other")).rejects.toThrow("No such remote");
+  });
+
   test.each(["HOME", "GIT_CONFIG_GLOBAL"])(
     "isolates concurrent injected %s configurations without redirecting the selected repository",
     async (setting) => {

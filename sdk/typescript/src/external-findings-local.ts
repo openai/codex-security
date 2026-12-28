@@ -26,7 +26,6 @@ import {
   matchTrivyCheckout,
 } from "./trivy-import.js";
 import {
-  missingGitValue,
   readGitRemoteNames,
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
@@ -656,13 +655,13 @@ export async function configuredFetchRemotes(
       if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
         throw error;
       // Git also lists a remote for a setting such as `prune` in the user's own
-      // config. Without a URL there, the checkout does not have this remote.
-      const url = await readGit([
-        "config",
-        "--get-all",
-        `remote.${name}.url`,
-      ]).catch(missingGitValue);
-      if (url) throw error;
+      // config. Skip it only if Git shows its settings and none is a URL.
+      const section = `remote.${name}`;
+      const keys = await readGit(["config", "--null", "--name-only", "--list"]);
+      const settings = keys
+        .split("\0")
+        .filter((key) => key.slice(0, key.lastIndexOf(".")) === section);
+      if (!settings.length || settings.includes(section + ".url")) throw error;
       return undefined;
     }
   };
