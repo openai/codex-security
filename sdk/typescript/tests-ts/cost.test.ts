@@ -3875,6 +3875,29 @@ describe("live scan cost tracking", () => {
     return { workerReceipts: { directory, scanId }, save };
   }
 
+  test("retries a temporarily denied session receipt replacement only on Windows", async () => {
+    const home = await codexHome();
+    const { workerReceipts } = await receiptStore(home);
+    const errors: unknown[] = [];
+    const tracker = costTracker(home, {
+      workerReceipts,
+      onError: (error) => errors.push(error),
+    });
+    tracker.recordUsage(null, scanThreadId);
+    await tracker.refresh();
+    const name = (await filesystem.readdir(workerReceipts.directory))[0]!;
+    const denied = Object.assign(new Error("receipt busy"), { code: "EPERM" });
+    using _rename = spyOn(filesystem, "rename").mockRejectedValueOnce(denied);
+    const usage = basicUsage(100, 10);
+    tracker.recordUsage(usage, scanThreadId);
+    await tracker.stop();
+    const windows = process.platform === "win32";
+    expect(errors).toEqual(windows ? [] : [denied]);
+    expect(await filesystem.readdir(workerReceipts.directory)).toEqual([name]);
+    const receipt = await Bun.file(join(workerReceipts.directory, name)).json();
+    expect(receipt.usage).toEqual(windows ? tokenUsage(usage) : null);
+  });
+
   test.each([
     ["reported zero", { cache_write_input_tokens: 0 }, {}, 0],
     [
