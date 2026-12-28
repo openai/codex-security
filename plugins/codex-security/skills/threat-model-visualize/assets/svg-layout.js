@@ -46,7 +46,9 @@ const SvgLayout = (() => {
       }
     }
     for(let i=0;i<segments.length;i++)for(let j=i+1;j<segments.length;j++){
-      const {a,b,id}=segments[i],{a:c,b:d,id:other}=segments[j];if(id===other)continue;
+      const left=segments[i],right=segments[j];
+      if(left.id===right.id || !intersects(left.box,right.box))continue;
+      const {a,b}=left,{a:c,b:d}=right;
       const rx=b[0]-a[0],ry=b[1]-a[1],sx=d[0]-c[0],sy=d[1]-c[1],cross=rx*sy-ry*sx;if(Math.abs(cross)<1e-8)continue;
       const t=((c[0]-a[0])*sy-(c[1]-a[1])*sx)/cross,u=((c[0]-a[0])*ry-(c[1]-a[1])*rx)/cross;
       if(t>=0 && t<=1 && u>=0 && u<=1)add([a[0]+t*rx,a[1]+t*ry]);
@@ -126,14 +128,15 @@ const SvgLayout = (() => {
           if(w>canvas.width-8 || h>canvas.height-8)continue;
           const box={...raw,x:Math.max(4,Math.min(raw.x,canvas.width-w-4)),y:Math.max(4,Math.min(raw.y,canvas.height-h-4))};
           if(item.kind==='edge' && distance([box.x+w/2,box.y+h/2],item.anchor)>180)continue;
-          const hard=fixed.filter(o=>intersects(box,o));
-          if(best?.conflicts===0 && hard.length)continue;
+          const conflicts=fixed.filter(o=>intersects(box,o));
+          if(best?.conflicts===0 && conflicts.length)continue;
           const guard=padded(box,2.5);
           const crosses=s=>intersects(guard,s.box) && segmentIntersectsRect(s.a,s.b,guard);
           // Cards must clear active routes. Other crossings are a soft penalty.
           const crossed=wires.filter(crosses);
           const blocked=!card?[]:active===all?crossed:active.segments.filter(crosses);
-          const conflicts=[...hard,...blocked.map(s=>s.box)],area=conflicts.reduce((n,o)=>n+(Math.min(box.x+w,o.x+o.w)-Math.max(box.x,o.x))*(Math.min(box.y+h,o.y+o.h)-Math.max(box.y,o.y)),0);
+          for(const segment of blocked)conflicts.push(segment.box);
+          const area=conflicts.reduce((n,o)=>n+(Math.min(box.x+w,o.x+o.w)-Math.max(box.x,o.x))*(Math.min(box.y+h,o.y+o.h)-Math.max(box.y,o.y)),0);
           const cost=conflicts.length*1e8+area*1e4+distance([box.x+w/2,box.y+h/2],item.anchor)**2+(content.length-1)*100+(blocked.length?0:crossed.length*2500);
           if(!best || cost<best.cost)best={...box,id:item.id,kind:item.kind,text:item.text,lines:content,size:item.size,weight:item.weight,ascent,descent,lineHeight,cost,edge:item.edge,conflicts:conflicts.length,connectorCrossings:crossed.length};
           if(dense && conflicts.length===0)break;
