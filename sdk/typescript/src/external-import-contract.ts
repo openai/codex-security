@@ -69,8 +69,9 @@ function githubCaseKey(value: string): string {
 /** Compare repository URLs without changing the retained vendor evidence.
  * GitHub repository paths are case-insensitive; unknown VCS hosts stay strict.
  * Keep protocols and explicit ports distinct, matching the Cloud URL contract. */
-export function repositoryUrlKey(value: string): string {
-  const normalized = value.replace(/\/$/u, "").replace(/\.git$/u, "");
+export function repositoryUrlKey(value: string, stripGitSuffix = true): string {
+  let normalized = value.replace(/\/$/u, "");
+  if (stripGitSuffix) normalized = normalized.replace(/\.git$/u, "");
   const parts = /^(https?):\/\/([^/?#]+)((?:\/[^?#]*)?)((?:[?#].*)?)$/iu.exec(
     normalized,
   );

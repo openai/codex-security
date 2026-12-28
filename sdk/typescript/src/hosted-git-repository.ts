@@ -208,10 +208,7 @@ export function hostedRepositoryUrlKey(
   if (service !== host && isGitHubCloudHost(service))
     return cloudRepositoryUrlKey(url);
   // An arbitrary Git server can serve different repositories at /repo and /repo.git.
-  const key = repositoryUrlKey(url);
-  return !knownGitSuffix && !isPublicGitHost(service) && /\.git\/?$/u.test(url)
-    ? key + ".git"
-    : key;
+  return repositoryUrlKey(url, knownGitSuffix || isPublicGitHost(service));
 }
 
 /** The Git HTTP Host and TLS server name can differ from the web URL's parsed IP literal. */
