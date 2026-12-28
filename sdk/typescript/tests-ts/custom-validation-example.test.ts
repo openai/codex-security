@@ -26,7 +26,7 @@ test.each([
 ] as const)("demo staging with a %s at %s", async (kind, name) => {
   const root = await temporaryDirectory();
   const example = join(root, "examples", "custom-validation");
-  const sdk = join(root, "sdk", "typescript");
+  const bin = join(root, "sdk", "typescript", "bin");
   const tmp = join(root, "tmp");
   const originals = new URL(
     "../../../examples/custom-validation/",
@@ -34,18 +34,15 @@ test.each([
   );
   const inputs = ["app.mts", "validate.mts"];
   await mkdir(example, { recursive: true });
-  await mkdir(sdk, { recursive: true });
+  await mkdir(bin, { recursive: true });
   await mkdir(tmp);
   for (const file of ["run.mjs", ...inputs])
     await copyFile(new URL(file, originals), join(example, file));
   await writeFile(
-    join(sdk, "package.json"),
-    JSON.stringify({ scripts: { "build:examples": "node build.mjs" } }),
+    join(bin, "codex-security.mjs"),
+    'console.log("scan started")',
   );
-  await writeFile(
-    join(sdk, "build.mjs"),
-    'console.log("build started"); process.exit(1);',
-  );
+  await writeFile(join(example, "extra.mts"), "invalid TypeScript");
 
   const selected = join(example, name);
   const outside = join(root, "outside.mts");
@@ -60,18 +57,23 @@ test.each([
   const result = await runCommand("node", [join(example, "run.mjs")], {
     env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
   });
-  expect(result.status, result.stderr).toBe(1);
-  const buildStarted = result.stdout.includes("build started");
+  const started = result.stdout.includes("scan started");
   const targets = (await readdir(tmp)).map((dir) => join(tmp, dir, "target"));
   if (kind === "regular file") {
-    expect(buildStarted, result.stderr).toBe(true);
+    expect(result.status, result.stderr).toBe(0);
+    expect(started).toBe(true);
     expect(targets).toHaveLength(1);
+    const target = targets[0]!;
+    expect((await readdir(target)).sort()).toEqual(
+      [...inputs, "app.mjs", "validate.mjs"].sort(),
+    );
     for (const file of inputs)
-      expect(await readFile(join(targets[0]!, file))).toEqual(
+      expect(await readFile(join(target, file))).toEqual(
         await readFile(new URL(file, originals)),
       );
   } else {
-    expect(buildStarted).toBe(false);
+    expect(result.status).toBe(1);
+    expect(started).toBe(false);
     expect(result.stderr).toContain("single-link example file");
     expect(targets).toEqual([]);
   }
