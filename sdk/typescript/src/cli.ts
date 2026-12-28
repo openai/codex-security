@@ -10565,10 +10565,7 @@ export async function main(
   try {
     if (scanOutput) {
       const response = fullOutput
-        ? scanEnvelope(
-            scanOutput,
-            asRecord(JSON.parse(frameworkOutput))?.["meta"],
-          )
+        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
         : { data: scanOutput.data };
       await writeCliOutput(
         output,

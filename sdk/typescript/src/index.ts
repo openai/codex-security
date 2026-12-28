@@ -200,11 +200,11 @@ export type {
 
 import * as github from "@octokit/core";
 import * as linear from "@linear/sdk";
-import { bindGitHubSdk, bindLinearSdk } from "./integration-clients.js";
+import { loadGitHubSdk, loadLinearSdk } from "./integration-clients.js";
 
-// A host can delegate workspace writes to another process before it publishes.
-bindGitHubSdk(github);
-bindLinearSdk(linear);
+// Cache the already imported namespaces before a host delegates workspace writes.
+void loadGitHubSdk(github);
+void loadLinearSdk(linear);
 
 export { checkScanPublication, publishScan } from "./publish.js";
 export { publishScanToCustom } from "./custom-publish.js";

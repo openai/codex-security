@@ -10,7 +10,7 @@ import type {
   ExternalFindingContracts,
   FindingImportRequest,
 } from "./external-import-models.js";
-import { isArray, isRecord, wireJson } from "./record.js";
+import { isRecord, wireJson } from "./record.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
@@ -217,7 +217,7 @@ function validator<K extends keyof ImportModels>(
     else if (input && typeof input === "object") {
       if (model === "source_report" && "evidence" in input)
         normalizeEvidenceDetails(input.evidence, target);
-      if (model === "request" && "items" in input && isArray(input.items))
+      if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
           if (isRecord(item))
             normalizeEvidenceDetails(item["evidence"], target);
@@ -573,7 +573,7 @@ export function exportedGitHubRecord(
     },
     target === "cloud",
   );
-  const record = (JSON.parse(text) as Record<number, unknown>)[index];
+  const record: unknown = JSON.parse(text)[index];
   return { record, invalid };
 }
 

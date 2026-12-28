@@ -3,11 +3,11 @@ import { lstat, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { asRecord, isRecord } from "../record.js";
 import { workflowDigest } from "../finding-workflow.js";
 import { HostedRemediationInputSchema } from "../hosted-remediation.js";
 import { readRegularInputFile } from "../prompt-files.js";
 import { writeAtomicJson } from "../publication-state.js";
+import { asRecord, isRecord } from "../record.js";
 import {
   acquireSqliteExecutionLock,
   prepareOutputDir,

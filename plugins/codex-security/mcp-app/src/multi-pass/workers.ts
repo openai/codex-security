@@ -33,7 +33,7 @@ export function parseJudgment(message: string, hasReports = false) {
     if (token === "{") objects.push(new Set());
     else if (token === "}") objects.pop();
     else if (token.endsWith(":")) {
-      const key = JSON.parse(token.slice(0, -1)) as string;
+      const key = JSON.parse(token.slice(0, -1));
       const fields = objects.at(-1)!;
       if (fields.has(key))
         throw new CodexSecurityError("Duplicate key in patch rating response.");

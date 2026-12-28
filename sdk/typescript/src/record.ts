@@ -1,6 +1,3 @@
-// Narrow unknown elements without losing type checking to Array.isArray's any[].
-export const isArray: (value: unknown) => value is unknown[] = Array.isArray;
-
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -8,6 +5,9 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return isRecord(value) ? value : undefined;
 }
+
+// Narrow unknown elements without losing type checking to Array.isArray's any[].
+export const isArray: (value: unknown) => value is unknown[] = Array.isArray;
 
 // The minimum Node version supports raw JSON, but the TypeScript library lacks its types.
 type RawJson = { readonly rawJSON: string };
