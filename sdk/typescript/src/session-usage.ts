@@ -96,8 +96,7 @@ export interface SessionObservers {
 export function createMessageProjections() {
   return {
     unpaired: new Map<string, number>(),
-    progressIds: new Map<string, number>(),
-    progress: new Array<number>(),
+    progress: new Array<string>(),
     next: { native: 0, event: 0, response: 0 },
   };
 }
@@ -591,15 +590,10 @@ function appendMessageProgress(
 ): void {
   if (updates.length === 0) return;
   // Multipart responses can recover progress absent from a native copy.
-  const key = `${textDigest}:${digest(JSON.stringify(updates))}`;
+  const id = digest(JSON.stringify([textDigest, updates]));
   // Copies arrive in order within each projection. Each cursor passes an
   // occurrence at most once, even when intervening copies were dropped.
-  const { progress, progressIds, next } = session.messages;
-  let id = progressIds.get(key);
-  if (id === undefined) {
-    id = progressIds.size;
-    progressIds.set(key, id);
-  }
+  const { progress, next } = session.messages;
   const index = progress.indexOf(id, next[projection]);
   next[projection] = index < 0 ? progress.push(id) : index + 1;
   // Native duplicates still carry the parent completion's ordering evidence.
@@ -667,6 +661,7 @@ function readNativeProgress(session: SessionUsage, value: unknown) {
 }
 
 function commandProgressText(text: string): string {
+  if (!text.includes(PERSISTED_OUTPUT_GAP)) return text;
   const bytes = Buffer.from(text);
   // Native UTF-8 boundary adjustment can shorten each fragment by up to
   // three bytes. An earlier literal sentinel is ordinary command output.
