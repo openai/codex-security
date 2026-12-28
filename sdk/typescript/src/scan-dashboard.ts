@@ -1186,24 +1186,22 @@ export class ScanDashboard {
   #costText(prefix: string): string | null {
     if (!this.#showCost) return null;
     const { maxCostUsd: limit, model, pricingContext } = this.#options;
-    if (this.#cost === null && limit === undefined) {
+    let cost;
+    if (this.#cost !== null) {
+      cost = formatScanCost(this.#cost);
+      if (limit !== undefined) {
+        const spent = this.#cost.estimatedUsd;
+        cost += `; short-context budget baseline: ${formatUsd(spent)} / ${formatUsd(limit)} · ${budgetBar(spent, limit)}`;
+      }
+    } else if (limit !== undefined) {
+      cost = `— / ${formatUsd(limit)}`;
+    } else {
       if (!model || !providerModelPricing(model.model, pricingContext))
         return null;
       return this.#usageCoverage === null ? "waiting for usage" : "unavailable";
     }
-    let cost = this.#cost === null ? "—" : formatScanCost(this.#cost);
-    if (limit !== undefined) {
-      if (this.#cost === null) cost += ` / ${formatUsd(limit)}`;
-      else {
-        const spent = this.#cost.estimatedUsd;
-        cost += `; short-context budget baseline: ${formatUsd(spent)} / ${formatUsd(limit)} · ${budgetBar(spent, limit)}`;
-      }
-    }
-    return (
-      prefix +
-      cost +
-      (this.#usageCoverage === "unavailable" ? " (usage unavailable)" : "")
-    );
+    if (this.#usageCoverage === "unavailable") cost += " (usage unavailable)";
+    return prefix + cost;
   }
 
   #activityLines(width: number, tailRows = Infinity): DashboardActivityLine[] {
