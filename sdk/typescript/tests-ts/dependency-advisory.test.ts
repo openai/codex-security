@@ -460,9 +460,29 @@ test("Hex and Swift ranges follow SemVer order", () => {
     expect(affectedByOsvEntry("SwiftURL", tag, swift)).toBe(true);
   expect(affectedByOsvEntry("SwiftURL", "1.1.1", swift)).toBe(false);
   expect(affectedByOsvEntry("SwiftURL", "main", swift)).toBeUndefined();
-  // Pub orders build suffixes, which SemVer ignores.
-  const pub = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);
-  expect(affectedByOsvEntry("Pub", "0.3.5", pub)).toBeUndefined();
+});
+
+test("Pub ranges follow pub_semver order", () => {
+  // GHSA-vm9r-h74p-hg97 is fixed by a build suffix, which SemVer ignores.
+  const jose = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);
+  for (const version of ["0.3.4+9", "0.3.5-dev.1+2", "0.3.5", "0.3.5+0"])
+    expect(affectedByOsvEntry("Pub", version, jose)).toBe(true);
+  for (const version of ["0.3.5+1", "0.3.5+1.1", "0.3.5+10", "0.3.5+hotfix"])
+    expect(affectedByOsvEntry("Pub", version, jose)).toBe(false);
+  const agent = ecosystemRange([
+    { introduced: "0" },
+    { fixed: "1.0.0-dev.29" },
+  ]);
+  for (const version of ["0.1.24", "1.0.0-dev.3", "1.0.0-dev.28+5"])
+    expect(affectedByOsvEntry("Pub", version, agent)).toBe(true);
+  for (const version of ["1.0.0-dev.29", "1.0.0-dev.x", "1.0.0"])
+    expect(affectedByOsvEntry("Pub", version, agent)).toBe(false);
+  for (const version of ["v0.3.5", "0.3", "0.3.5+", "main"])
+    expect(affectedByOsvEntry("Pub", version, jose)).toBeUndefined();
+  // Listed releases with different build suffixes are different releases.
+  const listed = { versions: ["0.3.5"] };
+  expect(affectedByOsvEntry("Pub", "0.3.5", listed)).toBe(true);
+  expect(affectedByOsvEntry("Pub", "0.3.5+1", listed)).toBe(false);
 });
 
 test("evaluates disjoint OSV intervals in release order", () => {
@@ -708,6 +728,11 @@ test.each([
   ["NuGet", "1.2.3+build..5", "1.2.4", undefined],
   ["NuGet", "1.0.0.0.1", "2.0", undefined],
   ["NuGet", "1.0-\u212a", "2.0", undefined],
+  ["Pub", "0.3.5+1", " 0.3.5+1", undefined],
+  // Dart rejects overflow in the core but treats overflowing labels as text.
+  ["Pub", "9223372036854775808.0.0", "1.0.0", undefined],
+  ["Pub", "1.0.0+9223372036854775807", "1.0.0+10000000000000000000", true],
+  ["Pub", "1.0.0+9223372036854775808", "1.0.0+10000000000000000000", false],
   ["RubyGems", "2.2.6.1", "2.2.6.2", true],
   ["RubyGems", "2.2.6.4", "2.2.6.2", false],
   ["RubyGems", "3.0.0.rc1", "3.0", true],
@@ -741,6 +766,10 @@ test.each([
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
   ["RubyGems", "1.16.2-rc1-wasm32-wasi", "1.16.2-rc1"],
   ["Packagist", "v7.4.4", "7.4.4"],
+  ["Maven", "1.2", "1.2.Final"],
+  ["Maven", "1.2-rc.0", "1.2-rc"],
+  ["Maven", "1.2-CR1", "1.2-rc1"],
+  ["Maven", "1.2.0", "1.2"],
 ] as const)(
   "%s recognizes equivalent listed releases",
   (ecosystem, v, alias) => {
@@ -899,6 +928,7 @@ test.each([
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
   ["erlang", "Hex", ">= 1.2.0", "1.2.0", "1.2.0-rc.1"],
   ["swift", "SwiftURL", "<= 1.4", "1.4.0", "1.4.1"],
+  ["pub", "Pub", "<= 0.3.5", "0.3.5", "0.3.5+1"],
   // `= 0` names one release. `>= 0` also covers Go releases below v0.0.0.
   ["maven", "Maven", "= 0", "0", "0-rc1"],
   ["nuget", "NuGet", "= 0", "0.0.0", "0.0.0-rc.1"],
@@ -922,6 +952,16 @@ test.each([
       expect(affected(vulnerable, unclear)).toBeUndefined();
   },
 );
+
+test("a GitHub Pub range leaves the gap before the first patched build inconclusive", () => {
+  const pkg = { ecosystem: "Pub", name: "example" };
+  const advisory = githubRange("pub", "<= 0.3.5", "0.3.5+1");
+  const check = (version: string) =>
+    affectedByFrozenVersion(pkg, version, [advisory]);
+  expect(check("0.3.5")).toBe(true);
+  expect(check("0.3.5+0")).toBeUndefined();
+  expect(check("0.3.5+1")).toBe(false);
+});
 
 test("GitHub bounds must describe a nonempty interval in either order", () => {
   const matches = (range: string) =>

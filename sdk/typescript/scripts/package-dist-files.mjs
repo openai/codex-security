@@ -67,6 +67,7 @@ const distModules = [
   "validation/nuget-version",
   "validation/options",
   "validation/package",
+  "validation/pub-version",
   "validation/python-version",
   "validation/reachability",
   "validation/record-hash",
