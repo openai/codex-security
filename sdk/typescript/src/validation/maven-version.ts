@@ -1,4 +1,4 @@
-import { compareNumericParts, numericParts, order } from "./numeric-version.js";
+import { compareDotted, order } from "./numeric-version.js";
 
 // At most one qualifier after the dotted numeric core, such as Final, jre8 or M1.
 const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?$/u;
@@ -63,8 +63,7 @@ export function compareMavenVersions(left: string, right: string) {
   // Maven zero-pads dotted numeric release components. A different
   // number settles the order before Maven reads the rest of either version,
   // as in the Jenkins releases 1183.v774b_0b_0a_a_451 and 1184.v85d16b_d851b_3.
-  const numeric =
-    x === y ? 0 : compareNumericParts(numericParts(x), numericParts(y));
+  const numeric = compareDotted(x, y);
   if (numeric !== 0 || left === right) return numeric;
   const a = parseQualifier(left.slice(x.length));
   const b = parseQualifier(right.slice(y.length));
