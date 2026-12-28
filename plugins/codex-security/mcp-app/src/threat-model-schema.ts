@@ -1,10 +1,12 @@
 import * as z from "zod/v4";
 
+const legacyTextList = z.array(z.string().min(1));
+
 export function threatModelSchemas(
-  textList: z.ZodArray<z.ZodString>,
+  textList = legacyTextList,
   // Authored Markdown follows the scan manifest's \S rule, including for drafts.
   content = z.string().regex(/\S/u),
-  scopeTextList = z.array(z.string().min(1)),
+  scopeTextList = legacyTextList,
 ) {
   const scope = z
     .looseObject({

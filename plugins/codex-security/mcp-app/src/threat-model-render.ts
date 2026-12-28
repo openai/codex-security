@@ -1,7 +1,7 @@
+import * as z from "zod/v4";
 import { isRecord } from "./record.js";
 import { nonblank, pathText, text } from "./threat-model-format.js";
 import { threatModelSchemas } from "./threat-model-schema.js";
-import * as z from "zod/v4";
 
 export const sections = [
   ["Assets", "assets"],
@@ -12,7 +12,7 @@ export const sections = [
 ] as const;
 export const missingModelSummary =
   "No explicit canonical threat-model summary was recorded.";
-const shapes = threatModelSchemas(z.array(z.string().min(1)));
+const shapes = threatModelSchemas();
 
 const fields = [
   ["source", "Source"],
@@ -54,12 +54,12 @@ export function escapeMarker(value: string): string {
 
 function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
   const markdown = markdownContent(model);
-  const structured = shapes.structured.safeParse(model);
   if (markdown !== undefined) {
     // Structured models permit legacy metadata as extension fields.
-    if (!structured.success) validateMarkdownMetadata(model);
+    if (!shapes.structured.validate(model)) validateMarkdownMetadata(model);
     return markdown;
   }
+  const structured = shapes.structured.safeParse(model);
   if (!structured.success) {
     const [key, index] = structured.error.issues[0]!.path;
     if (key === "summary")
@@ -94,7 +94,7 @@ function body(model: Record<string, unknown>, legacyMarkers: boolean): string {
 function validateMarkdownMetadata(model: Record<string, unknown>): void {
   // Keep the retained renderer's field order and diagnostics while sharing the
   // authored-tool schema.
-  if (!shapes.markdown.shape.origin.safeParse(model.origin).success)
+  if (!shapes.markdown.shape.origin.validate(model.origin))
     throw new Error("threatModel.origin: unsupported value");
   if (!("scope" in model)) return;
   const scope = model.scope;
@@ -111,24 +111,20 @@ function validateMarkdownMetadata(model: Record<string, unknown>): void {
   }
 }
 
-function isPathList(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((path) => typeof path === "string")
-  );
-}
+const pathList = z.array(z.string());
 
 function scopeLines(
   scope: unknown,
   label: string,
   field: (value: unknown) => string,
 ): string[] {
-  if (!isRecord(scope) || !isPathList(scope.includePaths))
+  if (!isRecord(scope) || !pathList.validate(scope.includePaths))
     return [`- ${label}: not recorded`];
   const { includePaths, excludePaths } = scope;
   const paths = (items: string[]) =>
     items.map((value) => pathText(value)).join(", ") || "none";
   const lines = [`- ${label}: ${paths(includePaths)}`];
-  if (isPathList(excludePaths) && excludePaths.length)
+  if (pathList.validate(excludePaths) && excludePaths.length)
     lines.push(`- ${label} exclusions: ${paths(excludePaths)}`);
   if (typeof scope.summary === "string" && scope.summary)
     lines.push(`- ${label} description: ${field(scope.summary)}`);
