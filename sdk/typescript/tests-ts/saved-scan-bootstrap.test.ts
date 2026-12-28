@@ -1258,14 +1258,9 @@ test("latest keeps literal SCP paths separate from escaped SSH paths", async () 
   expect(await latest()).toBe(other!.scanId);
 });
 
-test.each([
-  { scanned: true, legacy: false },
-  { scanned: true, legacy: true },
-  { scanned: false, legacy: false },
-  { scanned: false, legacy: true },
-])(
-  "latest separates custom origins differing by .git: %j",
-  async ({ scanned, legacy }) => {
+test.each([true, false])(
+  "latest separates custom origins differing by .git (caller scanned: %s)",
+  async (scanned) => {
     const f = await workspace(true);
     const other = join(f.root, "other");
     await mkdir(other);
@@ -1276,14 +1271,12 @@ test.each([
     git(other, "remote", "add", "origin", remote + ".git");
     const scans = await f.complete(scanned ? [f.repository, other] : [other]);
     const state = join(f.root, "history-before-upgrade");
-    if (legacy) await createLegacyWorkbench(state, 87, f.databasePath);
-    const latest = f.select(
-      "latest",
-      f.repository,
-      legacy ? { CODEX_SECURITY_STATE_DIR: state } : {},
-    );
-    if (scanned) expect(await latest).toBe(scans[0]!.scanId);
-    else await expect(latest).rejects.toThrow("No completed saved scan");
+    await createLegacyWorkbench(state, 87, f.databasePath);
+    for (const env of [{}, { CODEX_SECURITY_STATE_DIR: state }]) {
+      const latest = f.select("latest", f.repository, env);
+      if (scanned) expect(await latest).toBe(scans[0]!.scanId);
+      else await expect(latest).rejects.toThrow("No completed saved scan");
+    }
   },
 );
 

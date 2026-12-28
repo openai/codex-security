@@ -34,15 +34,18 @@ export function gitPathToHttpPath(bytes: string): string {
     );
 }
 
-// Match the SDK's hostedRepositoryUrlKey policy. Custom Git servers can
-// serve different repositories at /repo and /repo.git.
-function hasGitSuffixAlias(host: string): boolean {
-  const service = host.replace(/\.$/u, "");
+export function isGitHubCloudHost(host: string): boolean {
+  return host === "github.com" || host.endsWith(".ghe.com");
+}
+
+/** Ignore the optional DNS root dot for provider classification only. */
+export function gitServiceHostname(hostname: string): string {
+  return hostname.replace(/\.$/u, "");
+}
+
+export function isPublicGitHost(host: string): boolean {
   return (
-    service === "github.com" ||
-    service.endsWith(".ghe.com") ||
-    service === "gitlab.com" ||
-    service === "bitbucket.org"
+    isGitHubCloudHost(host) || host === "gitlab.com" || host === "bitbucket.org"
   );
 }
 
@@ -88,9 +91,11 @@ export function repositoryOrigin(remote: string | null) {
   while (rawPath[start] === "/") start++;
   while (end > start && rawPath[end - 1] === "/") end--;
   const trimmed = rawPath.slice(start, end);
+  // Custom servers can distinguish /repo from /repo.git.
   // Removing a suffix must not turn a repository name into a dot segment.
   const path =
-    hasGitSuffixAlias(hostname) && !/(?:^|\/)\.{1,2}\.git$/u.test(trimmed)
+    isPublicGitHost(gitServiceHostname(hostname)) &&
+    !/(?:^|\/)\.{1,2}\.git$/u.test(trimmed)
       ? trimmed.replace(/\.git$/u, "")
       : trimmed;
   if (path) return JSON.stringify([host, path]);

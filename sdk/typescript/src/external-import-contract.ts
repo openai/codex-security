@@ -11,6 +11,7 @@ import type {
   FindingImportRequest,
 } from "./external-import-models.js";
 import { isRecord, wireJson } from "./record.js";
+import { isGitHubCloudHost } from "./repository-origin.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
@@ -76,10 +77,9 @@ export function repositoryUrlKey(value: string): string {
   if (!parts) return normalized;
   const authority = parts[2]!.toLowerCase();
   const hostname = authority.replace(/:\d+$/u, "");
-  const path =
-    hostname === "github.com" || hostname.endsWith(".ghe.com")
-      ? githubCaseKey(parts[3]!)
-      : parts[3]!;
+  const path = isGitHubCloudHost(hostname)
+    ? githubCaseKey(parts[3]!)
+    : parts[3]!;
   return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
 }
 
