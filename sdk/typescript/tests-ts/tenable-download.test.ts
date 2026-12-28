@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -283,7 +283,7 @@ for (const failure of [false, true]) {
         "../../../examples/tenable-one/selection.mts",
         import.meta.url,
       );
-      const result = spawnSync(
+      execFileSync(
         "node",
         [
           "--input-type=module",
@@ -308,15 +308,13 @@ for (const failure of [false, true]) {
             ...process.env,
             NODE_OPTIONS: "--import=" + pathToFileURL(preload).href,
           },
-          encoding: "utf8",
         },
       );
-      expect(readdirSync(outside), result.stderr).toEqual([]);
+      expect(readdirSync(outside)).toEqual([]);
       expect(
         readFileSync(join(dir, "calls"), "utf8").trim().split("\n"),
       ).toEqual(operations);
-      expect(readdirSync(reports), result.stderr).toEqual(["selection.json"]);
-      expect(result.status, result.stderr).toBe(0);
+      expect(readdirSync(reports)).toEqual(["selection.json"]);
       const contents = readFileSync(output, "utf8");
       if (failure) expect(contents).toBe("keep");
       else {

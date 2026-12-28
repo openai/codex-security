@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   type BigIntStats,
@@ -53,8 +53,8 @@ function checkParent(directory: string, root: string, info: BigIntStats) {
     !selected.isDirectory() ||
     selected.dev !== info.dev ||
     selected.ino !== info.ino ||
-    realpathSync.native(directory) !== resolve(directory) ||
-    (root !== directory && realpathSync.native(root) !== resolve(directory)) ||
+    realpathSync.native(directory) !== directory ||
+    (root !== directory && realpathSync.native(root) !== directory) ||
     (process.geteuid &&
       (selected.uid !== BigInt(process.geteuid()) ||
         (selected.mode & 0o022n) !== 0n))
@@ -71,6 +71,7 @@ function publish(
   name: string,
   bytes: string | Buffer,
 ) {
+  checkParent(directory, root, info);
   const staged = join(root, ".tenable-" + randomUUID());
   const fd = openSync(staged, "wx", 0o600);
   try {
@@ -94,16 +95,16 @@ export async function saveSelection(
   collect: () => Promise<Selection>,
 ) {
   validateRepository(url);
-  const directory = dirname(output),
-    name = basename(output);
+  const name = basename(output);
   if (
     !name ||
     name === "." ||
     name === ".." ||
-    directory.split(/[\\/]/u).includes("..") ||
+    dirname(output).split(/[\\/]/u).includes("..") ||
     (process.platform === "win32" && name.includes(":"))
   )
     throw new Error("Invalid output path");
+  const directory = resolve(dirname(output));
   const parent =
     process.platform !== "win32"
       ? openSync(directory, constants.O_DIRECTORY | constants.O_NOFOLLOW)
@@ -116,11 +117,9 @@ export async function saveSelection(
         ? lstatSync(directory, { bigint: true })
         : fstatSync(parent, { bigint: true });
     checkParent(directory, root, info);
-    const target = join(root, name);
-    if (lstatSync(target, { throwIfNoEntry: false }))
+    if (lstatSync(join(root, name), { throwIfNoEntry: false }))
       throw new Error("Selection file already exists: " + output);
     const { asset, findings } = await collect();
-    checkParent(directory, root, info);
     const selection = {
       format: "tenable-one-code-repository/v1",
       asset,
@@ -131,21 +130,11 @@ export async function saveSelection(
     if (parent !== undefined && process.platform !== "linux") {
       // Without /proc/self/fd, use a private working directory for relative
       // file operations. Pass the reviewed directory as fd 3 and JSON on stdin.
-      const result = spawnSync(
-        process.execPath,
-        [import.meta.filename, resolve(directory), name],
-        {
-          input: bytes,
-          stdio: ["pipe", "ignore", "pipe", parent],
-          encoding: "utf8",
-        },
-      );
-      if (result.error) throw result.error;
-      if (result.status !== 0)
-        throw new Error(
-          result.stderr.trimEnd() ||
-            `Selection writer exited with ${result.signal ?? result.status}`,
-        );
+      checkParent(directory, root, info);
+      execFileSync(process.execPath, [import.meta.filename, directory, name], {
+        input: bytes,
+        stdio: ["pipe", "ignore", "pipe", parent],
+      });
     } else {
       publish(directory, root, info, name, bytes);
     }
@@ -166,7 +155,6 @@ if (import.meta.main ?? import.meta.filename === process.argv[1]) {
     const current = lstatSync(".", { bigint: true });
     if (current.dev !== info.dev || current.ino !== info.ino)
       throw new Error("Output directory changed");
-    checkParent(directory, ".", info);
     publish(directory, ".", info, name, bytes);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
