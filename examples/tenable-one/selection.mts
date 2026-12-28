@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  type BigIntStats,
   closeSync,
   constants,
   fchmodSync,
@@ -47,43 +46,48 @@ export interface Selection {
   findings: Record<string, string | number>[];
 }
 
-function checkParent(directory: string, root: string, info: BigIntStats) {
-  const selected = lstatSync(directory, { bigint: true });
-  if (
-    !selected.isDirectory() ||
-    selected.dev !== info.dev ||
-    selected.ino !== info.ino ||
-    realpathSync.native(directory) !== directory ||
-    (root !== directory && realpathSync.native(root) !== directory) ||
-    (process.geteuid &&
-      (selected.uid !== BigInt(process.geteuid()) ||
-        (selected.mode & 0o022n) !== 0n))
-  )
-    throw new Error(
-      "Use a canonical output directory owned by you and writable only by you",
-    );
+function outputFiles(directory: string, root: string, parent?: number) {
+  const stat = (path: string) => lstatSync(path, { bigint: true });
+  const info =
+    parent === undefined
+      ? stat(directory)
+      : fstatSync(parent, { bigint: true });
+  function verify(path: string) {
+    const selected = stat(path);
+    if (
+      !selected.isDirectory() ||
+      selected.dev !== info.dev ||
+      selected.ino !== info.ino ||
+      realpathSync.native(path) !== directory ||
+      (process.geteuid &&
+        (selected.uid !== BigInt(process.geteuid()) ||
+          (selected.mode & 0o022n) !== 0n))
+    )
+      throw new Error(
+        "Use a canonical output directory owned by you and writable only by you",
+      );
+  }
+  return (name: string) => {
+    verify(directory);
+    if (root === ".") verify(root);
+    else if (root !== directory && realpathSync.native(root) !== directory)
+      throw new Error("Output directory changed");
+    return join(root, name);
+  };
 }
 
-function publish(
-  directory: string,
-  root: string,
-  info: BigIntStats,
-  name: string,
-  bytes: string | Buffer,
-) {
-  checkParent(directory, root, info);
-  const staged = join(root, ".tenable-" + randomUUID());
+function publish(file: (name: string) => string, name: string, bytes?: string) {
+  const staged = file(".tenable-" + randomUUID());
   const fd = openSync(staged, "wx", 0o600);
   try {
     try {
       if (process.platform !== "win32") fchmodSync(fd, 0o600);
-      writeFileSync(fd, bytes);
+      writeFileSync(fd, bytes ?? readFileSync(0));
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
-    checkParent(directory, root, info);
-    linkSync(staged, join(root, name));
+    linkSync(staged, file(name));
   } finally {
     unlinkSync(staged);
   }
@@ -112,12 +116,8 @@ export async function saveSelection(
   const root =
     process.platform === "linux" ? "/proc/self/fd/" + parent : directory;
   try {
-    const info =
-      parent === undefined
-        ? lstatSync(directory, { bigint: true })
-        : fstatSync(parent, { bigint: true });
-    checkParent(directory, root, info);
-    if (lstatSync(join(root, name), { throwIfNoEntry: false }))
+    const file = outputFiles(directory, root, parent);
+    if (lstatSync(file(name), { throwIfNoEntry: false }))
       throw new Error("Selection file already exists: " + output);
     const { asset, findings } = await collect();
     const selection = {
@@ -130,13 +130,12 @@ export async function saveSelection(
     if (parent !== undefined && process.platform !== "linux") {
       // Without /proc/self/fd, use a private working directory for relative
       // file operations. Pass the reviewed directory as fd 3 and JSON on stdin.
-      checkParent(directory, root, info);
-      execFileSync(process.execPath, [import.meta.filename, directory, name], {
+      execFileSync(process.execPath, [import.meta.filename, file(name)], {
         input: bytes,
         stdio: ["pipe", "ignore", "pipe", parent],
       });
     } else {
-      publish(directory, root, info, name, bytes);
+      publish(file, name, bytes);
     }
     return findings.length;
   } finally {
@@ -147,14 +146,10 @@ export async function saveSelection(
 // Enter the output directory only after the standalone writer has loaded.
 if (import.meta.main ?? import.meta.filename === process.argv[1]) {
   try {
-    const directory = process.argv[2]!;
-    const name = basename(process.argv[3]!);
-    const info = fstatSync(3, { bigint: true });
+    const output = process.argv[2]!;
+    const directory = dirname(output);
     process.chdir(directory);
-    const current = lstatSync(".", { bigint: true });
-    if (current.dev !== info.dev || current.ino !== info.ino)
-      throw new Error("Output directory changed");
-    publish(directory, ".", info, name, readFileSync(0));
+    publish(outputFiles(directory, ".", 3), basename(output));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
