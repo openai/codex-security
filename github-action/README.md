@@ -391,6 +391,10 @@ Keep unrelated credentials and deployment steps in separate jobs.
 - Set `paths` to newline-separated files or folders to scan part of a repository.
   Names such as `src/[slug]/page.tsx` are literal paths; glob characters are not expanded.
   This requires repository scope.
+- PR diff scans use the unique merge base by default. If Git finds multiple
+  merge bases, the Action fails before scanning. Update the PR branch from
+  its target branch or set `diff-base` to the commit you want to compare
+  with the PR head.
 - For diff scans outside PR events, set `diff-base`. Use a full ref such as
   `refs/heads/release` or a commit ID if a branch and tag share a name.
   The Action checks that the scan identifies the requested base and head.
@@ -680,7 +684,7 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | `repository` | `${{ github.workspace }}` | Checkout root. Use paths to select folders within the checkout. |
 | `scope` | `repository` | repository scans the checkout or selected paths; diff scans changes from a base revision. |
 | `paths` | Unset | Files or folders relative to the checkout, one literal path per line. Requires scope: repository; glob patterns are not expanded. |
-| `diff-base` | Unset | Diff base revision. Defaults to the PR merge base; required outside PRs when scope is diff. |
+| `diff-base` | Unset | Comparison revision for diff scans. Defaults to the PR's unique merge base. Required when there is no PR or no unique merge base. |
 | `mode` | `standard` | standard or deep. Deep supports repository scans, including selected paths; not diff scans. |
 | `provider` | `openai` | Inference provider: openai, openrouter, fireworks, or amazon-bedrock. Pass its credentials to the scan step. |
 | `model` | Unset | Model used for the scan. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model. |

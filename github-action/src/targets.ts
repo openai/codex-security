@@ -150,8 +150,11 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
   let emptyDiff = false;
   if (inputs.scope === 'diff') {
     if (inputs.diffBase) diffBase = await commit(repository, inputs.diffBase);
-    else if (pr) diffBase = (await git(repository, ['merge-base', pr.base, scannedSha])).trim();
-    else throw new Error('diff-base is required for diff scans outside pull_request events.');
+    else if (pr) {
+      diffBase = (await git(repository, ['merge-base', '--all', pr.base, scannedSha])).trim();
+      if (diffBase.includes('\n'))
+        throw new Error('The pull request has multiple merge bases. Update the PR branch from its target branch or set diff-base to the intended comparison commit.');
+    } else throw new Error('diff-base is required for diff scans outside pull_request events.');
     if (!SHA.test(diffBase)) throw new Error('Could not resolve the diff base. Fetch full history.');
     emptyDiff = (await gitResult(repository, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--quiet', diffBase, scannedSha, '--'], [0, 1])).exitCode === 0;
   }
