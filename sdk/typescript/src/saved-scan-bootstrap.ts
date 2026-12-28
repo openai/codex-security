@@ -399,11 +399,11 @@ function exactTargets(
   database: SnapshotDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
-  function select(where: string, ...parameters: (string | number)[]) {
+  function select(where: string, parameter: string) {
     return readRows<{ target: string }>(
       database,
       `SELECT json_object(${scanIdentity}) AS target FROM scans ${where}`,
-      ...parameters,
+      parameter,
     ).map(({ target }) => JSON.parse(target) as ScanTarget);
   }
   if (typeof requestedId !== "string") {
@@ -419,11 +419,7 @@ function exactTargets(
   if (!lookup) throw new CodexSecurityError(shortScanPrefixMessage);
   if (lookup.uuid !== undefined)
     return select("WHERE scans.id = ?", lookup.uuid);
-  return select(
-    "WHERE substr(scans.id, 1, ?) = ? LIMIT 2",
-    lookup.length,
-    lookup.prefix,
-  );
+  return select("WHERE instr(scans.id, ?) = 1 LIMIT 2", lookup.prefix);
 }
 
 function tableColumns(database: SnapshotDatabase, table: string): Set<string> {

@@ -28,9 +28,9 @@ export function resolveScanId(database: DatabaseSync, requested: string) {
   if (lookup.uuid !== undefined) return lookup.uuid;
   const matches = database
     .prepare(
-      "SELECT json_quote(id) AS id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",
+      "SELECT json_quote(id) AS id FROM scans WHERE instr(id, ?) = 1 LIMIT 2",
     )
-    .all(lookup.length, lookup.prefix);
+    .all(lookup.prefix);
   if (!matches.length) throw new Error("Codex Security scan not found.");
   if (matches.length > 1)
     throw new Error(

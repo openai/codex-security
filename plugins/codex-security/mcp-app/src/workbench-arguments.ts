@@ -60,6 +60,6 @@ export const shortScanPrefixMessage =
 export function scanLookup(requested: string) {
   const uuid = scanUuid(requested, "lookup");
   if (uuid) return { uuid };
-  const length = Array.from(requested).length;
-  if (length >= 8) return { prefix: requested.toLowerCase(), length };
+  if (Array.from(requested).length >= 8)
+    return { prefix: requested.toLowerCase() };
 }
