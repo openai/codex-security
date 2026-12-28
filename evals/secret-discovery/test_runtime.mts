@@ -1,9 +1,11 @@
 import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import { readJson } from "../../plugins/codex-security/mcp-app/tests/support/json.ts";
+import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
+import { chatGptTokens } from "../../sdk/typescript/tests-ts/support/chatgpt-credentials.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import childProcess, { spawn } from "node:child_process";
-import {
+import fs, {
   access,
   chmod,
   copyFile,
@@ -16,8 +18,12 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
+import type { AddressInfo } from "node:net";
 import { delimiter, dirname, join, win32 } from "node:path";
+import { createInterface } from "node:readline";
+import { json } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { Codex } from "../../sdk/typescript/scripts/eval-sdk.mjs";
@@ -86,17 +92,138 @@ test(
   },
 );
 
-test("a concurrent replacement login survives a refresh of the old file", async (t) => {
+test("a copy replaces the link where symbolic links are not allowed", async (t) => {
   const ambient = await temp(t);
   const auth = join(ambient, "auth.json");
-  await writeFile(auth, "original");
-  await withEvalState(ambient, async ({ home }) => {
-    await rename(auth, join(ambient, "old-auth.json"));
-    await writeFile(auth, "replacement");
-    await writeFile(join(home, "auth.json"), "refresh");
+  await writeFile(auth, "saved");
+  const refused = t.mock.method(fs, "symlink", async () => {
+    throw Object.assign(new Error("Synthetic refusal"), { code: "EPERM" });
   });
-  assert.equal(await readFile(auth, "utf8"), "replacement");
+  syncBuiltinESMExports();
+  try {
+    await withEvalState(ambient, async ({ home }) => {
+      assert.equal(await readFile(join(home, "auth.json"), "utf8"), "saved");
+      // Codex does not save over a login that has hard links.
+      assert.equal((await stat(auth)).nlink, 1);
+    });
+  } finally {
+    refused.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
+
+async function signIn(auth: string, account: string, refreshToken: string) {
+  await writeFile(
+    auth,
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: {
+        ...chatGptTokens,
+        refresh_token: refreshToken,
+        account_id: account,
+      },
+      last_refresh: new Date().toISOString(),
+    }),
+    { mode: 0o600 },
+  );
+}
+
+/** Renew logins with native Codex and a local service that accepts each token once. */
+async function nativeCodex(t: TestContext) {
+  let current = 1;
+  const accepted: boolean[] = [];
+  const service = createServer(async (request, response) => {
+    if (request.url !== "/token") return response.writeHead(404).end();
+    const { refresh_token } = (await json(request)) as typeof chatGptTokens;
+    accepted.push(refresh_token === `token-${current}`);
+    if (!accepted.at(-1))
+      return response
+        .writeHead(401)
+        .end('{"error":{"code":"refresh_token_reused"}}');
+    current += 1;
+    response.end(
+      JSON.stringify({ ...chatGptTokens, refresh_token: `token-${current}` }),
+    );
+  }).listen(0, "127.0.0.1");
+  t.after(() => service.close());
+  await once(service, "listening");
+  const url = `http://127.0.0.1:${(service.address() as AddressInfo).port}`;
+
+  async function renew(home: string, afterLoading?: () => Promise<void>) {
+    const codex = spawn(
+      resolveCodexCommand({}).command,
+      [
+        "app-server",
+        "--config",
+        `chatgpt_base_url="${url}"`,
+        "--config",
+        `openai_base_url="${url}"`,
+      ],
+      {
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          CODEX_HOME: home,
+          CODEX_REFRESH_TOKEN_URL_OVERRIDE: `${url}/token`,
+        },
+        stdio: ["pipe", "pipe", "ignore"],
+      },
+    );
+    const exited = once(codex, "exit");
+    const send = (message: object) =>
+      codex.stdin.write(JSON.stringify(message) + "\n");
+    const clientInfo = { name: "eval-test", version: "0" };
+    send({ id: 1, method: "initialize", params: { clientInfo } });
+    for await (const line of createInterface({ input: codex.stdout })) {
+      const { id } = JSON.parse(line);
+      if (id === 1) {
+        await afterLoading?.();
+        send({ method: "initialized" });
+        send({ id: 2, method: "account/read", params: { refreshToken: true } });
+      } else if (id === 2) break;
+    }
+    codex.kill();
+    await exited;
+  }
+  return { accepted, renew };
+}
+
+test(
+  "native Codex saves a login it renews during an eval",
+  unixOnly,
+  async (t) => {
+    const ambient = await temp(t);
+    const auth = join(ambient, "auth.json");
+    await signIn(auth, "account", "token-1");
+    const { accepted, renew } = await nativeCodex(t);
+    await withEvalState(ambient, async ({ home }) => {
+      await renew(home);
+      await renew(ambient);
+      await renew(home);
+    });
+    await renew(ambient);
+    assert.deepEqual(accepted, [true, true, true, true]);
+    assert.equal((await readJson(auth)).tokens.refresh_token, "token-5");
+  },
+);
+
+test(
+  "native Codex keeps a login that replaces the saved one during an eval",
+  unixOnly,
+  async (t) => {
+    const ambient = await temp(t);
+    const auth = join(ambient, "auth.json");
+    await signIn(auth, "account", "token-1");
+    const { renew } = await nativeCodex(t);
+    await withEvalState(ambient, ({ home }) =>
+      renew(home, async () => {
+        await rename(auth, join(ambient, "old-auth.json"));
+        await signIn(auth, "other-account", "replacement");
+      }),
+    );
+    assert.equal((await readJson(auth)).tokens.refresh_token, "replacement");
+  },
+);
 
 async function asWindows<T>(action: () => T) {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;

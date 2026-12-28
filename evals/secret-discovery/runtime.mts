@@ -1,4 +1,11 @@
-import { link, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import {
+  copyFile,
+  mkdtemp,
+  realpath,
+  rm,
+  stat,
+  symlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { importModule } from "../../plugins/codex-security/mcp-app/tests/import-module.ts";
@@ -21,6 +28,17 @@ export const {
 }: RuntimeHelpers = await importModule({
   entryPoints: [join(import.meta.dirname, "runtime-helpers.mts")],
 });
+
+/** Codex saves a renewed login behind a symbolic link, but rejects a hard link. */
+async function linkLogin(auth: string, path: string) {
+  try {
+    await symlink(auth, path);
+  } catch (error) {
+    // Windows allows symbolic links only for administrators or in Developer Mode.
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    await copyFile(auth, path);
+  }
+}
 
 /** Keep temporary source and the login link alive until cancelled work stops. */
 export async function withEvalState(
@@ -55,12 +73,12 @@ export async function withEvalState(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
-    // A hard link must stay on the saved login's filesystem, including symlinks.
+    // Codex cannot create its helper binaries under the system temporary directory.
     const allocatedHome = await createIsolatedHome(
       auth ? dirname(auth) : undefined,
     );
     try {
-      if (auth) await link(auth, join(allocatedHome, "auth.json"));
+      if (auth) await linkLogin(auth, join(allocatedHome, "auth.json"));
     } catch (error) {
       await rm(allocatedHome, { recursive: true, force: true });
       throw error;
