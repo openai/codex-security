@@ -1955,6 +1955,80 @@ test.each(["Git", "plain directory"])(
   },
 );
 
+test("leaves configured exclusions out of automatic components", async () => {
+  const paths = await fixture();
+  git(paths.repository, "init", "-q");
+  await runComponentScans({
+    repository: paths.repository,
+    outputDir: paths.outputDir,
+    auto: true,
+    planOnly: true,
+    scanOptions: { excludePaths: ["apps/web/", "shared"] },
+    planComponents: (repository, options) =>
+      planComponents(repository, {
+        ...options,
+        codex: codexWithRun(async (prompt) => {
+          expect(prompt).toContain("apps/api");
+          expect(prompt).not.toContain("apps/web");
+          return {
+            finalResponse: JSON.stringify({ components: [components[0]] }),
+          };
+        }),
+      }),
+  });
+  const plan = JSON.parse(
+    await readFile(join(paths.outputDir, "components.json"), "utf8"),
+  );
+  expect(plan.components).toEqual([
+    components[0]!,
+    { name: "Other files", paths: ["package.json"] },
+  ]);
+});
+
+test.each(["Git", "plain directory"])(
+  "prunes excluded trees before inspecting descendants in a %s inventory",
+  async (kind) => {
+    const repository = await temporaryDirectory();
+    if (kind === "Git") git(repository, "init", "-q");
+    const skip = "来源-src";
+    const keep = skip + "-public";
+    for (const path of [skip, keep]) {
+      await mkdir(join(repository, path));
+      await writeFile(join(repository, path, "package.json"), "{}");
+    }
+    // A valid excluded ancestor may contain names that cannot be decoded.
+    if (!["darwin", "win32"].includes(process.platform))
+      await writeFile(
+        Buffer.concat([
+          Buffer.from(join(repository, skip, "bad-")),
+          Buffer.from([0xff]),
+        ]),
+        "",
+      );
+
+    // On case-insensitive volumes the configured spelling may differ.
+    const upper = skip.toUpperCase();
+    const alias = await stat(join(repository, upper)).catch(nullIfMissingFile);
+    const proposed = { components: [{ name: "Public", paths: [keep] }] };
+    const options = {
+      codex: codexWithRun(async (prompt: string) => {
+        const { manifests } = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(manifests).toEqual([keep + "/package.json"]);
+        return { finalResponse: JSON.stringify(proposed) };
+      }),
+    };
+    expect(
+      await planComponents(repository, {
+        ...options,
+        excludePaths: [`./${alias ? upper : skip}/`],
+      }),
+    ).toEqual(proposed);
+    await expect(
+      planComponents(repository, { ...options, excludePaths: ["."] }),
+    ).rejects.toThrow("No files found");
+  },
+);
+
 test("plans Unicode files when directory entry types are unknown", async () => {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
