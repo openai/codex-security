@@ -21,7 +21,7 @@ test("scan and finding lookups leave empty history uninitialized", async (t) => 
   assert.equal(existsSync(state), false);
 });
 
-test("comparisons and imported findings leave empty history uninitialized", async (t) => {
+test("recipe, resume, comparison and import lookups leave empty history uninitialized", async (t) => {
   const { dispatchWorkbench } = await importPluginSource(
     "src/workbench/commands.ts",
   );
@@ -34,6 +34,11 @@ test("comparisons and imported findings leave empty history uninitialized", asyn
   const compare = (beforeScanId: string) =>
     read("compare-scans", { beforeScanId, afterScanId: "feedbeef" });
   const empty = async () => {
+    for (const name of ["get-scan-recipe", "get-cli-scan-resume"]) {
+      const lookup = (scanId: string) => read(name, { scanId });
+      await assert.rejects(lookup("deadbeef"), /scan not found/);
+      await assert.rejects(lookup("short"), /at least eight characters/);
+    }
     assert.deepEqual(await read("read-external-findings"), { findings: [] });
     assert.deepEqual(await read("list-external-imports"), { imports: [] });
     assert.deepEqual(await read("list-external-finding-publications"), {
