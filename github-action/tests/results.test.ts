@@ -367,14 +367,15 @@ test('read-only fallback accepts only write permission errors and cannot migrate
   const deny = (error: unknown) => mock.mockImplementationOnce(async () => { throw error; });
 
   const errno = (code: string) => Object.assign(new Error(), {code});
-  deny(errno('EACCES'));
-  await assert.rejects(readReportFile(root, 'exports/results.sarif'), {code: 'EACCES'});
   for (const error of [null, {code: 'EACCES'}, errno('EIO')]) {
     deny(error);
     assert.equal((await analyze()).sarifUploadReady, false);
   }
   for (const code of ['EACCES', 'EPERM', 'EROFS']) {
-    deny(errno(code));
+    const error = errno(code);
+    deny(error);
+    await assert.rejects(readReportFile(root, 'exports/results.sarif'), reason => reason === error);
+    deny(error);
     assert.deepEqual((await analyze()).sarifBytes, sarifBytes);
     assert.equal(mock.calls.at(-1)?.arguments[1], fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK | fs.constants.O_RDONLY);
   }
