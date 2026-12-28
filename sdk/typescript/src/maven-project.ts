@@ -19,6 +19,7 @@ interface Project {
   modules: string[];
   parent: Element | undefined;
   properties: Map<string, string>;
+  profileProperties: Set<string>;
   managed: Element[];
   dependencies: Element[];
 }
@@ -64,6 +65,12 @@ export function parseProject(path: string, text: string): Project {
         name,
         text.trim(),
       ]),
+    ),
+    profileProperties: new Set(
+      child(project, "profiles")?.children.flatMap(
+        (profile) =>
+          child(profile, "properties")?.children.map(({ name }) => name) ?? [],
+      ),
     ),
     managed:
       child(child(project, "dependencyManagement"), "dependencies")?.children ??
@@ -145,12 +152,25 @@ function interpolator(chain: readonly Project[]) {
     for (const [name, value] of properties)
       if (!values.has(name)) values.set(name, value);
   const { group, artifact, version, parent } = project!;
-  for (const prefix of ["project.", "pom."]) {
-    values.set(prefix + "groupId", group);
-    values.set(prefix + "artifactId", artifact);
-    values.set(prefix + "version", version);
-    values.set(prefix + "parent.groupId", field(parent, "groupId"));
-    values.set(prefix + "parent.version", field(parent, "version"));
+  const completeLineage = !chain.at(-1)!.parent;
+  for (const [name, value] of [
+    ["groupId", group],
+    ["artifactId", artifact],
+    ["version", version],
+    ["parent.groupId", field(parent, "groupId")],
+    ["parent.artifactId", field(parent, "artifactId")],
+    ["parent.version", field(parent, "version")],
+  ] as const) {
+    values.set("project." + name, value);
+    values.set("pom." + name, value);
+    // A property from an unread parent or an active profile could override
+    // a bare coordinate. Only fall back when the checkout rules that out.
+    if (
+      completeLineage &&
+      !values.has(name) &&
+      !chain.some((pom) => pom.profileProperties.has(name))
+    )
+      values.set(name, value);
   }
 
   const expanded = new Map<string, string | undefined>();
