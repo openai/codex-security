@@ -8,10 +8,7 @@ import {
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
-import {
-  normalizedScanRelativePath,
-  scanPathParts,
-} from "./contract-values.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
@@ -190,13 +187,13 @@ export function normalizeExcludedPaths(
       );
     const path =
       process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-    const parts = scanPathParts(path, true);
+    const normalized = normalizedScanRelativePath(path, true);
     // Exclusions also reject Unicode case variants of drive letters.
-    if (!parts || /^[a-z]:/iu.test(path))
+    if (!normalized || /^[a-z]:/iu.test(normalized))
       throw new InvalidTargetError(
         `Excluded path must be relative to the repository: ${value}`,
       );
-    paths.add(parts.join("/") || ".");
+    paths.add(normalized);
   }
   return [...paths];
 }

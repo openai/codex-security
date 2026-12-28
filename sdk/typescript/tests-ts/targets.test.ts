@@ -64,7 +64,7 @@ test("excluded paths normalize literal directories without requiring them to exi
       "missing",
     ]),
   ).toEqual(["examples", "src/demo app", "missing"]);
-  for (const path of ["../elsewhere", "/elsewhere", "K:relative", "a/../b"])
+  for (const path of ["../x", "/x", "K:x", "./C:/x", "a/../b"])
     expect(() => normalizeExcludedPaths([path])).toThrow(InvalidTargetError);
 });
 
