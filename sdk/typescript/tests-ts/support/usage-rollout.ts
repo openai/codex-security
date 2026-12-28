@@ -172,33 +172,29 @@ function uuid7TaskStarted(turnId: string): Record<string, unknown> {
   };
 }
 
-function uuid7TokenSnapshot(
-  inputTokens: number,
-  outputTokens: number,
-): Record<string, unknown> {
+function uuid7TokenSnapshot(input: number, output: number) {
   return {
-    type: "event_msg",
     timestamp: uuid7EventTimestamp,
-    payload: {
-      type: "token_count",
-      info: {
-        total_token_usage: {
-          ...ownedSdkUsage,
-          input_tokens: inputTokens,
-          output_tokens: outputTokens,
-          total_tokens: inputTokens + outputTokens,
-        },
-      },
-    },
+    ...legacyUsageRecord({
+      ...ownedSdkUsage,
+      input_tokens: input,
+      output_tokens: output,
+      total_tokens: input + output,
+    }),
   };
 }
 
 export function ownershipRollout(
   replayedTurnIds: readonly string[],
-  snapshots?: {
-    inherited: readonly Record<string, unknown>[];
-    owned: Record<string, unknown>;
-  },
+  {
+    replay = [],
+    inherited = uuid7TokenSnapshot(1_000, 100),
+    owned = uuid7TokenSnapshot(1_100, 110),
+  }: {
+    replay?: readonly Record<string, unknown>[];
+    inherited?: ReturnType<typeof legacyUsageRecord>;
+    owned?: ReturnType<typeof legacyUsageRecord>;
+  } = {},
 ): Record<string, unknown>[] {
   return [
     {
@@ -220,9 +216,10 @@ export function ownershipRollout(
       },
     },
     ...replayedTurnIds.map(uuid7TaskStarted),
-    ...(snapshots?.inherited ?? [uuid7TokenSnapshot(1_000, 100)]),
+    ...replay,
+    inherited,
     uuid7TaskStarted(higherUuid7Turn),
-    snapshots?.owned ?? uuid7TokenSnapshot(1_100, 110),
+    owned,
     {
       type: "event_msg",
       timestamp: uuid7EventTimestamp,
