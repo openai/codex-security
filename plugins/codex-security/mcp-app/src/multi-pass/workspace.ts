@@ -127,9 +127,9 @@ async function readShallowFile(path: string) {
   const entry = await lookup().catch(nullIfMissingFile);
   if (!entry) return null;
   const regular = (s: BigIntStats) => s.isFile() && s.nlink === 1n;
-  if (!regular(entry))
+  if (!regular(entry) || entry.ino === 0n)
     throw new CodexSecurityError(
-      "Expected a regular, unlinked Git shallow file.",
+      "Expected a regular, single-link Git shallow file with a known identity.",
     );
 
   const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = constants;
@@ -140,16 +140,13 @@ async function readShallowFile(path: string) {
     if (
       !regular(opened) ||
       !regular(named) ||
-      entry.ino === 0n ||
       opened.ino !== entry.ino ||
       named.ino !== entry.ino ||
       named.dev !== entry.dev ||
       // Windows can report different device IDs for paths and handles.
       (process.platform !== "win32" && opened.dev !== entry.dev)
     )
-      throw new CodexSecurityError(
-        "Git shallow file changed while opening it.",
-      );
+      throw new CodexSecurityError("Git shallow file changed while opening.");
     return await file.readFile();
   } finally {
     await file.close();

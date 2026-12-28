@@ -125,21 +125,22 @@ test("solvers and judges can read the history of a shallow clone", async () => {
   });
 });
 
-test.each(["symbolic", "dangling", "hard"])(
-  "rejects a %s link as the shallow file before running a worker",
+test.each(["symlink", "dangling symlink", "hard link", "directory"])(
+  "rejects a %s as the shallow file before running a worker",
   async (kind) => {
     const source = await fixture();
-    const outside = join(await temporaryDirectory(), "outside");
     const shallow = join(source.repository, ".git", "shallow");
-    if (kind !== "dangling") await writeFile(outside, "a".repeat(40) + "\n");
-    if (kind === "hard") await filesystem.link(outside, shallow);
-    else await symlink(outside, shallow, "file");
+    const target = join(source.repository, "target.txt");
+    if (kind === "directory") await mkdir(shallow);
+    else if (kind === "hard link") await filesystem.link(target, shallow);
+    else
+      await symlink(kind === "symlink" ? target : "missing", shallow, "file");
 
     await expect(
       withCheckout(source, undefined, async () => {
         throw new Error("Worker unexpectedly started");
       }),
-    ).rejects.toThrow(/regular, unlinked Git shallow file/);
+    ).rejects.toThrow(/regular, single-link Git shallow file/);
   },
 );
 
