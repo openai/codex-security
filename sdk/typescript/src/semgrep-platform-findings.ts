@@ -604,13 +604,15 @@ function selectedRows(
   );
   requireSemgrepFullRef(scope.ref);
   const repository = repositoryFor(scope);
-  const wanted = new Set(
-    options.findingIds.map((id) =>
-      semgrepPlatformId(requiredText(id, "Selected Semgrep finding ID")),
-    ),
-  );
-  if (!wanted.size) throw new Error("Select at least one Semgrep finding ID.");
-  const selected = new Map<string, PlatformRow>();
+  const selected = new Map<string, PlatformRow | undefined>();
+  for (const id of options.findingIds) {
+    const key = semgrepPlatformId(
+      requiredText(id, "Selected Semgrep finding ID"),
+    );
+    selected.set(key, undefined);
+  }
+  if (!selected.size)
+    throw new Error("Select at least one Semgrep finding ID.");
   const pages =
     typeof options.findingsResponses === "string"
       ? [options.findingsResponses]
@@ -620,12 +622,12 @@ function selectedRows(
       parseSemgrepResponse(page)["findings"],
       "Semgrep findings",
     );
-    const previousCount = selected.size;
+    let matched = false;
     for (const finding of findings) {
       if (!isRecord(finding)) continue;
       const id = semgrepPlatformIdOrUndefined(finding["id"]);
-      if (!id || !wanted.has(id)) continue;
-      if (selected.has(id))
+      if (!id || !selected.has(id)) continue;
+      if (selected.get(id))
         throw new Error(`Duplicate selected Semgrep finding ${id}.`);
       const row = checkSemgrepPlatformRow(
         finding,
@@ -637,16 +639,13 @@ function selectedRows(
         true,
       );
       selected.set(id, row);
+      matched = true;
     }
     // The v1 findings endpoint returns a single product per response page.
-    if (
-      selected.size !== previousCount &&
-      findings.some(identifiesNonSastProduct)
-    )
+    if (matched && findings.some(identifiesNonSastProduct))
       throw new Error("Select Semgrep Code (SAST) findings.");
   }
-  const rows = Array.from(wanted, (id) => {
-    const value = selected.get(id);
+  const rows = Array.from(selected, ([id, value]) => {
     if (!value)
       throw new Error(
         `Selected Semgrep finding ${id} is missing from the supplied pages.`,
