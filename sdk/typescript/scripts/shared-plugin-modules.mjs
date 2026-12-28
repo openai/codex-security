@@ -1,4 +1,4 @@
-export const pluginModules = [
+export const pluginFiles = [
   "checkmarx-encoding",
   "executable-path",
   "finding-csv-rows",
@@ -31,4 +31,4 @@ export const pluginModules = [
   "workbench/comparison-schema",
   "workbench/completion-time",
   "workbench/progress-phases",
-];
+].map((name) => `src/${name}.ts`);

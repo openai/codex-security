@@ -1,4 +1,4 @@
-import { pluginModules } from "./sdk/typescript/scripts/shared-plugin-modules.mjs";
+import { pluginFiles } from "./sdk/typescript/scripts/shared-plugin-modules.mjs";
 import type { KnipConfig } from "knip";
 
 const sdk = "sdk/typescript";
@@ -20,7 +20,7 @@ export default {
     `${plugin}/src/{helpers/checkmarx/collect,session-decompression,deep-scan/permission-profile-preflight}.ts`,
     `${plugin}/src/{standalone-validation,standalone-dependencies}.ts`,
     // The SDK imports staged copies, so count their plugin originals too.
-    ...pluginModules.map((name) => `${plugin}/src/${name}.ts`),
+    ...pluginFiles.map((file) => `${plugin}/${file}`),
     `${sdk}/src/multi-pass/host.ts`,
     // Schema generators load built JS or bundle these sources in memory.
     `${sdk}/src/validation/analyzers/stacks/packet.ts`,
