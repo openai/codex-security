@@ -1586,8 +1586,12 @@ Dependencies declared in profiles, dependencies of plugins and transitive
 dependencies are not read.
 
 A lockfile can include versions for other platforms or development tools.
-A Go build can select a higher version than a `go.mod` requirement. The
-reviewer checks how the application uses the affected code before reporting a finding.
+A Go build can select a higher version than a `go.mod` requirement. Codex
+does not read `go.work`. If the first part of a module path has no dot and
+`go.mod` supplies no replacement, Codex warns and checks the remaining
+requirements by default. With `--on-lead-resolution-failure=fail`, the scan
+stops because `go.work` could replace that requirement with a published module.
+The reviewer checks how the application uses the affected code before reporting a finding.
 
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
 and matches versions locally. It sends no package names or versions to OSV
