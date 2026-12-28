@@ -8,7 +8,6 @@ import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import {
   draftFixture,
-  recordCodexSecurityScanDraft,
   saveThreatModelDocument,
   scanId,
 } from "./scan-draft-recovery-fixture.ts";
@@ -38,12 +37,10 @@ test("terminal Deep drafts inherit an omitted model and honor an explicit replac
   const root = await testDirectories(t, false).create(
     "threatmodel-deep-final-",
   );
-  const { context, draft } = draftFixture(root, "deep");
+  const { context, draft, write, checkpoints } = draftFixture(root, "deep");
   context.pluginRoot = pluginRoot;
   const target = context.targetContract!.target as Record<string, unknown>;
-  target.requiredSnapshotDigest =
-    "codex-security-snapshot/v1:sha256:" + "a".repeat(64);
-  await recordCodexSecurityScanDraft(context, {
+  await write({
     ...draft({ deferred: [{ reason: "Earlier unfinished review." }] }),
     threatModel,
   });
@@ -64,17 +61,16 @@ test("terminal Deep drafts inherit an omitted model and honor an explicit replac
     if (model === undefined) delete terminal.complete;
     if (model !== undefined) terminal.threatModel = model;
     const expectedModel = model ?? threatModel;
-    const before = new Set(await readdir(join(root, "checkpoints")));
-    await recordCodexSecurityScanDraft(context, terminal);
+    const before = new Set(await readdir(checkpoints));
+    await write(terminal);
     const manifest = await readJson(root, "scan-manifest.json");
     assert.deepEqual(manifest.scan.threatModel, expectedModel);
-    const checkpoints = await Promise.all(
-      (await readdir(join(root, "checkpoints")))
-        .filter((name) => !before.has(name))
-        .map(async (name) => await readJson(root, "checkpoints", name)),
+    const added = (await readdir(checkpoints)).filter(
+      (name) => !before.has(name),
     );
-    assert.ok(checkpoints.length > 0);
-    for (const checkpoint of checkpoints) {
+    assert.ok(added.length > 0);
+    for (const name of added) {
+      const checkpoint = await readJson(checkpoints, name);
       assert.notEqual(checkpoint.complete, false);
       assert.deepEqual(checkpoint.threatModel, expectedModel);
       assert.deepEqual(checkpoint.reviewState.deferred, []);
@@ -94,7 +90,7 @@ test("terminal Deep drafts inherit an omitted model and honor an explicit replac
 for (const kind of ["working_tree", "commit"]) {
   test(`diff threat model includes its saved ${kind} snapshot`, async (t) => {
     const root = await testDirectories(t, false).create("threatmodel-diff-");
-    const { context, draft } = draftFixture(root, "diff");
+    const { context, draft, write } = draftFixture(root, "diff");
     context.pluginRoot = pluginRoot;
     const target = context.targetContract!.target as Record<string, unknown>;
     const diffTarget = context.targetContract!.diffTarget as Record<
@@ -106,7 +102,7 @@ for (const kind of ["working_tree", "commit"]) {
     if (kind === "working_tree")
       diffTarget.contentDigest =
         "codex-security-snapshot/v1:sha256:" + "c".repeat(64);
-    await recordCodexSecurityScanDraft(context, { ...draft(), threatModel });
+    await write({ ...draft(), threatModel });
     const manifest = await readJson(root, "scan-manifest.json");
     const digest = manifest.scan.target.snapshotDigest;
     assert.match(digest, /^codex-security-snapshot\/v1:sha256:[a-f0-9]{64}$/u);
@@ -119,9 +115,9 @@ test("terminal Deep model inheritance retries a changed canonical draft", async 
   const root = await testDirectories(t, false).create(
     "threatmodel-deep-retry-",
   );
-  const { context, draft } = draftFixture(root, "deep");
+  const { context, draft, write } = draftFixture(root, "deep");
   context.pluginRoot = pluginRoot;
-  await recordCodexSecurityScanDraft(context, { ...draft(), threatModel });
+  await write({ ...draft(), threatModel });
   const replacement = { format: "markdown", content: "# Concurrent model\n" };
   const digests: (string | undefined)[] = [];
   await recordCodexSecurityScanDraftViaWorkbench(
