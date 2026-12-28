@@ -99,9 +99,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node --experimental-strip-types sdk/typescript/scripts/check-devcontainer-cooldown.mts
       - name: Test CI, release tooling and npm archive inspection
-        run: >-
-          node --experimental-strip-types --test .github/scripts/test-*.mjs
-          .github/scripts/test_release_progress.mjs .github/scripts/test_compare_npm_capabilities.mts
+        run: node --run test:workflows
       - name: Typecheck
         run: pnpm --dir sdk/typescript run types
       - name: Check formatting

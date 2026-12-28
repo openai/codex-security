@@ -68,11 +68,7 @@ job named in the gate output.
 
 ## Diagnostics and local checks
 
-Static checks run the workflow, release and npm archive tests without extra dependencies.
-
-```bash
-node --experimental-strip-types --test .github/scripts/test-*.mjs .github/scripts/test_release_progress.mjs .github/scripts/test_compare_npm_capabilities.mts
-```
+Run `node --run test:workflows` at the repository root to test workflow selection, releases and npm archive inspection without installing dependencies.
 
 The [SDK testing guide](../sdk/typescript/TESTING.md) describes local behavioral
 tests. For CI edits, also run actionlint and the repository's configured zizmor
