@@ -556,6 +556,7 @@ test("HTTPS origin matching keeps escaped dot segments distinct", () => {
   }
   assert.notEqual(origin("team/%2e/repo"), origin("team/./repo"));
   assert.notEqual(origin("team/%2e/repo"), origin("team/repo"));
+  assert.ok(origin(".git"));
   assert.notEqual(origin("team/%2e.git"), origin("team/."));
   assert.notEqual(origin("team/%2e%2E.git"), origin("team/.."));
   assert.equal(origin("team/repo%2Ename"), origin("team/repo.name"));

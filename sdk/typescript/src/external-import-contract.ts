@@ -11,6 +11,7 @@ import type {
   FindingImportRequest,
 } from "./external-import-models.js";
 import { isGitHubCloudHost } from "./git-remote.js";
+import { stripGitSuffix } from "./repository-origin.js";
 import { isRecord, wireJson } from "./record.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
@@ -73,22 +74,14 @@ export function repositoryUrlKey(value: string): string {
   return repositoryAddressKey(value, true);
 }
 
-export function repositoryAddressKey(
-  value: string,
-  stripGitSuffix: boolean,
-): string {
-  let normalized = value.replace(/\/$/u, "");
-  if (stripGitSuffix) normalized = normalized.replace(/\.git$/u, "");
-  const parts = /^(https?):\/\/([^/?#]+)((?:\/[^?#]*)?)((?:[?#].*)?)$/iu.exec(
-    normalized,
-  );
-  if (!parts) return normalized;
-  const authority = parts[2]!.toLowerCase();
-  const hostname = authority.replace(/:\d+$/u, "");
-  const path = isGitHubCloudHost(hostname)
-    ? githubCaseKey(parts[3]!)
-    : parts[3]!;
-  return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
+export function repositoryAddressKey(value: string, knownSuffix: boolean) {
+  const parts = /^(https?:\/\/)([^/?#]+)([^?#]*)(.*)$/isu.exec(value);
+  let path = (parts?.[3] ?? value).replace(/\/$/u, "");
+  if (knownSuffix) path = stripGitSuffix(path);
+  if (!parts) return path;
+  const host = parts[2]!.toLowerCase();
+  if (isGitHubCloudHost(host.replace(/:\d+$/u, ""))) path = githubCaseKey(path);
+  return parts[1]!.toLowerCase() + host + path + parts[4]!;
 }
 
 // Cloud's import catalog contains GitHub repositories, including custom Enterprise

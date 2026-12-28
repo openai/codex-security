@@ -48,6 +48,13 @@ export function isPublicGitHost(host: string): boolean {
   );
 }
 
+// Never turn a repository name into an empty component or a dot segment.
+export function stripGitSuffix(path: string) {
+  return /(?:^|\/)\.{0,2}\.git$/u.test(path)
+    ? path
+    : path.replace(/\.git$/u, "");
+}
+
 // Compare repository paths without retaining user names or credentials. Keep
 // project names case-sensitive, including the portion after the host.
 export function repositoryOrigin(remote: string | null) {
@@ -89,13 +96,8 @@ export function repositoryOrigin(remote: string | null) {
   let end = rawPath.length;
   while (rawPath[start] === "/") start++;
   while (end > start && rawPath[end - 1] === "/") end--;
-  const trimmed = rawPath.slice(start, end);
-  // Custom servers can distinguish /repo from /repo.git.
-  // Removing a suffix must not turn a repository name into a dot segment.
-  const path =
-    isPublicGitHost(gitServiceHostname(hostname)) &&
-    !/(?:^|\/)\.{1,2}\.git$/u.test(trimmed)
-      ? trimmed.replace(/\.git$/u, "")
-      : trimmed;
+  let path = rawPath.slice(start, end);
+  if (isPublicGitHost(gitServiceHostname(hostname)))
+    path = stripGitSuffix(path);
   if (path) return JSON.stringify([host, path]);
 }
