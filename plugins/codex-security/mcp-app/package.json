@@ -14,7 +14,7 @@
     "typecheck": "node scripts/generate-artifact-schemas.mjs --check && tsc --noEmit && tsc -p tsconfig.indexed-access.json"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@openai/codex-sdk": "0.180.0",
     "ajv": "8.20.0",
     "fzstd": "0.1.1",
@@ -29,6 +29,6 @@
     "@types/yauzl": "3.4.0",
     "esbuild": "^0.28.2",
     "prettier": "3.10.3",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }

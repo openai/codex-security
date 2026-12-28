@@ -8,9 +8,11 @@ runs:
   using: composite
   steps:
     - name: Install Trivy
-      uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
-      with:
-        tool: trivy@0.77.0
+      shell: bash
+      run: |
+        .github/scripts/install-ci-tool.sh \
+          https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz \
+          c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 trivy
     - name: Check for high and critical vulnerabilities
       shell: bash
       env:
