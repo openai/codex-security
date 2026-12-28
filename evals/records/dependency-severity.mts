@@ -35,17 +35,16 @@ const cases = [
 for (const { title, summary, expected, needsReviewTrigger } of cases) {
   test(title, async () => {
     // Submit only the selected report and keep the expected level private.
-    const { assessments } = await classifySeverity(
-      [{ findingId: "upload", title, summary }],
-      {
-        environment: {
-          ...process.env,
-          CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC: "0",
-        },
-        classificationRuns: 1,
+    const {
+      assessments: [result],
+    } = await classifySeverity([{ findingId: "upload", title, summary }], {
+      environment: {
+        ...process.env,
+        CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC: "0",
       },
-    );
-    const [result] = assessments;
+      classificationRuns: 1,
+    });
+    assert.equal(result?.findingId, "upload");
     assert.equal(result?.level, expected, result?.rationale);
     if (needsReviewTrigger)
       assert.ok(result?.reviewTrigger?.trim(), result?.rationale);
