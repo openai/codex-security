@@ -279,42 +279,41 @@ export class CodexReviewRunner {
           ).flatMap((value) => ["--config", value]),
         );
       }
-      const ghHomes = new Set(githubConfigDirectories(environment));
       const stateDatabase = join(
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",
       );
-      const codexHomes = new Set([
+      const filesystem: JsonObject = {};
+      // A scoped "." keeps paths literal even when they contain glob syntax.
+      const deny = { ".": "deny" };
+      async function protect(path: string, files: string[] = []) {
+        const root = await canonicalConfigPath(expandHome(path, environment));
+        filesystem[root] = deny;
+        // Directory denials don't cover linked credentials outside the home.
+        for (const file of files) {
+          const target = await realpath(join(root, file)).catch(
+            nullIfMissingPath,
+          );
+          if (target && !isWithin(root, target)) filesystem[target] = deny;
+        }
+      }
+      for (const home of new Set([
         this.originalCodexHome,
         configuredCodexHome(environment),
         codexSecurityCredentialHome(environment),
-      ]);
-      const filesystem: JsonObject = {};
+      ]))
+        await protect(home, ["auth.json", "config.toml"]);
+      for (const home of new Set(githubConfigDirectories(environment)))
+        await protect(home, ["hosts.yml", "config.yml"]);
       for (const path of [
-        ...codexHomes,
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
-        ...ghHomes,
         stateDatabase,
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
         directory,
-      ]) {
-        // A scoped "." keeps paths literal even when they contain glob syntax.
-        const root = await canonicalConfigPath(expandHome(path, environment));
-        filesystem[root] = { ".": "deny" };
-        // Directory denials don't cover credential links outside the root.
-        for (const name of [
-          ...(codexHomes.has(path) ? ["auth.json", "config.toml"] : []),
-          ...(ghHomes.has(path) ? ["hosts.yml", "config.yml"] : []),
-        ]) {
-          const target = await realpath(join(root, name)).catch(
-            nullIfMissingPath,
-          );
-          if (target && !isWithin(root, target))
-            filesystem[target] = { ".": "deny" };
-        }
-      }
+      ])
+        await protect(path);
       const permissions = { extends: ":read-only", filesystem };
       args.push(
         "--config",
