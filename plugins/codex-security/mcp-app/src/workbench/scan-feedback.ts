@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
-import { previewPath, previewSummary, previewTitle } from "./finding-text";
+import { previewPath, previewText } from "./finding-text";
 import { iterateRows } from "./sqlite-rows";
 import {
   databaseDecoder,
@@ -120,8 +120,7 @@ export function reviewedFeedback(
     falsePositives.push({
       ...source,
       identity: { anchor, ...(instance === null ? {} : { instance }) },
-      title: previewTitle(title),
-      summary: previewSummary(summary),
+      ...previewText({ title, summary }),
       locations: [
         {
           path: previewPath(path),

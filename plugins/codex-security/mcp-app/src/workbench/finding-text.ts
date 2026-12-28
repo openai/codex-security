@@ -3,8 +3,12 @@ import { truncateUtf8 } from "../helpers/source-preview";
 import { folded } from "./scan-text";
 
 export const locationLimit = 8;
-export const previewTitle = (title: string) => truncateUtf8(title, 512);
-export const previewSummary = (summary: string) => truncateUtf8(summary, 2000);
+export function previewText(item: { title: string; summary: string }) {
+  return {
+    title: truncateUtf8(item.title, 512),
+    summary: truncateUtf8(item.summary, 2000),
+  };
+}
 export const previewPath = (path: string) => truncateUtf8(path, 2048);
 
 // Search every location, even when a different path is preferred for display.

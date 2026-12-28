@@ -31,12 +31,7 @@ import {
   type CompletionScan,
 } from "./completion-binding";
 import { findingPreviewLimit } from "./collection-filters";
-import {
-  locationLimit,
-  previewPath,
-  previewSummary,
-  previewTitle,
-} from "./finding-text";
+import { locationLimit, previewPath, previewText } from "./finding-text";
 import { latestResult } from "./reducer-selection";
 import { parseRecipe } from "./scan-metadata";
 import { resolveScanId } from "./scan-thread";
@@ -69,8 +64,7 @@ type Update = z.infer<typeof findingUpdateSchema>;
 
 function preview(finding: Pick<Finding, keyof Preview>): Preview {
   return {
-    title: previewTitle(finding.title),
-    summary: previewSummary(finding.summary),
+    ...previewText(finding),
     severity: finding.severity.level,
     validation: truncateUtf8(finding.validation?.summary ?? "", 3000),
     locations: finding.locations

@@ -34,7 +34,7 @@ export type FindingOccurrence = Record<(typeof fields)[number], string>;
 export const occurrenceColumns = fields
   .map((field) => `'${field}', o.${field}`)
   .join(", ");
-const { severityOrder, findingPreviewLimit } = lists;
+const { severityOrder, severityRank, findingPreviewLimit } = lists;
 const rank = severityOrder
   .map((level, i) => `WHEN '${level}' THEN ${i}`)
   .join(" ");
@@ -51,8 +51,7 @@ export function canPreviewFindings(
   const page = [...findings]
     .sort(
       (a, b) =>
-        severityOrder.indexOf(a.severity.level) -
-          severityOrder.indexOf(b.severity.level) ||
+        severityRank(a.severity.level) - severityRank(b.severity.level) ||
         compareCodePoints(a.occurrenceId, b.occurrenceId),
     )
     .slice(0, findingPreviewLimit);

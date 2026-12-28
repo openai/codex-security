@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { findingSearch, previewTitle, previewSummary } from "./finding-text";
+import { findingSearch, previewText } from "./finding-text";
 import { decodedRows, iterateRows } from "./sqlite-rows";
 import {
   databaseDecoder,
@@ -31,11 +31,7 @@ export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
 };
 export type RepositoryList = lists.Fields<typeof lists.repositories>;
 
-const { severityOrder, findingPreviewLimit } = lists;
-function rank(level: string) {
-  const index = severityOrder.indexOf(level);
-  return index < 0 ? severityOrder.length : index;
-}
+const { severityRank, findingPreviewLimit } = lists;
 
 function readIndex<T extends import("./transaction").SyncValue>(
   path: string,
@@ -160,7 +156,8 @@ export async function listGlobalFindings(
     selected.sort(
       (a, b) =>
         Number(b.status === "open") - Number(a.status === "open") ||
-        rank(a.group.latest.severity) - rank(b.group.latest.severity) ||
+        severityRank(a.group.latest.severity) -
+          severityRank(b.group.latest.severity) ||
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
@@ -182,8 +179,7 @@ export async function listGlobalFindings(
             : latest.updated;
         return {
           ...item,
-          title: previewTitle(item.title),
-          summary: previewSummary(item.summary),
+          ...previewText(item),
           severity: { level: item.severity },
           confirmedInLatestScan: last !== undefined && group.scans.has(last),
           createdAt: latest.created,

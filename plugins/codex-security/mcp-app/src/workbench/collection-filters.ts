@@ -14,6 +14,10 @@ export const findingChoices = {
   status: ["open", "closed"],
 } as const;
 export const severityOrder: readonly string[] = findingChoices.severity;
+export function severityRank(level: string) {
+  const index = severityOrder.indexOf(level);
+  return index < 0 ? severityOrder.length : index;
+}
 export const findingPreviewLimit = 20;
 export const findingSort = ["severity_asc", "severity_desc"] as const;
 

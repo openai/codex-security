@@ -1,12 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
-import {
-  locationLimit,
-  previewPath,
-  previewSummary,
-  previewTitle,
-} from "./finding-text";
+import { locationLimit, previewPath, previewText } from "./finding-text";
 import { isRecord } from "../record";
 import { artifactPaths, noPatch, patchPreview } from "./finding-artifacts";
 import type { FindingOccurrence } from "./finding-page";
@@ -125,8 +120,7 @@ export function renderFindings(
       remediationState,
       remediation: truncateUtf8(row.remediation, 2000),
       severity: level(details.severity, row.severity),
-      summary: previewSummary(row.summary),
-      title: previewTitle(row.title),
+      ...previewText(row),
       triage: decision ? parseJson(String(decision)) : { status: "open" },
       ...related?.get(row.id),
       ...(sourceExcerpt ? { sourceExcerpt } : {}),
