@@ -3694,7 +3694,6 @@ export async function main(
   let renderedOutput: string | undefined;
   let structuredError = false;
   let scanOutput: ScanOutput | undefined;
-  let terminalScanToon = false;
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
@@ -3772,8 +3771,8 @@ export async function main(
         filters.length > 0;
       const outputFormat = keepTotals ? jsonFormat : scanFormat;
       if (!outputFormat) {
-        terminalScanToon = output.isTTY === true && format === "toon";
-        if (terminalScanToon && filters.length) findingResult = data;
+        escapeFindings = output.isTTY === true && format === "toon";
+        if (escapeFindings && filters.length) findingResult = data;
         return data;
       }
       // Incur can't return data and an error together. Give it no scan data
@@ -10234,6 +10233,9 @@ export async function main(
     }
     return frameworkFlags.tokenError;
   }
+  let escapeFindings =
+    !inspection &&
+    ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath);
   const scanCommand = command === "scan" && !scanImport;
   const batchScan =
     commandPath === "bulk-scan" || commandPath === "scan-components";
@@ -10660,11 +10662,7 @@ export async function main(
           !!reportFormat,
         );
     }
-    if (
-      terminalScanToon ||
-      (!inspection &&
-        ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath))
-    ) {
+    if (escapeFindings) {
       response = escapeFindingOutput(
         response,
         formats.at(-1) ?? "toon",
