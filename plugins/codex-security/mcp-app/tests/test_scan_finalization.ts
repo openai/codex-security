@@ -774,6 +774,32 @@ test(
   },
 );
 
+test("only the first finding with a shared writeup links it", async (t) => {
+  const { directory } = await fixture(t);
+  const reportPath = "findings/paths/paths.md";
+  await mkdir(join(directory, "findings/paths"), { recursive: true });
+  await writeFile(join(directory, reportPath), "# Both paths");
+  await draftFindings(
+    directory,
+    ["upload", "extract"].map((name) => ({
+      ...finding(name, `src/${name}.ts`),
+      writeup: { reportPath },
+    })),
+  );
+  const { findings, warnings, reportMarkdownBytes } =
+    await prepareScanFinalization(directory, { allowMissingWriteups: true });
+  assert.deepEqual(
+    findings.findings.map((row: Finding) => row.writeup?.reportPath),
+    [reportPath, undefined],
+  );
+  assert.deepEqual(warnings, [
+    `Skipped repeated writeup for finding 2: another finding already links ${reportPath}.`,
+  ]);
+  const report = reportMarkdownBytes.toString();
+  for (const cell of [`[Open report](${reportPath})`, "inline below"])
+    assert.equal(report.split(`| ${cell} |`).length, 2);
+});
+
 test("rejects non-object draft documents without publishing a seal", async (t) => {
   const { directory } = await fixture(t, true);
   for (const name of ["scan-manifest.json", "findings.json", "coverage.json"]) {

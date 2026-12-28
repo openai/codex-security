@@ -35,7 +35,7 @@ import {
   restoreScanArtifact,
   type FileVersions,
 } from "./scan-read-root";
-import { scanReport } from "./scan-report";
+import { isReportable, scanReport } from "./scan-report";
 import {
   digestSealedScanFiles,
   finalizationContract,
@@ -535,6 +535,21 @@ export async function prepareScanFinalization(
           warnings.push(
             `Skipped missing writeup for finding ${index + 1}: ${message}.`,
           );
+      }
+    }
+    // The report accepts a writeup for one finding only. The first keeps it.
+    if (!wasSealed && options.allowMissingWriteups) {
+      const linked = new Set<string>();
+      for (const [index, finding] of selected.entries()) {
+        const path = finding.writeup?.reportPath;
+        if (path === undefined || !isReportable(finding)) continue;
+        if (linked.has(path)) {
+          delete finding.writeup;
+          warnings.push(
+            `Skipped repeated writeup for finding ${index + 1}: another finding already links ${path}.`,
+          );
+        }
+        linked.add(path);
       }
     }
     findings.findings = selected;
