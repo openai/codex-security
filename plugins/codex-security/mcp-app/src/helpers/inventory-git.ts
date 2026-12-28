@@ -15,6 +15,7 @@ import {
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readdir } from "node:fs/promises";
 import { once } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
@@ -529,25 +530,6 @@ export function inventoryToolPath(
   // or interpreter. Reject even traversal back out of a patch grant.
   const checked = campaignPathResolver(isProtected, cwd, patch);
   const pathAllowed = (path: string) => checked(path) !== null;
-  // A direct file grant can supply a helper in an otherwise safe directory.
-  function allowsDirectory(path: string) {
-    const directory = checked(path);
-    return (
-      directory !== null &&
-      (!aliases ||
-        (directory.isWellFormed() && !aliases.containsGrant(directory)))
-    );
-  }
-  const verifyLinkedTools = () => aliases?.verifyLinkedTools();
-  // Windows removes unsafe search entries in the SDK, before CreateProcess.
-  if (windows)
-    return {
-      path,
-      allows: pathAllowed,
-      allowsDirectory,
-      verifyLinkedTools,
-      cleanup() {},
-    };
   const scripts = new Map<string, string>();
   const interpreterAllowed = interpreterCheck(
     cwd,
@@ -556,7 +538,32 @@ export function inventoryToolPath(
     scripts,
   );
   const allows = (file: string) =>
-    pathAllowed(file) && interpreterAllowed(file);
+    pathAllowed(file) && (windows || interpreterAllowed(file));
+
+  // Git's exec path and Windows PATH expose whole directories. Check
+  // missing file grants as well as each current helper and interpreter.
+  async function safeHelpers(path: string) {
+    const directory = checked(path);
+    if (!directory?.isWellFormed() || aliases?.containsGrant(directory))
+      return false;
+    try {
+      const names = await readdir(fsPath(path), { encoding: "buffer" });
+      return names.every((name) =>
+        allows(append(path, decodePosixBytes(name))),
+      );
+    } catch (error) {
+      if (isMissingPathError(error)) return false;
+      throw error;
+    }
+  }
+
+  const checks = {
+    allows,
+    safeHelpers,
+    verifyLinkedTools: () => aliases?.verifyLinkedTools(),
+  };
+  if (windows) return { path, ...checks, cleanup() {} };
+
   const directories = path.split(delimiter).flatMap((entry) => {
     try {
       const lookup = isAbsolute(entry) ? entry : append(cwd, entry);
@@ -591,9 +598,7 @@ export function inventoryToolPath(
   // An empty POSIX PATH searches the current directory.
   return {
     path: directories.join(delimiter) || "/dev/null",
-    allows,
-    allowsDirectory,
-    verifyLinkedTools,
+    ...checks,
     cleanup() {
       for (const directory of temporary) {
         try {

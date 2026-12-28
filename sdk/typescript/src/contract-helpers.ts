@@ -95,7 +95,7 @@ export interface ContractHelpers {
     path: string;
     cleanup(): void;
     allows(path: string): boolean;
-    allowsDirectory(path: string): boolean;
+    safeHelpers(path: string): Promise<boolean>;
     verifyLinkedTools(): void;
   };
 }

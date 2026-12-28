@@ -624,6 +624,20 @@ describe("patch outcomes", () => {
     },
   );
 
+  async function expectRejectedExecPath(
+    fixture: Awaited<ReturnType<typeof repositoryFixture>>,
+    directory: string,
+    grant: string,
+  ) {
+    using _env = gitEnvironment({ GIT_EXEC_PATH: directory });
+    const result = await runSandboxPatch(fixture, [], () =>
+      grantedPatch([grant]),
+    );
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain("GIT_EXEC_PATH");
+    expect(result.request("turn/start")).toBeUndefined();
+  }
+
   function dataAlias(path: string) {
     const data = "/System/Volumes/Data";
     return path.startsWith(data + "/") ? path.slice(data.length) : data + path;
@@ -642,11 +656,7 @@ describe("patch outcomes", () => {
         await sameFile(tools, alias),
         "Requires a macOS Data volume alias",
       ).toBe(true);
-      using _env = gitEnvironment({ GIT_EXEC_PATH: alias });
-      const result = await runSandboxPatch(f, [], () => grantedPatch([grant]));
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain("GIT_EXEC_PATH");
-      expect(result.request("turn/start")).toBeUndefined();
+      await expectRejectedExecPath(f, alias, grant);
     },
   );
 
@@ -680,15 +690,7 @@ describe("patch outcomes", () => {
           path.unshift(dirname(target));
         }
         // Git prepends this directory, so filtering PATH alone cannot help.
-        {
-          using _env = gitEnvironment({ GIT_EXEC_PATH: tools });
-          const rejected = await runSandboxPatch(f, [], () =>
-            grantedPatch([grant]),
-          );
-          expect(rejected.status, rejected.stderr).toBe(2);
-          expect(rejected.stderr).toContain("GIT_EXEC_PATH");
-          expect(rejected.request("turn/start")).toBeUndefined();
-        }
+        await expectRejectedExecPath(f, tools, grant);
         if (hardLink) await link(grant, join(tools, "git"));
         await writeFile(join(tools, "git-patch-probe"), gitProbe, {
           mode: 0o755,
@@ -778,11 +780,7 @@ describe("patch outcomes", () => {
       const helpers = f.path("../helpers");
       await mkdir(helpers);
       await symlink(join(grant, "shim"), join(helpers, "git-probe"));
-      using _env = gitEnvironment({ GIT_EXEC_PATH: grant + "/../helpers" });
-      const result = await runSandboxPatch(f, [], () => grantedPatch([grant]));
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain("GIT_EXEC_PATH");
-      expect(result.request("turn/start")).toBeUndefined();
+      await expectRejectedExecPath(f, grant + "/../helpers", grant);
     },
   );
 
@@ -792,14 +790,8 @@ describe("patch outcomes", () => {
     const installed = await realpath(f.git("--exec-path").trim());
     const override = f.path("../helpers");
     await mkdir(override);
-    using _env = gitEnvironment({ GIT_EXEC_PATH: override });
     // The synthetic policy names the installed directory, but writes nothing there.
-    const result = await runSandboxPatch(f, [], () =>
-      grantedPatch([installed]),
-    );
-    expect(result.status).toBe(2);
-    expect(result.stderr).toContain("GIT_EXEC_PATH");
-    expect(result.request("turn/start")).toBeUndefined();
+    await expectRejectedExecPath(f, override, installed);
   });
 
   test
@@ -822,11 +814,7 @@ describe("patch outcomes", () => {
           : Buffer.concat([Buffer.from(helper), Buffer.from([0xff])]),
       );
 
-      using _env = gitEnvironment({ GIT_EXEC_PATH: alias + "/.." });
-      const result = await runSandboxPatch(f, [], () => grantedPatch([grant]));
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain("GIT_EXEC_PATH");
-      expect(result.request("turn/start")).toBeUndefined();
+      await expectRejectedExecPath(f, alias + "/..", grant);
     },
   );
 

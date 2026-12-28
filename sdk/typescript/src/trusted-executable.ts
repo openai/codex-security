@@ -1,7 +1,7 @@
 import type { ContractHelpers } from "./contract-helpers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
-import { access, readdir, realpath, stat } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import {
   basename,
   delimiter,
@@ -115,7 +115,7 @@ export async function bindPatchToolPath(
   const scope = patchScope.getStore();
   if (!scope) return;
   if (scope.view) throw new Error("Patch tool path has already been bound.");
-  const { inventoryToolPath, decodePosixBytes } = await bundledToolHelpers();
+  const { inventoryToolPath } = await bundledToolHelpers();
   // /proc/self links can resolve differently in Git or its children.
   const roots =
     process.platform === "linux" ? [...writable, "/proc"] : writable;
@@ -134,30 +134,14 @@ export async function bindPatchToolPath(
   scope.roots = roots;
   scope.view = view;
 
-  async function safeHelpers(directory: string) {
-    if (!view.allowsDirectory(directory)) return false;
-    const names = await readdir(directory, { encoding: "buffer" }).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      },
-    );
-    if (!names) return false;
-    // Preserve raw POSIX names and symlink/.. traversal. join() would
-    // inspect a different child than Git finds in this directory.
-    return names.every((name) =>
-      view.allows(directory + sep + decodePosixBytes(name)),
-    );
-  }
-
   const safe: string[] = [];
   for (const entry of view.path.split(delimiter)) {
     // SDK launchers use string paths. Windows inherits whole directories
     // instead of a projection that omits unsafe helper links.
     if (
       entry &&
-      Buffer.from(entry).toString() === entry &&
-      (!windows || (await safeHelpers(entry).catch(() => false)))
+      entry.isWellFormed() &&
+      (!windows || (await view.safeHelpers(entry).catch(() => false)))
     )
       safe.push(entry);
   }
@@ -166,7 +150,7 @@ export async function bindPatchToolPath(
     ? await resolveTrustedExecutable("git", process.env, roots)
     : null;
   scope.git = git?.executable ?? null;
-  return { git, safeHelpers };
+  return { git, safeHelpers: view.safeHelpers };
 }
 
 /** Bind an actual host launcher and its environment within this campaign. */
