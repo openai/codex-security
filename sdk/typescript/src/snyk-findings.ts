@@ -416,7 +416,7 @@ export function normalizeSnykJson(
         severity: reportableScannerSeverity(vulnerability["severity"]),
         advisory_ids: advisoryIds(
           requiredText(vulnerability["id"], "Snyk advisory ID"),
-          identifiers["CVE"],
+          [...strings(identifiers["CVE"]), ...strings(identifiers["GHSA"])],
         ),
         packages: [
           {
