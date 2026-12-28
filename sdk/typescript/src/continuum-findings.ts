@@ -470,7 +470,6 @@ function issueFindingEvidence(
     includeReviewEvidence && text(finding["vulnerableCode"]);
   const mitigation = includeReviewEvidence && text(finding["mitigation"]);
   const validation = finding["validation"];
-  const cweIds = includeReviewEvidence ? findingCwes(finding) : [];
   // Retain the inputs needed to replay the stored issue. The export on disk
   // retains the full finding details.
   return {
@@ -482,7 +481,6 @@ function issueFindingEvidence(
         ? "APPLICATION_SECURITY_POSTURE_FINDING"
         : text(finding["ocsfClass"]),
     ...dependencyFields(finding),
-    ...(cweIds.length && { cweIds }),
     filePath: text(finding["filePath"]),
     lineNumber: locationLine(finding["lineNumber"]),
     endLine: locationLine(finding["endLine"]),
@@ -498,6 +496,33 @@ function issueFindingEvidence(
       };
     }),
   };
+}
+
+// Add CWEs only after choosing which validation and patch bodies to keep.
+// Every issue projection retains the linked findings in issue order.
+function addIssueWeaknesses(
+  evidence: ExternalFinding["evidence"],
+  linked: Record<string, unknown>[],
+  target: ExternalImportTarget,
+) {
+  const ids = linked.map(findingCwes);
+  const weaknesses = [...new Set(ids.flat())];
+  if (!weaknesses.length) return evidence;
+  const source = evidence.source_data!;
+  const findings = array(source["findings"], "Continuum issue findings").map(
+    (finding, index) => {
+      const cweIds = ids[index]!;
+      return cweIds.length
+        ? { ...record(finding, "Continuum finding"), cweIds }
+        : finding;
+    },
+  );
+  return validateEnrichedExternalEvidence({ ...evidence }, target, {
+    ...(evidence.details && {
+      details: { ...evidence.details, weakness_ids: weaknesses },
+    }),
+    source_data: { ...source, findings },
+  });
 }
 
 function issueEvidenceBody(artifact: Record<string, unknown>) {
@@ -620,9 +645,6 @@ function normalizeContinuumIssues(
             details.details.remediation_instructions ??
             findings.find(({ mitigation }) => mitigation)?.mitigation ??
             null,
-          weakness_ids: [
-            ...new Set(findings.flatMap(({ cweIds }) => cweIds ?? [])),
-          ],
           code,
         },
       };
@@ -696,17 +718,19 @@ function normalizeContinuumIssues(
         details,
         dependencyEvidence,
       );
-      if (!patches.length) return evidence;
       // Fit optional patch bodies after selecting the scanner evidence to retain.
-      return projectArtifactBodies({ patches }, target, (artifacts) =>
-        validateExternalEvidence(
-          {
-            ...evidence,
-            source_data: { ...evidence.source_data, ...artifacts },
-          },
-          target,
-        ),
-      );
+      const selected = patches.length
+        ? projectArtifactBodies({ patches }, target, (artifacts) =>
+            validateExternalEvidence(
+              {
+                ...evidence,
+                source_data: { ...evidence.source_data, ...artifacts },
+              },
+              target,
+            ),
+          )
+        : evidence;
+      return addIssueWeaknesses(selected, linked, target);
     },
     (value) => {
       const issue = issueIdentity(

@@ -534,6 +534,33 @@ test("a Continuum issue lists the weaknesses of its linked findings", async () =
   expect(weaknesses(published)).toEqual(expected);
 });
 
+test("linked CWEs cannot displace validation at the Cloud issue limit", () => {
+  const finding = continuumDetail();
+  const ids = finding.cweIds;
+  finding.cweIds = [];
+  const snippets = Array.from({ length: 32 }, (_, index) => ({
+    file: finding.filePath,
+    line: finding.lineNumber,
+    snippet: index < 31 ? "x".repeat(8192) : "",
+  }));
+  finding.validation.evidence = snippets;
+  const report = withIssue({ findings: [issueRow.findings[0], finding] });
+  const bytes = Buffer.byteLength(
+    JSON.stringify(normalize(report).findings[0]!.evidence),
+  );
+  snippets[31]!.snippet = "x".repeat(256 * 1024 - bytes);
+  const original = normalize(report).findings[0]!.evidence;
+  expect(Buffer.byteLength(JSON.stringify(original))).toBe(256 * 1024);
+
+  finding.cweIds = ids;
+  const cloud = normalize(report).findings[0]!.evidence;
+  expect(cloud.details?.weakness_ids).toEqual([]);
+  expect(cloud).toEqual(original);
+  const stored = local(report).findings[0]!;
+  expect(stored.evidence.details?.weakness_ids).toEqual(ids);
+  expect(publishStoredCapture(stored).findings[0]!.evidence).toEqual(original);
+});
+
 test("an inferred weakness cannot exclude a Cloud finding at its evidence limit", () => {
   const { cweIds: _, ...detail } = continuumDetail();
   const finding = {
