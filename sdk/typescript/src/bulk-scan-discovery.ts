@@ -152,7 +152,6 @@ export async function runBulkScanWizard(
   prompt.write(`\nFound ${formatRepositoryCount(discovered.length)}.\n`);
   const repositories = await selectGitHubRepositories(
     discovered,
-    githubHost,
     prompt,
     signal,
   );
@@ -183,9 +182,9 @@ export async function runBulkScanWizard(
   await writeFile(
     inputPath,
     `${Papa.unparse(
-      repositories.map(({ fullName, url, revision }) => ({
+      repositories.map(({ fullName, revision }) => ({
         id: repositoryId(fullName),
-        repository: url,
+        repository: `https://${githubHost}/${fullName}.git`,
         revision,
       })),
     )}\n`,
@@ -235,7 +234,6 @@ function formatRepositoryCount(count: number): string {
 
 async function selectGitHubRepositories(
   repositories: GitHubRepository[],
-  githubHost: string,
   prompt: BulkScanPrompt,
   signal?: AbortSignal,
 ) {
@@ -262,14 +260,9 @@ async function selectGitHubRepositories(
     if (!choice) break;
     selected.add(choice);
   }
-  const chosen = selected.size
+  return selected.size
     ? repositories.filter(({ fullName }) => selected.has(fullName))
     : repositories;
-  return chosen.map(({ fullName, revision }) => ({
-    fullName,
-    revision,
-    url: `https://${githubHost}/${fullName}.git`,
-  }));
 }
 
 async function discoverGitHubRepositories(

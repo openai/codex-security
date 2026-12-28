@@ -132,15 +132,12 @@ async function planBatches(
     const selected = new Set<string>();
     for (const { paths } of proposed.components) {
       for (const path of paths) {
-        const directory = batch.directories.has(path);
-        if (!directory && !batchFiles.has(path)) {
+        if (!batchFiles.has(path) && !batch.complete(path)) {
+          const boundary = batch.directories.has(path)
+            ? "planning batch"
+            : "file inventory";
           throw new Error(
-            `Automatic component plan selected a path outside its file inventory: ${path}.`,
-          );
-        }
-        if (directory && !batch.complete(path)) {
-          throw new Error(
-            `Automatic component plan selected a path outside its planning batch: ${path}.`,
+            `Automatic component plan selected a path outside its ${boundary}: ${path}.`,
           );
         }
         if (selected.has(path)) throw overlappingPaths(path);
@@ -204,7 +201,8 @@ function indexBatch(
 ) {
   const entire = files.length === counts.get(".");
   const directories = entire ? counts : directoryCounts(files);
-  const complete = (path: string) => directories.get(path) === counts.get(path);
+  const complete = (path: string) =>
+    directories.has(path) && directories.get(path) === counts.get(path);
   const scopes = new Set<string>();
   if (entire) scopes.add(".");
   else for (const file of files) scopes.add(largestScope(file, complete));
