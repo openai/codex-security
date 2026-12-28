@@ -392,12 +392,11 @@ export async function matchScanFindingsInternal(
     }
   }
   let omittedEvidence = emptyEvidenceIds();
-  let pages = new Map([[0, initialCatalogue]]);
   const render = (page: CataloguePage, index: number, count: number) =>
     comparisonPrompt(page, index, count, crossModeSites, !!compareCatalogue);
-  if (
-    characterCount(render(initialCatalogue, 0, 1)) > MAX_CODEX_INPUT_CHARACTERS
-  ) {
+  const first = render(initialCatalogue, 0, 1);
+  let pages = new Map<number, string | CataloguePage>([[0, first]]);
+  if (characterCount(first) > MAX_CODEX_INPUT_CHARACTERS) {
     // Cost-limited scans retain the existing one-call post-scan allowance.
     if (singleTurn) throw new CodexSecurityError(limitMessage);
     ({ pages, omittedEvidence } = paginateCatalogue(
@@ -428,9 +427,8 @@ export async function matchScanFindingsInternal(
           : "Scan comparison repeated a request without making progress.",
       );
     pages.delete(index);
-    const prompt = render(page, index, pageCount);
     progress("catalogue", index + 1);
-    return prompt;
+    return typeof page === "string" ? page : render(page, index, pageCount);
   }
   const compare = async (startThread: StartReadOnlyThread) => {
     const thread = startThread();
