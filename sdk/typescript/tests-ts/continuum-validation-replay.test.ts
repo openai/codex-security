@@ -681,7 +681,7 @@ describe("explicitly fake outcome variations", () => {
             if (stage === "changed issue")
               response["mergedIntoIssueId"] = "new";
             if (stage === "invalid issue")
-              response["mergedIntoIssueId"] = "invalid-id";
+              response["mergedIntoIssueId"] = " " + recorded.issueId;
             milliseconds = 60_000;
           }
           return response;

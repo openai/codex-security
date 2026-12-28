@@ -17,7 +17,7 @@ import {
 import {
   continuumObservations,
   type ContinuumObservation,
-  linkedIssueId,
+  linkedIssueIds,
   selectFindingValidationArtifact,
 } from "./continuum-validation-evidence.js";
 import { issueExposure, resourceNames } from "./validation-provider-report.js";
@@ -701,7 +701,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       );
     const status = text(current["status"]);
     const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status);
-    const issueId = linkedIssueId(current)?.trim();
+    const [issueId] = linkedIssueIds(current);
     if (terminal || !issueId || !continuumId.validate(issueId)) {
       delete submission.issueId;
       delete submission.issueArn;

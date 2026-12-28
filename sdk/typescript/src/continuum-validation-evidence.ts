@@ -25,10 +25,6 @@ export function linkedIssueIds(finding: Record<string, unknown>) {
   return [...new Set(ids.filter((id) => id !== null))];
 }
 
-export function linkedIssueId(finding: Record<string, unknown>) {
-  return linkedIssueIds(finding)[0];
-}
-
 export function singleFindingValidationIssue(
   issue: unknown,
   issueId: unknown,
