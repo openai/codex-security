@@ -503,6 +503,51 @@ test("discovery skips docs and keeps container filename variants as text leads",
   );
 });
 
+test("manifest discovery covers each supported package ecosystem", async (t) => {
+  if (!rg) return t.skip("rg required");
+  const root = await testDirectories(t).create("trace-manifests-");
+  const manifests = [
+    "dart/pubspec.lock",
+    "dart/pubspec.yaml",
+    "dotnet/App.csproj",
+    "dotnet/Directory.Build.props",
+    "dotnet/Directory.Packages.props",
+    "dotnet/Lib.fsproj",
+    "dotnet/Old.vbproj",
+    "dotnet/packages.config",
+    "dotnet/packages.lock.json",
+    "elixir/mix.exs",
+    "elixir/mix.lock",
+    "gradle/libs.versions.toml",
+    "php/composer.json",
+    "php/composer.lock",
+    "python/pdm.lock",
+    "python/pylock.toml",
+    "ruby/example.gemspec",
+    "swift/Package.resolved",
+    "swift/Package.swift",
+  ];
+  await writeSources(
+    root,
+    Object.fromEntries(
+      [...manifests, "docs/guide.md", "dotnet/App.csproj.user"].map((path) => [
+        path,
+        '"example-package"\n',
+      ]),
+    ),
+  );
+  const result = await localProvider(root).run(
+    { kind: "manifests", package: "example-package", path: "." },
+    signal,
+  );
+  assert.equal(result.complete, true, result.reason ?? "incomplete search");
+  assert.deepEqual(result.next, []);
+  assert.deepEqual(
+    result.textMatches?.map(({ source }) => source).sort(),
+    manifests,
+  );
+});
+
 test("an unsupported symbol returns source leads and incomplete call coverage", async (t) => {
   if (!rg) return t.skip("rg required");
   const dirs = testDirectories(t);
