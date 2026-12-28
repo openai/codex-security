@@ -2818,12 +2818,7 @@ async function runCodexSkillProcess(
         processEnvironment,
         ambientConfig,
       );
-      const {
-        provider,
-        providerConfiguration,
-        providerEnvKey,
-        requiresOpenAiAuth,
-      } = resolved;
+      const { provider, providerConfiguration, requiresOpenAiAuth } = resolved;
       authentication = resolved.authentication;
       modelProvider = output.modelProvider;
       // Native exec ignores even a named profile with --ignore-user-config.
@@ -2956,15 +2951,6 @@ async function runCodexSkillProcess(
             "--config",
             'cli_auth_credentials_store="ephemeral"',
           ];
-        }
-      }
-      if (authentication.method === "api_key" && providerEnvKey !== undefined) {
-        const providerKey = environmentEntry(
-          processEnvironment,
-          providerEnvKey,
-        );
-        if (providerKey !== undefined) {
-          selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
       if (isolated) {

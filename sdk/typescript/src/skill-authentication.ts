@@ -68,9 +68,20 @@ export function resolveSkillAuthentication(
       providerConfiguration?.["requires_openai_auth"] === true ||
       (explicitChatgpt && providerKeyConfigured));
   let authentication: ScanAuthentication;
+  const keyed =
+    providerEnvKey !== undefined && !commandAuth && !explicitChatgpt;
+  const custom =
+    keyed && !isExternalModelProvider(provider) && !isBedrockProvider(provider);
+  let selected = selectedScanEnvironment(
+    processEnvironment,
+    commandAuth ? "chatgpt" : options.auth,
+    provider,
+    custom ? providerEnvKey : undefined,
+  );
   let configOverrides: string[] = [];
-  if (providerEnvKey !== undefined && !commandAuth && !explicitChatgpt) {
-    const key = environmentEntry(processEnvironment, providerEnvKey)?.trim();
+  if (keyed) {
+    const value = environmentEntry(processEnvironment, providerEnvKey);
+    const key = value?.trim();
     if (!key && options.auth === "api-key") {
       throw new AuthenticationRequiredError(
         `API-key authentication requires ${providerEnvKey}. Set a valid API key for the selected provider.`,
@@ -79,6 +90,17 @@ export function resolveSkillAuthentication(
     authentication = key
       ? { method: "api_key", source: providerEnvKey, verified: false }
       : { method: "stored_credentials", verified: false };
+    if (custom) {
+      // Restore only the selected provider's declared spellings and headers.
+      selected = {
+        ...withoutProviderKeys(selected, providerEnvKey),
+        ...declaredProviderEnvironment(
+          { selected: providerConfiguration },
+          processEnvironment,
+        ),
+      };
+    }
+    if (key) selected = { ...selected, [providerEnvKey]: value };
   } else {
     authentication = scanAuthentication(processEnvironment, options.auth, {
       modelProvider: provider,
@@ -93,29 +115,6 @@ export function resolveSkillAuthentication(
     throw new AuthenticationRequiredError(
       `Set ${providerEnvKey ?? externalProvider.env_key} to run ${options.command} through ${externalProvider.name}.`,
     );
-  }
-  const customKey =
-    !commandAuth &&
-    !explicitChatgpt &&
-    !isExternalModelProvider(provider) &&
-    !isBedrockProvider(provider)
-      ? providerEnvKey
-      : undefined;
-  let selected = selectedScanEnvironment(
-    processEnvironment,
-    authentication.method === "command" ? "chatgpt" : options.auth,
-    provider,
-    customKey,
-  );
-  if (customKey !== undefined) {
-    // Restore only the selected provider's declared spellings and headers.
-    selected = {
-      ...withoutProviderKeys(selected, customKey),
-      ...declaredProviderEnvironment(
-        { selected: providerConfiguration },
-        processEnvironment,
-      ),
-    };
   }
   if (
     explicitChatgpt &&
@@ -151,7 +150,6 @@ export function resolveSkillAuthentication(
     authentication,
     provider,
     providerConfiguration,
-    providerEnvKey,
     requiresOpenAiAuth,
     environment: selected,
     configOverrides,
