@@ -8,9 +8,9 @@ import type { FindingLocation } from "./models.js";
 import {
   openScanReadRoot,
   sameVersion,
+  unsafeWindowsLocation,
   type ScanFile,
 } from "./scan-read-root.js";
-import { unsafeWindowsLocation } from "./windows-path.js";
 
 // Stop as soon as the last cited line exists. A trailing newline ends the
 // preceding line, including when a CRLF pair straddles two reads.

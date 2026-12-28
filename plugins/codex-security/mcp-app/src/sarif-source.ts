@@ -3,8 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import { decodePosixBytes } from "./helpers/posix-path.js";
 import { safeRelativePath } from "./contract-values.js";
 import type { FindingLocation } from "./models.js";
-import { openScanReadRoot } from "./scan-read-root.js";
-import { unsafeWindowsLocation } from "./windows-path.js";
+import { openScanReadRoot, unsafeWindowsLocation } from "./scan-read-root.js";
 
 // GitHub's primaryLocationLineHash covers 100 UTF-16 units starting
 // at each line, continuing onto subsequent lines when necessary.
