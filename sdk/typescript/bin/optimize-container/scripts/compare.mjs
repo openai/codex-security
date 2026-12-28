@@ -179,6 +179,9 @@ async function inspect(id) {
     !Array.isArray(images) ||
     images.length !== 1 ||
     image?.Id !== id ||
+    !isObject(image.Config) ||
+    (image.Config.User != null && typeof image.Config.User !== "string") ||
+    (image.RootFS?.Layers != null && !strings(image.RootFS.Layers)) ||
     !image.Os ||
     typeof image.Os !== "string" ||
     image.Size < 0 ||
@@ -249,10 +252,7 @@ export function parseProbe(raw) {
   } catch {
     throw new Error("Probe did not return JSON");
   }
-  requireThat(
-    actual && typeof actual === "object" && !Array.isArray(actual),
-    "Expected a JSON object",
-  );
+  requireThat(isObject(actual), "Expected a JSON object");
   // A probe is flat. Count separators outside strings because JSON.parse
   // silently replaces duplicate keys, including equivalent Unicode escapes.
   let members = 0;
@@ -397,7 +397,7 @@ async function runDeployment(plan, run, expected, identity, mounts) {
     await containerField(id, "{{json .HostConfig}}"),
     "container",
   );
-  if (!config || typeof config !== "object" || Array.isArray(config))
+  if (!isObject(config))
     throw new IncompleteTrial("Invalid Docker host configuration");
   const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = config;
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
@@ -518,12 +518,13 @@ function describe({ Id, Size, Config }) {
   return { id: Id, bytes: Size, user: Config.User || "root", deployments: [] };
 }
 
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function hasOnly(value, options) {
   return (
-    value &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    Object.keys(value).every((key) => options.includes(key))
+    isObject(value) && Object.keys(value).every((key) => options.includes(key))
   );
 }
 

@@ -402,6 +402,7 @@ case "$1" in
     case "$BAD_INSPECT:$3" in
       1:sha256:a*) echo '[]'; exit 0 ;;
       1:sha256:b*) echo '{'; exit 0 ;;
+      1:sha256:c*) printf '[{"Id":"%s","Os":"linux","Size":1}]' "$3"; exit 0 ;;
     esac
     printf '[{"Id":"%s","Os":"linux","Size":1,"Config":{"User":"1:1"}}]' "$3" ;;
   container)
@@ -517,7 +518,7 @@ esac
 
     const damaged = incomplete("damaged", { BAD_INSPECT: "1" });
     const untested = await damaged("1-report.json");
-    for (const index of [1, 2, 4]) {
+    for (const index of [1, 2, 3, 4]) {
       assert.equal(untested.candidates[index].incomplete, true);
       assert.match(
         untested.candidates[index].error,

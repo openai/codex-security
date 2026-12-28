@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { readBlobs } from "./archive.mjs";
+import { roleImages } from "./deployment.mjs";
 import { fleetCosts } from "./layers.mjs";
 
 export async function measureTransfer(images, invokeDocker) {
@@ -77,17 +78,8 @@ export async function addTransferCosts(report, byId, invokeDocker) {
             )
           : [row];
         if (pairs.some((pair) => pair && !pair.layerCosts)) continue;
-        const apps = pairs.map((pair, i) =>
-          pair ? image(pair.id) : sources[i],
-        );
-        const devs = pairs.map((pair, i) =>
-          pair ? image(pair.dev) : sources[i],
-        );
-        const updatedApps =
-          updatedSources &&
-          pairs.map((pair, i) =>
-            pair ? image(pair.layerCosts.update.app) : updatedSources[i],
-          );
+        const roles = roleImages(byId, pairs, sources, updatedSources);
+        const { apps, devs, updatedApps } = roles;
         row.transfer = {
           appBytes: additional(apps),
           devBytes: additional(devs),
@@ -100,7 +92,7 @@ export async function addTransferCosts(report, byId, invokeDocker) {
           row.transfer.fleet = fleetCosts(
             hosts,
             { additional, last: () => null },
-            { coInstalled, sources, apps, devs, updatedSources, updatedApps },
+            { coInstalled, sources, updatedSources, ...roles },
           );
       }
     }
