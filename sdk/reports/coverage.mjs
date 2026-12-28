@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { publishSummary } from "./summary.mjs";
 
 const [artifacts, output] = process.argv.slice(2);
 
@@ -17,20 +18,19 @@ function sdkLines(path) {
   if (!existsSync(path)) return "";
   const lines = [];
   let sdk = false;
+  let measured = false;
   for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
     if (line.startsWith("SF:")) {
       if (sdk) return ""; // The previous SDK record has no terminator.
       sdk = line.startsWith("SF:src/") && !line.split("/").includes("..");
       if (sdk) lines.push(`SF:sdk/typescript/${line.slice(3)}`);
-    } else if (sdk && line.startsWith("DA:")) {
+    } else if (sdk && (line.startsWith("DA:") || line === "end_of_record")) {
       lines.push(line);
-    } else if (sdk && line === "end_of_record") {
-      lines.push(line);
-      sdk = false;
+      if (line === "end_of_record") sdk = false;
+      else measured = true;
     }
   }
-  if (sdk || !lines.some((line) => line.startsWith("DA:"))) return "";
-  return lines.join("\n") + "\n";
+  return !sdk && measured ? lines.join("\n") + "\n" : "";
 }
 
 function report(temp) {
@@ -81,13 +81,7 @@ try {
   const { summary, detail = "" } = report(temp);
   mkdirSync(output, { recursive: true });
   writeFileSync(join(output, "coverage.txt"), summary + "\n" + detail);
-  console.log(summary);
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    appendFileSync(
-      process.env.GITHUB_STEP_SUMMARY,
-      `## SDK diff coverage\n\n${summary}\n\n`,
-    );
-  }
+  publishSummary("SDK diff coverage", [summary]);
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

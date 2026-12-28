@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Extractor, ExtractorConfig } from "@microsoft/api-extractor";
+import { publishSummary } from "./summary.mjs";
 
 const [base, output] = process.argv.slice(2);
 if (!base || !output)
@@ -73,7 +74,7 @@ function extract(checkout, side) {
 
 extract(base, "base");
 extract(".", "current");
-const summary = ["## SDK API changes (advisory)", ""];
+const summary = [];
 for (const [name, entry] of Object.entries(entries)) {
   const diff = `${name}.diff`;
   const { error, status } = spawnSync(
@@ -97,6 +98,4 @@ for (const [name, entry] of Object.entries(entries)) {
     `- \`${entry}\` ${status === 0 ? "is unchanged." : `changed. Review \`${diff}\` in the report artifact.`}`,
   );
 }
-console.log(summary.join("\n"));
-if (process.env.GITHUB_STEP_SUMMARY)
-  appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join("\n") + "\n\n");
+publishSummary("SDK API changes (advisory)", summary);
