@@ -152,7 +152,6 @@ jobs:
           script: |
             set -euo pipefail
             python3 -I - <<'PY'
-            import errno
             import os
             import shutil
             import stat
@@ -171,13 +170,15 @@ jobs:
                     fd = child
                 return fd
 
+            def regular(info):
+                return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
             reports = open_directory(os.environ["REPORT_DIRECTORY"])
             # Both publishers read this directory, even after a partial run.
             for name in os.listdir(reports):
                 if name not in ("result.json", "scan.log", "export.log", "results.sarif"):
                     raise SystemExit("Unexpected file in the report directory.")
-                info = os.stat(name, dir_fd=reports, follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                if not regular(os.lstat(name, dir_fd=reports)):
                     raise SystemExit("Expected a regular, unlinked report file.")
             try:
                 scan = open_directory(os.environ["SCAN_DIRECTORY"])
@@ -185,16 +186,16 @@ jobs:
                 raise SystemExit(0)  # The scan may have failed before writing reports.
             for name in ("report.md", "scan-manifest.json", "findings.json"):
                 try:
-                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=scan)
-                except OSError as exc:
-                    if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENXIO):
-                        continue
-                    raise
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    os.close(fd)
+                    selected = os.lstat(name, dir_fd=scan)
+                except FileNotFoundError:
                     continue
+                if not regular(selected):
+                    continue
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=scan)
                 with os.fdopen(fd, "rb") as source:
+                    opened = os.fstat(fd)
+                    if not regular(opened) or not os.path.samestat(selected, opened):
+                        raise SystemExit("Scan report changed while opening it.")
                     out = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=reports)
                     with os.fdopen(out, "wb") as dest:
                         shutil.copyfileobj(source, dest)

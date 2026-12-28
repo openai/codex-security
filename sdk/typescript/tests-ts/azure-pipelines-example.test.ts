@@ -211,6 +211,11 @@ test("exports fingerprints and only signals readiness after a successful export"
 const stageTest = test.skipIf(process.platform === "win32");
 const reportsReady = "##vso[task.setvariable variable=reportsReady]true\n";
 
+function expectRejected(result: ReturnType<typeof runStep>) {
+  expect(result.status).not.toBe(0);
+  expect(result.stdout).toBe("");
+}
+
 stageTest("retains only the selected reports", () => {
   const reports = ["findings.json", "report.md", "scan-manifest.json"];
   const result = runStep(collect, {}, [
@@ -244,11 +249,8 @@ stageTest("skips linked reports and retains valid partial scan output", () => {
   const result = runStep(collect, { SCAN_DIRECTORY: scanDir });
   expect(result.status, result.stderr).toBe(0);
   const reports = join(result.directory, "reports");
-  const staged = readdirSync(reports).map((name) => [
-    name,
-    readFileSync(join(reports, name), "utf8"),
-  ]);
-  expect(staged).toEqual([["findings.json", "[]"]]);
+  expect(readdirSync(reports)).toEqual(["findings.json"]);
+  expect(readFileSync(join(reports, "findings.json"), "utf8")).toBe("[]");
   expect(result.stdout).toBe(reportsReady);
 });
 
@@ -267,8 +269,7 @@ stageTest.each(["scan directory", "parent directory"])(
       SCAN_DIRECTORY: parent ? join(linked, "scan") : linked,
     });
     expect(readdirSync(join(result.directory, "reports"))).toEqual([]);
-    expect(result.status).not.toBe(0);
-    expect(result.stdout).toBe("");
+    expectRejected(result);
   },
 );
 
@@ -280,42 +281,31 @@ stageTest("refuses a linked artifact directory even without a scan", () => {
     SCAN_DIRECTORY: join(root, "missing"),
     REPORT_DIRECTORY: linked,
   });
-  expect(result.status).not.toBe(0);
-  expect(result.stdout).toBe("");
+  expectRejected(result);
 });
 
 stageTest("checks existing output before publishing a partial run", () => {
-  const root = temporaryDirectories.create("azure diagnostics ");
-  const reports = join(root, "reports");
-  mkdirSync(reports);
-  const marker = join(root, "fixture");
-  writeFileSync(marker, "synthetic");
+  const reports = temporaryDirectories.create("azure diagnostics ");
   const collectPartial = () =>
     runStep(collect, {
-      SCAN_DIRECTORY: join(root, "missing"),
+      SCAN_DIRECTORY: join(reports, "missing"),
       REPORT_DIRECTORY: reports,
     });
   for (const name of ["scan.log", "result.json", "export.log"])
     writeFileSync(join(reports, name), "synthetic");
   expect(collectPartial().stdout).toBe(reportsReady);
-  symlinkSync(marker, join(reports, "results.sarif"));
-  const result = collectPartial();
-  expect(result.status).not.toBe(0);
-  expect(result.stdout).toBe("");
+  symlinkSync(join(reports, "result.json"), join(reports, "results.sarif"));
+  expectRejected(collectPartial());
 });
 
-stageTest(
-  "refuses unexpected output instead of publishing the whole directory",
-  () => {
-    const reports = temporaryDirectories.create("azure extra ");
-    writeFileSync(join(reports, "other.json"), "{}");
-    const result = runStep(collect, { REPORT_DIRECTORY: reports }, [
-      "report.md",
-    ]);
-    expect(result.status).not.toBe(0);
-    expect(result.stdout).toBe("");
-  },
-);
+stageTest("refuses unexpected output before staging", () => {
+  const reports = temporaryDirectories.create("azure extra ");
+  writeFileSync(join(reports, "other.json"), "{}");
+  expectRejected(
+    runStep(collect, { REPORT_DIRECTORY: reports }, ["report.md"]),
+  );
+  expect(readdirSync(reports)).toEqual(["other.json"]);
+});
 
 test("publishes after a failed scan only if staging succeeds", () => {
   expect(collect.condition).toBe(
