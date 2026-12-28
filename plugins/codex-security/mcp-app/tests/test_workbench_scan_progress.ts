@@ -392,8 +392,10 @@ test(
     }
     assert.deepEqual(refresh(), { scopeFileCount: 2 });
     assert.deepEqual(refresh(), await command("update-progress", args));
-    await writeFile(receipt, report.replace('"count":2', '"count":3.0'));
-    assert.deepEqual(refresh(), { scopeFileCount: null });
+    for (const count of ["3.0", "3e0", "9007199254740993", "-1", '"3"']) {
+      await writeFile(receipt, report.replace('"count":2', '"count":' + count));
+      assert.deepEqual(refresh(), { scopeFileCount: null });
+    }
     assert.equal(
       db.prepare("SELECT scope_file_count FROM scan_progress").get()!
         .scope_file_count,
