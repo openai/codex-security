@@ -57,7 +57,12 @@ import {
   snykFileRepositories,
   type CloudFindingsReader,
 } from "./external-findings-read.js";
-import { asRecord, canonicalJson, isRecord } from "./record.js";
+import {
+  asRecord,
+  canonicalJson,
+  canonicalNumber,
+  isRecord,
+} from "./record.js";
 import { notify } from "./value.js";
 import { wizCsvRepositoryUrl } from "./wiz-csv.js";
 import { isWizPackageFinding, wizFindingRepository } from "./wiz-findings.js";
@@ -129,7 +134,6 @@ import {
   type ExternalImportSummary,
 } from "./external-findings.js";
 import {
-  canonicalNumber,
   isCloudImportProvider,
   cloudRepositoryUrlKey,
   validateImportRequest,

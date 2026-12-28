@@ -26,7 +26,7 @@ import {
   withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-import { canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import { notify } from "./value.js";
 import { CLI_NAME, VERSION } from "./version.js";
 import { cloudPublishUrl } from "./cloud-endpoint.js";
@@ -196,7 +196,7 @@ async function publishCloudPayload(
   // Different directories can contain copies of the same sealed report.
   // A lost response is still an attempt, so record it before sending.
   if (dependencies.attemptedPayloads) {
-    const digest = sha256(canonicalJson(payload));
+    const digest = canonicalDigest(payload);
     if (dependencies.attemptedPayloads.has(digest)) {
       throw new CodexSecurityError(
         `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,

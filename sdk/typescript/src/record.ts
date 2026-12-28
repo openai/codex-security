@@ -32,16 +32,10 @@ export function canonicalNumber(token: string, fixedDigits = 21): string {
     if (split >= digits.length) return sign + digits.padEnd(split, "0");
     return sign + digits.slice(0, split) + "." + digits.slice(split);
   }
-  const trailing = digits.slice(1);
-  const scientific = point - 1n;
-  return (
-    sign +
-    digits.charAt(0) +
-    (trailing ? "." + trailing : "") +
-    "e" +
-    (scientific >= 0n ? "+" : "") +
-    scientific
-  );
+  const coefficient =
+    digits.length === 1 ? digits : digits[0] + "." + digits.slice(1);
+  const power = point - 1n;
+  return `${sign}${coefficient}e${power >= 0n ? "+" : ""}${power}`;
 }
 
 /** Check the numeric value JSON emits before parsing can round a raw decimal. */
