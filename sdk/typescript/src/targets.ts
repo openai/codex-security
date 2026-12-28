@@ -80,6 +80,8 @@ export const UNSUPPORTED_GIT_ENVIRONMENT: ReadonlySet<string> = new Set([
 const GIT_REPOSITORY_ENVIRONMENT = new Set([
   ...UNSUPPORTED_GIT_ENVIRONMENT,
   "GIT_CEILING_DIRECTORIES",
+  // Redirects only git config; read the same configuration as other commands.
+  "GIT_CONFIG",
   "GIT_DISCOVERY_ACROSS_FILESYSTEM",
   "GIT_GRAFT_FILE",
   "GIT_IMPLICIT_WORK_TREE",

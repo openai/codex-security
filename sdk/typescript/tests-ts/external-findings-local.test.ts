@@ -1348,7 +1348,7 @@ describe("local normalized scanner findings", () => {
   });
 
   test("reads a remote that is only in the global Git config", async () => {
-    const { git, match, prepareSonar } = await fixture();
+    const { environment, git, match, prepareSonar, root } = await fixture();
     git("remote", "add", "upstream", githubUrl);
     git("config", "--global", "remote.origin.prune", "true");
     expect((await match(githubUrl)).matchesRepositoryRemote).toBe(true);
@@ -1358,11 +1358,20 @@ describe("local normalized scanner findings", () => {
 
     git("remote", "remove", "upstream");
     git("config", "--global", "url.https://github.com/.insteadOf", "gh:");
-    git("config", "--global", "remote.origin.url", githubUrl);
-    git("config", "--global", "--add", "remote.origin.url", "gh:example/two");
+    // The empty value clears the URL before it.
+    for (const url of [githubUrl + "-old", "", githubUrl, "gh:example/two"])
+      git("config", "--global", "--add", "remote.origin.url", url);
     const second = "https://github.com/example/two";
+    // Only git config would read this file.
+    const redirected = join(root, "redirected.gitconfig");
+    await writeFile(
+      redirected,
+      `[remote "origin"]\nurl = ${githubUrl}-other\n`,
+    );
+    Object.assign(environment, { GIT_CONFIG: redirected });
     expect((await match(githubUrl, second)).matchesRepositoryRemote).toBe(true);
-    await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
+    for (const suffix of ["-other", "-old"])
+      await expect(match(githubUrl + suffix)).rejects.toThrow(mismatch);
   });
 
   test.skipIf(process.platform === "win32")(

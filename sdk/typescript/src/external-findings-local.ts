@@ -659,15 +659,20 @@ export async function configuredFetchRemotes(
     // Git lists a remote from the user's own config, but get-url rejects it.
     // ls-remote prints only the first URL of a name, but rewrites any URL.
     // Without a URL it prints the name, which matches no repository.
-    const urls = options.includes("--all")
-      ? await readGit(["config", "--get-all", `remote.${name}.url`]).catch(
-          missingGitValue,
-        )
-      : name;
-    const fetchUrls = urls
-      .split(/\r?\n/u)
-      .map((url) => readGit(["ls-remote", "--get-url", "--", url || name]));
-    return (await Promise.all(fetchUrls)).join("\n");
+    const fetchUrl = (remote: string) =>
+      readGit(["ls-remote", "--get-url", "--", remote]);
+    if (!options.includes("--all")) return fetchUrl(name);
+    const config = await readGit([
+      "config",
+      "--get-all",
+      `remote.${name}.url`,
+    ]).catch(missingGitValue);
+    const values = config.split(/\r?\n/u);
+    // As in Git, an empty value clears the earlier ones.
+    const urls = values.slice(values.lastIndexOf("") + 1);
+    return (
+      await Promise.all((urls.length ? urls : [name]).map(fetchUrl))
+    ).join("\n");
   };
   const remotes: ConfiguredFetchRemote[] = [];
   const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
