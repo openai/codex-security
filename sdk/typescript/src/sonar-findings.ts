@@ -195,6 +195,20 @@ function readPage(value: unknown) {
   };
 }
 
+export function matchesSonarPage(
+  paging: z.infer<typeof sonarPagingSchema>,
+  index: number,
+  count: number,
+  { pageSize, total } = paging,
+) {
+  return (
+    paging.pageIndex === index &&
+    paging.pageSize === pageSize &&
+    paging.total === total &&
+    count === Math.min(pageSize, total - (index - 1) * pageSize)
+  );
+}
+
 function completeQueryPages(values: unknown[]) {
   const pages = values
     .map(readPage)
@@ -205,11 +219,7 @@ function completeQueryPages(values: unknown[]) {
     pages.length !== Math.max(1, Math.ceil(first.total / first.pageSize)) ||
     pages.some(
       ({ paging, issues }, i) =>
-        paging.pageIndex !== i + 1 ||
-        paging.total !== first.total ||
-        paging.pageSize !== first.pageSize ||
-        issues.length !==
-          Math.min(first.pageSize, first.total - i * first.pageSize),
+        !matchesSonarPage(paging, i + 1, issues.length, first),
     )
   )
     throw new Error(
