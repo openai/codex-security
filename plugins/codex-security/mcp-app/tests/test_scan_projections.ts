@@ -501,13 +501,13 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
 });
 
 test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directories and links", async (t) => {
-  const temporary = testDirectories(t);
-  const root = await temporary.create("sarif-source-");
+  const root = await testDirectories(t).create("sarif-source-");
   const source = join(root, "src");
   await mkdir(source);
   await writeFile(join(source, "control.ts"), "root control\n");
   await writeFile(join(source, "legacy.ts"), Buffer.from([0xff, 0x0a]));
-  const paths = ["src/control.ts", "src/legacy.ts", "missing.ts", "src"];
+  await writeFile(join(source, ".git"), "gitdir: ../private\n");
+  const paths = ["src/control.ts", "src/legacy.ts", "none", "src", "src/.git"];
   if (process.platform !== "win32") {
     await symlink(join(source, "control.ts"), join(root, "alias.ts"));
     paths.push("alias.ts");

@@ -3812,8 +3812,9 @@ codex-security export /path/to/scan-results --source-root . --output results.sar
 
 The `.` selects the current directory as the source root. Its source files must
 be unchanged since the scan. `--source-root` is supported only for SARIF.
-On Windows, locations with unsafe path components, such as stream or reserved
-device names, remain in the report without a source-line fingerprint.
+Locations inside Git or Subversion metadata remain in the report without a
+source-line fingerprint. On Windows this also applies to unsafe components such
+as stream or reserved device names.
 
 In SARIF, read the scan ID from `runs[].properties.codexSecurityScanId`.
 For older, unmodified exports, fall back to `runs[].automationDetails.id`.

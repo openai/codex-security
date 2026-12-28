@@ -28,7 +28,7 @@ import {
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { portableRelativePath } from "./contract-values.ts";
 import { fsPath } from "./helpers/helper-files.ts";
-import { ancestors } from "./helpers/inventory-paths.ts";
+import { ancestors, isSourceMetadata } from "./helpers/inventory-paths.ts";
 import {
   isWindowsUnsafePathComponent,
   windowsUnsafePathComponent,
@@ -37,8 +37,9 @@ import {
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
 
-// A normalized report location can name a Windows stream or device.
-export function unsafeWindowsLocation(path: string) {
+// Report locations can refer to metadata, Windows streams or devices.
+export function unsafeSourceLocation(path: string) {
+  if (isSourceMetadata(path.toLowerCase())) return true;
   return windows && path.split("/").some(isWindowsUnsafePathComponent);
 }
 
