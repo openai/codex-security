@@ -12066,13 +12066,23 @@ async function createPatchPullRequest(
     selection.target,
     signal,
   );
-  const branch = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
+  const name = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
   const body =
     patchRisk === undefined
       ? introduction
       : `${introduction}\n\n## Patch risk assessment\n\n${patchRisk.summary}`;
   const run = (args: string[]) =>
     dependencies.runRepositoryCommand("git", args, repository);
+  // An earlier patch for the same scan or issue keeps its branch.
+  const refs = await run([
+    "for-each-ref",
+    "--format=%(refname:lstrip=-2)",
+    "refs/heads/codex-security/",
+    "refs/remotes/origin/codex-security/",
+  ]);
+  const existing = new Set(refs.split(/\r?\n/u));
+  let branch = name;
+  for (let n = 2; existing.has(branch); n++) branch = `${name}-${n}`;
   stderr.write(
     `Creating a draft pull request or merge request for ${status} patches...\n`,
   );

@@ -2254,6 +2254,53 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
     );
   });
 
+  test("publishes each finding of a scan in its own pull request", async () => {
+    const source = Object.fromEntries(
+      [1, 2, 3].map((id) => [`src/finding-${id}.ts`, "unsafe\n"]),
+    );
+    const f = await publicationFixtures(source, ["high", "high", "high"]);
+    const patch = async (id: number) => {
+      f.git("switch", "main");
+      const file = `src/finding-${id}.ts`;
+      const outcome = await runWorkflow(
+        ["patch", `occ_${id}`, "--scan", "scan-1", "--create-pr", "--json"],
+        {
+          ...f,
+          onCodex: async (_args, output) => {
+            await writeFile(join(f.currentDirectory, file), "fixed\n");
+            completePatch(output, { files: [file] });
+            return 0;
+          },
+          onRepositoryCommand: (cmd, args, cwd, options) =>
+            cmd === "git"
+              ? runGitRepositoryCommand(cmd, args, cwd, options)
+              : args[1] === "create"
+                ? "https://github.example.test/example/repository/pull/1"
+                : "[]",
+        },
+      );
+      expect(outcome.exitCode, outcome.stderr).toBe(0);
+      const { pullRequest } = JSON.parse(outcome.stdout);
+      expect(
+        repositoryGit(f.remote)(
+          "diff",
+          "--name-only",
+          "main",
+          pullRequest.branch,
+        ),
+      ).toBe(file);
+      return pullRequest.branch;
+    };
+    f.git("push", "origin", "main");
+    expect(await patch(1)).toBe(branch);
+    // A local branch and a branch that is only known at origin both keep their name.
+    f.git("update-ref", "-d", `refs/remotes/origin/${branch}`);
+    expect(await patch(2)).toBe(`${branch}-2`);
+    f.git("switch", "main");
+    f.git("branch", "-D", `${branch}-2`);
+    expect(await patch(3)).toBe(`${branch}-3`);
+  });
+
   function expectUncommittedPatch(
     git: ReturnType<typeof repositoryGit>,
     parent: string,
