@@ -98,11 +98,13 @@ function installLines(recipe: string, name = "ffmpeg") {
 test("a build cites the first install of a package in each stage and consuming file", () => {
   const recipe = [
     "# syntax = docker/dockerfile:1.7",
-    "FROM debian:stable AS build",
+    "FROM --platform=$BUILDPLATFORM debian:stable AS build",
     "RUN apt-get -y install xz-utils g++ libstdc++6 ffmpeg",
     "RUN apt-get install -y ffmpeg",
-    "FROM alpine",
+    'from  --platform="linux/arm64/v8"  alpine',
     "RUN apk --no-cache add R libstdc++ ffmpeg",
+    "FrOm\tregistry.example:5000/team/debian:stable\tAs\tpackage",
+    "RUN apt-get install ffmpeg",
     "FROM scratch AS final",
     "COPY --from=build /work/output /app",
     "COPY <<EOF /example",
@@ -115,6 +117,7 @@ test("a build cites the first install of a package in each stage and consuming f
       [
         [3, "stage build", `${file}#FROM line 2`],
         [6, "stage at line 5", `${file}#FROM line 5`],
+        [8, "stage package", `${file}#FROM line 7`],
       ].map(([line, name, scope]) => ({
         source: file,
         line,
@@ -205,6 +208,14 @@ test("only complete literal RUN instructions in a known stage yield build facts"
     "RUN cat <<'EOF'\nRUN apt-get install ffmpeg\nEOF",
     "LABEL example=\\\nRUN apt-get install ffmpeg",
     'SHELL ["/bin/echo"]\nRUN apt-get install ffmpeg',
+    "FROM --platform=${TARGETPLATFORM} ${BASE}\nRUN apt-get install ffmpeg",
+    "FROM --platform= debian\nRUN apt-get install ffmpeg",
+    "FROM --platform linux/amd64 debian\nRUN apt-get install ffmpeg",
+    "FROM --platform=linux/amd64\nRUN apt-get install ffmpeg",
+    'FROM --platform="linux/amd64 debian\nRUN apt-get install ffmpeg',
+    "FROM --platform=linux/amd64\\ debian\nRUN apt-get install ffmpeg",
+    "FROM --PLATFORM=linux/amd64 debian\nRUN apt-get install ffmpeg",
+    "FROM --unknown=1 debian\nRUN apt-get install ffmpeg",
     "FROM ${BASE}\nRUN apt-get install ffmpeg",
     "An example:\n```dockerfile\nFROM debian\nRUN apt-get install ffmpeg\n```",
   ]) {

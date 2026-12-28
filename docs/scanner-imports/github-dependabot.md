@@ -73,7 +73,8 @@ Each finding records the matched package, ecosystem, manifest path, affected
 version range, advisory IDs and first patched version when available. The URL
 opens the repository alert. Severity comes from the matched package vulnerability,
 which can differ from the advisory’s overall severity. The native alert retains
-GitHub’s state and timestamps. The reader requires
+GitHub’s state and timestamps. An invalid or missing `updated_at` rejects the
+page. Keep GitHub’s original `YYYY-MM-DD` date and time. The reader also requires
 repository-relative manifest paths and rejects conflicting alert identities,
 packages or ranges. For `pip`, it matches [Python distribution names](https://packaging.python.org/en/latest/specifications/name-normalization/) across the three records and retains GitHub’s reported spellings.
 
