@@ -1,4 +1,4 @@
-import { compareDotted, compareNumericParts } from "./numeric-version.js";
+import { compareNumericParts, numericParts } from "./numeric-version.js";
 
 // Up to four numbers and an optional stability, such as v1.2 or 1.2.0-RC1.
 const release =
@@ -18,7 +18,7 @@ function parse(version: string) {
   if (!numeric) return;
   const name = stability.toLowerCase();
   return {
-    numeric,
+    numeric: numericParts(numeric),
     rank: stabilities.findIndex((names) => names.includes(name)),
     serial: name === "stable" ? [] : (serial.match(/\d+/gu) ?? []).map(BigInt),
   };
@@ -29,7 +29,7 @@ export function compareComposerVersions(left: string, right: string) {
   const b = parse(right);
   if (!a || !b) return;
   return (
-    compareDotted(a.numeric, b.numeric) ||
+    compareNumericParts(a.numeric, b.numeric) ||
     a.rank - b.rank ||
     // beta precedes beta0.
     compareNumericParts(a.serial, b.serial, -1)

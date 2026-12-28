@@ -1,4 +1,4 @@
-import { compareNumericParts, order } from "./numeric-version.js";
+import { compareNumericParts, numericParts, order } from "./numeric-version.js";
 
 // PEP 440 allows spelling variants such as 1.0-alpha1, 1.0a1 and v1.0a1.
 const versionPattern = new RegExp(
@@ -28,7 +28,7 @@ function parse(version: string) {
   } = parts;
   return {
     epoch: BigInt(epoch ?? 0),
-    release: release!.split(".").map(BigInt),
+    release: numericParts(release!),
     pre: pre?.toLowerCase(),
     serial: BigInt(serial ?? 0),
     post: post === undefined ? undefined : BigInt(post),

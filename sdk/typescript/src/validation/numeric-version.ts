@@ -1,3 +1,8 @@
+// Each ecosystem validates its own grammar before parsing the dotted release.
+export function numericParts(core: string) {
+  return core.split(".").map(BigInt);
+}
+
 export function order(a: bigint | number, b: bigint | number) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -13,12 +18,4 @@ export function compareNumericParts(
     if (diff) return diff;
   }
   return 0;
-}
-
-// Convert the numeric cores only after both versions match their release grammar.
-export function compareDotted(a: string, b: string) {
-  return compareNumericParts(
-    a.split(".").map(BigInt),
-    b.split(".").map(BigInt),
-  );
 }
