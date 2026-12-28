@@ -52,3 +52,11 @@ export function windowsUnsafePathComponent(path: string): string | undefined {
     .split(/[\\/]/u)
     .find(isWindowsUnsafePathComponent);
 }
+
+// A normalized report location can name a Windows stream or device.
+export function unsafeWindowsLocation(path: string): boolean {
+  return (
+    process.platform === "win32" &&
+    path.split("/").some(isWindowsUnsafePathComponent)
+  );
+}

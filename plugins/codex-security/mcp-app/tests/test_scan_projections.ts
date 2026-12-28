@@ -525,10 +525,10 @@ test("Windows SARIF export keeps stream locations without reading them for line 
     { define: { "process.platform": '"win32"' } },
   );
   const root = await testDirectories(t).create("sarif-stream-");
-  const paths = ["source.ts", "source.ts:notes"];
+  const streamPath = "source.ts:notes";
   await writeFile(join(root, "source.ts"), "root control\n");
   if (process.platform !== "win32") {
-    const location = { path: "source.ts:notes", startLine: 1 };
+    const location = { path: streamPath, startLine: 1 };
     await writeFile(join(root, location.path), "fixture notes\n");
     assert.ok(
       (await sarifSourceHashes(Buffer.from(root), [location])).has(location),
@@ -536,7 +536,7 @@ test("Windows SARIF export keeps stream locations without reading them for line 
   }
   const lookup = t.mock.method(fs, "lstatSync");
   syncBuiltinMocks(t);
-  const findings = paths.map((path, i) => ({
+  const findings = ["source.ts", streamPath].map((path, i) => ({
     ...issue,
     occurrenceId: `occ_${i}`,
     locations: [{ path, startLine: 1 }],
@@ -549,19 +549,15 @@ test("Windows SARIF export keeps stream locations without reading them for line 
   const [source, stream] = JSON.parse(output).runs[0].results;
   assert.ok(
     !lookup.mock.calls.some(({ arguments: [path] }) =>
-      String(path).endsWith("source.ts:notes"),
+      String(path).endsWith(streamPath),
     ),
   );
   assert.equal(
     source.partialFingerprints.primaryLocationLineHash,
     "41499a4b14756ba2:1",
   );
-  assert.equal(
-    decodeURIComponent(
-      stream.locations[0].physicalLocation.artifactLocation.uri,
-    ),
-    "source.ts:notes",
-  );
+  const { uri } = stream.locations[0].physicalLocation.artifactLocation;
+  assert.equal(decodeURIComponent(uri), streamPath);
   assert.deepEqual(stream.partialFingerprints, {
     "codexSecurity/v1": "source",
   });

@@ -10,7 +10,7 @@ import {
   sameVersion,
   type ScanFile,
 } from "./scan-read-root.js";
-import { isWindowsUnsafePathComponent } from "./windows-path.js";
+import { unsafeWindowsLocation } from "./windows-path.js";
 
 // Stop as soon as the last cited line exists. A trailing newline ends the
 // preceding line, including when a CRLF pair straddles two reads.
@@ -68,8 +68,7 @@ export async function sourceReferenceWarnings(
         if (
           !path ||
           isSourceMetadata(path.toLowerCase()) ||
-          (process.platform === "win32" &&
-            path.split("/").some(isWindowsUnsafePathComponent)) ||
+          unsafeWindowsLocation(path) ||
           (selected && !selected(path))
         )
           continue;
