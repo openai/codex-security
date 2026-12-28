@@ -486,6 +486,7 @@ test("bounds Maven substitutions without losing siblings or long literal module 
     modules(path) +
       `<properties><p>${half}</p><pair>\${p}\${p}</pair><long>\${pair}\${p}</long></properties>` +
       dependencies(
+        dependency("prefix", half + half + "${p}"),
         dependency("amplified", "${pair}".repeat(8)),
         dependency("nested", "${long}"),
         dependency("exact", "${pair}"),
@@ -502,12 +503,11 @@ test("bounds Maven substitutions without losing siblings or long literal module 
       [path + "/pom.xml", parseProject(path + "/pom.xml", lib)],
     ]),
   );
-  expect(unresolved).toEqual([
-    "org.example:amplified",
-    "org.example:middle",
-    "org.example:nested",
-    "org.example:suffix",
-  ]);
+  expect(unresolved).toEqual(
+    ["amplified", "middle", "nested", "prefix", "suffix"].map(
+      (name) => "org.example:" + name,
+    ),
+  );
   expect(packages.get("pom.xml")).toEqual([
     { ecosystem: "Maven", name: "org.example:exact", version: half + half },
   ]);

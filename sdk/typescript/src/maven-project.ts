@@ -173,7 +173,7 @@ function interpolator(chain: readonly Project[]) {
       values.set(name, value);
   }
 
-  const expanded = new Map<string, string | undefined>();
+  const expanded = new Map<string, string>();
   const reference = /\$\{([^{}]+)\}/gu;
   const frame = (name: string, value: string) => ({
     name,
@@ -181,7 +181,7 @@ function interpolator(chain: readonly Project[]) {
     offset: 0,
     result: "",
   });
-  function expand(value: string | undefined): string | undefined {
+  return function expand(value: string | undefined): string | undefined {
     if (!value?.includes("${")) return value || undefined;
     const pending = [frame("", value)];
     const limit = 256;
@@ -191,7 +191,7 @@ function interpolator(chain: readonly Project[]) {
       const match = reference.exec(current.value);
       const end = match?.index ?? current.value.length;
       const size = current.result.length + end - current.offset;
-      if (size > limit) return;
+      if (size > limit || (match && size === limit)) return;
       if (!match) {
         const result = current.result + current.value.slice(current.offset);
         if (!current.name) return result;
@@ -200,11 +200,10 @@ function interpolator(chain: readonly Project[]) {
         continue;
       }
       const name = match[1]!;
-      if (!expanded.has(name)) {
-        // Mark pending properties unresolved for cycles and early exits.
-        expanded.set(name, undefined);
-        const raw = values.get(name);
-        if (!raw) return;
+      const raw = values.get(name);
+      if (raw) {
+        // Pending properties stay absent from both maps until resolved.
+        values.delete(name);
         pending.push(frame(name, raw));
         continue;
       }
@@ -213,8 +212,7 @@ function interpolator(chain: readonly Project[]) {
       current.result += current.value.slice(current.offset, end) + replacement;
       current.offset = reference.lastIndex;
     }
-  }
-  return expand;
+  };
 }
 
 function extension(type: string | undefined) {
