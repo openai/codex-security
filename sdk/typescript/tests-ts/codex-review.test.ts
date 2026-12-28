@@ -19,7 +19,7 @@ import type {
 import { isReviewRefusal } from "../src/deduplication/refusal.js";
 import { waitForRetry } from "../src/deduplication/retry.js";
 import { FindingWorkflow } from "../src/finding-workflow.js";
-import { resolveCodexCommand } from "../src/runtime.js";
+import { canonicalConfigPath, resolveCodexCommand } from "../src/runtime.js";
 import { environmentEntry } from "../src/scan-comparison.js";
 import { VERSION } from "../src/version.js";
 import { parseJsonLines } from "./support/json.js";
@@ -690,8 +690,8 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
     filesystem: {
       [server.home]: literalDeny,
       [server.gh]: literalDeny,
-      [session.cwd]: literalDeny,
-      [join(homedir(), ".ssh")]: literalDeny,
+      [await canonicalConfigPath(session.cwd)]: literalDeny,
+      [await canonicalConfigPath(join(homedir(), ".ssh"))]: literalDeny,
       [join(server.root, "state", "codex-home")]: literalDeny,
       [join(server.root, "state", "workbench.sqlite3")]: literalDeny,
       [join(server.root, "state", "workbench.sqlite3-wal")]: literalDeny,

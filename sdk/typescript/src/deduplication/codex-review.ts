@@ -268,14 +268,11 @@ export class CodexReviewRunner {
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",
       );
-      const codexHomes = new Set([
+      const filesystem: JsonObject = {};
+      for (const path of new Set([
         this.originalCodexHome,
         configuredCodexHome(environment),
         codexSecurityCredentialHome(environment),
-      ]);
-      const filesystem: JsonObject = {};
-      for (const path of [
-        ...(await Promise.all([...codexHomes].map(canonicalConfigPath))),
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
         environmentEntry(environment, "GH_CONFIG_DIR") ||
@@ -284,9 +281,10 @@ export class CodexReviewRunner {
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
         directory,
-      ]) {
+      ])) {
         // A scoped "." keeps paths literal even when they contain glob syntax.
-        filesystem[resolve(expandHome(path, environment))] = { ".": "deny" };
+        const root = await canonicalConfigPath(expandHome(path, environment));
+        filesystem[root] = { ".": "deny" };
       }
       const permissions = { extends: ":read-only", filesystem };
       args.push(
