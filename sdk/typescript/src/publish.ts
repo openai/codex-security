@@ -1524,10 +1524,8 @@ async function runPublicationCodex(
     let partialLine = "";
     let termination: Promise<void> | undefined;
     let forcedTermination: ReturnType<typeof setTimeout> | undefined;
-    let cancellationRequested = false;
     const onAbort = (): void => {
-      if (cancellationRequested) return;
-      cancellationRequested = true;
+      if (termination) return;
       termination = terminatePublicationProcess(child, signal);
       forcedTermination = setTimeout(() => {
         terminatePublicationProcessGroup(child, "SIGKILL");
@@ -1575,7 +1573,7 @@ async function runPublicationCodex(
     child.stdin.on("error", () => undefined);
     child.once("close", (code, terminationSignal) => {
       void (termination ?? Promise.resolve()).finally(() => {
-        if (cancellationRequested && process.platform !== "win32") {
+        if (termination && process.platform !== "win32") {
           terminatePublicationProcessGroup(child, "SIGKILL");
         }
         cleanup();
