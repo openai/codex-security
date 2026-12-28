@@ -121,10 +121,7 @@ export async function bindPatchToolPath(
     process.platform === "linux" ? [...writable, "/proc"] : writable;
   const cwd = process.cwd();
   const windows = process.platform === "win32";
-  const entries = (searchPath(process.env) ?? "")
-    .split(delimiter)
-    .map((entry) => (windows ? entry.replace(/^"|"$/gu, "") : entry))
-    .filter(Boolean);
+  const entries = searchEntries(searchPath(process.env));
   const view = inventoryToolPath(
     entries.join(delimiter) || (windows ? "" : "/dev/null"),
     cwd,
@@ -186,6 +183,15 @@ function searchPath(
   );
 }
 
+function searchEntries(path = "") {
+  const entries = path
+    .split(delimiter)
+    .map((entry) =>
+      process.platform === "win32" ? entry.replace(/^"(.*)"$/su, "$1") : entry,
+    );
+  return [...new Set(entries.filter(Boolean))];
+}
+
 export async function resolveTrustedExecutable(
   candidate: string,
   environment: Readonly<Record<string, string | undefined>>,
@@ -232,15 +238,7 @@ export async function inspectTrustedExecutable(
         : "/usr/bin:/bin"
       : undefined);
   const entries: string[] = [];
-  for (let entry of path?.split(delimiter) ?? []) {
-    if (
-      process.platform === "win32" &&
-      entry.startsWith('"') &&
-      entry.endsWith('"')
-    ) {
-      entry = entry.slice(1, -1);
-    }
-    if (entry.length === 0) continue;
+  for (const entry of searchEntries(path)) {
     const canonical = await realpath(entry).catch(() => null);
     if (canonical === null || isProtected(canonical)) continue;
     // A directory containing the separator can be on PATH through a safe alias.
