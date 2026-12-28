@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import {
   tenableReportFormat,
   tenableSourceRepository,
@@ -29,7 +30,11 @@ import {
   readGitRemoteNames,
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
-import { CodexSecurityError, errorMessage } from "./errors.js";
+import {
+  CodexSecurityError,
+  InvalidTargetError,
+  errorMessage,
+} from "./errors.js";
 import {
   externalImportDisposition,
   requireIdentity,
@@ -771,13 +776,35 @@ export async function requireMatchingRepository(
   return allSourcesMatched;
 }
 
+/** @internal Bind previews and deferred writes to the selected checkout. */
+export async function selectLocalImportRepository(
+  requested: string,
+  signal?: AbortSignal,
+) {
+  const selected = await abortable(
+    () => stat(requested, { bigint: true }).catch(() => null),
+    signal,
+  );
+  return async (repository: string) => {
+    const destination = await abortable(
+      () => stat(repository, { bigint: true }),
+      signal,
+    );
+    if (selected?.dev !== destination.dev || selected.ino !== destination.ino)
+      throw new InvalidTargetError(
+        `Repository path changed while reading external findings: ${requested}`,
+      );
+  };
+}
+
 /** @internal Resolve and protect the local checkout and workbench state directory. */
 async function localContext<Mode extends "read" | "import">(
   selectedRepository: string,
   dependencies: LocalExternalImportDependencies,
   mode: Mode,
 ) {
-  dependencies.signal?.throwIfAborted();
+  const { signal } = dependencies;
+  signal?.throwIfAborted();
   const environment = workbenchEnvironment(
     dependencies.environment ?? process.env,
   );
@@ -786,37 +813,36 @@ async function localContext<Mode extends "read" | "import">(
     process.cwd(),
     environment,
   );
-  const path = await abortable(
-    () => resolveParentTraversal(requested),
-    dependencies.signal,
-  );
+  const path = await abortable(() => resolveParentTraversal(requested), signal);
   const repository =
     mode === "read"
-      ? await abortable(() => canonicalConfigPath(path), dependencies.signal)
-      : await normalizeRepository(path, dependencies.signal);
+      ? await abortable(() => canonicalConfigPath(path), signal)
+      : await normalizeRepository(path, signal);
+  const verify =
+    mode === "import"
+      ? (dependencies.verifyRepository ??
+        (await selectLocalImportRepository(repository, signal)))
+      : undefined;
   const lexicalPath = resolve(requested);
   const lexicalRepository =
     lexicalPath === resolve(path)
       ? repository
-      : await abortable(
-          () => canonicalConfigPath(lexicalPath),
-          dependencies.signal,
-        );
+      : await abortable(() => canonicalConfigPath(lexicalPath), signal);
   async function protect(paths: readonly string[]) {
     const roots = [...new Set(paths)];
     const state = await abortable(
       () => canonicalizeModelSafePath(environment.CODEX_SECURITY_STATE_DIR),
-      dependencies.signal,
+      signal,
     );
     requireOutputOutsideRepositories(roots, state, "runtime");
     return roots;
   }
   const gitRoots = await abortable(
     () =>
-      commandGitProtectionRoots(path, environment, dependencies.signal, {
+      commandGitProtectionRoots(path, environment, signal, {
         requestedPaths: [lexicalPath, lexicalRepository],
       }),
-    dependencies.signal,
+    signal,
   );
   const protectedRoot = await protect([
     repository,
@@ -824,10 +850,10 @@ async function localContext<Mode extends "read" | "import">(
     ...gitRoots,
   ]);
   const options = {
-    pluginRoot: await abortable(() => bundledPluginRoot(), dependencies.signal),
+    pluginRoot: await abortable(() => bundledPluginRoot(), signal),
     environment,
     protectedRoot,
-    signal: dependencies.signal,
+    signal,
     failureMessage: "Could not access imported local findings",
   };
   // Capture bytes now. Recheck the working directory when a deferred import actually runs.
@@ -838,17 +864,17 @@ async function localContext<Mode extends "read" | "import">(
   >(command: K, input: LocalFindingCommands[K]) {
     const payload = JSON.stringify({ repository, ...input });
     return async () => {
-      const { signal, runWorkbench: execute = runWorkbench } = dependencies;
+      const execute = dependencies.runWorkbench ?? runWorkbench;
       signal?.throwIfAborted();
       let roots = protectedRoot;
-      if (mode === "import") {
+      if (verify) {
         const current = await abortable(
           () => localGitProtectionRoots(process.cwd(), environment, signal),
           signal,
         );
         roots = await protect([...roots, ...current]);
         // Confirmation may be deferred. Check the checkout named in the saved payload.
-        await dependencies.verifyRepository?.(repository);
+        await verify(repository);
       }
       return abortable(() => {
         signal?.throwIfAborted();

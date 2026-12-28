@@ -1,7 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { $ } from "bun";
 import * as fs from "node:fs/promises";
-import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
@@ -21,15 +20,9 @@ const dependabotPreview = {
   findings: [{ source_finding_id: dependabot + "/1" }],
 };
 
-const localImport = (file: string, repository = ".") => [
-  "publish",
-  "findings",
-  file,
-  "--to",
-  "local",
-  "--repository",
-  repository,
-];
+function localImport(file: string, repo = ".") {
+  return ["publish", "findings", file, "--to", "local", "--repository", repo];
+}
 
 async function fixture(remote?: string) {
   const local = await localFindingsFixture({ remote });
@@ -59,9 +52,9 @@ test.skipIf(process.platform !== "linux")(
 test("replacing an export after scanner detection cannot change the previewed evidence", async () => {
   await using local = await fixture(remote);
   const file = join(local.root, "report.json");
-  await writeFile(file, gzipSync(JSON.stringify([importedAlert()])));
+  await fs.writeFile(file, gzipSync(JSON.stringify([importedAlert()])));
   local.deps.prepareLocalExternalImport = async (path, options, settings) => {
-    await writeFile(path, dependabotReport);
+    await fs.writeFile(path, dependabotReport);
     return prepareLocalExternalImport(path, options, settings);
   };
   const args = [
@@ -88,7 +81,7 @@ test("auto-detection keeps a local import bound to the checkout selected before 
   const linkType = process.platform === "win32" ? "junction" : "dir";
   await fs.symlink(local.repository, link, linkType);
   const file = join(link, "report.json");
-  await writeFile(file, dependabotReport);
+  await fs.writeFile(file, dependabotReport);
   const args = [...localImport(file, link), "--source-key", sourceKey];
   const preview = await expectCliExit(
     0,
@@ -133,7 +126,7 @@ test("reusing a path for another Tenable asset never reuses the previous source 
     "--dry-run",
     "--json",
   ];
-  await writeFile(file, JSON.stringify({ ...selection, findings: [row] }));
+  await fs.writeFile(file, JSON.stringify({ ...selection, findings: [row] }));
   const first = await expectCliExit(
     0,
     [...args, "--source-key", "tenant/asset-a"],
@@ -144,7 +137,7 @@ test("reusing a path for another Tenable asset never reuses the previous source 
     source_key: "tenant/asset-a",
   });
   const next = "10000000-0000-4000-8000-000000000002";
-  await writeFile(
+  await fs.writeFile(
     file,
     JSON.stringify({
       ...selection,

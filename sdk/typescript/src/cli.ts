@@ -226,10 +226,7 @@ import {
 import { prepareStoredImportPublication } from "./stored-findings-publication.js";
 import { detectScannerProvider } from "./scanner-detection.js";
 import { withScannerInput } from "./scanner-import.js";
-import {
-  prepareLocalExternalImport,
-  selectLocalImportRepository,
-} from "./external-findings-import.js";
+import { prepareLocalExternalImport } from "./external-findings-import.js";
 import { continuumRowErrors } from "./private-finding-import.js";
 import {
   collectContinuumFinding,
@@ -241,6 +238,7 @@ import {
 import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
   readLocalExternalFindings,
+  selectLocalImportRepository,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import type { collectSonarIssues } from "./sonar-collector.js";

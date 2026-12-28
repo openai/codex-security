@@ -5,6 +5,7 @@ import { access, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, spyOn, test } from "bun:test";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
+import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import { readVendorFindings } from "../src/wiz-findings.js";
 import {
   expectLookupCancellation,
@@ -85,10 +86,16 @@ test("a deferred import rechecks the previewed checkout before storing findings"
   await using other = await report();
   await f.writeJson([packageRecord]);
   const prepared = await f.prepare();
+  const normalized = await prepareNormalizedLocalImport(
+    { read: 1, findings: prepared.preview.findings, excluded: [] },
+    { ...selection, repository: f.repository },
+    { environment: f.environment },
+  );
   const original = join(f.root, "original");
   await rename(f.repository, original);
   await rename(other.repository, f.repository);
-  await expect(prepared.import()).rejects.toThrow("Repository path changed");
+  for (const pending of [prepared, normalized])
+    await expect(pending.import()).rejects.toThrow("Repository path changed");
   await absent(f.stateDirectory);
   await rename(f.repository, other.repository);
   await rename(original, f.repository);

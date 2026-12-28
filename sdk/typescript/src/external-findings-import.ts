@@ -1,5 +1,3 @@
-import { stat } from "node:fs/promises";
-import { InvalidTargetError } from "./errors.js";
 import {
   cloudRepositoryUrlKey,
   repositoryUrlKey,
@@ -12,6 +10,7 @@ import {
 import {
   distinctSourceRepositories,
   prepareLocalImport,
+  selectLocalImportRepository,
   type LocalExternalImportDependencies,
   type NormalizedLocalImportOptions,
 } from "./external-findings-local.js";
@@ -26,31 +25,6 @@ export interface LocalExternalImportOptions
   extends
     Omit<NormalizedLocalImportOptions, "provider">,
     ExternalFindingsReaderOptions {}
-
-/** @internal Capture the checkout before reading any report bytes. */
-export async function selectLocalImportRepository(
-  requested: string,
-  signal?: AbortSignal,
-) {
-  const selected = await abortable(
-    () => stat(requested, { bigint: true }).catch(() => null),
-    signal,
-  );
-  return async (repository: string) => {
-    const destination = await abortable(
-      () => stat(repository, { bigint: true }),
-      signal,
-    );
-    if (
-      !selected ||
-      selected.dev !== destination.dev ||
-      selected.ino !== destination.ino
-    )
-      throw new InvalidTargetError(
-        `Repository path changed while reading external findings: ${requested}`,
-      );
-  };
-}
 
 /** Read an installed vendor format and prepare it for the local workbench. */
 export async function prepareLocalExternalImport(
