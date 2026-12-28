@@ -14,6 +14,7 @@ import {
 } from "../scan-comparison.js";
 import {
   appServerTurnId,
+  canonicalConfigPath,
   codexSecurityCredentialHome,
   codexSecurityStateDirectory,
   executablePathForSpawn,
@@ -274,7 +275,7 @@ export class CodexReviewRunner {
       ]);
       const filesystem: JsonObject = {};
       for (const path of [
-        ...codexHomes,
+        ...(await Promise.all([...codexHomes].map(canonicalConfigPath))),
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
         environmentEntry(environment, "GH_CONFIG_DIR") ||

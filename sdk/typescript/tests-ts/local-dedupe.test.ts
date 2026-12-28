@@ -1,7 +1,7 @@
 import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
 import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { writeFile, mkdir } from "node:fs/promises";
+import { writeFile, mkdir, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import * as timers from "node:timers/promises";
 import { onTestFinished, expect, mock, spyOn, test } from "bun:test";
@@ -535,12 +535,14 @@ test.each([
 test("preserves home settings when a review selects the managed login", async () => {
   const f = await fixture();
   const ambientHome = join(f.root, "original[1]");
+  const alias = join(f.root, "alias");
   const environment = {
     ...f.environment,
-    ...loopbackCodexEnvironment(ambientHome),
+    ...loopbackCodexEnvironment(alias),
   };
   const managedHome = await prepareCodexSecurityCredentialHome(environment);
   await mkdir(ambientHome);
+  await symlink(ambientHome, alias, "junction");
   for (const home of [ambientHome, managedHome])
     await writeFile(
       join(home, "config.toml"),
@@ -563,12 +565,10 @@ test("preserves home settings when a review selects the managed login", async ()
   const permission = args.find((arg) =>
     arg.startsWith("permissions.codex_security_review="),
   )!;
-  const policy = parse(permission);
+  const policy = parse(permission)["permissions"];
   for (const home of [ambientHome, managedHome])
     expect(policy).toMatchObject({
-      permissions: {
-        codex_security_review: { filesystem: { [home]: { ".": "deny" } } },
-      },
+      codex_security_review: { filesystem: { [home]: { ".": "deny" } } },
     });
 });
 
