@@ -20,12 +20,9 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 root=$(cd "$(dirname "$0")" && pwd -P)
 out=${1:-"$root/build"}
 apko=${APKO:-apko}; melange=${MELANGE:-melange}
-if ! apko_version=$("$apko" version) || ! grep -Eq '^GitVersion:[[:space:]]+v1\.5\.15$' <<< "$apko_version"; then
-  die 'Expected apko 1.5.15'
-fi
-if ! melange_version=$("$melange" version) || ! grep -Eq '^GitVersion:[[:space:]]+v0\.66\.3$' <<< "$melange_version"; then
-  die 'Expected melange 0.66.3'
-fi
+# Drain version output so pipefail also checks the tool's exit status.
+"$apko" version | grep -E '^GitVersion:[[:space:]]+v1\.5\.15$' >/dev/null || die 'Expected apko 1.5.15'
+"$melange" version | grep -E '^GitVersion:[[:space:]]+v0\.66\.3$' >/dev/null || die 'Expected melange 0.66.3'
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 24 || (major === 24 && minor < 15)) throw Error("Node 24.15+ required")'
 if [[ -n ${STAGED_PAYLOAD:-} ]]; then
   : "${SCANNER_TARBALL:?Missing scanner release for OS update}"

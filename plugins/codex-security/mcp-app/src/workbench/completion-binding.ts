@@ -157,14 +157,15 @@ export function workbenchCompletionBinding(
   completedAt: string,
   manifest?: unknown,
 ): CompletionBinding {
-  const contract = scanContract(scan);
+  const recipe = scanRecipe(scan);
+  const contract = scanContract(scan, recipe);
   const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
   const saved = asRecord(asRecord(manifest)?.scan);
   const sealed =
     Array.isArray(saved?.artifacts) && saved.artifacts.length > 0
       ? saved
       : undefined;
-  const coverageMode = expectedCoverageMode(scan);
+  const coverageMode = expectedCoverageMode(scan, recipe);
   const target = completionTarget(scan, contract.target, sealed);
   const version = loadedPluginVersion();
   // A pre-existing seal without measurements must remain byte-for-byte intact.
