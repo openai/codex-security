@@ -2138,74 +2138,74 @@ describe("connected Linear publication", () => {
     ).toBe(true);
   });
 
-  test.each(["synchronous", "queued"])(
-    "cleans up after a %s spawn failure without pipes",
-    async (mode) => {
-      const publication = preparedPublication();
-      const injected = dependencies(publication, { runCodex: undefined });
-      const options = {
-        ...OPTIONS,
-        signal: new AbortController().signal,
-        onTelemetry: mock(),
-      };
-      const error =
-        mode === "queued"
-          ? Object.assign(new Error("spawn synthetic-codex EMFILE"), {
-              code: "EMFILE",
-              syscall: "spawn synthetic-codex",
-            })
-          : new TypeError("Invalid spawn arguments");
-      // The typed spawn overload promises pipes even when Node cannot open them.
-      const failSpawn = () => {
-        if (mode === "synchronous") throw error;
-        const child = new childProcess.ChildProcess();
-        process.nextTick(() => child.emit("error", error));
-        return child;
-      };
-      using _spawn = spyOn(childProcess, "spawn").mockImplementationOnce(
-        failSpawn as typeof childProcess.spawn,
-      );
+  test("removes an unused handoff on cancellation just before launch", async () => {
+    const publication = preparedPublication();
+    const controller = new AbortController();
+    const injected = dependencies(publication);
+    const options = {
+      ...OPTIONS,
+      signal: controller.signal,
+      onTelemetry: mock(),
+      onProgress: () => controller.abort("SIGINT"),
+    };
+    await expect(
+      publishScanInternal(publication.scanDirectory, options, injected),
+    ).rejects.toBe("SIGINT");
+    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+      attempted: false,
+      outcome: "canceled",
+    });
+  });
 
-      await expect(
-        publishScanInternal(publication.scanDirectory, options, injected),
-      ).rejects.toMatchObject({ cause: error });
-      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
-      expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
-        outcome: "failed",
-        counts: { created: 0, acknowledged: 0, failed: 1 },
-      });
-    },
-  );
+  test.each([
+    "synchronous",
+    "queued",
+    "ENOENT",
+    ...(process.platform === "win32" ? [] : ["EACCES"]),
+  ])("removes source-bearing handoffs on %s spawn failure", async (mode) => {
+    const publication = preparedPublication();
+    const options = {
+      ...OPTIONS,
+      signal: new AbortController().signal,
+      onTelemetry: mock(),
+    };
+    const persisted = mock(copyPublishedIssues);
+    const executable = join(await temporaryDirectory(), "unavailable-codex");
+    if (mode === "EACCES")
+      await writeFile(executable, "synthetic", { mode: 0o600 });
+    const injected = dependencies(publication, {
+      resolveCodex: () => ({ command: executable }),
+      runCodex: undefined,
+      recordPublishedIssues: persisted,
+    });
+    const error = new Error("synthetic launch failure");
+    const failSpawn = () => {
+      if (mode === "synchronous") throw error;
+      const child = new childProcess.ChildProcess();
+      process.nextTick(() => child.emit("error", error));
+      return child;
+    };
+    using stub =
+      mode === "queued" || mode === "synchronous"
+        ? spyOn(childProcess, "spawn").mockImplementationOnce(
+            failSpawn as typeof childProcess.spawn,
+          )
+        : undefined;
 
-  test.each(process.platform === "win32" ? ["ENOENT"] : ["ENOENT", "EACCES"])(
-    "removes source-bearing handoffs when Codex spawn fails with %s",
-    async (code) => {
-      const publication = preparedPublication();
-      const options = { ...OPTIONS, onTelemetry: mock() };
-      const persisted = mock(copyPublishedIssues);
-      const executable = join(await temporaryDirectory(), "unavailable-codex");
-      if (code === "EACCES")
-        await writeFile(executable, "synthetic", { mode: 0o600 });
-      const injected = dependencies(publication, {
-        resolveCodex: () => ({ command: executable }),
-        runCodex: undefined,
-        recordPublishedIssues: persisted,
-      });
-      await expect(
-        publishScanInternal(publication.scanDirectory, options, injected),
-      ).rejects.toMatchObject({
-        cause: { code },
-        message: expect.stringContaining(executable),
-      });
-      const handoffRoot = publicationHandoffRoot(injected);
-      expect(await readdir(handoffRoot)).toEqual([]);
-      expect(persisted).not.toHaveBeenCalled();
-      expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
-        outcome: "failed",
-        counts: { created: 0, acknowledged: 0, failed: 1 },
-      });
-    },
-  );
+    await expect(
+      publishScanInternal(publication.scanDirectory, options, injected),
+    ).rejects.toMatchObject({
+      cause: stub ? error : { code: mode },
+      message: expect.stringContaining(stub ? error.message : executable),
+    });
+    expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    expect(persisted).not.toHaveBeenCalled();
+    expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+      outcome: "failed",
+      counts: { created: 0, acknowledged: 0, failed: 1 },
+    });
+  });
 
   test.each([
     ["initial handoff-only read", 1, false, false],

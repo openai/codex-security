@@ -18,8 +18,10 @@ import {
   spawnSync,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
+import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type FileHandle,
   appendFile,
   lstat,
   mkdir,
@@ -353,20 +355,20 @@ async function publishScanAttempt(
     total: prepared.issues.length,
   });
   let invocation: PublicationCodexResult | undefined;
-  telemetry.attempted = true;
-  telemetry.counts.submitted = prepared.issues.length;
-  telemetry.counts.created = null;
-  telemetry.counts.acknowledged = null;
-  telemetry.counts.failed = null;
-  telemetry.outcome = "indeterminate";
-  // Keep the inode allocated through reconciliation. On Windows an open
-  // reader can block the child from renaming the handoff.
-  const original =
-    !linearClient && process.platform !== "win32"
-      ? await open(handoff.file, "r")
-      : undefined;
+  let original: FileHandle | undefined;
   let handoffEvidence: PublicationHandoffEvidence[];
   try {
+    // Keep the inode allocated through reconciliation. On Windows an open
+    // reader can block the child from renaming the handoff.
+    if (!linearClient && process.platform !== "win32")
+      original = await open(handoff.file, "r");
+    options.signal?.throwIfAborted();
+    telemetry.attempted = true;
+    telemetry.counts.submitted = prepared.issues.length;
+    telemetry.counts.created = null;
+    telemetry.counts.acknowledged = null;
+    telemetry.counts.failed = null;
+    telemetry.outcome = "indeterminate";
     if (linearClient !== undefined) {
       await publishLinearApiIssues(
         handoff,
@@ -380,11 +382,25 @@ async function publishScanAttempt(
       invocation = await invokeCodex();
     }
     handoffEvidence = await collectPublicationHandoffEvidence(handoff);
+  } catch (error) {
+    if (
+      !telemetry.attempted ||
+      (!dependencies.runCodex && error instanceof PublicationSpawnError)
+    ) {
+      telemetry.outcome = "failed";
+      telemetry.counts.created = 0;
+      telemetry.counts.acknowledged = 0;
+      telemetry.counts.failed = telemetry.counts.submitted;
+      await rm(handoff.directory, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
+    throw error;
   } finally {
     await original?.close();
   }
 
-  async function invokeCodex() {
+  function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
       {},
       {
@@ -425,21 +441,7 @@ async function publishScanAttempt(
             });
           },
       options.signal,
-    ).catch(async (error: unknown) => {
-      if (
-        dependencies.runCodex === undefined &&
-        error instanceof PublicationSpawnError
-      ) {
-        telemetry.outcome = "failed";
-        telemetry.counts.created = 0;
-        telemetry.counts.acknowledged = 0;
-        telemetry.counts.failed = prepared.issues.length;
-        await rm(handoff.directory, { recursive: true, force: true }).catch(
-          () => undefined,
-        );
-      }
-      throw error;
-    });
+    );
   }
   const failureMessage =
     linearClient !== undefined
@@ -1510,15 +1512,13 @@ async function runPublicationCodex(
       windowsHide: true,
       detached: process.platform !== "win32" && signal !== undefined,
     });
+    // Node can queue a launch error without creating pipes. once rejects
+    // with that error before we register cancellation or touch the streams.
+    if (child.pid === undefined) await once(child, "spawn");
   } catch (cause) {
     throw new PublicationSpawnError(cause);
   }
   return new Promise((resolve, reject) => {
-    // Node may return a child with no pipes and queue the launch error.
-    if (child.pid === undefined) {
-      child.once("error", (cause) => reject(new PublicationSpawnError(cause)));
-      return;
-    }
     let stdout = "";
     let stderr = "";
     let partialLine = "";
