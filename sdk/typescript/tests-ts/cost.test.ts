@@ -1723,18 +1723,18 @@ describe("live scan cost tracking", () => {
       indexed = basicUsage(3_000, 0);
       jest.advanceTimersByTime(1_000);
       await expectCost(0.015);
-      expect(Bun.peek.status(refresh)).toBe("pending");
 
       // Stop must bypass the throttle. The index and final receipt cover
       // the same thread, so the final cost is the cumulative total once.
       indexed = basicUsage(4_000, 0);
       final = tracker.stop(indexed);
       await expectCost(0.02);
+      expect(Bun.peek.status(refresh)).toBe("pending");
       expect(Bun.peek.status(final)).toBe("pending");
       expect(blocked.mock.calls.filter(([p]) => p === path)).toHaveLength(1);
       release.resolve();
-      await refresh;
-      expect((await final).measurement).toMatchObject({
+      const [snapshot] = await Promise.all([final, refresh]);
+      expect(snapshot.measurement).toMatchObject({
         coverage: "complete",
         threadCount: 1,
         usage: { total_tokens: 4_000 },
