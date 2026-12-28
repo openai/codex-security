@@ -231,7 +231,7 @@ describe("Continuum validation provider", () => {
   });
 
   test.each(["deadline", "abort"])("batch order on %s", async (stop) => {
-    const controller = new AbortController();
+    const caller = new AbortController();
     const waiting = ["1", "2", "3", "4"];
     const ids = [...waiting, finding.occurrenceId, "rejected"];
     const sent: string[] = [];
@@ -260,17 +260,17 @@ describe("Continuum validation provider", () => {
         now: () => new Date(now),
         delay: async (_, signal) => {
           if (stop === "abort") {
-            controller.abort(new Error("Cancelled by caller"));
+            caller.abort(new Error("Cancelled by caller"));
             signal?.throwIfAborted();
           }
           now += 60000;
         },
       },
     );
-    const results = await p.validateBatch(
-      ids.map((occurrenceId) => ({ ...finding, occurrenceId })),
-      stop === "abort" ? { ...context, signal: controller.signal } : context,
-    );
+    const inputs = ids.map((occurrenceId) => ({ ...finding, occurrenceId }));
+    const run = p.validateBatch(inputs, { ...context, signal: caller.signal });
+    inputs.reverse();
+    const results = await run;
     expect(results.map((r) => r.record?.itemId)).toEqual(ids);
     expect(firstPoll).toEqual(new Set([...waiting, receipt.findingId]));
     for (const result of results.slice(0, 4))

@@ -15,7 +15,6 @@ import {
   packageKey,
 } from "./validation/package.js";
 
-export type { PackagePin } from "./validation/package.js";
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 export const sarifAlternative =
   "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.";

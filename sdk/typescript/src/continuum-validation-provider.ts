@@ -567,7 +567,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
       return prepareContinuumSubmissions(request, environmentId, context);
     };
     let ready: ReturnType<typeof prepare> | undefined;
-    await batch.each(supplied.entries(), async ([index, item]) => {
+    await batch.each(supplied.slice().entries(), async ([index, item]) => {
       let document: Record<string, unknown> | undefined;
       try {
         if (typeof item === "string")
