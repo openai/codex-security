@@ -22,7 +22,7 @@ import {
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
 import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute, join, posix, resolve, sep } from "node:path";
+import { isAbsolute, join, posix, resolve } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
 import { severityRubricSchema } from "./severity-rubric.js";
@@ -140,10 +140,10 @@ function missingScope(path: string) {
   );
 }
 
-function scopeAlias(reason: string) {
+function scopeAlias(path: string) {
   return new HostedScanPreparationError(
     "scope_alias",
-    `${reason}. Use the canonical repository path and start a new scan.`,
+    `${path} contains a symbolic link or another alias. Use the canonical repository path and start a new scan.`,
   );
 }
 
@@ -196,19 +196,15 @@ async function prepareHostedRepository(
     for (const part of path.split("/")) {
       selected = join(selected, part);
       if ((await lookup(() => lstat(selected))).isSymbolicLink())
-        throw scopeAlias(`${path} contains a symbolic link`);
+        throw scopeAlias(path);
     }
     const target = await lookup(() => realpath(selected));
-    const local = relativeWithin(repository, target);
-    if (local === undefined)
+    if (relativeWithin(repository, target) === undefined)
       throw new HostedScanPreparationError(
         "scope_outside_repository",
         `${path} resolves outside the repository.`,
       );
-    if (target !== selected)
-      throw scopeAlias(
-        `${path} resolves to ${local.replaceAll(sep, "/") || "."}`,
-      );
+    if (target !== selected) throw scopeAlias(path);
   }
   if (input.scope.paths[0] === ".") return repository;
   for (const paths of scopeBatches(input.scope.paths)) {

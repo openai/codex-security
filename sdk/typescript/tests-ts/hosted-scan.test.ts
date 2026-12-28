@@ -645,18 +645,17 @@ test("the protocol rejects the entire selection with a typed reason before execu
   ).toMatchObject({ code: -32602, data: { reason: "revision_mismatch" } });
   const selectionError = (path: string) =>
     protocolError({ ...input, scope: { paths: ["service-b", path] } });
-  const linkErrors = () =>
-    Promise.all(
-      ["service-a/escape", "service-a/escape/index.ts"].map(selectionError),
-    );
+  const links = ["service-a/escape", "service-a/escape/index.ts"];
+  const linkErrors = () => Promise.all(links.map(selectionError));
   const existing = await linkErrors();
   await removeTemporaryDirectory(external);
   expect(await linkErrors()).toEqual(existing);
-  for (const error of existing) {
+  for (const [index, error] of existing.entries()) {
     expect(error).toMatchObject({
       code: -32602,
       data: { reason: "scope_alias" },
     });
+    expect(error.message).toContain(links[index]!);
     expect(error.message).not.toContain(external);
   }
   for (const [reason, paths] of [
