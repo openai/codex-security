@@ -150,12 +150,11 @@ if (import.meta.main ?? import.meta.filename === process.argv[1]) {
     const directory = process.argv[2]!;
     const name = basename(process.argv[3]!);
     const info = fstatSync(3, { bigint: true });
-    const bytes = readFileSync(0);
     process.chdir(directory);
     const current = lstatSync(".", { bigint: true });
     if (current.dev !== info.dev || current.ino !== info.ino)
       throw new Error("Output directory changed");
-    publish(directory, ".", info, name, bytes);
+    publish(directory, ".", info, name, readFileSync(0));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

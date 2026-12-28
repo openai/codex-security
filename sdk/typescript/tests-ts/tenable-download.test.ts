@@ -12,7 +12,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import {
   download,
   tenableRequest,
@@ -248,11 +247,8 @@ for (const failure of [false, true]) {
         mkdirSync(path, { recursive: true, mode: 0o700 });
       const output = join(reports, "selection.json");
       const operations = failure ? ["linkSync", "unlinkSync"] : ["openSync"];
-      const preload = join(dir, "swap.mjs");
       // Intercept the real filesystem call in whichever Node process writes.
-      writeFileSync(
-        preload,
-        `
+      const preload = `
         import fs from "node:fs";
         import { syncBuiltinESMExports } from "node:module";
         import { basename } from "node:path";
@@ -277,8 +273,7 @@ for (const failure of [false, true]) {
           };
         }
         syncBuiltinESMExports();
-      `,
-      );
+      `;
       const selection = new URL(
         "../../../examples/tenable-one/selection.mts",
         import.meta.url,
@@ -306,7 +301,8 @@ for (const failure of [false, true]) {
         {
           env: {
             ...process.env,
-            NODE_OPTIONS: "--import=" + pathToFileURL(preload).href,
+            NODE_OPTIONS:
+              "--import=data:text/javascript," + encodeURIComponent(preload),
           },
         },
       );
