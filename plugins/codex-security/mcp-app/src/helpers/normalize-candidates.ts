@@ -31,12 +31,12 @@ function compare(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function stableJson(value: unknown): string {
-  return JSON.stringify(value, jsonFields);
-}
-
 export function candidateLine(candidate: z.infer<typeof discoveryCandidate>) {
   return stableJson(candidate) + "\n";
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, jsonFields);
 }
 
 export const pathKey = (value: string) =>
