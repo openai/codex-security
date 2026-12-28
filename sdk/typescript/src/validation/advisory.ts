@@ -907,11 +907,18 @@ export function affectedByFrozenVersion(
       // GitHub writes equality as `= 1.2.0`; PEP 440 spells it `==`.
       const spec = range.replace(/(^|,\s*)=(?!=)/gu, "$1==");
       matches.push(pythonRangeMatches(version, spec, "advisory"));
-    } else if (pkg.ecosystem === "npm")
-      matches.push(
-        versionInRange("semver", version, range.replaceAll(",", " ")),
-      );
-    else
+    } else if (pkg.ecosystem === "npm") {
+      // node-semver reads `> 0` as >= 1.0.0 and `= 12.0` as 12.0.x.
+      // Keep `>= 0`, which also covers prereleases of 0.0.0.
+      const spec = range
+        .replaceAll(",", " ")
+        .replace(
+          /([<>]=?|=)\s*([^\s<>=|]+)/gu,
+          (term, op: string, bound: string) =>
+            op === ">=" && bound === "0" ? term : op + semverBoundary(bound),
+        );
+      matches.push(versionInRange("semver", version, spec));
+    } else
       matches.push(
         githubRange(
           pkg.ecosystem,

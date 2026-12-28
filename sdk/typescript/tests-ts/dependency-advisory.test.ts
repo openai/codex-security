@@ -953,6 +953,25 @@ test.each([
   },
 );
 
+test.each([
+  // Malicious package advisories use `> 0` for every release.
+  ["> 0", "0.0.1", "0.0.0"],
+  ["> 0, <= 5.10.9", "0.9.0", "5.10.10"],
+  ["= 12.0", "12.0.0", "12.0.1"],
+  ["<= 1.1", "1.1.0", "1.1.1"],
+  ["< 0.70", "0.70.0-rc.1", "0.70.0"],
+  [">= 6.0, < 7", "6.0.0", "7.0.0"],
+  [">= 0, < 1.2", "0.0.0-canary.1", "1.2.0"],
+  ["= 1.x || >= 3.0", "1.5.0", "2.0.0"],
+])("fills in shortened GitHub npm bounds in %s", (range, vulnerable, safe) => {
+  const affected = (version: string) =>
+    affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, version, [
+      githubRange("npm", range),
+    ]);
+  expect(affected(vulnerable)).toBe(true);
+  expect(affected(safe)).toBe(false);
+});
+
 test("a GitHub Pub range leaves the gap before the first patched build inconclusive", () => {
   const pkg = { ecosystem: "Pub", name: "example" };
   const advisory = githubRange("pub", "<= 0.3.5", "0.3.5+1");
