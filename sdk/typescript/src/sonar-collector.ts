@@ -471,20 +471,20 @@ export async function collectSonarIssues(
       const { data: paging } = sonarPagingSchema.safeParse(
         record(page["paging"], "Sonar paging"),
       );
+      const more = paging && index * paging.pageSize < paging.total;
       if (
         paging?.pageIndex !== index ||
-        (!issues.length && index * paging.pageSize < paging.total)
-      ) {
+        (more && issues.length !== paging.pageSize)
+      )
         throw new CodexSecurityError(
           `Incomplete pagination in Sonar issues page ${index}.`,
         );
-      }
-      queryPages.push(page);
       if (paging.total > 10_000)
         throw new CodexSecurityError(
           "Sonar issue search returns at most 10,000 results. Narrow the selection with --sonar-issue KEY or select a different branch or pull request.",
         );
-      if (index * paging.pageSize >= paging.total) break;
+      queryPages.push(page);
+      if (!more) break;
     }
 
     for (const { issues } of completeSonarPages(queryPages)) {
