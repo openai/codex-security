@@ -64,6 +64,16 @@ const respondWithAssessment: OnCodex = (_, output) => {
   return 0;
 };
 
+test("checks a findings file saved with a byte order mark", async () => {
+  const { input, validate } = await fixture();
+  await writeFile(input, "\uFEFF" + JSON.stringify({ findings: [finding] }));
+  const result = await validate(input, respondWithAssessment);
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(JSON.parse(result.stdout).vulnerabilities).toMatchObject([
+    { id: finding.occurrenceId, title: finding.title },
+  ]);
+});
+
 test("checks a scan export in one read-only run and attaches answers to the original occurrences", async () => {
   const { repo, input, report, validate } = await fixture();
   const other = {
