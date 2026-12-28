@@ -361,24 +361,22 @@ test('read-only fallback accepts only write permission errors and cannot migrate
   const {sarifBytes} = await analyze();
   assert.ok(sarifBytes);
 
-  const open = fs.open;
-  let failure: unknown;
-  const mocked = t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
-    const [path, flags] = args;
-    if (path === value.sarifPath && typeof flags === 'number' && (flags & fs.constants.O_RDWR)) throw failure;
-    return open(...args);
-  });
+  const {mock} = t.mock.method(fs, 'open');
   syncBuiltinESMExports();
-  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  t.after(() => { mock.restore(); syncBuiltinESMExports(); });
+  const deny = (error: unknown) => mock.mockImplementationOnce(async () => { throw error; });
 
-  for (failure of [null, {code: 'EACCES'}, Object.assign(new Error(), {code: 'EIO'})]) {
+  for (const error of [null, {code: 'EACCES'}, Object.assign(new Error(), {code: 'EIO'})]) {
+    deny(error);
     assert.equal((await analyze()).sarifUploadReady, false);
   }
   for (const code of ['EACCES', 'EPERM', 'EROFS']) {
-    failure = Object.assign(new Error(), {code});
+    deny(Object.assign(new Error(), {code}));
     assert.deepEqual((await analyze()).sarifBytes, sarifBytes);
+    assert.equal(mock.calls.at(-1)?.arguments[1], fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK | fs.constants.O_RDONLY);
   }
   await writeFile(value.sarifPath, legacy);
+  deny(Object.assign(new Error(), {code: 'EROFS'}));
   assert.equal((await analyze()).sarifUploadReady, false);
   assert.deepEqual(await readFile(value.sarifPath), legacy);
 });
