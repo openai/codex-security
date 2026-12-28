@@ -1035,8 +1035,7 @@ export class ScanDashboard {
           `${status} · ${progress}`,
           `Findings: ${receipt.findingCount ?? "—"}`,
         );
-        if (this.#showCost)
-          lines.push(`Cost: ${dashboard.#componentCostLabel()}`);
+        if (this.#showCost) lines.push(`Cost: ${dashboard.#costLabel()}`);
         if (receipt.error) lines.push(receipt.error);
       } else lines.push(this.#stage);
       const scope = selected?.paths.join(", ") ?? "";
@@ -1054,7 +1053,7 @@ export class ScanDashboard {
     }
     // Offscreen prices still determine column widths in the full table.
     const costs = this.#showCost
-      ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
+      ? this.#components.map(({ dashboard }) => dashboard.#costLabel())
       : [];
     const costWidth = Math.max(8, ...costs.map((label) => label.length));
     const nameAndStatusWidth =
@@ -1109,11 +1108,14 @@ export class ScanDashboard {
     );
   }
 
-  #componentCostLabel(): string {
+  get #usagePrefix() {
+    return this.#usageCoverage === "partial" ? "(partial) " : "";
+  }
+
+  #costLabel(): string {
     if (this.#cost === null) return "—";
-    const cost = formatScanCost(this.#cost);
     // Narrow terminals can clip everything after the price range.
-    return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
+    return this.#usagePrefix + formatScanCost(this.#cost);
   }
 
   #width(): number {
@@ -1145,11 +1147,10 @@ export class ScanDashboard {
     if (this.#findingProgress) return { footer: [], details: [] };
     const width = this.#width();
     // Short terminals can move the end of a reading into the details view.
-    const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
     const tokens =
       this.#usageCoverage === "unavailable"
         ? "usage unavailable"
-        : prefix + (this.#tokens ?? "waiting for usage");
+        : this.#usagePrefix + (this.#tokens ?? "waiting for usage");
     const limits =
       this.#accountLimits ??
       (this.#chatGptAuth ? ACCOUNT_LIMITS_UNAVAILABLE : null);
@@ -1161,7 +1162,7 @@ export class ScanDashboard {
       value === null ? [] : wrapActivity(label, value, width);
     const lines = [
       ...reading("  TOKENS   ", tokens),
-      ...reading("  COST     ", this.#costText(prefix)),
+      ...reading("  COST     ", this.#costText()),
       ...reading("  USAGE    ", freshness),
       ...reading("  LIMITS   ", limits),
     ];
@@ -1183,19 +1184,19 @@ export class ScanDashboard {
     return { footer, details: [] };
   }
 
-  #costText(prefix: string): string | null {
+  #costText(): string | null {
     if (!this.#showCost) return null;
     const { maxCostUsd: limit, model, pricingContext } = this.#options;
     const suffix =
       this.#usageCoverage === "unavailable" ? " (usage unavailable)" : "";
     if (this.#cost === null) {
       if (limit !== undefined)
-        return `${prefix}— / ${formatUsd(limit)}${suffix}`;
+        return `${this.#usagePrefix}— / ${formatUsd(limit)}${suffix}`;
       if (!model || !providerModelPricing(model.model, pricingContext))
         return null;
       return this.#usageCoverage === null ? "waiting for usage" : "unavailable";
     }
-    const cost = prefix + formatScanCost(this.#cost);
+    const cost = this.#costLabel();
     if (limit === undefined) return cost + suffix;
     const spent = this.#cost.estimatedUsd;
     return `${cost}; short-context budget baseline: ${formatUsd(spent)} / ${formatUsd(limit)} · ${budgetBar(spent, limit)}${suffix}`;
