@@ -309,6 +309,7 @@ test("modified keys cannot submit a patch or enable publication", async () => {
 });
 
 test.each([
+  { keys: ["1i", "👩‍💻p", "r\nq"], text: "👩‍💻pr\nq" },
   { keys: ["1i", "Review\rr\r"], text: "Review\rr" },
   { keys: ["1i\r", "p"], text: "p" },
   { keys: ["1iReview\r\nr\r\n"], text: "Review\r\nr" },

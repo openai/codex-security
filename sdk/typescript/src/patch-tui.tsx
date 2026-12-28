@@ -484,7 +484,7 @@ export function PatchTui({
     exit(error);
   }
 
-  function handleKey(input: string, key: Partial<Key>) {
+  function handleKey(input: string, key: Partial<Key> = {}) {
     const {
       draft,
       instructions,
@@ -569,7 +569,7 @@ export function PatchTui({
   }
 
   usePaste((text) => {
-    if (!finished.current && latest.current.draft !== null) handleKey(text, {});
+    if (!finished.current && latest.current.draft !== null) handleKey(text);
   });
 
   useInput((input, key) => {
@@ -586,7 +586,7 @@ export function PatchTui({
     // Once editing starts, the rest of this event may be unbracketed paste.
     // Only a separate Enter can save the draft.
     for (let i = 0; i < input.length && !finished.current; i++) {
-      if (latest.current.draft !== null) return handleKey(input.slice(i), {});
+      if (latest.current.draft !== null) return handleKey(input.slice(i));
       const shortcut = input[i]!;
       // Keep "p" a standalone shortcut.
       if (!" an1234dijkrq\r\t".includes(shortcut)) break;
