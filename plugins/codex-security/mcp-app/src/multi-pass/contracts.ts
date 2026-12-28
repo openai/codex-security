@@ -17,7 +17,12 @@ const report = z.strictObject({
 export const solverReportSchema = report
   .extend({
     outcome: z.literal("patch"),
-    pr_desc_md: text.nullable(),
+    // Older workers can omit the description or send whitespace on correction.
+    pr_desc_md: z.preprocess(
+      (value) =>
+        typeof value === "string" && !value.trim() ? null : (value ?? null),
+      text.nullable(),
+    ),
   })
   .meta({ title: "SolverReport" });
 export const initialSolverReportSchema = solverReportSchema

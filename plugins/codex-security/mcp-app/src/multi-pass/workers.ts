@@ -115,20 +115,9 @@ export function createBackend(
               schema,
               allowNoPatch ? flow.noPatch.solver : undefined,
             );
-            // A missing or blank description from an older worker must not
-            // reuse a stale file or a prior turn's description on correction.
-            const reply: unknown = JSON.parse(message);
-            const fields =
-              typeof reply === "object" && reply !== null ? reply : {};
-            const description =
-              "pr_desc_md" in fields ? fields.pr_desc_md : null;
-            const { outcome, pr_desc_md, ...report } = schema.parse({
-              ...fields,
-              pr_desc_md:
-                typeof description === "string" && description.trim() === ""
-                  ? null
-                  : description,
-            });
+            const { outcome, pr_desc_md, ...report } = schema.parse(
+              JSON.parse(message),
+            );
             let problem = "The captured diff against base_commit is empty.";
             try {
               const patch = await capturePatch();
