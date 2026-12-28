@@ -137,12 +137,17 @@ export function yarnPackages(text: string) {
   for (const entry of text.split(/\n(?=\S)/u)) {
     if (entry.startsWith("#")) continue;
     // An alias is written as alias@npm:name@range.
-    const name = /^"?(?:.+@npm:)?(@?[^@"\n]+)(?:@.*)?:$/mu.exec(entry)?.[1];
-    const version = /^ {2}version "(.+)"$/mu.exec(entry)?.[1];
-    if (!name || !version) throw new Error("Expected a Yarn package entry.");
-    const [pin] = packageRelease("npm", { name, version });
+    const key = /^"?(?:.+@npm:)?(@?[^@"\n]+)(?:@.*)?:$/mu.exec(entry)?.[1];
+    // Early npm 7 releases quote the field names when they update this file.
+    const version = /^ {2}"?version"? "(.+)"$/mu.exec(entry)?.[1];
+    if (!key || !version) throw new Error("Expected a Yarn package entry.");
     // Unlike npm, Yarn records a local directory by leaving out its URL.
-    const url = /^ {2}resolved "(.+)"$/mu.exec(entry)?.[1];
+    const url = /^ {2}"?resolved"? "(.+)"$/mu.exec(entry)?.[1];
+    // An alias without a range or a resolution leaves the package's real name
+    // out of the key. A registry URL has it: name/-/name-version.tgz.
+    const name =
+      url && /\/((?:@[^/]+\/)?[^/]+)\/-\//u.exec(decodeURIComponent(url))?.[1];
+    const [pin] = packageRelease("npm", { name: name ?? key, version });
     if (pin && url && registryTarball(url, pin)) pins.push(pin);
   }
   return pins;

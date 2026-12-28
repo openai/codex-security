@@ -373,3 +373,52 @@ test.each([
       ]);
   },
 );
+
+test.each([
+  ["an alias without a range", '"alias@npm:@lib/codec":', "@lib/codec"],
+  [
+    "an alias without a range beside its package",
+    '"alias@npm:@lib/codec", "@lib/codec@^1.0.0":',
+    "@lib/codec",
+  ],
+  ["a resolution to another package", "codec@^1.0.0:", "@lib/codec"],
+  [
+    "a resolution to a tarball",
+    'codec@^1.0.0, "codec@https://registry.yarnpkg.com/@lib/codec/-/codec-1.2.3.tgz":',
+    "@lib/codec",
+  ],
+  ["an encoded scope", '"@lib/codec@^1.0.0":', "@lib%2fcodec"],
+])("Yarn 1 lists the real package for %s", (_, key, path) => {
+  const lock = `${key}
+  version "1.2.3"
+  resolved "https://registry.yarnpkg.com/${path}/-/codec-1.2.3.tgz#abc"
+`;
+  for (const text of [lock, lock.replaceAll("\n", "\r\n")])
+    expect(lockfileParser("yarn.lock")!(text)).toEqual([
+      { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+    ]);
+});
+
+test("Yarn 1 reads quoted field names", () => {
+  const lock = `# yarn lockfile v1
+
+
+"codec@^1.0.0":
+  "integrity" "sha512-test"
+  "resolved" "https://registry.npmjs.org/codec/-/codec-1.2.3.tgz"
+  "version" "1.2.3"
+  dependencies:
+    "version" "^9.0.0"
+
+"fork@github:example/fork":
+  "resolved" "https://codeload.github.com/example/fork/tar.gz/abc"
+  "version" "1.2.3"
+
+"local@file:./local":
+  "version" "1.2.3"
+`;
+  for (const text of [lock, lock.replaceAll("\n", "\r\n")])
+    expect(lockfileParser("yarn.lock")!(text)).toEqual([
+      { ecosystem: "npm", name: "codec", version: "1.2.3" },
+    ]);
+});
