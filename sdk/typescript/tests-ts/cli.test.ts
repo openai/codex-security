@@ -1230,14 +1230,15 @@ CodexSecurity.prototype.run = async (repository, options) => {
             CODEX_SECURITY_PROJECT_CONFIG: config,
           },
           // Closing stdin disconnects the MCP client and cancels active requests.
-          responseLines: 5,
+          responseLines: 6,
           input: [
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
             '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
             '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
             '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
-            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"info","arguments":{"config":"client.yaml","c":"client.yaml"}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"info","arguments":{"config":"client.yaml"}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"info","arguments":{"c":"client.yaml"}}}',
             "",
           ].join("\n"),
           timeout: 30_000,
@@ -1245,8 +1246,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       );
       expect(child.status).toBe(0);
       const responses = parseJsonLines(child.stdout);
-      const tools = responses.find((response) => response.id === 2).result
-        .tools;
+      const reply = (id: number) => responses.find((row) => row.id === id);
+      const tools = reply(2).result.tools;
       expect(tools).toHaveLength(1);
       expect(tools[0].inputSchema.properties ?? {}).toEqual({});
       expect(tools[0]).toMatchObject({
@@ -1266,18 +1267,14 @@ CodexSecurity.prototype.run = async (repository, options) => {
           },
         },
       });
-      expect(
-        responses.find((response) => response.id === 4).error,
-      ).toMatchObject({
+      expect(reply(4).error).toMatchObject({
         code: -32602,
         message: "Tool scans_list not found",
       });
-      const metadata = responses.find((response) => response.id === 3).result;
-      expect(
-        responses.find((response) => response.id === 5).result
-          .structuredContent,
-      ).toEqual(metadata.structuredContent);
-      expect(metadata.structuredContent).toMatchObject({
+      const metadata = reply(3).result.structuredContent;
+      for (const id of [5, 6])
+        expect(reply(id).result.structuredContent).toEqual(metadata);
+      expect(metadata).toMatchObject({
         sdkVersion: VERSION,
         bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
         scanMcp: false,
