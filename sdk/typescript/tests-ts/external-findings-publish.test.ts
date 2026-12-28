@@ -248,6 +248,7 @@ test("incompatible map options fail before reading the file or authenticating", 
 });
 
 test("Wiz's gzip JSON report retains finding identity, evidence and repository locations", async () => {
+  const url = "https://github.com:443/example/project";
   const report = {
     id: "vendor-report-1",
     row: veracodePolicyRow(),
@@ -264,7 +265,7 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
       id: "vendor-repository-branch-1",
       nativeType: "github#repositoryBranch",
       name: "example/project/main",
-      cloudProviderURL: "https://github.com/example/project/tree/main",
+      cloudProviderURL: url + "/tree/main",
     },
   };
   const f = await fixture();
@@ -282,7 +283,9 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
     f.file,
     gzipSync(rows.map((r) => JSON.stringify(r)).join("\n")),
   );
-  const { findings: parsed } = await readWizSelection(f.file, "cloud");
+  const selection = await readWizSelection(f.file, "cloud");
+  expect(selection.sourceRepositories).toEqual([{ url, platform: "github" }]);
+  const parsed = selection.findings;
   expect(parsed.read).toBe(3);
   expect(parsed.excluded).toHaveLength(1);
   expect(parsed.excluded[0]?.source_finding_id).toBe("network");
@@ -302,7 +305,7 @@ test("Wiz's gzip JSON report retains finding identity, evidence and repository l
   await expect(f.prepareFile()).rejects.toThrow(cloudMismatch);
   await expect(f.prepareNormalized(parsed)).rejects.toThrow(cloudMismatch);
   expect(f.posts).toHaveLength(0);
-  f.state.repositoryUrl = exampleRepository;
+  f.state.repositoryUrl = url;
   const result = await (await f.prepareFile()).publish();
   expect(result.counts.created).toBe(2);
   expect(result.verified).toBe(2);

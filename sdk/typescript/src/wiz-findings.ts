@@ -140,19 +140,24 @@ type InputRecord = {
 
 type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
+type InventoryRepository = RepositoryMetadata & { platform: string | null };
 type FindingInput = {
   records: InputRecord[];
-  repositories: Map<string, RepositoryMetadata & { platform: string | null }>;
+  repositories: Map<string, InventoryRepository>;
 };
 
 // Wiz's documented inventory platform establishes custom GitHub host semantics.
 // Keep this context separate from the repository metadata published as evidence.
-function inventoryRepositoryUrlKey(
-  value: string,
-  platform: string | null | undefined,
-): string {
-  const key = repositoryUrlKey(value);
-  return platform === "GITHUB" ? key.toLowerCase() : key;
+function matchesInventory(
+  url: string,
+  inventory: InventoryRepository,
+): boolean {
+  const key = repositoryUrlKey(url);
+  if (url === inventory.url) return true;
+  const other = repositoryUrlKey(inventory.url);
+  return inventory.platform === "GITHUB"
+    ? key.toLowerCase() === other.toLowerCase()
+    : key === other;
 }
 
 function sourceRepository(
@@ -162,12 +167,7 @@ function sourceRepository(
   const id = text(repository?.["id"]);
   const inventory = id ? repositories.get(id) : undefined;
   const suppliedUrl = text(repository?.["url"]);
-  if (
-    suppliedUrl &&
-    inventory &&
-    inventoryRepositoryUrlKey(suppliedUrl, inventory.platform) !==
-      inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-  )
+  if (suppliedUrl && inventory && !matchesInventory(suppliedUrl, inventory))
     throw new Error(
       "The finding and repository inventory have conflicting repository URLs.",
     );
@@ -383,10 +383,7 @@ function records(payload: unknown): FindingInput {
     }
     for (const entry of entries) {
       const resolved = repositories.get(entry.id)!;
-      if (
-        inventoryRepositoryUrlKey(entry.url, resolved.platform) !==
-        inventoryRepositoryUrlKey(resolved.url, resolved.platform)
-      )
+      if (!matchesInventory(entry.url, resolved))
         throw new Error(
           `Repository inventory contains conflicting URLs for ${JSON.stringify(entry.id)}.`,
         );
@@ -431,7 +428,7 @@ function records(payload: unknown): FindingInput {
 /** The source repository retained by a Wiz package finding or CSV row. */
 export function wizFindingRepository(
   evidence: VendorFinding["evidence"],
-  target: ExternalImportTarget = "local",
+  target: ExternalImportTarget,
 ): ExternalSourceRepository | undefined {
   const csvUrl = wizCsvRepositoryUrl(evidence);
   if (csvUrl) return { url: csvUrl, platform: "github" };
@@ -483,13 +480,12 @@ export async function readWizSelection(
     const inventory = input.repositories.get(repository.id ?? "");
     if (
       inventory?.platform === "GITHUB" &&
-      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
-        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
+      matchesInventory(repository.url, inventory)
     )
       sourceRepositories.push({ url: repository.url, platform: "github" });
   }
   for (const { evidence } of selection.findings) {
-    const source = wizFindingRepository(evidence);
+    const source = wizFindingRepository(evidence, target);
     if (source) sourceRepositories.push(source);
   }
   return { findings: selection, sourceRepositories };

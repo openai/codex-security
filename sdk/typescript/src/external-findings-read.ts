@@ -167,7 +167,7 @@ export function localFindingRepositories(
   if (provider === "endor")
     return endorRepositoryUrls(evidence.source_data).map((url) => ({ url }));
   if (provider === "wiz") {
-    const repository = wizFindingRepository(evidence);
+    const repository = wizFindingRepository(evidence, "local");
     return repository ? [repository] : [];
   }
   if (provider === "github") {
