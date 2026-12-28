@@ -63,7 +63,7 @@ const issueTimestamp = new RegExp(
   z.regexes.datetime({ offset: true }).source,
   "i",
 );
-export const snykRestApiVersion = "2026-03-25";
+const snykRestApiVersion = "2026-03-25";
 const formatVersion = {
   format: SNYK_REST_ISSUES_FORMAT,
   apiVersion: snykRestApiVersion,
