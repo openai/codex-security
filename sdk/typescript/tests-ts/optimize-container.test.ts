@@ -11,6 +11,7 @@ import {
   parseProbe,
   checkIdentity,
   checkShutdown,
+  checkVolumes,
   compare,
   differences,
   remove,
@@ -77,6 +78,21 @@ test("rejects ignored options, invalid paths and excessive volume creation", () 
     Array.from({ length: 33 }, (_, i) => `/v${i}`),
   ])
     rejectPlan({ state }, /volume path/);
+});
+
+test("declared volumes match the state paths that Docker mounts over", () => {
+  const declared = (...paths: string[]) => ({
+    Config: { Volumes: Object.fromEntries(paths.map((path) => [path, {}])) },
+  });
+  checkVolumes({ Config: {} }, []);
+  // Docker cleans a declared path before looking for an existing mount.
+  for (const path of ["/data", "/data/", "//data", "/srv/../data"])
+    checkVolumes(declared(path), ["/data"]);
+  for (const path of ["/cache/", "/data/cache", "/", "data"])
+    assert.throws(
+      () => checkVolumes(declared("/data", path), ["/data"]),
+      /every declared VOLUME/,
+    );
 });
 
 test("cleanup failures identify the operation and generated resources", async () => {

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, posix, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -447,9 +447,13 @@ async function exercise(plan, result, reference, identity, seedFrom) {
   );
 }
 
-function checkVolumes(image, state) {
+export function checkVolumes(image, state) {
+  // An image keeps VOLUME /data/ as written, but Docker mounts it at /data.
+  const mounts = Object.keys(image.Config.Volumes ?? {}).map((path) =>
+    posix.normalize(path).replace(/\/$/, ""),
+  );
   requireThat(
-    Object.keys(image.Config.Volumes ?? {}).every((v) => state.includes(v)),
+    mounts.every((path) => state.includes(path)),
     "Include every declared VOLUME in state",
   );
 }
