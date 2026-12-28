@@ -19,9 +19,10 @@ import {
 const nativeId = /^checkmarx-(?:one|cxsast):[a-f0-9]{64}$/u;
 const scannerOrigins = new Set<string>(Object.values(checkmarxScanners));
 
-function checkmarxFormat(
-  value: unknown,
-): value is keyof typeof checkmarxScanners {
+type Format = keyof typeof checkmarxScanners;
+type Source = Format | "projection";
+
+function checkmarxFormat(value: unknown): value is Format {
   return typeof value === "string" && Object.hasOwn(checkmarxScanners, value);
 }
 
@@ -32,15 +33,14 @@ function scanKey(value: unknown, xml: boolean) {
 /** A native payload can verify its occurrence ID. A projection can still identify its source. */
 function checkmarxSource(
   { source_finding_id: id, evidence }: ExternalFinding,
-  provider?: Provider,
-) {
+  provider: Provider,
+): Source | undefined {
   const data = evidence.source_data;
   const format = data?.["format"];
   if (checkmarxFormat(format)) return format;
-  const scanner = evidence.details?.scanner_origin;
   const projected =
     nativeId.test(id) ||
-    (scanner != null && scannerOrigins.has(scanner)) ||
+    scannerOrigins.has(evidence.details?.scanner_origin ?? "") ||
     Boolean(checkmarxResultViewer(data));
   if (
     data &&
@@ -62,7 +62,7 @@ const mismatch =
 /** Compare the claims present across the whole batch, including projected SDK rows. */
 function checkBatchScope(
   findings: readonly ExternalFinding[],
-  formats: Iterable<string>,
+  formats: ReadonlyMap<ExternalFinding, Source>,
   report: ExternalFindings["report"],
 ) {
   const claims = new Map<string, unknown>();
@@ -81,11 +81,12 @@ function checkBatchScope(
     if (checkmarxFormat(format)) claim("scanner", checkmarxScanners[format]);
   }
   claimFormat(report?.["format"]);
-  for (const format of formats) claimFormat(format);
   const sources = [report];
-  for (const { evidence } of findings) {
-    claim("scanner", evidence.details?.scanner_origin);
-    if (evidence.source_data) sources.push(evidence.source_data);
+  for (const finding of findings) {
+    const { details, source_data } = finding.evidence;
+    claimFormat(formats.get(finding));
+    claim("scanner", details?.scanner_origin);
+    if (source_data) sources.push(source_data);
   }
   const xmlScanner = checkmarxScanners["cxsast-xml"];
   if (sources.some(checkmarxResultViewer)) claim("scanner", xmlScanner);
@@ -137,7 +138,7 @@ export function checkmarxSelection(
   const replay = historical && !selected;
   const format = report?.["format"];
   const nativeReport = checkmarxFormat(format);
-  const formats = new Map<ExternalFinding, string>();
+  const formats = new Map<ExternalFinding, Source>();
   for (const finding of findings) {
     const kind = checkmarxSource(finding, provider);
     if (kind) formats.set(finding, kind);
@@ -150,7 +151,7 @@ export function checkmarxSelection(
         "Retained Checkmarx evidence requires the checkmarx provider.",
       );
   }
-  if (selected) checkBatchScope(findings, formats.values(), report);
+  if (selected) checkBatchScope(findings, formats, report);
   let reportUrl: string | undefined;
   if (report && nativeReport && !replay) {
     requireProvider();
