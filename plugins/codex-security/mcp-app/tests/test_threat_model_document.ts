@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import {
   draftFixture,
@@ -33,12 +33,18 @@ const threatModel = {
   scope: { includePaths: ["services/api"] },
 };
 
+async function modelFixture(t: TestContext, layout: "deep" | "diff") {
+  const root = await testDirectories(t, false).create("threatmodel-");
+  const fixture = draftFixture(root, layout);
+  fixture.context.pluginRoot = pluginRoot;
+  return fixture;
+}
+
 test("terminal Deep drafts inherit an omitted model and honor an explicit replacement", async (t) => {
-  const root = await testDirectories(t, false).create(
-    "threatmodel-deep-final-",
+  const { root, context, draft, write, checkpoints } = await modelFixture(
+    t,
+    "deep",
   );
-  const { context, draft, write, checkpoints } = draftFixture(root, "deep");
-  context.pluginRoot = pluginRoot;
   const target = context.targetContract!.target as Record<string, unknown>;
   await write({
     ...draft({ deferred: [{ reason: "Earlier unfinished review." }] }),
@@ -89,9 +95,7 @@ test("terminal Deep drafts inherit an omitted model and honor an explicit replac
 
 for (const kind of ["working_tree", "commit"]) {
   test(`diff threat model includes its saved ${kind} snapshot`, async (t) => {
-    const root = await testDirectories(t, false).create("threatmodel-diff-");
-    const { context, draft, write } = draftFixture(root, "diff");
-    context.pluginRoot = pluginRoot;
+    const { root, context, draft, write } = await modelFixture(t, "diff");
     const target = context.targetContract!.target as Record<string, unknown>;
     const diffTarget = context.targetContract!.diffTarget as Record<
       string,
@@ -112,11 +116,7 @@ for (const kind of ["working_tree", "commit"]) {
 }
 
 test("terminal Deep model inheritance retries a changed canonical draft", async (t) => {
-  const root = await testDirectories(t, false).create(
-    "threatmodel-deep-retry-",
-  );
-  const { context, draft, write } = draftFixture(root, "deep");
-  context.pluginRoot = pluginRoot;
+  const { root, context, draft, write } = await modelFixture(t, "deep");
   await write({ ...draft(), threatModel });
   const replacement = { format: "markdown", content: "# Concurrent model\n" };
   const digests: (string | undefined)[] = [];

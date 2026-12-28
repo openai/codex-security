@@ -6,7 +6,6 @@ import {
 import assert from "node:assert/strict";
 import childProcess, { type SpawnOptions } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -16,6 +15,7 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../scripts/codex_profile.mjs";
+import { syncBuiltinMocks } from "./import-module.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
@@ -345,7 +345,7 @@ for (const [mode, expected] of [
 function captureChildClose(t: TestContext) {
   let closed: Promise<void> | undefined;
   const originalSpawn = childProcess.spawn;
-  const spawnSpy = t.mock.method(
+  t.mock.method(
     childProcess,
     "spawn",
     (command: string, args: readonly string[], options: SpawnOptions) => {
@@ -355,11 +355,7 @@ function captureChildClose(t: TestContext) {
       return child;
     },
   );
-  syncBuiltinESMExports();
-  t.after(() => {
-    spawnSpy.mock.restore();
-    syncBuiltinESMExports();
-  });
+  syncBuiltinMocks(t);
   return async () => {
     assert.ok(closed);
     await closed;
