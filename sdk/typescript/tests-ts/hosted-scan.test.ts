@@ -643,17 +643,12 @@ test("the protocol rejects the entire selection with a typed reason before execu
       scope: { paths: ["missing"] },
     }),
   ).toMatchObject({ code: -32602, data: { reason: "revision_mismatch" } });
-  const linkErrors = async () => {
-    const errors = [];
-    for (const path of ["service-a/escape", "service-a/escape/index.ts"])
-      errors.push(
-        await protocolError({
-          ...input,
-          scope: { paths: ["service-b", path] },
-        }),
-      );
-    return errors;
-  };
+  const selectionError = (path: string) =>
+    protocolError({ ...input, scope: { paths: ["service-b", path] } });
+  const linkErrors = () =>
+    Promise.all(
+      ["service-a/escape", "service-a/escape/index.ts"].map(selectionError),
+    );
   const existing = await linkErrors();
   await removeTemporaryDirectory(external);
   expect(await linkErrors()).toEqual(existing);
@@ -671,12 +666,10 @@ test("the protocol rejects the entire selection with a typed reason before execu
     ["scope_missing", posix ? ["missing", " ", " service-a "] : ["missing"]],
   ] as const) {
     for (const path of paths)
-      expect(
-        await protocolError({
-          ...input,
-          scope: { paths: ["service-b", path] },
-        }),
-      ).toMatchObject({ code: -32602, data: { reason } });
+      expect(await selectionError(path)).toMatchObject({
+        code: -32602,
+        data: { reason },
+      });
   }
   // Naming the parent must not admit a child outside the frozen revision.
   const local = "service-a/local.ts";

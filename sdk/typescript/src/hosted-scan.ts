@@ -176,26 +176,25 @@ async function prepareHostedRepository(
       "Checkout does not match the frozen revision.",
     );
   for (const path of input.scope.paths) {
+    const lookup = async <T>(read: () => Promise<T>) => {
+      const value = await abortable(
+        () => read().catch(nullIfMissingPath),
+        signal,
+      );
+      if (value === null) throw missingScope(path);
+      return value;
+    };
     // Reject links before resolving them so the error is independent of the target.
     let selected = repository;
     for (const part of path.split("/")) {
       selected = join(selected, part);
-      const entry = await abortable(
-        () => lstat(selected).catch(nullIfMissingPath),
-        signal,
-      );
-      if (entry === null) throw missingScope(path);
-      if (entry.isSymbolicLink())
+      if ((await lookup(() => lstat(selected))).isSymbolicLink())
         throw new HostedScanPreparationError(
           "scope_alias",
           `${path} contains a symbolic link. Use the canonical repository path and start a new scan.`,
         );
     }
-    const target = await abortable(
-      () => realpath(selected).catch(nullIfMissingPath),
-      signal,
-    );
-    if (target === null) throw missingScope(path);
+    const target = await lookup(() => realpath(selected));
     const local = relativeWithin(repository, target);
     if (local === undefined)
       throw new HostedScanPreparationError(
