@@ -16,7 +16,7 @@ export const wireJson = JSON as JSON & {
 };
 
 // Normalize equivalent JSON numbers exactly. Keep very large exponents compact.
-export function canonicalNumber(token: string, fixedDigits = 21): string {
+export function canonicalNumber(token: string): string {
   const [, sign = "", integer, fraction = "", exponent = "0"] =
     /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/iu.exec(token)!;
   const significant = (integer + fraction).replace(/^0+/u, "");
@@ -26,7 +26,7 @@ export function canonicalNumber(token: string, fixedDigits = 21): string {
   const digits = significant.slice(0, end);
   const point = BigInt(exponent) + BigInt(significant.length - fraction.length);
   // Ordinary evidence follows JSON.stringify’s fixed/scientific notation thresholds.
-  const fixed = point > -6n && point <= BigInt(fixedDigits);
+  const fixed = point > -6n && point <= 21n;
   const split = fixed ? Number(point) : 1;
   if (split <= 0) return sign + "0." + "0".repeat(-split) + digits;
   const mantissa =
