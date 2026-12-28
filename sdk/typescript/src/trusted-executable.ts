@@ -184,11 +184,9 @@ function searchPath(
 }
 
 function searchEntries(path = "") {
-  const entries = path
-    .split(delimiter)
-    .map((entry) =>
-      process.platform === "win32" ? entry.replace(/^"(.*)"$/su, "$1") : entry,
-    );
+  let entries = path.split(delimiter);
+  if (process.platform === "win32")
+    entries = entries.map((entry) => entry.replace(/^"(.*)"$/su, "$1"));
   return [...new Set(entries.filter(Boolean))];
 }
 

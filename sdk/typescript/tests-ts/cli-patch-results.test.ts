@@ -537,6 +537,25 @@ describe("patch outcomes", () => {
   const gitProbe =
     '#!/bin/sh\nif command -v synthetic-helper >&2; then exit 1; fi\ncat "$1"\n';
 
+  async function checkGitShim(
+    fixture: Awaited<ReturnType<typeof repositoryFixture>>,
+    grant: string,
+    shim = grant,
+  ) {
+    const result = await runSandboxPatch(
+      fixture,
+      [],
+      () => ({ ...grantedPatch([grant]), SYNTHETIC_GIT_SHIM: shim }),
+      { probeGit: true },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.result.files).toEqual(["app.ts"]);
+    expect(await readFile(shim, "utf8")).toContain("exit 99");
+    await expect(readFile(fixture.path("shim-ran"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }
+
   test.each(["direct", "saved"])(
     "keeps granted tools out of host Git and its helper PATH (%s)",
     async (mode) => {
@@ -609,18 +628,7 @@ describe("patch outcomes", () => {
       using _env = gitEnvironment({
         PATH: [tools, process.env["PATH"]].join(delimiter),
       });
-      const result = await runSandboxPatch(
-        f,
-        [],
-        () => ({
-          ...grantedPatch([grant]),
-          SYNTHETIC_GIT_SHIM: shim,
-        }),
-        { probeGit: true },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.result.files).toEqual(["app.ts"]);
-      expect(await readFile(shim, "utf8")).toContain("exit 99");
+      await checkGitShim(f, grant, shim);
     },
   );
 
@@ -696,26 +704,12 @@ describe("patch outcomes", () => {
           mode: 0o755,
         });
         using _env = gitEnvironment({ PATH: path.join(delimiter) });
-        const result = await runSandboxPatch(
-          f,
-          [],
-          () => ({
-            ...grantedPatch([grant]),
-            SYNTHETIC_GIT_SHIM: shim,
-          }),
-          { probeGit: true },
-        );
-        expect(result.status, result.stderr).toBe(0);
-        expect(result.result.files).toEqual(["app.ts"]);
+        await checkGitShim(f, grant, shim);
         // The unsafe helper must be live on the original PATH.
         expect(
           await sameFile(helper, shim),
           `Requires a live ${alias} alias`,
         ).toBe(true);
-        expect(await readFile(helper, "utf8")).toContain("exit 99");
-        await expect(readFile(f.path("shim-ran"))).rejects.toMatchObject({
-          code: "ENOENT",
-        });
       },
     );
   }
@@ -839,18 +833,7 @@ describe("patch outcomes", () => {
         PATH: [tools, process.env["PATH"]].join(delimiter),
         GIT_EXEC_PATH: override,
       });
-      const result = await runSandboxPatch(
-        f,
-        [],
-        () => ({
-          ...grantedPatch([grant]),
-          SYNTHETIC_GIT_SHIM: grant,
-        }),
-        { probeGit: true },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.result.files).toEqual(["app.ts"]);
-      expect(await readFile(grant, "utf8")).toContain("exit 99");
+      await checkGitShim(f, grant);
     },
   );
 
