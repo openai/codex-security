@@ -296,7 +296,7 @@ function mutateFromDirectory(
   contents?: Buffer | ScanFile,
   expected?: string,
 ) {
-  const script = `(() => {
+  const script = `function publish() {
     const fs = require("node:fs");
     const {root, parts, op, fields, expected, copy} = JSON.parse(process.argv[1]);
     const version = info => info ? fields.map(key => info[key]).join(":") : "";
@@ -322,14 +322,14 @@ function mutateFromDirectory(
     const existing = stat(leaf);
     if (expected !== undefined && version(existing) !== expected) return changed();
     if (existing && !existing.isFile() && !(op.type === "remove" && existing.isSymbolicLink()))
-      throw Error("Expected a regular non-symlink file");
+      throw Error("expected a regular non-symlink file");
     if (op.type === "remove") {
       if (existing) fs.unlinkSync(leaf);
       return;
     }
     if (op.type === "rename") {
       const from = stat(op.source);
-      if (!from?.isFile()) throw Error("Expected a regular non-symlink file");
+      if (!from?.isFile()) throw Error("expected a regular non-symlink source: " + [...parts, op.source].join("/"));
       fs.renameSync(op.source, leaf);
       check(from, stat(leaf));
       return;
@@ -372,7 +372,11 @@ function mutateFromDirectory(
         fs.unlinkSync(temp);
       }
     }
-  })();`;
+  }
+  try { publish(); } catch (error) {
+    process.stderr.write(error.message);
+    process.exitCode = 1;
+  }`;
   const copy = contents && !Buffer.isBuffer(contents) ? contents : undefined;
   const request = JSON.stringify({
     root,
@@ -393,15 +397,17 @@ function mutateFromDirectory(
       stdio: [copy?.descriptor ?? "pipe", "pipe", "pipe", fd],
     },
   );
+  if (result.status === 0 && !result.error) return result.stdout.toString();
   // Early refusal may also break a large stdin write.
   if (result.status === 75)
     throw new ScanOutputChanged("Scan file changed during publication.");
-  if (result.error) throw result.error;
-  if (result.status !== 0)
-    throw new Error(
-      result.stderr.toString().trim() || "Could not publish the scan artifact.",
-    );
-  return result.stdout.toString();
+  const message = result.stderr?.toString().trim();
+  const error: NodeJS.ErrnoException | undefined = result.error;
+  if (error && !(error.code === "EPIPE" && result.status === 1 && message))
+    throw error;
+  throw new Error(
+    `${parts.join("/")}: ${message || "could not publish the scan artifact"}`,
+  );
 }
 
 export type FileVersions = Map<string, BigIntStats | undefined>;

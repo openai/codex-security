@@ -26,6 +26,11 @@ it saves the version and advisory together so you can check that comparison.
 
 ## Export matches for review
 
+If the checkout contains a recognized but unsupported lockfile such as
+`poetry.lock` or `yarn.lock`, `cs dependency alerts` warns on stderr. An
+empty SARIF report does not rule out vulnerabilities in releases listed only
+in those files.
+
 To see which advisories match without calling a model, export them as SARIF.
 
 ```sh
@@ -58,6 +63,24 @@ Open `report.md` to see how many versions matched an advisory and how many
 had readable source. By default, the scan warns once and skips matches without
 source. Use `--on-lead-resolution-failure=fail` to stop before Standard starts
 if any match lacks source.
+
+For a relative pnpm tarball path such as `codec/download/codec-1.0.0.tgz`,
+Codex checks the locked name and version against public npm advisories when
+both match the path. To establish the public npm source, `resolution.registry`
+must point to `https://registry.npmjs.org/` and any host in the package ID
+must agree. A host alone does not identify the base URL for a relative path.
+The alert flags the version if any copy with a relative tarball lacks this
+evidence. Check the project's registry and confirm the installed package
+matches the public release before acting on the advisory.
+
+`uv.lock` records the index that each release came from. Only releases from PyPI
+are checked, because a private index can reuse a public package name. If your
+project locks through a mirror or a company index, a warning counts the skipped
+releases and names the index. With `--on-lead-resolution-failure=fail`, the
+scan stops if any of these releases remain unchecked. For a trusted project,
+run `uv sync` inside the project. An installed copy counts toward the nearest
+`uv.lock` above it. Matching names and versions in other projects do not
+show which release this project installed.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 

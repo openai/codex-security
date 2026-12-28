@@ -62,8 +62,6 @@ updates:
         patterns: [actions/setup-node]
       action-setup:
         patterns: [pnpm/action-setup]
-      install-action:
-        patterns: [taiki-e/install-action]
       upload-sarif:
         patterns: [github/codeql-action/upload-sarif]
       configure-aws-credentials:

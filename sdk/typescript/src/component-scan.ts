@@ -213,6 +213,7 @@ export async function runComponentScans(
           auth,
           surface: options.surface ?? "sdk",
           cyberAccessProgram: options.scanOptions?.cyberAccessProgram,
+          excludePaths: options.scanOptions?.excludePaths,
           config: options.config,
           environment,
           onWarning,

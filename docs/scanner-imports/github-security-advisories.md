@@ -83,6 +83,9 @@ If you can access a draft repository advisory, selecting its exact GHSA ID
 can return it. A collection failure produces no partial selection.
 [GitHub repository advisory permissions](https://docs.github.com/en/rest/security-advisories/repository-advisories#list-repository-security-advisories).
 
+When `updated_at` is present, the importer checks its `YYYY-MM-DD` date
+before applying the offset. An invalid date excludes only that advisory.
+
 ## Use the SDK
 
 Collect the advisories with `importGitHubAdvisories()`. For Cloud,

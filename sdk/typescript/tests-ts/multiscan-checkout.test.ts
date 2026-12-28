@@ -192,6 +192,9 @@ describe("multiscan", () => {
 
   test("requires a bare host when selecting GitHub credentials", () => {
     expect(buildGitHubCredentialArgs(undefined)).toEqual([]);
+    expect(buildGitHubCredentialArgs("GitHub.com:443")).toEqual(
+      buildGitHubCredentialArgs("github.com"),
+    );
     for (const host of [
       "github.com/another-owner",
       "user@github.com",
@@ -1020,13 +1023,16 @@ describe("multiscan", () => {
       "Git_Index_File",
       "gIt_Object_Directory",
       "Git_Alternate_Object_Directories",
+      "OPENAI_API_KEY",
+      "GH_TOKEN",
+      "AWS_SESSION_TOKEN",
     ];
     for (const name of repositoryVariables) {
       process.env[name] = join(paths.root, "missing-" + name);
     }
     process.env["GIT_TRACE2_EVENT"] = trace;
     process.env["GIT_TRACE2_ENV_VARS"] = repositoryVariables.join(",");
-    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "credential.*";
+    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "core.fsmonitor";
     const inherited = repositoryVariables.map((name) => process.env[name]);
     const configured = options(paths, client(completeRun), {
       githubHost: "github.acme.example",
@@ -1044,20 +1050,301 @@ describe("multiscan", () => {
     const traceEvents = await readJsonLines(trace);
     const params = traceEvents.filter(({ event }) => event === "def_param");
     expect(params.filter(({ value }) => inherited.includes(value))).toEqual([]);
-    const fetch = traceEvents.find(
-      ({ event, name }) => event === "cmd_name" && name === "fetch",
+    for (const stage of ["fetch", "checkout"]) {
+      const cmd = traceEvents.find(
+        ({ event, name }) => event === "cmd_name" && name === stage,
+      );
+      const settings = params.filter(({ sid }) => sid === cmd.sid);
+      expect(settings).toContainEqual(
+        expect.objectContaining({
+          param: "core.fsmonitor",
+          value: "false",
+        }),
+      );
+    }
+  });
+
+  isolatedTest(
+    "bulk fetch credentials follow the rewritten HTTPS authority",
+    async () => {
+      const host = "github.example.test";
+      const codeCommit = "git-codecommit.us-east-1.amazonaws.com";
+      const aws = [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+      ];
+      const github = ["GH_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+      const keys = [
+        ...aws,
+        ...github,
+        "CODEX_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+      ];
+      for (const key of keys) process.env[key] = `synthetic-${key}`;
+      // Let Git reject the fetch before connecting, including after a rewrite.
+      process.env["GIT_ALLOW_PROTOCOL"] = "";
+      process.env["GIT_TRACE2_ENV_VARS"] = keys.join(",");
+      const param = `credential.https://${host}.helper`;
+      process.env["GIT_TRACE2_CONFIG_PARAMS"] = "credential.*,http.*";
+      process.env["GIT_CONFIG_COUNT"] = "3";
+      process.env["GIT_CONFIG_VALUE_0"] = `git@${host}:`;
+      process.env["GIT_CONFIG_VALUE_1"] = "true";
+      process.env["GIT_CONFIG_KEY_2"] = "http.followRedirects";
+      process.env["GIT_CONFIG_VALUE_2"] = "true";
+      for (const [destination, allowed, transport = "https"] of [
+        [codeCommit, aws],
+        [
+          "vpce-example.git-codecommit-fips.us-east-1.vpce.amazonaws.com:443",
+          aws,
+        ],
+        [host, github],
+        [host, [], "ssh"],
+        [`${host}.example.test`, []],
+        [`${codeCommit}.example.test`, []],
+        [`${codeCommit}:8443`, []],
+      ] as const) {
+        const paths = await fixture();
+        const trace = join(paths.root, "git-events.jsonl");
+        process.env["GIT_TRACE2_EVENT"] = trace;
+        process.env["GIT_CONFIG_KEY_0"] =
+          `url.${transport}://${destination}/.insteadOf`;
+        const source = `${transport}://${destination}/sample=repo.git`;
+        process.env["GIT_CONFIG_KEY_1"] = `http.${source}.followRedirects`;
+        await writeFile(
+          paths.input,
+          `id,repository,revision\nrepo,git@${host}:sample=repo.git,${"a".repeat(40)}\n`,
+        );
+        const summary = await runMultiscan(
+          options(paths, client(completeRun), {
+            githubHost: host,
+            maxAttempts: 1,
+          }),
+        );
+        expect(await results(summary.resultsPath)).toMatchObject([
+          {
+            status: "failed",
+            error: expect.stringContaining(
+              `transport '${transport}' not allowed`,
+            ),
+          },
+        ]);
+        const events = await readJsonLines(trace);
+        const fetch = events.find(
+          ({ event, name }) => event === "cmd_name" && name === "fetch",
+        );
+        const settings = events.filter(
+          ({ sid, event }) => sid === fetch.sid && event === "def_param",
+        );
+        for (const key of keys) {
+          const received = events.filter(
+            ({ event, value }) =>
+              event === "def_param" && value === process.env[key],
+          );
+          expect(received.map(({ sid }) => sid)).toEqual(
+            allowed.some((name) => name === key) ? [fetch.sid] : [],
+          );
+        }
+        expect(
+          settings
+            .filter(({ param: key }) => key === param)
+            .map(({ value }) => value),
+        ).toEqual(allowed === github ? ["", "!gh auth git-credential"] : []);
+        for (const key of [
+          "http.followredirects",
+          `http.${source}.followredirects`,
+        ]) {
+          expect(
+            settings.filter(({ param }) => param === key).at(-1)?.value,
+          ).toBe(allowed.length ? "false" : "true");
+        }
+      }
+    },
+  );
+
+  isolatedTest("CSV checkout honors the configured GitHub host", async () => {
+    const host = "github.example.test";
+    process.env["GH_TOKEN"] = "synthetic-csv-token";
+    process.env["GIT_ALLOW_PROTOCOL"] = "";
+    process.env["GIT_TRACE2_ENV_VARS"] = "GH_TOKEN";
+    for (const name of ["Gh_Host", "Codex_Security_Git_Host"]) {
+      delete process.env["GH_HOST"];
+      delete process.env["CODEX_SECURITY_GIT_HOST"];
+      process.env[process.platform === "win32" ? name : name.toUpperCase()] =
+        host;
+      const paths = await fixture();
+      const trace = join(paths.root, "git-events.jsonl");
+      process.env["GIT_TRACE2_EVENT"] = trace;
+      await writeFile(
+        paths.input,
+        [
+          "id,repository,revision",
+          `enterprise,https://${host}/repo.git,${"a".repeat(40)}`,
+          `cloud,https://github.com/repo.git,${"a".repeat(40)}`,
+        ].join("\n"),
+      );
+      const summary = await runMultiscan(
+        options(paths, client(completeRun), { maxAttempts: 1, workers: 1 }),
+      );
+      expect(summary.failed).toBe(2);
+      const events = await readJsonLines(trace);
+      const fetches = events.filter(
+        ({ event, name }) => event === "cmd_name" && name === "fetch",
+      );
+      expect(fetches).toHaveLength(2);
+      expect(
+        events
+          .filter(
+            ({ event, value }) =>
+              event === "def_param" && value === "synthetic-csv-token",
+          )
+          .map(({ sid }) => sid),
+      ).toEqual([fetches[0]?.sid]);
+    }
+  });
+
+  isolatedTest(
+    "bulk checkout accepts SSH rewrites and rejects other transports",
+    async () => {
+      const paths = await fixture();
+      const ssh = [
+        "git.example.test:org/repo.git",
+        "git@[2001:db8::1]:org/repo.git",
+        "git+ssh://git.example.test/org/repo.git",
+        "ssh+git://git.example.test/org/repo.git",
+        ...(process.platform === "win32"
+          ? []
+          : ["g:team/repo.git", "g:/srv/git/repo.git"]),
+      ];
+      const blocked = [
+        "ext::test",
+        "12::test",
+        "C:\\source\\repo",
+        ...(process.platform === "win32" ? ["Q:relative"] : []),
+        "\\\\server\\share@host:repo",
+        "relative/repo",
+      ];
+      const destinations = [...ssh, ...blocked];
+      const direct = [
+        "DOMAIN\\scanner@git.example.test:org/repo.git",
+        "scanner@domain@git.example.test:org/repo.git",
+      ];
+      const revision = "a".repeat(40);
+      process.env["GIT_ALLOW_PROTOCOL"] = "";
+      process.env["GIT_CONFIG_COUNT"] = String(destinations.length);
+      const rows = destinations.map((destination, index) => {
+        const remote = `https://rewrite.example.test/repo-${index}.git`;
+        process.env[`GIT_CONFIG_KEY_${index}`] = `url.${destination}.insteadOf`;
+        process.env[`GIT_CONFIG_VALUE_${index}`] = remote;
+        return `rewrite-${index},${remote},${revision}`;
+      });
+      for (const [index, remote] of direct.entries())
+        rows.push(`direct-${index},${remote},${revision}`);
+      await writeFile(
+        paths.input,
+        ["id,repository,revision", ...rows].join("\n"),
+      );
+      const summary = await runMultiscan(
+        options(paths, client(completeRun), { maxAttempts: 1, workers: 1 }),
+      );
+      const sshError = "transport 'ssh' not allowed";
+      expect(await results(summary.resultsPath)).toMatchObject(
+        [
+          ...ssh.map(() => sshError),
+          ...blocked.map(() => "must resolve to HTTPS or SSH"),
+          ...direct.map(() => sshError),
+        ].map((error) => ({
+          status: "failed",
+          error: expect.stringContaining(error),
+        })),
+      );
+    },
+  );
+
+  isolatedTest(
+    "a Git rewrite cannot substitute an unselected local checkout",
+    async () => {
+      const { paths, source } = await repositoryFixture("selected");
+      const remote = "https://mirror.example.test/sample";
+      await writeFile(
+        paths.input,
+        `id,repository,revision\nrepo,${remote},${source.revision}\n`,
+      );
+      process.env["GIT_CONFIG_COUNT"] = "1";
+      process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}.insteadOf`;
+      process.env["GIT_CONFIG_VALUE_0"] = remote;
+      const summary = await runMultiscan(
+        options(paths, client(completeRun), { maxAttempts: 1 }),
+      );
+      expect(await results(summary.resultsPath)).toMatchObject([
+        {
+          status: "failed",
+          error: expect.stringContaining("must resolve to HTTPS or SSH"),
+        },
+      ]);
+    },
+  );
+
+  isolatedTest("a Git rewrite retains a trailing carriage return", async () => {
+    const { paths, source } = await repositoryFixture("selected");
+    process.env["GIT_CONFIG_COUNT"] = "1";
+    process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}\r.insteadOf`;
+    process.env["GIT_CONFIG_VALUE_0"] = source.path;
+    const summary = await runMultiscan(
+      options(paths, client(completeRun), { maxAttempts: 1 }),
     );
-    const credentials = params.filter(
-      ({ sid, param, scope }) =>
-        sid === fetch.sid &&
-        param.startsWith("credential.") &&
-        (!scope || scope === "command"),
-    );
-    const param = "credential.https://github.acme.example.helper";
-    expect(credentials).toMatchObject([
-      { param, value: "" },
-      { param, value: "!gh auth git-credential" },
+    expect(await results(summary.resultsPath)).toMatchObject([
+      {
+        status: "failed",
+        error: expect.stringContaining("redirected the selected local"),
+      },
     ]);
+  });
+
+  const invalidRewrite =
+    "a non-UTF-8 Git rewrite cannot substitute an unselected local checkout";
+  testPosix(invalidRewrite, async () => {
+    if (runTestInSubprocess(import.meta.path, invalidRewrite)) return;
+    const { paths, source } = await repositoryFixture("repo-\uFFFD");
+    const unselected = await repository(paths.root, "unselected");
+    const prefix = join(paths.root, "repo-");
+    const raw = Buffer.concat([Buffer.from(prefix), Buffer.of(0xff)]);
+    // Linux also exercises a real checkout at the byte-distinct path.
+    if (process.platform === "linux") await rename(unselected.path, raw);
+    const config = join(paths.root, "gitconfig");
+    // Place the raw byte before the escaped path's closing quote.
+    await writeFile(
+      config,
+      Buffer.concat([
+        Buffer.from(`[url ${JSON.stringify(prefix).slice(0, -1)}`),
+        Buffer.of(0xff),
+        Buffer.from(`"]\n\tinsteadOf = ${JSON.stringify(source.path)}\n`),
+      ]),
+    );
+    process.env["GIT_CONFIG_GLOBAL"] = config;
+    const trace = join(paths.root, "git-events.jsonl");
+    process.env["GIT_TRACE2_EVENT"] = trace;
+    await writeFile(
+      paths.input,
+      `id,repository,revision\nrepo,${source.path},${unselected.revision}\n`,
+    );
+
+    const scans = mock(completeRun);
+    const summary = await runMultiscan(
+      options(paths, client(scans), { maxAttempts: 1 }),
+    );
+    expect(await results(summary.resultsPath)).toMatchObject([
+      {
+        status: "failed",
+        error: expect.stringContaining("valid UTF-8"),
+      },
+    ]);
+    expect(scans).not.toHaveBeenCalled();
+    expect(await readJsonLines(trace)).not.toContainEqual(
+      expect.objectContaining({ event: "cmd_name", name: "fetch" }),
+    );
   });
 
   test("rejects output-directory links before writing through them", async () => {

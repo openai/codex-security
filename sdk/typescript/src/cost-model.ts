@@ -60,6 +60,7 @@ function directRate(
 const gpt55 = directRate([5_000, 500, 5_000, 30_000], 45_000, "gpt-5.5");
 const gpt56Sol = directRate([5_000, 500, 6_250, 30_000], 45_000, "gpt-5.6-sol");
 const solRates = [[2_000, 100, 2_500, 10_000], 15_000] as const;
+const astraRates = [[8_000, 400, 10_000, 40_000], 60_000] as const;
 const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.5": gpt55,
   "gpt-5.5-2026-04-23": gpt55,
@@ -67,6 +68,14 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-6.1-sol": directRate(...solRates),
   "gpt-6.2-sol": directRate(...solRates, "gpt-6.2-sol", "2026-12-06"),
   "gpt-6-astra": directRate([10_000, 1_000, 12_500, 50_000], 75_000),
+  "gpt-6.2-astra": directRate(...astraRates, "gpt-6.2-astra", "2026-12-24"),
+  "gpt-6.3-astra": directRate(...astraRates, "gpt-6.3-astra", "2026-12-24"),
+  "gpt-6.1-terra": directRate(
+    [1_000, 50, 1_250, 5_000],
+    7_500,
+    "gpt-6.1-terra",
+    "2026-12-24",
+  ),
   "gpt-6-luna": directRate([100, 10, 125, 500], 750),
   "gpt-5.6": gpt56Sol,
   "gpt-5.6-sol": gpt56Sol,
@@ -74,6 +83,12 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-5.6-luna": directRate([200, 20, 250, 1_200], 1_800),
   "gpt-5.6-cyber": directRate([12_500, 1_250, 15_625, 75_000]),
   "gpt-6-cyber": directRate([20_000, 2_000, 25_000, 100_000], 150_000),
+  "gpt-6.2-cyber": directRate(
+    [40_000, 2_000, 50_000, 200_000],
+    300_000,
+    "gpt-6.2-cyber",
+    "2026-12-24",
+  ),
 };
 
 function usdPerMillionTokens(pricing: Prices, unitsPerUsd: number) {
