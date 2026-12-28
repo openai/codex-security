@@ -100,6 +100,11 @@ After reviewing the Cloud preview, call `await prepared.publish()` to confirm.
 If you supply normalized evidence that keeps the collector record in
 `source_data`, imports check its original repository against the destination.
 
+CodeQL and Semgrep rule tags populate `details.weakness_ids`. If adding Semgrep
+IDs would exceed Cloud's 256 KiB evidence limit, the import keeps the original
+alert and CodeQL IDs. The Semgrep tags remain in `source_data`. This also applies
+when publishing an unchanged alert from local storage.
+
 For local storage, call `normalizeGitHubCodeScanningAlerts(alerts, "local")` on
 the original alerts to retain evidence that exceeds Cloud limits. Pass the result
 to `prepareNormalizedLocalImport()` with `repository: "/path/to/project"`, inspect

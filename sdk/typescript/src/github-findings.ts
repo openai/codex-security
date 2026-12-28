@@ -7,7 +7,7 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   cloudRepositoryUrlKey,
   exportedGitHubRecord,
-  validateExternalEvidence,
+  validateEnrichedExternalEvidence,
 } from "./external-import-contract.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import type { ImportedGitHubCodeScanningAlert } from "./github.js";
@@ -94,10 +94,13 @@ function codeScanningSource(record: Record<string, unknown>) {
   return { alert, number, prefix, url, repository };
 }
 
-function codeScanningFinding(record: Record<string, unknown>): {
+interface MappedFinding {
   source_finding_id: string;
-  evidence: unknown;
-} {
+  evidence: Record<string, unknown>;
+  enrichment?: Record<string, unknown>;
+}
+
+function codeScanningFinding(record: Record<string, unknown>): MappedFinding {
   const { alert, number, prefix, url, repository } = codeScanningSource(record);
   const rule = asRecord(alert["rule"]);
   const instance = asRecord(alert["most_recent_instance"]);
@@ -112,11 +115,17 @@ function codeScanningFinding(record: Record<string, unknown>): {
   const description =
     text(rule?.["full_description"]) ?? text(rule?.["description"]);
   // CodeQL tags a rule with "external/cwe/cwe-079" and Semgrep with "CWE-79: ...".
-  const tags = strings(rule?.["tags"]).map((tag) =>
-    tag.replace(/^external\/cwe\/cwe-0*(?=\d)/iu, "CWE-"),
-  );
+  const codeql = new Set<string>();
+  const tags = strings(rule?.["tags"]).map((tag) => {
+    const match = /^external\/cwe\/cwe-(\d+)$/iu.exec(tag);
+    if (!match) return tag;
+    const id = `CWE-${match[1]!.replace(/^0+(?=\d)/u, "")}`;
+    codeql.add(id);
+    return id;
+  });
+  const ids = weaknessIds(tags);
   const path = text(location?.["path"]);
-  return {
+  const finding = {
     source_finding_id: prefix + hash("sha256", ref),
     evidence: {
       title:
@@ -144,11 +153,17 @@ function codeScanningFinding(record: Record<string, unknown>): {
             : (text(instance?.["state"]) ?? text(alert["state"])),
         scanner_origin: text(tool?.["name"]),
         rule: { id: text(rule?.["id"]), name: text(rule?.["name"]) },
-        weakness_ids: weaknessIds(tags),
+        weakness_ids: [...codeql],
         remediation_instructions: text(rule?.["help"]),
         code: path ? { end_line: location?.["end_line"] ?? null } : null,
       },
     },
+  };
+  // Preserve the alert and its original CodeQL IDs if extra IDs exceed the Cloud limit.
+  if (ids.length === codeql.size) return finding;
+  return {
+    ...finding,
+    enrichment: { details: { ...finding.evidence.details, weakness_ids: ids } },
   };
 }
 
@@ -203,10 +218,7 @@ function fixedVersions(value: string): string[] {
   return versions.every((version) => validSemver(version)) ? versions : [value];
 }
 
-function advisoryFinding(record: Record<string, unknown>): {
-  source_finding_id: string;
-  evidence: unknown;
-} {
+function advisoryFinding(record: Record<string, unknown>): MappedFinding {
   const { advisory, id, selection, url, host, repository } =
     advisorySource(record);
   const vulnerabilities =
@@ -347,8 +359,13 @@ export function normalizeGitHubRecords(
         exported = capture.record;
         if (capture.invalid) throw capture.invalid;
       }
-      const { source_finding_id: id, evidence: mapped } = mapRecord(exported);
-      const evidence = validateExternalEvidence(mapped, target);
+      const mapped = mapRecord(exported);
+      const id = mapped.source_finding_id;
+      const evidence = validateEnrichedExternalEvidence(
+        mapped.evidence,
+        target,
+        mapped.enrichment,
+      );
       if (identities.has(id))
         throw new CodexSecurityError(
           `Duplicate source finding id ${JSON.stringify(id)}. Select each GitHub occurrence once.`,

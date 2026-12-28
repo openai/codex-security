@@ -16,6 +16,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import { normalizeGitHubRecords } from "./github-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
 import { projectStoredOpenGrepFinding } from "./opengrep-findings.js";
 import { isRecord } from "./record.js";
@@ -38,6 +39,8 @@ function* nativeReaders(
   if (!data) return;
   if (row.provider === "endor" && data["uuid"] === row.sourceFindingId)
     yield (target) => normalizeEndorFindings(data, target);
+  if (row.provider === "github" && data["source"] === "github-code-scanning")
+    yield (target) => normalizeGitHubRecords([data], target);
   if (
     row.provider === "trivy" &&
     isRecord(data["report"]) &&
