@@ -506,6 +506,9 @@ test.each([
   ["Go", "SEMVER", "0", "19.03.9", "v19.3.8+incompatible", "v25.0.14"],
   ["Go", "SEMVER", "19.03.0", "v23.0.15", "v23.0.14", "v19.2.1"],
   ["Go", "ECOSYSTEM", "4.0", "136", "v135.9.9", "v3.9.9"],
+  ["Go", "ECOSYSTEM", "0", "17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
+  ["Go", "ECOSYSTEM", "2.10.0-rc1", "2.10-rc2", "v2.10.0-rc1", "v2.10.0-rc2"],
+  ["Go", "ECOSYSTEM", "3.0-beta1", "7.5.15", "v3.0.0-beta1", "v2.9.0"],
   ["npm", "SEMVER", "0", "1.10", "1.10.0-rc.1", "1.10.0"],
   ["npm", "SEMVER", "00", "v001.002.003", "0.0.0", "0.0.0-rc.1"],
   ["Hex", "ECOSYSTEM", "1.2", "1.3", "1.3.0-rc.1", "1.3.0"],
@@ -545,7 +548,7 @@ test("shortened boundaries also order repeated intervals and limits", () => {
 });
 
 test("a malformed SemVer boundary stays undecided", () => {
-  for (const fixed of ["1.0.25.1", "17.06.0-ce", "9.6.0b1", "1.x", "1."]) {
+  for (const fixed of ["1.0.25.1", "2018-05-19", "9.6.0b1", "1.x", "1."]) {
     const range = { type: "SEMVER", events: [{ introduced: "0" }, { fixed }] };
     const affected = affectedByOsvEntry("Go", "v1.0.0", { ranges: [range] });
     expect(affected).toBeUndefined();
@@ -925,6 +928,7 @@ test.each([
   ["rubygems", "RubyGems", ">= 7.0.0.0, <= 7.0.2.1", "7.0.2.1", "7.0.2.2"],
   ["composer", "Packagist", "< 1.9.1", "1.9.1-RC1", "v1.9.1"],
   ["go", "Go", "< 0.17.0", "v0.16.0", "v0.17.0"],
+  ["go", "Go", "< 17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
   ["rust", "crates.io", "= 0.62", "0.62.0", "0.62.1"],
   ["erlang", "Hex", ">= 1.2.0", "1.2.0", "1.2.0-rc.1"],
   ["swift", "SwiftURL", "<= 1.4", "1.4.0", "1.4.1"],
