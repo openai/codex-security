@@ -10004,20 +10004,25 @@ export async function main(
       return `${flag} must be used alone with ${command}.`;
 
     const input = dependencies.recordsInput ?? process.stdin;
-    if (records) {
-      let classificationRuns: number | undefined;
-      if (classify) {
-        try {
-          const { values } = parseArgs({
-            args: rest,
-            options: { runs: { type: "string" } },
-          });
-          if (values.runs !== undefined)
-            classificationRuns = reviewRunsOption.parse(Number(values.runs));
-        } catch {
-          return `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`;
-        }
+    if (remediation) {
+      const operation = command === "patch" ? "patch" : "verify";
+      return (signal) =>
+        runHostedRemediationProtocol(input, output, signal, operation);
+    }
+    try {
+      const option = classify ? "runs" : "diff";
+      let value: string | undefined;
+      if (rest.length) {
+        const { values } = parseArgs({
+          args: rest,
+          options: { [option]: { type: "string", multiple: true } },
+        });
+        [value] = z.tuple([optionValue("--" + option)]).parse(values[option]);
       }
+      if (!records)
+        return (signal) => runHostedScanProtocol(input, output, signal, value);
+      const classificationRuns =
+        value === undefined ? undefined : reviewRunsOption.parse(Number(value));
       return (signal) =>
         runHostRecordsProtocol(commandPath, input, output, {
           signal,
@@ -10027,22 +10032,10 @@ export async function main(
               ? createSeverityDiagnostics(() => dependencies.now())
               : undefined,
         });
-    }
-    if (remediation) {
-      const operation = command === "patch" ? "patch" : "verify";
-      return (signal) =>
-        runHostedRemediationProtocol(input, output, signal, operation);
-    }
-    try {
-      const { values } = parseArgs({
-        args: rest,
-        options: { diff: { type: "string", multiple: true } },
-      });
-      const diff =
-        values.diff && z.tuple([optionValue("--diff")]).parse(values.diff)[0];
-      return (signal) => runHostedScanProtocol(input, output, signal, diff);
     } catch {
-      return "--host must be used alone or with --diff REF for scan.";
+      return classify
+        ? `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`
+        : "--host must be used alone or with --diff REF for scan.";
     }
   }
   function validateCliArguments(): string | undefined {
