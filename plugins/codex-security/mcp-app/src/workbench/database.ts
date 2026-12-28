@@ -1,11 +1,10 @@
 import {
   chmodSync,
-  closeSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readlinkSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -88,7 +87,7 @@ function createDatabaseIfMissing(path: string): void {
   // Closing another descriptor for an existing database can release SQLite's
   // POSIX locks. Only open a file we create exclusively.
   try {
-    closeSync(openSync(path, "wx", 0o600));
+    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
   } catch (error) {
     if (
       (error as NodeJS.ErrnoException).code !== "EEXIST" ||
@@ -125,8 +124,8 @@ export async function openWorkbenchDatabase(
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
         if (empty) return database;
-        database.exec("PRAGMA journal_mode = WAL");
         chmodSync(databasePath, 0o600);
+        database.exec("PRAGMA journal_mode = WAL");
         return database;
       } catch (error) {
         database.close();
