@@ -11,8 +11,10 @@ async function readExample(base) {
   const lookup = () => fs.lstat(source, { bigint: true });
   const regular = (stat) => stat.isFile() && stat.nlink === 1n;
   const selected = await lookup();
-  if (!regular(selected))
-    throw new Error(`Expected a regular, single-link example file: ${name}`);
+  if (!regular(selected) || selected.ino === 0n)
+    throw new Error(
+      `Expected an identifiable regular, single-link example file: ${name}`,
+    );
 
   const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
   const file = await fs.open(source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -32,8 +34,8 @@ async function readExample(base) {
     // Generate JavaScript from the exact bytes reviewed. The SDK build
     // would reopen the originals and include other .mts files beside them.
     const bytes = await file.readFile();
-    const script = stripTypeScriptTypes(bytes.toString("utf8"));
-    return { base, bytes, script };
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { base, bytes, script: stripTypeScriptTypes(text) };
   } finally {
     await file.close();
   }

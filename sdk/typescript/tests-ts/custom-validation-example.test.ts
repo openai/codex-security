@@ -1,13 +1,4 @@
-import {
-  copyFile,
-  link,
-  mkdir,
-  readdir,
-  readFile,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "bun:test";
@@ -18,70 +9,74 @@ const temporaryDirectory = useTestDirectory(afterEach, "custom-validation-");
 
 test.each([
   ["regular file", "app.mts"],
+  ["invalid UTF-8", "validate.mts"],
   ["symlink", "app.mts"],
   ["symlink", "validate.mts"],
   ["hard link", "app.mts"],
   ["dangling symlink", "validate.mts"],
   ["directory", "app.mts"],
-] as const)("demo staging with a %s at %s", async (kind, name) => {
+] as const)("demo staging with %s at %s", async (kind, name) => {
   const root = await temporaryDirectory();
   const example = join(root, "examples", "custom-validation");
   const bin = join(root, "sdk", "typescript", "bin");
-  const tmp = join(root, "tmp");
+  const tmp = await temporaryDirectory();
   const originals = new URL(
     "../../../examples/custom-validation/",
     import.meta.url,
   );
   const inputs = ["app.mts", "validate.mts"];
-  await mkdir(example, { recursive: true });
-  await mkdir(bin, { recursive: true });
-  await mkdir(tmp);
+  await fs.mkdir(example, { recursive: true });
+  await fs.mkdir(bin, { recursive: true });
   for (const file of ["run.mjs", ...inputs])
-    await copyFile(new URL(file, originals), join(example, file));
-  await writeFile(
+    await fs.copyFile(new URL(file, originals), join(example, file));
+  await fs.writeFile(
     join(bin, "codex-security.mjs"),
     'console.log("scan started")',
   );
-  await writeFile(join(example, "extra.mts"), "invalid TypeScript");
+  await fs.writeFile(join(example, "extra.mts"), "invalid TypeScript");
 
   const selected = join(example, name);
   const outside = join(root, "outside.mts");
-  if (kind !== "regular file") {
-    await rm(selected);
-    if (kind !== "dangling symlink") await writeFile(outside, "outside marker");
-    if (kind === "directory") await mkdir(selected);
-    else if (kind === "hard link") await link(outside, selected);
-    else await symlink(outside, selected, "file");
+  if (kind === "invalid UTF-8")
+    await fs.appendFile(selected, Buffer.from("//\xff", "latin1"));
+  else if (kind !== "regular file") {
+    await fs.rm(selected);
+    if (kind !== "dangling symlink")
+      await fs.writeFile(outside, "outside marker");
+    if (kind === "directory") await fs.mkdir(selected);
+    else if (kind === "hard link") await fs.link(outside, selected);
+    else await fs.symlink(outside, selected, "file");
   }
 
   const result = await runCommand("node", [join(example, "run.mjs")], {
     env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
   });
-  const started = result.stdout.includes("scan started");
-  const targets = (await readdir(tmp)).map((dir) => join(tmp, dir, "target"));
-  if (kind === "regular file") {
-    expect(result.status, result.stderr).toBe(0);
-    expect(started).toBe(true);
-    expect(targets).toHaveLength(1);
-    const target = targets[0]!;
-    expect((await readdir(target)).sort()).toEqual(
-      [...inputs, "app.mjs", "validate.mjs"].sort(),
+  const valid = kind === "regular file";
+  expect(result.status, result.stderr).toBe(valid ? 0 : 1);
+  expect(result.stdout.includes("scan started")).toBe(valid);
+  const dirs = await fs.readdir(tmp);
+  expect(dirs).toHaveLength(valid ? 1 : 0);
+  if (!valid) {
+    expect(result.stderr).toContain(
+      kind === "invalid UTF-8"
+        ? "ERR_ENCODING_INVALID_ENCODED_DATA"
+        : "single-link example file",
     );
-    for (const file of inputs)
-      expect(await readFile(join(target, file))).toEqual(
-        await readFile(new URL(file, originals)),
-      );
-  } else {
-    expect(result.status).toBe(1);
-    expect(started).toBe(false);
-    expect(result.stderr).toContain("single-link example file");
-    expect(targets).toEqual([]);
+    return;
   }
+  const target = join(tmp, dirs[0]!, "target");
+  expect((await fs.readdir(target)).sort()).toEqual(
+    [...inputs, "app.mjs", "validate.mjs"].sort(),
+  );
+  for (const file of inputs)
+    expect(await fs.readFile(join(target, file))).toEqual(
+      await fs.readFile(new URL(file, originals)),
+    );
+  await validateExample(target);
 });
 
 test("compiled validation example distinguishes vulnerable and repaired ownership checks", async () => {
   const source = await temporaryDirectory();
-  const output = await temporaryDirectory();
   const packageRoot = fileURLToPath(new URL("..", import.meta.url));
   const build = await runCommand(
     "node",
@@ -89,6 +84,11 @@ test("compiled validation example distinguishes vulnerable and repaired ownershi
     { cwd: packageRoot, timeout: 30_000 },
   );
   expect(build.status, build.stdout + build.stderr).toBe(0);
+  await validateExample(source);
+});
+
+async function validateExample(source: string) {
+  const output = await temporaryDirectory();
   for (const mode of ["vulnerable", "repaired"] as const) {
     const proofPath = join(output, "artifacts", `${mode}-http-proof.json`);
     const result = await runCommand(
@@ -105,7 +105,7 @@ test("compiled validation example distinguishes vulnerable and repaired ownershi
     expect(result.status, result.stderr).toBe(0);
     expect(result.stderr).toBe("");
     const proof = JSON.parse(result.stdout);
-    expect(JSON.parse(await readFile(proofPath, "utf8"))).toEqual(proof);
+    expect(JSON.parse(await fs.readFile(proofPath, "utf8"))).toEqual(proof);
     const targetInvoice = {
       status: 200,
       body: { id: "1002", owner: "bob", amount: 80 },
@@ -126,4 +126,4 @@ test("compiled validation example distinguishes vulnerable and repaired ownershi
       server_stopped: true,
     });
   }
-});
+}
