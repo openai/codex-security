@@ -75,6 +75,8 @@ import {
   codexSecurityStateDirectory,
   environmentWithGit,
   executablePathForSpawn,
+  hasSharedLogin,
+  refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
   requireOutputOutsideRepository,
   resolveCodexCommand,
@@ -706,6 +708,9 @@ export async function withReadOnlyCodex<T>(
     nativeCredentials,
     options.auth,
   );
+  // Save a renewed login through the link, not to the keyring that "auto" prefers.
+  if (await hasSharedLogin(configuredCodexHome(environment)))
+    sdkConfig["cli_auth_credentials_store"] = "file";
   // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
   const apiKey = nativeCredentials
     ? undefined
@@ -1428,6 +1433,7 @@ export async function comparisonEnvironment(
   const credentialHome = codexSecurityCredentialHome(source);
   if (existsSync(credentialHome)) {
     const canonicalCredentialHome = await prepareCredentialHome(source);
+    await refreshChangedLogin(canonicalCredentialHome, signal);
     signal?.throwIfAborted();
     const storedEnvironment = {
       ...withoutCodexHome(withoutProviderKeys(environment)),

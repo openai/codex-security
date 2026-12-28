@@ -19,6 +19,7 @@ import {
 } from "./errors.js";
 import {
   beginCredentialLogin,
+  releaseSharedLogin,
   executablePathForSpawn,
   expandHome,
   runCodexCommand,
@@ -379,6 +380,7 @@ export async function logout(
 export async function prepareLoginConfig(
   credentialHome: string,
   requested: JsonObject,
+  ambientHome: string,
 ): Promise<void> {
   const config: NativeCodexConfig = await readNativeCodexHomeConfig({
     CODEX_HOME: credentialHome,
@@ -394,6 +396,7 @@ export async function prepareLoginConfig(
     changed = true;
   }
   if (changed) await writeCredentialHomeConfig(credentialHome, config);
+  await releaseSharedLogin(credentialHome, ambientHome);
   await beginCredentialLogin(credentialHome);
 }
 

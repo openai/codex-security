@@ -69,6 +69,7 @@ import {
   rm,
   rmdir,
   stat,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -166,6 +167,7 @@ const CREDENTIAL_LOCK_NAME = ".codex-security-scan.lock";
 const CREDENTIAL_LOCK_DATABASE = ".codex-security-scan.sqlite3";
 const CREDENTIAL_LOGOUT_MARKER = ".codex-security-logged-out";
 const KEYRING_LOGIN = ".codex-security-keyring-login";
+const SHARED_LOGIN_COPY = ".codex-security-shared-login.json";
 const CREDENTIAL_LOCK_HEARTBEAT_MILLISECONDS = 5_000;
 const CREDENTIAL_LOCK_POLL_MILLISECONDS = 25;
 const INCOMPLETE_CREDENTIAL_LOCK_MILLISECONDS = 30_000;
@@ -649,6 +651,181 @@ async function hasSeparateAmbientLink(
   }
 }
 
+/** Read a ChatGPT login that Codex can renew. API keys have no refresh token. */
+async function readRenewableLogin(path: string) {
+  try {
+    const contents = await readFile(path, "utf8");
+    const login = asRecord(JSON.parse(contents));
+    const tokens = asRecord(login?.["tokens"]);
+    const token = tokens?.["refresh_token"];
+    if (!isNonEmptyString(token)) return undefined;
+    const refreshed = Date.parse(String(login?.["last_refresh"])) || 0;
+    return { contents, token, account: tokens?.["account_id"], refreshed };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Do two separate files hold the same refresh token? */
+async function holdSameLogin(first: string, second: string): Promise<boolean> {
+  const [one, other] = await Promise.all(
+    [first, second].map(readRenewableLogin),
+  );
+  return (
+    one !== undefined &&
+    one.token === other?.token &&
+    (await realpath(first)) !== (await realpath(second))
+  );
+}
+
+/** Can Codex save a renewed login over this file? It refuses read-only files and hard links. */
+async function canReplaceLogin(path: string, links = 1): Promise<boolean> {
+  try {
+    const file = await realpath(path);
+    const [metadata, directory] = await Promise.all([
+      stat(file),
+      stat(dirname(file)),
+      access(dirname(file), constants.W_OK),
+    ]);
+    requirePrivateCredentialFile(metadata, file);
+    return (
+      (metadata.mode & 0o200) !== 0 &&
+      metadata.nlink <= links &&
+      // A container can mount this one file, and a mounted file cannot be replaced.
+      metadata.dev === directory.dev
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** @internal Is the login in this home a link made by shareAmbientLogin? */
+export async function hasSharedLogin(home: string): Promise<boolean> {
+  const [login, copy] = await Promise.all(
+    ["auth.json", SHARED_LOGIN_COPY].map((name) =>
+      lstat(join(home, name)).catch(nullIfMissingFile),
+    ),
+  );
+  return login?.isSymbolicLink() === true && copy?.isFile() === true;
+}
+
+/** Signing out of this login would also sign Codex out. */
+async function sharesAmbientLogin(
+  home: string,
+  ambientHome: string,
+): Promise<boolean> {
+  const login = join(home, "auth.json");
+  return (
+    (await hasSharedLogin(home)) ||
+    (await hasSeparateAmbientLink(login, ambientHome)) ||
+    (await holdSameLogin(login, join(ambientHome, "auth.json")))
+  );
+}
+
+/** Go back to a separate login, using the last copy of the shared one. */
+async function separateSharedLogin(home: string): Promise<void> {
+  if (await hasSharedLogin(home))
+    await rename(join(home, SHARED_LOGIN_COPY), join(home, "auth.json"));
+}
+
+/**
+ * @internal Call under the credential-home lock.
+ * A refresh token works once, so a copied ChatGPT login fails in one client after the
+ * other renews it. While both homes hold the same login, link to the Codex file instead.
+ * Native Codex saves and locks the file behind the link.
+ */
+export async function shareAmbientLogin(
+  ambientHome: string,
+  home: string,
+): Promise<void> {
+  await refreshSharedLogin(home);
+  const login = join(home, "auth.json");
+  const source = join(ambientHome, "auth.json");
+  const shared = await hasSharedLogin(home);
+  if (!shared && !(await holdSameLogin(login, source))) return;
+  // Codex removes the file when it saves a renewed login to the keyring.
+  if (!(await credentialHomeUsesFileStorage(ambientHome).catch(() => false)))
+    return separateSharedLogin(home);
+  if (shared || !(await credentialHomeUsesFileStorage(home))) return;
+  const linked = await hasSeparateAmbientLink(login, ambientHome);
+  if (!(await canReplaceLogin(source, linked ? 2 : 1))) return;
+
+  const temporary = join(home, `.auth-${randomUUID()}.tmp`);
+  // A relative link still works when a container mounts the Codex home elsewhere.
+  const target = join(await realpath(ambientHome), "auth.json");
+  try {
+    await symlink(relative(await realpath(home), target), temporary);
+  } catch (error) {
+    // Windows needs extra rights to create a link. Keep the copy there.
+    if (["EPERM", "ENOTSUP", "EOPNOTSUPP"].includes(nodeErrorCode(error) ?? ""))
+      return;
+    throw error;
+  }
+  try {
+    await writePrivateConfig(
+      join(home, SHARED_LOGIN_COPY),
+      await readFile(login, "utf8"),
+    );
+    if ((await credentialStore(home)) !== "file")
+      await writeCredentialHomeConfig(home, {
+        ...(await credentialHomeConfig(home)),
+        cli_auth_credentials_store: "file",
+      });
+    await rename(temporary, login);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+/**
+ * @internal Call under the credential-home lock.
+ * Copy the newest shared login. Go back to that copy when the Codex file is gone, belongs
+ * to another account, holds an older login or cannot be replaced.
+ */
+export async function refreshSharedLogin(home: string): Promise<void> {
+  if (!(await hasSharedLogin(home))) return;
+  const login = join(home, "auth.json");
+  const copy = join(home, SHARED_LOGIN_COPY);
+  const [shared, last] = await Promise.all(
+    [login, copy].map(readRenewableLogin),
+  );
+  if (
+    shared === undefined ||
+    last === undefined ||
+    shared.account !== last.account ||
+    shared.refreshed < last.refreshed ||
+    !(await canReplaceLogin(login))
+  )
+    await separateSharedLogin(home);
+  else if (shared.token !== last.token)
+    await writePrivateConfig(copy, shared.contents);
+}
+
+/** @internal Take the credential-home lock only when the shared login has changed. */
+export async function refreshChangedLogin(
+  home: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const [shared, last] = await Promise.all(
+    ["auth.json", SHARED_LOGIN_COPY].map((name) =>
+      readRenewableLogin(join(home, name)),
+    ),
+  );
+  if (last !== undefined && last.token !== shared?.token)
+    await withCredentialHomeLock(home, () => refreshSharedLogin(home), signal);
+}
+
+/** @internal Call under the credential-home lock. Native login revokes the login it replaces. */
+export async function releaseSharedLogin(
+  home: string,
+  ambientHome: string,
+): Promise<void> {
+  await refreshSharedLogin(home);
+  if (await sharesAmbientLogin(home, ambientHome))
+    await rm(join(home, "auth.json"));
+  await rm(join(home, SHARED_LOGIN_COPY), { force: true });
+}
+
 async function credentialHomeConfig(home: string): Promise<TomlTable> {
   const contents = await readFile(join(home, "config.toml"), "utf8").catch(
     nullIfMissingFile,
@@ -665,7 +842,7 @@ async function credentialStore(home: string): Promise<unknown> {
 
 async function hasCredentialFile(home: string): Promise<boolean> {
   const file = await lstat(join(home, "auth.json")).catch(nullIfMissingFile);
-  return file?.isFile() === true;
+  return file?.isFile() === true || (await hasSharedLogin(home));
 }
 
 function savedKeyringHistory(home: string) {
@@ -731,10 +908,10 @@ export async function writeCredentialHomeConfig(
   config: NativeCodexConfig,
 ): Promise<void> {
   const old = await credentialStore(home);
-  if (
-    canUseKeyring(old) ||
-    canUseKeyring(config["cli_auth_credentials_store"])
-  ) {
+  const next = config["cli_auth_credentials_store"];
+  // A keyring save would remove the link and leave a spent token in the Codex home.
+  if (canUseKeyring(next)) await separateSharedLogin(home);
+  if (canUseKeyring(old) || canUseKeyring(next)) {
     const marker = join(home, KEYRING_LOGIN);
     const saved = await savedKeyringHistory(home);
     const hasFile = await hasCredentialFile(home);
@@ -749,16 +926,17 @@ export async function logoutCredentialHome<T extends number | void>(
   home: string,
   ambientHome: string,
   nativeLogout: (store?: string) => Promise<T>,
-  onLoggedOut?: () => void,
+  onLoggedOut?: (shared: boolean) => void,
 ): Promise<T> {
-  const localPath = join(home, "auth.json");
-  const shared = await hasSeparateAmbientLink(localPath, ambientHome);
+  await refreshSharedLogin(home);
+  const shared = await sharesAmbientLogin(home, ambientHome);
   let recorded = false;
   const recordLogout = async () => {
     if (recorded) return;
     await setCodexSecurityCredentialLogout(home, true);
-    if (shared) await rm(localPath);
-    onLoggedOut?.();
+    if (shared) await rm(join(home, "auth.json"));
+    await rm(join(home, SHARED_LOGIN_COPY), { force: true });
+    onLoggedOut?.(shared);
     recorded = true;
   };
 
@@ -839,7 +1017,8 @@ export async function codexSecurityHasStoredFileCredentials(
 ): Promise<boolean> {
   await requireSecureCredentialHome(codexHome);
   const path = join(codexHome, "auth.json");
-  const metadata = await lstat(path).catch(nullIfMissingFile);
+  const inspect = (await hasSharedLogin(codexHome)) ? stat : lstat;
+  const metadata = await inspect(path).catch(nullIfMissingFile);
   if (metadata === null) return false;
   if (!metadata.isFile()) {
     throw new OutputDirectoryError(
@@ -1937,11 +2116,17 @@ export function importAmbientAuth(
 }
 
 /** @internal Call under the credential-home lock to publish the route and login together. */
-export function importManagedAmbientAuth(
+export async function importManagedAmbientAuth(
   ambientHome: string,
   managedHome: string,
 ): Promise<boolean> {
-  return copyAmbientAuth(ambientHome, managedHome, importWorkspaceRoute);
+  const imported = await copyAmbientAuth(
+    ambientHome,
+    managedHome,
+    importWorkspaceRoute,
+  );
+  if (imported) await shareAmbientLogin(ambientHome, managedHome);
+  return imported;
 }
 
 async function copyAmbientAuth(

@@ -466,6 +466,7 @@ import {
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
+  refreshChangedLogin,
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
@@ -2168,6 +2169,7 @@ export async function hasStoredChatGPTSignIn(
   const command = resolveCodexCommand(storedEnvironment);
   if (existsSync(codexSecurityCredentialHome(environment))) {
     const home = await prepareCodexSecurityCredentialHome(environment);
+    await refreshChangedLogin(home, signal);
     const dedicated = await accountStatus(
       command,
       { ...storedEnvironment, CODEX_HOME: home },
@@ -9490,12 +9492,11 @@ export async function main(
             );
           const authentication = scanAuthentication(dependencies.environment);
           exitCode = await withLoginEnvironment(async (environment) => {
+            const ambientHome = configuredCodexHome(dependencies.environment);
             await prepareLoginConfig(
               environment.CODEX_HOME,
-              await readCodexAuthConfig(
-                configuredCodexHome(dependencies.environment),
-                true,
-              ),
+              await readCodexAuthConfig(ambientHome, true),
+              ambientHome,
             );
             const status = await dependencies.runCodex(
               ["login", ...modes],
@@ -9612,6 +9613,12 @@ export async function main(
                 undefined,
                 environment,
               ),
+            (shared) => {
+              if (shared)
+                errorOutput.write(
+                  "Signed out of Codex Security. Codex keeps its own sign-in.\n",
+                );
+            },
           ),
         );
       },

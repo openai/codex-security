@@ -111,6 +111,7 @@ import {
   mergedCodexConfig,
   removeReplayApprovalPolicy,
   resolveCodexProfile,
+  selectedScanProfile,
   resolveCommandAuthConfig,
   MODEL_FILE_SETTINGS,
   resolveNestedConfigPaths,
@@ -350,6 +351,9 @@ import {
   expandHome,
   expandHomeForLookup,
   importManagedAmbientAuth,
+  hasSharedLogin,
+  refreshChangedLogin,
+  shareAmbientLogin,
   prepareCodexSecurityCredentialHome,
   preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
@@ -4763,6 +4767,13 @@ export class CodexSecurity {
           ...scopeFiles.map(removeScopeFile),
           clean(stagedPluginDirectory),
           scanSession?.parentProfile?.cleanup(),
+          // Save a renewed login in case the Codex file goes away. Another sign-in can
+          // hold the lock for minutes.
+          scanSession &&
+            refreshChangedLogin(
+              scanSession.runtimeHome,
+              AbortSignal.timeout(10_000),
+            ),
           savedProviderProfile?.cleanup(),
         ])) {
           if (cleanup.status === "rejected") {
@@ -4972,6 +4983,7 @@ export class CodexSecurity {
       await prepareLoginConfig(
         authentication.codexHome,
         resolveCodexProfile(config),
+        configuredCodexHome(this.#dependencies.environment),
       );
       return { ...authentication, command, release };
     } catch (error) {
@@ -5585,11 +5597,22 @@ export class CodexSecurity {
       this.#requireOpen();
       const runtime = this.#runtime;
       if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
+      if (
+        authentication.method === "stored_credentials" &&
+        runtime.credentialsAvailable === null
+      ) {
+        runtime.credentialsAvailable = await initialCredentialsAvailable(
+          scanEnvironment,
+          ambientHome,
+          runtime.codexHome,
+        );
+      }
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
         runtime.codexHome,
       );
+      await useSharedLoginStore(runtime.codexHome, effectiveConfig);
       const approvalPolicy = scanApprovalPolicy(
         effectiveConfig,
         scanMode && notifyObserver(options, "onWarning"),
@@ -5629,16 +5652,6 @@ export class CodexSecurity {
         );
       }
       checkOpen();
-      if (
-        authentication.method === "stored_credentials" &&
-        runtime.credentialsAvailable === null
-      ) {
-        runtime.credentialsAvailable = await initialCredentialsAvailable(
-          scanEnvironment,
-          ambientHome,
-          runtime.codexHome,
-        );
-      }
       await releaseCredentialHome?.();
       releaseCredentialHome = null;
       if (providerEnvKey === undefined && apiKey !== null) {
@@ -5760,7 +5773,11 @@ export class CodexSecurity {
     mergedConfig: JsonObject,
   ): Promise<void> {
     throwIfAborted(signal);
-    await writeSharedCredentialConfig(runtime.codexHome, mergedConfig);
+    await writeSharedCredentialConfig(
+      runtime.codexHome,
+      mergedConfig,
+      configuredCodexHome(environment),
+    );
     runtime.plugin = await bootstrapPlugin(
       runtime.codexHome,
       runtime.plugin.pluginRoot,
@@ -6226,7 +6243,11 @@ export class CodexSecurity {
           process.platform === "win32",
         );
       const ambientHome = configuredCodexHome(processEnvironment);
-      await writeSharedCredentialConfig(codexHome, requestedConfig);
+      await writeSharedCredentialConfig(
+        codexHome,
+        requestedConfig,
+        ambientHome,
+      );
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
       const codexCommand =
@@ -6399,6 +6420,7 @@ export async function initialCredentialsAvailable(
     }))
   )
     return false;
+  await shareAmbientLogin(ambientHome, isolatedHome);
   if (await codexSecurityHasStoredFileCredentials(isolatedHome)) return true;
   if (!(await credentialHomeUsesFileStorage(ambientHome))) return false;
   return await importManagedAmbientAuth(ambientHome, isolatedHome);
@@ -7785,10 +7807,22 @@ function policyCodexConfig(config: JsonObject): JsonObject {
   };
 }
 
+/** The default "auto" store would move a renewed login from the shared file to the keyring. */
+async function useSharedLoginStore(home: string, config: JsonObject) {
+  if (!(await hasSharedLogin(home))) return;
+  for (const settings of [config, selectedScanProfile(config)])
+    if (settings?.["cli_auth_credentials_store"] === "auto")
+      settings["cli_auth_credentials_store"] = "file";
+}
+
 async function writeSharedCredentialConfig(
   credentialHome: string,
   config: JsonObject,
+  ambientHome: string,
 ): Promise<void> {
+  // Codex can renew the login while it installs the plugin, so share it first.
+  await shareAmbientLogin(ambientHome, credentialHome);
+  await useSharedLoginStore(credentialHome, config);
   // Providers stay in private session profiles. Codex merges provider tables, so
   // persisting them here would mix credentials from concurrent scans.
   const shared: JsonObject = {
