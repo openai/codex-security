@@ -304,18 +304,19 @@ test(
     await chmod(state, 0o755);
     const mask = process.umask(0o022);
     t.after(() => process.umask(mask));
-    const open = t.mock.method(
+    t.mock.method(
       process.getBuiltinModule("node:sqlite"),
       "DatabaseSync",
-      class extends DatabaseSync {
-        constructor(path: string) {
-          assert.equal(statSync(path).mode & 0o777, 0o600);
-          super(path);
-        }
+      function (path: string) {
+        assert.equal(statSync(path).mode & 0o777, 0o600);
+        throw new Error("connection failed");
       },
     );
-    await databaseInfo(state);
-    assert.ok(open.mock.callCount() > 0);
+    await assert.rejects(databaseInfo(state), /connection failed/);
+    assert.equal(
+      statSync(join(state, "workbench.sqlite3")).mode & 0o777,
+      0o600,
+    );
   },
 );
 
