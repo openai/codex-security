@@ -175,45 +175,43 @@ function interpolator(chain: readonly Project[]) {
 
   const expanded = new Map<string, string | undefined>();
   const reference = /\$\{([^{}]+)\}/gu;
-  function substitute(value: string): string | undefined {
-    // Bound each expanded coordinate or intermediate property before joining.
-    let remaining = 256;
-    let start = 0;
-    const parts: string[] = [];
-    for (const match of value.matchAll(reference)) {
-      const replacement = expanded.get(match[1]!);
-      if (!replacement) return;
-      remaining -= match.index - start + replacement.length;
-      if (remaining < 0) return;
-      parts.push(value.slice(start, match.index), replacement);
-      start = match.index + match[0].length;
-    }
-    if (value.length - start > remaining) return;
-    parts.push(value.slice(start));
-    return parts.join("");
-  }
-
+  const frame = (name: string, value: string) => ({
+    name,
+    value,
+    offset: 0,
+    result: "",
+  });
   function expand(value: string | undefined): string | undefined {
     if (!value?.includes("${")) return value || undefined;
-    const pending = [{ name: "", value, refs: value.matchAll(reference) }];
+    const pending = [frame("", value)];
+    const limit = 256;
     while (pending.length) {
       const current = pending.at(-1)!;
-      const match = current.refs.next().value;
-      if (match) {
-        const name = match[1]!;
-        if (!expanded.has(name)) {
-          // A reference back to a property on the stack is unresolved.
-          expanded.set(name, undefined);
-          const raw = values.get(name);
-          if (raw)
-            pending.push({ name, value: raw, refs: raw.matchAll(reference) });
-        }
+      reference.lastIndex = current.offset;
+      const match = reference.exec(current.value);
+      const end = match?.index ?? current.value.length;
+      const size = current.result.length + end - current.offset;
+      if (size > limit) return;
+      if (!match) {
+        const result = current.result + current.value.slice(current.offset);
+        if (!current.name) return result;
+        expanded.set(current.name, result);
+        pending.pop();
         continue;
       }
-      const resolved = substitute(current.value);
-      if (!current.name) return resolved;
-      expanded.set(current.name, resolved);
-      pending.pop();
+      const name = match[1]!;
+      if (!expanded.has(name)) {
+        // Mark pending properties unresolved for cycles and early exits.
+        expanded.set(name, undefined);
+        const raw = values.get(name);
+        if (!raw) return;
+        pending.push(frame(name, raw));
+        continue;
+      }
+      const replacement = expanded.get(name);
+      if (!replacement || size + replacement.length > limit) return;
+      current.result += current.value.slice(current.offset, end) + replacement;
+      current.offset = reference.lastIndex;
     }
   }
   return expand;
