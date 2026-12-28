@@ -781,6 +781,22 @@ test.each([
   },
 );
 
+test("Maven ranges clear fixed releases despite named versions in the list", () => {
+  const entry = {
+    ...ecosystemRange([{ introduced: "0" }, { fixed: "32.0.0-android" }]),
+    versions: ["r03", "r09", "31.1-jre"],
+  };
+  const affected = (version: string) =>
+    affectedByOsvEntry("Maven", version, entry);
+  for (const version of ["32.0.0-android", "33.4.0-jre"])
+    expect(affected(version)).toBe(false);
+  for (const version of ["r09", "31.1-jre", "30.0-jre"])
+    expect(affected(version)).toBe(true);
+  // An unsupported version that starts with a number could still match.
+  entry.versions.push("33.4.0_1");
+  expect(affected("33.4.0-jre")).toBeUndefined();
+});
+
 test("NuGet release lists distinguish adjacent oversized prerelease labels", () => {
   const entry = { versions: ["1.2.3-rc.9007199254740993"] };
   expect(affectedByOsvEntry("NuGet", "1.2.3-RC.9007199254740992", entry)).toBe(
