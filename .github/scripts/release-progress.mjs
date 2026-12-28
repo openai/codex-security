@@ -150,13 +150,12 @@ export function renderProgress(
   const githubStatus = (matches) =>
     jobStatus(githubJobs.filter(matches), github);
   const complete = github?.conclusion === "success";
+  const ids = Object.fromEntries(
+    workflows.map((name) => [name, runs[name]?.id]),
+  );
   return [
     marker,
-    `<!-- release-progress-runs: ${JSON.stringify(
-      Object.fromEntries(
-        Object.entries(runs).map(([name, run]) => [name, run.id]),
-      ),
-    )} -->`,
+    `<!-- release-progress-runs: ${JSON.stringify(ids)} -->`,
     complete ? "## Automated release complete" : "## Release progress",
     "",
     "| Stage | Status | Details |",
@@ -269,8 +268,8 @@ async function progressBody(github, runs) {
   const jobRequests = Object.entries(runs)
     .filter(([name]) => name !== "node-ci")
     .map(async ([name, run]) => [name, await runJobs(github, run.id)]);
-  const jobs = Object.fromEntries(await Promise.all(jobRequests));
-  const [awaitingNpm, awaitingContainer] = await Promise.all([
+  const [jobs, awaitingNpm, awaitingContainer] = await Promise.all([
+    Promise.all(jobRequests).then(Object.fromEntries),
     awaitingEnvironment(github, runs["node-release"], "npm"),
     awaitingEnvironment(github, runs["node-github-release"], "container"),
   ]);
@@ -280,7 +279,7 @@ async function progressBody(github, runs) {
 function preferIncoming(name, incoming, saved) {
   if (!saved) return true;
   // Serialized releases keep an active approval ahead of queued duplicates.
-  if (name !== "node-ci" && incoming.id !== saved.id) {
+  if (name !== "node-ci") {
     const active = (run) => ["in_progress", "waiting"].includes(run.status);
     if (active(incoming) !== active(saved)) return active(incoming);
   }
@@ -338,7 +337,7 @@ export async function updateReleaseProgress(
   const ids = saved ? JSON.parse(saved) : {};
   const runs = {};
   for (const name of workflows) {
-    if (!ids[name]) continue;
+    if (!ids[name] || ids[name] === incoming.id) continue;
     try {
       runs[name] = await github.request("GET", `actions/runs/${ids[name]}`);
     } catch (error) {
