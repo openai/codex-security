@@ -3875,24 +3875,26 @@ describe("live scan cost tracking", () => {
     return { workerReceipts: { directory, scanId }, save };
   }
 
-  test("retries a temporarily denied session receipt replacement only on Windows", async () => {
+  test.each(["EPERM", "ENOSPC"])("receipt replacement on %s", async (code) => {
     const home = await codexHome();
     const { workerReceipts } = await receiptStore(home);
+    const { directory } = workerReceipts;
     const onError = jest.fn();
     const tracker = costTracker(home, { workerReceipts, onError });
     tracker.recordUsage(null, scanThreadId);
     await tracker.refresh();
-    const name = (await filesystem.readdir(workerReceipts.directory))[0]!;
-    const denied = Object.assign(new Error("receipt busy"), { code: "EPERM" });
-    using _rename = spyOn(filesystem, "rename").mockRejectedValueOnce(denied);
+    const name = (await filesystem.readdir(directory))[0]!;
+    const error = Object.assign(new Error(code), { code });
+    using rename = spyOn(filesystem, "rename").mockRejectedValueOnce(error);
     const usage = basicUsage(100, 10);
     tracker.recordUsage(usage, scanThreadId);
     await tracker.stop();
-    const windows = process.platform === "win32";
-    expect(onError.mock.calls).toEqual(windows ? [] : [[denied]]);
-    expect(await filesystem.readdir(workerReceipts.directory)).toEqual([name]);
-    const receipt = await Bun.file(join(workerReceipts.directory, name)).json();
-    expect(receipt.usage).toEqual(windows ? tokenUsage(usage) : null);
+    const retry = process.platform === "win32" && code === "EPERM";
+    expect(rename).toHaveBeenCalledTimes(retry ? 2 : 1);
+    expect(onError.mock.calls).toEqual(retry ? [] : [[error]]);
+    expect(await filesystem.readdir(directory)).toEqual([name]);
+    const receipt = await Bun.file(join(directory, name)).json();
+    expect(receipt.usage).toEqual(retry ? tokenUsage(usage) : null);
   });
 
   test.each([
