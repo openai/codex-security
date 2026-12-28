@@ -68,7 +68,9 @@ export function npmPackages(text: string) {
           name: alias?.[1] ?? tarball?.name ?? pkg["name"] ?? name,
           version: alias?.[2] ?? tarball?.version ?? version,
         });
-        if (pin && registryTarball(pkg["resolved"], pin)) pins.push(pin);
+        // npm reads an empty value, such as the `false` npm 6 writes, as no URL.
+        const resolved = pkg["resolved"] || undefined;
+        if (pin && registryTarball(resolved, pin)) pins.push(pin);
       }
       if (legacy && pkg["dependencies"]) read(pkg["dependencies"]);
     }

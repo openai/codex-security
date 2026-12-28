@@ -185,6 +185,30 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
   ]);
 });
 
+test("npm v1 reads releases that npm recorded without a URL", () => {
+  const lock = JSON.stringify({
+    lockfileVersion: 1,
+    dependencies: {
+      fsevents: {
+        version: "1.2.7",
+        resolved: "https://registry.npmjs.org/fsevents/-/fsevents-1.2.7.tgz",
+        dependencies: {
+          minimist: { version: "0.0.8", resolved: false, integrity: "sha1-a" },
+          tar: { version: "4.4.8", resolved: "" },
+        },
+      },
+      chalk: { version: "1.1.3", resolved: false, integrity: "sha1-b" },
+      fork: { version: "1.0.0", resolved: "git+https://example.org/fork" },
+    },
+  });
+  expect(lockfileParser("package-lock.json")!(lock)).toEqual([
+    { ecosystem: "npm", name: "fsevents", version: "1.2.7" },
+    { ecosystem: "npm", name: "minimist", version: "0.0.8" },
+    { ecosystem: "npm", name: "tar", version: "4.4.8" },
+    { ecosystem: "npm", name: "chalk", version: "1.1.3" },
+  ]);
+});
+
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
 decoder@2.0.0: {resolution: {tarball: 'https://registry.example.org/decoder/download/decoder-3.0.0.tgz'}}
