@@ -53,8 +53,9 @@ const submission = z.strictObject({
   finalResponse: z.string().min(1),
 });
 
+const roles = z.enum(["solver", "judge", ...reviewerRole.options]);
 const requestFields = {
-  requestId: z.uuid(),
+  requestId: submission.shape.requestId,
   workspace: z.string(),
   directory: z.string(),
   prompt: z.string(),
@@ -69,7 +70,7 @@ const requestSchema = z.discriminatedUnion("sandbox", [
   z.object({
     ...requestFields,
     sandbox: z.literal("read-only"),
-    role: z.enum(["judge", ...reviewerRole.options]),
+    role: roles.exclude(["solver"]),
   }),
 ]);
 const savedRun = z.object({
@@ -95,9 +96,7 @@ const savedRun = z.object({
   ),
   trees: z.record(patchId, savedCheckout.shape.tree),
   executions: z.array(
-    submission.omit({ finalResponse: true }).extend({
-      role: z.enum(["solver", "judge", ...reviewerRole.options]),
-    }),
+    submission.omit({ finalResponse: true }).extend({ role: roles }),
   ),
 });
 type Run = z.infer<typeof savedRun>;

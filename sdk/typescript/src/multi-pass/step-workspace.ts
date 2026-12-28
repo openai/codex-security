@@ -9,10 +9,11 @@ import {
   type SubmoduleSnapshot,
 } from "./workspace.js";
 
+const fileId = z.string().regex(/^-?\d+$/u);
 export const savedCheckout = z.object({
-  location: z.string(),
-  dev: z.string(),
-  ino: z.string(),
+  location: z.string().regex(/^(?:solver|review|judge|patch-[a-f0-9]{4})$/u),
+  dev: fileId,
+  ino: fileId,
   tree: hostedExecutionSchema.shape.revision,
   patchDigest: z.string().optional(),
 });
@@ -44,10 +45,9 @@ export function stepWorkspaces(
   function directory(slot: number, location: string) {
     if (location === "solver" || location === "review")
       return join(root, location + "-" + slot);
-    if (location === "judge") return judgeDirectory;
-    if (/^patch-[a-f0-9]{4}$/u.test(location))
-      return join(judgeDirectory, location);
-    throw new Error("Invalid saved checkout location.");
+    return location === "judge"
+      ? judgeDirectory
+      : join(judgeDirectory, savedCheckout.shape.location.parse(location));
   }
 
   const open: StepWorkspaces["prepare"] = async (

@@ -455,6 +455,8 @@ test("resume rejects malformed saved runs and reuse of finished request IDs with
     { executions: [{ ...finished, requestId: second.requestId }] },
     { executions: [finished, finished] },
     { slots: { ...saved.slots, extra: saved.slots[1] } },
+    { slots: { ...saved.slots, 3: { ...saved.slots[1], ino: "bad" } } },
+    { slots: { ...saved.slots, 3: { ...saved.slots[1], location: ".." } } },
     { entries: { "0001": { tree: null } } },
     { trees: { "not-a-patch": "tree" } },
   ]) {

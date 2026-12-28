@@ -10208,25 +10208,19 @@ export async function main(
     // Incur's global flag extractor doesn't recognize --. Supply literal
     // arguments to the positional schema as inputs so its normal validation
     // still applies and no layer can reinterpret a value as a framework flag.
-    const args =
-      selected && "args" in selected
-        ? (selected.args as CommandSchema | undefined)
-        : undefined;
-    if (literalArgs.length && args && selected && "args" in selected) {
+    const leaf = selected && "args" in selected ? selected : undefined;
+    const args = leaf?.args as CommandSchema | undefined;
+    const fields = args ? Object.entries(args.shape) : [];
+    if (leaf && args && literalArgs.length) {
       const shape: Record<string, z.ZodType> = {};
-      for (const [index, [key, field]] of Object.entries(
-        args.shape,
-      ).entries()) {
+      for (const [index, [key, field]] of fields.entries()) {
         const literal = literalArgs[index - beforeDelimiter];
         if (literal !== undefined)
           shape[key] = field.prefault(variadic ? literalArgs : literal);
       }
-      selected.args = args.extend(shape);
+      leaf.args = args.extend(shape);
     }
-    if (
-      !variadic &&
-      positionals.length > (args ? Object.keys(args.shape).length : 0)
-    ) {
+    if (!variadic && positionals.length > fields.length) {
       const previous = argv[lastPositionalIndex - 1]?.split("=", 1)[0];
       const hint = previous?.startsWith("-")
         ? ` Check the flag ${diagnosticValue(previous)} and whether it takes a value.`
