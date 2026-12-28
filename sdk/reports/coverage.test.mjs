@@ -26,31 +26,31 @@ test("counts hits across Linux shards and omits scores without measurements", (t
   git("add", "sdk");
   git("commit", "-qm", "change");
 
+  const summary = join(cwd, "summary.md");
   const run = () => {
-    execFileSync(
-      process.execPath,
-      [join(import.meta.dirname, "coverage.mjs"), "artifacts", "out"],
-      {
-        cwd,
-        env: { ...process.env, GITHUB_STEP_SUMMARY: join(cwd, "summary.md") },
-      },
-    );
+    const script = join(import.meta.dirname, "coverage.mjs");
+    execFileSync(process.execPath, [script, "artifacts", "out"], {
+      cwd,
+      env: { ...process.env, GITHUB_STEP_SUMMARY: summary },
+    });
     return readFileSync(join(cwd, "out/coverage.txt"), "utf8");
   };
-  const record = (lines) =>
-    `SF:src/nested/example.ts\n${lines}\nend_of_record\n`;
-  const shard = (i, data) => {
+  const source = "SF:src/nested/example.ts";
+  function shard(i, rows) {
     const dir = join(cwd, `artifacts/bun-Linux-${i}/sdk/typescript/coverage`);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "lcov.info"), data);
-  };
-  for (let i = 1; i < 6; i++) shard(i, record("DA:1,0\nDA:2,0"));
+    const record = `${source}\n${rows}\nend_of_record\n`;
+    writeFileSync(join(dir, "lcov.info"), record);
+  }
+  for (let i = 1; i < 6; i++) shard(i, "DA:1,0\nDA:2,0");
   assert.match(run(), /unavailable.*bun-Linux-6/);
-  shard(6, "SF:src/nested/example.ts\nDA:2,1\n" + record("DA:1,1"));
-  assert.match(run(), /unavailable.*bun-Linux-6/);
-  shard(6, record("DA:1,1"));
+  for (const incomplete of ["", `DA:1,1\n${source}\nDA:2,1`]) {
+    shard(6, incomplete);
+    assert.match(run(), /unavailable.*bun-Linux-6/);
+  }
+  shard(6, "DA:1,1");
   assert.match(run(), /1 of 2 .*50%/);
-  assert.match(readFileSync(join(cwd, "summary.md"), "utf8"), /50%/);
+  assert.match(readFileSync(summary, "utf8"), /50%/);
   git("commit", "--allow-empty", "-qm", "no source changes");
   assert.match(run(), /No changed SDK source lines were measured/);
 });
