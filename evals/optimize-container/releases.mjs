@@ -31,12 +31,12 @@ function costs(pair) {
     ? { indexes: pair.indexes }
     : { app: pair.id, dev: pair.dev };
   if (!pair.compatible) return { ...key, error: pair.error };
-  const { fleet, update } = pair.layerCosts;
+  const { fleet, pairBytes, update } = pair.layerCosts;
   return {
     ...key,
     appBytes: pair.bytes,
     savedBytes: pair.savedBytes,
-    pairBytes: pair.pairBytes ?? pair.layerCosts.pairBytes,
+    pairBytes: pair.indexes ? pair.pairBytes : pairBytes,
     updateBytes: update ? update.appBytes : pair.updateBytes,
     gzipUpdateBytes: pair.transfer?.updateBytes,
     ...pair.savings,
@@ -63,12 +63,10 @@ function summarize(name, report) {
       ? null
       : options.findIndex((pair) => isDeepStrictEqual(pair, report.selected));
   assert.notEqual(selected, -1, "Selected option missing from CLI report");
-  const incomplete = options.some((pair) =>
-    pair.indexes
-      ? pair.indexes.some(
-          (index, i) => services[i].candidates[index]?.incomplete,
-        )
-      : pair.incomplete,
+  const incomplete = options.some(
+    ({ incomplete, indexes }) =>
+      incomplete ||
+      indexes?.some((n, i) => services[i].candidates[n]?.incomplete),
   );
   // Never count a missing price as evidence that keeping the original wins.
   const unknown = options.some((pair) => {
@@ -101,11 +99,12 @@ export async function compareReleases(entries, compare) {
   const original = baseline(entries[0].plan);
   const sources = new Set();
   for (const { plan } of entries) {
-    assert.deepEqual(
-      baseline(plan),
-      original,
-      "Only the rebuilt IDs and updateValidation may differ between releases",
-    );
+    if (plan !== entries[0].plan)
+      assert.deepEqual(
+        baseline(plan),
+        original,
+        "Only the rebuilt IDs and updateValidation may differ between releases",
+      );
     const key = JSON.stringify(
       (plan.services ?? [plan]).map((s) => s.updatedSource),
     );
@@ -119,10 +118,9 @@ export async function compareReleases(entries, compare) {
     if (report.cleanupFailed) break;
   }
 
-  const choices = new Set(releases.map(({ selected }) => selected));
   const status = releases.some((release) => release.error)
     ? "inconclusive"
-    : choices.size === 1
+    : releases.every(({ selected }) => selected === releases[0].selected)
       ? "stable"
       : "changed";
   return { status, releases };

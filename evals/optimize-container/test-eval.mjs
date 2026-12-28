@@ -362,13 +362,14 @@ test("a joint deployment compares top-level configurations and fleet costs", asy
     return failed;
   });
   assert.equal(unavailable.status, "inconclusive");
-  option.savedBytes = null;
+  option.savedBytes = option.pairBytes = null;
   const unknown = await compareReleases(entries, () => ({
     ...report(),
     selected: null,
   }));
   assert.equal(unknown.status, "inconclusive");
   assert.equal(unknown.releases[0].options[1].savedBytes, null);
+  assert.equal(unknown.releases[0].options[1].pairBytes, null);
   entries[0].plan.configurations.reverse();
   await assert.rejects(compareReleases(entries, measuredReport), /may differ/);
 });
