@@ -246,14 +246,17 @@ async function stageRoot(root: string) {
   // npm tolerates failed optional installs. Check the entire target graph.
   const cache = join(app, "node_modules/.package-lock.json");
   const installed: Packages = readJson(cache).packages;
-  const integrities = (packages: Packages) =>
-    new Map(
-      Object.entries(packages).map(([path, pkg]) => [path, pkg.integrity]),
+  const entries = Object.entries(wanted);
+  for (const [path, { integrity }] of entries)
+    assert.equal(
+      installed[path]?.integrity,
+      integrity,
+      `Lock mismatch: ${path}`,
     );
-  assert.deepEqual(
-    integrities(installed),
-    integrities(wanted),
-    "Installed graph or integrity differs from lock",
+  assert.equal(
+    Object.keys(installed).length,
+    entries.length,
+    "Unexpected installed packages",
   );
   unlinkSync(join(app, "scanner.tgz"));
   writeFileSync(join(app, "package-lock.json"), lock.original);
@@ -278,7 +281,7 @@ async function stageRoot(root: string) {
     chmodSync(path, name.endsWith(".sh") ? 0o755 : 0o644);
   }
   await writeAttributions(root, wanted, sha);
-  return Object.keys(wanted).length;
+  return entries.length;
 }
 
 export async function stage(output: string) {
