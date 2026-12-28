@@ -3771,9 +3771,10 @@ export async function main(
         !!jsonFormat &&
         filters.length > 0;
       const outputFormat = keepTotals ? jsonFormat : scanFormat;
-      if (output.isTTY === true && (outputFormat ?? format) === "toon")
-        terminalScanToon = data;
-      if (!outputFormat) return data;
+      if (!outputFormat) {
+        if (output.isTTY && format === "toon") terminalScanToon = data;
+        return data;
+      }
       // Incur can't return data and an error together. Give it no scan data
       // to format, and use only its command metadata (including notices).
       const paths = keepTotals ? batchFailurePaths(data) : outputPaths();
@@ -10560,32 +10561,22 @@ export async function main(
   )
     return exitCode;
   try {
-    if (scanOutput || terminalScanToon) {
-      // Incur already formatted and paginated compact scan results.
-      let formatted = frameworkOutput;
-      if (scanOutput) {
-        const response = fullOutput
+    if (scanOutput) {
+      const formatted = formatOutputView(
+        fullOutput
           ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
-          : { data: scanOutput.data };
-        formatted = formatOutputView(
-          response,
-          scanOutput.format,
-          fullOutput,
-          frameworkFlags.tokenView,
-        );
-      }
+          : { data: scanOutput.data },
+        scanOutput.format,
+        fullOutput,
+        frameworkFlags.tokenView,
+      );
       await writeCliOutput(
         output,
-        terminalScanToon
-          ? escapeFindingOutput(
-              formatted,
-              "toon",
-              terminalScanToon,
-              fullOutput ? undefined : frameworkFlags.filters.at(-1),
-            )
+        output.isTTY && scanOutput.format === "toon"
+          ? escapeReportOutput(formatted, "toon")
           : formatted,
       );
-      return scanOutput?.exitCode ?? exitCode;
+      return scanOutput.exitCode;
     }
     // Incur can add a stale-skills CTA after the logs handler returns.
     const logOutput =
@@ -10669,13 +10660,14 @@ export async function main(
         );
     }
     if (
-      !inspection &&
-      ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
+      terminalScanToon ||
+      (!inspection &&
+        ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath))
     ) {
       response = escapeFindingOutput(
         response,
         formats.at(-1) ?? "toon",
-        findingResult,
+        terminalScanToon ?? findingResult,
         fullOutput ? undefined : frameworkFlags.filters.at(-1),
       );
     }
