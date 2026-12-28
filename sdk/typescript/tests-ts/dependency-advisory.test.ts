@@ -742,6 +742,7 @@ test.each([
   ["RubyGems", "1.16.2-rc1-java", "1.16.2", true],
   ["RubyGems", "1.16.2-javascript", "1.16.2", true],
   ["RubyGems", "1.16.2-arm64-javascript", "1.16.2", true],
+  ["RubyGems", "1.16.2-arm64-java-1..8", "1.16.2", undefined],
   ["RubyGems", "1.16.2-universal-java-1.8", "1.16.2", false],
   ["RubyGems", "1.0_1", "2.0", undefined],
   ["RubyGems", "1.0" + "-java".repeat(1000) + "!", "1.0", undefined],
