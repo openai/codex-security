@@ -50,6 +50,10 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
           "https://example.org/owner/release/releases/download/v1.2.3/release-1.2.3.tgz",
       },
       "node_modules/range": { version: "^1.2.3" },
+      "node_modules/legacy": { version: "1.2.3", resolved: false },
+      "node_modules/url": {
+        version: "https://example.org/url/-/url-1.0.0.tgz",
+      },
     },
     dependencies: version === 2 ? { alias: { version: "1.2.3" } } : undefined,
   });
@@ -93,6 +97,45 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
     { ecosystem: "npm", name: "@lib/mirror", version: "1.2.3" },
   ]);
 });
+
+test.each(["package-lock.json", "npm-shrinkwrap.json"])(
+  "npm v1 recovers nested tarball versions with empty resolutions in %s",
+  (filename) => {
+    const version = "https://example.org/%40lib/codec/-/codec-1.2.3.tgz";
+    const lock = JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        bundle: {
+          version: "1.0.0",
+          dependencies: {
+            alias: { version, resolved: false },
+            other: {
+              version: "https://example.org/@lib%2fcodec/-/codec-1.2.4.tgz",
+              resolved: "",
+            },
+          },
+        },
+        git: {
+          version: "https://example.org/git/-/git-1.0.0.tgz",
+          resolved: "git+https://example.org/fork",
+        },
+        file: {
+          version: "https://example.org/file/-/file-1.0.0.tgz",
+          resolved: "file:local.tgz",
+        },
+        build: {
+          version: "https://example.org/build/-/artifacts/build-1.0.0.tgz",
+          resolved: false,
+        },
+      },
+    });
+    expect(lockfileParser(filename)!(lock)).toEqual([
+      { ecosystem: "npm", name: "bundle", version: "1.0.0" },
+      { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+      { ecosystem: "npm", name: "@lib/codec", version: "1.2.4" },
+    ]);
+  },
+);
 
 test("npm and pnpm require the npmmirror CDN host and the locked release", () => {
   const cdn = "https://cdn.npmmirror.com/packages";

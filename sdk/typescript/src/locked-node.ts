@@ -31,16 +31,27 @@ function registryTarball(url: unknown, pin: PackagePin) {
 // belongs. npm reads the release from the file name.
 function tarballRelease(name: string, url: unknown) {
   if (typeof url !== "string") return;
-  const path = /^https?:\/\/[^/?#]+\/([^?#]+)\.tgz$/u.exec(url)?.[1];
+  const path = /^https?:\/\/[^/?#]+\/([^?#]+\.tgz)$/u.exec(url)?.[1];
   if (!path) return;
-  const published =
-    /(?:^|\/)((?:@[^/]+\/)?[^/]+)\/-\/[^/]+$/u.exec(path)?.[1] ?? name;
-  const prefix = published.slice(published.lastIndexOf("/") + 1) + "-";
-  const file = path.slice(path.lastIndexOf("/") + 1);
+  // A registry alias uses the published name immediately before /-/.
+  const published = /(?:^|\/)((?:@[^/]+\/)?[^/]+)\/-\/[^/]+$/u
+    .exec(path.replaceAll("%40", "@"))?.[1]
+    ?.replace(/%2f/iu, "/");
+  const prefix = posix.basename(published ?? name) + "-";
+  const file = posix.basename(path, ".tgz");
   if (!file.startsWith(prefix)) return;
   const version = file.slice(prefix.length);
-  const release = { ecosystem: "npm" as const, name: published, version };
-  if (registryTarball(url, release)) return release;
+  const release = {
+    ecosystem: "npm" as const,
+    name: published ?? name,
+    version,
+  };
+  if (
+    published ||
+    matchesCnpmTarball(path, release) ||
+    matchesNpmmirror(url, release)
+  )
+    return release;
 }
 
 export function npmPackages(text: string) {
@@ -68,9 +79,10 @@ export function npmPackages(text: string) {
           name: alias?.[1] ?? tarball?.name ?? pkg["name"] ?? name,
           version: alias?.[2] ?? tarball?.version ?? version,
         });
-        // npm reads an empty value, such as the `false` npm 6 writes, as no URL.
-        const resolved = pkg["resolved"] || undefined;
-        if (pin && registryTarball(resolved, pin)) pins.push(pin);
+        // npm 6 sometimes writes false or an empty string for a missing URL.
+        const resolved = pkg["resolved"];
+        const missing = legacy && (resolved === false || resolved === "");
+        if (pin && (missing || registryTarball(resolved, pin))) pins.push(pin);
       }
       if (legacy && pkg["dependencies"]) read(pkg["dependencies"]);
     }
