@@ -13805,7 +13805,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, string>();
+  const descriptions = [];
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13928,7 +13928,7 @@ async function runMultiPassPatches(
         ? changed
         : await patchTreePaths(repository, local, base, head);
     for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
-    patches.push({
+    const patch: (typeof patches)[number] = {
       ...id,
       status: result.status,
       files: changed,
@@ -13937,13 +13937,14 @@ async function runMultiPassPatches(
       ...rating,
       justification,
       ...candidate.report,
-    });
+    };
+    patches.push(patch);
     Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
     notify(() => progress.reportRepair(summary, limitations));
 
     if (publication) {
-      descriptions.set(i, candidate.output.pr_desc_md);
+      descriptions.push({ patch, body: candidate.output.pr_desc_md });
       const recorded = await publication.record(["."], before, after);
       if (typeof recorded === "string")
         throw new CodexSecurityError(
@@ -14057,9 +14058,8 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      [...descriptions]
-        .map(([index, body]) => {
-          const { finalVerification, score, feedback } = patches[index]!;
+      descriptions
+        .map(({ patch: { finalVerification, score, feedback }, body }) => {
           if (excludesEdits) return finalVerification!.evidence;
           return `${finalVerification?.evidence ?? body}\n\nThis patch received ${score}/10 in its final review.\n\n${feedback}`;
         })
