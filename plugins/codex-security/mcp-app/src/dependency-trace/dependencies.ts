@@ -74,12 +74,13 @@ function npmDeclaration(
     const map = manifest[name];
     if (!isRecord(map) || !Object.hasOwn(map, packageName)) continue;
     const request = map[packageName];
+    if (typeof request !== "string") continue;
+    // Catalog references and workspace ranges keep the declared package name.
+    const version = request
+      .trim()
+      .replace(/^(?:catalog:|workspace:(?=[*^~<>=\d][^@]*$))/u, "");
     // Aliases, paths, tarballs and URLs can name a different package.
-    if (
-      typeof request !== "string" ||
-      /[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(request.trim())
-    )
-      continue;
+    if (/[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(version)) continue;
     const line = declarationLine(contents, name, packageName);
     if (line !== undefined)
       return [dependsOn({ kind: "file", name: file }, packageName, file, line)];
