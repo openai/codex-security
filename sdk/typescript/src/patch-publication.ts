@@ -269,27 +269,21 @@ function createPatchPublisher(
       );
     },
     createDraft({ branch, title, body }) {
-      const args = gitlab
-        ? [
-            "--head",
-            repository,
-            "--source-branch",
-            branch,
-            "--title",
-            title,
-            "--description",
-            gitlabPatchDescription(body),
-            "--yes",
-          ]
-        : [
-            "--head",
-            fork ? fork.owner + ":" + branch : branch,
-            "--title",
-            title,
-            "--body",
-            body,
-          ];
-      return review("create", "--draft", ...args);
+      const head = gitlab
+        ? [repository, "--source-branch", branch]
+        : [fork ? fork.owner + ":" + branch : branch];
+      const description = gitlab
+        ? ["--description", gitlabPatchDescription(body), "--yes"]
+        : ["--body", body];
+      return review(
+        "create",
+        "--draft",
+        "--head",
+        ...head,
+        "--title",
+        title,
+        ...description,
+      );
     },
   };
 }
