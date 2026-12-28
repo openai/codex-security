@@ -213,6 +213,8 @@ test.each([
   "git@gitlab.com:group%2fsubgroup/project.git",
   "git@gitlab.com:group/../team/project.git",
   "file://gitlab.com/group/project.git",
+  "https://forge.example.test/team/..git",
+  "git@forge.example.test:team/...git",
 ])(
   "rejects an ambiguous push URL before selecting a publisher (%s)",
   (remote) => {

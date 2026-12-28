@@ -109,7 +109,8 @@ export function resolvePatchReviewPublisher(
 }
 
 type GitHubRepository = ReturnType<typeof githubRepository>;
-const githubProject = /^[\w-]+\/[\w.-]+$/u;
+// Removing .git must not leave a dot segment as the repository name.
+const githubProject = /^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/u;
 
 // URL.host omits the default HTTPS port. Match it for HOST and HOST/OWNER/REPO.
 function normalizeGitHubSelection(value: string | undefined) {
@@ -162,17 +163,14 @@ function parsePublicationRemote(remote: string): GitRemote {
   return parsed;
 }
 
-function githubRepository(parsed: GitRemote) {
-  const project = parsed.path.replace(/\/$/u, "").replace(/\.git$/iu, "");
+function githubRepository({ url, path }: GitRemote) {
+  const project = path.replace(/\/$/u, "").replace(/\.git$/iu, "");
   if (
     !githubProject.test(project) ||
-    parsed.url.search ||
-    parsed.url.hash ||
-    !(isGitSsh(parsed.url.protocol) || parsed.url.protocol === "https:")
+    !(isGitSsh(url.protocol) || url.protocol === "https:")
   )
-    throw new Error("Expected a GitHub or GitLab repository URL for origin.");
+    throw new Error("Expected an unambiguous repository URL for origin.");
   // Only HTTPS ports select the API endpoint. SSH ports select Git transport.
-  const { url } = parsed;
   const transportHost = (
     url.protocol === "https:" ? url.host : url.hostname
   ).toLowerCase();
@@ -323,17 +321,14 @@ function createGitHubPatchPublisher(
 
 function createGitLabPatchPublisher(
   run: RunPatchReviewCommand,
-  destination: GitRemote,
+  { url, path, scpStyle }: GitRemote,
 ): PatchReviewPublisher {
   // glab authenticates separately. Never put HTTP userinfo in its argv.
-  const { url } = destination;
   const project =
     url.protocol === "https:" || url.protocol === "http:"
       ? url.origin + url.pathname
       : url.href;
-  const repository = destination.scpStyle
-    ? `${destination.url}/${destination.path}`
-    : project;
+  const repository = scpStyle ? `${project}/${path}` : project;
   return {
     label: "Merge request",
     findExisting: async (branch, commit) =>
@@ -392,19 +387,16 @@ function isGitLabRepository(
   parsed: GitRemote | undefined,
   environment: NodeJS.ProcessEnv,
 ) {
-  if (parsed?.scpStyle && parsed.path.startsWith("/")) return false;
-  const host = parsed?.url.hostname.toLowerCase();
+  if (!parsed || (parsed.scpStyle && parsed.path.startsWith("/"))) return false;
+  const host = parsed.url.hostname.toLowerCase();
+  if (host === "gitlab.com") return true;
   const gitlabHost =
     environment["GITLAB_HOST"] ||
     environment["GITLAB_URI"] ||
     environment["GL_HOST"];
-  return (
-    host === "gitlab.com" ||
-    (host !== undefined &&
-      gitlabHost !== undefined &&
-      host ===
-        parseGitRemote(
-          gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
-        )?.url.hostname.toLowerCase())
+  if (!gitlabHost) return false;
+  const configured = new URL(
+    gitlabHost.includes("://") ? gitlabHost : `https://${gitlabHost}`,
   );
+  return host === configured.hostname.toLowerCase();
 }
