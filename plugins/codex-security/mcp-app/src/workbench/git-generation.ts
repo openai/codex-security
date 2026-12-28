@@ -258,10 +258,10 @@ function registeredByMetadata(root: string, common: string, probe: GitProbe) {
   }
   if (!sameFile(dirname(admin), join(common, "worktrees"))) return false;
   const backlink = join(admin, "gitdir");
-  return (
-    lstatSync(backlink).isFile() &&
-    pointsTo(admin, line(decodeUtf8(readFileSync(backlink))), dotGit)
-  );
+  if (!lstatSync(backlink).isFile()) return false;
+  const path = line(decodeUtf8(readFileSync(backlink)));
+  // A hard link can give another directory the same .git file.
+  return pointsTo(admin, path, dotGit) && pointsTo(admin, dirname(path), root);
 }
 
 function registeredWorktree(root: string, common: string, probe: GitProbe) {

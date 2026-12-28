@@ -127,6 +127,15 @@ exec /usr/bin/git "$@"
     const main = generation(repo);
     assert.ok(main);
     assert.equal(generation(linked), main);
+    // A hard link shares the pointer file but does not register a worktree.
+    const unlisted = join(dir, "unlisted");
+    mkdirSync(unlisted);
+    fs.linkSync(join(linked, ".git"), join(unlisted, ".git"));
+    assert.equal(
+      gitGeneration(unlisted, "/usr/bin/git", "/usr/bin/stat"),
+      undefined,
+    );
+    assert.equal(generation(unlisted), undefined);
     writeFileSync(backlink, join(repo, ".git") + "\n");
     assert.equal(generation(linked), undefined);
 
