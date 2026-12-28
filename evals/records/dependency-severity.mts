@@ -32,30 +32,21 @@ const cases = [
   },
 ];
 
-// Keep the expected levels out of the reports seen by the reviewer.
-const { assessments } = await classifySeverity(
-  cases.map(({ title, summary }, index) => ({
-    findingId: String(index),
-    title,
-    summary,
-  })),
-  {
-    environment: {
-      ...process.env,
-      CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC: "0",
-    },
-    classificationRuns: 1,
-  },
-);
-
-for (const [
-  index,
-  { title, expected, needsReviewTrigger },
-] of cases.entries()) {
-  test(title, () => {
-    const result = assessments.find(
-      ({ findingId }) => findingId === String(index),
+for (const [index, example] of cases.entries()) {
+  const { title, summary, expected, needsReviewTrigger } = example;
+  test(title, async () => {
+    // Submit only the selected report and keep the expected level private.
+    const { assessments } = await classifySeverity(
+      [{ findingId: String(index), title, summary }],
+      {
+        environment: {
+          ...process.env,
+          CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC: "0",
+        },
+        classificationRuns: 1,
+      },
     );
+    const [result] = assessments;
     assert.equal(result?.level, expected, result?.rationale);
     if (needsReviewTrigger) assert.ok(result?.reviewTrigger, result?.rationale);
   });
