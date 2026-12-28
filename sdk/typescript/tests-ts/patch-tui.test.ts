@@ -310,6 +310,7 @@ test("modified keys cannot submit a patch or enable publication", async () => {
 
 test.each([
   { keys: ["1i", "Review\rr\r"], text: "Review\rr" },
+  { keys: ["1i\r", "p"], text: "p" },
   { keys: ["1iReview\r\nr\r\n"], text: "Review\r\nr" },
 ])(
   "unbracketed paste stays in the editor until a separate Enter",
