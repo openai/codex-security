@@ -16,7 +16,7 @@ export function git(repository: string, ...args: string[]): string {
 
 export function initGitFixture(
   repository: string,
-  files: Record<string, string>,
+  files: Record<string, string | Buffer>,
 ): void {
   for (const [path, content] of Object.entries(files))
     writeSource(repository, path, content);

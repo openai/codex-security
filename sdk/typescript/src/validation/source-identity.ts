@@ -153,11 +153,7 @@ function sourceLines(bytes: Buffer, range: SourceRange) {
     throw new CodexSecurityError(
       "Source range starts past the end of the Git file.",
     );
-  const excerpt = new TextDecoder("utf-8", {
-    fatal: true,
-    ignoreBOM: true,
-  }).decode(bytes.subarray(start, end));
-  return { startLine: range.startLine, endLine, excerpt };
+  return { endLine, contents: bytes.subarray(start, end) };
 }
 
 export async function readDependencySourceCitation(
@@ -172,12 +168,16 @@ export async function readDependencySourceCitation(
     range.path,
     signal,
   );
+  const { endLine, contents } = sourceLines(bytes, range);
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   return {
     path,
     commit,
     blob,
     contentSha256: hash("sha256", bytes),
-    ...sourceLines(bytes, range),
+    startLine: range.startLine,
+    endLine,
+    excerpt: utf8.decode(contents),
   };
 }
 
