@@ -1,9 +1,18 @@
 import { basename, dirname } from "node:path";
 import { surfaceDispositionSchema } from "../artifact-contracts";
 import { recordReceiptPath } from "../coverage-publication";
-import { isRecord } from "../record";
+import { isNonEmptyString, isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
+
+// The links each kind of parent row can have.
+const rowLinks: Record<string, string[]> = {
+  surfaces: ["candidateId", "receiptRefs"],
+  deferred: ["candidateId"],
+  resolvedDeferred: ["candidateId"],
+  explicitExclusions: [],
+  openQuestions: [],
+};
 
 // Current receipts can refer to either the worker's private output or a
 // shared file rooted in the scan. Preserve an explicitly shared reference
@@ -19,13 +28,7 @@ export function prepareWorkerReview(
   const prefix =
     (basename(active) === "output" ? dirname(active) : active) + "/";
   const result = structuredClone(review);
-  for (const key of [
-    "surfaces",
-    "deferred",
-    "resolvedDeferred",
-    "explicitExclusions",
-    "openQuestions",
-  ]) {
+  for (const [key, own] of Object.entries(rowLinks)) {
     const rows = result[key];
     if (rows === undefined) continue;
     if (!Array.isArray(rows)) return;
@@ -39,15 +42,6 @@ export function prepareWorkerReview(
         if (ids.has(row.id)) return;
         ids.add(row.id);
       }
-      // Worker drafts can attach partial or complete proof to pending and
-      // closed candidates. Keep it in the worker files, out of parent rows.
-      if (
-        deadlinePaths &&
-        (key === "deferred" || (key === "surfaces" && row.candidateId))
-      ) {
-        delete row.candidate;
-        delete row.finding;
-      }
       if (
         deadlinePaths &&
         key === "surfaces" &&
@@ -58,29 +52,30 @@ export function prepareWorkerReview(
         );
         row.disposition = "needs_follow_up";
       }
+      if (deadlinePaths && !isNonEmptyString(row.candidateId))
+        delete row.candidateId;
       const inherited =
+        key === "surfaces" &&
         isRecord(row.provenance) &&
-        Object.keys(row.provenance).length === 1 &&
+        (deadlinePaths || Object.keys(row.provenance).length === 1) &&
         Array.isArray(row.provenance.scanReceiptRefs)
           ? row.provenance.scanReceiptRefs
           : [];
-      if (
-        Object.keys(row).some(
-          (name) =>
-            /candidate|workerId|provenance|finding/iu.test(name) &&
-            !(
-              name === "candidateId" &&
-              ["surfaces", "deferred", "resolvedDeferred"].includes(key)
-            ) &&
-            !(name === "provenance" && inherited.length && key === "surfaces"),
-        )
-      )
-        return;
+      const links = Object.keys(row).filter(
+        (name) =>
+          (name === "receiptRefs" ||
+            /candidate|workerId|provenance|finding/iu.test(name)) &&
+          !own.includes(name) &&
+          !(name === "provenance" && inherited.length),
+      );
+      // Workers can attach proof and links to any row. At the deadline, keep
+      // these in the worker files, out of parent rows.
+      if (deadlinePaths) for (const name of links) delete row[name];
+      else if (links.length) return;
       if (!("receiptRefs" in row)) {
         if (inherited.length) return;
         continue;
       }
-      if (key !== "surfaces") return;
       if (!Array.isArray(row.receiptRefs)) {
         warnings.push(`Skipped malformed receipt references in ${path}.`);
         row.disposition = "needs_follow_up";

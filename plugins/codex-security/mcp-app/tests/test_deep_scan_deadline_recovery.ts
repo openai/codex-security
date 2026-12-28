@@ -813,6 +813,67 @@ test(
   },
 );
 
+for (const [field, row, key, value] of [
+  [
+    "surfaces",
+    rejection("duplicate"),
+    "groupedFinding",
+    { candidateId: "saved", summaryExcerpt: "Same check." },
+  ],
+  ["surfaces", apiSurface("no_issue_found", []), "candidateId", null],
+  [
+    "deferred",
+    { id: "gap", reason: "Check the caller." },
+    "receiptRefs",
+    ["artifacts/duplicate.md"],
+  ],
+  ["openQuestions", { question: "Who calls it?" }, "candidateId", "saved"],
+  [
+    "explicitExclusions",
+    { pattern: "test", reason: "Fixtures" },
+    "relatedFindings",
+    ["saved"],
+  ],
+] as const)
+  test(
+    `A deadline keeps findings of a worker that adds ${key} to ${field}`,
+    linux,
+    async (t) => {
+      const f = await fixture(t);
+      const w = await f.worker("linked");
+      await writeDecisions(w.output, ["duplicate"]);
+      await w.record(false, [candidate("saved")], {
+        [field]: [{ ...row, [key]: value }],
+      });
+      const { anchors, review } = await f.finish();
+      assert.deepEqual(anchors, ["parent", "saved"]);
+      assert.ok(!(key in review[field][0]));
+    },
+  );
+
+test(
+  "A deadline keeps the shared receipt of a surface with its own provenance",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const w = await f.worker("linked");
+    const receipt = "artifacts/review.md";
+    await writePrivateFile(f.file(receipt), "Shared");
+    await w.record(false, [candidate("saved")], {
+      surfaces: [
+        {
+          ...apiSurface("no_issue_found", [receipt]),
+          provenance: { source: "worker" },
+        },
+      ],
+    });
+    await writePrivateFile(join(w.output, receipt), "Local");
+    const { anchors, review } = await f.finish();
+    assert.deepEqual(anchors, ["parent", "saved"]);
+    assert.deepEqual(review.surfaces[0].receiptRefs, [receipt]);
+  },
+);
+
 test(
   "Malformed terminal reviews cannot supersede a checkpoint",
   linux,
