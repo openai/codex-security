@@ -11,6 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   CandidateExportError,
   snapshotSubmodules,
@@ -97,6 +98,32 @@ async function reviewCachedAndFresh(
     await withCheckout({ ...source, cache }, patch, review, "reviewer", 1);
   return patch;
 }
+
+test("solvers and judges can read the history of a shallow clone", async () => {
+  const source = await fixture();
+  git(source.repository, "commit", "--allow-empty", "-qm", "latest");
+  const clone = join(await temporaryDirectory(), "clone");
+  git(
+    source.root,
+    "clone",
+    "-q",
+    "--depth=1",
+    pathToFileURL(source.repository).href,
+    clone,
+  );
+  source.repository = clone;
+  source.commit = git(clone, "rev-parse", "HEAD");
+  await withCheckout(source, undefined, async (repo) => {
+    expect(git(repo, "log", "--format=%s")).toBe("latest");
+  });
+  const linked = join(dirname(clone), "linked");
+  git(clone, "worktree", "add", "--quiet", "--detach", linked);
+  source.repository = linked;
+  await withJudge(source, {}, async (directory, _patches, base) => {
+    const [, ...command] = base.inspection_command.split(" ");
+    expect(git(directory, ...command)).toContain(base.tree);
+  });
+});
 
 test("LF and CRLF edits give cached and fresh reviewers the configured CRLF files", async () => {
   const source = await fixture();
