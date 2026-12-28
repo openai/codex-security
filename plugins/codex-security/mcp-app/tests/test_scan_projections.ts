@@ -519,24 +519,24 @@ test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directori
   assert.equal(hashes.size, 2);
 });
 
-test("Windows SARIF export keeps stream locations without reading them for line hashes", async (t) => {
+test("Windows SARIF export keeps stream and device locations without reading them for line hashes", async (t) => {
   const { findingsSarif: windowsSarif } = await importSource(
     "src/findings-sarif.ts",
     { define: { "process.platform": '"win32"' } },
   );
   const root = await testDirectories(t).create("sarif-stream-");
+  const source = Buffer.from(root);
   const streamPath = "source.ts:notes";
   await writeFile(join(root, "source.ts"), "root control\n");
   if (process.platform !== "win32") {
     const location = { path: streamPath, startLine: 1 };
     await writeFile(join(root, location.path), "fixture notes\n");
-    assert.ok(
-      (await sarifSourceHashes(Buffer.from(root), [location])).has(location),
-    );
+    assert.ok((await sarifSourceHashes(source, [location])).has(location));
   }
   const lookup = t.mock.method(fs, "lstatSync");
   syncBuiltinMocks(t);
-  const findings = ["source.ts", streamPath].map((path, i) => ({
+  const paths = ["source.ts", streamPath, "NUL/source.ts"];
+  const findings = paths.map((path, i) => ({
     ...issue,
     occurrenceId: `occ_${i}`,
     locations: [{ path, startLine: 1 }],
@@ -544,23 +544,23 @@ test("Windows SARIF export keeps stream locations without reading them for line 
   const output = await windowsSarif(
     { contract: { manifest: { scan }, findings: { findings } }, coverage },
     undefined,
-    Buffer.from(root),
+    source,
   );
-  const [source, stream] = JSON.parse(output).runs[0].results;
-  assert.ok(
-    !lookup.mock.calls.some(({ arguments: [path] }) =>
-      String(path).endsWith(streamPath),
-    ),
-  );
+  const results = JSON.parse(output).runs[0].results;
+  for (const call of lookup.mock.calls) {
+    const parts = String(call.arguments[0]).split(/[\\/]/u);
+    assert.ok(!parts.includes(streamPath) && !parts.includes("NUL"));
+  }
   assert.equal(
-    source.partialFingerprints.primaryLocationLineHash,
+    results[0].partialFingerprints.primaryLocationLineHash,
     "41499a4b14756ba2:1",
   );
-  const { uri } = stream.locations[0].physicalLocation.artifactLocation;
-  assert.equal(decodeURIComponent(uri), streamPath);
-  assert.deepEqual(stream.partialFingerprints, {
-    "codexSecurity/v1": "source",
-  });
+  for (const index of [1, 2]) {
+    const { locations, partialFingerprints } = results[index];
+    const { uri } = locations[0].physicalLocation.artifactLocation;
+    assert.equal(decodeURIComponent(uri), paths[index]);
+    assert.deepEqual(partialFingerprints, { "codexSecurity/v1": "source" });
+  }
 });
 
 test("lead review distinguishes missing inventory, lockfile metadata and readable dependency sources", () => {
