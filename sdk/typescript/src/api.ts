@@ -2082,7 +2082,8 @@ export class CodexSecurity {
       // The Windows sandbox creates directories for missing exact deny paths.
       if (runtime.configPath !== undefined)
         await writeCodexConfig(runtime.configPath, session.preflightConfig);
-      const policyFilesystem = policyFilesystemPermissions(
+      const policyFilesystem = filesystemPermissions(
+        "policy",
         [
           ...session.credentialPaths,
           ...(runtime.configPath === undefined ? [] : [runtime.configPath]),
@@ -5344,19 +5345,15 @@ export class CodexSecurity {
       pluginReadRoot,
     ].filter((root) => root !== undefined);
     // Apply credential masks even when this session stages no credentials.
+    const denied = [...session.credentialPaths];
+    if (
+      runtime.deepScanConfigPath !== undefined &&
+      runtime.deepScanConfigDirectory === undefined
+    )
+      denied.push(runtime.deepScanConfigPath);
+    const filesystem = filesystemPermissions("scan", denied, readRoots);
     configOverrides = [
-      `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml({
-        ":root": "read",
-        ":workspace_roots": "write",
-        ...Object.fromEntries(readRoots.map((root) => [root, { ".": "read" }])),
-        ...Object.fromEntries(
-          session.credentialPaths.map((path) => [path, { ".": "deny" }]),
-        ),
-        ...(runtime.deepScanConfigPath !== undefined &&
-        runtime.deepScanConfigDirectory === undefined
-          ? { [runtime.deepScanConfigPath]: { ".": "deny" } }
-          : {}),
-      })}`,
+      `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml(filesystem)}`,
       ...configOverrides,
     ];
     delete sdkCodexConfig["responses_api_metadata"];
@@ -7696,31 +7693,27 @@ export function scanRuntimeCodexConfig(
     permissions: {
       ...(isRecord(hardened["permissions"]) ? hardened["permissions"] : {}),
       [SCAN_PERMISSION_PROFILE]: {
-        filesystem: {
-          ":root": "read",
-          ":workspace_roots": "write",
-          ...Object.fromEntries(
-            deniedPaths.map((path) => [path, { ".": "deny" }]),
-          ),
-        },
+        filesystem: filesystemPermissions("scan", deniedPaths),
       },
       [POLICY_PERMISSION_PROFILE]: {
-        filesystem: policyFilesystemPermissions(deniedPaths),
+        filesystem: filesystemPermissions("policy", deniedPaths),
         network: { enabled: false },
       },
     },
   };
 }
 
-function policyFilesystemPermissions(
-  deniedPaths: readonly string[] = [],
+function filesystemPermissions(
+  profile: "policy" | "scan",
+  deniedPaths: readonly string[],
   readPaths: readonly string[] = [],
   ambientHome?: string,
 ): JsonObject {
   const filesystem: JsonObject = {
     // Windows' elevated sandbox requires root read access.
-    [process.platform === "win32" ? ":root" : ":minimal"]: "read",
-    ":workspace_roots": "read",
+    [profile === "scan" || process.platform === "win32" ? ":root" : ":minimal"]:
+      "read",
+    ":workspace_roots": profile === "scan" ? "write" : "read",
     // Linux's sandbox re-executes Codex, including installations outside /usr.
     ...Object.fromEntries(readPaths.map((path) => [path, { ".": "read" }])),
     // A scoped "." keeps native permission paths literal, including glob characters.
