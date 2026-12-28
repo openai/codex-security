@@ -369,13 +369,8 @@ try {
               .map((line) => JSON.parse(line))
           : undefined;
         if (calls) await jsonFile(join(runDir, "source-calls.json"), calls);
-        if (proc.code !== 0) {
-          result.status = "execution_error";
-          result.exitCode = proc.code;
-          result.signal = proc.signal;
-        } else {
-          result.status = "grade_error";
-          const report = await retainCliReport(runDir, reportFile, proc.stdout);
+        const report = await retainCliReport(runDir, reportFile, proc, result);
+        if (report !== undefined) {
           result.grade = mixed
             ? gradeMixed(
                 report,

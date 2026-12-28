@@ -3,7 +3,14 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  writeFile,
+} from "node:fs/promises";
 import http from "node:http";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -40,18 +47,27 @@ const formattedJson = (value) => JSON.stringify(value, null, 2) + "\n";
 export const jsonFile = (file, value) =>
   writeFile(file, formattedJson(value), { flag: "wx" });
 
-export async function retainCliReport(dir, reportFile, stdout) {
+export async function retainCliReport(dir, reportFile, proc, result) {
+  if (proc.code !== 0) {
+    result.status = "execution_error";
+    result.exitCode = proc.code;
+    result.signal = proc.signal;
+    return;
+  }
+  result.status = "grade_error";
   const bytes = await readFile(reportFile);
   await writeFile(join(dir, "report.json"), bytes, { mode: 0o600, flag: "wx" });
   const report = JSON.parse(bytes);
-  assert.deepEqual(JSON.parse(stdout), report, "stdout equals saved report");
+  const printed = JSON.parse(proc.stdout);
+  assert.deepEqual(printed, report, "stdout equals saved report");
   return report;
 }
 
-export function saveResults(out, summary) {
-  return writeFile(join(out, "results.json"), formattedJson(summary), {
-    mode: 0o600,
-  });
+// Callers serialize saves. Keep the last complete summary if a run is interrupted.
+export async function saveResults(out, summary) {
+  const next = join(out, "results.tmp");
+  await writeFile(next, formattedJson(summary), { mode: 0o600, flag: "wx" });
+  await rename(next, join(out, "results.json"));
 }
 
 export function git(repo, ...args) {
