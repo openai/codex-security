@@ -247,24 +247,9 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
   }
 
   const backend: Backend = {
-    async solve(
-      history,
-      previous,
-      signal,
-      round,
-      allowNoPatch,
-      onRetry,
-      slot = 1,
-    ) {
-      const solved = await task("solver-" + slot).solve(
-        history,
-        previous,
-        signal,
-        round,
-        allowNoPatch,
-        onRetry,
-        slot,
-      );
+    async solve(...args) {
+      const slot = args[6] ?? 1;
+      const solved = await task("solver-" + slot).solve(...args);
       await work.retainSolver(slot);
       return solved;
     },
@@ -276,15 +261,23 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
       // reassessing an earlier round. Unused cached slots may be gone.
       if (run.pending["judge"]) {
         const judge = work.judgeDirectory;
-        const [first] = Object.keys(run.entries);
+        const ids = Object.keys(run.entries);
+        if (ids.length !== attempts.length)
+          throw new Error("Invalid patch workspace.");
         for (const { slot, candidate } of attempts) {
           const id = candidate.patch_id;
-          const primary = id === first;
+          const primary = id === ids[0];
           const location = primary ? "judge" : "patch-" + id;
           const workspace = primary ? judge : join(judge, location);
-          if (run.entries[id]?.path !== join(workspace, "repo"))
+          const entry = run.entries[id];
+          const saved = run.slots[slot];
+          if (
+            entry?.path !== join(workspace, "repo") ||
+            entry.patch_path !== join(workspace, "candidate.patch") ||
+            entry.tree !== saved?.tree
+          )
             throw new Error("Invalid patch workspace.");
-          await validateCheckout(workspace, location, run.slots[slot]);
+          await validateCheckout(workspace, location, saved);
         }
       }
       const judgment = await task("judge").rank(attempts, ...args);

@@ -105,7 +105,9 @@ async function fixture({
 }
 
 test("resume parallel roles out of order, verify all trees and export without applying", async () => {
-  const { cli, judge, submit, repository } = await fixture({ candidates: 2 });
+  const { cli, judge, submit, repository, root } = await fixture({
+    candidates: 2,
+  });
   const start = await cli("next");
   expect(start.requests).toHaveLength(2);
   expect(start.model).toBe("fixture-model");
@@ -131,6 +133,13 @@ test("resume parallel roles out of order, verify all trees and export without ap
   );
   const { repository_root: second, patch_path: file } =
     context.candidates[ids[1]!];
+  const state = join(root, "state", "run.json");
+  const saved = await readFile(state, "utf8");
+  const changed = JSON.parse(saved);
+  changed.entries[ids[1]!].patch_path = context.candidates[ids[0]!].patch_path;
+  await writeCompactJson(state, changed);
+  await expect(cli("next")).rejects.toThrow(/Invalid patch workspace/);
+  await writeFile(state, saved);
   await rename(second, second + "-saved");
   await mkdir(second);
   await expect(cli("next")).rejects.toThrow(/Invalid patch workspace/);
