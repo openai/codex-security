@@ -311,26 +311,21 @@ test("escapes controls only in terminal TOON scan output after pagination", asyn
   const title = "C1\u009b0mMARK";
   result.findings.findings[0]!.title = title;
   async function scan(tty: boolean, ...flags: string[]) {
-    const { stdout } = await expectCliExit(
-      0,
-      ["scan", ...flags],
-      dependencies({ result }),
-      { stdout: tty },
-    );
-    return stdout;
+    const args = ["scan", ...flags];
+    const deps = dependencies({ result });
+    return (await expectCliExit(0, args, deps, { stdout: tty })).stdout;
   }
   const toon = "--format=toon";
   const piped = await scan(false, toon);
-  expect(piped.includes(title)).toBe(true);
-  const json = await scan(false, "--json");
-  expect((await scan(true, "--json")) === json).toBe(true);
+  expect(piped).toContain(title);
+  expect(await scan(true, "--json")).toBe(await scan(false, "--json"));
   const count = Number(await scan(false, toon, "--token-count"));
   expect(Number(await scan(true, toon, "--token-count"))).toBe(count);
 
   const window = ["--token-offset=1", `--token-limit=${count - 2}`];
   for (const flags of [[], window, [...window, "--full-output"]]) {
     const displayed = await scan(true, toon, ...flags);
-    expect(displayed.includes("\u009b")).toBe(false);
+    expect(displayed).not.toContain("\u009b");
     expect(displayed).toContain("C1\\u009b0mMARK");
     if (flags.length === 0)
       expect(displayed).toBe(piped.replace(title, '"C1\\u009b0mMARK"'));

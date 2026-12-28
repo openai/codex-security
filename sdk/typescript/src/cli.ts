@@ -3694,7 +3694,7 @@ export async function main(
   let renderedOutput: string | undefined;
   let structuredError = false;
   let scanOutput: ScanOutput | undefined;
-  let terminalScanToon: Record<string, unknown> | undefined;
+  let terminalScanToon = false;
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
@@ -3772,7 +3772,8 @@ export async function main(
         filters.length > 0;
       const outputFormat = keepTotals ? jsonFormat : scanFormat;
       if (!outputFormat) {
-        if (output.isTTY && format === "toon") terminalScanToon = data;
+        terminalScanToon = output.isTTY === true && format === "toon";
+        if (terminalScanToon && filters.length) findingResult = data;
         return data;
       }
       // Incur can't return data and an error together. Give it no scan data
@@ -10667,7 +10668,7 @@ export async function main(
       response = escapeFindingOutput(
         response,
         formats.at(-1) ?? "toon",
-        terminalScanToon ?? findingResult,
+        findingResult,
         fullOutput ? undefined : frameworkFlags.filters.at(-1),
       );
     }
