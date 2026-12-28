@@ -61,10 +61,6 @@ export function resolvePatchReviewPublisher(
   if (isGitLabRepository(destination, environment))
     return createGitLabPatchPublisher(run, destination);
   const push = githubRepository(destination);
-  const fetchRepository = () =>
-    fetchRemote
-      ? githubRepository(parsePublicationRemote(fetchRemote))
-      : undefined;
   if (push.host.startsWith("www."))
     throw new Error(
       "gh removes www. from the GitHub API host. Select the intended host without www. in origin.",
@@ -80,31 +76,32 @@ export function resolvePatchReviewPublisher(
     override === repo.transportHost + "/" + repo.project.toLowerCase();
   const matches = (repo: GitHubRepository) =>
     qualified(repo) || override === repo.project.toLowerCase();
+  const fork = Boolean(override && !matches(push));
   let upstream: GitHubRepository | undefined;
-  if (override && !matches(push)) {
-    // An explicit upstream must match the fetch URL on the push host.
-    upstream = fetchRepository();
-    if (!upstream || upstream.host !== push.host || !matches(upstream))
+  // Consult the fetch URL only to bind an explicit upstream or confirm the host.
+  if (fork || (!ghHost && !qualified(push))) {
+    const fetch =
+      fetchRemote && githubRepository(parsePublicationRemote(fetchRemote));
+    if (!fetch || fetch.host !== push.host || (fork && !matches(fetch)))
       throw new Error(
-        "GH_REPO conflicts with the origin push and fetch destinations.",
+        fork
+          ? "GH_REPO conflicts with the origin push and fetch destinations."
+          : "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
       );
+    if (fork) upstream = fetch;
   }
   const review = upstream ?? push;
-  if (!ghHost && !qualified(review)) {
-    if (!upstream && fetchRepository()?.host !== push.host)
-      throw new Error(
-        "The GitHub API host must match the origin fetch URL, GH_HOST, or a host-qualified GH_REPO.",
-      );
-    // Unlike a saved login, an enterprise environment token is not host-bound.
-    if (
-      !isGitHubCloudHost(review.host) &&
-      (environment["GH_ENTERPRISE_TOKEN"] ||
-        environment["GITHUB_ENTERPRISE_TOKEN"])
-    )
-      throw new Error(
-        "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
-      );
-  }
+  // Unlike a saved login, an enterprise environment token is not host-bound.
+  if (
+    !ghHost &&
+    !qualified(review) &&
+    !isGitHubCloudHost(review.host) &&
+    (environment["GH_ENTERPRISE_TOKEN"] ||
+      environment["GITHUB_ENTERPRISE_TOKEN"])
+  )
+    throw new Error(
+      "Set GH_HOST to the origin push host and HTTPS port to use an enterprise token. On retry, leave GH_REPO unchanged.",
+    );
   return createGitHubPatchPublisher(run, review.qualified, upstream && push);
 }
 
