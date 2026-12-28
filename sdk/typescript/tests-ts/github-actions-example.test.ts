@@ -181,12 +181,11 @@ test("the credentialed job excludes fork, draft, and Dependabot pull requests", 
 
 test("the required completion check runs even if the scan is skipped and passes only on success", () => {
   const completion = workflow.jobs["scan-completion"]!;
-  expect(completion).toBeDefined();
   const name = (event_name: string) =>
     interpolate(completion.name!, { github: { event_name } });
   expect(name("pull_request")).toBe("Codex Security scan completion");
   for (const event of ["workflow_dispatch", "schedule"])
-    expect(name(event)).not.toBe(name("pull_request"));
+    expect(name(event)).toBe("Codex Security full scan completion");
   expect(completion.needs).toBe("scan");
   expect(completion.if).toBe("always()");
   expect(completion.permissions).toEqual({});
@@ -199,19 +198,20 @@ test("the required completion check runs even if the scan is skipped and passes 
   expect(check["continue-on-error"]).toBeFalsy();
 
   const directory = temporaryDirectories.create("scan completion ");
-  for (const [result, code] of [
-    ["skipped", ""],
-    ["failure", "0"],
-    ["cancelled", "0"],
-    ["success", ""],
-    ["success", "1"],
-    ["success", "0"],
-  ]) {
+  for (const [result, code, expected] of [
+    ["skipped", "", 1],
+    ["failure", "0", 1],
+    ["cancelled", "0", 1],
+    ["success", "", 1],
+    ["success", "1", 1],
+    ["success", "0", 0],
+  ] as const) {
     const outputs = bindValues(job.outputs, {
       steps: { scan: { outputs: { "exit-code": code } } },
     });
     const env = bindValues(check.env, { needs: { scan: { result, outputs } } });
-    const { status } = runWorkflowScript(directory, check.run, env);
-    expect(status, result).toBe(result === "success" && code === "0" ? 0 : 1);
+    const { status, stdout } = runWorkflowScript(directory, check.run, env);
+    expect(status, stdout).toBe(expected);
+    if (!code) expect(stdout).toContain("missing");
   }
 });

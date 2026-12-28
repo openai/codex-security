@@ -69,21 +69,15 @@ session duration, and IAM role session limit together.
 Findings are report-only by default. Set `FAIL_ON_SEVERITY: "high"` to fail the
 scan job on high or critical findings.
 
-To block merges until the scan job succeeds, require
-**Codex Security scan completion** in your repository rules. Requiring `scan`
-alone allows skipped jobs to satisfy the rule. The completion check has no
-token permissions. It requires a successful job and exit code `0` from the
-scan step, even when findings are report-only. Manual and scheduled runs use
-**Codex Security full scan completion** so a full scan cannot satisfy the PR
-check.
+To block merges, require **Codex Security scan completion** and enable
+**Require branches to be up to date before merging**. GitHub accepts skipped
+jobs as required checks. The completion job has no token permissions and
+requires both a successful `scan` job and CLI exit code `0`. Manual and
+scheduled runs use **Codex Security full scan completion** instead.
 
-Enable **Require branches to be up to date before merging**. If a PR changes
-target branches, confirm a new PR scan against the intended base before
-merging. A previous success only covers the comparison in that run.
-
-Draft, fork, and Dependabot-triggered PRs therefore get a failing completion
-check. Marking a draft ready for review triggers a new run. Before requiring
-the check, decide how to handle PRs that cannot run the credentialed scan.
+Draft, fork, and Dependabot-triggered PRs fail this check. Marking a draft
+ready triggers a new run. Plan for excluded PRs before requiring the check.
+If you retarget a PR, confirm a new scan against the intended base.
 
 | CLI exit code | Workflow result                                                           |
 | ------------- | ------------------------------------------------------------------------- |

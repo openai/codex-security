@@ -164,5 +164,5 @@ jobs:
           SCAN_RESULT: ${{ needs.scan.result }}
           SCAN_EXIT_CODE: ${{ needs.scan.outputs.exit-code }}
         run: |
-          echo "Scan job result: $SCAN_RESULT"
+          echo "Scan job $SCAN_RESULT, CLI exit code ${SCAN_EXIT_CODE:-missing}"
           test "$SCAN_RESULT" = success && test "$SCAN_EXIT_CODE" = 0
