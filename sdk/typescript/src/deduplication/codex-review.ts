@@ -305,14 +305,15 @@ export class CodexReviewRunner {
         await protect(home, ["auth.json", "config.toml"]);
       for (const home of new Set(githubConfigDirectories(environment)))
         await protect(home, ["hosts.yml", "config.yml"]);
-      for (const path of [
+      for (const path of new Set([
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
+        join(expandHome("~", environment), ".ssh"),
         stateDatabase,
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
         directory,
-      ])
+      ]))
         await protect(path);
       const permissions = { extends: ":read-only", filesystem };
       args.push(

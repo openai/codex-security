@@ -770,14 +770,11 @@ test.each(["override", "xdg", "platform"] as const)(
       "codex_security_review",
     );
     const policy = configArg(session.args, "permissions.codex_security_review");
-    expect(policy).toMatchObject({ filesystem: { [active]: literalDeny } });
+    const paths = [active, join(server.root, ".ssh")];
     if (location !== "override")
-      expect(policy).toMatchObject({
-        filesystem: {
-          [await canonicalConfigPath(join(homedir(), ".config", "gh"))]:
-            literalDeny,
-        },
-      });
+      paths.push(await canonicalConfigPath(join(homedir(), ".config", "gh")));
+    for (const path of paths)
+      expect(policy).toMatchObject({ filesystem: { [path]: literalDeny } });
   },
 );
 
