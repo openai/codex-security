@@ -7,7 +7,7 @@ import {
 } from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { asRecord as record, isArray } from "../record.js";
+import { asRecord as record, isArray, isStringList } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
@@ -113,8 +113,7 @@ export async function readDeepScanRuntimeConfig(
       if (
         summary?.installed !== true ||
         summary.enabled !== true ||
-        !Array.isArray(servers) ||
-        !servers.every((name) => typeof name === "string")
+        !isStringList(servers)
       )
         return undefined;
       config = {

@@ -4,7 +4,7 @@ import { workerDigests } from "./instruction-digest";
 import { loadedPluginVersion } from "./running-scan";
 import { join, resolve } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { asRecord, isRecord } from "../record";
+import { asRecord, isRecord, isStringList } from "../record";
 import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
@@ -178,10 +178,7 @@ export function workbenchCompletionBinding(
     (!sealed || (producer && "instructionDigests" in producer))
   ) {
     const workers: unknown = JSON.parse(String(scan.worker_digests ?? "[]"));
-    if (
-      !Array.isArray(workers) ||
-      !workers.every((value) => typeof value === "string")
-    )
+    if (!isStringList(workers))
       throw new SealedContractError(
         "Expected an array of worker instruction digests.",
       );
