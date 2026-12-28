@@ -104,7 +104,9 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"previous")
         self.assertEqual(list(self.output.parent.iterdir()), [self.output])
 
-    def test_existing_output_is_kept_and_nothing_is_requested(self):
+    def test_invalid_inputs_never_request_risks(self):
+        with self.assertRaisesRegex(ValueError, "repository key"):
+            export("sast", " ", self.output, self.request)
         self.output.write_bytes(b"previous")
         with self.assertRaises(FileExistsError):
             export("sast", REPOSITORY, self.output, self.request)
@@ -125,6 +127,8 @@ class ExportTests(unittest.TestCase):
             "https://apiiro.example.org:port",
             "https://apiiro.example.org:65536",
             "https://apiiro.example.org:0",
+            "https://apiiro.\nexample.org",
+            "https://[::1]example.org",
             "https://",
         ):
             with (
@@ -132,10 +136,8 @@ class ExportTests(unittest.TestCase):
                 patch("export.http.client.HTTPSConnection") as connect,
                 self.assertRaisesRegex(ValueError, "HTTPS origin"),
             ):
-                try:
-                    apiiro_request(url, "example-token")
-                finally:
-                    connect.assert_not_called()
+                apiiro_request(url, "example-token")
+            connect.assert_not_called()
         for url, host, port in (
             ("https://apiiro.example.org/", "apiiro.example.org", 443),
             ("https://apiiro.example.org:8443", "apiiro.example.org", 8443),
@@ -160,16 +162,16 @@ class ExportTests(unittest.TestCase):
                 connection = connect.return_value
                 connection.getresponse.return_value = response
                 request = apiiro_request("https://apiiro.example.org:8443", "example-token")
+                path = "/rest-api/v2/risks/sast?next=synthetic-cursor"
                 if status == 200:
-                    self.assertEqual(request("/rest-api/v2/risks/sast"), b"ready")
+                    self.assertEqual(request(path), b"ready")
                 else:
-                    with self.assertRaisesRegex(ValueError, str(status)):
-                        request("/rest-api/v2/risks/sast")
+                    with self.assertRaisesRegex(ValueError, str(status)) as error:
+                        request(path)
+                    self.assertNotIn("synthetic-cursor", str(error.exception))
                 self.assertEqual(connect.call_args.args, ("apiiro.example.org", 8443))
                 connection.request.assert_called_once_with(
-                    "GET",
-                    "/rest-api/v2/risks/sast",
-                    headers={"Authorization": "Bearer example-token"},
+                    "GET", path, headers={"Authorization": "Bearer example-token"}
                 )
                 connection.close.assert_called_once()
 

@@ -209,49 +209,46 @@ function ossEvidence(risk: Risk, manifestPath: string | null) {
   const name = split < 0 ? dependency : dependency.slice(0, split);
   const version = split < 0 ? null : text(dependency.slice(split + 2));
   // Identifiers mix CVE, GHSA and CWE; a vulnerability's `id` is its title.
-  const advisoryIds: string[] = [];
-  const weaknessIds: string[] = [];
-  const fixes: string[] = [];
-  const summary = vulnerabilities
-    .map((row) => {
-      const ids: string[] = [];
-      for (const id of strings(row["identifiers"])) {
-        if (/^CWE-\d+$/iu.test(id.trim()))
-          weaknessIds.push(id.trim().toUpperCase());
-        else {
-          ids.push(id);
-          advisoryIds.push(id);
-        }
+  const advisoryIds = new Set<string>();
+  const weaknessIds = new Set<string>();
+  const fixes = new Set<string>();
+  const summary = vulnerabilities.map((row) => {
+    const ids: string[] = [];
+    for (const id of strings(row["identifiers"])) {
+      if (/^CWE-\d+$/iu.test(id.trim()))
+        weaknessIds.add(id.trim().toUpperCase());
+      else {
+        ids.push(id);
+        advisoryIds.add(id);
       }
-      for (const id of weaknesses(row)) weaknessIds.push(id);
-      const fix = text(row["nearestFixedVersion"]);
-      if (fix) fixes.push(fix);
-      return `- ${text(row["id"]) ?? "Vulnerability"}${ids.length ? ` (${ids.join(", ")})` : ""}`;
-    })
-    .join("\n");
-  const count = vulnerabilities.length;
-  const onlyTitle = count === 1 ? text(vulnerabilities[0]!["id"]) : null;
+    }
+    for (const id of weaknesses(row)) weaknessIds.add(id);
+    const fix = text(row["nearestFixedVersion"]);
+    if (fix) fixes.add(fix);
+    return `- ${text(row["id"]) ?? "Vulnerability"}${ids.length ? ` (${ids.join(", ")})` : ""}`;
+  });
+  const title =
+    vulnerabilities.length === 1
+      ? (text(vulnerabilities[0]!["id"]) ?? "1 vulnerability")
+      : `${vulnerabilities.length} vulnerabilities`;
   return {
-    title: `${[name, version].filter(Boolean).join(" ")}: ${
-      onlyTitle ??
-      `${count} ${count === 1 ? "vulnerability" : "vulnerabilities"}`
-    }`,
-    description: [text(risk["description"]), summary]
+    title: `${[name, version].filter(Boolean).join(" ")}: ${title}`,
+    description: [text(risk["description"]), summary.join("\n")]
       .filter(Boolean)
       .join("\n\n"),
-    advisory_ids: unique(advisoryIds),
+    advisory_ids: [...advisoryIds],
     packages: [
       {
         name,
         installed_version: version,
         manifest_path: manifestPath,
-        fixed_versions: unique(fixes),
+        fixed_versions: [...fixes],
       },
     ],
     details: {
       kind: "advisory",
       advisory: { source: "repository" },
-      weakness_ids: unique(weaknessIds),
+      weakness_ids: [...weaknessIds],
     },
   };
 }

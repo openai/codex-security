@@ -25,21 +25,17 @@ def apiiro_request(base_url, token, sleep=time.sleep):
     try:
         origin = urlsplit(base_url)
         host, port = origin.hostname, origin.port
-        bare = (
-            origin.scheme == "https"
-            and host
-            and port != 0
-            and "@" not in origin.netloc
-            and not origin.path.strip("/")
-            and "?" not in base_url
-            and "#" not in base_url
-        )
+        authority = f"[{host}]" if host and ":" in host else host
+        if port is not None:
+            authority = f"{authority}:{port}"
+        # urlsplit can silently discard control characters or a suffix after ].
+        bare = host and port != 0 and base_url.rstrip("/").lower() == f"https://{authority}".lower()
     except ValueError:
         bare = False
     if not bare:
         raise ValueError("The Apiiro base URL must be an HTTPS origin such as https://HOST")
     # http.client includes malformed header values in its exception messages.
-    if not token.isascii() or not token.isprintable():
+    if not token or not token.isascii() or not token.isprintable():
         raise ValueError("The Apiiro API token must be a printable ASCII header value")
 
     def request(path):
@@ -54,37 +50,36 @@ def apiiro_request(base_url, token, sleep=time.sleep):
                 response = connection.getresponse()
                 if response.status == 200:
                     return response.read()
-                error = ValueError(f"Apiiro returned HTTP {response.status} for GET {path}")
-                retry = response.status == 429 or response.status >= 500
+                error = ValueError(f"Apiiro HTTP {response.status} for GET {urlsplit(path).path}")
+                if response.status != 429 and response.status < 500:
+                    raise error
             except TimeoutError as exc:
-                error, retry = exc, True
+                error = exc
             finally:
                 connection.close()
-            if not retry:
-                break
         raise error
 
     return request
 
 
 def export(category, repository_id, output, request):
+    if not repository_id.strip():
+        raise ValueError("A monitored Apiiro repository key is required")
     if output.exists():
         raise FileExistsError(f"Export file already exists: {output}")
     # The export holds security findings: mkstemp creates the file readable by its owner only.
     # Write beside the destination so an unfinished export never has the final name.
     descriptor, partial = tempfile.mkstemp(dir=output.parent, prefix=f"{output.name}.")
     risks = pages = 0
-    token = None
+    query = {"filters[RepositoryID]": repository_id, "pageSize": PAGE_SIZE}
     seen = set()
     try:
         # Write each page as it arrives so a large export is never held in memory.
         with os.fdopen(descriptor, "w", encoding="utf-8") as file:
             while True:
-                query = {"filters[RepositoryID]": repository_id, "pageSize": PAGE_SIZE}
-                if token:
-                    query["next"] = token
                 page = json.loads(request(f"{ENDPOINTS[category]}?{urlencode(query)}"))
-                if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                valid_page = isinstance(page, dict) and isinstance(page.get("items"), list)
+                if not valid_page:
                     raise ValueError("Apiiro did not return a page of risks")
                 file.write(",\n" if pages else "[\n")
                 json.dump(page, file, ensure_ascii=False)
@@ -99,6 +94,7 @@ def export(category, repository_id, output, request):
                 if token in seen:
                     raise ValueError("Apiiro pagination repeated a cursor")
                 seen.add(token)
+                query["next"] = token
             file.write("\n]\n")
         # A hard link fails when the destination exists, so nothing is overwritten.
         os.link(partial, output)
