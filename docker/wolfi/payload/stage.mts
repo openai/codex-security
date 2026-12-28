@@ -25,6 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { prepareReleasePackage } from "../../prepare-release-package.mjs";
 import { archive } from "./archive.mts";
 import {
   CANVAS,
@@ -217,15 +218,11 @@ async function stageRoot(root: string) {
   const app = join(root, INSTALL);
   mkdirSync(app, { recursive: true });
   const lockPath = process.env["SCANNER_RUNTIME_LOCK"];
-  const archive = process.env["SCANNER_TARBALL"];
+  const tarball = process.env["SCANNER_TARBALL"];
   const sha = process.env["SCANNER_SHA"];
-  assert(archive && lockPath && sha, "Missing scanner archive, lock or source");
-  execFileSync(
-    process.execPath,
-    [join(docker, "prepare-release-package.mjs"), archive, lockPath, app],
-    { stdio: "inherit" },
-  );
-  const wanted = targetPackages(readJson(lockPath).packages);
+  assert(tarball && lockPath && sha, "Missing scanner archive, lock or source");
+  const lock = prepareReleasePackage(tarball, lockPath, app);
+  const wanted = targetPackages(lock.packages);
   const config = join(dirname(root), "empty-npmrc");
   writeFileSync(config, "");
   execFileSync(
@@ -259,7 +256,7 @@ async function stageRoot(root: string) {
     "Installed graph or integrity differs from lock",
   );
   unlinkSync(join(app, "scanner.tgz"));
-  copyFileSync(lockPath, join(app, "package-lock.json"));
+  writeFileSync(join(app, "package-lock.json"), lock.original);
   unlinkSync(cache);
   selectScannerPayload(app);
   mkdirSync(join(root, "usr/bin"));

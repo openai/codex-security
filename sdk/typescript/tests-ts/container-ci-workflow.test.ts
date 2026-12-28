@@ -1,8 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { prepareReleasePackage } from "../../../docker/prepare-release-package.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import { expect, test } from "bun:test";
 import { workflow } from "./support/workflow.js";
@@ -69,23 +68,11 @@ test("stages the verified scanner archive and retains its locked dependencies", 
       runtimeLock,
       JSON.stringify({ lockfileVersion: 3, packages }),
     );
-    const prepare = () =>
-      execFileSync(
-        process.execPath,
-        [
-          fileURLToPath(
-            new URL(
-              "../../../docker/prepare-release-package.mjs",
-              import.meta.url,
-            ),
-          ),
-          archive,
-          runtimeLock,
-          root,
-        ],
-        { stdio: "pipe" },
-      );
-    prepare();
+    const prepare = () => prepareReleasePackage(archive, runtimeLock, root);
+    expect(prepare()).toEqual({
+      packages,
+      original: readFileSync(runtimeLock),
+    });
     expect(readFileSync(join(root, "scanner.tgz"))).toEqual(bytes);
     expect(
       JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"))
