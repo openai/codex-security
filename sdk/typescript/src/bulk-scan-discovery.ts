@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { stdin } from "node:process";
@@ -10,6 +10,7 @@ import { createInventory } from "./bulk-inventory-writer.js";
 import { createAuthenticatedGitHub } from "./github.js";
 import {
   requireTrustedOutputAncestor,
+  requireOutputDirectoryOwnership,
   resolveInputPath,
   validateOutputDir,
 } from "./runtime.js";
@@ -203,7 +204,7 @@ export async function runBulkScanWizard(
     ) {
       throw new Error(`Scan output directory changed: ${anchor.path}`);
     }
-    if (anchor.path === outputDir) await validateWizardOutput(outputDir);
+    if (anchor.path === outputDir) await validateWizardOutput(outputDir, info);
     prompt.write(
       `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
         `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
@@ -226,14 +227,14 @@ export async function runBulkScanWizard(
           `Scan output directory changed during confirmation: ${path}`,
         );
       }
-      if (process.platform !== "win32") {
+      if (path === outputDir) await validateWizardOutput(path, current);
+      else if (process.platform !== "win32") {
         requireTrustedOutputAncestor(
           { uid: Number(current.uid), mode: Number(current.mode) },
           path,
         );
       }
     }
-    if (anchor.path === outputDir) await validateWizardOutput(outputDir);
     const inventory = `${Papa.unparse(
       repositories.map(({ fullName, url, revision }) => ({
         id: repositoryId(fullName),
@@ -370,12 +371,9 @@ function repositoryId(fullName: string): string {
   return `${id.slice(0, 111)}-${createHash("sha256").update(fullName).digest("hex").slice(0, 16)}`;
 }
 
-async function validateWizardOutput(outputDir: string): Promise<void> {
-  const metadata = await lstat(outputDir);
-  if (!metadata.isDirectory()) {
-    throw new Error("The scan output must be a real directory.");
-  }
-  if (process.platform !== "win32" && (metadata.mode & 0o022) !== 0) {
+async function validateWizardOutput(outputDir: string, metadata: BigIntStats) {
+  requireOutputDirectoryOwnership({ uid: Number(metadata.uid) }, outputDir);
+  if (process.platform !== "win32" && (metadata.mode & 0o022n) !== 0n) {
     throw new Error("Scan output must not be group- or world-writable.");
   }
 

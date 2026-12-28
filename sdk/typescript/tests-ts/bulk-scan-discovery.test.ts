@@ -538,16 +538,17 @@ describe("bulk scan repository discovery", () => {
     );
   });
 
-  test.skipIf(process.platform === "win32")(
-    "rejects a parent made writable by others during confirmation",
-    async () => {
+  test.skipIf(process.platform === "win32").each(["parent", "sticky output"])(
+    "rejects a %s made writable by others during confirmation",
+    async (role) => {
       const root = await temporaryDirectory();
       const parent = join(root, "parent");
       await mkdir(parent, { mode: 0o700 });
       const { dependencies, prompt } = wizard(root);
-      prompt.input = async () => join(parent, "results");
+      prompt.input = async () =>
+        role === "parent" ? join(parent, "results") : parent;
       prompt.confirm = async () => {
-        await chmod(parent, 0o777);
+        await chmod(parent, role === "parent" ? 0o777 : 0o1777);
         return true;
       };
 
