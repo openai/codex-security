@@ -1,19 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { pluginModules } from "./sdk/typescript/scripts/shared-plugin-modules.mjs";
 import type { KnipConfig } from "knip";
 
 const sdk = "sdk/typescript";
 const plugin = "plugins/codex-security/mcp-app";
-
-// sync-patchflow stages these plugin modules in the SDK. Knip sees the two
-// paths as different files, so treat the originals as entry points.
-const staged = readFileSync(
-  new URL("./sdk/typescript/.gitignore", import.meta.url),
-  "utf8",
-)
-  .split(/\r?\n/)
-  .filter((path) => path.startsWith("/src/") && path.endsWith(".ts"))
-  .map((path) => plugin + path)
-  .filter((path) => existsSync(new URL(path, import.meta.url)));
 
 export default {
   include: ["files", "exports"],
@@ -30,7 +19,8 @@ export default {
     `${plugin}/{main,helpers-main}.ts`,
     `${plugin}/src/{helpers/checkmarx/collect,session-decompression,deep-scan/permission-profile-preflight}.ts`,
     `${plugin}/src/{standalone-validation,standalone-dependencies}.ts`,
-    ...staged,
+    // The SDK imports staged copies, so count their plugin originals too.
+    ...pluginModules.map((name) => `${plugin}/src/${name}.ts`),
     `${sdk}/src/multi-pass/host.ts`,
     // Schema generators load built JS or bundle these sources in memory.
     `${sdk}/src/validation/analyzers/stacks/packet.ts`,
