@@ -40,8 +40,7 @@ const nxAdvisories = new Set(
   ),
 );
 const isAdvisory = (name: string) =>
-  name.endsWith(".json") &&
-  (!name.startsWith("MAL-") || nxAdvisories.has(name));
+  name.startsWith("MAL-") ? nxAdvisories.has(name) : name.endsWith(".json");
 
 // Read the directory before the advisory runs. Adjacent runs separated
 // by less than 1 MB are cheaper to fetch together.
