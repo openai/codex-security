@@ -1,7 +1,7 @@
 import { expect, mock, test, afterEach } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, symlinkSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
@@ -20,11 +20,7 @@ import { isReviewRefusal } from "../src/deduplication/refusal.js";
 import { deduplicateScanDirectoryInternal } from "../src/deduplication/scan.js";
 import { waitForRetry } from "../src/deduplication/retry.js";
 import { FindingWorkflow } from "../src/finding-workflow.js";
-import {
-  canonicalConfigPath,
-  resolveCodexCommand,
-  type StartCodex,
-} from "../src/runtime.js";
+import { canonicalConfigPath, resolveCodexCommand } from "../src/runtime.js";
 import { environmentEntry } from "../src/scan-comparison.js";
 import { VERSION } from "../src/version.js";
 import { parseJsonLines } from "./support/json.js";
@@ -794,8 +790,8 @@ test.skipIf(process.platform === "win32")(
     const hosts = join(server.root, "hosts[1].yml");
     await writeFile(auth, JSON.stringify({ OPENAI_API_KEY: apiKey }));
     await writeFile(hosts, "github.com:\n  oauth_token: synthetic\n");
-    await symlink(auth, join(server.home, "auth.json"));
-    await symlink(hosts, join(server.gh, "hosts.yml"));
+    symlinkSync(auth, join(server.home, "auth.json"));
+    symlinkSync(hosts, join(server.gh, "hosts.yml"));
     expect(await server.run()).toEqual(distinct);
     const policy = configArg(
       server.sessions[0]!.args,
@@ -836,34 +832,13 @@ test.each(["both", "managed only"] as const)(
         { mode: 0o600 },
       );
     }
-    await symlink(
+    symlinkSync(
       original,
       f.environment.CODEX_HOME,
       process.platform === "win32" ? "junction" : "dir",
     );
     const decision = { ...same, rationale: "Same control" };
     const launches: { home?: string; permissions: unknown }[] = [];
-    const startReviewCodex: StartCodex = (_command, args, options) => {
-      expect(args[0]).toBe("app-server");
-      expect(args.join(" ")).not.toContain(apiKey);
-      expect(args.join(" ")).not.toContain("synthetic-original-key");
-      const value = launches.length
-        ? decision
-        : { decisions: { "pair-1": decision } };
-      launches.push({
-        home: options?.env?.["CODEX_HOME"],
-        permissions: configArg(args, "permissions.codex_security_review"),
-      });
-      return spawn(
-        process.execPath,
-        [
-          fixture,
-          join(f.root, "review.jsonl"),
-          JSON.stringify({ turns: [[submit(value), completed]] }),
-        ],
-        options,
-      );
-    };
     const finding = f.document.findings[0]!;
     const neighbor = { ...finding, findingId: "csf_neighbor" };
     const result = await deduplicateScanDirectoryInternal(
@@ -875,7 +850,27 @@ test.each(["both", "managed only"] as const)(
           ...loopbackCodexEnvironment(original),
           CODEX_HOME: relative(process.cwd(), f.environment.CODEX_HOME),
         },
-        startReviewCodex,
+        startReviewCodex(_command, args, options) {
+          expect(args[0]).toBe("app-server");
+          expect(args.join(" ")).not.toContain(apiKey);
+          expect(args.join(" ")).not.toContain("synthetic-original-key");
+          const value = launches.length
+            ? decision
+            : { decisions: { "pair-1": decision } };
+          launches.push({
+            home: options?.env?.["CODEX_HOME"],
+            permissions: configArg(args, "permissions.codex_security_review"),
+          });
+          return spawn(
+            process.execPath,
+            [
+              fixture,
+              join(f.root, "review.jsonl"),
+              JSON.stringify({ turns: [[submit(value), completed]] }),
+            ],
+            options,
+          );
+        },
         fetch: async () =>
           Response.json({ finding, potentialDuplicates: [neighbor] }),
       },
