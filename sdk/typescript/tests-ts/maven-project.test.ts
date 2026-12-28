@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parseProject, projectDependencies } from "../src/maven-project.js";
 import { installedPackages } from "../src/installed-packages.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -474,5 +475,40 @@ test("a malformed pom.xml does not hide its siblings", async () => {
   expect(pins).toEqual(["org.example:codec@1.0"]);
   expect(warnings).toEqual([
     "Could not parse 1 dependency lockfile: broken/pom.xml.",
+  ]);
+});
+
+test("bounds Maven substitutions without losing siblings or long literal module paths", () => {
+  const half = "1".repeat(128);
+  const path = "nested/".repeat(40) + "lib";
+  const root = pom(
+    "root",
+    modules(path) +
+      `<properties><p>${half}</p><pair>\${p}\${p}</pair><long>\${pair}\${p}</long></properties>` +
+      dependencies(
+        dependency("amplified", "${pair}".repeat(8)),
+        dependency("nested", "${long}"),
+        dependency("exact", "${pair}"),
+        dependency("middle", "${p}.${p}"),
+        dependency("suffix", "${pair}0"),
+        dependency("lib", "1.0"),
+      ),
+  );
+  const lib =
+    "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>1.0</version></project>";
+  const { packages, unresolved } = projectDependencies(
+    new Map([
+      ["pom.xml", parseProject("pom.xml", root)],
+      [path + "/pom.xml", parseProject(path + "/pom.xml", lib)],
+    ]),
+  );
+  expect(unresolved).toEqual([
+    "org.example:amplified",
+    "org.example:middle",
+    "org.example:nested",
+    "org.example:suffix",
+  ]);
+  expect(packages.get("pom.xml")).toEqual([
+    { ecosystem: "Maven", name: "org.example:exact", version: half + half },
   ]);
 });
