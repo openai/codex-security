@@ -56,7 +56,7 @@ function compare(a: Version, b: Version) {
   return (
     order(a.epoch, b.epoch) ||
     compareNumericParts(a.release, b.release) ||
-    phase(a) - phase(b) ||
+    order(phase(a), phase(b)) ||
     order(a.serial, b.serial) ||
     order(a.post ?? -1n, b.post ?? -1n) ||
     order(a.dev ?? Infinity, b.dev ?? Infinity)
@@ -76,7 +76,7 @@ export function comparePythonVersions(left: string, right: string) {
   const a = parse(left);
   const b = parse(right);
   if (!a || !b) return;
-  const publicOrder = Math.sign(compare(a, b));
+  const publicOrder = compare(a, b);
   if (publicOrder || a.local === b.local) return publicOrder;
   // Local labels break ties after the public version. Numeric segments
   // sort after text and compare numerically.
