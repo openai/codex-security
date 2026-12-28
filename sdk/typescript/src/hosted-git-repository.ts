@@ -4,11 +4,11 @@ import {
   cloudRepositoryUrlKey,
   repositoryUrlKey,
 } from "./external-import-contract.js";
+import { isGitHubCloudHost } from "./git-remote.js";
 import {
   gitPathToHttpPath,
   gitServiceHostname,
   gitTransportBytes,
-  isGitHubCloudHost,
   isPublicGitHost,
   httpPathSegment,
 } from "./repository-origin.js";

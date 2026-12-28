@@ -10,8 +10,8 @@ import type {
   ExternalFindingContracts,
   FindingImportRequest,
 } from "./external-import-models.js";
+import { isGitHubCloudHost } from "./git-remote.js";
 import { isRecord, wireJson } from "./record.js";
-import { isGitHubCloudHost } from "./repository-origin.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";

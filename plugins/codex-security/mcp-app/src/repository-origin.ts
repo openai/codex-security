@@ -34,10 +34,6 @@ export function gitPathToHttpPath(bytes: string): string {
     );
 }
 
-export function isGitHubCloudHost(host: string): boolean {
-  return host === "github.com" || host.endsWith(".ghe.com");
-}
-
 /** Ignore the optional DNS root dot for provider classification only. */
 export function gitServiceHostname(hostname: string): string {
   return hostname.replace(/\.$/u, "");
@@ -45,7 +41,10 @@ export function gitServiceHostname(hostname: string): string {
 
 export function isPublicGitHost(host: string): boolean {
   return (
-    isGitHubCloudHost(host) || host === "gitlab.com" || host === "bitbucket.org"
+    host === "github.com" ||
+    host.endsWith(".ghe.com") ||
+    host === "gitlab.com" ||
+    host === "bitbucket.org"
   );
 }
 
