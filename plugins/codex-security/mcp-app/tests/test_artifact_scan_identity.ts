@@ -1800,7 +1800,9 @@ test("a candidate ID that only counts identifies a finding together with its tit
   const counted = ["7", "#2", "CAND-001", " Finding #3 ", "xss-1", "候选-1"];
   for (const id of counted)
     assert.notDeepEqual(anchors([id, "Export"]), anchors([id, "Search"]));
-  for (const id of ["cve-2026-1234", "candidate-b5b7a3d1", "export-owner"])
+  // The candidate normalizer ends its IDs in a hash, sometimes without letters.
+  const hashed = ["candidate-df40069928449289", "candidate-4006992844928912"];
+  for (const id of ["cve-2026-1234", "export-owner", ...hashed])
     assert.deepEqual(anchors([id, "Export"]), [id]);
 
   const siblings = anchors(["CAND-001", "Export"], ["CAND-002", "Export"]);

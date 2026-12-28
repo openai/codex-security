@@ -3877,9 +3877,12 @@ function buildScope(
 }
 
 // Another finding can be "candidate-1" in the next scan and would inherit the
-// triage of this one. Add the title if the only number of an ID is at its end.
+// triage of this one. Add the title if the only number of an ID is at its end,
+// except for the hashed IDs of the candidate normalizer.
 function candidateAnchor(id: string, title: string) {
-  return /^\P{N}*\p{N}+\s*$/u.test(id) ? `${id} ${title}` : id;
+  const counted =
+    /^\P{N}*\p{N}+\s*$/u.test(id) && !/^candidate-[0-9a-f]{16}$/u.test(id);
+  return counted ? `${id} ${title}` : id;
 }
 
 export function buildFindings<Row extends JsonObject>(
