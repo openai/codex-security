@@ -484,7 +484,7 @@ export function PatchTui({
     exit(error);
   }
 
-  function handleKey(input: string, key: Key) {
+  function handleKey(input: string, key: Partial<Key>) {
     const {
       draft,
       instructions,
@@ -592,14 +592,12 @@ export function PatchTui({
         return;
       }
       const shortcut = input[i]!;
-      if (shortcut === "\r") {
-        handleKey("", { ...key, return: true });
-      } else if (shortcut === "\t") {
-        handleKey("", { ...key, tab: true });
-      } else {
-        if (!" an1234dijkrq".includes(shortcut)) break;
-        handleKey(shortcut, key);
-      }
+      // Keep "p" a standalone shortcut.
+      if (!" an1234dijkrq\r\t".includes(shortcut)) break;
+      handleKey(shortcut, {
+        return: shortcut === "\r",
+        tab: shortcut === "\t",
+      });
     }
   });
 

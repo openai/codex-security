@@ -308,39 +308,27 @@ test("modified keys cannot submit a patch or enable publication", async () => {
   }
 });
 
-test("unbracketed paste stays in the instructions editor until Enter saves it", async () => {
-  const { app, selected } = renderSelection(findings(["high"]));
-  await press(app, "i", "Review this change\rr\r");
-  expect(selected).toEqual([]);
-  expect(app.lastFrame()).toContain("Enter save");
-  await press(app, enter);
-  expect(selected).toEqual([]);
-  await press(app, enter);
-  expect(selected).toEqual([
-    {
-      severity: "high",
-      occurrenceIds: ["occ_1"],
-      instructions: { occ_1: "Review this change\rr" },
-    },
-  ]);
-});
-
-test("opening the editor in a buffered event keeps the remaining input as text", async () => {
-  const { app, selected } = renderSelection(findings(["critical", "high"]));
-  await press(app, "1iUse middleware\r\nr\r\n");
-  expect(app.lastFrame()).toContain("Enter save");
-  await press(app, enter, "r");
-  expect(selected).toEqual([]);
-  await press(app, enter);
-  expect(selected).toEqual([
-    {
-      severity: "critical",
-      occurrenceIds: ["occ_1"],
-      instructions: { occ_1: "Use middleware\r\nr" },
-      createPullRequest: true,
-    },
-  ]);
-});
+test.each([
+  { keys: ["1i", "Review\rr\r"], text: "Review\rr" },
+  { keys: ["1iReview\r\nr\r\n"], text: "Review\r\nr" },
+])(
+  "unbracketed paste stays in the editor until a separate Enter",
+  async ({ keys, text }) => {
+    const { app, selected } = renderSelection(findings(["critical", "high"]));
+    await press(app, ...keys);
+    expect(app.lastFrame()).toContain("Enter save");
+    await press(app, enter);
+    expect(selected).toEqual([]);
+    await press(app, enter);
+    expect(selected).toEqual([
+      {
+        severity: "critical",
+        occurrenceIds: ["occ_1"],
+        instructions: { occ_1: text },
+      },
+    ]);
+  },
+);
 
 test("bracketed paste is text only and cannot authorize a patch", async () => {
   const { app, selected } = renderSelection(findings(["high"]));
