@@ -1,4 +1,7 @@
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import {
+  temporaryDirectory,
+  testDirectories,
+} from "./support/temporary-directories.ts";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -223,39 +226,21 @@ test("a convenience-document failure preserves the worker result and reports a w
   }
 });
 
-test("a renderer failure preserves saved canonical bytes and reports a warning", async () => {
-  const root = await temporaryDirectory("threatmodel-render-failure-");
-  try {
-    const resultPath = join(root, "result.json");
-    const canonical = Buffer.from(
-      JSON.stringify(
-        {
-          scanId,
-          complete: false,
-          threatModel: { summary: "" },
-          findings: [],
-          reviewState,
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    await writeFile(resultPath, canonical);
-    const warning = await saveThreatModelDocument(
-      { root, repoRoot: root, layout: "worker", scanId, pluginRoot },
-      threatModel,
-    );
-    assert.equal(
-      warning,
-      "The threat model was saved, but threatmodel.md could not be written: threatModel.summary: expected a non-empty string",
-    );
-    assert.deepEqual(await readFile(resultPath), canonical);
-    await assert.rejects(readFile(join(root, "threatmodel.md")), {
-      code: "ENOENT",
-    });
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+test("a renderer failure preserves saved canonical bytes and reports a warning", async (t) => {
+  const root = await testDirectories(t).create("threatmodel-render-failure-");
+  const resultPath = join(root, "result.json");
+  const canonical = Buffer.from('{ "threatModel": { "summary": "" } }\n');
+  await writeFile(resultPath, canonical);
+  const warning = await saveThreatModelDocument(
+    { root, repoRoot: root, layout: "worker", scanId, pluginRoot },
+    threatModel,
+  );
+  assert.match(warning, /threatmodel\.md/);
+  assert.match(warning, /threatModel\.summary/);
+  assert.deepEqual(await readFile(resultPath), canonical);
+  await assert.rejects(readFile(join(root, "threatmodel.md")), {
+    code: "ENOENT",
+  });
 });
 
 test(

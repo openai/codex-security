@@ -1,3 +1,4 @@
+import { phaseSchema as scanPhaseSchema } from "./workbench/progress-phases.js";
 import { isRecord } from "./record.js";
 import { parseJson } from "./value.js";
 import { z } from "zod";
@@ -13,14 +14,7 @@ const workerPhaseSchema = z.enum([
 
 export type ScanWorkerPhase = z.infer<typeof workerPhaseSchema>;
 
-export const scanPhaseSchema = z.enum([
-  "preflight",
-  "threat_model",
-  "discovery",
-  "validation",
-  "attack_path",
-  "reporting",
-]);
+export { scanPhaseSchema };
 export type ScanPhase = z.infer<typeof scanPhaseSchema>;
 
 const count = z.int().nonnegative();

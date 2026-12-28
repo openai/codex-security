@@ -156,6 +156,30 @@ test(
   },
 );
 
+test("workflow binding keys round-trip through SQLite or fail before writing", async (t) => {
+  const db = open(t);
+  const id = "test-\ufffd";
+  await assert.rejects(
+    findingWorkflow(db, { id: "test-\ud800", action: "bind" }),
+    /valid Unicode/,
+  );
+  for (const binding of [
+    { scope: { repositoryId: "x", allRepositories: true } },
+    { scanId: 123 },
+    { scanId: "a\ud800" },
+  ])
+    await assert.rejects(findingWorkflow(db, { id, action: "bind", binding }));
+  assert.deepEqual(await findingWorkflow(db, { id, action: "get" }), {
+    workflow: null,
+  });
+  const binding = { scope: { repositoryId: "test" } };
+  const result = await findingWorkflow(db, { id, action: "bind", binding });
+  assert.deepEqual(
+    await findingWorkflow(db, { id, action: "bind", binding }),
+    result,
+  );
+});
+
 test("stage replay preserves completed results, pending writes and workflow ownership", async (t) => {
   const db = open(t);
   const id = "workflow";

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import type { RestorationIdentity } from "./contract-helpers.js";
 import {
   configuredExecutableValue,
   isExplicitPathWithTrailingWhitespace,
@@ -1419,6 +1421,7 @@ export async function validateDirectoryLinks(
 
 // Bun on Windows ignores libuv's exclusive-open flag. Run the two in-process
 // artifact mutations with the same trusted Node executable as the workbench.
+/** @internal */
 export async function scanArtifactWriter(
   directory: string,
   options?: WorkbenchCommandOptions,
@@ -1464,11 +1467,20 @@ export async function scanArtifactWriter(
       throw new Error(result.stderr || "Failed to write the scan artifact.");
     return result.stdout;
   }
+  const identitySchema = z
+    .tuple([z.string(), z.string(), z.string()])
+    .nullable();
   return {
-    scanRestorationIdentity: async (path: string) =>
-      JSON.parse(await invoke("identify", [path], undefined, options?.signal)),
+    scanRestorationIdentity: async (
+      path: string,
+    ): Promise<RestorationIdentity | null> =>
+      identitySchema.parse(
+        JSON.parse(
+          await invoke("identify", [path], undefined, options?.signal),
+        ),
+      ),
     projectSavedModel: (
-      path: string | readonly string[],
+      path: string | RestorationIdentity,
       signal?: AbortSignal,
     ) =>
       invoke(
@@ -1478,7 +1490,7 @@ export async function scanArtifactWriter(
         signal,
       ),
     restoreScanArtifact: (
-      identity: readonly string[],
+      identity: RestorationIdentity,
       name: string,
       contents: Uint8Array,
     ) => invoke("restore", [...identity, name], contents),

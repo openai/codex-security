@@ -20,8 +20,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { codexSettings, preflightEval } from "./harness.mts";
+import { Codex } from "../../sdk/typescript/scripts/eval-sdk.mjs";
+import { codexSettings, preflightEval, semanticDraft } from "./harness.mts";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   withEvalState,
@@ -259,11 +259,18 @@ if (kind === "preflight") {
     const code = readFileSync(join(cwd, path), "utf8").split("\\n")[startLine - 1];
     return {
       taxonomy: { category:"credential", cwe:["CWE-798"] },
-      locations: [{path, startLine}], codeEvidence: [{path, startLine, code}],
+      ruleId: "fixture", title: "Credential", summary: "", remediation: "",
+      severity: {level:"low", rationale:""}, confidence: {level:"high", rationale:""},
+      rootCause: {summary:""}, validation: {summary:"", limitations:[]},
+      attackPath: {dataflow: {summary:""}, reachability: {summary:""}},
+      locations: [{path, startLine, endLine: null, role: "root_control"}],
+      codeEvidence: [{path, startLine, code, id: "demo", label:"", explanation:""}],
     };
   }
   function report(id, findings) {
-    send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings }) } });
+    const threatModel = {summary: "", assets: [], trustBoundaries: [], attackerCapabilities: [], securityObjectives: [], assumptions: []};
+    const reviewState = {surfaces: [], explicitExclusions: [], deferred: [], openQuestions: []};
+    send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings, threatModel, reviewState }) } });
   }
   report("intermediate", [finding("src/client.ts", 3)]);
   report("final", [finding("src/retired.ts", 2), finding("config/.env", 1)]);
@@ -294,7 +301,7 @@ async function launch(t: TestContext, mode = "complete") {
   const sdk = join(directory, "sdk/typescript");
   const source = new URL("../../sdk/typescript/", import.meta.url);
   await mkdir(join(sdk, "dist"), { recursive: true });
-  await symlink(new URL("node_modules", source), join(sdk, "node_modules"));
+  await symlink(new URL("scripts", source), join(sdk, "scripts"));
   await writeFile(
     join(sdk, "dist/runtime.js"),
     `export const resolveCodexCommand = () => ({ command: ${JSON.stringify(executable)} });`,
@@ -367,14 +374,17 @@ test(
       output_tokens: 7,
     });
     assert.equal(report.requestedModel, "fixture-model");
-    const result = await readJson(join(output, "result.json"));
+    const { findings } = semanticDraft.parse(
+      await readJson(join(output, "result.json")),
+    );
+    const expectedLocation = (path: string, startLine: number) => [
+      { path, startLine, endLine: null, role: "root_control" },
+    ];
     assert.deepEqual(
-      result.findings.map(
-        (finding: { locations: unknown }) => finding.locations,
-      ),
+      findings.map(({ locations }) => locations),
       [
-        [{ path: "src/retired.ts", startLine: 2 }],
-        [{ path: "config/.env", startLine: 1 }],
+        expectedLocation("src/retired.ts", 2),
+        expectedLocation("config/.env", 1),
       ],
     );
 

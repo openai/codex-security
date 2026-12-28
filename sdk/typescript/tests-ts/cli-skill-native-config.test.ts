@@ -172,24 +172,18 @@ test.each([
   },
 );
 
-test("stored patch and verification inherit the selected profile without moving exporter credentials", async () => {
-  await using temp = await scopedTemporaryDirectory("stored-config-");
-  const { root, environment, ambientHome, sharedHome, repository, run } =
-    await storedApiKey(temp.path);
-  environment["SYNTHETIC_CONFIG_OBSERVATIONS"] = join(
-    root,
-    "native-config.jsonl",
-  );
+const privateOtel = {
+  environment: "synthetic-shared",
+  exporter: "none",
+  log_user_prompt: false,
+};
+
+async function storedProfile(root: string) {
+  const { environment, ambientHome, sharedHome, repository, run } =
+    await storedApiKey(root);
   const configPath = join(ambientHome, "config.toml");
-  const privateOtel = {
-    environment: "synthetic-shared",
-    exporter: "none",
-    log_user_prompt: false,
-  };
-  await writeCodexConfig(join(sharedHome, "config.toml"), {
-    daybreak: false,
-    otel: privateOtel,
-  });
+  const sharedPath = join(sharedHome, "config.toml");
+  await writeCodexConfig(sharedPath, { daybreak: false, otel: privateOtel });
   const otel = (environment: string) => ({
     environment,
     exporter: {
@@ -229,33 +223,44 @@ test("stored patch and verification inherit the selected profile without moving 
     otel: { environment: "synthetic-project", exporter: "none" },
     responses_api_metadata: { "project.tag": "project" },
   });
-  for (const command of ["patch", "verify-fix"] as const) {
-    await writeFile(environment["SYNTHETIC_CONFIG_OBSERVATIONS"], "");
+  return { configPath, sharedPath, environment, selected, run };
+}
+
+async function expectPrivateSettings(sharedPath: string) {
+  const shared = parseToml(await readFile(sharedPath, "utf8"));
+  expect(shared["otel"]).toEqual(privateOtel);
+  expect(shared["daybreak"]).toBe(false);
+  for (const key of ["analytics", "responses_api_metadata"])
+    expect(shared).not.toHaveProperty(key);
+}
+
+test.each(["patch", "verify-fix"] as const)(
+  "stored %s inherits the selected profile without moving exporter credentials",
+  async (command) => {
+    await using temp = await scopedTemporaryDirectory("stored-config-");
+    const { environment, selected, sharedPath, run } = await storedProfile(
+      temp.path,
+    );
+    const observations = join(temp.path, "native-config.jsonl");
+    environment["SYNTHETIC_CONFIG_OBSERVATIONS"] = observations;
     const inherited = await run({}, "auto", command);
-    const records = await readOperationTelemetry(
+    const { events } = await readOperationTelemetry(
       environment["CODEX_SECURITY_STATE_DIR"]!,
     );
-    const attempt = records.events.filter((event) => event.command === command);
-    expect(attempt.map((event) => event.type)).toEqual([
-      "attempt_started",
-      "attempt_finished",
+    expect(events).toMatchObject([
+      { command, type: "attempt_started" },
+      { command, type: "attempt_finished", outcome: "completed" },
     ]);
-    expect(attempt[1]).toMatchObject({
-      command,
-      outcome: "completed",
-    });
     expect(inherited.responses_api_metadata).toMatchObject({
-      codex_security_operation_id: attempt[0]!.operationId,
-      codex_security_attempt_id: attempt[0]!.attemptId,
+      codex_security_operation_id: events[0]!.operationId,
+      codex_security_attempt_id: events[0]!.attemptId,
     });
     expect(inherited).toMatchObject({
       ...selected,
       daybreakEnabled: true,
       otel: privateOtel,
     });
-    const launches = await readJsonLines(
-      environment["SYNTHETIC_CONFIG_OBSERVATIONS"],
-    );
+    const launches = await readJsonLines(observations);
     expect(launches.length).toBeGreaterThanOrEqual(2);
     for (const launch of launches) {
       expect(launch.analytics).toEqual(selected.analytics);
@@ -263,7 +268,15 @@ test("stored patch and verification inherit the selected profile without moving 
       expect(JSON.stringify(launch.args)).not.toContain("synthetic-secret-");
       expect(launch.metadata).toMatchObject(selected.responses_api_metadata);
     }
-  }
+    await expectPrivateSettings(sharedPath);
+  },
+);
+
+test("patch overrides and profile settings do not persist into later stored or API-key runs", async () => {
+  await using temp = await scopedTemporaryDirectory("stored-config-");
+  const { configPath, sharedPath, selected, run } = await storedProfile(
+    temp.path,
+  );
   const configured = await run({
     analytics: { enabled: true },
     otel: { environment: "synthetic-explicit", exporter: "none" },
@@ -281,17 +294,8 @@ test("stored patch and verification inherit the selected profile without moving 
       explicit_only: "caller",
     },
   });
-  const shared = parseToml(
-    await readFile(join(sharedHome, "config.toml"), "utf8"),
-  );
-  expect(shared["otel"]).toEqual(privateOtel);
-  expect(shared["daybreak"]).toBe(false);
-  for (const key of ["analytics", "responses_api_metadata"])
-    expect(shared).not.toHaveProperty(key);
-
-  await writeCodexConfig(join(sharedHome, "config.toml"), {
-    otel: privateOtel,
-  });
+  await expectPrivateSettings(sharedPath);
+  await writeCodexConfig(sharedPath, { otel: privateOtel });
   await writeCodexConfig(configPath, {
     analytics: { enabled: false },
     otel: { environment: "synthetic-next", exporter: "none" },
@@ -299,7 +303,6 @@ test("stored patch and verification inherit the selected profile without moving 
   });
   const next = await run();
   expect(next.otel).toMatchObject(privateOtel);
-  expect(next.responses_api_metadata ?? {}).not.toHaveProperty("selected_only");
   expect(next.daybreakEnabled).toBeNull();
   expect(next.daybreak ?? null).toBeNull();
   for (const key of Object.keys(disabledDaybreakFeatures))
@@ -309,6 +312,8 @@ test("stored patch and verification inherit the selected profile without moving 
   expect(apiKey.otel?.["environment"]).toBe("synthetic-next");
   for (const config of [next, apiKey]) {
     expect(config.analytics?.["enabled"]).toBe(false);
+    expect(config.responses_api_metadata).not.toHaveProperty("selected_only");
+    expect(config.responses_api_metadata).not.toHaveProperty("explicit_only");
     expect(config.responses_api_metadata["team.tag"]).toBe("next");
     expect(
       config.responses_api_metadata["codex_security_attempt_id"],

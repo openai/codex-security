@@ -1,3 +1,4 @@
+import type { ReviewRequest, ReviewRunner } from "./record-review.js";
 import { randomUUID } from "node:crypto";
 import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
@@ -20,22 +21,12 @@ const inputSchema = z.strictObject({
 
 export interface ValidateRecordsInput extends z.infer<typeof inputSchema> {}
 
-export interface ValidationReviewRequest {
-  requestId: string;
-  model: string;
-  effort: string;
-  trustedInstructions: string;
-  prompt: string;
+export interface ValidationReviewRequest extends ReviewRequest {
   schema: Record<string, unknown>;
 }
 
 export interface ValidateRecordsOptions {
-  reviewRunner: {
-    run(
-      request: ValidationReviewRequest,
-      options?: { signal?: AbortSignal },
-    ): Promise<unknown>;
-  };
+  reviewRunner: ReviewRunner<ValidationReviewRequest>;
   signal?: AbortSignal;
 }
 

@@ -88,7 +88,11 @@ export interface WorkerAttribution {
   parentAttemptId?: string;
 }
 
+/** Failure that reached the submission limit. Storage errors use transport backoff. */
+export type DraftSubmissionFailure = "rejected" | "transport";
+
 export interface CodexWorkerResult {
+  draftSubmissionFailure?: DraftSubmissionFailure;
   threadId?: string;
   turnId?: string;
   usage?: WorkerTokenUsage | null;

@@ -37,4 +37,6 @@ pnpm --dir evals/triage-finding install --frozen-lockfile
 pnpm --dir sdk/typescript run build:evals
 ```
 
+The build generates private declarations for the SDK internals and preflight helpers used by these evals. Rerun `build:evals` after changing those interfaces. The declarations are excluded from the npm package.
+
 For Promptfoo triage and SastBench runs, use the [triage setup](triage-finding/README.md#set-up-the-runner).

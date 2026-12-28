@@ -15,7 +15,7 @@ import { afterEach, expect, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { InternalSecurity } from "./support/internal-security.js";
+import { CodexSecurity } from "../src/index.js";
 import { VERSION } from "../src/version.js";
 import { requestMetadata } from "./support/request-metadata.js";
 
@@ -66,7 +66,7 @@ test.each([
           ? "daybreak_blue"
           : "standard"
         : undefined;
-      const features = selectProgram
+      const features: Record<string, boolean> = selectProgram
         ? cli
           ? { api_key_cyber_access_programs: true }
           : {
@@ -119,7 +119,7 @@ test.each([
         options: CodexOptions & { nativeProfile?: string },
         thread: ThreadOptions,
         turn?: TurnOptions,
-      ) {
+      ): Promise<never> {
         const environment = options.env!;
         const path = environment["CODEX_SECURITY_CONFIG_PATH"]!;
         const workerPath = environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"];
@@ -233,7 +233,7 @@ test.each([
         throw new Error(stopped);
       }
 
-      await using client = new InternalSecurity(
+      await using client = new CodexSecurity(
         {
           pluginPath: PLUGIN_ROOT,
           codexOverrides: {

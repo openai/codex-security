@@ -20,6 +20,8 @@ export async function prepareCliDeepScanSession({
   initializing = true;
   try {
     await writeFile(join(env.CODEX_HOME, "initialized"), "");
+    if (env.ENGINE_MODE === "missing-profile")
+      return { threadId: "engine-session", model: "synthetic-model" };
     return {
       threadId: env.ENGINE_THREAD_ID ?? "engine-session",
       model: "synthetic-model",

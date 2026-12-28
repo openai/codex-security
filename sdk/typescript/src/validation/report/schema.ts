@@ -71,7 +71,10 @@ export const exploitabilityAnalysisSchema = z.strictObject({
     })
     .optional(),
 });
-const vulnerabilityFields = {
+// Preserve references to the item schemas across each report variant.
+interface Analyses extends z.ZodArray<typeof exploitabilityAnalysisSchema> {}
+interface Findings extends z.ZodArray<typeof exploitabilityFindingSchema> {}
+const vulnerabilityFields: { analyses: Analyses; findings: Findings } = {
   analyses: z.array(exploitabilityAnalysisSchema),
   findings: z.array(exploitabilityFindingSchema),
 };

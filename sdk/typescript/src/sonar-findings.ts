@@ -18,6 +18,7 @@ import {
 } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
+const sourceLine = z.number().nullable();
 const sonarFormat = "sonar-issues/v1";
 const captureText = z
   .string()
@@ -378,6 +379,9 @@ export function normalizeSonarFindings(
           ? null
           : record(issue["textRange"], "Sonar issue textRange");
       const line = range?.["startLine"] ?? issue["line"] ?? null;
+      const endLine = path
+        ? sourceLine.parse(range?.["endLine"] ?? null)
+        : null;
       const rule = requiredText(issue["rule"], "Sonar issue rule");
       const descriptor = page.rules.get(rule);
       const name = text(descriptor?.["name"]);
@@ -400,7 +404,7 @@ export function normalizeSonarFindings(
               scope.pullRequest,
             )
           : null,
-        locations: path ? [{ path, line }] : [],
+        locations: path ? [{ path, line: sourceLine.parse(line) }] : [],
         branch: scope.branch ?? null,
         source_updated_at: updated
           ? Math.floor(Date.parse(updated) / 1000)
@@ -411,7 +415,7 @@ export function normalizeSonarFindings(
           repository: { url: repository },
           source_status: text(issue["issueStatus"]) ?? text(issue["status"]),
           rule: { id: rule, name },
-          code: { end_line: path ? (range?.["endLine"] ?? null) : null },
+          code: { end_line: endLine },
         },
         source_data: structuredClone({
           ...context,

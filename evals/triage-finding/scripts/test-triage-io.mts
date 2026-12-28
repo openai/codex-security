@@ -5,8 +5,29 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { parse } from "yaml";
+import { isRecord } from "../../../sdk/typescript/src/record.ts";
+import { Ajv } from "ajv";
+import schema from "../schemas/triage-result-v0.schema.json" with { type: "json" };
 import triageIo from "../assertions/triage-io.mts";
 import type { AssertionContext, PromptfooTest } from "../types.ts";
+
+test("the triage skill examples form a valid result", () => {
+  const guide = readFileSync(
+    new URL(
+      "../../../plugins/codex-security/skills/triage-finding/references/triage-result-contract.md",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const [result, finding] = Array.from(
+    guide.matchAll(/^```json\s*([\s\S]*?)^```/gm),
+    (match): unknown => JSON.parse(match[1]),
+  );
+  assert.ok(isRecord(result) && Array.isArray(result.findings));
+  result.findings.push(finding);
+  const ajv = new Ajv();
+  assert.ok(ajv.validate(schema, result), ajv.errorsText());
+});
 
 function finding(input_id: string, verdict: string, rank: number | null) {
   return {

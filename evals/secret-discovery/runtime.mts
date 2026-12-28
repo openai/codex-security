@@ -2,12 +2,13 @@ import { link, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { importModule } from "../../plugins/codex-security/mcp-app/tests/import-module.ts";
-import * as sdkAuth from "../../sdk/typescript/dist/auth.js";
 import { createIsolatedHome } from "../../sdk/typescript/dist/runtime.js";
+import type { RuntimeHelpers } from "../../sdk/typescript/scripts/eval-sdk.mjs";
 
-// The built SDK omits internal authentication helpers from its declarations.
-export const { configuredCodexHome, environmentEntry } =
-  sdkAuth as unknown as typeof import("../../sdk/typescript/src/auth.js");
+export {
+  configuredCodexHome,
+  environmentEntry,
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 
 // Bundle production runtime helpers directly for the deterministic checks.
 export const {
@@ -17,14 +18,8 @@ export const {
   executablePathForSpawn,
   inlineToml,
   bundledCodexSdkEnvironment,
-} = await importModule({
-  stdin: {
-    contents: `export { DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID, preflightDeepScanWorkerPermissionProfile, deepScanPermissionProfileFallbackError } from "../../plugins/codex-security/mcp-app/src/deep-scan/permission-profile-preflight.ts";
-export { executablePathForSpawn } from "../../plugins/codex-security/mcp-app/src/executable-path.ts";
-export { inlineToml } from "../../sdk/typescript/src/config.ts";
-export { bundledCodexSdkEnvironment } from "../../sdk/typescript/src/codex-sdk-environment.ts";`,
-    resolveDir: import.meta.dirname,
-  },
+}: RuntimeHelpers = await importModule({
+  entryPoints: [join(import.meta.dirname, "runtime-helpers.mts")],
 });
 
 /** Keep temporary source and the login link alive until cancelled work stops. */

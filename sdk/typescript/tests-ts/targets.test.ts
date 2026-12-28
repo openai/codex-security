@@ -713,10 +713,12 @@ describe("scan target normalization", () => {
     git(repo, "config", "filter.capture.clean", command);
     await writeFile(join(repo, "src", "app.ts"), "patched\n");
     const { runRepositoryCommand } = await import("../src/cli.js");
-    await runRepositoryCommand("git", ["add", "--all"], repo, {
-      environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
-    });
-    expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
+    await expect(
+      runRepositoryCommand("git", ["add", "--all"], repo, {
+        environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
+      }),
+    ).rejects.toThrow();
+    expect(existsSync(filterKey)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
   });
 
@@ -899,20 +901,18 @@ describe("scan target normalization", () => {
   });
 
   test("rejects invalid public DiffTarget states", () => {
-    expect(
-      () =>
-        new DiffTarget({
-          kind: "typo" as "refs",
-          base: "HEAD",
-        }),
-    ).toThrow(InvalidTargetError);
-    expect(() => new DiffTarget({ kind: "refs", base: "HEAD" })).toThrow(
-      "head ref",
+    const base = "HEAD";
+    const head = "HEAD";
+    // @ts-expect-error Invalid kind
+    expect(() => new DiffTarget({ kind: "typo", base, head })).toThrow(
+      InvalidTargetError,
     );
-    expect(
-      () =>
-        new DiffTarget({ kind: "working_tree", base: "HEAD", head: "HEAD" }),
-    ).toThrow("cannot specify a head");
+    // @ts-expect-error Missing head
+    expect(() => new DiffTarget({ kind: "refs", base })).toThrow("head ref");
+    // @ts-expect-error Working trees have no head
+    expect(() => new DiffTarget({ kind: "working_tree", base, head })).toThrow(
+      "cannot specify a head",
+    );
   });
 
   test("keeps DiffTarget immutable and revalidates forged states", async () => {

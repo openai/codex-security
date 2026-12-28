@@ -185,27 +185,45 @@ test.each(["screen:a", "pair:bx", "cancel"])(
   },
 );
 
-test.each(["a", "b"])(
-  "a delayed reciprocal screening of %s preserves a DISTINCT veto",
-  async (delayed) => {
-    const release = Promise.withResolvers<void>();
-    const reviewPair = mock(async () => recommend);
-    const done = new FindingDeduplicator(candidates([named("a"), named("b")]), {
-      async screen(findings) {
-        if (findings[0]!.findingId === delayed) await release.promise;
-        return screening(findings, (anchor) => anchor === "a");
-      },
-      reviewPair,
-    }).run(["a", "b"]);
-    await tick();
-    release.resolve();
-    expect(await done).toMatchObject({
-      uniqueFindingIds: ["a", "b"],
-      duplicateGroups: [],
-    });
-    expect(reviewPair).not.toHaveBeenCalled();
-  },
-);
+for (const [first, last] of [
+  ["a", "b"],
+  ["b", "a"],
+] as const) {
+  test.each(["none", "a", "b", "pair review"])(
+    `reciprocal screenings finish ${first} then ${last} with veto from %s`,
+    async (veto) => {
+      const release = Promise.withResolvers<void>();
+      const calls: string[] = [];
+      const done = new FindingDeduplicator(
+        candidates([named("a"), named("b")]),
+        {
+          async screen(findings) {
+            const anchor = findings[0]!.findingId;
+            if (anchor === last) await release.promise;
+            calls.push(`screen:${anchor}`);
+            return screening(findings, () => anchor !== veto);
+          },
+          async reviewPair(findings) {
+            calls.push(`pair:${ids(findings).join(",")}`);
+            return veto === "pair review" ? distinct : recommend;
+          },
+        },
+      ).run(["a", "b"]);
+      await tick();
+      release.resolve();
+      const result = await done;
+      const screenings = [`screen:${first}`, `screen:${last}`];
+      expect(calls).toEqual(
+        veto === "a" || veto === "b" ? screenings : [...screenings, "pair:b,a"],
+      );
+      expect(result).toEqual({
+        deduplicationStatus: "completed",
+        uniqueFindingIds: veto === "none" ? ["a"] : ["a", "b"],
+        duplicateGroups: veto === "none" ? [["a", "b"]] : [],
+      });
+    },
+  );
+}
 
 const findingsUrl = "http://synthetic.test/api/";
 test("cancellation and invalid concurrency stop before artifact or history lookup", async () => {

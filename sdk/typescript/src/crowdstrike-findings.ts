@@ -319,30 +319,33 @@ export async function readCrowdStrikeFindings(
         locations: [{ path: file, line: detectionLine(detection) }],
         source_scan_id: text(document["scan_uuid"]),
         // Typed IaC and secret details must name their source repository.
-        details: repositoryUrl && {
-          kind,
-          repository: { url: repositoryUrl },
-          rule: {
-            id: text(rule["rule_uuid"]),
-            name: text(rule["rule_name"]),
-          },
-          configuration:
-            kind === "iac"
-              ? {
-                  platform: text(rule["platform"]),
-                  cloud_platform: text(rule["cloud_provider"]),
-                  expected: recommendation,
-                  actual: reason,
-                }
-              : null,
-          remediation_instructions: joined(
-            recommendation,
-            text(detection["module_remediation"]),
-          ),
-          scanner_origin: version
-            ? `CrowdStrike FCS CLI ${version}`
-            : "CrowdStrike FCS CLI",
-        },
+        details:
+          repositoryUrl === undefined
+            ? undefined
+            : {
+                kind,
+                repository: { url: repositoryUrl },
+                rule: {
+                  id: text(rule["rule_uuid"]),
+                  name: text(rule["rule_name"]),
+                },
+                configuration:
+                  kind === "iac"
+                    ? {
+                        platform: text(rule["platform"]),
+                        cloud_platform: text(rule["cloud_provider"]),
+                        expected: recommendation,
+                        actual: reason,
+                      }
+                    : null,
+                remediation_instructions: joined(
+                  recommendation,
+                  text(detection["module_remediation"]),
+                ),
+                scanner_origin: version
+                  ? `CrowdStrike FCS CLI ${version}`
+                  : "CrowdStrike FCS CLI",
+              },
         source_data: structuredClone({
           format: crowdstrikeReportFormat,
           fcs_version: version,

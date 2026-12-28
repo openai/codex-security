@@ -1,3 +1,4 @@
+import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { scannerSeverity, text } from "./scanner-import.js";
 
 interface CheckmarxReport extends Record<string, unknown> {
@@ -24,7 +25,7 @@ function idText(value: unknown) {
 export function checkmarxEvidence(
   report: CheckmarxReport,
   row: CheckmarxOccurrence,
-) {
+): ExternalFindingEvidence {
   const severity = text(row.severity)?.toLowerCase();
   const cwe = idText(row.cwe) ?? "";
   return {
@@ -54,5 +55,5 @@ export function checkmarxEvidence(
       format: report.format,
       sourceRepositoryUrl: report.sourceRepositoryUrl,
     },
-  } as const;
+  };
 }

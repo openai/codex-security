@@ -6,6 +6,12 @@ import { parse } from "smol-toml";
 import {
   type AttackPathDataflow,
   type AttackPathReachability,
+  type DeduplicationReviewRequest,
+  type DeduplicationReviewRunner,
+  type RemediationExecutionRequest,
+  type RemediationExecutor,
+  type ScanTargetRecord,
+  type ValidationProvider,
   CodexSecurity,
   type ScanOptions,
 } from "../src/index.js";
@@ -16,6 +22,25 @@ import { workflow, type WorkflowStep } from "./support/workflow.js";
 describe("TypeScript package skeleton", () => {
   const ci = workflow("node-ci");
   const quality = workflow("test-quality");
+
+  type Revision = Extract<ScanTargetRecord, { kind: "git_revision" }>;
+  type Snapshot = Exclude<ScanTargetRecord, Revision>;
+  expectTypeOf<Revision["revision"]>().toEqualTypeOf<string>();
+  expectTypeOf<Snapshot["snapshotDigest"]>().toEqualTypeOf<string>();
+
+  type Handler<T> = (input: T) => never;
+  type PatchOnly = Extract<RemediationExecutionRequest, { operation: "patch" }>;
+  expectTypeOf<Handler<PatchOnly>>().not.toExtend<RemediationExecutor["run"]>();
+  expectTypeOf<Handler<string>>().not.toExtend<
+    ValidationProvider["validate"]
+  >();
+  expectTypeOf<Handler<string[]>>().not.toExtend<
+    NonNullable<ValidationProvider["validateBatch"]>
+  >();
+  type Screening = DeduplicationReviewRequest & { stage: "screening" };
+  expectTypeOf<Handler<Screening>>().not.toExtend<
+    DeduplicationReviewRunner["run"]
+  >();
 
   expectTypeOf<AttackPathDataflow["transformations"]>().toEqualTypeOf<
     string[] | undefined

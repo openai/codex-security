@@ -244,6 +244,7 @@ test('safe reader rejects linked and special files and traversal to existing rep
   const path = join(root, 'findings.json');
   const target = join(outside, 'results.sarif');
   await writeFile(target, 'outside');
+  // @ts-expect-error Unrecognized filenames must also be rejected at runtime.
   await assert.rejects(readReportFile(root, relative(root, target)), /Unsupported report filename/);
   for (const create of [symlink, link]) {
     await create(target, path);

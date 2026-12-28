@@ -351,11 +351,10 @@ test("SARIF keeps each source rule with its occurrence when JSON imports share a
     );
     assert.equal(output.tool.driver.rules[0].id, "import.json");
     assert.equal(output.results.length, input.length);
-    for (const { properties } of output.results) {
-      assert.equal(
-        properties.sourceRuleId,
-        sourceRules[properties.occurrenceId],
-      );
+    for (const [index, { properties }] of output.results.entries()) {
+      const { occurrenceId } = rows[index];
+      assert.equal(properties.occurrenceId, occurrenceId);
+      assert.equal(properties.sourceRuleId, sourceRules[occurrenceId]);
       delete properties.sourceRuleId;
     }
     assert.deepEqual(output, control);

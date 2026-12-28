@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
-
-const { resolveDeepWorkerParentSandbox: inherit } = await importSource(
-  "src/deep-scan/parent-sandbox.ts",
-);
+import { resolveDeepWorkerParentSandbox as inherit } from "./support/parent-sandbox.ts";
 
 function extra(permissionProfile: unknown) {
   return { _meta: { "codex/sandbox-state-meta": { permissionProfile } } };

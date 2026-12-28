@@ -63,7 +63,11 @@ import {
 import { authorizeStop, parseStopRequest, recordStopLocked } from "./scan-stop";
 import { stoppedContext } from "./scan-retention";
 import { collectScanUsage } from "./scan-usage";
-import { resolveScanId } from "./scan-thread";
+import {
+  resolveScanId,
+  saveScanSessions,
+  type SessionLinks,
+} from "./scan-thread";
 import { unlinkedFollowUp, verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
@@ -145,7 +149,12 @@ function requireDiscovery(db: DatabaseSync, scan: CompletionScan) {
     );
   if (run.terminal_reason === "capped")
     requireDeepScanWorkersFinished(db, String(scan.id), "capped");
-  return { ...run, manifest_path: JSON.parse(String(run.path)) as string };
+  return {
+    status: run.status,
+    terminal_reason: run.terminal_reason,
+    terminal_reviewed_surface_count: run.terminal_reviewed_surface_count,
+    manifest_path: JSON.parse(String(run.path)) as string,
+  };
 }
 
 async function measuredCost(
@@ -155,6 +164,7 @@ async function measuredCost(
   req: Request,
   receipt: ReturnType<typeof parseScanCost>,
   time: string,
+  sessionLinks: SessionLinks,
 ) {
   const completed = scan.status === "complete";
   const value =
@@ -177,7 +187,7 @@ async function measuredCost(
   const measured = await collectScanUsage(
     db,
     state,
-    { scanId: req.scanId, threadId },
+    { scanId: req.scanId, threadId, sessionLinks },
     process.env,
     BigInt(Date.parse(time)) * 1000n,
     completed ? String(scan.completed_at) : undefined,
@@ -254,6 +264,7 @@ async function sealScanLocked(
     if (message && !warnings.includes(message)) warnings.push(message);
   };
   let cost: string | null = null;
+  const links: SessionLinks = new Map();
   const receipt = parseScanCost(req.costJson);
   const budget =
     exhausted && !pending
@@ -375,7 +386,10 @@ async function sealScanLocked(
   } else if (run && !stop) {
     selection = verifiedReviewUpdate(scan, "sha256:" + draftDigest);
     if (external && scan.finalized_review_json === null) {
-      verifyLegacySurfaceCount(run, surfaces.length);
+      verifyLegacySurfaceCount(
+        run.terminal_reviewed_surface_count,
+        surfaces.length,
+      );
       selection = {};
     }
   }
@@ -420,7 +434,7 @@ async function sealScanLocked(
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
-    cost = await measuredCost(db, state, scan, req, receipt, time);
+    cost = await measuredCost(db, state, scan, req, receipt, time, links);
   }
   const current = () => {
     authorize(db, req);
@@ -514,6 +528,8 @@ async function sealScanLocked(
             id,
           );
         });
+        // A retry reuses this cost receipt without measuring the sessions again.
+        saveScanSessions(db, id, links);
         checkpoint = name;
       }
     : undefined;
@@ -610,6 +626,7 @@ async function sealScanLocked(
     }
     draft.verify();
   });
+  if (!stop) saveScanSessions(db, id, links);
   return completionContext(db, id, warnings);
 }
 

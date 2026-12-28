@@ -35,6 +35,30 @@ const file: TraceScope = {
 };
 const search: TraceScope = { ...file, kind: "search", path: "." };
 
+test("malformed native diagnostics cannot certify a complete trace", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX fixture");
+  const dirs = testDirectories(t);
+  const root = await dirs.create("native-source-");
+  const bin = await dirs.create("native-tool-");
+  await writeFile(join(root, "example.py"), "print(1)");
+  const reply = {
+    results: [],
+    errors: { diagnostic: "incomplete" },
+    paths: { scanned: ["input-0.py"] },
+  };
+  await writeFile(
+    join(bin, "opengrep"),
+    `#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; else echo '${JSON.stringify(reply)}'; fi
+`,
+    { mode: 0o700 },
+  );
+  t.after(replaceEnvironment({ PATH: bin }));
+  const result = await localProvider(root).run(file, signal);
+  assert.equal(result.complete, false);
+  assert.match(result.reason ?? "", /Invalid OpenGrep result/);
+});
+
 test("project references cite launch and CI records without assigning ownership", async (t) => {
   if (!rg) return t.skip("rg required");
   const dirs = testDirectories(t);
@@ -438,30 +462,45 @@ test(
     assert.deepEqual(flow.next, []);
   },
 );
-test("source and manifest discovery exclude matching documentation", async (t) => {
+test("discovery skips docs and keeps container filename variants as text leads", async (t) => {
   if (!rg) return t.skip("rg required");
   const root = await testDirectories(t).create("trace-discovery-");
+  const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
+  const containers = {
+    Dockerfile: recipe,
+    "ci.Containerfile": recipe,
+    "deploy/Containerfile.ci": recipe,
+    "deploy/Dockerfile.prod": recipe,
+    "prod.Dockerfile": recipe,
+  };
   await writeSources(root, {
-    "docs/guide.md": "image_lib decode\n",
+    ...containers,
+    "docs/guide.md": "image_lib decode ffmpeg\n",
     "batch/consumer.js": "decoder.decode(input);\n",
     "preview/consumer.js": "decoder.decode(input);\n",
     "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
     "preview/package.json": '{"dependencies":{"image_lib":"1"}}\n',
   });
   const provider = localProvider(root);
-  for (const [scope, filename] of [
-    [search, "consumer.js"],
-    [{ ...search, symbol: undefined }, "package.json"],
-  ] as const) {
+  async function check(scope: TraceScope, next: string[], matches = next) {
     const result = await provider.run(scope, signal);
-    const expected = [`batch/${filename}`, `preview/${filename}`];
     assert.equal(result.complete, true, result.reason ?? "incomplete search");
-    assert.deepEqual(result.next.map(({ path }) => path).sort(), expected);
+    assert.deepEqual(result.next.map(({ path }) => path).sort(), next);
     assert.deepEqual(
       result.textMatches?.map(({ source }) => source).sort(),
-      expected,
+      matches,
     );
   }
+  await check(search, ["batch/consumer.js", "preview/consumer.js"]);
+  await check({ ...search, symbol: undefined }, [
+    "batch/package.json",
+    "preview/package.json",
+  ]);
+  await check(
+    { kind: "manifests", package: "ffmpeg", path: "." },
+    ["Dockerfile"],
+    Object.keys(containers).sort(),
+  );
 });
 
 test("an unsupported symbol returns source leads and incomplete call coverage", async (t) => {

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { Octokit } from "@octokit/core";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import {
+  pickerSource,
   runBulkScanWizard,
   type BulkScanDiscoveryDependencies,
   type BulkScanPrompt,
@@ -369,5 +370,33 @@ describe("bulk scan repository discovery", () => {
       runBulkScanWizard(dependencies, AbortSignal.abort()),
     ).rejects.toThrow();
     expect(createGitHub).not.toHaveBeenCalled();
+  });
+
+  test("finds composed and decomposed names in the terminal picker", () => {
+    for (const stored of ["NFC", "NFD"]) {
+      const options = ["acme/plain", "acme/Résumé", "acme/설정"].flatMap(
+        (name) => {
+          const value = name.normalize(stored);
+          return [
+            { label: value, value },
+            { label: value, searchText: value, value },
+            { label: "clipped…", short: "clip", searchText: value, value },
+          ];
+        },
+      );
+      const find = pickerSource(options);
+      const choices = options.map(({ label, value, short }) => ({
+        name: label,
+        value,
+        short,
+      }));
+      expect(find()).toEqual(choices);
+      expect(find("PLAIN")).toEqual(choices.slice(0, 3));
+      expect(find("re")).toEqual([]);
+      for (const typed of ["NFC", "NFD"]) {
+        expect(find("RÉSUMÉ".normalize(typed))).toEqual(choices.slice(3, 6));
+        expect(find("설정".normalize(typed))).toEqual(choices.slice(6));
+      }
+    }
   });
 });

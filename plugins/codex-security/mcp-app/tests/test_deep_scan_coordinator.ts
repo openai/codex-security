@@ -7,6 +7,7 @@ import {
   testWorkerUsageWithoutHostDirectory,
   withCumulativeUsage,
   workerUsage,
+  workerReceipts,
 } from "./deep_scan_worker_usage_assertions.ts";
 import type {
   DeepScanConfig,
@@ -49,6 +50,7 @@ import {
   createCoordinator,
   runCoordinator,
   recordingClock,
+  recordCodexSecurityWorkerScanDraft,
   type TestWorker,
 } from "./deep_scan_coordinator_fixture.ts";
 
@@ -293,6 +295,11 @@ test("namespace exhaustion takes priority over a tool failure and requires fresh
         message: "Sandbox namespace unavailable",
       },
     ],
+  });
+  const run = executor.run.bind(executor);
+  executor.run = async (request) => ({
+    ...(await run(request)),
+    draftSubmissionFailure: "rejected",
   });
   const sleeps: number[] = [];
   const terminal = await runCoordinator(fixture, store, executor, {
@@ -583,6 +590,56 @@ for (const diagnostic of [
       realpath(path.resolve(retry.workingDirectory, "../attempts/attempt-01")),
       { code: "ENOENT" },
     );
+  });
+}
+
+for (const draftSubmissionFailure of ["rejected", "transport"] as const) {
+  test(`a worker stopped after a ${draftSubmissionFailure} submission resumes its partial draft and accepts its complete draft`, async () => {
+    const { fixture, store } = await coordinatorFixture();
+    const { scanId, targetPath } = fixture.run;
+    const executor = new FakeExecutor({ missingResults: 2 });
+    const sleeps: number[] = [];
+    const { drafts, onComplete } = captureDrafts();
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          const result = await executor.run(request);
+          const complete = executor.discoveryCalls === 2;
+          if (complete) await request.onUsage?.(workerUsage(2), "resumed-turn");
+          const candidate = complete ? undefined : "retained";
+          await recordCodexSecurityWorkerScanDraft(
+            { ...request.artifactContext!, scanId, repoRoot: targetPath },
+            { ...standardScanDraft(scanId, candidate, "worker"), complete },
+          );
+          return {
+            ...result,
+            draftSubmissionFailure,
+            diagnostics: [
+              { code: "artifact_tool_failed", message: "Bad draft" },
+            ],
+          };
+        },
+      },
+      {
+        onComplete,
+        clock: recordingClock(sleeps),
+        random: () => 0,
+        retryDelaysMs: [60_000],
+      },
+    );
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    const [first, retry] = executor.attempts;
+    assert.equal(retry.resumeThreadId, first.threadId);
+    if (draftSubmissionFailure === "rejected") {
+      assert.deepEqual(sleeps, [0]);
+      assert.match(retry.continuationPrompt!, /Bad draft/);
+    } else assert.deepEqual(sleeps, [60_000]);
+    assert.equal(drafts[0].findings.length, 1);
+    const usage = await workerReceipts(fixture.run.workerUsageDirectory!);
+    assert.equal(usage.find((r) => r.attempt === 1)?.usage, null);
+    assert.equal(usage.find((r) => r.resumed)?.usage?.total_tokens, 24);
   });
 }
 
@@ -1181,13 +1238,14 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     let failures = 0,
       finishes = 0,
       reads = 0;
+    const progressAcks: unknown[] = [];
     const persisted = new WorkbenchDeepScanStore(
       async (command: string, fields: Record<string, unknown>) => {
         switch (command) {
           case "claim-deep-scan-coordinator":
             return { deepScan: run, coordinatorDisposition: "claimed" };
           case "update-progress":
-            assert.equal(fields.ackOnly, true);
+            progressAcks.push(fields.ackOnly);
             if (point === "failure write") throw new Error("original failure");
             throw stale;
           case "finish-deep-scan":
@@ -1234,6 +1292,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     assert.equal(terminal.coordinatorGeneration, 3);
     assert.equal(registry.get(run.scanId), undefined);
     assert.equal(persisted.coordinatorGeneration(run.scanId), undefined);
+    assert.deepEqual(progressAcks, point === "retried finish" ? [] : [true]);
     assert.equal(failures, point === "failure write" ? 1 : 0);
     assert.equal(finishes, point === "retried finish" ? 2 : 0);
   });

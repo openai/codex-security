@@ -1,3 +1,4 @@
+import { expectCliExit } from "./support/cli-expect.js";
 import { runHostCli } from "./support/host-cli.mjs";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -1227,27 +1228,21 @@ test.each([
   { args: ["scan", ".", "--host"] },
   { args: ["scan", "--host", "--diff"] },
   { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
-])("host mode rejects unsupported combinations %p", async ({ args }) => {
-  const stdout = capture();
-  const stderr = capture();
-  expect(await main(args, stdout.stream, stderr.stream, dependencies())).toBe(
-    2,
-  );
-  expect(stdout.text()).toBe("");
-  expect(stderr.text()).toContain("--host must be used alone");
+  { args: ["patch", "--host", "--create-pr"] },
+  { args: ["verify-fix", "finding.md", "--host"] },
+])("host mode rejects unsupported combinations $args", async ({ args }) => {
+  const { stdout, stderr } = await expectCliExit(2, args, dependencies());
+  expect(stdout).toBe("");
+  expect(stderr).toContain("--host must be used alone");
 });
 
 test("--host=false leaves a scan preview in CLI mode", async () => {
-  const stdout = capture();
-  expect(
-    await main(
-      ["scan", ".", "--host=false", "--dry-run", "--json"],
-      stdout.stream,
-      capture().stream,
-      dependencies(),
-    ),
-  ).toBe(0);
-  expect(JSON.parse(stdout.text()).dryRun).toBe(true);
+  const { stdout } = await expectCliExit(
+    0,
+    ["scan", ".", "--host=false", "--dry-run", "--json"],
+    dependencies(),
+  );
+  expect(JSON.parse(stdout).dryRun).toBe(true);
 });
 
 test.each(["paths", "diff", "cancel"])(

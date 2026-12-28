@@ -8,10 +8,22 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalJson } from "../src/record.js";
 import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
+import { toolRegistry } from "../src/validation/investigation-session.js";
 import { createInvestigationWorkspace } from "../src/validation/investigation-workspace.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+
+test("tools must advertise object inputs and retain their full schema", () => {
+  const tool = { name: "example", description: "", run() {} };
+  expect(() =>
+    toolRegistry([{ ...tool, inputSchema: { type: "array" } }]),
+  ).toThrow("object input schema");
+  const inputSchema = { type: "object" as const, required: ["path"] };
+  expect(
+    toolRegistry([{ ...tool, inputSchema }]).definitions[0]?.inputSchema,
+  ).toBe(inputSchema);
+});
 
 test("graph replay preserves the serialized order used for receipt selections", () => {
   const store = new DependencyAttemptStore(":memory:");

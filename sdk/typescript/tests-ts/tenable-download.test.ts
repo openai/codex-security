@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -147,14 +147,10 @@ test("rejects unexpected rows and malformed job responses before publishing", as
       JSON.stringify({ export_id: finding, status: "QUEUED" }),
     ],
   ]) {
-    let extra = false;
-    await expect(
-      downloadOne(output, async () => {
-        if (!responses.length) extra = true;
-        return Buffer.from(responses.shift()!);
-      }),
-    ).rejects.toThrow();
-    expect(extra).toBe(false);
+    let calls = 0;
+    const request = async () => Buffer.from(responses[calls++]!);
+    await expect(downloadOne(output, request)).rejects.toThrow();
+    expect(calls).toBe(responses.length);
     expect(existsSync(output)).toBe(false);
   }
 });
@@ -186,11 +182,7 @@ test("checks output and selection before making any requests", async () => {
   writeFileSync(existing, "keep");
   symlinkSync(dir, join(dir, "alias"));
   symlinkSync(join(dir, "missing"), join(dir, "broken"));
-  let calls = 0;
-  const request = async () => {
-    calls++;
-    return Buffer.alloc(0);
-  };
+  const request = mock(async () => Buffer.alloc(0));
   for (const path of ["prior", "broken", "alias/selection"])
     await expect(downloadOne(join(dir, path), request)).rejects.toThrow();
   for (const url of [
@@ -208,7 +200,7 @@ test("checks output and selection before making any requests", async () => {
     await expect(
       download(id, ids, repositoryUrl, join(dir, "new"), request),
     ).rejects.toThrow();
-  expect(calls).toBe(0);
+  expect(request).not.toHaveBeenCalled();
   expect(readFileSync(existing, "utf8")).toBe("keep");
 });
 

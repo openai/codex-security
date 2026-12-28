@@ -87,7 +87,7 @@ test('HTML and multiline Markdown stay literal in each report field', () => {
   const title = '<img src="x"> @me\n\n![image](https://example.invalid)\r\n\r\n[link](url)';
   const summary = "line one\n\n</pre><script>_a_ *b* `c` ~~d~~ & 'x' \\";
   const report = summarize({
-    findings: [{severity: 'high', title, summary, path: 'pkg/__init__.py', startLine: 1}],
+    findings: [{severity: 'high', title, summary, path: 'pkg/__init__.py', startLine: 1, endLine: 1}],
     errors: ['*error*'], scopeLimitations: ['<limit>'],
   }, {paths: 'pkg/_entry_.py', model: 'model_name'});
   for (const literal of [

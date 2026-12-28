@@ -30,7 +30,8 @@ import {
   sep,
   win32,
 } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+import * as os from "node:os";
 import { Codex, type CodexOptions, type ThreadEvent } from "@openai/codex-sdk";
 import {
   afterAll,
@@ -814,14 +815,12 @@ describe("CodexSecurity orchestration", () => {
     ).client;
     for (const operation of ["preflight", "run"] as const) {
       await expect(
-        client[operation](repository, {
-          auth: "unsupported",
-        } as unknown as ScanOptions),
+        // @ts-expect-error Unsupported authentication must also fail at runtime.
+        client[operation](repository, { auth: "unsupported" }),
       ).rejects.toThrow("Scan authentication mode");
       await expect(
-        client[operation](repository, {
-          cyberAccessProgram: "unknown",
-        } as unknown as ScanOptions),
+        // @ts-expect-error Unknown programs must also fail at runtime.
+        client[operation](repository, { cyberAccessProgram: "unknown" }),
       ).rejects.toThrow("cyberAccessProgram must be");
     }
   });
@@ -2366,28 +2365,19 @@ await import(pathToFileURL(process.argv[1]));
   });
 
   test("rejects a repository-local temporary root before runtime initialization", async () => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
+    const { repository } = await repositoryDirectories();
     const temporaryRoot = join(repository, "tmp");
-    await mkdir(temporaryRoot, { recursive: true });
-    const temporaryVariable = process.platform === "win32" ? "TEMP" : "TMPDIR";
-    const previous = process.env[temporaryVariable];
-    process.env[temporaryVariable] = temporaryRoot;
-    const { client, prepareRuntime } = localClient();
-
-    try {
-      await expect(client.run(repository)).rejects.toMatchObject({
-        name: OutputInsideProtectedRootError.name,
-        outputDirectory: temporaryRoot,
-        protectedRoot: repository,
-        pathKind: "temporary",
-      });
-      expect(prepareRuntime).not.toHaveBeenCalled();
-    } finally {
-      if (previous === undefined) delete process.env[temporaryVariable];
-      else process.env[temporaryVariable] = previous;
-      await client.close();
-    }
+    await mkdir(temporaryRoot);
+    using _temp = spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+    const fixture = localClient();
+    await using client = fixture.client;
+    await expect(client.run(repository)).rejects.toMatchObject({
+      name: OutputInsideProtectedRootError.name,
+      outputDirectory: temporaryRoot,
+      protectedRoot: repository,
+      pathKind: "temporary",
+    });
+    expect(fixture.prepareRuntime).not.toHaveBeenCalled();
   });
 
   test("rejects unsupported Git repository overrides before runtime initialization", async () => {
@@ -2445,41 +2435,22 @@ await import(pathToFileURL(process.argv[1]));
   });
 
   test("keeps a relative repository stable if runtime initialization changes cwd", async () => {
-    if (
-      runTestInSubprocess(
-        fileURLToPath(import.meta.url),
-        "keeps a relative repository stable if runtime initialization changes cwd",
-      )
-    )
-      return;
-    const root = await temporaryDirectory();
-    const initial = join(root, "initial");
-    const elsewhere = join(root, "elsewhere");
-    const repository = join(initial, "repository");
-    const codexHome = join(root, "codex-home");
-    const output = join(root, "scan");
-    await mkdir(repository, { recursive: true });
-    await mkdir(elsewhere);
-    await mkdir(codexHome);
-    const originalCwd = process.cwd();
-    process.chdir(initial);
-    const client = TestClient.withDependencies({
-      prepareRuntime: async () => {
-        process.chdir(elsewhere);
-        return preparedRuntime(codexHome);
+    const initial = await scanDirectories();
+    const elsewhere = await repositoryDirectories();
+    using cwd = spyOn(process, "cwd").mockReturnValue(initial.root);
+    await using start = captureScanStart(
+      { ...initial, repository: basename(initial.repository) },
+      {},
+      {
+        prepareRuntime: async () => {
+          cwd.mockReturnValue(elsewhere.root);
+          return preparedRuntime(initial.codexHome);
+        },
       },
-      repositoryRevision: async () => null,
-      createCodex: () => fail("Codex reached"),
-    });
-
-    try {
-      await expect(
-        client.run("repository", { outputDir: output }),
-      ).rejects.toThrow("Codex reached");
-    } finally {
-      process.chdir(originalCwd);
-      await client.close();
-    }
+    );
+    const { recipe, codex } = await start.run();
+    expect(recipe).toMatchObject({ repository: initial.repository });
+    expect(codex.env?.["CODEX_SECURITY_REPOSITORY"]).toBe(initial.repository);
   });
 
   test("registers the requested instructions and seals the scan before running its follow-up", async () => {

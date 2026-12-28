@@ -89,13 +89,11 @@ const GIT_REPOSITORY_ENVIRONMENT = new Set([
   "GIT_SHALLOW_FILE",
 ]);
 
-export type DiffTargetKind = "refs" | "working_tree";
+export type DiffTargetOptions =
+  | { kind: "refs"; base: string; head: string }
+  | { kind: "working_tree"; base: string; head?: never };
 
-export interface DiffTargetOptions {
-  kind: DiffTargetKind;
-  base: string;
-  head?: string;
-}
+export type DiffTargetKind = DiffTargetOptions["kind"];
 
 /** Git changes selected for a scan. */
 export class DiffTarget {
@@ -132,7 +130,7 @@ export class DiffTarget {
   }
 }
 
-function requireValidDiffTarget(target: DiffTargetOptions): void {
+function requireValidDiffTarget(target: DiffTarget): void {
   if (target.kind !== "refs" && target.kind !== "working_tree") {
     throw new InvalidTargetError(
       `Unsupported diff target kind: ${String(target.kind)}`,
@@ -1154,6 +1152,19 @@ async function requireCleanWorktree(
 const dirtyPublishedSubmodule =
   "Exporting a multi-pass patch requires clean submodules at their pinned commits. Check for local changes, including ignored files.";
 
+// An indexed gitlink can outlive its parent directory being replaced by a link.
+// Check the whole path before inspecting the nested checkout's Git metadata.
+export async function directGitChild(repository: string, name: string) {
+  const child = resolve(repository, name);
+  if (!relativeWithin(repository, child))
+    throw new InvalidTargetError("Could not inspect the Git submodule path.");
+  const canonical = await realpath(child).catch(nullIfMissingPath);
+  if (!canonical) return;
+  if (relative(child, canonical))
+    throw new InvalidTargetError("The Git submodule path is linked.");
+  return child;
+}
+
 // Multi-pass workers copy even ignored files inside populated submodules.
 // A published patch retains the parent's gitlinks, so require those exact
 // revisions and inspect nested files with each checkout's Git settings.
@@ -1164,13 +1175,8 @@ export async function requireCleanSubmodules(
   signal?: AbortSignal,
 ) {
   for (const name of paths) {
-    const child = resolve(repository, name);
-    if (!relativeWithin(repository, child))
-      throw new InvalidTargetError("Could not inspect the Git submodule path.");
-    const canonical = await realpath(child).catch(nullIfMissingPath);
-    if (!canonical) continue;
-    if (relative(child, canonical))
-      throw new InvalidTargetError("The Git submodule path is linked.");
+    const child = await directGitChild(repository, name);
+    if (!child) continue;
     const marker = join(child, ".git");
     const metadata = await lstat(marker).catch(nullIfMissingPath);
     if (!metadata) {

@@ -13,7 +13,7 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult, type Finding } from "./grade.mts";
-import { prepareEval } from "./harness.mts";
+import { gradeAnswer, prepareEval } from "./harness.mts";
 
 const fixture = createFixture();
 function quote(path: string, startLine: number, endLine = startLine) {
@@ -58,6 +58,15 @@ const declarations = [
   provider,
 ];
 const all = [...declarations, runtime];
+
+test("a model answer must satisfy the full draft even when its evidence earns full recall", () => {
+  const answer = { findings: all };
+  assert.equal(gradeResult(answer, fixture).passed, true);
+  const checked = gradeAnswer(answer, fixture);
+  assert.equal(checked.passed, false);
+  assert.match(checked.errors.join(), /threatModel/);
+  assert.equal(gradeAnswer({ findings: [null] }, fixture).passed, false);
+});
 
 function replace(target: Finding, changes: Finding) {
   const findings = all.map((entry) =>

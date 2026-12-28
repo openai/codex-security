@@ -99,7 +99,7 @@ test("source snapshots include nested files and special object keys", async (con
 test("evaluator provenance tracks implementation and shared helpers, not reports", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-provenance-"));
   context.after(() => rm(root, { recursive: true, force: true }));
-  const directory = join(root, "standard-time-budget");
+  const directory = join(root, "evals", "standard-time-budget");
   const sources = [
     "run.mts",
     "production.mts",
@@ -110,6 +110,8 @@ test("evaluator provenance tracks implementation and shared helpers, not reports
     "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
+    "../secret-discovery/runtime-helpers.mts",
+    "../../sdk/typescript/scripts/eval-sdk.mjs",
   ];
   await writeFixture(directory, {
     files: {

@@ -6,7 +6,10 @@ import {
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
-import { remediationAction } from "./remediation-options";
+import {
+  remediationAction,
+  type remediationState,
+} from "./remediation-options";
 import { selectRow } from "./sqlite-rows";
 import { timestamp } from "./usage-values";
 
@@ -24,14 +27,15 @@ export type Attempt = {
   request_id: string;
   occurrence_id: string;
   version: number | bigint;
-  state: string;
+  state:
+    z.output<typeof remediationState> | "idle" | "requested" | "superseded";
   base_revision: string;
   base_content_digest: string | null;
   applied_content_digest: string | null;
   patch_path: string | null;
   patch_digest: string | null;
   replay_paths_json: string | null;
-  pending_action: string | null;
+  pending_action: z.output<typeof remediationAction> | "generate" | null;
   pending_action_claimed_at: string | null;
   pending_action_delivered_at: string | null;
   pending_action_claim_token: string | null;
