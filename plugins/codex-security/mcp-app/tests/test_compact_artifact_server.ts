@@ -306,6 +306,61 @@ test("Standard context omits lead inputs while the app retains the replay recipe
   const app = await tools.call("get_codex_security_scan", { scanId }, null);
   assert.deepEqual(app.recipe, recipe);
 });
+test("updating the context of a started Deep Scan explains which context it uses", async (t) => {
+  const { repo, state, connect, workbench } = await artifactFixture(t);
+  const tools = await connect();
+  const { claim } = await startAppScan(tools, {
+    mode: "deep",
+    targetPath: repo,
+    scope: ".",
+  });
+  const update = (userContext: string) =>
+    tools.reply("update_codex_security_scan_context", {
+      ...claim,
+      userContext,
+    });
+  const original = "Review the login flow";
+  assert.equal((await update(original)).value.instructions, undefined);
+  const { scanId, handoffClaimToken } = claim;
+  const thread = ["--scan-id", scanId, "--thread-id", owner];
+  workbench(["begin-deep-scan", ...thread, "--claim-token", handoffClaimToken]);
+  for (const { text, value } of [
+    await update(original),
+    await update("Review uploads"),
+    await tools.reply(
+      "update_codex_security_scan_context_from_app",
+      { scanId, userContext: "" },
+      null,
+    ),
+  ]) {
+    assert.equal(value.instructions, text);
+    assert.match(text, /keeps its original context.*new Deep Scan/);
+  }
+  assert.equal(
+    workbench(["get-deep-scan", ...thread]).deepScan.userContext,
+    original,
+  );
+
+  // Runs created before migration 47 have no discovery context snapshot.
+  withDatabase(state, (db) => {
+    db.prepare(
+      "UPDATE deep_scan_runs SET discovery_user_context_json=NULL WHERE scan_id=?",
+    ).run(scanId);
+  });
+  const later = "Review the account settings";
+  const { text, value } = await update(later);
+  assert.equal(value.instructions, text);
+  assert.match(text, /coordinator restarts.*saved context/);
+  assert.equal(
+    workbench([
+      "begin-deep-scan",
+      ...thread,
+      "--claim-token",
+      handoffClaimToken,
+    ]).deepScan.userContext,
+    later,
+  );
+});
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();

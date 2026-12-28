@@ -559,6 +559,11 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
+After a registered local scan finishes, even on failure, pass its `scanId` from
+`onLifecycle` to `await readScanSessions(scanId)` from `@openai/codex-security`.
+Use the same local state directory. Each entry has a `threadId` and a nullable
+`parentThreadId`. Saved links can outlive native logs and scan artifacts.
+
 Use `onFindingUpdate` to observe reviewed findings during a local Standard,
 Diff, or Deep scan.
 The same finding ID links the first assessment to later changes and the final

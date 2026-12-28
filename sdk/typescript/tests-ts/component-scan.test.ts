@@ -1,10 +1,10 @@
 import { Thread } from "@openai/codex-sdk";
 import * as cyberAccess from "../src/scan-cyber-access.js";
 import { requestMetadata } from "./support/request-metadata.js";
-import { codexWithRun } from "./support/codex.js";
+import { codexWithRun, recordingCodex } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
-import { git } from "./support/multiscan.js";
+import { commit, git } from "./support/multiscan.js";
 import { resolving } from "./support/promises.js";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -52,7 +52,11 @@ import type {
 import { ScanResult } from "../src/result.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import * as runtime from "../src/runtime.js";
-import { normalizeTarget, nullIfMissingFile } from "../src/targets.js";
+import {
+  normalizeScanScope,
+  normalizeTarget,
+  nullIfMissingFile,
+} from "../src/targets.js";
 import {
   matchScanFindings,
   type ScanComparisonInput,
@@ -265,20 +269,33 @@ function fakeCodex(
   }));
 }
 
-async function scopedInventory(paths: Fixture, scope: string) {
+async function scopedInventory(
+  paths: Fixture,
+  scopes: string | readonly string[],
+  excludePaths: readonly string[] = [],
+) {
   const scopesFile = join(paths.root, "scopes.json");
   const output = join(paths.root, "scoped-source-input.jsonl");
-  await writeFile(scopesFile, JSON.stringify([scope]));
-  execFileSync(nodeCommand().command, [
-    join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-    "make-repo-scope-input",
-    "--repo",
-    paths.repository,
-    "--scopes-file",
-    scopesFile,
-    "--out",
-    output,
-  ]);
+  await writeJson(scopesFile, typeof scopes === "string" ? [scopes] : scopes);
+  execFileSync(
+    nodeCommand().command,
+    [
+      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+      "make-repo-scope-input",
+      "--repo",
+      paths.repository,
+      "--scopes-file",
+      scopesFile,
+      "--out",
+      output,
+    ],
+    {
+      env: {
+        ...process.env,
+        CODEX_SECURITY_EXCLUDE_PATHS: JSON.stringify(excludePaths),
+      },
+    },
+  );
   const rows = await readJsonLines<{ path: string }>(output);
   return rows.map(({ path }) => path);
 }
@@ -1740,6 +1757,172 @@ test("plans from a Git inventory without tools or ignored files", async () => {
   }
 });
 
+test.each(["submodule", "untracked repository"])(
+  "includes files from a nested %s in the component inventory",
+  async (kind) => {
+    const { root, repository } = await fixture();
+    const source = join(root, "payments");
+    await mkdir(join(source, "src"), { recursive: true });
+    await writeFile(join(source, ".gitignore"), "ignored.ts\n");
+    await writeFile(join(source, "src", "refund.ts"), "export {};\n");
+    for (const directory of [source, repository]) {
+      git(directory, "init", "-q");
+      commit(directory);
+    }
+    const nested = join(repository, "libs", "payments");
+    await mkdir(dirname(nested));
+    if (kind === "submodule")
+      git(
+        repository,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        source,
+        "libs/payments",
+      );
+    else await rename(source, nested);
+    await writeFile(join(nested, "ignored.ts"), "export {};\n");
+
+    const plan = await planComponents(repository, {
+      codex: codexWithRun(async (prompt) => {
+        const { directories } = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(directories).toContainEqual({
+          path: "libs/payments",
+          fileCount: 2,
+        });
+        return { finalResponse: JSON.stringify({ components: pair }) };
+      }),
+    });
+    expect(plan.components.at(-1)).toMatchObject({ name: "Other files" });
+    expect(plan.components.at(-1)!.paths).toContain("libs");
+  },
+);
+
+test.each(["selected", "omitted"])(
+  "auto skips an excluded submodule index and scans its %s sibling once",
+  async (selection) => {
+    const paths = await fixture();
+    const { repository, root } = paths;
+    const source = join(root, "source");
+    await mkdir(join(source, "private"), { recursive: true });
+    await writeFile(join(source, "private", "package.json"), "{}");
+    await writeFile(join(source, "package.json"), "{}");
+    await writeFile(join(source, ".gitignore"), "go.mod\n");
+    for (const directory of [source, repository]) {
+      git(directory, "init", "-q");
+      commit(directory);
+    }
+    const skip = "libs/skip";
+    const keep = "libs/skip-public";
+    for (const path of [skip, keep])
+      git(
+        repository,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        source,
+        path,
+      );
+    commit(repository);
+    await writeFile(join(repository, keep, "go.mod"), "module ignored\n");
+    await writeFile(join(repository, keep, "untracked.ts"), "export {};\n");
+    const gitDir = git(
+      join(repository, skip),
+      "rev-parse",
+      "--absolute-git-dir",
+    );
+    // Enumerating this submodule would fail even if its files were filtered later.
+    await writeFile(join(gitDir, "index"), "broken index");
+    const config = join(root, "config.json");
+    await writeJson(config, {
+      scan: { exclude_paths: [`./${skip}/`, `${keep}/private`] },
+    });
+
+    const proposed = [{ name: "Apps", paths: ["apps"] }];
+    if (selection === "selected")
+      proposed.push({ name: "Library", paths: [keep] });
+    const { codex, calls } = recordingCodex({ components: proposed });
+    const inventories: string[][] = [];
+    const { code, stderr } = await cli(
+      paths,
+      ["--auto", "--config", config, "--workers", "1"],
+      {
+        planComponents: (repo, options) =>
+          planComponents(repo, { ...options, codex }),
+        matchFindings: async () => noMatches,
+        createSecurity: client(async (repo, options) => {
+          const { normalized, excludePaths } = await normalizeScanScope(
+            repo,
+            options.target!,
+            options.excludePaths,
+          );
+          inventories.push(
+            await scopedInventory(paths, normalized.paths, excludePaths),
+          );
+          return completed(repo, options, []);
+        }),
+      },
+    );
+    expect(code, stderr).toBe(0);
+    expect(calls).toHaveLength(1);
+    const { prompt } = calls[0]!;
+    const { directories, manifests } = JSON.parse(prompt.split("\n").at(-1)!);
+    expect(directories).toContainEqual({ path: "libs", fileCount: 3 });
+    expect(manifests).toContain(`${keep}/package.json`);
+    expect(prompt).not.toContain(JSON.stringify(skip));
+    expect(prompt).not.toContain(`${skip}/`);
+    expect(prompt).not.toContain(`${keep}/private`);
+    expect(prompt).not.toContain(`${keep}/go.mod`);
+    const plan = await readJson<ComponentPlan>(
+      join(paths.outputDir, "components.json"),
+    );
+    const other = [".gitmodules", "package.json", "shared"];
+    if (selection === "omitted") other.push("libs");
+    expect(plan.components).toEqual([
+      ...proposed,
+      { name: "Other files", paths: other.sort() },
+    ]);
+    const nested = inventories
+      .map((files) => files.filter((path) => path.startsWith("libs/")).sort())
+      .filter((files) => files.length);
+    expect(nested).toEqual([
+      [`${keep}/.gitignore`, `${keep}/package.json`, `${keep}/untracked.ts`],
+    ]);
+  },
+);
+
+test("rejects a linked parent before reading a nested Git index", async () => {
+  const { root, repository } = await fixture();
+  git(repository, "init", "-q");
+  const revision = commit(repository);
+  git(
+    repository,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${revision},libs/payments`,
+  );
+  const outside = join(root, "outside", "payments");
+  await mkdir(outside, { recursive: true });
+  git(outside, "init", "-q");
+  // Reading this index would fail with a Git error instead of rejecting the link.
+  await writeFile(join(outside, ".git", "index"), "broken index");
+  await symlink(
+    dirname(outside),
+    join(repository, "libs"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await expect(
+    planComponents(repository, {
+      codex: fakeCodex(() => ({ components: pair })),
+    }),
+  ).rejects.toThrow("submodule path is linked");
+});
+
 test.each(["Git", "plain directory"])(
   "preserves exact UTF-8 paths in a %s inventory",
   async (kind) => {
@@ -1769,6 +1952,80 @@ test.each(["Git", "plain directory"])(
     }
     expect(await planComponents(repository, options)).toEqual(proposed);
     expect(response).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("leaves configured exclusions out of automatic components", async () => {
+  const paths = await fixture();
+  git(paths.repository, "init", "-q");
+  await runComponentScans({
+    repository: paths.repository,
+    outputDir: paths.outputDir,
+    auto: true,
+    planOnly: true,
+    scanOptions: { excludePaths: ["apps/web/", "shared"] },
+    planComponents: (repository, options) =>
+      planComponents(repository, {
+        ...options,
+        codex: codexWithRun(async (prompt) => {
+          expect(prompt).toContain("apps/api");
+          expect(prompt).not.toContain("apps/web");
+          return {
+            finalResponse: JSON.stringify({ components: [components[0]] }),
+          };
+        }),
+      }),
+  });
+  const plan = JSON.parse(
+    await readFile(join(paths.outputDir, "components.json"), "utf8"),
+  );
+  expect(plan.components).toEqual([
+    components[0]!,
+    { name: "Other files", paths: ["package.json"] },
+  ]);
+});
+
+test.each(["Git", "plain directory"])(
+  "prunes excluded trees before inspecting descendants in a %s inventory",
+  async (kind) => {
+    const repository = await temporaryDirectory();
+    if (kind === "Git") git(repository, "init", "-q");
+    const skip = "来源-src";
+    const keep = skip + "-public";
+    for (const path of [skip, keep]) {
+      await mkdir(join(repository, path));
+      await writeFile(join(repository, path, "package.json"), "{}");
+    }
+    // A valid excluded ancestor may contain names that cannot be decoded.
+    if (!["darwin", "win32"].includes(process.platform))
+      await writeFile(
+        Buffer.concat([
+          Buffer.from(join(repository, skip, "bad-")),
+          Buffer.from([0xff]),
+        ]),
+        "",
+      );
+
+    // On case-insensitive volumes the configured spelling may differ.
+    const upper = skip.toUpperCase();
+    const alias = await stat(join(repository, upper)).catch(nullIfMissingFile);
+    const proposed = { components: [{ name: "Public", paths: [keep] }] };
+    const options = {
+      codex: codexWithRun(async (prompt: string) => {
+        const { manifests } = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(manifests).toEqual([keep + "/package.json"]);
+        return { finalResponse: JSON.stringify(proposed) };
+      }),
+    };
+    expect(
+      await planComponents(repository, {
+        ...options,
+        excludePaths: [`./${alias ? upper : skip}/`],
+      }),
+    ).toEqual(proposed);
+    await expect(
+      planComponents(repository, { ...options, excludePaths: ["."] }),
+    ).rejects.toThrow("No files found");
   },
 );
 
