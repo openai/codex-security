@@ -145,6 +145,19 @@ export async function ownerRepository(
     revision,
     hasFile,
     shallow,
+    // Git shows this author email by default when the repository has a .mailmap.
+    mappedEmail: async (commit: string) =>
+      (
+        await git(
+          "-c",
+          `mailmap.blob=${revision}:.mailmap`,
+          "show",
+          "-s",
+          "--no-show-signature",
+          "--format=%aE",
+          commit,
+        )
+      ).trim(),
     // Keep the load lazy so failures remain inside per-finding error handling.
     codeowners: () => (codeowners ??= loadCodeowners()),
   };

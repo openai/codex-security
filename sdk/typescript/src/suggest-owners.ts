@@ -107,7 +107,11 @@ export async function suggestOwnersInternal(
   findings: readonly OwnerFinding[],
   options: SuggestOwnersOptions = {},
   surface: "sdk" | "cli" = "sdk",
-  decide?: (finding: OwnerFinding, context: OwnerContext) => unknown,
+  decide?: (
+    finding: OwnerFinding,
+    context: OwnerContext,
+    mappedEmail: (commit: string) => Promise<string>,
+  ) => unknown,
 ): Promise<OwnerSuggestions> {
   options.signal?.throwIfAborted();
   const inputs = z.array(findingSchema).parse(findings);
@@ -165,7 +169,7 @@ export async function suggestOwnersInternal(
         continue;
       const decision = decisionSchema.parse(
         decide
-          ? decide(finding, context)
+          ? await decide(finding, context, git.mappedEmail)
           : JSON.parse(
               await runReadOnlyCodex(
                 [
@@ -237,7 +241,7 @@ export async function suggestOwnersFromScan(
     findings,
     options,
     "sdk",
-    (finding, context) => {
+    async (finding, context, mappedEmail) => {
       const value = finding.extensions?.["ownerSuggestion"];
       if (value === undefined || value === null)
         return {
@@ -251,14 +255,17 @@ export async function suggestOwnersFromScan(
       const email = hint.email.toLowerCase();
       // Git keeps emails that differ only in case as separate identities.
       for (const [identityIndex, identity] of context.identities.entries()) {
-        if (identity.email.toLowerCase() !== email) continue;
         const cited = context.evidence.filter(
           (item) =>
             item.identityIndex === identityIndex &&
             (item.kind === "blame" ? item.blameCommit : item.commit) ===
               hint.commit,
         );
-        if (cited.length > 0)
+        if (cited.length === 0) continue;
+        if (
+          identity.email.toLowerCase() === email ||
+          (await mappedEmail(hint.commit)).toLowerCase() === email
+        )
           return {
             identityIndex,
             reason: hint.reason,

@@ -17,7 +17,11 @@ import { delimiter, join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
 import type { OwnerContext } from "../src/owner-evidence.js";
-import { suggestOwners, type OwnerFinding } from "../src/suggest-owners.js";
+import {
+  suggestOwners,
+  suggestOwnersFromScan,
+  type OwnerFinding,
+} from "../src/suggest-owners.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "owner-repository-");
@@ -515,6 +519,39 @@ test("renamed-file hints require the cited author and original blame commit but 
     { status: "abstained", owner: null },
   ]);
   expect(calls).toHaveLength(0);
+});
+
+test("scan hints accept the author email Git shows through the committed mailmap", async () => {
+  const repo = await repository();
+  const commit = repo.head();
+  const mailmap = (email: string) =>
+    repo.write(".mailmap", `Alex Example <${email}> <${alex.email}>\n`);
+  mailmap("alex@current.example.test");
+  repo.commitAll("Map authors", blair);
+  // Use the email that Git's default output gives the scan.
+  const shown = /^Author: .*<(.+)>$/mu.exec(
+    repo.git("show", "-s", commit),
+  )![1]!;
+  expect(shown).toBe("alex@current.example.test");
+  mailmap("uncommitted@example.test");
+  const report = await suggestOwnersFromScan(
+    repo.path,
+    [shown, alex.email, "uncommitted@example.test", blair.email].map(
+      (email) => ({
+        ...finding,
+        extensions: {
+          ownerSuggestion: { email, commit, reason: "Wrote the handler" },
+        },
+      }),
+    ),
+    { model: "recorded-model", reasoningEffort: "recorded-effort" },
+  );
+  expect(report.results).toMatchObject([
+    { status: "identified", owner: alex },
+    { status: "identified", owner: alex },
+    { status: "error", owner: null },
+    { status: "error", owner: null },
+  ]);
 });
 
 test("model decisions require an observed identity and its own citations; errors stay local", async () => {
