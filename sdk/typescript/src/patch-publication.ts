@@ -239,34 +239,17 @@ function createPatchPublisher(
     label: gitlab ? "Merge request" : "Pull request",
     async findExisting(branch, commit) {
       const limit = String(reviewPageSize);
-      const args = gitlab
-        ? [
-            "--all",
-            "--source-branch",
-            branch,
-            "--per-page",
-            limit,
-            "--output",
-            "json",
-          ]
-        : [
-            "--head",
-            branch,
-            "--state",
-            "all",
-            "--limit",
-            limit,
-            "--json",
-            fork
-              ? "url,headRefOid,headRepositoryOwner,headRepository,state"
-              : "url,headRefOid,isCrossRepository,state",
-          ];
-      return existingReview(
-        await review("list", ...args),
-        commit,
-        gitlab,
-        fork,
-      );
+      const selector = gitlab
+        ? ["--all", "--source-branch", branch]
+        : ["--head", branch, "--state", "all"];
+      const fields = fork
+        ? "url,headRefOid,headRepositoryOwner,headRepository,state"
+        : "url,headRefOid,isCrossRepository,state";
+      const page = gitlab
+        ? ["--per-page", limit, "--output", "json"]
+        : ["--limit", limit, "--json", fields];
+      const raw = await review("list", ...selector, ...page);
+      return existingReview(raw, commit, gitlab, fork);
     },
     createDraft({ branch, title, body }) {
       const head = gitlab
