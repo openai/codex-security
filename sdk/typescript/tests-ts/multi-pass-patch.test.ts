@@ -1782,7 +1782,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
           ? "fix 2\n"
           : "base\n";
     f.script.apply = async (directory) => {
-      count++;
+      f.script.feedback = `Review of tree ${++count}`;
       await writeFile(
         join(directory, "value"),
         count === 1 ? "fix 1\n" : finalValue,
@@ -1850,6 +1850,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
       expect(result.patches[0].finalVerification.status).toBe(status);
     if (status === "fixed") {
       expect(draft).toContain("Checked final finding-1");
+      expect(draft).not.toContain(result.patches[0].feedback);
       expect(draft).toContain(result.patches[1].feedback);
       expect(draft.split("Change the value.")).toHaveLength(2);
       expect(

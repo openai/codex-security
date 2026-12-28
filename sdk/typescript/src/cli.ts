@@ -14060,8 +14060,8 @@ async function runMultiPassPatches(
       patchRisk,
       descriptions
         .map(({ patch: { finalVerification, score, feedback }, body }) => {
-          if (excludesEdits) return finalVerification!.evidence;
-          return `${finalVerification?.evidence ?? body}\n\nThis patch received ${score}/10 in its final review.\n\n${feedback}`;
+          if (finalVerification) return finalVerification.evidence;
+          return `${body}\n\nThis patch received ${score}/10 in its final review.\n\n${feedback}`;
         })
         .join("\n\n---\n\n"),
       signal,
