@@ -211,29 +211,23 @@ test("exports fingerprints and only signals readiness after a successful export"
 const stageTest = test.skipIf(process.platform === "win32");
 const reportsReady = "##vso[task.setvariable variable=reportsReady]true\n";
 
-function expectRejected(result: ReturnType<typeof runStep>) {
-  expect(result.status).not.toBe(0);
-  expect(result.stdout).toBe("");
+function stage(ready: boolean, env: Record<string, string>, files?: string[]) {
+  const result = runStep(collect, env, files);
+  expect(result.status === 0, result.stderr).toBe(ready);
+  expect(result.stdout).toBe(ready ? reportsReady : "");
+  return env["REPORT_DIRECTORY"] ?? join(result.directory, "reports");
 }
 
 stageTest("retains only the selected reports", () => {
   const reports = ["findings.json", "report.md", "scan-manifest.json"];
-  const result = runStep(collect, {}, [
+  const output = stage(true, {}, [
     ...reports,
     "auth.json",
     "transcript.jsonl",
     "workbench.sqlite3",
   ]);
-  expect(result.status).toBe(0);
-  expect(readdirSync(join(result.directory, "reports")).sort()).toEqual(
-    reports,
-  );
-  expect(runStep(collect).status).toBe(0);
-  const missing = runStep(collect, {
-    SCAN_DIRECTORY: join(result.directory, "missing"),
-  });
-  expect(missing.status).toBe(0);
-  expect(missing.stdout).toBe(reportsReady);
+  expect(readdirSync(output).sort()).toEqual(reports);
+  expect(readdirSync(stage(true, {}))).toEqual([]);
 });
 
 stageTest("skips linked reports and retains valid partial scan output", () => {
@@ -246,12 +240,9 @@ stageTest("skips linked reports and retains valid partial scan output", () => {
   linkSync(marker, join(scanDir, "scan-manifest.json"));
   writeFileSync(join(scanDir, "findings.json"), "[]");
 
-  const result = runStep(collect, { SCAN_DIRECTORY: scanDir });
-  expect(result.status, result.stderr).toBe(0);
-  const reports = join(result.directory, "reports");
+  const reports = stage(true, { SCAN_DIRECTORY: scanDir });
   expect(readdirSync(reports)).toEqual(["findings.json"]);
   expect(readFileSync(join(reports, "findings.json"), "utf8")).toBe("[]");
-  expect(result.stdout).toBe(reportsReady);
 });
 
 stageTest.each(["scan directory", "parent directory"])(
@@ -265,11 +256,10 @@ stageTest.each(["scan directory", "parent directory"])(
     const linked = join(root, "linked");
     const parent = component === "parent directory";
     symlinkSync(parent ? outside : scanDir, linked);
-    const result = runStep(collect, {
+    const reports = stage(false, {
       SCAN_DIRECTORY: parent ? join(linked, "scan") : linked,
     });
-    expect(readdirSync(join(result.directory, "reports"))).toEqual([]);
-    expectRejected(result);
+    expect(readdirSync(reports)).toEqual([]);
   },
 );
 
@@ -277,33 +267,29 @@ stageTest("refuses a linked artifact directory even without a scan", () => {
   const root = temporaryDirectories.create("azure artifact ");
   const linked = join(root, "reports");
   symlinkSync(root, linked);
-  const result = runStep(collect, {
+  stage(false, {
     SCAN_DIRECTORY: join(root, "missing"),
     REPORT_DIRECTORY: linked,
   });
-  expectRejected(result);
 });
 
 stageTest("checks existing output before publishing a partial run", () => {
   const reports = temporaryDirectories.create("azure diagnostics ");
-  const collectPartial = () =>
-    runStep(collect, {
-      SCAN_DIRECTORY: join(reports, "missing"),
-      REPORT_DIRECTORY: reports,
-    });
+  const env = {
+    SCAN_DIRECTORY: join(reports, "missing"),
+    REPORT_DIRECTORY: reports,
+  };
   for (const name of ["scan.log", "result.json", "export.log"])
     writeFileSync(join(reports, name), "synthetic");
-  expect(collectPartial().stdout).toBe(reportsReady);
+  stage(true, env);
   symlinkSync(join(reports, "result.json"), join(reports, "results.sarif"));
-  expectRejected(collectPartial());
+  stage(false, env);
 });
 
 stageTest("refuses unexpected output before staging", () => {
   const reports = temporaryDirectories.create("azure extra ");
   writeFileSync(join(reports, "other.json"), "{}");
-  expectRejected(
-    runStep(collect, { REPORT_DIRECTORY: reports }, ["report.md"]),
-  );
+  stage(false, { REPORT_DIRECTORY: reports }, ["report.md"]);
   expect(readdirSync(reports)).toEqual(["other.json"]);
 });
 
