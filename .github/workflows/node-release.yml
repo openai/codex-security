@@ -191,19 +191,19 @@ jobs:
           pnpm pack --pack-destination ../../dist
 
       - name: Inspect package
-        working-directory: sdk/typescript
         shell: bash
         env:
           CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
           PACK_DAYBREAK: &pack-daybreak ${{ vars.PUBLISH_DAYBREAK == 'true' && needs.eligibility.outputs.mode == 'publish' }}
-        run: |
+          PAIRED: *pack-daybreak
+        run: &inspect-archives |
           args=()
-          if [[ "$PACK_DAYBREAK" == true ]]; then args=(--pack-daybreak ../../dist/daybreak); fi
+          if [[ "$PACK_DAYBREAK" == true ]]; then args=(--pack-daybreak dist/daybreak); fi
           # An explicit plugin contract runs inspection without executing package code.
-          contract=../../plugins/codex-security/plugin-files.json
-          node scripts/check-package.mjs "${args[@]}" ../../dist/*.tgz "$contract"
-          if [[ "$PACK_DAYBREAK" == true ]]; then
-            node scripts/check-package.mjs --daybreak ../../dist/daybreak/*.tgz "$contract"
+          contract=plugins/codex-security/plugin-files.json
+          node sdk/typescript/scripts/check-package.mjs "${args[@]}" dist/*.tgz "$contract"
+          if [[ "$PAIRED" == true ]]; then
+            node sdk/typescript/scripts/check-package.mjs --daybreak dist/daybreak/*.tgz "$contract"
           fi
 
       - name: Recover the published npm release archive
@@ -495,12 +495,8 @@ jobs:
         env:
           CODEX_SECURITY_EXPECTED_GIT_HEAD: ${{ github.sha }}
           PAIRED: ${{ needs.verify.outputs.paired }}
-        run: |
-          contract=plugins/codex-security/plugin-files.json
-          node sdk/typescript/scripts/check-package.mjs dist/*.tgz "$contract"
-          if [[ "$PAIRED" == true ]]; then
-            node sdk/typescript/scripts/check-package.mjs --daybreak dist/daybreak/*.tgz "$contract"
-          fi
+          PACK_DAYBREAK: "false"
+        run: *inspect-archives
 
       # Publish Daybreak first. If the second publish fails, the original tag
       # remains eligible for publication and Daybreak can be verified on retry.
