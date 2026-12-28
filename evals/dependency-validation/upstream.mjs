@@ -67,9 +67,9 @@ const { cli, cache, out } = await runPaths(values, "upstream-results-");
 const signal = startRun(out);
 const results = [];
 async function runCase(scenario, runSkill) {
-  const scratch = await mkdtemp(join(tmpdir(), "upstream-eval-"));
   const dest = join(out, scenario.id);
   await mkdir(dest, { mode: 0o700 });
+  const scratch = await mkdtemp(join(tmpdir(), "upstream-eval-"));
   const result = {
     id: scenario.id,
     suite: scenario.suite,
@@ -81,7 +81,12 @@ async function runCase(scenario, runSkill) {
     const sha = commitFixture(repo);
     result.sourceSha = sha;
     result.evidence = validateSnapshot(scenario, repo, sha);
-    result.status = "prepared";
+    function gradeReport(report) {
+      result.status = "grade_error";
+      result.grade = gradeSnapshot(report, scenario, repo, sha, {
+        hosted: values.hosted,
+      });
+    }
     if (values["grade-existing"]) {
       result.status = "grade_error";
       const original = join(
@@ -90,13 +95,8 @@ async function runCase(scenario, runSkill) {
         "report.json",
       );
       const report = JSON.parse(await readFile(original, "utf8"));
-      result.grade = gradeSnapshot(report, scenario, repo, sha, {
-        hosted: values.hosted,
-      });
-      result.status = result.grade.pass ? "passed" : "grade_error";
-    }
-    if (runSkill) {
-      result.status = "execution_error";
+      gradeReport(report);
+    } else if (runSkill) {
       const { runBaseline } = await import("./upstream/skill-baseline.mjs");
       const start = performance.now();
       const { answer, grade, usage, promptSha256 } = await runBaseline(
@@ -113,10 +113,7 @@ async function runCase(scenario, runSkill) {
         evaluator: adapter.length ? "adapter" : "attack-path-analysis",
       });
       await jsonFile(join(dest, "answer.json"), answer);
-      result.status = grade.pass ? "passed" : "grade_error";
-    }
-    if (cli && values.hosted) {
-      result.status = "execution_error";
+    } else if (cli && values.hosted) {
       const { runHosted } = await import("./upstream/hosted.mjs");
       const start = performance.now();
       const { report, usage } = await runHosted({
@@ -131,11 +128,7 @@ async function runCase(scenario, runSkill) {
       result.elapsedMs = Math.round(performance.now() - start);
       result.usage = usage;
       await jsonFile(join(dest, "report.json"), report);
-      result.status = "grade_error";
-      result.grade = gradeSnapshot(report, scenario, repo, sha, {
-        hosted: true,
-      });
-      result.status = result.grade.pass ? "passed" : "grade_error";
+      gradeReport(report);
     } else if (cli) {
       const config = join(scratch, "scope.json");
       await jsonFile(config, {
@@ -167,15 +160,13 @@ async function runCase(scenario, runSkill) {
         result.status = "grade_error";
         const report = await retainCliReport(dest, reportFile);
         assert.deepEqual(report, JSON.parse(proc.stdout.toString("utf8")));
-        result.grade = gradeSnapshot(report, scenario, repo, sha, {
-          hosted: values.hosted,
-        });
-        result.status = result.grade.pass ? "passed" : "grade_error";
+        gradeReport(report);
       }
-    }
+    } else result.status = "prepared";
+    if (result.grade)
+      result.status = result.grade.pass ? "passed" : "grade_error";
   } catch (error) {
-    result.status =
-      result.status === "grade_error" ? "grade_error" : "execution_error";
+    result.status ??= "execution_error";
     result.error = error.message;
   } finally {
     await rm(scratch, { recursive: true, force: true });
