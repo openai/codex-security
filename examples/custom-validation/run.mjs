@@ -11,42 +11,41 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = await mkdtemp(join(tmpdir(), "codex-security-validation-demo-"));
-const target = join(root, "target");
-const output = join(root, "scan");
-await mkdir(target);
-for (const name of ["app.mts", "validate.mts"]) {
+async function readExample(name) {
   const source = new URL(name, import.meta.url);
-  const selected = await lstat(source, { bigint: true });
-  if (!selected.isFile() || selected.nlink !== 1n)
+  const lookup = () => lstat(source, { bigint: true });
+  const regular = (stat) => stat.isFile() && stat.nlink === 1n;
+  const selected = await lookup();
+  if (!regular(selected))
     throw new Error(`Expected a regular, single-link example file: ${name}`);
 
-  const file = await open(
-    source,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
-  );
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = constants;
+  const file = await open(source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
     const opened = await file.stat({ bigint: true });
-    const current = await lstat(source, { bigint: true });
+    const current = await lookup();
     // Windows can report different volume serial widths for paths and handles.
     if (
-      !current.isFile() ||
-      current.nlink !== 1n ||
+      !regular(opened) ||
+      !regular(current) ||
       current.dev !== selected.dev ||
       current.ino !== selected.ino ||
-      !opened.isFile() ||
-      opened.nlink !== 1n ||
-      (process.platform !== "win32" && opened.dev !== selected.dev) ||
-      opened.ino !== selected.ino
+      opened.ino !== selected.ino ||
+      (process.platform !== "win32" && opened.dev !== selected.dev)
     )
       throw new Error(`Example file changed while opening: ${name}`);
-    await writeFile(join(target, name), await file.readFile());
+    return [name, await file.readFile()];
   } finally {
     await file.close();
   }
 }
+
+const files = await Promise.all(["app.mts", "validate.mts"].map(readExample));
+const root = await mkdtemp(join(tmpdir(), "codex-security-validation-demo-"));
+const target = join(root, "target");
+const output = join(root, "scan");
+await mkdir(target);
+for (const [name, data] of files) await writeFile(join(target, name), data);
 
 const build = spawnSync(
   process.execPath,
