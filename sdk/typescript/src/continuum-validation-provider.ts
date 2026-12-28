@@ -523,10 +523,10 @@ export class ContinuumValidationProvider implements ValidationProvider {
     );
     const { now, signal, timedOut } = batch;
     context = { ...context, signal };
-    const jobs: (
-      | { submission: Submission; finding: AnyFinding; result?: PollResult }
-      | { submission?: undefined; result: PollResult; invalid?: true }
-    )[] = [];
+    type Outcome =
+      | { submission: Submission; result?: PollResult }
+      | { submission?: undefined; result: PollResult; invalid: boolean };
+    const jobs: (Outcome & { finding: AnyFinding })[] = [];
     let send: ContinuumRequest;
     const request: ContinuumRequest = async (...args) => {
       let backoff = 1_000;
@@ -568,7 +568,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
     };
     let ready: ReturnType<typeof prepare> | undefined;
     await batch.each(supplied.entries(), async ([index, item]) => {
-      let document: Record<string, unknown>;
+      let document: Record<string, unknown> | undefined;
       try {
         if (typeof item === "string")
           throw new Error(
@@ -579,24 +579,22 @@ export class ContinuumValidationProvider implements ValidationProvider {
           now(),
           this.#options.includeLocalValidation,
         );
-      } catch (error) {
-        jobs[index] = {
-          invalid: true,
-          result: unavailableAssessment(
-            this,
-            `${errorMessage(error)} No upload attempted for this finding. Correct the input before submitting again.`,
-          ),
-        };
-        return;
-      }
-      try {
         const submit = await (ready ??= prepare());
         jobs[index] = {
           finding: item,
           submission: await submit(document, now()),
         };
       } catch (error) {
-        jobs[index] = { result: unavailableAssessment(this, error) };
+        jobs[index] = {
+          finding: typeof item === "string" ? {} : item,
+          invalid: !document,
+          result: unavailableAssessment(
+            this,
+            document
+              ? error
+              : `${errorMessage(error)} No upload attempted for this finding. Correct the input before submitting again.`,
+          ),
+        };
       }
     });
     const pending = new Set(jobs.filter((job) => job.submission !== undefined));
@@ -628,9 +626,8 @@ export class ContinuumValidationProvider implements ValidationProvider {
       for (const job of pending)
         job.result = unavailableAssessment(this, error);
     }
-    return supplied.map((item, index) => {
-      const job = jobs[index]!;
-      const { submission } = job;
+    return jobs.map((job) => {
+      const { submission, finding } = job;
       let { observation, ...assessment }: PollResult =
         job.result ??
         submission?.provisional ??
@@ -638,7 +635,6 @@ export class ContinuumValidationProvider implements ValidationProvider {
           this,
           `timed out waiting for Continuum validation evidence for ${submission!.findingId}`,
         );
-      const finding = typeof item === "string" ? {} : item;
       const record = assessment.record ?? {
         ...validationRecord(
           this.name,
