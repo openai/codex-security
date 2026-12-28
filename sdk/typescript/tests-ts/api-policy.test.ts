@@ -278,7 +278,10 @@ describe("CodexSecurity policy API", () => {
           "# Synthetic private provider configuration\n",
         );
         // Older runtimes can keep the worker snapshot outside the credential home.
-        f.runtime.deepScanConfigPath = join(f.root, "private-worker.toml");
+        const worker = join(f.root, "worker");
+        await mkdir(worker);
+        f.runtime.deepScanConfigDirectory = worker;
+        f.runtime.deepScanConfigPath = join(worker, "private-worker.toml");
         await writeFile(f.runtime.deepScanConfigPath, "synthetic = true\n");
         f.runtime.configPath = join(f.root, "config-preflight.toml");
         return { f, sandbox };

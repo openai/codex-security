@@ -1458,10 +1458,6 @@ export class CodexSecurity {
             : {}),
           ...(scanPermissions["filesystem"] as JsonObject),
           ":workspace_roots": "read",
-          ...(runtime.deepScanConfigPath === undefined ||
-          runtime.deepScanConfigDirectory !== undefined
-            ? {}
-            : { [runtime.deepScanConfigPath]: { ".": "deny" } }),
         },
         network: { enabled: false },
       };
@@ -2087,10 +2083,6 @@ export class CodexSecurity {
         [
           ...session.credentialPaths,
           ...(runtime.configPath === undefined ? [] : [runtime.configPath]),
-          ...(runtime.deepScanConfigPath === undefined ||
-          runtime.deepScanConfigDirectory !== undefined
-            ? []
-            : [runtime.deepScanConfigPath]),
           ...inputs.gitMetadataPaths,
         ],
         [
@@ -5345,15 +5337,10 @@ export class CodexSecurity {
       pluginReadRoot,
     ].filter((root) => root !== undefined);
     // Apply credential masks even when this session stages no credentials.
-    const denied = [...session.credentialPaths];
-    if (
-      runtime.deepScanConfigPath !== undefined &&
-      runtime.deepScanConfigDirectory === undefined
-    )
-      denied.push(runtime.deepScanConfigPath);
-    const filesystem = filesystemPermissions("scan", denied, readRoots);
     configOverrides = [
-      `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml(filesystem)}`,
+      `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml(
+        filesystemPermissions("scan", session.credentialPaths, readRoots),
+      )}`,
       ...configOverrides,
     ];
     delete sdkCodexConfig["responses_api_metadata"];
@@ -5621,6 +5608,13 @@ export class CodexSecurity {
           (path) => !isWithin(runtimeHome, path) && !isWithin(launchRoot, path),
         ),
       ];
+      // The managed worker snapshot is covered by launchRoot. An injected
+      // runtime can provide a separate snapshot that needs its own denial.
+      if (
+        runtime.deepScanConfigPath !== undefined &&
+        !isWithin(launchRoot, runtime.deepScanConfigPath)
+      )
+        credentialPaths.push(runtime.deepScanConfigPath);
       const sessionConfig = scanRuntimeCodexConfig(
         effectiveConfig,
         ...credentialPaths,
