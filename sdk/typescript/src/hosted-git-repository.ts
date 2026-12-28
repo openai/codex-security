@@ -2,7 +2,7 @@ import { isIPv4 } from "node:net";
 import {
   type ExternalImportTarget,
   cloudRepositoryUrlKey,
-  repositoryUrlKey,
+  repositoryAddressKey,
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import {
@@ -208,7 +208,7 @@ export function hostedRepositoryUrlKey(
   if (service !== host && isGitHubCloudHost(service))
     return cloudRepositoryUrlKey(url);
   // An arbitrary Git server can serve different repositories at /repo and /repo.git.
-  return repositoryUrlKey(url, knownGitSuffix || isPublicGitHost(service));
+  return repositoryAddressKey(url, knownGitSuffix || isPublicGitHost(service));
 }
 
 /** The Git HTTP Host and TLS server name can differ from the web URL's parsed IP literal. */
