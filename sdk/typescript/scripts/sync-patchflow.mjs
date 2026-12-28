@@ -12,6 +12,7 @@ for (const module of [
   "finding-csv-rows",
   "finding-store",
   "git-worktree",
+  "launch-profile-files",
   "repository-origin",
   "scan-cost-schema",
   "scan-time-budget",

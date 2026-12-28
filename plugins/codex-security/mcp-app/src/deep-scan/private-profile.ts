@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { realpath, rm, symlink } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { stringify } from "smol-toml";
+import {
+  privateLaunchRoot,
+  linkPrivateProfile,
+} from "../launch-profile-files.js";
 import { isRecord } from "../record.js";
 import { writeWorkerProfile } from "./artifacts.js";
 
@@ -92,10 +96,7 @@ export function takePrivateProfile(
 export async function sdkWorkerProfileDirectory(snapshot: string) {
   const directory = dirname(await realpath(snapshot));
   if (!basename(directory).startsWith("worker-")) return;
-  const root = join(
-    await realpath(userInfo().homedir),
-    ".codex-security-launches",
-  );
+  const root = privateLaunchRoot(await realpath(userInfo().homedir));
   if (dirname(directory) === root) return directory;
 }
 
@@ -109,23 +110,5 @@ export async function createTemporaryProfile(
   const path = join(home, name + ".config.toml");
   const target = join(directory, basename(path));
   await writeWorkerProfile(target, stringify(settings));
-  if (target !== path) {
-    try {
-      await symlink(target, path, "file");
-    } catch (error) {
-      await rm(target, { force: true });
-      throw error;
-    }
-  }
-  return {
-    name,
-    path,
-    async cleanup() {
-      try {
-        await rm(path, { force: true });
-      } finally {
-        if (target !== path) await rm(target, { force: true });
-      }
-    },
-  };
+  return { name, path, cleanup: await linkPrivateProfile(path, target) };
 }

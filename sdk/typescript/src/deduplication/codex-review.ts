@@ -1,3 +1,4 @@
+import { privateLaunchRoot } from "../launch-profile-files.js";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -20,7 +21,6 @@ import {
   executablePathForSpawn,
   expandHome,
   openCodexStdio,
-  privateLaunchRoot,
   resolveCodexCommand,
   type StartCodex,
 } from "../runtime.js";

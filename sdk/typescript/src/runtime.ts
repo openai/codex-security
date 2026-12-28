@@ -72,7 +72,8 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { homedir, tmpdir, userInfo } from "node:os";
+import { homedir, tmpdir } from "node:os";
+import { privateLaunchRoot } from "./launch-profile-files.js";
 import { openSqliteDatabase, sqliteBusy } from "./sqlite.js";
 import {
   unsupportedWorkbenchResponse,
@@ -1923,11 +1924,6 @@ export async function credentialHomePaths(home: string, profile?: unknown) {
       (path) => !isWithin(home, path),
     ),
   ];
-}
-
-/** Shared across Codex homes and temporary directories. */
-export function privateLaunchRoot(): string {
-  return join(userInfo().homedir, ".codex-security-launches");
 }
 
 export async function preparePrivateLaunchRoot(

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, realpath, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CodexOptions } from "@openai/codex-sdk";
@@ -22,6 +22,7 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
+import { linkPrivateProfile } from "./launch-profile-files.js";
 import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
@@ -136,57 +137,29 @@ export function privateReplayOverrides(
   return result;
 }
 
-// Native Codex looks up named profiles directly in CODEX_HOME. A link into
-// the shared denied directory keeps literal credentials private even from a
-// shell started earlier with a different managed home.
-async function linkPrivateProfile(path: string, target: string) {
-  try {
-    await symlink(target, path, "file");
-  } catch (cause) {
-    await rm(target, { force: true });
-    throw new CodexSecurityError(
-      "Private Codex profiles require file symlinks. On Windows enable Developer Mode or grant the account permission to create symbolic links.",
-      { cause },
-    );
-  }
-  return async () => {
-    try {
-      await rm(path, { force: true });
-    } finally {
-      await rm(target, { force: true });
-    }
-  };
-}
+const privateFields = new Set([
+  "experimental_bearer_token",
+  "http_headers",
+  "query_params",
+  "auth",
+  "otel",
+  "set",
+]);
 
 // Environment-only mappings contain names and work without symlink privileges.
 export function hasPrivateSettings(settings: unknown): boolean {
   if (!isRecord(settings)) return false;
   return Object.entries(settings).some(([name, value]) => {
-    if (
-      value === null ||
-      value === "" ||
-      (isRecord(value) && !Object.keys(value).length)
-    )
-      return false;
-    return (
-      name
-        .trim()
-        .split(".")
-        .some(
-          (field) =>
-            [
-              "experimental_bearer_token",
-              "http_headers",
-              "query_params",
-              "auth",
-              "otel",
-              "set",
-            ].includes(field) ||
-            (field.endsWith("base_url") &&
-              typeof value === "string" &&
-              /[?@#]/u.test(value)),
-        ) || hasPrivateSettings(value)
-    );
+    if (value === null || value === "") return false;
+    if (isRecord(value) && !Object.keys(value).length) return false;
+    const fields = name.trim().split(".");
+    if (fields.some((field) => privateFields.has(field))) return true;
+    if (typeof value === "string")
+      return (
+        fields.some((field) => field.endsWith("base_url")) &&
+        /[?@#]/u.test(value)
+      );
+    return hasPrivateSettings(value);
   });
 }
 
@@ -210,7 +183,6 @@ export async function createProviderProfile(
     await requireSecureCredentialHome(home, { metadata });
   }
   const path = join(home, `${name}.config.${options.replay ? "json" : "toml"}`);
-  let cleanup = () => rm(path, { force: true });
   async function write(settings: JsonObject, sensitive: boolean) {
     const root = options.launchRoot;
     const target = root && sensitive ? join(root, basename(path)) : path;
@@ -218,10 +190,10 @@ export async function createProviderProfile(
     if (options.replay)
       await writePrivateConfig(target, JSON.stringify(settings));
     else await writeCodexConfig(target, settings);
-    if (target !== path) cleanup = await linkPrivateProfile(path, target);
+    return linkPrivateProfile(path, target);
   }
   if (options.replay) {
-    await write(config, hasPrivateSettings(config));
+    const cleanup = await write(config, hasPrivateSettings(config));
     return { name, path, cleanup };
   }
 
@@ -257,14 +229,12 @@ export async function createProviderProfile(
       headerEnvironment[alias] = value;
     }
   }
+  const shell: JsonObject = {};
   const keys = Object.keys(headerEnvironment);
-  const shell: JsonObject = keys.length
-    ? {
-        shell_environment_policy: {
-          set: Object.fromEntries(keys.map((key) => [key, ""])),
-        },
-      }
-    : {};
+  if (keys.length)
+    shell["shell_environment_policy"] = {
+      set: Object.fromEntries(keys.map((key) => [key, ""])),
+    };
   const adapter = await startXaiAdapter(settings, options.environment);
   try {
     const config = {
@@ -272,18 +242,24 @@ export async function createProviderProfile(
       model_providers: isRecord(definitions) ? definitions : {},
     };
     const merged = deepMerge(config, adapter?.config ?? {});
-    await write(merged, hasPrivateSettings(merged["model_providers"]));
+    const configOverrides = sdkConfigFlags(
+      deepMerge(shell, adapter?.overrides ?? {}),
+    );
+    const cleanup = await write(
+      merged,
+      hasPrivateSettings(merged["model_providers"]),
+    );
+    return {
+      name,
+      path,
+      environment: { ...adapter?.environment, ...headerEnvironment },
+      configOverrides,
+      cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
+    };
   } catch (error) {
     await adapter?.close();
     throw error;
   }
-  return {
-    name,
-    path,
-    environment: { ...adapter?.environment, ...headerEnvironment },
-    configOverrides: sdkConfigFlags(deepMerge(shell, adapter?.overrides ?? {})),
-    cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
-  };
 }
 
 /** Keep no-turn overrides public. Exec also reads the pinned provider and private settings. */
@@ -305,10 +281,7 @@ export async function privateLaunchProfile(
     "parent",
   );
   const path = join(home, basename(target));
-  const cleanup =
-    target === path
-      ? () => rm(path, { force: true })
-      : await linkPrivateProfile(path, target);
+  const cleanup = await linkPrivateProfile(path, target);
   return { ...provider, name, path, cleanup };
 }
 
