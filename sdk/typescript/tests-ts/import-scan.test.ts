@@ -338,10 +338,11 @@ test.skipIf(process.platform === "win32")(permissionsTest, async () => {
   const context = await fixture();
   const outputDir = join(context.root, "results");
   const mode = async (path: string) => (await stat(path)).mode & 0o777;
-  const expectPrivateDocuments = async () => {
-    for (const name of ["findings.json", "scan-manifest.json"])
+  const source = "artifacts/import/source.csv";
+  const checkDraft = mock(async () => {
+    for (const name of ["findings.json", "scan-manifest.json", source])
       expect(await mode(join(outputDir, name))).toBe(0o600);
-  };
+  });
   const previous = process.umask(0o022);
   try {
     await mkdir(outputDir, { mode: 0o755 });
@@ -349,25 +350,23 @@ test.skipIf(process.platform === "win32")(permissionsTest, async () => {
       { outputDir },
       {
         runWorkbench: async (options, args, input) => {
-          if (args[0] === "prepare-scan-completion")
-            await expectPrivateDocuments();
+          if (args[0] === "prepare-scan-completion") await checkDraft();
           return runWorkbench(options, args, input);
         },
       },
     );
     completed(result);
-    await expectPrivateDocuments();
+    expect(checkDraft).toHaveBeenCalledTimes(1);
+    await checkDraft();
   } finally {
     process.umask(previous);
   }
-  const artifacts = join(outputDir, "artifacts");
-  const imported = join(artifacts, "import");
-  const source = join(imported, "source.csv");
-  expect(await readFile(source, "utf8")).toBe(context.source);
+  const retained = join(storedScans(context)[0]!.target_path, "source.csv");
+  expect(await mode(retained)).toBe(0o600);
+  expect(await readFile(join(outputDir, source), "utf8")).toBe(context.source);
   expect(await mode(outputDir)).toBe(0o755);
-  expect(await mode(source)).toBe(0o600);
-  expect(await mode(imported)).toBe(0o700);
-  expect(await mode(artifacts)).toBe(0o700);
+  for (const name of ["artifacts", "artifacts/import"])
+    expect(await mode(join(outputDir, name))).toBe(0o700);
 });
 
 test.each(["csv", "json"] as const)(
