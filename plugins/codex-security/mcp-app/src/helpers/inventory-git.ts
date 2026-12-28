@@ -1454,7 +1454,10 @@ export async function blobPreviews(
           pending = pending.subarray(end + 1);
           if (!header) throw unreadable(result.length);
           remaining = Number(header[1]);
-          if (!Number.isSafeInteger(remaining) || result.length >= requests.length)
+          if (
+            !Number.isSafeInteger(remaining) ||
+            result.length >= requests.length
+          )
             throw new Error("Invalid Git blob framing");
           previewBytes = requests[result.length]!.previewBytes;
           sampler = createSourceSampler({ preview: previewBytes > 0 });
