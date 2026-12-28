@@ -338,8 +338,7 @@ async function deduplicateResolvedScan(
       return result;
     }
     const { reviewer } = dependencies;
-    // Selecting a managed login can replace CODEX_HOME in the review environment.
-    const ambientHome = configuredCodexHome(environment);
+    const originalCodexHome = configuredCodexHome(environment);
     const reviewEnvironment = reviewer
       ? environment
       : await (dependencies.resolveReviewEnvironment ?? comparisonEnvironment)(
@@ -364,7 +363,7 @@ async function deduplicateResolvedScan(
         undefined,
         options.onDiagnostic,
         dependencies.surface ?? "sdk",
-        ambientHome,
+        originalCodexHome,
       );
     const privateStatePaths: string[] = [];
     if (workflow && !reviewer) {

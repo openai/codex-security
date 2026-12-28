@@ -143,7 +143,7 @@ export class CodexReviewRunner {
     } = {},
     private readonly onDiagnostic?: DeduplicationDiagnosticObserver,
     private readonly surface: CodexSecuritySurface = "sdk",
-    private readonly ambientHome = configuredCodexHome(environment),
+    private readonly originalCodexHome = configuredCodexHome(environment),
   ) {}
 
   async run<T>(review: CodexReview<T>): Promise<T> {
@@ -267,12 +267,14 @@ export class CodexReviewRunner {
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",
       );
+      const codexHomes = new Set([
+        this.originalCodexHome,
+        configuredCodexHome(environment),
+        codexSecurityCredentialHome(environment),
+      ]);
       const filesystem: JsonObject = {};
       for (const path of [
-        this.ambientHome,
-        environmentEntry(environment, "CODEX_HOME") ||
-          join(homedir(), ".codex"),
-        codexSecurityCredentialHome(environment),
+        ...codexHomes,
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
         environmentEntry(environment, "GH_CONFIG_DIR") ||

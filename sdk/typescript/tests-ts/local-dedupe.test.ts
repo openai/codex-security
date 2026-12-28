@@ -563,16 +563,13 @@ test("preserves home settings when a review selects the managed login", async ()
   const permission = args.find((arg) =>
     arg.startsWith("permissions.codex_security_review="),
   )!;
-  expect(parse(permission)).toMatchObject({
-    permissions: {
-      codex_security_review: {
-        filesystem: {
-          [ambientHome]: { ".": "deny" },
-          [managedHome]: { ".": "deny" },
-        },
+  const policy = parse(permission);
+  for (const home of [ambientHome, managedHome])
+    expect(policy).toMatchObject({
+      permissions: {
+        codex_security_review: { filesystem: { [home]: { ".": "deny" } } },
       },
-    },
-  });
+    });
 });
 
 test("a changed provider endpoint invalidates the saved screening even with the same model and effort", async () => {
