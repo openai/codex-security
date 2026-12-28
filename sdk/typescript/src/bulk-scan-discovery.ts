@@ -241,13 +241,7 @@ export async function runBulkScanWizard(
         revision,
       })),
     )}\n`;
-    await createInventory(
-      anchor.path,
-      anchor.entry,
-      outputDir,
-      inventory,
-      signal,
-    );
+    await createInventory(anchor, outputDir, inventory, signal);
     return { inputPath, inventory, outputDir, githubHost };
   } finally {
     await held.close();

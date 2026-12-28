@@ -17,8 +17,7 @@ function identity(dir: BigIntStats) {
 }
 
 export async function createInventory(
-  anchor: string,
-  expected: BigIntStats,
+  { path: anchor, entry }: { path: string; entry: BigIntStats },
   outputDir: string,
   csv: string,
   signal?: AbortSignal,
@@ -46,7 +45,7 @@ export async function createInventory(
   // An early exit also rejects run. Don't let a closed input pipe crash the CLI.
   run.child.stdin!.on("error", () => {});
   run.child.stdin!.end(
-    JSON.stringify({ anchor, expected: identity(expected), outputDir, csv }),
+    JSON.stringify({ anchor, expected: identity(entry), outputDir, csv }),
   );
   const { stdout } = await run;
   signal?.throwIfAborted();
