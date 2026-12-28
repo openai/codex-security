@@ -358,11 +358,9 @@ try {
       };
       const start = performance.now();
       try {
-        const processResult = await invokeCli(cli, fixture.repo, args, {
-          signal,
-        });
+        const proc = await invokeCli(cli, fixture.repo, args, { signal });
         result.elapsedMs = Math.round(performance.now() - start);
-        await writeCliLogs(runDir, processResult);
+        await writeCliLogs(runDir, proc);
         const calls = transcript
           ? (await readFile(transcript, "utf8"))
               .trim()
@@ -371,18 +369,13 @@ try {
               .map((line) => JSON.parse(line))
           : undefined;
         if (calls) await jsonFile(join(runDir, "source-calls.json"), calls);
-        if (processResult.code !== 0) {
+        if (proc.code !== 0) {
           result.status = "execution_error";
-          result.exitCode = processResult.code;
-          result.signal = processResult.signal;
+          result.exitCode = proc.code;
+          result.signal = proc.signal;
         } else {
           result.status = "grade_error";
-          const report = await retainCliReport(runDir, reportFile);
-          assert.deepEqual(
-            JSON.parse(processResult.stdout.toString("utf8")),
-            report,
-            "stdout equals saved report",
-          );
+          const report = await retainCliReport(runDir, reportFile, proc.stdout);
           result.grade = mixed
             ? gradeMixed(
                 report,

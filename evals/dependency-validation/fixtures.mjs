@@ -40,10 +40,12 @@ const formattedJson = (value) => JSON.stringify(value, null, 2) + "\n";
 export const jsonFile = (file, value) =>
   writeFile(file, formattedJson(value), { flag: "wx" });
 
-export async function retainCliReport(dir, reportFile) {
+export async function retainCliReport(dir, reportFile, stdout) {
   const bytes = await readFile(reportFile);
   await writeFile(join(dir, "report.json"), bytes, { mode: 0o600, flag: "wx" });
-  return JSON.parse(bytes.toString("utf8"));
+  const report = JSON.parse(bytes);
+  assert.deepEqual(JSON.parse(stdout), report, "stdout equals saved report");
+  return report;
 }
 
 export function saveResults(out, summary) {

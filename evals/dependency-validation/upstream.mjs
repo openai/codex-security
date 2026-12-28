@@ -1,4 +1,3 @@
-import assert from "node:assert/strict";
 import { materialize } from "./upstream/assets.mts";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -158,9 +157,7 @@ async function runCase(scenario, runSkill) {
         result.signal = proc.signal;
       } else {
         result.status = "grade_error";
-        const report = await retainCliReport(dest, reportFile);
-        assert.deepEqual(report, JSON.parse(proc.stdout.toString("utf8")));
-        gradeReport(report);
+        gradeReport(await retainCliReport(dest, reportFile, proc.stdout));
       }
     } else result.status = "prepared";
     if (result.grade)
