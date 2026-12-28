@@ -34,15 +34,11 @@ export const sarifAlternative =
 
 // After GHSA-cxm3-wv7p-598c was withdrawn, only these Nx records
 // covered CVE-2025-10894. The ZIP directory doesn't include aliases.
-const nxAdvisories = new Set([
-  "MAL-2025-41436.json",
-  "MAL-2025-41437.json",
-  "MAL-2025-41438.json",
-  "MAL-2025-41439.json",
-  "MAL-2025-41441.json",
-  "MAL-2025-41442.json",
-  "MAL-2025-41443.json",
-]);
+const nxAdvisories = new Set(
+  [41436, 41437, 41438, 41439, 41441, 41442, 41443].map(
+    (id) => `MAL-2025-${id}.json`,
+  ),
+);
 const isAdvisory = (name: string) =>
   name.endsWith(".json") &&
   (!name.startsWith("MAL-") || nxAdvisories.has(name));

@@ -282,14 +282,8 @@ test("reports all 18 Nx releases under CVE-2025-10894 after the GHSA was withdra
       "MAL-2025-41443",
       "nx",
       [
-        "20.9.0",
-        "20.10.0",
-        "20.11.0",
-        "20.12.0",
-        "21.5.0",
-        "21.6.0",
-        "21.7.0",
-        "21.8.0",
+        ...[9, 10, 11, 12].map((minor) => `20.${minor}.0`),
+        ...[5, 6, 7, 8].map((minor) => `21.${minor}.0`),
       ],
     ],
   ] as const;
@@ -307,10 +301,10 @@ test("reports all 18 Nx releases under CVE-2025-10894 after the GHSA was withdra
   };
   // OSV uses advisory IDs as filenames, which control both download and unzip.
   const files = Object.fromEntries(
-    [...records, withdrawn].map((record) => [
-      record.id + ".json",
-      Buffer.from(JSON.stringify(record)),
-    ]),
+    // Even an adjacent MAL ID with the CVE alias is outside the exception.
+    [...records, withdrawn, { ...records[0], id: "MAL-2025-41440" }].map(
+      (record) => [record.id + ".json", Buffer.from(JSON.stringify(record))],
+    ),
   );
   const pins = releases.flatMap(([, name, versions]) =>
     [...versions, "21.5.1"].map((version) => ({
