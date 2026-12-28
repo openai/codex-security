@@ -175,13 +175,15 @@ export async function runBulkScanWizard(
   );
   const outputDir = (await validateOutputDir(requested, true))!;
   const inputPath = join(outputDir, "repositories.csv");
-  const reviewed = await Promise.all(
-    [...pathAncestors(outputDir)].reverse().map(async (path) => ({
-      path,
-      entry: await lstat(path, { bigint: true }).catch(nullIfMissingFile),
-    })),
-  );
-  const anchor = reviewed.findLast((item) => item.entry?.isDirectory())!;
+  const reviewed = [];
+  for (const path of [...pathAncestors(outputDir)].reverse()) {
+    const entry = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+    if (!entry) break;
+    if (!entry.isDirectory())
+      throw new Error(`Expected a real directory: ${path}`);
+    reviewed.push({ path, entry });
+  }
+  const anchor = reviewed.at(-1)!;
   // Keep the reviewed directory alive across the prompt so its identity cannot be reused.
   // Linux O_PATH also permits a parent with search but no read permission.
   const held = await open(
@@ -196,12 +198,12 @@ export async function runBulkScanWizard(
     const info = await held.stat({ bigint: true });
     if (
       !info.isDirectory() ||
-      info.ino !== anchor.entry!.ino ||
-      (process.platform !== "win32" && info.dev !== anchor.entry!.dev)
+      info.ino !== anchor.entry.ino ||
+      (process.platform !== "win32" && info.dev !== anchor.entry.dev)
     ) {
       throw new Error(`Scan output directory changed: ${anchor.path}`);
     }
-    await validateWizardOutput(outputDir);
+    if (anchor.path === outputDir) await validateWizardOutput(outputDir);
     prompt.write(
       `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
         `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
@@ -214,7 +216,6 @@ export async function runBulkScanWizard(
 
     // Recheck the reviewed path and its permissions before creating anything.
     for (const { path, entry } of reviewed) {
-      if (!entry) continue;
       const current = await lstat(path, { bigint: true });
       if (
         !current.isDirectory() ||
@@ -232,7 +233,7 @@ export async function runBulkScanWizard(
         );
       }
     }
-    await validateWizardOutput(outputDir);
+    if (anchor.path === outputDir) await validateWizardOutput(outputDir);
     const inventory = `${Papa.unparse(
       repositories.map(({ fullName, url, revision }) => ({
         id: repositoryId(fullName),
@@ -242,7 +243,7 @@ export async function runBulkScanWizard(
     )}\n`;
     await createInventory(
       anchor.path,
-      anchor.entry!,
+      anchor.entry,
       outputDir,
       inventory,
       signal,
@@ -376,8 +377,7 @@ function repositoryId(fullName: string): string {
 }
 
 async function validateWizardOutput(outputDir: string): Promise<void> {
-  const metadata = await lstat(outputDir).catch(nullIfMissingFile);
-  if (!metadata) return;
+  const metadata = await lstat(outputDir);
   if (!metadata.isDirectory()) {
     throw new Error("The scan output must be a real directory.");
   }
