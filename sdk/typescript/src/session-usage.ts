@@ -532,21 +532,21 @@ export function isInventoryProgress(progress: ScanProgress): boolean {
 }
 
 function progressSignature(
-  kind: ProgressItem["kind"],
   text: string,
   command?: readonly string[],
 ): ProgressItem {
   const outputDigest = digest(text);
+  if (!command)
+    return {
+      kind: "message",
+      outputDigest,
+      persistedOutputDigest: outputDigest,
+    };
   return {
-    kind,
+    kind: "command",
     outputDigest,
-    persistedOutputDigest:
-      kind === "command"
-        ? persistedOutputDigest(text, outputDigest)
-        : outputDigest,
-    ...(command === undefined
-      ? {}
-      : { commandDigest: digest(JSON.stringify(command)) }),
+    persistedOutputDigest: persistedOutputDigest(text, outputDigest),
+    commandDigest: digest(JSON.stringify(command)),
   };
 }
 
@@ -558,7 +558,7 @@ function readMessageProgress(
 ) {
   const updates = scanProgressUpdatesFromText(text);
   if (!primary && !updates.length) return;
-  const item = progressSignature("message", text);
+  const item = progressSignature(text);
   const key = item.outputDigest;
   if (updates.length) appendMessageProgress(session, key, projection, updates);
   if (!primary) return;
@@ -603,7 +603,7 @@ export function streamedProgressItem(
   const item = event["item"];
   if (!isRecord(item)) return null;
   if (item["type"] === "agent_message" && typeof item["text"] === "string")
-    return progressSignature("message", item["text"]);
+    return progressSignature(item["text"]);
   if (
     item["type"] !== "command_execution" ||
     typeof item["aggregated_output"] !== "string" ||
@@ -613,7 +613,7 @@ export function streamedProgressItem(
   const command = splitCommand(item["command"]);
   return command === null
     ? null
-    : progressSignature("command", item["aggregated_output"], command);
+    : progressSignature(item["aggregated_output"], command);
 }
 
 function readNativeProgress(session: SessionUsage, value: unknown) {
@@ -631,7 +631,7 @@ function readNativeProgress(session: SessionUsage, value: unknown) {
       Array.isArray(command) &&
       command.every((arg): arg is string => typeof arg === "string")
     ) {
-      const item = progressSignature("command", text, command);
+      const item = progressSignature(text, command);
       const updates = scanProgressUpdatesFromText(commandProgressText(text));
       session.completions.push({
         position: session.position,
