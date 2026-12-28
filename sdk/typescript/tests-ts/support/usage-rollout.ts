@@ -177,8 +177,7 @@ function uuid7TokenSnapshot(input: number, output: number) {
     timestamp: uuid7EventTimestamp,
     ...legacyUsageRecord({
       ...ownedSdkUsage,
-      input_tokens: input,
-      output_tokens: output,
+      ...basicUsage(input, output),
       total_tokens: input + output,
     }),
   };
@@ -188,12 +187,12 @@ export function ownershipRollout(
   replayedTurnIds: readonly string[],
   {
     replay = [],
-    inherited = uuid7TokenSnapshot(1_000, 100),
-    owned = uuid7TokenSnapshot(1_100, 110),
+    inherited,
+    owned,
   }: {
     replay?: readonly Record<string, unknown>[];
-    inherited?: ReturnType<typeof legacyUsageRecord>;
-    owned?: ReturnType<typeof legacyUsageRecord>;
+    inherited?: Record<string, number>;
+    owned?: Record<string, number>;
   } = {},
 ): Record<string, unknown>[] {
   return [
@@ -217,9 +216,9 @@ export function ownershipRollout(
     },
     ...replayedTurnIds.map(uuid7TaskStarted),
     ...replay,
-    inherited,
+    inherited ? legacyUsageRecord(inherited) : uuid7TokenSnapshot(1_000, 100),
     uuid7TaskStarted(higherUuid7Turn),
-    owned,
+    owned ? legacyUsageRecord(owned) : uuid7TokenSnapshot(1_100, 110),
     {
       type: "event_msg",
       timestamp: uuid7EventTimestamp,
