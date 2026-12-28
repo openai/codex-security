@@ -1,17 +1,29 @@
+import { posix } from "node:path";
 import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
-// cnpm's download URL must name this release. An unrelated tarball
+// Private tarball servers can use the same generic packages/ layout.
+function matchesNpmmirror(url: string, { name, version }: PackagePin) {
+  const cdn = URL.parse(url);
+  return (
+    cdn?.host === "cdn.npmmirror.com" &&
+    cdn.pathname.replace("%40", "@") ===
+      `/packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
+  );
+}
+
+// A mirror's download URL must name this release. An unrelated tarball
 // can declare the same package name and version in its manifest.
 function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string") return false;
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
+  if (path?.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
   return (
     path?.includes("/-/", 1) ||
-    path === `${pin.name}/download/${pin.name}-${pin.version}.tgz`
+    (path !== undefined && matchesCnpmTarball(path, pin))
   );
 }
 
@@ -81,9 +93,32 @@ function pnpmRelease(id: string) {
   if (hosted) return { pin: hosted, registry: host.toLowerCase() };
 }
 
+// Direct installs use name@URL and put the release version in the package
+// record. Importer and snapshot references alone cannot identify the release.
+function pnpmCdnPin(id: string, records: unknown[]) {
+  const at = id.indexOf("@https://");
+  if (at < 1) return;
+  const name = id.slice(0, at);
+  const url = id.slice(at + 1);
+  const version = asRecord(records[0])?.["version"];
+  const [pin] = packageRelease("npm", { name, version });
+  if (!pin || !matchesNpmmirror(url, pin)) return;
+  for (const record of records) {
+    if (
+      !isRecord(record) ||
+      (record["name"] !== undefined && record["name"] !== name) ||
+      record["version"] !== pin.version ||
+      asRecord(record["resolution"])?.["tarball"] !== url
+    )
+      return;
+  }
+  return pin;
+}
+
 // A citation can include package keys, importer versions, or just one entry.
 export function pnpmVersions(name: string, excerpt: string) {
   const packages = new Map<string, { pin: PackagePin; records: unknown[] }>();
+  const direct = new Map<string, unknown[]>();
   visit(parseDocument(excerpt, { schema: "failsafe" }), {
     Pair(_, { key, value }, path) {
       if (!isScalar(key) || typeof key.value !== "string") return;
@@ -118,6 +153,15 @@ export function pnpmVersions(name: string, excerpt: string) {
           (section !== "packages" && section !== "snapshots")
         )
           return;
+        if (
+          section !== "snapshots" &&
+          key.value.startsWith(name + "@https://")
+        ) {
+          let records = direct.get(key.value);
+          if (!records) direct.set(key.value, (records = []));
+          records.push(isMap(value) ? value.toJSON() : null);
+          return;
+        }
         release = pnpmRelease(key.value);
       }
       if (release?.pin.name !== name) return;
@@ -133,10 +177,14 @@ export function pnpmVersions(name: string, excerpt: string) {
         });
     },
   });
+  for (const [id, records] of direct) {
+    const pin = pnpmCdnPin(id, records);
+    if (pin) packages.set(id, { pin, records });
+  }
   // References cannot override a contradictory source for the same ID.
   const versions = new Set<string>();
   for (const { pin, records } of packages.values())
-    if (sameRegistrySource(records, pin)) versions.add(pin.version);
+    if (mergedRegistrySource(records, pin)) versions.add(pin.version);
   return [...versions];
 }
 
@@ -198,19 +246,32 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
   let repeated = 0;
   let skipped = 0;
   for (const [id, entry] of entries) {
+    let source: Record<string, unknown> | undefined;
     const pairs = groups?.get(id);
-    const pin = pnpmRelease(id)?.pin;
+    const pin =
+      pnpmRelease(id)?.pin ??
+      pnpmCdnPin(
+        id,
+        pairs?.map((p) => p.value?.toJS(document, noAliases)) ?? [entry],
+      );
     if (pairs && pairs.length > 1) {
       repeated++;
       const records = pairs.map((p) => p.value?.toJS(document, noAliases));
-      if (!pin || !sameRegistrySource(records, pin)) {
+      source = pin && mergedRegistrySource(records, pin);
+      if (!pin || !source) {
         skipped++;
         continue;
       }
     } else {
       if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
       if (!pin || !registryResolution(entry["resolution"], pin)) continue;
+      source = asRecord(entry["resolution"]);
     }
+    if (
+      registryRelativeTarball(source?.["tarball"], pin) &&
+      !identifiesPublicNpm(id, source?.["registry"])
+    )
+      pin.unverifiedPnpmRegistry = true;
     pins.push(pin);
   }
   if (repeated)
@@ -218,6 +279,17 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       `${repeated} duplicate pnpm package ID${repeated === 1 ? "" : "s"}, ${skipped} skipped.`,
     );
   return pins;
+}
+
+// A host in the package ID alone cannot establish the tarball's base URL.
+function identifiesPublicNpm(id: string, url: unknown) {
+  if (
+    typeof url !== "string" ||
+    URL.parse(url)?.href !== "https://registry.npmjs.org/"
+  )
+    return false;
+  const registry = pnpmRelease(id)?.registry;
+  return registry === "" || registry === "registry.npmjs.org/";
 }
 
 function registryResolution(source: unknown, pin: PackagePin) {
@@ -232,16 +304,26 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
-// pnpm resolves a relative tarball against the configured registry.
+// A scoped name occurs twice and either @ can be URL-encoded.
+function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
+  return (
+    path.replaceAll("%40", "@") === `${name}/download/${name}-${version}.tgz`
+  );
+}
+
+// pnpm resolves a relative tarball against the configured registry. A cnpm
+// registry has its own path and can add a query.
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
+  const path = url.split("?", 1)[0]!;
   const { name, version } = pin;
-  const basename = name.slice(name.lastIndexOf("/") + 1);
+  const basename = posix.basename(name);
   // pnpm can omit build metadata and can repeat the scope in the filename.
   const published = version.split("+", 1)[0];
   return (
-    url === `${name}/-/${basename}-${published}.tgz` ||
-    url === `${name}/-/${name}-${published}.tgz`
+    path === `${name}/-/${basename}-${published}.tgz` ||
+    path === `${name}/-/${name}-${published}.tgz` ||
+    matchesCnpmTarball(path, pin)
   );
 }
 
@@ -259,27 +341,30 @@ function normalizedSourceValue(key: string, value: string) {
 
 // Peer and development flags do not identify a release. pnpm can omit the
 // tarball URL, but two explicit values for the same field must agree.
-function sameRegistrySource(records: unknown[], pin: PackagePin) {
-  const known = new Map<string, string>();
+function mergedRegistrySource(records: unknown[], pin: PackagePin) {
+  const known: Record<string, string> = {};
   for (const record of records) {
-    if (!isRecord(record)) return false;
+    if (!isRecord(record)) return;
     const source = record["resolution"];
     if (source === undefined) continue;
-    if (!isRecord(source) || !registryResolution(source, pin)) return false;
+    if (!isRecord(source) || !registryResolution(source, pin)) return;
     for (const key of ["integrity", "tarball", "registry"]) {
       const value = source[key];
       if (value === undefined) continue;
-      if (typeof value !== "string") return false;
+      if (typeof value !== "string") return;
       const normalized = normalizedSourceValue(key, value);
-      if (known.has(key) && known.get(key) !== normalized) return false;
-      known.set(key, normalized);
+      if (key in known && known[key] !== normalized) return;
+      known[key] = normalized;
     }
   }
-  return true;
+  return known;
 }
 
 function distinctReleases(pins: PackagePin[]) {
   const unique = new Map<string, PackagePin>();
-  for (const pin of pins) unique.set(pin.name + "@" + pin.version, pin);
+  for (const pin of pins) {
+    const id = pin.name + "@" + pin.version;
+    if (!unique.get(id)?.unverifiedPnpmRegistry) unique.set(id, pin);
+  }
   return [...unique.values()];
 }
