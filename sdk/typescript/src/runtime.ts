@@ -1656,16 +1656,11 @@ export async function writeScanDraft(
 ) {
   for (const name of ["scan-manifest.json", "findings.json"] as const) {
     signal?.throwIfAborted();
+    const contents = JSON.stringify(documents[name], null, 2) + "\n";
     const temporary = join(scanDir, `.${randomUUID()}.tmp`);
     const file = await open(temporary, "wx", 0o600);
     try {
-      try {
-        await file.writeFile(`${JSON.stringify(documents[name], null, 2)}\n`, {
-          signal,
-        });
-      } finally {
-        await file.close();
-      }
+      await file.writeFile(contents, { signal }).finally(() => file.close());
       signal?.throwIfAborted();
       await publishExclusive(temporary, join(scanDir, name));
     } finally {
