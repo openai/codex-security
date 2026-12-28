@@ -1470,10 +1470,7 @@ export async function gitOutput(
     signal,
   );
   throwIfAborted(signal);
-  const remoteUrl =
-    (args[0] === "remote" && args[1] === "get-url") ||
-    (args[0] === "ls-remote" && args[1] === "--get-url") ||
-    (args[0] === "config" && args[1] === "--get-all");
+  const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
   const env = localToolEnvironment({ ...command.environment, ...overrides });
   const config = worktreeConfig(args);

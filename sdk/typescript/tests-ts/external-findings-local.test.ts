@@ -1347,7 +1347,7 @@ describe("local normalized scanner findings", () => {
     await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
   });
 
-  test("reads a remote that is only in the global Git config", async () => {
+  test("ignores global settings of a remote that the checkout does not have", async () => {
     const { environment, git, match, prepareSonar, root } = await fixture();
     git("remote", "add", "upstream", githubUrl);
     git("config", "--global", "remote.origin.prune", "true");
@@ -1356,35 +1356,13 @@ describe("local normalized scanner findings", () => {
     expect(sonar.matchesRepositoryRemote).toBe(true);
     await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
 
-    git("remote", "remove", "upstream");
-    git("config", "--global", "url.https://github.com/.insteadOf", "gh:");
-    // The empty value clears the URL before it.
-    for (const url of [githubUrl + "-old", "", githubUrl, "gh:example/two"])
-      git("config", "--global", "--add", "remote.origin.url", url);
-    const second = "https://github.com/example/two";
-    // Only git config would read this file.
-    const redirected = join(root, "redirected.gitconfig");
-    await writeFile(
-      redirected,
-      `[remote "origin"]\nurl = ${githubUrl}-other\n`,
-    );
-    Object.assign(environment, { GIT_CONFIG: redirected });
-    expect((await match(githubUrl, second)).matchesRepositoryRemote).toBe(true);
-    for (const suffix of ["-other", "-old"])
-      await expect(match(githubUrl + suffix)).rejects.toThrow(mismatch);
+    // A global URL can name another repository. Only git config reads GIT_CONFIG.
+    git("config", "--global", "remote.origin.url", githubUrl + "-other");
+    const empty = join(root, "empty.gitconfig");
+    await writeFile(empty, "");
+    Object.assign(environment, { GIT_CONFIG: empty });
+    await expect(match(githubUrl)).rejects.toThrow("No such remote 'origin'");
   });
-
-  test.skipIf(process.platform === "win32")(
-    "refuses invalid UTF-8 in a remote URL of the global Git config",
-    async () => {
-      const { environment, match, prepareSonar } = await fixture();
-      const config = `[remote "origin"]\nurl = ${githubUrl}\xff\n`;
-      await writeFile(environment.GIT_CONFIG_GLOBAL, config, "latin1");
-      const url = githubUrl + "\ufffd";
-      for (const read of [() => match(url), () => prepareSonar({ url })])
-        await expect(read()).rejects.toThrow("valid UTF-8 Git fetch URL");
-    },
-  );
 
   test.each(["HOME", "GIT_CONFIG_GLOBAL"])(
     "isolates concurrent injected %s configurations without redirecting the selected repository",

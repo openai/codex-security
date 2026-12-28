@@ -655,24 +655,16 @@ export async function configuredFetchRemotes(
       signal?.throwIfAborted();
       if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
         throw error;
+      // Git also lists a remote for a setting such as `prune` in the user's own
+      // config. Without a URL there, the checkout does not have this remote.
+      const url = await readGit([
+        "config",
+        "--get-all",
+        `remote.${name}.url`,
+      ]).catch(missingGitValue);
+      if (url) throw error;
+      return undefined;
     }
-    // Git lists a remote from the user's own config, but get-url rejects it.
-    // ls-remote prints only the first URL of a name, but rewrites any URL.
-    // Without a URL it prints the name, which matches no repository.
-    const fetchUrl = (remote: string) =>
-      readGit(["ls-remote", "--get-url", "--", remote]);
-    if (!options.includes("--all")) return fetchUrl(name);
-    const config = await readGit([
-      "config",
-      "--get-all",
-      `remote.${name}.url`,
-    ]).catch(missingGitValue);
-    const values = config.split(/\r?\n/u);
-    // As in Git, an empty value clears the earlier ones.
-    const urls = values.slice(values.lastIndexOf("") + 1);
-    return (
-      await Promise.all((urls.length ? urls : [name]).map(fetchUrl))
-    ).join("\n");
   };
   const remotes: ConfiguredFetchRemote[] = [];
   const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
@@ -680,6 +672,7 @@ export async function configuredFetchRemotes(
     if (firstUrlOnly) {
       // Git fetches from only the first URL, after insteadOf rewrites.
       const url = await readUrls(name);
+      if (url === undefined) continue;
       if (/[\r\n]/u.test(url))
         throw new CodexSecurityError(
           "A configured Git remote URL contains a line break. Configure each fetch URL as a separate Git value.",
@@ -687,7 +680,8 @@ export async function configuredFetchRemotes(
       remotes.push({ name, url });
     } else {
       const urls = await readUrls(name, "--all");
-      for (const url of urls.split(/\r?\n/u)) remotes.push({ name, url });
+      for (const url of urls?.split(/\r?\n/u) ?? [])
+        remotes.push({ name, url });
     }
   }
   return remotes;
