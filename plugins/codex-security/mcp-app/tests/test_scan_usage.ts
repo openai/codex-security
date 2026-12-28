@@ -1,13 +1,23 @@
 import { hash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { writeJson, writeJsonLine } from "./support/json.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import {
+  createDeepScan,
+  createWorkbenchFixture,
+} from "./workbench-command-fixture.ts";
 import {
   applyMigrations,
   open,
@@ -39,21 +49,23 @@ function writeReceipt(
   receipts: string,
   usage: object | null,
   {
+    scanId = id,
     attemptId = "attempt",
+    startedAt = begin,
     observedAt = end,
     kind = "discovery",
     threadId = "child",
   } = {},
 ) {
   return writeJson(join(receipts, attemptId + ".json"), {
-    scanId: id,
+    scanId,
     kind,
     schemaVersion: 1,
     attemptId,
     threadId,
     source: "codex_sdk",
     usageScope: "thread_cumulative",
-    startedAt: begin,
+    startedAt,
     observedAt,
     usage,
   });
@@ -626,6 +638,179 @@ function indexedSessions(
   }
   return { graph, rollout };
 }
+
+async function terminalSessions(t: TestContext, state: string, scanId: string) {
+  const index = join(state, "state.sqlite");
+  t.after(replaceEnvironment({ CODEX_STATE_DB: index }));
+  const at = new Date().toISOString();
+  const directory = join(state, "codex-home", "worker-usage", scanId);
+  await mkdir(directory, { recursive: true });
+  const receipt = (
+    threadId: string,
+    fields: Parameters<typeof writeReceipt>[2] = {},
+  ) =>
+    writeReceipt(directory, fields.kind ? tokens : null, {
+      scanId,
+      threadId,
+      kind: "validation",
+      attemptId: fields.kind ? threadId : "session-" + threadId,
+      startedAt: at,
+      observedAt: at,
+      ...fields,
+    });
+  return { directory, receipt, ...indexedSessions(t, state, index, at) };
+}
+
+test("terminal history retains registered and verified descendants after cleanup", async (t) => {
+  const { state, command, registerDraft } = await createWorkbenchFixture(t);
+  const { scanId, scanDir } = await registerDraft("history");
+  const owner = { scanId, threadId: "owner" };
+  await command("set-scan-thread", owner);
+  const { directory, receipt, rollout, graph } = await terminalSessions(
+    t,
+    state,
+    scanId,
+  );
+  await rollout("owner", 10);
+  await rollout("validator", 20, { parent: "owner" });
+  await rollout("unregistered", 5);
+  // A spawn edge without matching native metadata cannot establish ownership.
+  graph.exec("INSERT INTO thread_spawn_edges VALUES ('owner','unregistered')");
+  await receipt("validator");
+  await receipt("earlier-scan", { startedAt: "2020-01-01T00:00:00Z" });
+  await receipt("foreign", { scanId: "other-scan" });
+  await command("read-scan-usage", {
+    ...owner,
+    validationThreadId: "unregistered",
+  });
+  const saved = async () => (await command("get-scan", { scanId })).scan;
+  const links = [
+    { threadId: "owner", parentThreadId: null },
+    { threadId: "validator", parentThreadId: "owner" },
+  ];
+  assert.deepEqual((await saved()).rolloutSessions, [
+    { threadId: "owner", parentThreadId: null },
+    { threadId: "validator", parentThreadId: null },
+  ]);
+  const { scan } = await command("complete-scan", { scanId });
+  assert.deepEqual(scan.rolloutSessions, links);
+  for (const { threadId } of links)
+    await unlink(join(state, threadId + ".jsonl"));
+  await command("complete-scan", {
+    scanId,
+    costJson: JSON.stringify({ usage: scan.usage }),
+  });
+  await rm(directory, { recursive: true });
+  await rename(scanDir, scanDir + ".previous");
+  await mkdir(scanDir);
+  const after = await saved();
+  assert.deepEqual(after.rolloutSessions, links);
+  assert.deepEqual(after.threadIds, ["owner"]);
+});
+
+test("a coordinator failure saves worker descendants but excludes other Desktop tasks", async (t) => {
+  const { scanId, scanDir, state, db, command } = await createDeepScan(t);
+  const { directory, receipt, rollout } = await terminalSessions(
+    t,
+    state,
+    scanId,
+  );
+  await rollout("owner", 10);
+  await rollout("unrelated", 15, { parent: "owner" });
+  const cwd = join(scanDir, "artifacts", "deep_discovery");
+  await rollout("other", 20, { cwd });
+  // Directory lookup sorts these descendants ahead of their receipt-only root.
+  await rollout("analyst", 2, { parent: "assistant", cwd });
+  await rollout("assistant", 2, { parent: "comparison", cwd });
+  await rollout("comparison", 5, { cwd });
+  await rollout("worker", 5, { parent: "owner" });
+  await rollout("verifier", 3, { parent: "worker", cwd });
+  db.prepare(
+    "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
+  ).run(scanId, "discovery", "worker");
+  const fail = () =>
+    command("fail-deep-scan", {
+      scanId,
+      message: "interrupted",
+      deepStatus: "interrupted",
+    });
+  await receipt("comparison", { kind: "compare" });
+  // History without a saved index can still name a comparison. It must
+  // not turn that receipt into a traversal root for automatic feedback.
+  const unindexed = scanThreadFields(db, scanId);
+  assert.deepEqual(unindexed.rolloutSessions.at(-1), {
+    threadId: "comparison",
+    parentThreadId: null,
+  });
+  assert.deepEqual(unindexed.executionThreadIds, ["worker"]);
+  const saved = async () =>
+    (await command("get-scan", { scanId })).scan.rolloutSessions;
+  const initial = [
+    { threadId: "owner", parentThreadId: null },
+    { threadId: "worker", parentThreadId: "owner" },
+    { threadId: "analyst", parentThreadId: "assistant" },
+    { threadId: "assistant", parentThreadId: "comparison" },
+    { threadId: "comparison", parentThreadId: null },
+    { threadId: "verifier", parentThreadId: "worker" },
+  ];
+  await fail();
+  await unlink(join(directory, "comparison.json"));
+  assert.deepEqual(await saved(), initial);
+  // Replaying the stop preserves expired links and adds late receipts.
+  await unlink(join(state, "verifier.jsonl"));
+  await receipt("worker-retry", { kind: "discovery" });
+  await fail();
+  await rm(directory, { recursive: true });
+  assert.deepEqual(await saved(), [
+    ...initial,
+    { threadId: "worker-retry", parentThreadId: null },
+  ]);
+});
+
+test("an unavailable session index cannot roll back scan completion", async (t) => {
+  const { registerDraft, command, openDatabase } =
+    await createWorkbenchFixture(t);
+  const { scanId } = await registerDraft("interrupted-index");
+  await command("set-scan-thread", { scanId, threadId: "owner" });
+  openDatabase()
+    .exec(`CREATE TRIGGER fail_index BEFORE INSERT ON scan_session_links
+    BEGIN SELECT RAISE(ROLLBACK,'index unavailable'); END`);
+  const { scan } = await command("complete-scan", { scanId });
+  assert.equal(scan.progress.status, "complete");
+  assert.deepEqual(scan.rolloutSessions, [
+    { threadId: "owner", parentThreadId: null },
+  ]);
+});
+
+test("unreadable links do not select another log or hide registered sessions", async (t) => {
+  const { db } = await sessionUsage(t, "standard");
+  db.prepare(
+    "INSERT INTO scan_session_links VALUES (?, 'other', CAST(x'FF' AS TEXT))",
+  ).run(id);
+  const expected = [{ threadId: "scan-parent", parentThreadId: null }];
+  assert.deepEqual(scanThreadFields(db, id).rolloutSessions, expected);
+  db.exec(
+    "ALTER TABLE scan_session_links RENAME COLUMN parent_thread_id TO damaged",
+  );
+  assert.deepEqual(scanThreadFields(db, id).rolloutSessions, expected);
+});
+
+test("saved Deep worker receipts never become validator roots on retry", async (t) => {
+  const { scanId, state, command } = await createDeepScan(t);
+  const { directory, receipt } = await terminalSessions(t, state, scanId);
+  await receipt("worker", { kind: "discovery" });
+  const stop = () => command("cancel-scan", { scanId, threadId: "owner" });
+  await stop();
+  await stop();
+  await rm(directory, { recursive: true });
+  const { scan } = await command("get-scan", { scanId });
+  assert.deepEqual(scan.rolloutSessions, [
+    { threadId: "owner", parentThreadId: null },
+    { threadId: "worker", parentThreadId: null },
+  ]);
+  assert.equal(scan.usage.byRole.workers.totalTokens, 5);
+  assert.equal(scan.usage.byRole.parent.totalTokens, 0);
+});
 
 async function indexedUsage(t: TestContext, mode: string) {
   const fixture = await sessionUsage(t, mode);

@@ -445,7 +445,9 @@ See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents
 ### xAI Responses API
 
 For streaming requests to `https://api.x.ai/v1`, the SDK starts a temporary
-adapter on `127.0.0.1`. It exposes the collaboration and Codex Security MCP
+adapter on `127.0.0.1`. Codex sends a per-adapter token from its process
+environment in a header that the adapter removes before forwarding to xAI.
+The adapter exposes the collaboration and Codex Security MCP
 tools as functions and replays plaintext subagent messages with their sender
 and recipient. The adapter sets `features.incremental_tools=false` so each
 request includes the current tool catalog, including when a worker resumes.
@@ -1382,6 +1384,11 @@ codex-security scan-components . \
   --output-dir /path/outside/project/results
 ```
 
+Automatic planning skips `scan.exclude_paths` when building the inventory.
+A component such as `Other files` can still name a parent directory that
+contains excluded paths. Use the same configuration when scanning a saved plan
+to keep those exclusions in effect.
+
 Automatic planning and finding matching use the scan's provider and proxy
 settings. With an OpenAI API key, they check the dedicated Codex Security
 home for workspace policy, including on the first run.
@@ -1407,8 +1414,10 @@ Existing absolute paths inside the repository are also accepted.
 ```
 
 Automatic planning respects Git ignore rules and includes omitted inventory
-files in `Other files` components. Large inventories require multiple planning
-calls and may produce more components. Planning leaves source unchanged.
+files in `Other files` components. Files in initialized submodules and nested Git
+repositories are included, using each repository's own ignore rules. Large
+inventories require multiple planning calls and may produce more components.
+Planning leaves source unchanged.
 
 Each component saves artifacts under `component-N/`. Combined `findings.json`
 groups high-confidence root-cause matches, keeping original IDs and the highest
@@ -1556,14 +1565,46 @@ ignores directory symlinks.
 | PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`                                                  |
 | Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
 | crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
-| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
+| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | Direct dependencies in the project’s `pom.xml` files                        |
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
-(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`.
+(`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
+reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
+
+For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
+and parent POMs that are in the checkout. It checks inherited direct
+dependencies using each child's overrides. It supports exact parent versions
+and common parent version ranges, and warns when a ranged parent is unresolved.
+It never downloads a remote parent or an imported BOM. If a dependency's version
+comes from one, or from a version range, the CLI warns that it did not check
+that dependency. Codex accepts project and parent coordinates such as
+`${project.version}` and `${pom.parent.artifactId}`. For a bare name like
+`${version}`, a POM property takes precedence. Without a known property, Codex
+uses the coordinate only if it can read every parent and no profile in those
+POMs defines that property.
+
+Codex reads each top-level build's explicit `modules` and skips
+matching POMs and main artifacts they supply. A module shared by multiple
+builds skips an artifact only when all of them supply it. This assumes the
+build starts at the top-level POM. Codex still checks dependencies with a
+classifier or system path and dependencies from independent projects.
+Dependencies declared in profiles, dependencies of plugins and transitive
+dependencies are not read.
+
+For npm and pnpm, Codex recognizes the `/packages/` tarball layout on
+`cdn.npmmirror.com` when the path names the locked package and version.
+For a pnpm direct install keyed by `name@https://…`, the `packages` entry
+must include that version and repeat the same URL in `resolution.tarball`.
+An importer or snapshot URL alone is insufficient. The same `/packages/`
+layout on a private server does not establish a public npm release.
 
 A lockfile can include versions for other platforms or development tools.
-A Go build can select a higher version than a `go.mod` requirement. The
-reviewer checks how the application uses the affected code before reporting a finding.
+A Go build can select a higher version than a `go.mod` requirement. Codex
+does not read `go.work`. If the first part of a module path has no dot and
+`go.mod` supplies no replacement, Codex warns and checks the remaining
+requirements by default. With `--on-lead-resolution-failure=fail`, the scan
+stops because `go.work` could replace that requirement with a published module.
+The reviewer checks how the application uses the affected code before reporting a finding.
 
 Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
 and matches versions locally. It sends no package names or versions to OSV
@@ -1641,6 +1682,8 @@ Standard discovery, threat modeling and OSV and EPSS downloads. It stops
 before model work if no active results remain. Codex accepts active `fail` (default) and `review`
 results at any severity. It ignores absent results and accepted suppressions.
 Unreadable reports, malformed JSON and unsupported versions stop setup.
+Include rules and results in the report. Codex ignores links to external
+taxonomies such as CWE and rejects references to other external property files.
 
 If a project sets
 [`scan.inputs`](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#settings),
@@ -1733,7 +1776,9 @@ hours. Explicit settings override lower-priority configuration across units.
 At the winning source, conflicting minute/hour durations are errors; equivalent
 durations are accepted.
 Set `stopAfterConsecutiveErrors` in the SDK or
-`scan.deep.stop_after_consecutive_errors` in a project file; it has no CLI flag.
+`scan.deep.stop_after_consecutive_errors` in a project file. It limits consecutive
+failed workers and consecutive failed draft calls within each worker attempt.
+There is no CLI flag for this setting.
 `--codex` does not configure deep-scan settings. `--stop-after-no-new` counts
 consecutive runs without new issues. See
 [Deep settings and limits](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-settings-and-limits).
@@ -2161,7 +2206,11 @@ models on Bedrock use [AWS pricing for the model, inference route, and region](h
 For managed OpenAI models on Vertex AI, see [Google Cloud Vertex AI cost estimates](#google-cloud-vertex-ai-cost-estimates).
 The short/long-context range estimates usage at published rates. Other service
 tiers, account discounts, and ChatGPT subscription allowance are outside that
-estimate. Models without known prices have no estimate.
+estimate. Models without known prices have no estimate. For direct OpenAI
+requests to GPT-6.2 Astra, GPT-6.3 Astra, GPT-6.1 Terra and GPT-6.2 Cyber,
+the cost range and `--max-cost` use the 30-minute cache write rate.
+A 12-hour write costs twice as much. Actual charges can exceed the
+displayed range and your spending limit.
 The component dashboard marks the subtotal as partial if any component lacks
 a price or complete usage. If no component has an estimate, it shows
 `unavailable` once a measurement arrives or a component finishes.
@@ -2244,7 +2293,10 @@ cs dependency alerts ./project > alerts.sarif
 The command writes SARIF 2.1.0 to standard output and warnings to standard
 error. It counts repeated pnpm releases once and skips conflicting IDs.
 Each result points to the files that establish the affected version. Review
-the match to determine whether the vulnerable code is reachable.
+the match to determine whether the vulnerable code is reachable. For
+[relative pnpm tarballs](dependency-scans.md#check-coverage), the SARIF
+message lists versions whose lockfile does not establish that they came
+from the public npm registry.
 
 ## Review one system across repositories
 
@@ -2352,6 +2404,28 @@ are identical. That command requires two completed scans of the same repository
 target. Recreating a checkout at the same path does not restore its identity.
 
 Bulk scans use clean shallow checkouts and support repository/path scopes.
+Rewritten paths and URLs must be valid UTF-8. Local paths must resolve to the
+same path after Git URL rewrites. Remote repositories must use HTTPS or SSH
+after rewrites. Git's transport restrictions still apply. Bulk checkout commands
+omit the model API key variables recognized by the CLI. The Git fetch process
+receives `GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, and `GITHUB_ENTERPRISE_TOKEN` only when Git resolves the
+repository to HTTPS on the selected GitHub host. For CSV input this host defaults
+to `github.com`. Set `GH_HOST` for GitHub Enterprise or `CODEX_SECURITY_GIT_HOST`
+for a containerized scan.
+
+For the AWS CLI CodeCommit credential helper, bulk checkout scopes
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`AWS_SECURITY_TOKEN`, `AWS_SHARED_CREDENTIALS_FILE`,
+`AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`,
+`AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` to HTTPS fetches on port 443 at
+regional CodeCommit hosts under `amazonaws.com`, `amazonaws.com.cn`, or
+`amazonaws.eu`. This includes FIPS and VPC endpoints. Other settings, including
+`AWS_CONFIG_FILE`, remain available to Git. Git HTTP redirects are disabled for
+fetches receiving any of these GitHub or AWS variables. Use the final repository
+URL for those fetches.
+
 Bulk checkout, scan, and recovery processes select host tools outside every local
 source and campaign checkout. If Git resolves a CSV entry `project` to
 `project.git`, the campaign excludes tools in `project.git`. For linked
@@ -3351,6 +3425,18 @@ distinct last update. Use the full scan ID for both commands.
 codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
+
+`scans show SCAN_ID --json` includes `rolloutSessions`. Each entry has a
+`threadId` and a `parentThreadId` that is `null` when the parent is unknown.
+History includes registered threads, scan-specific usage receipts and verified
+descendants of dedicated scan sessions. A shared Desktop conversation can
+contain other tasks, so its children need their own scan association.
+
+When a scan completes, fails, or is canceled, local history retains the observed
+IDs and links even if you replace the output directory or remove the receipts.
+Older scans depend on the registrations and receipts still available.
+To keep events, export `scans logs SCAN_ID --json` before the native logs expire.
+Keep exports private because they can include prompts and source code.
 
 For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those
@@ -4386,6 +4472,17 @@ Both providers return `pullRequest: { branch, url }` and reuse existing
 reviews only for the same project and commit. Supplied issues, including
 Linear imports, require a clean working tree and index.
 
+Standard mode honors Git commit signing settings. During patch publication,
+local Git commands omit named credential environment variables, including
+`GOOGLE_APPLICATION_CREDENTIALS` and AWS session credentials. If your signer
+needs them, `--create-pr` can stop on the patch branch with the edits available.
+Review the working tree, staging, Git configuration, hooks, and filters before
+using a trusted environment with signing credentials. Stage any new patch
+files, then run
+`git commit --only -S -- PATH...` with the reviewed paths. Push the signed commit
+and open the draft manually. A failed signing attempt leaves no `--resume-pr`
+receipt.
+
 Standard mode publishes only changes verified in the same turn as the saved
 finding. If the tree to publish differs from a finding's reviewed tree, the
 CLI checks that finding again in an isolated checkout. It rechecks every
@@ -4399,8 +4496,15 @@ unrelated to the fix. Submodules remain uninitialized in the checkout.
 If the verifier cannot confirm every fix, the CLI keeps the local edits and
 stops before creating the commit.
 
-Multi-pass commits only accepted changes with `git commit-tree`, which skips
-local commit hooks. Run required checks separately before publishing.
+Both patch modes skip Git hooks and filesystem monitors during local snapshots
+and commits. Run required checks separately. If Git needs a custom clean
+filter, the local operation can fail. Snapshots compare hydrated Git LFS files
+without running LFS filters or extensions. If the patch adds or modifies an LFS
+file, `--create-pr` stops before creating a branch or commit and keeps the
+edits. Review and stage the patch with Git LFS, then commit and push it
+manually. Automatic pushes retain normal authentication and pre-push hooks.
+
+Multi-pass commits only accepted changes with `git commit-tree`.
 
 Assessment and publication use the same Git tree. If selected files have
 prior edits or change during assessment, the CLI leaves the patch for review.

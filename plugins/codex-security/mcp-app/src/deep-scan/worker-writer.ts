@@ -1,12 +1,42 @@
+import type { McpToolCallItem } from "@openai/codex-sdk";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { executablePathForSpawn } from "../executable-path.js";
-import { asRecord as record } from "../record.js";
+import { asRecord as record, isRecord } from "../record.js";
 import type { JsonObject as JsonRecord } from "../types.js";
+import type { DraftSubmissionFailure } from "./types.js";
 import { ConfirmedWriterUnavailableError } from "./errors.js";
 import type { DeepScanPermissionProfilePreflightOptions } from "./permission-profile-preflight.js";
 
 export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
+// A failed MCP call can have an incomplete result.
+export function toolMessages(result: unknown, error?: unknown): string[] {
+  const messages = [record(error)?.message];
+  const content = record(result)?.content;
+  if (Array.isArray(content))
+    for (const block of content)
+      if (isRecord(block) && block.type === "text") messages.push(block.text);
+  return messages.filter(
+    (text): text is string => typeof text === "string" && text.length > 0,
+  );
+}
+
+export class InvalidWorkerDraft extends Error {
+  static readonly code = "invalid_worker_draft";
+
+  static classify({ result, error }: McpToolCallItem): DraftSubmissionFailure {
+    // MCP rejects schema errors before our handler can attach its error code.
+    const source = result == null ? "Mcp error:" : "MCP error";
+    const prefix = `${source} -32602: Input validation error: Invalid arguments for tool ${WORKER_DRAFT_TOOL}:`;
+    return record(result?.structured_content)?.code === this.code ||
+      toolMessages(result, result == null ? error : undefined).some((text) =>
+        text.startsWith(prefix),
+      )
+      ? "rejected"
+      : "transport";
+  }
+}
+
 export type WriterUnavailable = "missing" | { detail: string };
 
 // Extract only visibility settings. In particular, transport and provider

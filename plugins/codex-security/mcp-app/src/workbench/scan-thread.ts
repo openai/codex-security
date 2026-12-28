@@ -133,6 +133,32 @@ export function threads(ids: (string | null)[]) {
   );
 }
 
+export type SessionLinks = Map<string, string | null>;
+
+// This optional write runs after the scan state commits. Reconciliation
+// without native logs must not erase an earlier verified parent.
+export function saveScanSessions(
+  db: DatabaseSync,
+  scanId: string,
+  links: SessionLinks,
+) {
+  if (!links.size) return;
+  try {
+    db.prepare(
+      `INSERT INTO scan_session_links(scan_id, thread_id, parent_thread_id)
+      SELECT ?, key, value FROM json_each(?) WHERE key != ''
+      ON CONFLICT(scan_id, thread_id) DO UPDATE SET
+        parent_thread_id=excluded.parent_thread_id
+        WHERE parent_thread_id IS NULL AND excluded.parent_thread_id IS NOT NULL`,
+    ).run(scanId, JSON.stringify(Object.fromEntries(links)));
+  } catch (error) {
+    console.error(
+      "Could not save scan session relationships:",
+      (error as Error).message,
+    );
+  }
+}
+
 export function scanThreadFields(database: DatabaseSync, scanId: string) {
   const { owners, workers, dedicated } = scanThreads(database, scanId);
   const row = database
@@ -143,6 +169,8 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
     FROM scans WHERE id=?`,
     )
     .get(scanId)!;
+  const links: SessionLinks = new Map();
+  for (const id of threads([...owners, ...workers])) links.set(id, null);
   if (row.file instanceof Uint8Array && row.file.length) {
     try {
       const begin = timestamp(row.started_at);
@@ -155,6 +183,7 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
           begin,
           end,
           true,
+          links,
         );
         workers.push(...[...sessionIds].sort(compareCodePoints));
       }
@@ -162,8 +191,29 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
       // Unavailable usage telemetry must not prevent opening a saved scan.
     }
   }
+  const threadIds = [...threads([...owners, ...workers])];
+  try {
+    const read = scanTextReader(database);
+    for (const row of database
+      .prepare(
+        `SELECT ${textColumn("thread_id")} AS thread, ${textColumn("parent_thread_id")} AS parent
+         FROM scan_session_links WHERE scan_id=? ORDER BY thread_id`,
+      )
+      .all(scanId)) {
+      const id = read(row.thread);
+      const parent = read(row.parent);
+      // A damaged parent must not match a parentless native session.
+      if (id && (row.parent === null || parent)) links.set(id, parent);
+    }
+  } catch {
+    // Older or damaged indexes must not prevent reading or completing a scan.
+  }
   return {
-    threadIds: [...threads([...owners, ...workers])],
+    threadIds,
+    rolloutSessions: Array.from(links, ([threadId, parentThreadId]) => ({
+      threadId,
+      parentThreadId,
+    })),
     executionThreadIds: [
       ...threads(dedicated ? [owners[0], ...workers] : workers),
     ],

@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -33,7 +34,11 @@ import {
   savedScan,
   resultWithFindings,
 } from "./cli-fixtures.js";
-import { git as gitIn, initGitFixture } from "./git-fixture.js";
+import {
+  git as gitIn,
+  initGitFixture,
+  trackLfsPointers,
+} from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { readJsonLines } from "./support/json.js";
 import { proxyInvocation } from "./support/native-skill.js";
@@ -1040,6 +1045,172 @@ describe("patch outcomes", () => {
     },
   );
 
+  test("standard snapshots skip local hooks and recognize hydrated LFS assets", async () => {
+    await using f = await repositoryFixture();
+    const data = trackLfsPointers(f.directory);
+    await writeFile(f.path("asset.bin"), data);
+    f.git("config", "core.fsmonitor", "echo ran > .git/callback && false");
+    await mkdir(f.path(".git/hooks"), { recursive: true });
+    await writeFile(
+      f.path(".git/hooks/post-index-change"),
+      "#!/bin/sh\necho ran > .git/callback\n",
+      { mode: 0o755 },
+    );
+    await f.expectChanges(["app.ts"], () => f.write("app.ts"));
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(f.path("asset.bin"))).toEqual(data);
+  });
+
+  test.each(["hydrated", "pointer", "raw"])(
+    "publication preserves unchanged LFS extensions and stops before committing new LFS content (%s)",
+    async (kind) => {
+      await using f = await repositoryFixture();
+      const content = "original";
+      const pointer = [
+        "version https://git-lfs.github.com/spec/v1",
+        `ext-0-transform sha256:${hash("sha256", content)}`,
+        `oid sha256:${hash("sha256", content.toUpperCase())}`,
+        `size ${content.length}\n`,
+      ].join("\n");
+      await f.write("extended.bin", pointer);
+      const readable = pointer.replace("size ", "\nsize +") + "\n";
+      await f.write("readable.bin", readable);
+      trackLfsPointers(f.directory);
+      await f.write("extended.bin", content);
+      f.git(
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/fixture.git",
+      );
+      const head = f.git("rev-parse", "HEAD");
+      const index = await readFile(f.path(".git/index"));
+      const changed = kind === "pointer" ? readable : "changed";
+      const saved = kind === "raw";
+      if (saved)
+        await f.write(
+          ".gitattributes",
+          "*.bin filter=lfs -text\nasset.bin -filter\n",
+        );
+      const args = saved ? ["--scan", "scan-1"] : ["issue"];
+      const outcome = await f.patch([...args, "--create-pr"], {
+        ...(saved ? patchBatch(f.directory, 1) : {}),
+        onCodex: async (_args, output) => {
+          if (output?.command === "verify-fix") {
+            output.stdout.write(
+              JSON.stringify({
+                results: [
+                  {
+                    id: "occ_1",
+                    status: "fixed",
+                    evidence: "Checked selected tree.",
+                  },
+                ],
+              }),
+            );
+            return 0;
+          }
+          // A local override need not match the attributes in the published tree.
+          if (saved) {
+            completePatch(output, { files: ["asset.bin"] });
+          } else if (kind === "pointer") {
+            await mkdir(f.path(".git/info"), { recursive: true });
+            await f.write(".git/info/attributes", "asset.bin -filter\n");
+          }
+          await f.write("asset.bin", changed);
+          return 0;
+        },
+        onRepositoryCommand: (command, args, repository, options) => {
+          if (command !== "git" || args[0] === "push")
+            throw new Error("Unexpected publication");
+          return runRepositoryCommand(command, args, repository, options);
+        },
+      });
+      expect(outcome.status).toBe(2);
+      expect(outcome.result.error.message).toContain("Git LFS");
+      expect(outcome.result.files).toEqual(["asset.bin"]);
+      expect(f.git("branch", "--show-current")).toBe("main");
+      expect(f.git("rev-parse", "HEAD")).toBe(head);
+      expect(await readFile(f.path(".git/index"))).toEqual(index);
+      expect(await readFile(f.path("asset.bin"), "utf8")).toBe(changed);
+      expect(await readFile(f.path("extended.bin"), "utf8")).toBe(content);
+    },
+  );
+
+  test("local commits skip hooks while an explicit push keeps its authenticated hook", async () => {
+    await using f = await repositoryFixture();
+    const remote = join(dirname(f.directory), "remote.git");
+    f.git("init", "--quiet", "--bare", remote);
+    f.git("config", "user.name", "Fixture");
+    f.git("config", "user.email", "fixture@example.com");
+    f.git("config", "core.hooksPath", ".git/hooks");
+    const callback = f.path(".git/configured-hook");
+    f.git("config", "hook.Check.command", "printf ok > .git/configured-hook");
+    for (const event of ["pre-commit", "reference-transaction", "pre-push"])
+      f.git("config", "--add", "hook.Check.event", event);
+    // Older Git versions ignore named hooks. Compare push with a native run.
+    await writeFile(callback, "");
+    f.git("update-ref", "refs/heads/control", "HEAD");
+    const nativeResult = await readFile(callback, "utf8");
+    await writeFile(callback, "");
+    await mkdir(f.path(".git/hooks"), { recursive: true });
+    await writeFile(f.path(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
+    });
+    await writeFile(
+      f.path(".git/hooks/pre-push"),
+      '#!/bin/sh\ntest "$GH_TOKEN" = fixture && printf ok > .git/push-hook\n',
+      { mode: 0o755 },
+    );
+    await runRepositoryCommand(
+      "git",
+      ["commit", "--allow-empty", "-m", "fixture"],
+      f.directory,
+    );
+    await runRepositoryCommand(
+      "git",
+      ["update-ref", "refs/heads/control", "HEAD"],
+      f.directory,
+    );
+    expect(await readFile(callback, "utf8")).toBe("");
+    await runRepositoryCommand(
+      "git",
+      ["push", remote, "HEAD:refs/heads/patch"],
+      f.directory,
+      {
+        environment: { GH_TOKEN: "fixture" },
+      },
+    );
+    expect(await readFile(f.path(".git/push-hook"), "utf8")).toBe("ok");
+    expect(await readFile(callback, "utf8")).toBe(nativeResult);
+  });
+
+  test("standard snapshots recheck filter configuration after patching", async () => {
+    await using f = await repositoryFixture();
+    const index = await readFile(f.path(".git/index"));
+    const outcome = await f.patch(["issue"], {
+      onCodex: async () => {
+        f.git(
+          "config",
+          "filter.fixture.clean",
+          "echo ran > .git/callback && cat",
+        );
+        await f.write(".gitattributes", "app.ts filter=fixture\n");
+        await f.write("app.ts");
+        return 0;
+      },
+    });
+    expect(outcome.status).not.toBe(0);
+    expect(outcome.result.error.message).toContain("filter");
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(f.path(".git/index"))).toEqual(index);
+    expect(await readFile(f.path("app.ts"), "utf8")).toBe("fixed\n");
+  });
+
   test("local patch snapshots leave untracked contents out of the Git object store", async () => {
     await using f = await repositoryFixture();
     await mkdir(f.path("nested"));
@@ -1050,6 +1221,52 @@ describe("patch outcomes", () => {
     await f.expectChanges(["app.ts"], () => f.write("app.ts"));
     const updated = f.git("hash-object", "app.ts");
     expect(() => f.git("cat-file", "-e", updated)).toThrow();
+  });
+
+  test("standard snapshots refresh gitlinks without running submodule filters", async () => {
+    await using f = await repositoryFixture();
+    await mkdir(f.path("nested"));
+    f.git(
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--",
+      f.directory,
+      "dependency",
+    );
+    const child = f.path("dependency");
+    await writeFile(join(child, ".gitattributes"), "app.ts filter=fixture\n");
+    gitIn(child, "add", ".gitattributes");
+    gitIn(child, "commit", "-qm", "Track filter attributes");
+    f.git("add", "dependency");
+    f.git("commit", "-qm", "Track submodule");
+    const before = gitIn(child, "rev-parse", "HEAD");
+    gitIn(child, "commit", "--allow-empty", "-qm", "Advance submodule");
+    const after = gitIn(child, "rev-parse", "HEAD");
+    gitIn(child, "update-ref", "HEAD", before, after);
+    gitIn(
+      child,
+      "config",
+      "filter.fixture.clean",
+      "echo ran > ../.git/callback && cat",
+    );
+    await writeFile(join(child, "app.ts"), "changed!\n");
+    await utimes(join(child, "app.ts"), 1, 1);
+
+    await f.expectChanges(["root.txt"], () => f.write("root.txt"));
+    await f.expectChanges(
+      ["dependency", "nested/new.ts"],
+      async () => {
+        gitIn(child, "update-ref", "HEAD", after, before);
+        await f.write("nested/new.ts");
+      },
+      f.path("nested"),
+    );
+    await expect(readFile(f.path(".git/callback"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await readFile(join(child, "app.ts"), "utf8")).toBe("changed!\n");
   });
 
   test.each([
