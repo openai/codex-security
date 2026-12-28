@@ -1714,10 +1714,7 @@ describe("live scan cost tracking", () => {
       // An explicit refresh must report a newer receipt immediately, even
       // though it waits for session history before the next paid turn.
       tracker.recordUsage(basicUsage(2_000, 0));
-      let refreshed = false;
-      const refresh = tracker.refresh().then(() => {
-        refreshed = true;
-      });
+      const refresh = tracker.refresh();
       await setImmediate();
       expect(costs).toEqual([0.005, 0.01]);
 
@@ -1725,19 +1722,15 @@ describe("live scan cost tracking", () => {
       jest.advanceTimersByTime(1_000);
       await setImmediate();
       expect(costs).toEqual([0.005, 0.01, 0.015]);
-      expect(refreshed).toBe(false);
+      expect(Bun.peek.status(refresh)).toBe("pending");
 
       // Stop must bypass the throttle. The index and final receipt cover
       // the same thread, so the final cost is the cumulative total once.
       indexed = basicUsage(4_000, 0);
-      let stopped = false;
-      final = tracker.stop(indexed).then((snapshot) => {
-        stopped = true;
-        return snapshot;
-      });
+      final = tracker.stop(indexed);
       await setImmediate();
       expect(costs).toEqual([0.005, 0.01, 0.015, 0.02]);
-      expect(stopped).toBe(false);
+      expect(Bun.peek.status(final)).toBe("pending");
       expect(blocked.mock.calls.filter(([file]) => file === path)).toHaveLength(
         1,
       );
