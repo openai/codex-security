@@ -479,16 +479,17 @@ test("a conflicting checkpoint cannot vouch for its own revised evidence", async
   );
 });
 
+const reviewTask = (candidateId: string) => ({
+  deferred: [{ id: "review", ...generic, candidate: { candidateId } }],
+});
+
 for (const older of [false, true])
   test(`a task can use the new number of a finding${older ? " saved by an older version" : ""}`, async (t) => {
     const f = await fixture(t, "standard");
-    const task = (candidateId: string) => ({
-      deferred: [{ id: "review", ...generic, candidate: { candidateId } }],
-    });
     const published: FixtureFinding[] = [];
     for (const [i, id] of ["CAND-001", "CAND-003"].entries()) {
       const row = findingFor(id);
-      const review = i === 0 ? task(id) : {};
+      const review = i === 0 ? reviewTask(id) : {};
       const draft = { ...f.draft(review), findings: [row] };
       if (older) {
         // Older versions published anchors without the title.
@@ -499,10 +500,31 @@ for (const older of [false, true])
       } else await f.write(draft);
       await dateDraftFiles(f.root, 100 * (i + 1), true);
     }
-    await f.writeReviewState(task("CAND-003"));
+    await f.writeReviewState(reviewTask("CAND-003"));
     const { findings } = await readJson(f.findingsPath);
     assert.equal(findings.length, 1);
   });
+
+test("a task can use the new number of a finding with a new title", async (t) => {
+  const f = await fixture(t, "standard");
+  const saves = [
+    ["CAND-001", "Export lacks a check"],
+    ["CAND-003", "Export lacks a check"],
+    ["CAND-003", "Order export lacks an owner check"],
+    ["CAND-001", "Order export lacks an owner check"],
+  ] as const;
+  for (const [i, [id, title]] of saves.entries()) {
+    const draft = f.draft(i === 0 ? reviewTask(id) : {});
+    await f.write({ ...draft, findings: [{ ...findingFor(id), title }] });
+    await dateDraftFiles(f.root, 100 * (i + 1), true);
+  }
+  await f.writeReviewState(reviewTask("CAND-003"));
+  const { findings } = await readJson(f.findingsPath);
+  assert.deepEqual(
+    findings.map((row: FixtureFinding) => row.title),
+    [saves[3][1]],
+  );
+});
 
 test("an authored task-like anchor is ambiguous, even if it looks generated", async (t) => {
   const f = await fixture(t, "standard");

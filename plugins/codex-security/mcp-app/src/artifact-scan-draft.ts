@@ -2867,6 +2867,9 @@ function reconcileStandardCandidates(
   authored.reverse();
   const drafts = saved.map(({ input }) => input);
   if (submitted) drafts.unshift(submitted);
+  const titles = new Set(
+    drafts.flatMap(({ findings }) => findings.map(({ title }) => title)),
+  );
   function idsOf({ provenance, extensions }: CanonicalFinding) {
     const candidate = provenance.candidateId;
     const tracking = extensions?.candidateId;
@@ -3059,8 +3062,12 @@ function reconcileStandardCandidates(
       );
       const generated =
         projections.has(draft) &&
-        // Drafts from older versions have anchors without the title.
-        [wrong, candidateAnchor(wrong, row.title)].some((anchor) =>
+        // An anchor keeps the first title of its finding. Drafts from older
+        // versions have anchors without a title.
+        [
+          wrong,
+          ...titles.values().map((title) => candidateAnchor(wrong, title)),
+        ].some((anchor) =>
           isDeepStrictEqual(row.identity, {
             anchor: semanticIdentifier(anchor, wrong),
           }),
