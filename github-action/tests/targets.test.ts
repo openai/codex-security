@@ -83,6 +83,11 @@ test('a PR with multiple merge bases must not silently skip a changed file', asy
   const target = await resolveTarget(f.inputs({scope: 'diff', 'diff-base': base}), event);
   assert.equal(target.diffBase, base);
   assert.equal(target.emptyDiff, false);
+
+  // Updating from the target branch should recover the same diff without an override.
+  f.run('merge', '--no-edit', '-s', 'ours', base);
+  const updated = eventContext(f.run('rev-parse', 'HEAD'), 'pull_request', base);
+  assert.deepEqual(await resolveTarget(f.inputs(), updated), {...target, scannedSha: updated.sha});
 });
 test('GitHub Cloud matches HTTPS, SSH and SCP origin spellings for each event host', () => {
   for (const [host, sshUser] of [['github.com', 'git'], ['example-enterprise.ghe.com', 'example-enterprise']] as const) {
