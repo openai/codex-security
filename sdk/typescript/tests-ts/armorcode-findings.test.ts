@@ -82,6 +82,21 @@ const conflicts = [
   { ...equivalent, repository: { url: other } },
 ];
 
+test("ArmorCode maps INFO severity and lists each CWE once", () => {
+  const row = {
+    ...sast,
+    severity: "INFO",
+    cwe: ["20", 79, "CWE-129"],
+    cwesStrings: ["CWE-20", "CWE-79", "CWE-129"],
+  };
+  const [finding] = normalizeArmorCodeFindings([row]).findings;
+  expect(finding?.evidence).toMatchObject({
+    severity: "informational",
+    details: { weakness_ids: ["CWE-20", "CWE-79", "CWE-129"] },
+    source_data: row,
+  });
+});
+
 test("ArmorCode checks every repository field against the checkout", async () => {
   await using fixture = await checkout();
   await fixture.writeJson([equivalent]);

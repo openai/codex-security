@@ -37,7 +37,9 @@ export const packagePin = z.object({
   name: z.string().trim().min(1),
   version: z.string().trim().min(1),
 });
-export type PackagePin = z.infer<typeof packagePin>;
+export type PackagePin = z.infer<typeof packagePin> & {
+  unverifiedPnpmRegistry?: true;
+};
 export type InstalledPackage = PackagePin & {
   locations: string[];
   roots?: string[];
