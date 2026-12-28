@@ -483,32 +483,18 @@ export async function generateInventory(
       includePaths: ["."],
       excludePaths: exclusions,
     });
-    const selectedChanges = included
-      ? changes.filter(([path]) => included(path))
-      : changes;
-    const refs = selectedChanges.filter(
-      ([, status]) => mode === "revisions" || status === "D",
-    );
-    const samples = new Map(refs.map(([path], index) => [path, index]));
     const previewBytes = inventory
       ? 0
       : (options.previewBytes ?? PREVIEW_BYTES);
-    const blobs = await blobPreviews(
-      repo,
-      refs.map(([path, status]) => ({
-        name: `${status === "D" ? base : head}:${path}`,
-        previewBytes: status === "D" ? 0 : previewBytes,
-      })),
-    );
-    for (const [path, status] of selectedChanges) {
-      const index = samples.get(path);
-      if (index !== undefined) {
-        const sample = blobs[index];
-        if (!sample)
-          throw new Error(
-            `Unable to read committed diff blob: ${status === "D" ? base : head}:${path}`,
-          );
-        if (!sample.binary) addPath(path, sample.preview);
+    const requests = [];
+    for (const [path, status] of changes) {
+      if (included && !included(path)) continue;
+      if (mode === "revisions" || status === "D") {
+        requests.push({
+          path,
+          name: `${status === "D" ? base : head}:${path}`,
+          previewBytes: status === "D" ? 0 : previewBytes,
+        });
         continue;
       }
       const absolute = append(repo, path);
@@ -517,13 +503,20 @@ export async function generateInventory(
         inside(repo, canonical(absolute));
       } catch {
         // Ranking retains the path without reading outside the checkout.
-        if (!inventory) addPath(path, "");
+        if (!inventory) addPath(path);
         continue;
       }
       const [sample, binary] = sampleFile(absolute, {
         preview: previewBytes > 0,
       });
       if (!binary) addPath(path, renderTextPreview(sample, previewBytes));
+    }
+    const blobs = await blobPreviews(repo, requests);
+    for (const [index, { path, name }] of requests.entries()) {
+      const sample = blobs[index];
+      if (!sample)
+        throw new Error(`Unable to read committed diff blob: ${name}`);
+      if (!sample.binary) addPath(path, sample.preview);
     }
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
