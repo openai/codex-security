@@ -36,6 +36,7 @@ for (const module of [
   "multi-pass/turn",
   "multi-pass/workers",
   "multi-pass/workspace",
+  "preflight-helpers",
   "workbench/comparison-schema",
   "workbench/completion-time",
   "workbench/progress-phases",
