@@ -155,10 +155,7 @@ export async function startResponsesCompatProxy(
     },
   });
   const token = randomUUID();
-  async function handleRequest(
-    request: IncomingMessage,
-    response: ServerResponse,
-  ) {
+  async function handle(request: IncomingMessage, response: ServerResponse) {
     if (
       request.headers.host !== authority ||
       request.headers[adapterHeader] !== token ||
@@ -219,7 +216,7 @@ export async function startResponsesCompatProxy(
     }
   }
   const server = createServer((request, response) => {
-    void handleRequest(request, response).catch(() => response.destroy());
+    void handle(request, response).catch(() => response.destroy());
   });
   server.listen(0, "127.0.0.1");
   try {

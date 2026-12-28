@@ -1,6 +1,5 @@
 import { parseJson } from "../helpers/json";
 import { basename } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
 import type { TargetKind } from "../models";
@@ -8,6 +7,32 @@ import { isRecord } from "../record";
 import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
+
+export function expectedCoverageMode(
+  scan: Record<
+    "mode" | "diff_target_kind" | "recipe_json" | "scope",
+    SQLOutputValue
+  >,
+) {
+  if (scan.mode === "diff") {
+    switch (scan.diff_target_kind) {
+      case "commit":
+        return "commit";
+      case "range":
+        return "branch_diff";
+      case "working_tree":
+        return "working_tree";
+      default:
+        throw new Error(
+          "This migrated diff scan does not have a validated change set.",
+        );
+    }
+  }
+  const target = scanRecipe(scan)?.target;
+  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
+    return "scoped_path";
+  return scan.mode === "deep" ? "deep_repository" : "repository";
+}
 
 export function storedDiffTarget(row: Row) {
   if (!row.diff_target_kind) return null;
@@ -38,7 +63,7 @@ export function isPathList(value: unknown): value is string[] {
 }
 
 // Registration treats empty segments and "." as aliases, but preserves "..".
-function registeredPathParts(path: string) {
+export function registeredPathParts(path: string) {
   return path.split("/").filter((part) => part && part !== ".");
 }
 
@@ -118,66 +143,4 @@ export function scanContract(scan: Row, recipe = scanRecipe(scan)) {
         : {}),
     },
   };
-}
-
-export function manifestBound(scan: Row, saved: Record<string, unknown>) {
-  const { target, scope } = saved;
-  if (saved.id !== scan.id || !isRecord(target) || !isRecord(scope))
-    return false;
-  const expected = scanContract(scan);
-  if (
-    target.targetId !== expected.target.targetId ||
-    target.displayName !== expected.target.displayName ||
-    !expected.target.allowedKinds.some((kind) => kind === target.kind)
-  )
-    return false;
-  if (scan.mode === "diff") {
-    if (
-      !scan.diff_target_kind ||
-      target.baseRevision !== scan.diff_base_revision ||
-      target.headRevision !== scan.diff_head_revision ||
-      (scan.diff_target_kind === "working_tree" &&
-        target.snapshotDigest !== scan.diff_content_digest)
-    )
-      return false;
-  } else {
-    if (
-      scan.target_revision !== "unversioned" &&
-      target.revision !== scan.target_revision
-    )
-      return false;
-    if (
-      scan.target_snapshot_digest !== null &&
-      target.kind !== "git_revision" &&
-      target.snapshotDigest !== scan.target_snapshot_digest
-    )
-      return false;
-    if (
-      !isDeepStrictEqual(
-        scope.includePaths,
-        expected.scope.requiredIncludePaths,
-      )
-    )
-      return false;
-  }
-  if (
-    !isDeepStrictEqual(
-      scope.excludePaths,
-      expected.scope.requiredExcludePaths,
-    ) ||
-    !isPathList(scope.includePaths)
-  )
-    return false;
-  const prefix = registeredPathParts(String(scan.scope));
-  return (
-    !String(scan.scope).startsWith("/") &&
-    scope.includePaths.every((path) => {
-      const names = registeredPathParts(path);
-      return (
-        !path.startsWith("/") &&
-        !names.includes("..") &&
-        prefix.every((part, i) => part === names[i])
-      );
-    })
-  );
 }
