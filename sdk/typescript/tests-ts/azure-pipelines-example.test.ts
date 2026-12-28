@@ -72,12 +72,11 @@ function runStep(
   scanFiles: string[] = [],
 ) {
   const directory = temporaryDirectories.create("codex azure example ");
-  for (const child of ["repository with spaces", "scan", "reports"]) {
-    mkdirSync(join(directory, child));
-  }
-  for (const file of scanFiles) {
+  mkdirSync(join(directory, "repository with spaces"));
+  if (step !== scan)
+    for (const child of ["scan", "reports"]) mkdirSync(join(directory, child));
+  for (const file of scanFiles)
     writeFileSync(join(directory, "scan", file), "synthetic fixture");
-  }
   // Git Bash accepts forward-slash drive paths on Windows.
   const root = directory.replaceAll("\\", "/");
   const result = runWorkflowScript(
@@ -164,14 +163,14 @@ test("keeps the CLI diagnostic for an unknown ref", () => {
 
 test("rejects a withheld or empty diff revision without invoking the CLI", () => {
   const result = runStep(scan, { SCAN_MODE: "diff" });
-  expect(readdirSync(result.directory)).not.toContain("arguments");
+  const files = readdirSync(result.directory);
+  for (const path of ["arguments", "scan", "reports"])
+    expect(files).not.toContain(path);
   expect(result.status).toBe(2);
   expect(result.stdout).toBe("");
   expect(result.stderr).toBe(
     "Diff scans require a nonempty base revision without Azure macros.\n",
   );
-  expect(readdirSync(join(result.directory, "reports"))).toEqual([]);
-  expect(readdirSync(join(result.directory, "scan"))).toEqual([]);
 });
 
 const diagnostic = "##vso[task.setvariable variable=synthetic]unexpected\n";
