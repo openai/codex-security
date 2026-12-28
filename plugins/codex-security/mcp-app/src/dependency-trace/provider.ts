@@ -59,10 +59,10 @@ function checkoutPath(root: string, file: string) {
 }
 
 class OpenGrepOutputLimitError extends Error {}
-const PROJECT_CONFIG_GLOB =
-  "{*.yaml,*.yml,*.json,*.toml,*.tf,*.hcl,BUILD,BUILD.bazel,*.bzl,Dockerfile,Dockerfile.*,*.Dockerfile,Containerfile,Containerfile.*}";
-const MANIFEST_GLOB =
-  "{package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock,Cargo.toml,Cargo.lock,go.mod,go.sum,pyproject.toml,uv.lock,poetry.lock,Pipfile,Pipfile.lock,requirements*.txt,setup.cfg,setup.py,Dockerfile,*.Dockerfile,Containerfile,*.Containerfile,BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,WORKSPACE,WORKSPACE.bazel,*.bzl,Gemfile,Gemfile.lock,pom.xml,build.gradle,build.gradle.kts,gradle.lockfile}";
+const CONTAINER_CONFIG_PATTERNS =
+  "Dockerfile,Dockerfile.*,*.Dockerfile,Containerfile,Containerfile.*";
+const PROJECT_CONFIG_GLOB = `{*.yaml,*.yml,*.json,*.toml,*.tf,*.hcl,BUILD,BUILD.bazel,*.bzl,${CONTAINER_CONFIG_PATTERNS}}`;
+const MANIFEST_GLOB = `{package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock,Cargo.toml,Cargo.lock,go.mod,go.sum,pyproject.toml,uv.lock,poetry.lock,Pipfile,Pipfile.lock,requirements*.txt,setup.cfg,setup.py,${CONTAINER_CONFIG_PATTERNS},*.Containerfile,BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,WORKSPACE,WORKSPACE.bazel,*.bzl,Gemfile,Gemfile.lock,pom.xml,build.gradle,build.gradle.kts,gradle.lockfile}`;
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const languages: Record<string, string> = {
   ".go": "go",
