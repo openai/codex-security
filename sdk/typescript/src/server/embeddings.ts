@@ -244,10 +244,12 @@ function poolVectors(chunks: Chunk[], data: unknown, dimensions: number): void {
   if (!Array.isArray(data) || data.length !== chunks.length) {
     throw invalidEmbeddingResponse();
   }
-  const seen = new Set<number>();
-  for (const item of data) {
-    const index: unknown = item?.index;
-    const embedding: unknown = item?.embedding;
+  // With equal counts, finding every input index also rules out duplicates.
+  const embeddings = new Map(
+    data.map((item) => [item?.index, item?.embedding]),
+  );
+  for (const [index, { vector, input }] of chunks.entries()) {
+    const embedding: unknown = embeddings.get(index);
     if (!Array.isArray(embedding)) throw invalidEmbeddingResponse();
     if (embedding.length !== dimensions) {
       throw invalidEmbeddingResponse(
@@ -255,20 +257,11 @@ function poolVectors(chunks: Chunk[], data: unknown, dimensions: number): void {
       );
     }
     if (
-      typeof index !== "number" ||
-      !Number.isInteger(index) ||
-      index < 0 ||
-      index >= chunks.length ||
-      seen.has(index) ||
-      !embedding.every(
-        (value: unknown) => typeof value === "number" && Number.isFinite(value),
-      ) ||
+      !embedding.every(Number.isFinite) ||
       embedding.every((value) => value === 0)
     ) {
       throw invalidEmbeddingResponse();
     }
-    seen.add(index);
-    const { vector, input } = chunks[index]!;
     const weight = typeof input === "string" ? 1 : input.length;
     for (let dimension = 0; dimension < embedding.length; dimension++) {
       vector[dimension] =
