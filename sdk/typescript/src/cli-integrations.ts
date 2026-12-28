@@ -125,6 +125,17 @@ export const INSPECTION_FLAGS = Object.entries(inspectionOptions).flatMap(
     return "short" in option ? ["-" + option.short, flag] : [flag];
   },
 );
+export function optionSpelling(name: string) {
+  return name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+}
+
+export function unwrapOption(field: unknown): unknown {
+  while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
+    field = field.unwrap();
+  }
+  return field;
+}
+
 const outputOptions = { ...formatOptions, ...inspectionOptions };
 const options: ParseArgsOptionsConfig = { ...outputOptions };
 // Node only needs token boundaries. Incur parses the original arguments,
@@ -133,8 +144,8 @@ for (const [name, field] of Object.entries({
   ...skillsAddOptions.shape,
   ...mcpAddOptions.shape,
 })) {
-  options[name === "noGlobal" ? "no-global" : name] = {
-    type: field.unwrap().type === "boolean" ? "boolean" : "string",
+  options[optionSpelling(name)] = {
+    type: unwrapOption(field) instanceof z.ZodBoolean ? "boolean" : "string",
     ...(name === "command" ? { short: mcpAlias.command } : {}),
   };
 }
@@ -156,12 +167,9 @@ export function firstNonGlobal(
     const value = argv[index]!;
     const [flag] = value.split("=", 1);
     if (FRAMEWORK_VALUE_OPTIONS.has(flag!)) {
-      if (
-        !value.includes("=") &&
-        (argv[index + 1] === undefined || argv[index + 1]!.startsWith("-"))
-      )
-        break;
-      index += value.includes("=") ? 1 : 2;
+      if (value.includes("=")) index++;
+      else if (argv[index + 1]?.startsWith("-") === false) index += 2;
+      else break;
     } else if (
       INSPECTION_FLAGS.includes(value) ||
       OUTPUT_SWITCHES.includes(scan ? value.replace(/^--no-/u, "--") : value)
@@ -533,10 +541,10 @@ export async function serveIntegration(
     cliOptions,
     manifest ? undefined : { output, plain, full },
   );
+  const section = group === "mcp" ? mcp : skills;
+  const [, verb] = positionals;
   if (integration) {
-    const section = group === "mcp" ? mcp : skills;
-    const [, verb, ...extra] = positionals;
-    if (literalArgs.length || extra.length)
+    if (literalArgs.length || positionals.length > 2)
       throw new Error(
         `Unexpected positional argument for ${group}${verb ? " " + verb : ""}.`,
       );
@@ -562,8 +570,6 @@ export async function serveIntegration(
     return true;
   }
   if (!integration) return false;
-  const section = group === "mcp" ? mcp : skills;
-  const [, verb] = positionals;
   if (!verb && !values["version"]) {
     const invalid = tokens.find(
       (token) =>

@@ -120,6 +120,8 @@ import {
 import { Cli, Errors, Filter, Formatter, Mcp, z } from "incur";
 import {
   cliOutputFormats,
+  optionSpelling,
+  unwrapOption,
   completeCli,
   completionShell,
   firstNonGlobal,
@@ -10128,10 +10130,7 @@ export async function main(
       }
       const equals = value.indexOf("=");
       const option = equals < 0 ? value : value.slice(0, equals);
-      const canonicalOption = option.replace(
-        /[A-Z]/g,
-        (letter) => `-${letter.toLowerCase()}`,
-      );
+      const canonicalOption = optionSpelling(option);
       const spacedBoolean =
         equals < 0 && /^(true|false)$/i.test(argv[index + 1] ?? "");
       if (commandPath === "validate" && canonicalOption === "--package") {
@@ -10722,7 +10721,7 @@ function normalizeImportArguments(
     const token = argv[index]!;
     const equals = token.indexOf("=");
     const name = equals < 0 ? token : token.slice(0, equals);
-    const flag = name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+    const flag = optionSpelling(name);
     let value = equals < 0 ? argv[index + 1] : token.slice(equals + 1);
     let canonical = providerAliases[flag] ?? flag;
     if (scanImport && (flag === "--csv" || flag === "--json")) {
@@ -10915,7 +10914,7 @@ function cliOptionName(flag: string): string {
 }
 
 function cliOptionFlag(key: string): string {
-  return `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+  return "--" + optionSpelling(key);
 }
 
 function cliOptionTokens(options: Record<string, unknown>): string[] {
@@ -10934,13 +10933,6 @@ function cliOptionTokens(options: Record<string, unknown>): string[] {
     }
   }
   return tokens;
-}
-
-function unwrapOption(field: unknown): unknown {
-  while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
-    field = field.unwrap();
-  }
-  return field;
 }
 
 function prepareCliCommands(
