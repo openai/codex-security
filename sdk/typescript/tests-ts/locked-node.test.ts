@@ -33,7 +33,7 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
       "node_modules/@lib/decoder": {
         version: "3.1.0",
         resolved:
-          "https://registry.example.org/@lib/decoder/download/@lib/decoder-3.1.0.tgz",
+          "https://registry.example.org/%40lib/decoder/download/@lib/decoder-3.1.0.tgz",
       },
       "node_modules/fork": {
         version: "1.2.3",
@@ -60,6 +60,76 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
     { ecosystem: "npm", name: "decoder", version: "3.0.0" },
     { ecosystem: "npm", name: "@lib/decoder", version: "3.1.0" },
   ]);
+});
+
+test("npm and pnpm require the npmmirror CDN host and the locked release", () => {
+  const cdn = "https://cdn.npmmirror.com/packages";
+  const version = "1.0.0";
+  const tarball = "codec/1.0.0/codec-1.0.0.tgz";
+  for (const [name, resolved, matches] of [
+    ["codec", `${cdn}/${tarball}`, true],
+    ["@lib/codec", `${cdn}/@lib/${tarball}?cache=1`, true],
+    ["@lib/codec", `${cdn}/%40lib/${tarball}`, true],
+    ["fork", `${cdn}/${tarball}`, false],
+    ["codec", `${cdn}/codec/2.0.0/codec-2.0.0.tgz`, false],
+    ["codec", `https://example.org/packages/${tarball}`, false],
+    ["codec", `https://cdn.npmmirror.com:8443/packages/${tarball}`, false],
+    ["codec", `https://cdn.npmmirror.com\\fork/packages/${tarball}`, false],
+  ] as const) {
+    const expected: PackagePin[] = matches
+      ? [{ ecosystem: "npm", name, version }]
+      : [];
+    const npm = JSON.stringify({
+      packages: { [`node_modules/${name}`]: { version, resolved } },
+    });
+    const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: ${resolved}}}`;
+    expect(lockfileParser("package-lock.json")!(npm)).toEqual(expected);
+    expect(pnpmPackages(pnpm)).toEqual(expected);
+    expect(pnpmVersions(name, pnpm)).toEqual(matches ? [version] : []);
+  }
+});
+
+test("pnpm direct CDN installs need a matching URL key, version and tarball", () => {
+  const name = "@lib/codec";
+  const url =
+    "https://cdn.npmmirror.com/packages/%40lib/codec/1.0.0/codec-1.0.0.tgz";
+  const entry = `  '${name}@${url}':
+    resolution: {tarball: ${url}}
+    version: 1.0.0`;
+  const refs = `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      '${name}':
+        specifier: ${url}
+        version: ${url}(peer@2.0.0)
+snapshots:
+  '${name}@${url}(peer@2.0.0)': {}
+`;
+  const lock = refs + "packages:\n" + entry;
+  expect(pnpmPackages(lock)).toEqual([
+    { ecosystem: "npm", name, version: "1.0.0" },
+  ]);
+  expect(pnpmVersions(name, lock)).toEqual(["1.0.0"]);
+  expect(pnpmVersions(name, entry)).toEqual(["1.0.0"]);
+  expect(pnpmVersions(name, refs)).toEqual([]);
+  const wrongVersion = entry.replace("version: 1.0.0", "version: 2.0.0");
+  for (const invalid of [
+    wrongVersion,
+    entry.replace("version: 1.0.0", ""),
+    entry.replace("tarball:", "other:"),
+    entry.replace(url, url + "?different"),
+    entry.replaceAll("%40lib", "%40fork"),
+    entry + "\n    name: fork",
+    entry.replaceAll("cdn.npmmirror.com", "example.org"),
+    entry.replaceAll(url, "https://example.org/codec/-/codec-1.0.0.tgz"),
+    entry + "\n" + wrongVersion,
+    wrongVersion + "\n" + entry,
+  ]) {
+    const rejected = refs + "packages:\n" + invalid;
+    expect(pnpmPackages(rejected, false, () => {})).toEqual([]);
+    expect(pnpmVersions(name, rejected)).toEqual([]);
+  }
 });
 
 test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () => {
@@ -160,13 +230,17 @@ packages:
 test.each(["codec", "@lib/codec"])(
   "pnpm accepts only matching registry-relative tarballs for %s",
   (name) => {
+    const encoded = name.replace("@", "%40");
     const lock = `packages:
   '${name}@1.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@3.0.0': {resolution: {tarball: '../${name}/-/codec-3.0.0.tgz'}}
-  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz'}}
+  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz?cache=0'}}
+  '${name}@5.0.0': {resolution: {tarball: '${name}/download/${name}-5.0.0.tgz'}}
+  '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
+  '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
 `;
-    const expected = ["1.0.0", "4.0.0+build"];
+    const expected = ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"];
     expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(expected);
     expect(pnpmVersions(name, lock)).toEqual(expected);
   },
