@@ -17,6 +17,7 @@ import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
+import { retryWindowsRename } from "./retry-windows-rename.js";
 import { sessionLines } from "./session-lines.js";
 import {
   addTokenUsage,
@@ -1859,7 +1860,11 @@ export class ScanCostTracker {
     const store = this.#options.workerReceipts;
     if (store)
       this.#pendingUsage = this.#pendingUsage
-        .then(() => writeSessionReceipt(store, receipt))
+        // Windows readers can briefly prevent replacement. Recheck the usage
+        // directories and stage a fresh private file on each attempt.
+        .then(() =>
+          retryWindowsRename(() => writeSessionReceipt(store, receipt)),
+        )
         .catch((error) => this.#options.onError?.(error));
   }
 
