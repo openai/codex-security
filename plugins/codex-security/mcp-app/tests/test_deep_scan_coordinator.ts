@@ -1113,6 +1113,7 @@ test("heartbeat retries a failed parent check and honors a subsequent refusal", 
     assert.equal(terminal.error, refusal);
     assert.equal(store.finishCalls.length, 0);
     assert.equal(failures, 1);
+    assert.equal(reads, 2);
   } finally {
     coordinator.cancel("heartbeat test completed");
     await coordinator.settled();
