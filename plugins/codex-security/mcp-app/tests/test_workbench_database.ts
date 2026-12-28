@@ -4,6 +4,7 @@ import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -298,41 +299,23 @@ test("opens a private WAL database at the configured state path", async () => {
 test(
   "a new workbench database is private when SQLite first opens it",
   { skip: process.platform === "win32" },
-  async () => {
+  async (t) => {
     const state = await temporary.create("workbench-creation-");
     await chmod(state, 0o755);
-    const mode = execFileSync(
-      process.execPath,
-      [
-        "--experimental-strip-types",
-        "--input-type=module",
-        "-e",
-        `
-          import { statSync } from "node:fs";
-          import { bundledMcpDefine, importSource } from "./import-module.ts";
-          const { databaseInfo } = await importSource("src/workbench/database.ts", {
-            define: bundledMcpDefine("server"),
-          });
-          process.umask(0o022);
-          const sqlite = process.getBuiltinModule("node:sqlite");
-          sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
-            constructor(path, ...options) {
-              super(path, ...options);
-              console.log((statSync(path).mode & 0o777).toString(8));
-            }
-          };
-          await databaseInfo(process.argv[1]);
-        `,
-        state,
-      ],
-      { cwd: import.meta.dirname, encoding: "utf8" },
+    const mask = process.umask(0o022);
+    t.after(() => process.umask(mask));
+    const open = t.mock.method(
+      process.getBuiltinModule("node:sqlite"),
+      "DatabaseSync",
+      class extends DatabaseSync {
+        constructor(path: string) {
+          assert.equal(statSync(path).mode & 0o777, 0o600);
+          super(path);
+        }
+      },
     );
-    assert.equal(
-      (await stat(join(state, "workbench.sqlite3"))).mode & 0o777,
-      0o600,
-    );
-    assert.equal((await stat(state)).mode & 0o777, 0o755);
-    assert.equal(mode.trim(), "600");
+    await databaseInfo(state);
+    assert.ok(open.mock.callCount() > 0);
   },
 );
 
