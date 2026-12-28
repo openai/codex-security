@@ -1,4 +1,3 @@
-import { expectedCoverageMode } from "./scan-contract";
 import { usesScanAdmissions, waitForBusyDatabase } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -11,6 +10,7 @@ import {
 } from "../scan-finalization";
 import {
   completionScan,
+  expectedCoverageMode,
   publishedManifestDigest,
   readCompletionFile,
   verifyManifestBinding,

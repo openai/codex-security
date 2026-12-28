@@ -1,4 +1,3 @@
-import { expectedCoverageMode } from "./scan-contract";
 import { hash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -18,6 +17,7 @@ import {
 } from "../sealed-contract";
 import {
   completionScan,
+  expectedCoverageMode,
   publishedManifestDigest,
   readCompletionFile,
   verifyManifestBinding,

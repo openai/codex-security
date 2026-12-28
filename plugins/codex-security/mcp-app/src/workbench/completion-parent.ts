@@ -12,17 +12,14 @@ import {
   draftReviewState,
 } from "../sealed-contract";
 import {
+  expectedCoverageMode,
   readCompletionArtifact,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 import { matchesParentCheckpoints } from "./parent-checkpoints";
-import {
-  expectedCoverageMode,
-  scanContract,
-  scanRecipe,
-} from "./scan-contract";
+import { scanContract, scanRecipe } from "./scan-contract";
 import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;

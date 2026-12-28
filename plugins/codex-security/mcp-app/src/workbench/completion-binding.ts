@@ -85,6 +85,7 @@ type CompletionRow = ReturnType<typeof readCompletion> & {
   worker_digests?: SQLOutputValue;
 };
 export type CompletionScan = ScanRow & Partial<CompletionRow>;
+export { expectedCoverageMode };
 
 export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = scanRecipe(scan);

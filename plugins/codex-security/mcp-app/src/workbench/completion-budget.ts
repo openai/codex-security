@@ -11,16 +11,13 @@ import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
 import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
+  expectedCoverageMode,
   completionTarget,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
 import { completionDocument, usesExternalCoverage } from "./completion-parent";
-import {
-  expectedCoverageMode,
-  scanContract,
-  scanRecipe,
-} from "./scan-contract";
+import { scanContract, scanRecipe } from "./scan-contract";
 
 type Discovery = Record<
   "status" | "terminal_reason" | "manifest_path",

@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { publicRecipe } from "./scan-metadata";
 import type { TargetKind } from "../models";
-import { isRecord, isStringList } from "../record";
+import { isRecord, isStringList as isPathList } from "../record";
 import { cleanWorktreeDigest } from "./scan-source";
 
 type Row = Record<string, SQLOutputValue>;
@@ -56,6 +56,8 @@ function allowedKinds(scan: Row): TargetKind[] {
     : ["git_worktree"];
 }
 
+export { isPathList };
+
 // Registration treats empty segments and "." as aliases, but preserves "..".
 export function registeredPathParts(path: string) {
   return path.split("/").filter((part) => part && part !== ".");
@@ -67,7 +69,7 @@ export function registeredDiffPaths(saved: SQLOutputValue) {
   const scopes = parseJson(String(saved));
   if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
   const paths = scopes.diffPaths;
-  return isStringList(paths) ? new Set(paths) : null;
+  return isPathList(paths) ? new Set(paths) : null;
 }
 
 export function registeredPathSelection(
@@ -89,7 +91,7 @@ export function scanRecipe(scan: Row) {
 }
 
 function registeredPaths(value: unknown) {
-  if (!isStringList(value)) throw new Error("Invalid registered scan paths.");
+  if (!isPathList(value)) throw new Error("Invalid registered scan paths.");
   return value;
 }
 
