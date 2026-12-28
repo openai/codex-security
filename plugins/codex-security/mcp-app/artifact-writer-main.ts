@@ -59,6 +59,7 @@ export async function createCodexSecurityArtifactWriterServer(
       "Codex Security worker target root",
     ),
     layout: "worker",
+    draftAttempt: environment.CODEX_SECURITY_DRAFT_ATTEMPT,
     ...(environment.CODEX_SECURITY_DISCOVERY_BOARD_ROOT && {
       discoveryBoard: {
         root: environment.CODEX_SECURITY_DISCOVERY_BOARD_ROOT,

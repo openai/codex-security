@@ -45,7 +45,7 @@ const commands = {
   "prepare-scan-draft": base.extend({ modelThreadId: z.string().optional() }),
 } satisfies Record<HandoffCommand, z.ZodType>;
 
-function updateContext(
+async function updateContext(
   database: DatabaseSync,
   id: string,
   args: z.infer<(typeof commands)["update-scan-context"]>,
@@ -121,7 +121,18 @@ function updateContext(
         .prepare("UPDATE workspaces SET updated_at=? WHERE id=?")
         .run(stamp, row.workspace_id!);
   }
-  return scanContext(database, id, undefined, false)?.();
+  const context = await scanContext(database, id, undefined, false)?.();
+  if (!context || row.mode !== "deep") return context;
+  const run = database
+    .prepare(
+      "SELECT discovery_user_context_json IS NOT NULL AS snapshot FROM deep_scan_runs WHERE scan_id=?",
+    )
+    .get(id);
+  if (!run) return context;
+  const instructions = run.snapshot
+    ? "Saved. This Deep Scan keeps its original context. Using a different context requires a new Deep Scan."
+    : "Saved. This Deep Scan's current coordinator keeps its original context. If the coordinator restarts, it uses the saved context for later passes.";
+  return { ...context, instructions };
 }
 
 async function transition(

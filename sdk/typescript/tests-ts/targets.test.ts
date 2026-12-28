@@ -713,10 +713,12 @@ describe("scan target normalization", () => {
     git(repo, "config", "filter.capture.clean", command);
     await writeFile(join(repo, "src", "app.ts"), "patched\n");
     const { runRepositoryCommand } = await import("../src/cli.js");
-    await runRepositoryCommand("git", ["add", "--all"], repo, {
-      environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
-    });
-    expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
+    await expect(
+      runRepositoryCommand("git", ["add", "--all"], repo, {
+        environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
+      }),
+    ).rejects.toThrow();
+    expect(existsSync(filterKey)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
   });
 

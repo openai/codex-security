@@ -195,8 +195,7 @@ export async function createProviderProfile(
     name,
     path,
     environment: { ...adapter?.environment, ...headerEnvironment },
-    configOverrides:
-      adapter && sdkConfigFlags({ features: adapter.config.features }),
+    configOverrides: adapter && sdkConfigFlags(adapter.overrides),
     cleanup: adapter ? () => adapter.close().finally(cleanup) : cleanup,
   };
 }
