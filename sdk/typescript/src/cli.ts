@@ -5759,15 +5759,15 @@ export async function main(
                 inspectorProjectMap,
               };
               if (options.to === "local") {
+                if (verifyRepository) await verifyRepository(repository);
                 const prepared = await (
                   dependencies.prepareLocalExternalImport ??
                   prepareLocalExternalImport
                 )(report, publicationOptions, {
                   environment: dependencies.environment,
                   signal,
+                  verifyRepository,
                 });
-                if (verifyRepository)
-                  await verifyRepository(prepared.preview.repository);
                 return { to: "local" as const, provider, prepared, report };
               }
               requireCloudReader(publicationOptions);

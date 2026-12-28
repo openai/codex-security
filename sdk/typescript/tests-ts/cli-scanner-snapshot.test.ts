@@ -21,6 +21,16 @@ const dependabotPreview = {
   findings: [{ source_finding_id: dependabot + "/1" }],
 };
 
+const localImport = (file: string, repository = ".") => [
+  "publish",
+  "findings",
+  file,
+  "--to",
+  "local",
+  "--repository",
+  repository,
+];
+
 async function fixture(remote?: string) {
   const local = await localFindingsFixture({ remote });
   const deps = dependencies({
@@ -55,13 +65,7 @@ test("replacing an export after scanner detection cannot change the previewed ev
     return prepareLocalExternalImport(path, options, settings);
   };
   const args = [
-    "publish",
-    "findings",
-    file,
-    "--to",
-    "local",
-    "--repository",
-    ".",
+    ...localImport(file),
     "--source-key",
     sourceKey,
     "--dry-run",
@@ -85,17 +89,7 @@ test("auto-detection keeps a local import bound to the checkout selected before 
   await fs.symlink(local.repository, link, linkType);
   const file = join(link, "report.json");
   await writeFile(file, dependabotReport);
-  const args = [
-    "publish",
-    "findings",
-    file,
-    "--to",
-    "local",
-    "--repository",
-    link,
-    "--source-key",
-    sourceKey,
-  ];
+  const args = [...localImport(file, link), "--source-key", sourceKey];
   const preview = await expectCliExit(
     0,
     [...args, "--dry-run", "--json"],
@@ -106,6 +100,9 @@ test("auto-detection keeps a local import bound to the checkout selected before 
     repository: local.repository,
   });
 
+  local.deps.prepareLocalExternalImport = async () => {
+    throw new Error("Reader reached a different checkout");
+  };
   const read = fs.readFile;
   using _read = spyOn(fs, "readFile").mockImplementation((async (
     ...args: Parameters<typeof read>
@@ -130,13 +127,7 @@ test("reusing a path for another Tenable asset never reuses the previous source 
   await using local = await fixture(repositoryUrl);
   const file = join(local.root, "report.json");
   const args = [
-    "publish",
-    "findings",
-    file,
-    "--to",
-    "local",
-    "--repository",
-    ".",
+    ...localImport(file),
     "--source-repository-url",
     repositoryUrl,
     "--dry-run",

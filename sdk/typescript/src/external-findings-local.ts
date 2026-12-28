@@ -239,9 +239,7 @@ export interface LocalExternalImportDependencies {
   runWorkbench?: typeof runWorkbench;
   /** Repository references supplied by a reader outside its projected evidence. */
   sourceRepositories?: readonly ExternalSourceRepository[];
-}
-
-interface ReaderDependencies extends LocalExternalImportDependencies {
+  /** @internal Original checkout selection, shared across detection, preview and write. */
   verifyRepository?: (repository: string) => Promise<void>;
 }
 
@@ -776,7 +774,7 @@ export async function requireMatchingRepository(
 /** @internal Resolve and protect the local checkout and workbench state directory. */
 async function localContext<Mode extends "read" | "import">(
   selectedRepository: string,
-  dependencies: ReaderDependencies,
+  dependencies: LocalExternalImportDependencies,
   mode: Mode,
 ) {
   dependencies.signal?.throwIfAborted();
@@ -1096,7 +1094,7 @@ export async function prepareCrowdStrikeCloudReport(
 export async function prepareLocalImport(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
   options: NormalizedLocalImportOptions & { provider: LocalFindingProvider },
-  dependencies: ReaderDependencies,
+  dependencies: LocalExternalImportDependencies,
   readerSources = distinctSourceRepositories(
     snapshotSourceRepositories(dependencies.sourceRepositories),
   ),

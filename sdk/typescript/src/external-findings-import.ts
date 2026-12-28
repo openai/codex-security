@@ -69,7 +69,9 @@ export async function prepareLocalExternalImport(
     process.cwd(),
     environment,
   );
-  const verifyRepository = await selectLocalImportRepository(requested, signal);
+  const verifyRepository =
+    dependencies.verifyRepository ??
+    (await selectLocalImportRepository(requested, signal));
   const local = { repository: requested, references: readerSources, signal };
   const parsed = await abortable(
     () => readExternalFindings(path, settings, "local", local),
