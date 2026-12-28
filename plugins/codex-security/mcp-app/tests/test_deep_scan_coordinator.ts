@@ -1091,30 +1091,28 @@ test("heartbeat retries a failed parent check and honors a subsequent refusal", 
   fixture.run.coordinatorGeneration = 2;
   const store = new FakeStore(fixture.run);
   const refusal = "Parent stopped the scan";
-  const events: DeepScanLogEvent[] = [];
+  let failures = 0;
   let reads = 0;
-  const executor = Object.assign(
-    new FakeExecutor({ blockDiscoveryAfterCalls: 0 }),
-    {
-      async readParentRefusal() {
-        if (++reads === 1) throw new Error("parent check failed");
-        return refusal;
-      },
-    },
-  );
+  class RefusingExecutor extends FakeExecutor {
+    async readParentRefusal() {
+      if (++reads === 1) throw new Error("parent check failed");
+      return refusal;
+    }
+  }
+  const executor = new RefusingExecutor({ blockDiscoveryAfterCalls: 0 });
   const coordinator = startCoordinator(fixture, store, executor, {
     threadId: "thread-fixture",
     heartbeatIntervalMs: 5,
-    log: (event: DeepScanLogEvent) => events.push(event),
+    log: (event) => {
+      if (event.event === "coordinator_heartbeat_failed") failures++;
+    },
   });
   try {
     const terminal = await coordinator.wait(undefined, 5_000);
     assert.equal(terminal?.status, "failed");
     assert.equal(terminal.error, refusal);
     assert.equal(store.finishCalls.length, 0);
-    assert.ok(
-      events.some((event) => event.event === "coordinator_heartbeat_failed"),
-    );
+    assert.equal(failures, 1);
   } finally {
     coordinator.cancel("heartbeat test completed");
     await coordinator.settled();
