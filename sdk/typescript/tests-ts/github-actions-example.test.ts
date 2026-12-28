@@ -186,6 +186,7 @@ test("the required completion check runs even if the scan is skipped and passes 
   expect(name("pull_request")).toBe("Codex Security scan completion");
   for (const event of ["workflow_dispatch", "schedule"])
     expect(name(event)).toBe("Codex Security full scan completion");
+  expect(completion["timeout-minutes"]).toBe(5);
   expect(completion.needs).toBe("scan");
   expect(completion.if).toBe("always()");
   expect(completion.permissions).toEqual({});
@@ -198,20 +199,17 @@ test("the required completion check runs even if the scan is skipped and passes 
   expect(check["continue-on-error"]).toBeFalsy();
 
   const directory = temporaryDirectories.create("scan completion ");
-  for (const [result, code, expected] of [
-    ["skipped", "", 1],
-    ["failure", "0", 1],
-    ["cancelled", "0", 1],
-    ["success", "", 1],
-    ["success", "1", 1],
-    ["success", "0", 0],
-  ] as const) {
+  for (const code of ["", "0", "1", "2"]) {
     const outputs = bindValues(job.outputs, {
       steps: { scan: { outputs: { "exit-code": code } } },
     });
-    const env = bindValues(check.env, { needs: { scan: { result, outputs } } });
-    const { status, stdout } = runWorkflowScript(directory, check.run, env);
-    expect(status, stdout).toBe(expected);
-    if (!code) expect(stdout).toContain("missing");
+    for (const result of ["skipped", "failure", "cancelled", "success"]) {
+      const env = bindValues(check.env, {
+        needs: { scan: { result, outputs } },
+      });
+      const { status, stdout } = runWorkflowScript(directory, check.run, env);
+      expect(status, stdout).toBe(result === "success" && code === "0" ? 0 : 1);
+      if (!code) expect(stdout).toContain("missing");
+    }
   }
 });

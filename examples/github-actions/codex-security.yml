@@ -153,10 +153,11 @@ jobs:
 
   # Require this check in repository rules because GitHub accepts skipped jobs.
   scan-completion:
-    name: ${{ github.event_name == 'pull_request' && 'Codex Security scan completion' || 'Codex Security full scan completion' }}
+    name: Codex Security ${{ github.event_name == 'pull_request' && 'scan' || 'full scan' }} completion
     needs: scan
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions: {}
     steps:
       - name: Check the scan result
