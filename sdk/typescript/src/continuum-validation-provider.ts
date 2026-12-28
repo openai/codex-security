@@ -603,23 +603,19 @@ export class ContinuumValidationProvider implements ValidationProvider {
     try {
       await batch.poll(pending, 5_000, async (job) => {
         const { finding, submission } = job;
-        const previousIssue = membership(submission);
+        const before = membership(submission);
         const partial = submission.provisional;
         delete submission.provisional;
         try {
           job.result = await this.#poll(finding, submission, request, timedOut);
         } catch (error) {
           job.result =
-            timedOut() && membership(submission) === previousIssue && partial
+            partial && timedOut() && membership(submission) === before
               ? partial
               : unavailableAssessment(this, error);
-        } finally {
-          if (
-            previousIssue !== undefined &&
-            membership(submission) !== previousIssue
-          )
-            submission.issueChanged = true;
         }
+        if (before !== undefined && membership(submission) !== before)
+          submission.issueChanged = true;
         return !!job.result;
       });
     } catch (error) {
@@ -628,13 +624,14 @@ export class ContinuumValidationProvider implements ValidationProvider {
     }
     return jobs.map((job) => {
       const { submission, finding } = job;
-      let { observation, ...assessment }: PollResult =
-        job.result ??
-        submission?.provisional ??
-        unavailableAssessment(
-          this,
-          `timed out waiting for Continuum validation evidence for ${submission!.findingId}`,
-        );
+      let { observation, ...assessment }: PollResult = !submission
+        ? job.result
+        : (job.result ??
+          submission.provisional ??
+          unavailableAssessment(
+            this,
+            `timed out waiting for Continuum validation evidence for ${submission.findingId}`,
+          ));
       const record = assessment.record ?? {
         ...validationRecord(
           this.name,
