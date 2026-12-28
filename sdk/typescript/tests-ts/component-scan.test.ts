@@ -2834,11 +2834,19 @@ test("requires exactly one component source before opening files or planning", a
   expect(planComponents).not.toHaveBeenCalled();
 });
 
-(process.platform === "win32" ? test.skip : test)(
-  "component inventory excludes checkout-local Git when planning a subdirectory",
-  async () => {
+(process.platform === "win32" ? test.skip : test).each([
+  "a subdirectory",
+  "a clone in a plain folder",
+])(
+  "component inventory excludes checkout-local Git when planning %s",
+  async (kind) => {
     const paths = await fixture();
-    git(paths.repository, "init", "-q");
+    const api = join(paths.repository, "apps", "api");
+    const [checkout, target] =
+      kind === "a subdirectory"
+        ? [paths.repository, api]
+        : [api, paths.repository];
+    git(checkout, "init", "-q");
     const actualGit = Bun.which("git")!;
     const bin = join(paths.repository, "bin");
     const marker = join(paths.root, "local-git-called");
@@ -2851,7 +2859,7 @@ test("requires exactly one component source before opening files or planning", a
     const previous = process.env["PATH"];
     process.env["PATH"] = bin + delimiter + previous;
     try {
-      const plan = await planComponents(join(paths.repository, "apps", "api"), {
+      const plan = await planComponents(target, {
         codex: fakeCodex(() => ({
           components: [{ name: "Source", paths: ["."] }],
         })),

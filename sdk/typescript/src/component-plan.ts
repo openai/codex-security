@@ -306,13 +306,27 @@ async function inventoryFiles(
   repository: string,
   skip: ((pathBytes: string) => boolean) | undefined,
   signal?: AbortSignal,
+  scanRoot = repository,
 ): Promise<string[]> {
   signal?.throwIfAborted();
   if (skip?.(".")) return [];
+  // Never run a Git executable from the scanned folder, also for its clones.
+  const readGit = (directory: string, args: readonly string[]) =>
+    gitOutput(directory, args, signal, { protectedRoots: scanRoot });
+  // Keep exclusions relative to the scan root while using the checkout's own
+  // index and ignore rules.
+  const inventoryCheckout = (checkout: string, path: string) =>
+    inventoryFiles(
+      checkout,
+      skip && ((child) => skip(`${path}/${child}`)),
+      signal,
+      scanRoot,
+    );
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   if (
     await enclosingGitWorktreeRoot(repository, signal, {
       requireIfPresent: true,
+      readGit,
     })
   ) {
     validatedGitEnvironment();
@@ -329,7 +343,7 @@ async function inventoryFiles(
         ".",
       ],
       signal,
-      { encoding: "buffer" },
+      { encoding: "buffer", protectedRoots: scanRoot },
     );
     const files: string[] = [];
     const rootBytes = pathBytes(repository);
@@ -343,8 +357,7 @@ async function inventoryFiles(
       ).catch(nullIfMissingFile);
       if (metadata?.isFile()) files.push(join(repository, utf8.decode(bytes)));
       else if (metadata?.isDirectory()) {
-        // Git reports a nested checkout as one entry. Keep exclusions relative
-        // to the scan root while using the checkout's own index and ignore rules.
+        // Git reports a nested checkout as one entry.
         const name = utf8.decode(bytes);
         const nested = await directGitChild(repository, name);
         if (
@@ -352,8 +365,7 @@ async function inventoryFiles(
           !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
         )
           continue;
-        const skipChild = skip && ((child: string) => skip(path + "/" + child));
-        for (const file of await inventoryFiles(nested, skipChild, signal))
+        for (const file of await inventoryCheckout(nested, path))
           files.push(join(nested, file));
       }
     }
@@ -373,11 +385,11 @@ async function inventoryFiles(
     if (
       directory &&
       entries.some(({ name }) => targetNameBytes(name).toString() === ".git") &&
-      (await enclosingGitWorktreeRoot(absolute, signal)) === absolute
+      (await enclosingGitWorktreeRoot(absolute, signal, { readGit })) ===
+        absolute
     ) {
-      const prefix = pathBytes(directory) + "/";
-      const skipChild = skip && ((child: string) => skip(prefix + child));
-      for (const file of await inventoryFiles(absolute, skipChild, signal))
+      const path = pathBytes(directory);
+      for (const file of await inventoryCheckout(absolute, path))
         files.push(`${directory}/${file}`);
       continue;
     }
