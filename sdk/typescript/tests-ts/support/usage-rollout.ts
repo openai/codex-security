@@ -201,9 +201,7 @@ export function ownershipRollout(
       payload: {
         id: childUuid7Thread,
         timestamp: uuid7EventTimestamp,
-        source: {
-          subagent: { thread_spawn: { parent_thread_id: scanThreadId } },
-        },
+        ...parentMetadata(scanThreadId, "source"),
       },
     },
     {
