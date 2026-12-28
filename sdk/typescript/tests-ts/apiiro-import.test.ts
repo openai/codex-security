@@ -406,16 +406,15 @@ test("Apiiro keeps only listed fields of a secrets risk", async () => {
 });
 
 test("Secrets remain protected when the type is missing or other markers conflict", async () => {
-  const { secretType: _, ...row } = secret;
+  const { secretType: _, secretTypeDescription, ...row } = secret;
   const { findings } = await read([
-    {
-      ...row,
-      issueTitle: null,
-      dependencyName: "example",
-      secretValue: "synthetic-value",
-    },
+    { ...row, dependencyName: "example", secretValue: "synthetic-value" },
+    { ...sast, secretTypeDescription, futureField: "synthetic-value" },
   ]);
-  expect(findings[0]!.evidence.details?.kind).toBe("secret");
+  expect(findings.map(({ evidence }) => evidence.details?.kind)).toEqual([
+    "secret",
+    "secret",
+  ]);
   expect(JSON.stringify(findings)).not.toContain("synthetic-value");
 });
 
@@ -458,12 +457,12 @@ test("Apiiro excludes risks without a repository and rejects another repository"
   ]);
   const other = structuredClone(sast) as { entity: { details: Risk } };
   other.entity.details["url"] = "https://github.com/example/other";
-  await expect(read([sast, other])).rejects.toThrow(/one repository/u);
-  for (const skipped of [
+  for (const risk of [
+    other,
     { ...other, triageResult: "FalsePositive" },
     { ...license, entity: other.entity },
   ])
-    await expect(read([sast, skipped])).rejects.toThrow(/one repository/u);
+    await expect(read([sast, risk])).rejects.toThrow(/different repository/u);
   const branch = structuredClone(sast) as { entity: { details: Risk } };
   branch.entity.details["key"] = "example-project-release";
   branch.entity.details["branchName"] = "release";
@@ -490,14 +489,11 @@ test.each(["git.example.test", "github.com"])(
       await fixture.prepare();
       await fixture.prepareNormalized(input);
     } else {
-      await expect(fixture.prepare()).rejects.toThrow(/one repository/u);
-      await expect(fixture.prepareNormalized(input)).rejects.toThrow(
-        /repository URL/u,
-      );
+      const mismatch = /different repository/u;
+      await expect(fixture.prepare()).rejects.toThrow(mismatch);
+      await expect(fixture.prepareNormalized(input)).rejects.toThrow(mismatch);
       input.report!["repositoryUrl"] = url;
-      await expect(fixture.prepareNormalized(input)).rejects.toThrow(
-        /identity/u,
-      );
+      await expect(fixture.prepareNormalized(input)).rejects.toThrow(mismatch);
     }
   },
 );
@@ -665,7 +661,7 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
       const risk = evidence.source_data!["risk"] as Risk;
       change(evidence, risk, (risk["entity"] as { details: Risk }).details);
       await expect(fixture.prepareNormalized(copy)).rejects.toThrow(
-        /identity|retained risk/u,
+        /identity|retained risk|different repository/u,
       );
     }
   }

@@ -5,7 +5,6 @@ import type {
   ExternalSourceRepository,
 } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
-import { hostedRepositoryMatches } from "./hosted-git-repository.js";
 import { asRecord, isRecord } from "./record.js";
 import {
   array,
@@ -19,7 +18,7 @@ import {
   strings,
   text,
 } from "./scanner-import.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import { scannerRepositoryBinding } from "./scanner-repository-url.js";
 
 export const apiiroReportFormat = "apiiro-risks/v1";
 
@@ -36,16 +35,10 @@ function riskRepository(risk: Risk) {
   return asRecord(asRecord(risk["entity"])?.["details"]);
 }
 
-function sameRepository(url: string, claim: unknown) {
-  return hostedRepositoryMatches(
-    { url },
-    declaredScannerRepositoryUrl(claim, "Apiiro", "local"),
-  );
-}
-
 function isSecret(risk: Risk) {
   return (
     "secretType" in risk ||
+    text(risk["secretTypeDescription"]) !== null ||
     text(risk["riskCategory"])?.trim().toLowerCase() === "secrets"
   );
 }
@@ -53,16 +46,12 @@ function isSecret(risk: Risk) {
 function retainedRisk(risk: Risk): Risk {
   if (isSecret(risk)) return keptFields(risk, secretFields) as Risk;
   // Copy only the objects that lose a field; the rest of the risk is shared.
-  const copy = { ...risk };
-  delete copy["previewLines"];
-  delete copy["secretDigest"];
-  delete copy["secretValue"];
+  const { previewLines, secretDigest, secretValue, ...copy } = risk;
   for (const field of ["appearances", "changeLog"])
     if (Array.isArray(copy[field]))
       copy[field] = copy[field].map((entry: unknown) => {
         if (!isRecord(entry) || !("censoredLines" in entry)) return entry;
-        const rest = { ...entry };
-        delete rest["censoredLines"];
+        const { censoredLines, ...rest } = entry;
         return rest;
       });
   return copy;
@@ -353,7 +342,7 @@ export async function readApiiroFindings(
   path: string,
   sourceRepositoryUrl: string,
 ): Promise<ExternalFindings> {
-  const repositoryUrl = declaredScannerRepositoryUrl(
+  const { source, check } = scannerRepositoryBinding(
     sourceRepositoryUrl,
     "Apiiro",
     "local",
@@ -379,12 +368,10 @@ export async function readApiiroFindings(
       const url = text(repository?.["url"]);
       const key = text(repository?.["key"]);
       repositoryKey ??= key;
-      if (
-        (url && !sameRepository(repositoryUrl, url)) ||
-        (key && key !== repositoryKey)
-      )
+      if (url) check(url);
+      if (key && key !== repositoryKey)
         throw new CodexSecurityError(
-          "Apiiro risks must belong to --source-repository-url and one monitored repository. Export one repository per file with filters[RepositoryID].",
+          "Apiiro risks must belong to one monitored repository. Export one repository per file with filters[RepositoryID].",
         );
       const reason = skipReason(risk);
       if (reason) skipped[reason]++;
@@ -399,7 +386,7 @@ export async function readApiiroFindings(
     {
       report: {
         format: apiiroReportFormat,
-        repositoryUrl,
+        repositoryUrl: source.url,
         repositoryKey,
         skipped,
         lastPageHasNext,
@@ -447,7 +434,12 @@ export function apiiroSourceRepository(
   references: readonly ExternalSourceRepository[],
   { sourceKey }: { sourceKey: string },
 ): ExternalSourceRepository {
-  const url = declaredScannerRepositoryUrl(declared, "Apiiro", "local");
+  // Derive host rules from the declaration, never a replayed platform hint.
+  const { source, check } = scannerRepositoryBinding(
+    declared,
+    "Apiiro",
+    "local",
+  );
   if (input.report?.["format"] !== apiiroReportFormat)
     throw new CodexSecurityError(
       "Apiiro imports require a report from the apiiro reader.",
@@ -463,30 +455,25 @@ export function apiiroSourceRepository(
     throw new CodexSecurityError(
       "The Apiiro source key must end with the exported repository key, such as apiiro/REPOSITORY_KEY.",
     );
-  if (
-    !sameRepository(url, input.report["repositoryUrl"]) ||
-    references.some((ref) => !sameRepository(url, ref.url))
-  )
-    throw new CodexSecurityError(
-      "Apiiro repository URL does not match --source-repository-url.",
-    );
+  check(input.report["repositoryUrl"]);
+  for (const ref of references) check(ref.url);
   for (const { source_finding_id, evidence } of input.findings) {
     const risk = record(evidence.source_data?.["risk"], "Apiiro retained risk");
     const repository = riskRepository(risk);
     if (
       risk["id"] !== source_finding_id ||
       !repositoryKey ||
-      repository?.["key"] !== repositoryKey ||
-      !sameRepository(url, repository["url"])
+      repository?.["key"] !== repositoryKey
     )
       throw new CodexSecurityError(
         "Apiiro findings must retain their native identity and repository.",
       );
+    check(repository["url"]);
     // Reuse the reader's projection for both identity and secret-field checks.
     if (skipReason(risk) || !isDeepStrictEqual(evidence, riskEvidence(risk)))
       throw new CodexSecurityError(
         "Apiiro evidence must match its retained risk, including repository, triage result and permitted secret fields.",
       );
   }
-  return { url };
+  return source;
 }
