@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import { SaxesParser } from "saxes";
 import type { PackagePin } from "./dependency-leads.js";
-import { mavenRelease } from "./installed-maven.js";
+import { allowHtmlEntities, mavenRelease } from "./installed-maven.js";
 import { compareMavenVersions } from "./validation/maven-version.js";
 
 interface Element {
@@ -33,6 +33,7 @@ export function parseProject(path: string, text: string): Project {
   const document: Element = { name: "", text: "", children: [] };
   const open = [document];
   const parser = new SaxesParser();
+  parser.on("error", allowHtmlEntities);
   parser.on("opentag", ({ name }) => {
     const element = { name, text: "", children: [] };
     open.at(-1)!.children.push(element);

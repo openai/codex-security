@@ -47,8 +47,15 @@ export function isMavenPom(path: string) {
   );
 }
 
+// Maven also accepts HTML entities, as in Jos&eacute;. Coordinates cannot
+// contain them, so leave them as text.
+export function allowHtmlEntities(error: Error) {
+  if (!error.message.endsWith("undefined entity.")) throw error;
+}
+
 function pomXml(pathname: string, bytes: Buffer) {
   const parser = new SaxesParser({ xmlns: true });
+  parser.on("error", allowHtmlEntities);
   const path: string[] = [];
   const fields = new Map<string, string>();
   let value: string | undefined;

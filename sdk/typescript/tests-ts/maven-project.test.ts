@@ -476,3 +476,17 @@ test("a malformed pom.xml does not hide its siblings", async () => {
     "Could not parse 1 dependency lockfile: broken/pom.xml.",
   ]);
 });
+
+test("reads POMs whose names contain HTML entities", async () => {
+  const developers =
+    "<developers><developer><name>Jos&eacute; Example</name></developer></developers>";
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "app",
+      developers + dependencies(dependency("codec", "1.0")),
+    ),
+    "vendor/lib/pom.xml": pom("lib", developers),
+  });
+  expect(pins).toEqual(["com.acme:lib@1.0", "org.example:codec@1.0"]);
+  expect(warnings).toEqual([]);
+});
