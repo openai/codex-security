@@ -33,7 +33,7 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
       "node_modules/@lib/decoder": {
         version: "3.1.0",
         resolved:
-          "https://registry.example.org/@lib/decoder/download/@lib/decoder-3.1.0.tgz",
+          "https://registry.example.org/%40lib/decoder/download/@lib/decoder-3.1.0.tgz",
       },
       "node_modules/fork": {
         version: "1.2.3",
@@ -230,13 +230,17 @@ packages:
 test.each(["codec", "@lib/codec"])(
   "pnpm accepts only matching registry-relative tarballs for %s",
   (name) => {
+    const encoded = name.replace("@", "%40");
     const lock = `packages:
   '${name}@1.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@3.0.0': {resolution: {tarball: '../${name}/-/codec-3.0.0.tgz'}}
-  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz'}}
+  '${name}@4.0.0+build': {resolution: {tarball: '${name}/-/${name}-4.0.0.tgz?cache=0'}}
+  '${name}@5.0.0': {resolution: {tarball: '${name}/download/${name}-5.0.0.tgz'}}
+  '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
+  '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
 `;
-    const expected = ["1.0.0", "4.0.0+build"];
+    const expected = ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"];
     expect(pnpmPackages(lock).map((pin) => pin.version)).toEqual(expected);
     expect(pnpmVersions(name, lock)).toEqual(expected);
   },

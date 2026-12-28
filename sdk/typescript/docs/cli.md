@@ -2293,7 +2293,10 @@ cs dependency alerts ./project > alerts.sarif
 The command writes SARIF 2.1.0 to standard output and warnings to standard
 error. It counts repeated pnpm releases once and skips conflicting IDs.
 Each result points to the files that establish the affected version. Review
-the match to determine whether the vulnerable code is reachable.
+the match to determine whether the vulnerable code is reachable. For
+[relative pnpm tarballs](dependency-scans.md#check-coverage), the SARIF
+message lists versions whose lockfile does not establish that they came
+from the public npm registry.
 
 ## Review one system across repositories
 
