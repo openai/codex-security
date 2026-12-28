@@ -237,12 +237,12 @@ export async function dispatchWorkbench(
       const id = requireScanId();
       return run(
         (db) => resumeCliScan(db, id, metadata.allowUnavailable),
-        deferred,
+        historyLookup,
       );
     }
     case "get-scan-recipe": {
       const id = requireScanId();
-      return run((db) => readScanRecipe(db, id), deferred);
+      return run((db) => readScanRecipe(db, id), historyLookup);
     }
     case "rename-scan": {
       const id = requireScanId();
