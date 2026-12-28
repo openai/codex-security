@@ -99,10 +99,12 @@ const SvgLayout = (() => {
   function plan(items,nodes,edges,canvas,measure=fallback) {
     const obstacles=nodes.map(n=>padded(n,2)),placed=new Map();
     const all=wireGeometry(edges);
-    const active=items.some(item=>item.kind==='control') ? wireGeometry(edges,true) : null;
+    const partial=edges.some(e=>e.layoutActive===false || e.layoutActivePoints);
+    const active=partial && items.some(item=>item.kind==='control') ? wireGeometry(edges,true) : all;
     for(const item of [...items].sort((a,b)=>a.priority-b.priority || (a.id<b.id?-1:a.id>b.id?1:0))){
       const card=item.kind==='control';
       const fixed=[...obstacles,...(card?active:all).joints];
+      const wires=card?all.segments:all.segments.filter(s=>s.id!==item.edge?.id);
       let best=null;
       // Refine only an unresolved caption: ordinary views keep the cheap pass.
       for(const dense of [false,true,...(item.kind==='edge'?['fine','wrap']:[])]){
@@ -128,11 +130,9 @@ const SvgLayout = (() => {
           if(best?.conflicts===0 && hard.length)continue;
           const guard=padded(box,2.5);
           const crosses=s=>intersects(guard,s.box) && segmentIntersectsRect(s.a,s.b,guard);
-          const crossed=all.segments.filter(s=>(card || s.id!==item.edge?.id) && crosses(s));
-          // Opaque cards must never hide a route. Short text halos can cross an
-          // ordinary stroke when no nearby clear slot exists; this is a preference,
-          // separate from actual text/component/junction overlap.
-          const blocked=card?active.segments.filter(crosses):[];
+          // Cards must clear active routes. Other crossings are a soft penalty.
+          const crossed=wires.filter(crosses);
+          const blocked=!card?[]:active===all?crossed:active.segments.filter(crosses);
           const conflicts=[...hard,...blocked.map(s=>s.box)],area=conflicts.reduce((n,o)=>n+(Math.min(box.x+w,o.x+o.w)-Math.max(box.x,o.x))*(Math.min(box.y+h,o.y+o.h)-Math.max(box.y,o.y)),0);
           const cost=conflicts.length*1e8+area*1e4+distance([box.x+w/2,box.y+h/2],item.anchor)**2+(content.length-1)*100+(blocked.length?0:crossed.length*2500);
           if(!best || cost<best.cost)best={...box,id:item.id,kind:item.kind,text:item.text,lines:content,size:item.size,weight:item.weight,ascent,descent,lineHeight,cost,edge:item.edge,conflicts:conflicts.length,connectorCrossings:crossed.length};
