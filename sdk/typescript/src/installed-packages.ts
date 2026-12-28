@@ -142,7 +142,9 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const lock = external ? undefined : lockfileParser(path, warn);
+      const lock = external
+        ? undefined
+        : lockfileParser(path, name === "go.mod" ? incomplete : warn);
       const skip = !external && !lock && lockfileNames.has(name);
       const project = !external && name === "pom.xml" && !isMavenPom(path);
       if (
@@ -222,7 +224,9 @@ export async function installedPackages({
           return pythonPackages(text, (pin, host) =>
             skipped.push({ key: pythonKey(pin), path, host }),
           );
-        } catch {
+        } catch (error) {
+          // Strict inventory can reject a valid file with unresolved releases.
+          if (error instanceof ConfigurationError) throw error;
           if (locked) malformed.add(path);
           return [];
         }
@@ -251,6 +255,8 @@ export async function installedPackages({
       } else if (pin.roots) {
         for (const root of pin.roots) (release.roots ??= []).push(root);
       }
+      // Another copy with the same version cannot identify this one's registry.
+      if (pin.unverifiedPnpmRegistry) release.unverifiedPnpmRegistry = true;
       // Lockfiles can identify affected releases but cannot supply source.
       const paths = locked ? (release.lockfiles ??= []) : release.locations;
       if (paths.at(-1) !== path) paths.push(path);
