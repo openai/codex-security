@@ -1757,7 +1757,7 @@ test("plans from a Git inventory without tools or ignored files", async () => {
   }
 });
 
-test.each(["submodule", "untracked repository"])(
+test.each(["submodule", "untracked repository", "clone in a plain folder"])(
   "includes files from a nested %s in the component inventory",
   async (kind) => {
     const { root, repository } = await fixture();
@@ -1765,7 +1765,8 @@ test.each(["submodule", "untracked repository"])(
     await mkdir(join(source, "src"), { recursive: true });
     await writeFile(join(source, ".gitignore"), "ignored.ts\n");
     await writeFile(join(source, "src", "refund.ts"), "export {};\n");
-    for (const directory of [source, repository]) {
+    const plain = kind === "clone in a plain folder";
+    for (const directory of plain ? [source] : [source, repository]) {
       git(directory, "init", "-q");
       commit(directory);
     }
@@ -1799,6 +1800,19 @@ test.each(["submodule", "untracked repository"])(
     expect(plan.components.at(-1)!.paths).toContain("libs");
   },
 );
+
+test("plans files beside Git metadata that Git cannot read", async () => {
+  const { repository } = await fixture();
+  await mkdir(join(repository, "broken", ".git"), { recursive: true });
+  await writeFile(join(repository, "broken", "refund.ts"), "export {};\n");
+  const plan = await planComponents(repository, {
+    codex: codexWithRun(async (prompt) => {
+      expect(prompt).toContain('{"path":"broken","fileCount":1}');
+      return { finalResponse: JSON.stringify({ components: pair }) };
+    }),
+  });
+  expect(plan.components.at(-1)!.paths).toContain("broken");
+});
 
 test.each(["selected", "omitted"])(
   "auto skips an excluded submodule index and scans its %s sibling once",

@@ -367,9 +367,21 @@ async function inventoryFiles(
   while (pending.length > 0) {
     signal?.throwIfAborted();
     const directory = pending.pop()!;
-    for (const entry of await readTargetDirectory(
-      join(repository, directory),
-    )) {
+    const absolute = join(repository, directory);
+    const entries = await readTargetDirectory(absolute);
+    // A clone inside a plain folder has its own index and ignore rules.
+    if (
+      directory &&
+      entries.some(({ name }) => targetNameBytes(name).toString() === ".git") &&
+      (await enclosingGitWorktreeRoot(absolute, signal)) === absolute
+    ) {
+      const prefix = pathBytes(directory) + "/";
+      const skipChild = skip && ((child: string) => skip(prefix + child));
+      for (const file of await inventoryFiles(absolute, skipChild, signal))
+        files.push(`${directory}/${file}`);
+      continue;
+    }
+    for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isFile()) continue;
       const name = utf8.decode(targetNameBytes(entry.name));
       if (name === ".git") continue;
