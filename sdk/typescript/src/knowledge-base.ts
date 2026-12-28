@@ -228,39 +228,35 @@ export async function prepareKnowledgeBase(
   }
 }
 
-async function discover(
-  directory: string,
-  signal?: AbortSignal,
-  documents: string[] = [],
-): Promise<string[]> {
-  signal?.throwIfAborted();
-  const entries = await readdir(directory, { withFileTypes: true });
-  signal?.throwIfAborted();
-  for (const entry of entries) {
+async function discover(root: string, signal?: AbortSignal): Promise<string[]> {
+  const documents: string[] = [];
+  const pending = [root];
+  while (pending.length) {
     signal?.throwIfAborted();
-    if (
-      (process.platform === "win32" ? entry.name.toLowerCase() : entry.name) ===
-      ".git"
-    )
-      continue;
-    const path = join(directory, entry.name);
-    if (entry.name.toLowerCase() === ".git") {
-      const marker = await stat(join(directory, ".git"), {
-        bigint: true,
-      }).catch(nullIfMissingFile);
-      if (marker !== null) {
-        const candidate = await lstat(path, { bigint: true });
-        if (candidate.dev === marker.dev && candidate.ino === marker.ino) {
+    const directory = pending.pop()!;
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      const path = join(directory, entry.name);
+      if (entry.name.toLowerCase() === ".git") {
+        if (entry.name === ".git" || process.platform === "win32") continue;
+        const marker = await stat(join(directory, ".git"), {
+          bigint: true,
+        }).catch(nullIfMissingFile);
+        if (marker !== null) {
+          const candidate = await lstat(path, { bigint: true });
+          if (candidate.dev === marker.dev && candidate.ino === marker.ino) {
+            continue;
+          }
+        }
+        if (
+          entry.isDirectory() &&
+          (await isGitMetadataDirectory(path, signal))
+        ) {
           continue;
         }
       }
-      if (entry.isDirectory() && (await isGitMetadataDirectory(path, signal))) {
-        continue;
-      }
-    }
-    if (entry.isDirectory()) {
-      await discover(path, signal, documents);
-    } else if (entry.isFile()) {
+      if (entry.isDirectory()) pending.push(path);
+      if (!entry.isFile()) continue;
       // Office keeps a "~$" owner file next to each open document.
       if (entry.name.startsWith("~$")) continue;
       if (entry.name.startsWith("._") && (await isAppleDouble(path))) continue;
@@ -280,6 +276,7 @@ async function discover(
       documents.push(path);
     }
   }
+  signal?.throwIfAborted();
   return documents;
 }
 
