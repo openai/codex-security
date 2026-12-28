@@ -3,9 +3,6 @@ import { join } from "node:path";
 import { bindValues, type Workflow } from "./workflow.js";
 import { readStepOutputs, runWorkflowScript } from "./workflow-script.js";
 
-export const sha256 =
-  'if ! command -v sha256sum >/dev/null; then sha256sum() { shasum -a 256 "$@"; }; fi';
-
 // Run a release step with the env bindings and workspace selected by the YAML.
 export function releaseRunner(
   directory: string,
@@ -32,6 +29,7 @@ export function releaseRunner(
       join(workspace, selected["working-directory"] ?? "."),
       prelude + "\n" + selected.run,
       {
+        GITHUB_JOB: job,
         GITHUB_WORKSPACE: workspace,
         GITHUB_OUTPUT: output,
         GITHUB_SERVER_URL: "https://github.com",

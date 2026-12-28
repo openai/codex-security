@@ -255,14 +255,29 @@ jobs:
         id: checksums
         shell: bash
         env:
-          PACK_DAYBREAK: *pack-daybreak
-        run: |
+          PAIRED: *pack-daybreak
+        run: &archive-checksums |
           set -euo pipefail
-          checksum="$(sha256sum dist/*.tgz)"
-          echo "package=$checksum" >> "$GITHUB_OUTPUT"
-          if [[ "$PACK_DAYBREAK" == true ]]; then
-            checksum="$(sha256sum dist/daybreak/*.tgz)"
-            echo "daybreak=$checksum" >> "$GITHUB_OUTPUT"
+          if ! command -v sha256sum >/dev/null; then
+            sha256sum() { shasum -a 256 "$@"; }
+          fi
+          check() {
+            local output="$1" expected="$2" actual
+            shift 2
+            [[ $# == 1 && -f "$1" && ! -L "$1" ]] || { echo "Expected one regular release archive." >&2; exit 1; }
+            actual="$(sha256sum "$1")"
+            if [[ "$GITHUB_JOB" == verify ]]; then
+              echo "$output=$actual" >> "$GITHUB_OUTPUT"
+            elif [[ -z "$expected" || "$actual" != "$expected" ]]; then
+              echo "Release archive does not match the inspected original." >&2
+              exit 1
+            fi
+          }
+          check package "${CHECKSUM:-}" dist/*.tgz
+          if [[ "$PAIRED" == true ]]; then
+            check daybreak "${DAYBREAK_CHECKSUM:-}" dist/daybreak/*.tgz
+          else
+            [[ "$PAIRED" == false && -z "${DAYBREAK_CHECKSUM:-}" ]]
           fi
 
       - name: Upload verified Daybreak package
@@ -338,25 +353,7 @@ jobs:
           CHECKSUM: ${{ needs.verify.outputs.checksum }}
           PAIRED: ${{ needs.verify.outputs.paired }}
           DAYBREAK_CHECKSUM: ${{ needs.verify.outputs.daybreak-checksum }}
-        run: &compare-archives |
-          set -euo pipefail
-          if ! command -v sha256sum >/dev/null; then
-            sha256sum() { shasum -a 256 "$@"; }
-          fi
-          check() {
-            local expected="$1"
-            shift
-            if [[ $# != 1 || ! -f "$1" || -L "$1" || -z "$expected" || "$(sha256sum "$1")" != "$expected" ]]; then
-              echo "Release archive does not match the inspected original." >&2
-              exit 1
-            fi
-          }
-          check "$CHECKSUM" dist/*.tgz
-          if [[ "$PAIRED" == true ]]; then
-            check "$DAYBREAK_CHECKSUM" dist/daybreak/*.tgz
-          else
-            [[ "$PAIRED" == false && -z "$DAYBREAK_CHECKSUM" ]]
-          fi
+        run: *archive-checksums
 
       - name: Check installed SDK
         env:
@@ -459,7 +456,7 @@ jobs:
           CHECKSUM: ${{ needs.verify.outputs.checksum }}
           PAIRED: "false"
           DAYBREAK_CHECKSUM: ""
-        run: *compare-archives
+        run: *archive-checksums
       - name: Exercise packaged review items on macOS arm64
         shell: bash
         run: .github/scripts/test-macos-review-items.sh dist/*.tgz

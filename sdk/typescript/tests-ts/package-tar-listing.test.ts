@@ -29,7 +29,7 @@ import { resolveNpm } from "../scripts/package-smoke-npm.mjs";
 import { packageDistFiles } from "../scripts/package-dist-files.mjs";
 import { MAX_EXPANDED_ASSET_BYTES } from "../scripts/package-public-content.mjs";
 import { nodeCommand, runCommand, writeSource } from "./support/shell.js";
-import { releaseRunner, sha256 } from "./support/release-runner.js";
+import { releaseRunner } from "./support/release-runner.js";
 import { interpolate, workflow } from "./support/workflow.js";
 
 function temporaryDirectory(prefix: string) {
@@ -267,8 +267,8 @@ test.each(["publish", "paired", "recover"])(
     // Git Bash's tar cannot open the native Windows path passed by Node.
     const prelude =
       process.platform === "win32"
-        ? `export PATH="$(cygpath -u "$SYSTEMROOT")/System32:$PATH"\n${sha256}`
-        : sha256;
+        ? `export PATH="$(cygpath -u "$SYSTEMROOT")/System32:$PATH"`
+        : "";
     function run(
       job: string,
       step: string,

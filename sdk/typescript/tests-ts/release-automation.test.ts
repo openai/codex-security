@@ -15,7 +15,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 // after npm verifies the signature, using a small local tarball stand-in.
 import release from "./fixtures/npm-release-0.1.2.json" with { type: "json" };
 import { git, initGitFixture } from "./git-fixture.js";
-import { releaseRunner, sha256 } from "./support/release-runner.js";
+import { releaseRunner } from "./support/release-runner.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 import {
   gitText,
@@ -1752,13 +1752,8 @@ ${script}`,
         vars: { PUBLISH_DAYBREAK: String(paired) },
         needs: { eligibility: { outputs: { mode: "publish" } } },
       });
-      const recorded = run(
-        protectedReleaseWorkflow,
-        "verify",
-        "checksums",
-        {},
-        sha256,
-      );
+      const record = () => run(protectedReleaseWorkflow, "verify", "checksums");
+      const recorded = record();
       expect(recorded.status, recorded.stderr).toBe(0);
       const verify = protectedReleaseWorkflow.jobs["verify"]!;
       const outputs = bindValues(
@@ -1777,7 +1772,6 @@ ${script}`,
           "publish",
           "Check inspected archive checksums",
           overrides,
-          sha256,
         );
       expect(check().status).toBe(0);
       const checkMac = () =>
@@ -1797,6 +1791,7 @@ ${script}`,
         writeSource(root, path, "original");
       }
       writeSource(root, "dist/extra.tgz", "original");
+      expect(record().status).not.toBe(0);
       expect(check().status).not.toBe(0);
     },
   );
