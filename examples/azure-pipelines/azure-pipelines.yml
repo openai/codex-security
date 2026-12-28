@@ -36,8 +36,8 @@ variables:
   bedrockModelId: REPLACE_WITH_APPROVED_MODEL_ID
   aws.rolecredential.maxduration: "3600"
   targetDirectory: $(Pipeline.Workspace)/s/scan-target
-  scanDirectory: $(Agent.TempDirectory)/codex-security/scan
-  reportDirectory: $(Agent.TempDirectory)/codex-security/reports
+  scanDirectory: $(Agent.TempDirectory)/codex-security-scan
+  reportDirectory: $(Agent.TempDirectory)/codex-security-reports
   scanExitCode: not-started
   sarifReady: "false"
   reportsReady: "false"
@@ -100,7 +100,8 @@ jobs:
           workingDirectory: $(targetDirectory)
           inlineScript: |
             set -euo pipefail
-            mkdir -p "$REPORT_DIRECTORY"
+            umask 077
+            mkdir "$REPORT_DIRECTORY"
             args=(scan "$TARGET_DIRECTORY" --provider amazon-bedrock
               --model "$BEDROCK_MODEL_ID" --mode standard --effort high
               --codex 'responses_api_metadata.codex_security_integration="azure_pipelines"'
@@ -134,6 +135,7 @@ jobs:
           targetType: inline
           script: |
             set -euo pipefail
+            set -o noclobber
             codex-security export "$SCAN_DIRECTORY" --export-format sarif \
               --source-root "$TARGET_DIRECTORY" --output "$REPORT_DIRECTORY/results.sarif" \
               > "$REPORT_DIRECTORY/export.log" 2>&1

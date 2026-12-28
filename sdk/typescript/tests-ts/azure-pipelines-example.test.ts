@@ -80,9 +80,9 @@ function runStep(
   scanFiles: string[] = [],
 ) {
   const directory = temporaryDirectories.create("codex azure example ");
-  for (const child of ["repository with spaces", "scan", "reports"]) {
-    mkdirSync(join(directory, child));
-  }
+  mkdirSync(join(directory, "repository with spaces"));
+  mkdirSync(join(directory, "scan"));
+  if (step !== scan) mkdirSync(join(directory, "reports"));
   for (const file of scanFiles) {
     writeFileSync(join(directory, "scan", file), "synthetic fixture");
   }
@@ -245,33 +245,28 @@ stageTest("skips linked reports and retains valid partial scan output", () => {
   expect(readFileSync(join(reports, "findings.json"), "utf8")).toBe("[]");
 });
 
-stageTest.each(["scan directory", "parent directory"])(
-  "does not stage reports through a linked %s",
-  (component) => {
+stageTest(
+  "refuses linked scan and report directories, including a linked scan parent",
+  () => {
     const root = temporaryDirectories.create("azure linked ");
     const outside = join(root, "outside");
-    const scanDir = join(outside, "scan");
-    mkdirSync(scanDir, { recursive: true });
-    writeFileSync(join(scanDir, "report.md"), "outside marker");
     const linked = join(root, "linked");
-    const parent = component === "parent directory";
-    symlinkSync(parent ? outside : scanDir, linked);
-    const reports = stage(false, {
-      SCAN_DIRECTORY: parent ? join(linked, "scan") : linked,
-    });
-    expect(readdirSync(reports)).toEqual([]);
+    mkdirSync(join(outside, "scan"), { recursive: true });
+    symlinkSync(outside, linked);
+    for (const SCAN_DIRECTORY of [linked, join(linked, "scan")])
+      expect(readdirSync(stage(false, { SCAN_DIRECTORY }))).toEqual([]);
+
+    const env = {
+      SCAN_DIRECTORY: join(root, "missing"),
+      REPORT_DIRECTORY: linked,
+    };
+    const result = runStep(scan, env);
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe("");
+    stage(false, env);
+    expect(readdirSync(outside)).toEqual(["scan"]);
   },
 );
-
-stageTest("refuses a linked artifact directory even without a scan", () => {
-  const root = temporaryDirectories.create("azure artifact ");
-  const linked = join(root, "reports");
-  symlinkSync(root, linked);
-  stage(false, {
-    SCAN_DIRECTORY: join(root, "missing"),
-    REPORT_DIRECTORY: linked,
-  });
-});
 
 stageTest("checks existing output before publishing a partial run", () => {
   const reports = temporaryDirectories.create("azure diagnostics ");
