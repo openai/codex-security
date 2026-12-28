@@ -77,7 +77,7 @@ scheduled runs use **Codex Security full scan completion** instead.
 
 Draft, fork, and Dependabot-triggered PRs fail this check. Marking a draft
 ready triggers a new run. Plan for excluded PRs before requiring the check.
-If you retarget a PR, confirm a new scan against the intended base.
+After changing the base branch, close and reopen the PR to scan the new comparison.
 
 | CLI exit code | Workflow result                                                           |
 | ------------- | ------------------------------------------------------------------------- |
