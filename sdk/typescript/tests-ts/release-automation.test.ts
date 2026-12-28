@@ -1731,14 +1731,13 @@ ${script}`,
       expect(guard.if).toBeUndefined();
       expect(guard["continue-on-error"]).toBeFalsy();
     }
-    // Both inspection steps use the plugin contract.
-    for (const step of [inspect, reinspect]) {
-      const commands = step
-        .run!.split("\n")
-        .filter((line) => line.includes("check-package.mjs"));
-      expect(commands).toHaveLength(2);
-      expect(commands.every((line) => line.endsWith('"$contract"'))).toBe(true);
-    }
+    expect(reinspect.run).toBe(inspect.run);
+    expect(reinspect.env?.["PACK_DAYBREAK"]).toBe("false");
+    const commands = inspect
+      .run!.split("\n")
+      .filter((line) => line.includes("check-package.mjs"));
+    expect(commands).toHaveLength(2);
+    expect(commands.every((line) => line.endsWith('"$contract"'))).toBe(true);
   });
 
   test.each([false, true])(
@@ -1763,23 +1762,21 @@ ${script}`,
         },
         { steps: { checksums: { outputs: recorded.outputs } } },
       );
-      const publish = releaseRunner(root, {
+      const downloaded = releaseRunner(root, {
         needs: { verify: { outputs: { ...outputs, paired: String(paired) } } },
-      });
-      const check = (overrides = {}) =>
-        publish(
-          protectedReleaseWorkflow,
+      }).bind(null, protectedReleaseWorkflow);
+      const check = (overrides = {}, hash = "") =>
+        downloaded(
           "publish",
           "Check inspected archive checksums",
           overrides,
+          hash,
         );
-      expect(check().status).toBe(0);
       const checkMac = () =>
-        publish(
-          protectedReleaseWorkflow,
-          "macos-review-items",
-          "Check inspected SDK checksum",
-        );
+        downloaded("macos-review-items", "Check inspected SDK checksum");
+      expect(check().status).toBe(0);
+      const failed = 'sha256sum() { echo "$CHECKSUM"; return 1; }';
+      expect(check({}, failed).status).not.toBe(0);
       expect(checkMac().status).toBe(0);
       expect(check({ CHECKSUM: "" }).status).not.toBe(0);
       if (paired) expect(check({ DAYBREAK_CHECKSUM: "" }).status).not.toBe(0);
