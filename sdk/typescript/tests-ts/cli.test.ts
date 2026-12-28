@@ -1245,9 +1245,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
         },
       );
       expect(child.status).toBe(0);
-      const responses = parseJsonLines(child.stdout);
-      const reply = (id: number) => responses.find((row) => row.id === id);
-      const tools = reply(2).result.tools;
+      const responses = new Map(
+        parseJsonLines(child.stdout).map((response) => [response.id, response]),
+      );
+      expect(responses.size).toBe(6);
+      const tools = responses.get(2).result.tools;
       expect(tools).toHaveLength(1);
       expect(tools[0].inputSchema.properties ?? {}).toEqual({});
       expect(tools[0]).toMatchObject({
@@ -1267,13 +1269,13 @@ CodexSecurity.prototype.run = async (repository, options) => {
           },
         },
       });
-      expect(reply(4).error).toMatchObject({
+      expect(responses.get(4).error).toMatchObject({
         code: -32602,
         message: "Tool scans_list not found",
       });
-      const metadata = reply(3).result.structuredContent;
+      const metadata = responses.get(3).result.structuredContent;
       for (const id of [5, 6])
-        expect(reply(id).result.structuredContent).toEqual(metadata);
+        expect(responses.get(id).result.structuredContent).toEqual(metadata);
       expect(metadata).toMatchObject({
         sdkVersion: VERSION,
         bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
