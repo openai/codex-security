@@ -33,4 +33,12 @@ unset CODEX_CLI_PATH
 - **Patch runners.** Keep Codex homes and operator configuration outside writable directories. Use the built-in `workspace-write` policy. If tools need extra writable directories, list them in the user’s `sandbox_workspace_write.writable_roots` before the batch starts. A later request for broader access stops the batch. `TMPDIR`, `TEMP` and `TMP` alone no longer grant writes. See [sandbox setup for CI, Windows and containers](https://github.com/openai/codex-security/blob/2c190bec4a98c1a3bcf7f2e8743f07b7cce3d359/sdk/typescript/docs/cli.md#standard-patch).
 - **File inputs.** Pass external findings, prompts, context and schemas by their direct paths. Directory links that lead outside an enclosing checkout are rejected even when you run from a subdirectory.
 
+**Breaking change for TypeScript SDK users.** Code that omits a target’s identity or accepts only some callback inputs may no longer type-check.
+
+- When calling `new DiffTarget`, supply both `base` and `head` for `refs` and omit `head` for `working_tree`. The factory methods keep their defaults.
+- For sealed scan targets and fixtures, check `target.kind`. Use `revision` for `git_revision` and `snapshotDigest` for snapshots.
+- Type executor, review runner and validation provider callbacks from their interfaces. Accept the full input union and narrow it inside the callback. Validation providers handle both strings and objects. Batch callbacks receive readonly arrays.
+
+See the [TypeScript migration guide](https://github.com/openai/codex-security/blob/33fa4bf03baa3d02a50eccc5427b46b5d51d8cf3/sdk/typescript/docs/sdk.md#migrating-typescript-targets-and-callbacks) for examples.
+
 <!-- release-section: upgrades:end -->
