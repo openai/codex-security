@@ -135,15 +135,11 @@ test.each(["symbolic", "dangling", "hard"])(
     if (kind === "hard") await filesystem.link(outside, shallow);
     else await symlink(outside, shallow, "file");
 
-    let started = false;
     await expect(
-      withCheckout(source, undefined, async (repo) => {
-        started = true;
-        if (kind !== "dangling")
-          return readFile(join(repo, ".git", "shallow"), "utf8");
+      withCheckout(source, undefined, async () => {
+        throw new Error("Worker unexpectedly started");
       }),
-    ).rejects.toThrow(/shallow file/i);
-    expect(started).toBe(false);
+    ).rejects.toThrow(/regular, unlinked Git shallow file/);
   },
 );
 

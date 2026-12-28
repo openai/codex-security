@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
+import { type BigIntStats, constants, createReadStream } from "node:fs";
 import {
   cp,
   lstat,
@@ -123,33 +123,29 @@ export function localGit(
 type Git = ReturnType<typeof localGit>;
 
 async function readShallowFile(path: string) {
-  const entry = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+  const lookup = () => lstat(path, { bigint: true });
+  const entry = await lookup().catch(nullIfMissingFile);
   if (!entry) return null;
-  if (!entry.isFile() || entry.nlink !== 1n)
+  const regular = (s: BigIntStats) => s.isFile() && s.nlink === 1n;
+  if (!regular(entry))
     throw new CodexSecurityError(
       "Expected a regular, unlinked Git shallow file.",
     );
 
-  const file = await open(
-    path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
-  );
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = constants;
+  const file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
     const opened = await file.stat({ bigint: true });
-    const named = await lstat(path, { bigint: true });
+    const named = await lookup();
     if (
-      !opened.isFile() ||
-      opened.nlink !== 1n ||
-      opened.ino === 0n ||
+      !regular(opened) ||
+      !regular(named) ||
+      entry.ino === 0n ||
       opened.ino !== entry.ino ||
-      // Windows can report different device IDs for paths and handles.
-      (process.platform !== "win32" && opened.dev !== entry.dev) ||
-      !named.isFile() ||
-      named.nlink !== 1n ||
+      named.ino !== entry.ino ||
       named.dev !== entry.dev ||
-      named.ino !== entry.ino
+      // Windows can report different device IDs for paths and handles.
+      (process.platform !== "win32" && opened.dev !== entry.dev)
     )
       throw new CodexSecurityError(
         "Git shallow file changed while opening it.",
