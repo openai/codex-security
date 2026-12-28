@@ -276,8 +276,8 @@ export async function collectContinuumFinding(
   const finding = await client.getFinding(findingId);
   const identity = findingIdentity(finding, { id: findingId, environmentId });
   const links = linkedIssueIds(finding);
-  const [issueId] = links;
-  if (!issueId) return finding;
+  if (!links.length) return finding;
+  const issueId = continuumId.parse(links[0]);
   const artifactTypes = ["PATCH", "VALIDATION_EVIDENCE"];
   const artifacts = (await client.listArtifacts(issueId))
     .flatMap((item) => selectArtifact(item, artifactTypes) ?? [])

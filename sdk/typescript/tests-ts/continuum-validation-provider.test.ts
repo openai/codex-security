@@ -67,7 +67,8 @@ describe("Continuum validation provider", () => {
     async (field) => {
       const aws = mock<ContinuumAwsLauncher>(async (op, args) => {
         const result = await launch(op, args);
-        if (op === "get-code-finding") result[field] = "invalid-id";
+        if (op === "get-code-finding")
+          result[field] = field === "mergedIntoIssueId" ? 42 : "invalid-id";
         return result;
       });
       const result = await provider(aws).validate(finding, context);

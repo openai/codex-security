@@ -707,7 +707,8 @@ export class ContinuumValidationProvider implements ValidationProvider {
       delete submission.issueArn;
       if (!terminal) {
         submission.issueUnlinked = true;
-        if (issueId) throw new Error("Continuum returned an invalid issue ID.");
+        if (issueId !== undefined)
+          throw new Error("Continuum returned an invalid issue ID.");
         return;
       }
       delete submission.issueUnlinked;
