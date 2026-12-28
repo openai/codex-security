@@ -229,12 +229,10 @@ async function resolveRelease(github, run) {
   if (event !== "workflow_dispatch" || branch !== "main") return null;
   const version = /^Publish npm-v(\d+\.\d+\.\d+)$/u.exec(title)?.[1];
   if (!version) return null;
-  const ref = await github.request("GET", `git/ref/tags/npm-v${version}`);
-  const sha =
-    ref.object.type === "tag"
-      ? (await github.request("GET", `git/tags/${ref.object.sha}`)).object.sha
-      : ref.object.sha;
-  return { name, sha, version };
+  let { object } = await github.request("GET", `git/ref/tags/npm-v${version}`);
+  if (object.type === "tag")
+    object = (await github.request("GET", `git/tags/${object.sha}`)).object;
+  return { name, sha: object.sha, version };
 }
 
 async function runJobs(github, id) {
@@ -369,25 +367,25 @@ export async function updateReleaseProgress(
 }
 
 export async function watchReleaseProgress(github, runId, wait = setTimeout) {
+  const poll = () => github.request("GET", `actions/runs/${runId}`);
+  let run = await poll();
+  // The run identifies one workflow. Each dispatched update rechecks the tag.
+  const release = await resolveRelease(github, run);
+  if (!release?.sha || release.name === "node-ci") return;
   let previous;
   for (;;) {
-    const run = await github.request("GET", `actions/runs/${runId}`);
-    const release = await resolveRelease(github, run);
-    if (!release?.sha || release.name === "node-ci") return;
     const current = await progressBody(github, { [release.name]: run });
     if (current !== previous) {
       await github.request(
         "POST",
         "actions/workflows/release-progress.yml/dispatches",
-        {
-          ref: "main",
-          inputs: { "run-id": String(run.id) },
-        },
+        { ref: "main", inputs: { "run-id": String(run.id) } },
       );
     }
     if (run.status === "completed") return;
     previous = current;
     await wait(30_000);
+    run = await poll();
   }
 }
 
