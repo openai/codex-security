@@ -382,8 +382,8 @@ async function* issueArtifacts(
   const candidates = [];
   for (const item of items) {
     const summary = object(item);
-    const id = text(summary["artifactId"]);
-    if (!id) continue;
+    const id = summary["artifactId"];
+    if (typeof id !== "string" || !id) continue;
     const time = createdAt(summary);
     const artifact = time ? undefined : await readArtifact(id);
     candidates.push({
@@ -702,7 +702,7 @@ export class ContinuumValidationProvider implements ValidationProvider {
     const status = text(current["status"]);
     const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status);
     const [issueId] = linkedIssueIds(current);
-    if (terminal || !issueId || !continuumId.validate(issueId)) {
+    if (terminal || !continuumId.validate(issueId)) {
       delete submission.issueId;
       delete submission.issueArn;
       if (!terminal) {

@@ -83,15 +83,15 @@ describe("Continuum validation provider", () => {
   test.each(["VALIDATION_EVIDENCE", "EVIDENCE"])(
     "checks the %s artifact ID before reading it",
     async (kind) => {
-      const id = "invalid.id";
       const aws = mock<ContinuumAwsLauncher>(async (op, args) => {
         if (op === "list-code-issue-artifacts" && args.at(-1) === kind)
-          return { items: [{ artifactId: id, artifactType: kind }] };
+          return { items: [{ artifactId: " padded ", artifactType: kind }] };
         return launch(op, args);
       });
       const result = await provider(aws).validate(finding, context);
       expect(result.record?.verdict).toBe("UNAVAILABLE");
-      expect(aws.mock.calls.some(([, args]) => args.includes(id))).toBe(false);
+      const sent = aws.mock.calls.flatMap(([, args]) => args);
+      expect(sent.some((arg) => arg.trim() === "padded")).toBe(false);
     },
   );
 
