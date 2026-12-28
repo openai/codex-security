@@ -161,23 +161,27 @@ export async function withCleanup(action, cleanup) {
   }
 }
 
-async function inspect(id) {
-  const raw = await docker("image", "inspect", id);
-  let images;
+function inspectJson(raw, kind) {
   try {
-    images = JSON.parse(raw);
+    return JSON.parse(raw);
   } catch (cause) {
     throw new IncompleteTrial(
-      "Invalid Docker image inspect response: " + cause.message,
+      `Invalid Docker ${kind} inspect response: ${cause.message}`,
       { cause },
     );
   }
+}
+
+async function inspect(id) {
+  const images = inspectJson(await docker("image", "inspect", id), "image");
   const image = images?.[0];
   if (
     !Array.isArray(images) ||
     images.length !== 1 ||
     image?.Id !== id ||
+    !image.Os ||
     typeof image.Os !== "string" ||
+    image.Size < 0 ||
     !Number.isSafeInteger(image.Size)
   )
     throw new IncompleteTrial(
@@ -190,11 +194,18 @@ async function inspect(id) {
   return image;
 }
 
-function inspectContainer(
-  id,
-  format = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
-) {
+function containerField(id, format) {
   return docker("container", "inspect", "-f", format, id);
+}
+
+async function inspectContainer(id) {
+  const status = await containerField(
+    id,
+    "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+  );
+  if (!/^\w+ \d+ (true|false)$/.test(status))
+    throw new IncompleteTrial("Invalid Docker container status: " + status);
+  return status;
 }
 
 // Explicit create/start separates resource ownership from workload success.
@@ -382,9 +393,13 @@ async function runCommand(plan, run, expected, mounts) {
 async function runDeployment(plan, run, expected, identity, mounts) {
   const { id, phase } = run;
   await docker("start", id);
-  const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = JSON.parse(
-    await inspectContainer(id, "{{json .HostConfig}}"),
+  const config = inspectJson(
+    await containerField(id, "{{json .HostConfig}}"),
+    "container",
   );
+  if (!config || typeof config !== "object" || Array.isArray(config))
+    throw new IncompleteTrial("Invalid Docker host configuration");
+  const { ReadonlyRootfs, Privileged, CapAdd, CapDrop } = config;
   run.runtime = { ReadonlyRootfs, Privileged, CapAdd, CapDrop };
   if (plan.mode === "command") return runCommand(plan, run, expected, mounts);
   run.before = await observe(plan.probe, id);
@@ -398,10 +413,10 @@ async function runDeployment(plan, run, expected, identity, mounts) {
     checkIdentity(run.after, identity, "Runtime");
   }
   const actual = evaluate(plan, run, expected, raw);
-  requireThat(
-    (await inspectContainer(id, "{{.State.Running}}")) === "true",
-    "Service exited",
-  );
+  const running = await containerField(id, "{{.State.Running}}");
+  if (running !== "true" && running !== "false")
+    throw new IncompleteTrial("Invalid Docker running state: " + running);
+  requireThat(running === "true", "Service exited");
   await docker("stop", "-t", "20", id);
   checkShutdown(await inspectContainer(id));
   return actual;
@@ -746,11 +761,6 @@ async function compareDeployment(plans, configurations) {
     if (!byId.has(id)) byId.set(id, await inspect(id));
     return byId.get(id);
   }
-  async function finish(report) {
-    if (plans[0].transfer && !report.error && !report.source?.error)
-      await addTransferCosts(report, byId, invokeDocker);
-    return report;
-  }
   const services = [];
   const prices = new Map();
   for (const plan of plans) {
@@ -767,8 +777,7 @@ async function compareDeployment(plans, configurations) {
     byId,
     error ? undefined : configurations,
   );
-  if (!configurations) return finish(last);
-  if (error)
+  if (error && configurations)
     return {
       services,
       configurations: [],
@@ -776,13 +785,18 @@ async function compareDeployment(plans, configurations) {
       error,
       cleanupFailed: last.cleanupFailed,
     };
-  return finish({
-    services,
-    coInstalled: services[0].coInstalled,
-    selectionPolicy: services[0].selectionPolicy,
-    hosts: plans[0].hosts,
-    ...selection,
-  });
+  const report = configurations
+    ? {
+        services,
+        coInstalled: services[0].coInstalled,
+        selectionPolicy: services[0].selectionPolicy,
+        hosts: plans[0].hosts,
+        ...selection,
+      }
+    : last;
+  if (plans[0].transfer && !error)
+    await addTransferCosts(report, byId, invokeDocker);
+  return report;
 }
 
 function samePlatform(source, other) {
@@ -941,12 +955,9 @@ async function compareImages(plan, image, prices) {
       updatedSource = await image(plan.updatedSource);
       samePlatform(source, updatedSource);
     }
-    const probes = new Set([
-      plan.probe,
-      ...plan.validation.map((v) => v.probe),
-    ]);
-    if (plan.updateValidation) probes.add(plan.updateValidation.probe);
-    for (const id of probes) await inspect(id);
+    const workloads = [plan, ...plan.validation, plan.updateValidation];
+    for (const id of new Set(workloads.map((w) => w?.probe)))
+      if (id) await inspect(id);
     reference = await runWorkloads(plan, report.source);
     if (updatedSource)
       updateReference = await verifyUpdate(
@@ -1025,7 +1036,6 @@ async function compareImages(plan, image, prices) {
       if (error instanceof CleanupError) {
         report.error = error.message;
         report.cleanupFailed = true;
-        report.selected = null;
         return report;
       }
     }

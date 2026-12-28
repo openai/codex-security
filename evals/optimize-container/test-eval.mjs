@@ -405,7 +405,8 @@ case "$1" in
     printf '[{"Id":"%s","Os":"linux","Size":1,"Config":{"User":"1:1"}}]' "$3" ;;
   container)
     case "$4" in
-      '{{json .HostConfig}}') echo '{}' ;;
+      '{{json .HostConfig}}')
+        if [ "$BAD_INSPECT:$5" = "1:healthy" ]; then echo '{'; else echo '{}'; fi ;;
       '{{.State.Running}}') echo true ;;
       *) case "$5" in
            crash|oom-observer) echo 'exited 137 true' ;;
@@ -482,23 +483,26 @@ esac
       env: { PATH: dirs.join(":"), DOCKER_CONFIG: "./config" },
       encoding: "utf8",
     };
-    const out = join(root, "output");
-    const child = spawnSync(process.execPath, [script, out, ...inputs], {
-      ...options,
-      env: { ...options.env, MISSING_IMAGE: "sha256:" + "1".repeat(64) },
+    function incomplete(name, env) {
+      const dir = join(root, name);
+      const child = spawnSync(process.execPath, [script, dir, ...inputs], {
+        ...options,
+        env: { ...options.env, ...env },
+      });
+      assert.equal(child.status, 1, child.stderr);
+      assert.match(child.stdout, /inconclusive\r?\n$/, child.stderr);
+      assert.doesNotMatch(child.stdout, /\x1b/);
+      return async (file) =>
+        JSON.parse(await readFile(join(dir, file), "utf8"));
+    }
+    const report = incomplete("output", {
+      MISSING_IMAGE: "sha256:" + "1".repeat(64),
     });
-    assert.equal(child.status, 1, child.stderr);
-    assert.match(child.stdout, /inconclusive\r?\n$/, child.stderr);
-    assert.doesNotMatch(child.stdout, /\x1b/);
-    const result = JSON.parse(
-      await readFile(join(out, "summary.json"), "utf8"),
-    );
+    const result = await report("summary.json");
     assert.equal(result.status, "inconclusive");
     assert.match(result.releases[0].error, /missing rebuild/);
     assert.match(result.releases[1].options[0].error, /out of space/);
-    const { candidates } = JSON.parse(
-      await readFile(join(out, "2-report.json"), "utf8"),
-    );
+    const { candidates } = await report("2-report.json");
     assert.equal(candidates[0].incomplete, true);
     assert.equal(candidates[1].incomplete, undefined);
     assert.match(candidates[1].error, /namespace unavailable/);
@@ -510,34 +514,18 @@ esac
     assert.equal(candidates[4].incomplete, true);
     assert.match(candidates[4].error, /137/);
 
-    const damaged = join(root, "damaged");
-    const malformed = spawnSync(
-      process.execPath,
-      [script, damaged, ...inputs],
-      {
-        ...options,
-        env: { ...options.env, BAD_INSPECT: "1" },
-      },
-    );
-    assert.equal(malformed.status, 1, malformed.stderr);
-    const untested = JSON.parse(
-      await readFile(join(damaged, "1-report.json"), "utf8"),
-    );
-    for (const index of [1, 2]) {
+    const damaged = incomplete("damaged", { BAD_INSPECT: "1" });
+    const untested = await damaged("1-report.json");
+    for (const index of [1, 2, 4]) {
       assert.equal(untested.candidates[index].incomplete, true);
-      assert.match(untested.candidates[index].error, /Docker image inspect/);
+      assert.match(
+        untested.candidates[index].error,
+        /Docker (image|container) inspect/,
+      );
     }
 
-    const cleanup = join(root, "cleanup");
-    const failed = spawnSync(process.execPath, [script, cleanup, ...inputs], {
-      ...options,
-      env: { ...options.env, FAIL_CLEANUP: "1" },
-    });
-    assert.equal(failed.status, 1, failed.stderr);
-    assert.doesNotMatch(failed.stdout, /\x1b/);
-    const partial = JSON.parse(
-      await readFile(join(cleanup, "summary.json"), "utf8"),
-    );
+    const cleanup = incomplete("cleanup", { FAIL_CLEANUP: "1" });
+    const partial = await cleanup("summary.json");
     assert.equal(partial.status, "inconclusive");
     assert.equal(partial.releases.length, 1);
     assert.match(partial.releases[0].error, /\x1b\[2Jcannot remove/);

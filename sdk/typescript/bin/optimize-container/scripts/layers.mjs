@@ -39,9 +39,7 @@ function layerSizes(image, sizes, raw) {
   const layers = image.RootFS.Layers;
   if (
     rootfs?.type !== "layers" ||
-    !Array.isArray(rootfs.diff_ids) ||
-    rootfs.diff_ids.length !== layers.length ||
-    !layers.every((id, i) => id === rootfs.diff_ids[i]) ||
+    !isDeepStrictEqual(rootfs.diff_ids, layers) ||
     !Array.isArray(history) ||
     history.length !== sizes.length
   )
@@ -61,8 +59,9 @@ function layerSizes(image, sizes, raw) {
       throw new Error("Invalid image configuration history");
     if (!entry.empty_layer) result.push(sizes[i]);
   }
-  if (result.length !== layers.length || sum(result) !== image.Size)
-    throw new Error("Image configuration does not match layer count or size");
+  // measure checked the total, and only zero-byte entries were skipped.
+  if (result.length !== layers.length)
+    throw new Error("Image configuration does not match layer count");
   return result;
 }
 
@@ -125,13 +124,12 @@ function sharedBytes(image, installed, group, measurements, needed) {
   if (common?.size > 1 && needed) {
     // Every matching image needs a verified configuration. Don't export
     // any of them if a required history or earlier export failed.
-    if (matches.some((match) => measurements.get(match.Id).warning))
-      return null;
-    const missing = matches.filter(
-      (match) => !measurements.get(match.Id).layers,
-    );
-    for (const match of missing) needed.add(match);
-    return missing.length ? undefined : exact;
+    for (const match of matches) {
+      const evidence = measurements.get(match.Id);
+      if (evidence.warning) return null;
+      if (!evidence.layers) needed.add(match);
+    }
+    return needed.size ? undefined : exact;
   }
   if (common?.size !== 1) return null;
   const [bytes] = common;
@@ -143,7 +141,7 @@ function sharedBytes(image, installed, group, measurements, needed) {
 export function createLayerMeter(docker, readConfig) {
   const measurements = new Map();
   async function read(images, price = (meter) => meter) {
-    const warnings = new Set();
+    images = [...images];
     for (const image of images) {
       if (!measurements.has(image.Id)) {
         const history = await measure(docker, image).catch((error) => ({
@@ -151,8 +149,6 @@ export function createLayerMeter(docker, readConfig) {
         }));
         measurements.set(image.Id, history);
       }
-      const { warning } = measurements.get(image.Id);
-      if (warning) warnings.add(warning);
     }
     // Pricing also covers fleets and multi-service configurations. Only
     // export an image if an actual cost needs its ambiguous shared prefix.
@@ -179,14 +175,20 @@ export function createLayerMeter(docker, readConfig) {
       return null;
     }
     const last = (image) => measurements.get(image.Id)?.last ?? null;
+    function warningsFor(group) {
+      const messages = group.map(
+        (image) => measurements.get(image.Id)?.warning,
+      );
+      return [...new Set(messages.filter(Boolean))];
+    }
     // Retry the pure cost calculation after resolving the requested IDs.
     // A short-circuited fleet cost may reveal another prefix on retry.
     for (;;) {
       const result = price({
         additional,
         last,
-        warning: (image) => measurements.get(image.Id)?.warning,
-        warnings: [...warnings],
+        warningsFor,
+        warnings: warningsFor(images),
       });
       if (!pending?.size) return result;
       for (const image of pending.values()) {
@@ -199,7 +201,6 @@ export function createLayerMeter(docker, readConfig) {
           );
         } catch (error) {
           history.warning = image.Id + ": " + error.message;
-          warnings.add(history.warning);
           // Reprice before exporting any peers this failure made unnecessary.
           break;
         }
@@ -330,8 +331,8 @@ export function candidatePricing(
     sourceUpdateBytes = update &&
       meter.additional([update.updatedSource], [source]),
   ) {
-    const { additional, last, warning } = meter;
-    const warnings = [...new Set(images.map(warning).filter(Boolean))];
+    const { additional, last } = meter;
+    const warnings = meter.warningsFor(images);
     const incremental = additional([app], [source]);
     const pairBytes = additional([app, dev]);
     const costs = {
