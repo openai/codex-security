@@ -1372,6 +1372,16 @@ describe("local normalized scanner findings", () => {
     await expect(match(githubUrl + "-other")).rejects.toThrow("No such remote");
   });
 
+  test("reads the URL of a remote whose name ends with a carriage return", async () => {
+    const { git, match, repository } = await fixture();
+    for (const name of ["origin", "upstream"])
+      git("config", "--global", `remote.${name}.prune`, "true");
+    const config = join(repository, ".git", "config");
+    await appendFile(config, `[remote "origin\r"]\n\turl = ${githubUrl}\n`);
+    expect((await match(githubUrl)).matchesRepositoryRemote).toBe(true);
+    await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
+  });
+
   test.each(["HOME", "GIT_CONFIG_GLOBAL"])(
     "isolates concurrent injected %s configurations without redirecting the selected repository",
     async (setting) => {

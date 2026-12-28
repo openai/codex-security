@@ -655,19 +655,15 @@ export async function configuredFetchRemotes(
       if (!/^(?:error|fatal): No such remote /mu.test(errorMessage(error)))
         throw error;
       // Git also lists a remote for a setting such as `prune` in the user's own
-      // config. Skip it only if Git shows its settings and none is a URL.
-      const section = `remote.${name}`;
+      // config. Without a URL there, the checkout does not have this remote.
       const keys = await readGit(["config", "--null", "--name-only", "--list"]);
-      const settings = keys
-        .split("\0")
-        .filter((key) => key.slice(0, key.lastIndexOf(".")) === section);
-      if (!settings.length || settings.includes(section + ".url")) throw error;
+      if (keys.split("\0").includes(`remote.${name}.url`)) throw error;
       return undefined;
     }
   };
   const remotes: ConfiguredFetchRemote[] = [];
   const firstUrlOnly = provider === "sonar" || provider === "checkmarx";
-  for (const name of remoteNames.split(/\r?\n/u).filter(Boolean)) {
+  for (const name of remoteNames.split("\n").filter(Boolean)) {
     if (firstUrlOnly) {
       // Git fetches from only the first URL, after insteadOf rewrites.
       const url = await readUrls(name);

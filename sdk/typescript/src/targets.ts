@@ -1499,12 +1499,12 @@ export async function gitOutput(
     throw new Error(
       "Configure a valid UTF-8 Git fetch URL before binding this checkout.",
     );
-  // Git writes remote URLs to binary stdout even on Windows. Only the final LF
-  // is a delimiter; a preceding CR belongs to the configured URL.
+  // Git writes remote names and URLs to binary stdout even on Windows. Only the
+  // final LF is a delimiter; a preceding CR belongs to the configured value.
   return stdout
     .toString()
     .replace(
-      process.platform === "win32" && !remoteUrl ? /\r?\n$/u : /\n$/u,
+      process.platform === "win32" && args[0] !== "remote" ? /\r?\n$/u : /\n$/u,
       "",
     );
 }
