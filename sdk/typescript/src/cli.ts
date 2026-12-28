@@ -270,7 +270,10 @@ import {
   createSeverityDiagnostics,
   severityDiagnosticsEnabled,
 } from "./classify-severity-diagnostics.js";
-import { runHostRecordsProtocol } from "./host-records-protocol.js";
+import {
+  isRecordCommand,
+  runHostRecordsProtocol,
+} from "./host-records-protocol.js";
 import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
 import { patchRunCommands } from "./multi-pass/steps-cli.js";
@@ -9937,7 +9940,7 @@ export async function main(
   const entry = command === undefined ? undefined : commands.get(command);
   const verbIndex = firstNonGlobal(argv, commandIndex + 1, command === "scan");
   let following = argv[verbIndex];
-  const scanImport = command === "scan" && following === "import";
+  const scanCommand = command === "scan" && following !== "import";
   const importArgs = normalizeImportArguments(
     argv,
     verbIndex,
@@ -9946,7 +9949,7 @@ export async function main(
   );
   argv = importArgs.args;
   if (
-    ((command === "scan" && !scanImport) ||
+    (scanCommand ||
       (command === "patch" && following !== "run") ||
       (command === "validate" && following !== "session")) &&
     (literalArgs.length ||
@@ -9978,21 +9981,11 @@ export async function main(
     dependencyReport,
   } = selectCommand(entry, argv, commandIndex);
   const subcommand = selectedIndex === commandIndex ? undefined : following;
-  const scanCommand = command === "scan" && !scanImport;
-  type Protocol = (input: Readable, signal: AbortSignal) => Promise<number>;
+  type Protocol = (signal: AbortSignal) => Promise<number>;
   function selectProtocol(): Protocol | string | undefined {
-    const records =
-      commandPath === "dedupe" ||
-      commandPath === "validate" ||
-      commandPath === "classify-severity"
-        ? commandPath
-        : undefined;
-    const remediation =
-      command === "patch"
-        ? "patch"
-        : command === "verify-fix"
-          ? "verify"
-          : undefined;
+    const records = isRecordCommand(commandPath);
+    const classify = commandPath === "classify-severity";
+    const remediation = command === "patch" || command === "verify-fix";
     if (inspection || !(records || remediation || scanCommand)) return;
     const flag = records ? "--records" : "--host";
     const negative = "--no-" + flag.slice(2);
@@ -10004,13 +9997,14 @@ export async function main(
     if (
       commandIndex !== 0 ||
       literalArgs.length ||
-      (rest.length && !scanCommand && records !== "classify-severity")
+      (rest.length && !scanCommand && !classify)
     )
       return `${flag} must be used alone with ${command}.`;
 
+    const input = dependencies.recordsInput ?? process.stdin;
     if (records) {
       let classificationRuns: number | undefined;
-      if (records === "classify-severity") {
+      if (classify) {
         try {
           const { values } = parseArgs({
             args: rest,
@@ -10022,19 +10016,21 @@ export async function main(
           return `Use --records with only --runs (an integer from 1 to 10; default: ${DEFAULT_REVIEW_RUNS}).`;
         }
       }
-      return (input, signal) =>
-        runHostRecordsProtocol(records, input, output, {
+      return (signal) =>
+        runHostRecordsProtocol(commandPath, input, output, {
           signal,
           classificationRuns,
           diagnostics:
-            records === "classify-severity" && severityDiagnosticsEnabled()
+            classify && severityDiagnosticsEnabled()
               ? createSeverityDiagnostics(() => dependencies.now())
               : undefined,
         });
     }
-    if (remediation)
-      return (input, signal) =>
-        runHostedRemediationProtocol(input, output, signal, remediation);
+    if (remediation) {
+      const operation = command === "patch" ? "patch" : "verify";
+      return (signal) =>
+        runHostedRemediationProtocol(input, output, signal, operation);
+    }
     try {
       const { values } = parseArgs({
         args: rest,
@@ -10042,8 +10038,7 @@ export async function main(
       });
       const diff =
         values.diff && z.tuple([optionValue("--diff")]).parse(values.diff)[0];
-      return (input, signal) =>
-        runHostedScanProtocol(input, output, signal, diff);
+      return (signal) => runHostedScanProtocol(input, output, signal, diff);
     } catch {
       return "--host must be used alone or with --diff REF for scan.";
     }
@@ -10327,10 +10322,7 @@ export async function main(
     return reportError(argumentError);
   if (typeof protocol === "function") {
     const exitCode = await withSignal(async (signal) => {
-      const code = await protocol(
-        dependencies.recordsInput ?? process.stdin,
-        signal,
-      );
+      const code = await protocol(signal);
       return interruptedExitCode(signal) ?? code;
     });
     // Protocol writes have flushed or been canceled. Node's stdout ignores destroy().
