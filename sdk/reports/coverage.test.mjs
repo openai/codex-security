@@ -10,7 +10,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
 test("counts hits across Linux shards and omits scores without measurements", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "sdk-diff-"));
@@ -30,11 +29,7 @@ test("counts hits across Linux shards and omits scores without measurements", (t
   const run = () => {
     execFileSync(
       process.execPath,
-      [
-        fileURLToPath(new URL("coverage.mjs", import.meta.url)),
-        "artifacts",
-        "out",
-      ],
+      [join(import.meta.dirname, "coverage.mjs"), "artifacts", "out"],
       {
         cwd,
         env: { ...process.env, GITHUB_STEP_SUMMARY: join(cwd, "summary.md") },
@@ -42,21 +37,18 @@ test("counts hits across Linux shards and omits scores without measurements", (t
     );
     return readFileSync(join(cwd, "out/coverage.txt"), "utf8");
   };
-  for (let i = 1; i <= 6; i++) {
-    if (i === 6) assert.match(run(), /unavailable.*bun-Linux-6/);
-    const shard = join(
-      cwd,
-      "artifacts",
-      `bun-Linux-${i}`,
-      "sdk/typescript/coverage",
-    );
-    mkdirSync(shard, { recursive: true });
-    const measured = i === 6 ? "DA:1,1" : "DA:1,0\nDA:2,0";
-    writeFileSync(
-      join(shard, "lcov.info"),
-      `SF:src/nested/example.ts\n${measured}\nend_of_record\n`,
-    );
-  }
+  const record = (lines) =>
+    `SF:src/nested/example.ts\n${lines}\nend_of_record\n`;
+  const shard = (i, data) => {
+    const dir = join(cwd, `artifacts/bun-Linux-${i}/sdk/typescript/coverage`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "lcov.info"), data);
+  };
+  for (let i = 1; i < 6; i++) shard(i, record("DA:1,0\nDA:2,0"));
+  assert.match(run(), /unavailable.*bun-Linux-6/);
+  shard(6, "SF:src/nested/example.ts\nDA:2,1\n" + record("DA:1,1"));
+  assert.match(run(), /unavailable.*bun-Linux-6/);
+  shard(6, record("DA:1,1"));
   assert.match(run(), /1 of 2 .*50%/);
   assert.match(readFileSync(join(cwd, "summary.md"), "utf8"), /50%/);
   git("commit", "--allow-empty", "-qm", "no source changes");

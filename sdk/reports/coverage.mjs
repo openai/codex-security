@@ -19,6 +19,7 @@ function sdkLines(path) {
   let sdk = false;
   for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
     if (line.startsWith("SF:")) {
+      if (sdk) return ""; // The previous SDK record has no terminator.
       sdk = line.startsWith("SF:src/") && !line.split("/").includes("..");
       if (sdk) lines.push(`SF:sdk/typescript/${line.slice(3)}`);
     } else if (sdk && line.startsWith("DA:")) {
