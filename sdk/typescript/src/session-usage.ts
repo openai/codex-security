@@ -556,14 +556,11 @@ function readMessageProgress(
   projection: "native" | "event",
   primary: boolean,
 ) {
+  const updates = scanProgressUpdatesFromText(text);
+  if (!primary && !updates.length) return;
   const item = progressSignature("message", text);
   const key = item.outputDigest;
-  appendMessageProgress(
-    session,
-    key,
-    projection,
-    scanProgressUpdatesFromText(text),
-  );
+  if (updates.length) appendMessageProgress(session, key, projection, updates);
   if (!primary) return;
 
   // Pair native and legacy completions even when neither contains progress.
@@ -573,13 +570,8 @@ function readMessageProgress(
   const balance = previous + (projection === "native" ? 1 : -1);
   if (balance === 0) unpaired.delete(key);
   else unpaired.set(key, balance);
-  if (Math.abs(balance) > Math.abs(previous)) {
-    session.completions.push({
-      position: session.position,
-      item,
-      kind: projection === "native" ? item.kind : undefined,
-    });
-  }
+  if (Math.abs(balance) > Math.abs(previous))
+    session.completions.push({ position: session.position, item });
 }
 
 function appendMessageProgress(
@@ -588,7 +580,6 @@ function appendMessageProgress(
   projection: "native" | "event" | "response",
   updates: readonly ScanProgress[],
 ): void {
-  if (updates.length === 0) return;
   // Multipart responses can recover progress absent from a native copy.
   const id = digest(JSON.stringify([textDigest, updates]));
   // Copies arrive in order within each projection. Each cursor passes an
@@ -642,16 +633,15 @@ function readNativeProgress(session: SessionUsage, value: unknown) {
     ) {
       const item = progressSignature("command", text, command);
       const updates = scanProgressUpdatesFromText(commandProgressText(text));
-      const lastCommandProgress = appendSessionProgress(
-        session,
-        updates,
-        "completion",
-      );
       session.completions.push({
         position: session.position,
         item,
-        kind: item.kind,
-        lastCommandProgress,
+        kind: "command",
+        lastCommandProgress: appendSessionProgress(
+          session,
+          updates,
+          "completion",
+        ),
       });
       return;
     }
@@ -722,11 +712,12 @@ function readResponseProgress(
   if (payload["type"] === "message" && payload["role"] === "assistant") {
     const content = payload["content"];
     if (!Array.isArray(content)) return;
+    const updates = scanProgressUpdatesFromText(sessionContentText(content));
+    if (!updates.length) return;
     const message = content
       .filter(isRecord)
       .map((part) => (typeof part["text"] === "string" ? part["text"] : ""))
       .join("");
-    const updates = scanProgressUpdatesFromText(sessionContentText(content));
     appendMessageProgress(session, digest(message), "response", updates);
     return;
   }
