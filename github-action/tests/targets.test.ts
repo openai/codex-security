@@ -56,22 +56,23 @@ test('Git children retain the runner marker and surface failure diagnostics', as
   await assert.rejects(git(path, ['show', 'missing-synthetic-revision']), /unknown revision|ambiguous argument/);
 });
 
-test('PR target resolves merge base and preserves exact upload head identity', async t => {
-  const f=await fixture(t); const head=await f.change();
-  f.run('checkout','-b','updated-base',f.base);
-  const updatedBase=await f.change('SECURITY.md','Updated policy.\n');
-  f.run('checkout','--detach',head);
-  const event=f.event(head);
-  event.payload.pull_request!.base.sha=updatedBase;
-  const target=await resolveTarget(f.inputs(),event);
-  assert.equal(target.diffBase,f.base); assert.equal(target.scannedSha,head);
-  assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
-});
-test('a PR with multiple merge bases must not silently skip a changed file', async t => {
+async function divergedBranches(t: TestContext) {
   const f = await fixture(t);
   const app = await f.change();
   f.run('checkout', '--detach', f.base);
   const policy = await f.change('SECURITY.md', 'Updated policy.\n');
+  return {f, app, policy};
+}
+
+test('PR target resolves merge base and preserves exact upload head identity', async t => {
+  const {f, app, policy} = await divergedBranches(t);
+  f.run('checkout', '--detach', app);
+  const target = await resolveTarget(f.inputs(), eventContext(app, 'pull_request', policy));
+  assert.equal(target.diffBase,f.base); assert.equal(target.scannedSha,app);
+  assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
+});
+test('a PR with multiple merge bases must not silently skip a changed file', async t => {
+  const {f, app, policy} = await divergedBranches(t);
   f.run('merge', '--no-edit', app);
   const base = f.run('rev-parse', 'HEAD');
 
@@ -79,7 +80,7 @@ test('a PR with multiple merge bases must not silently skip a changed file', asy
   f.run('checkout', '--detach', policy);
   f.run('merge', '--no-edit', '-s', 'ours', app);
   const event = eventContext(f.run('rev-parse', 'HEAD'), 'pull_request', base);
-  await assert.rejects(resolveTarget(f.inputs(), event), /multiple merge bases.*diff-base/i);
+  await assert.rejects(resolveTarget(f.inputs(), event), /unique PR merge base.*diff-base/i);
   const target = await resolveTarget(f.inputs({scope: 'diff', 'diff-base': base}), event);
   assert.equal(target.diffBase, base);
   assert.equal(target.emptyDiff, false);
