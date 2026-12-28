@@ -206,6 +206,8 @@ test.each([
   "ssh+git://git@forge.example.test%2Fother/team/project.git",
   "https://forge.example.test\\@other.test/../team/project.git",
   "https://user@other.test@forge.example.test/team/project.git",
+  "https://user%00name@forge.example.test/team/project.git",
+  "https://user%0Aname@gitlab.com/team/project.git",
   "ssh://git@forge.example.test/previous/../team/project.git",
   "https://forge.example.test/previous/%2e%2e/team/project.git",
   "git@gitlab.com:group/repo.git?other",

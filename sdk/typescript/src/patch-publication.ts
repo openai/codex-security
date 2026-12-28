@@ -7,8 +7,7 @@ import {
   parseGitRemote,
 } from "./git-remote.js";
 import {
-  ambiguousGitIpHost,
-  ambiguousHostedHttpPath,
+  invalidGitHttpRemote,
   gitTransportBytes,
   isWindowsGitDrive,
 } from "./hosted-git-repository.js";
@@ -151,12 +150,7 @@ function parsePublicationRemote(remote: string): GitRemote {
       path !== parsed.path
     )
       throw new Error(invalid);
-  } else if (
-    (parsed.url.protocol !== "https:" && parsed.url.protocol !== "http:") ||
-    ambiguousGitIpHost(remote) ||
-    ambiguousHostedHttpPath(remote)
-  )
-    throw new Error(invalid);
+  } else if (invalidGitHttpRemote(remote)) throw new Error(invalid);
   return parsed;
 }
 
