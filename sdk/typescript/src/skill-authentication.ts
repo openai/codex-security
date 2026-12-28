@@ -1,10 +1,11 @@
 import { stringify as stringifyToml } from "smol-toml";
+import type { ScanAuthMode } from "./scan-settings.js";
 import {
+  declaredProviderEnvironment,
   scanAuthentication,
   selectedScanEnvironment,
-  type ScanAuthMode,
   type ScanAuthentication,
-} from "./api.js";
+} from "./scan-environment.js";
 import { environmentEntry, withoutProviderKeys } from "./auth.js";
 import {
   deepMerge,
@@ -19,7 +20,6 @@ import {
   type JsonObject,
 } from "./config.js";
 import { AuthenticationRequiredError } from "./errors.js";
-import { declaredProviderEnvironment } from "./scan-environment.js";
 
 /** Resolve a skill's authentication before preparing homes or launching Codex. */
 export function resolveSkillAuthentication(
@@ -57,9 +57,9 @@ export function resolveSkillAuthentication(
   const commandAuth = providerConfiguration?.["auth"] != null;
   const explicitChatgpt =
     options.auth === "chatgpt" && !isExternalModelProvider(provider);
-  const providerBearer =
+  const providerKeyConfigured =
+    providerEnvKey !== undefined ||
     typeof providerConfiguration?.["experimental_bearer_token"] === "string";
-  const providerKeyConfigured = providerEnvKey !== undefined || providerBearer;
   const requiresOpenAiAuth =
     !commandAuth &&
     (explicitChatgpt || !providerKeyConfigured) &&
@@ -123,13 +123,10 @@ export function resolveSkillAuthentication(
     providerKeyConfigured
   ) {
     if (providerEnvKey !== undefined) {
-      selected = Object.fromEntries(
-        Object.entries(selected).filter(([name]) =>
-          process.platform === "win32"
-            ? name.toUpperCase() !== providerEnvKey.toUpperCase()
-            : name !== providerEnvKey,
-        ),
-      );
+      // ChatGPT selection already copied the environment without OpenAI keys.
+      if (process.platform === "win32")
+        selected = withoutProviderKeys(selected, providerEnvKey);
+      else delete selected[providerEnvKey];
     }
     // Native provider keys take precedence over stored authentication.
     // Apply explicit ChatGPT selection to the home and CLI configuration.
