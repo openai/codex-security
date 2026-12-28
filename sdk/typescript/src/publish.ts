@@ -383,21 +383,20 @@ async function publishScanAttempt(
     }
     handoffEvidence = await collectPublicationHandoffEvidence(handoff);
   } catch (error) {
-    if (
-      !telemetry.attempted ||
-      (!dependencies.runCodex && error instanceof PublicationSpawnError)
-    ) {
+    if (!dependencies.runCodex && error instanceof PublicationSpawnError) {
       telemetry.outcome = "failed";
       telemetry.counts.created = 0;
       telemetry.counts.acknowledged = 0;
       telemetry.counts.failed = telemetry.counts.submitted;
-      await rm(handoff.directory, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
     }
     throw error;
   } finally {
+    // Release the descriptor before cleanup, especially if spawn hit EMFILE.
     await original?.close();
+    if (telemetry.outcome === "failed")
+      await rm(handoff.directory, { recursive: true, force: true }).catch(
+        () => {},
+      );
   }
 
   function invokeCodex() {
