@@ -555,16 +555,17 @@ test("Git returns only requested preview text and checks the whole blob for bina
   assert.deepEqual(
     await blobPreviews(cwd, [
       { name: text, previewBytes: 0 },
-      { name: "missing", previewBytes: 10 },
       { name: binary, previewBytes: 4 },
       { name: text, previewBytes: 3 },
     ]),
-    [
-      { binary: false, preview: "" },
-      undefined,
-      { binary: true, preview: "" },
-      { binary: false, preview: "ré" },
-    ],
+    ["", null, "ré"],
+  );
+  await assert.rejects(
+    blobPreviews(
+      cwd,
+      [text, "missing", binary].map((name) => ({ name, previewBytes: 0 })),
+    ),
+    /Unable to read committed diff blob: missing/,
   );
 });
 

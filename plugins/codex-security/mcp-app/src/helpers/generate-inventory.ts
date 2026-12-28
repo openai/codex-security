@@ -512,12 +512,8 @@ export async function generateInventory(
       if (!binary) addPath(path, renderTextPreview(sample, previewBytes));
     }
     const blobs = await blobPreviews(repo, requests);
-    for (const [index, { path, name }] of requests.entries()) {
-      const sample = blobs[index];
-      if (!sample)
-        throw new Error(`Unable to read committed diff blob: ${name}`);
-      if (!sample.binary) addPath(path, sample.preview);
-    }
+    for (const [index, preview] of blobs.entries())
+      if (preview !== null) addPath(requests[index]!.path, preview);
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));

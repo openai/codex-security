@@ -1413,16 +1413,11 @@ export async function changedPaths(
   return [...selected];
 }
 
-interface BlobPreview {
-  binary: boolean;
-  preview: string;
-}
-
-/** Classify the complete blob, retaining only the requested text between blobs. */
+/** Return the requested text, or null for binary blobs. Missing blobs fail the batch. */
 export async function blobPreviews(
   repo: string,
   requests: { name: string; previewBytes: number }[],
-): Promise<(BlobPreview | undefined)[]> {
+): Promise<(string | null)[]> {
   if (!requests.length) return [];
   const names = requests.map(({ name }) => name);
   const nulInput = names.some((name) => /[\r\n]/u.test(name));
@@ -1432,14 +1427,16 @@ export async function blobPreviews(
     "--batch",
     ...(nulInput ? ["-z"] : []),
   ])?.child as ChildProcessWithoutNullStreams | undefined;
-  if (!child) return names.map(() => undefined);
+  const unreadable = (index = 0) =>
+    new Error(`Unable to read committed diff blob: ${names[index]}`);
+  if (!child) throw unreadable();
   const completion = once(child, "close");
   // A spawn failure can precede EOF. Observe it now and propagate it below.
   const settled = completion.catch(() => {});
   child.stderr.resume();
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
-  const result: (BlobPreview | undefined)[] = [];
+  const result: (string | null)[] = [];
   let pending = Buffer.alloc(0),
     remaining: number | undefined,
     previewBytes = 0,
@@ -1451,14 +1448,15 @@ export async function blobPreviews(
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
           if (end < 0) break;
-          const header = pending.subarray(0, end).toString("utf8").split(" ");
+          const header = /^[0-9a-f]+ blob ([0-9]+)$/u.exec(
+            pending.toString("utf8", 0, end),
+          );
           pending = pending.subarray(end + 1);
-          if (header.at(-2) !== "blob") {
-            result.push(undefined);
-            continue;
-          }
-          remaining = Number(header.at(-1));
-          previewBytes = requests[result.length]?.previewBytes ?? 0;
+          if (!header) throw unreadable(result.length);
+          remaining = Number(header[1]);
+          if (!Number.isSafeInteger(remaining) || result.length >= requests.length)
+            throw new Error("Invalid Git blob framing");
+          previewBytes = requests[result.length]!.previewBytes;
           sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
         if (remaining > 0) {
@@ -1473,19 +1471,16 @@ export async function blobPreviews(
         if (pending[0] !== 0x0a) throw new Error("Invalid Git blob framing");
         pending = pending.subarray(1);
         const [sample, binary] = sampler.finish();
-        result.push({
-          binary,
-          preview: binary ? "" : renderTextPreview(sample, previewBytes),
-        });
+        result.push(binary ? null : renderTextPreview(sample, previewBytes));
         remaining = undefined;
       }
     }
     if (
       (await completion)[0] !== 0 ||
-      remaining !== undefined ||
+      pending.length ||
       result.length !== names.length
     )
-      return names.map(() => undefined);
+      throw unreadable();
     return result;
   } catch (error) {
     child.kill();
