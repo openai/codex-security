@@ -812,8 +812,15 @@ export function affectedByOsvEntry(
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
       : versions.map((listed) => {
-          if (ecosystem === "Go" || ecosystem === "npm")
-            return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
+          if (
+            ecosystem === "Go" ||
+            ecosystem === "npm" ||
+            ecosystem === "SwiftURL"
+          )
+            return (
+              listed.replace(/^v(?=\d)/u, "") ===
+              version.replace(/^v(?=\d)/u, "")
+            );
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);
           const compare = releaseOrder.get(ecosystem);

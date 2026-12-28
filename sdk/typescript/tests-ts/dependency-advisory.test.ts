@@ -462,6 +462,30 @@ test("Hex and Swift ranges follow SemVer order", () => {
   expect(affectedByOsvEntry("SwiftURL", "main", swift)).toBeUndefined();
 });
 
+test("Swift version lists and ranges agree with or without a leading v", () => {
+  const range = ecosystemRange([
+    { introduced: "1.1.0" },
+    { last_affected: "1.1.0" },
+  ]);
+  for (const version of ["1.1.0", "v1.1.0", "1.1.1", "v1.1.1"]) {
+    const match = version === "1.1.0" || version === "v1.1.0";
+    expect(affectedByOsvEntry("SwiftURL", version, range)).toBe(match);
+    for (const listed of ["1.1.0", "v1.1.0"])
+      expect(
+        affectedByOsvEntry("SwiftURL", version, { versions: [listed] }),
+      ).toBe(match);
+  }
+  expect(
+    affectedByOsvEntry("SwiftURL", "1.1.0", {
+      ranges: [{ type: "GIT", events: [{ introduced: "0" }] }],
+      versions: ["v1.1.0"],
+    }),
+  ).toBe(true);
+  expect(affectedByOsvEntry("SwiftURL", "vmain", { versions: ["main"] })).toBe(
+    false,
+  );
+});
+
 test("Pub ranges follow pub_semver order", () => {
   // GHSA-vm9r-h74p-hg97 is fixed by a build suffix, which SemVer ignores.
   const jose = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);
