@@ -73,13 +73,12 @@ test('PR target resolves merge base and preserves exact upload head identity', a
 });
 test('a PR with multiple merge bases must not silently skip a changed file', async t => {
   const {f, app, policy} = await divergedBranches(t);
-  f.run('merge', '--no-edit', app);
-  const base = f.run('rev-parse', 'HEAD');
-
-  // The PR merged the same commits but discarded the app change. Its tree matches policy.
-  f.run('checkout', '--detach', policy);
-  f.run('merge', '--no-edit', '-s', 'ours', app);
-  const event = eventContext(f.run('rev-parse', 'HEAD'), 'pull_request', base);
+  // Both commits share two parents. Comparing the PR to policy would hide the app change.
+  const merge = (tree: string) => f.run('commit-tree', tree + '^{tree}', '-p', app, '-p', policy, '-m', 'merge');
+  const base = merge(app);
+  const head = merge(policy);
+  f.run('checkout', '--detach', head);
+  const event = eventContext(head, 'pull_request', base);
   await assert.rejects(resolveTarget(f.inputs(), event), /unique PR merge base.*diff-base/i);
   const target = await resolveTarget(f.inputs({scope: 'diff', 'diff-base': base}), event);
   assert.equal(target.diffBase, base);
