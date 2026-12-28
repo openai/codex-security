@@ -159,7 +159,7 @@ export class CodexReviewRunner {
     } = {},
     private readonly onDiagnostic?: DeduplicationDiagnosticObserver,
     private readonly surface: CodexSecuritySurface = "sdk",
-    private readonly originalCodexHome?: string,
+    private readonly originalCodexHome = configuredCodexHome(environment),
   ) {}
 
   async run<T>(review: CodexReview<T>): Promise<T> {
@@ -235,9 +235,6 @@ export class CodexReviewRunner {
     const workingDirectory = resolve(this.workingDirectory);
     const directory = await mkdtemp(join(tmpdir(), "codex-security-dedupe-"));
     try {
-      // Managed authentication can replace CODEX_HOME before or during launch.
-      const originalHome =
-        this.originalCodexHome ?? configuredCodexHome(this.environment);
       const environment = await comparisonEnvironment(
         this.environment,
         undefined,
@@ -282,17 +279,17 @@ export class CodexReviewRunner {
           ).flatMap((value) => ["--config", value]),
         );
       }
+      const ghHomes = new Set(githubConfigDirectories(environment));
       const stateDatabase = join(
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",
       );
-      const filesystem: JsonObject = {};
       const codexHomes = new Set([
-        originalHome,
+        this.originalCodexHome,
         configuredCodexHome(environment),
         codexSecurityCredentialHome(environment),
       ]);
-      const ghHomes = new Set(githubConfigDirectories(environment));
+      const filesystem: JsonObject = {};
       for (const path of [
         ...codexHomes,
         reviewSqliteHome(environment, executionConfig),
@@ -304,25 +301,20 @@ export class CodexReviewRunner {
         directory,
       ]) {
         // A scoped "." keeps paths literal even when they contain glob syntax.
-        filesystem[await canonicalConfigPath(expandHome(path, environment))] = {
-          ".": "deny",
-        };
-      }
-      // A directory denial doesn't hide a linked file at its outside path.
-      const denied = Object.keys(filesystem);
-      const denyLinkedFiles = async (homes: Set<string>, names: string[]) => {
-        for (const home of homes) {
-          for (const name of names) {
-            const target = await realpath(
-              join(expandHome(home, environment), name),
-            ).catch(nullIfMissingPath);
-            if (target && !denied.some((root) => isWithin(root, target)))
-              filesystem[target] = { ".": "deny" };
-          }
+        const root = await canonicalConfigPath(expandHome(path, environment));
+        filesystem[root] = { ".": "deny" };
+        // Directory denials don't cover credential links outside the root.
+        for (const name of [
+          ...(codexHomes.has(path) ? ["auth.json", "config.toml"] : []),
+          ...(ghHomes.has(path) ? ["hosts.yml", "config.yml"] : []),
+        ]) {
+          const target = await realpath(join(root, name)).catch(
+            nullIfMissingPath,
+          );
+          if (target && !isWithin(root, target))
+            filesystem[target] = { ".": "deny" };
         }
-      };
-      await denyLinkedFiles(codexHomes, ["auth.json", "config.toml"]);
-      await denyLinkedFiles(ghHomes, ["hosts.yml", "config.yml"]);
+      }
       const permissions = { extends: ":read-only", filesystem };
       args.push(
         "--config",
