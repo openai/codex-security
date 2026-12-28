@@ -2,6 +2,6 @@
   "private": true,
   "packageManager": "pnpm@11.29.1+sha512.c13adfdbf6ba9addb9714ca4dc9538819d49c16ed3f142ff1d509c259df825378f6884aa6c673b0c67ded5d08e7ca5e052393a4d638f72ef3981472989836c73",
   "scripts": {
-    "test:workflows": "node --experimental-strip-types --test .github/scripts/test-*.mjs .github/scripts/test_release_progress.mjs .github/scripts/test_compare_npm_capabilities.mts"
+    "test:workflows": "cd .github/scripts && node --experimental-strip-types --test test-*.mjs test_release_progress.mjs test_compare_npm_capabilities.mts"
   }
 }
