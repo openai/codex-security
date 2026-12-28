@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
-import { lfsSnapshot } from "./git-worktree.js";
+import { lfsSnapshot, worktreeConfig } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
 import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
@@ -521,6 +521,7 @@ import {
 import { sendFeedback } from "./feedback.js";
 import {
   renderScanHistory,
+  savedScanElapsedMs,
   savedScanTimestamps,
   type HistoryCommand,
 } from "./scan-history-renderer.js";
@@ -950,10 +951,9 @@ function publicationDestination(
 }
 
 function publicationScanAge(timestamp: string, now: number): string {
-  const completedAt = Date.parse(timestamp);
-  if (!Number.isFinite(completedAt)) return "unknown";
+  const elapsed = savedScanElapsedMs(timestamp, now);
+  if (!Number.isFinite(elapsed)) return "unknown";
 
-  const elapsed = Math.max(0, now - completedAt);
   const units = [
     ["year", 365 * 24 * 60 * 60 * 1_000],
     ["month", 30 * 24 * 60 * 60 * 1_000],
@@ -2035,7 +2035,7 @@ interface CliDependencies {
       trim?: boolean;
       environment?: NodeJS.ProcessEnv;
       input?: string;
-      disableGitHooks?: boolean;
+      lfsOptions?: readonly string[];
     },
   ): Promise<string>;
   bulkScan?: BulkScanDiscoveryDependencies;
@@ -2077,19 +2077,7 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
     const childEnvironment = localGit
       ? localToolEnvironment
       : definedEnvironment;
-    const argv =
-      localGit && options?.disableGitHooks
-        ? [
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            ...args,
-          ]
-        : [...args];
-    // Never implicitly discover repository configuration in tracked files.
-    if (command === "git") argv.unshift("-c", "safe.bareRepository=explicit");
-    const result = execFile(executable.executable, argv, {
+    const child = {
       cwd: repository,
       env: childEnvironment({
         ...executable.environment,
@@ -2097,7 +2085,25 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
       }),
       windowsHide: true,
       maxBuffer: Infinity,
-    });
+    };
+    // Never implicitly discover repository configuration in tracked files.
+    const prefix =
+      command === "git" ? ["-c", "safe.bareRepository=explicit"] : [];
+    if (localGit) {
+      prefix.push("-c", "core.fsmonitor=false");
+      const config = worktreeConfig(args);
+      if (config) {
+        const { stdout } = await execFile(
+          executable.executable,
+          [...prefix, ...config.query],
+          { ...child, encoding: "buffer" },
+        );
+        args = config.command(stdout);
+      } else prefix.push("-c", "core.hooksPath=/dev/null");
+      // Private indexes can compare LFS pointers even without checkout config.
+      if (options?.lfsOptions) prefix.push(...options.lfsOptions);
+    }
+    const result = execFile(executable.executable, [...prefix, ...args], child);
     if (options?.input !== undefined) {
       result.child.stdin?.on("error", () => {});
       result.child.stdin?.end(options.input);
@@ -2116,7 +2122,6 @@ export async function patchGitBinding(repository: string) {
       args = ["rev-parse", "--path-format=absolute", ...args.slice(1)];
     const output = await runRepositoryCommand("git", args, repository, {
       trim: false,
-      disableGitHooks: true,
     });
     foundGit = true;
     return output.replace(
@@ -3157,14 +3162,12 @@ async function runCodexSkillProcess(
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
         // Investigations already loaded provider settings from the private
-        // home. Only the adapter's loopback URL belongs on the command line.
+        // home. Pass only the loopback URL and header mapping for the adapter.
         const routed =
           output.investigationServers !== undefined
             ? adapter.config
             : mergeCodexOverrides(resolved.overrides, adapter.config);
-        const overrides = await preflightConfigOverrides({
-          features: adapter.config.features,
-        });
+        const overrides = await preflightConfigOverrides(adapter.overrides);
         args = [
           ...args,
           ...overrides
@@ -4076,6 +4079,12 @@ export async function main(
     });
     return result;
   };
+  const hasIndexedSessions = (scan: ScanLogSource) =>
+    Boolean(
+      scan.rolloutSessions?.length ||
+      scan.threadIds?.length ||
+      scan.executionThreadIds?.length,
+    );
   const showHistoryNavigation = async (
     scan: ScanLogSource,
     format: string,
@@ -4087,11 +4096,7 @@ export async function main(
         printScanReference(
           scan,
           errorOutput,
-          Boolean(
-            scan.continuationThreadId ||
-            scan.threadIds?.length ||
-            scan.executionThreadIds?.length,
-          ),
+          Boolean(scan.continuationThreadId) || hasIndexedSessions(scan),
           selection,
         );
       } catch {
@@ -4555,9 +4560,8 @@ export async function main(
               configuredCodexHome(dependencies.environment),
             ],
             {
-              allowMissingRoot: Boolean(
-                scan.threadIds?.length || scan.executionThreadIds?.length,
-              ),
+              includeSavedSessions: true,
+              allowMissingRoot: hasIndexedSessions(scan),
             },
           );
           if (logs.sessions.length === 0)
@@ -11985,13 +11989,33 @@ async function prepareSavedPatchPublication(
     },
     async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       await target.check();
+      // Local attributes can differ from those in the selected tree. Check
+      // the actual blobs: snapshots never store or upload LFS payloads.
+      const selected = await diff(parent, tree);
+      const blobs = [...selected.values()]
+        .filter((entry) => entry.startsWith("100"))
+        .map((entry) => entry.split(" ")[1]!);
+      const pointers = await lfsPointers(
+        (args, input) => git(args, { input, trim: false }),
+        blobs,
+      );
+      if (
+        pointers.size ||
+        (await git([
+          "-c",
+          `attr.tree=${tree}`,
+          ...lfsDiff(parent, tree, "--diff-filter=AMT"),
+        ]))
+      )
+        throw new CodexSecurityError(
+          "The patch changes Git LFS files. Local edits were kept. Review, stage and publish them manually with Git LFS.",
+        );
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
         );
       signal?.throwIfAborted();
       await git(["switch", "-c", branch]);
-      const selected = await diff(parent, tree);
       const later = await diff(
         tree,
         await snapshotPatchTree(repository, dependencies, privateGit),
@@ -12019,7 +12043,21 @@ async function prepareSavedPatchPublication(
         await withPatchIndex(repository, dependencies, async (run) => {
           await run(["read-tree", tree]);
           signal?.throwIfAborted();
-          await run(["commit", "-m", PATCH_PUBLICATION[status].title]);
+          try {
+            await run(["commit", "-m", PATCH_PUBLICATION[status].title]);
+          } catch (error) {
+            const signing = await run([
+              "config",
+              "--type=bool",
+              "--default=false",
+              "commit.gpgsign",
+            ]).catch(() => "false");
+            if (signing !== "true") throw error;
+            throw new CodexSecurityError(
+              `${errorMessage(error)}\nGit commit signing is enabled. Local Git omits named credential environment variables. If your signer needs them, review the changes and Git configuration on ${branch}. From a trusted environment, stage any new patch files, run "git commit --only -S -- PATH..." with the reviewed paths, and publish manually.`,
+              { cause: error },
+            );
+          }
         });
       }
       // Once Git commits, finish local recovery even if the user cancels.
@@ -12561,6 +12599,72 @@ export async function hasGitHead(
   }
 }
 
+function lfsDiff(...args: string[]) {
+  return [
+    "--no-literal-pathspecs",
+    "-c",
+    "core.quotePath=true",
+    "diff",
+    "--no-relative",
+    "--no-renames",
+    "--raw",
+    "--no-abbrev",
+    ...args,
+    "--",
+    ":(top,attr:filter=lfs)",
+  ];
+}
+
+async function lfsPointers(run: PatchIndexGit, blobs: string[]) {
+  const pointers = new Map<string, RegExpExecArray>();
+  if (!blobs.length) return pointers;
+  const sizes = await run(
+    ["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+    [...new Set(blobs)].join("\n") + "\n",
+  );
+  for (const line of sizes.trim().split("\n")) {
+    const [oid, size] = line.split(" ");
+    // A pointer contains a 64-byte hex digest and is shorter than 1024 bytes.
+    if (!(Number(size) >= 64 && Number(size) < 1024)) continue;
+    const pointer = lfsSnapshot.pointer.exec(
+      await run(["cat-file", "blob", oid!], undefined, false),
+    );
+    if (pointer) pointers.set(oid!, pointer);
+  }
+  return pointers;
+}
+
+// The first LFS extension records the hash of the original working bytes.
+// If those bytes still match, retain HEAD's transformed pointer in the
+// snapshot without executing the extension. Keep any file mode change.
+async function preserveLfsExtensions(run: PatchIndexGit) {
+  const diff = await run(
+    lfsDiff("--cached", "--diff-filter=M"),
+    undefined,
+    false,
+  );
+  for (const line of diff.split("\n")) {
+    const match = /^:100\d+ (100\d+) ([a-f0-9]+) ([a-f0-9]+) M\t(.+)$/su.exec(
+      line,
+    );
+    if (!match) continue;
+    const [, mode, before, after, path] = match;
+    if (before === after) continue;
+    const pointers = await lfsPointers(run, [before!, after!]);
+    const extensions = pointers.get(before!)?.[1];
+    const hash = /^ext-\d+-\S+ sha256:([a-f0-9]{64})\r?\n/u.exec(
+      extensions ?? "",
+    )?.[1];
+    if (!hash) continue;
+    const current = pointers.get(after!);
+    if (current?.[1] === "" && current[2] === hash)
+      await run(
+        ["update-index", "--index-info"],
+        `${mode} ${before}\t${path}\n`,
+      );
+  }
+}
+
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
@@ -12602,6 +12706,7 @@ async function snapshotPatchTree(
           entries,
         );
       }
+      const { refreshPatchFiles } = await import("./multi-pass/patch.js");
       if (privateGit) {
         // Let the original repository select untracked paths by its ignore
         // rules without asking it to convert any worktree contents.
@@ -12618,15 +12723,14 @@ async function snapshotPatchTree(
           undefined,
           false,
         );
-        const { refreshTrackedPatchFiles } =
-          await import("./multi-pass/patch.js");
-        await refreshTrackedPatchFiles(worktree, sourcePathspecs.slice(1));
+        await refreshPatchFiles(worktree, sourcePathspecs.slice(1), "--update");
         if (others)
           await worktree(
             ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
             others,
           );
-      } else await run(["add", "--all", ...sourcePathspecs]);
+      } else await refreshPatchFiles(run, sourcePathspecs.slice(1), "--all");
+      await preserveLfsExtensions(run);
       const tree = await worktree(["write-tree"]);
       if (!localInputs || localInputs.present) return tree;
 
@@ -13715,11 +13819,9 @@ async function runMultiPassPatches(
         args[0] === "add" &&
         args[1] === "--update"
       )
-        args = [...snapshotOptions, ...args];
+        opts = { ...opts, lfsOptions: snapshotOptions };
       return dependencies.runRepositoryCommand(command, args, cwd, {
         ...opts,
-        // Even a temporary index can trigger post-index-change and fsmonitor.
-        disableGitHooks: true,
         environment: { ...opts?.environment, GIT_NO_REPLACE_OBJECTS: "1" },
       });
     },
@@ -14093,12 +14195,15 @@ async function runSkill(
     options.outputSchema === undefined
       ? undefined
       : resolveCliPath(directory, options.outputSchema);
-  const responseSchema =
+  const originalSchema =
     schemaPath === undefined
       ? undefined
-      : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readUtf8InputFile(schemaPath, directory)),
-        );
+      : await readUtf8InputFile(schemaPath, directory);
+  const schema = originalSchema?.replace(/^\uFEFF/u, "");
+  const responseSchema =
+    schema === undefined
+      ? undefined
+      : new Ajv2020({ strict: false }).compile(JSON.parse(schema));
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
   const patch = skill === "fix-finding";
@@ -14197,7 +14302,17 @@ async function runSkill(
       },
       standaloneFileContents,
     ));
+  let schemaDirectory: string | undefined;
   try {
+    // Codex exec reopens the file and rejects a leading byte order mark.
+    let outputSchemaPath = schemaPath;
+    if (schema !== undefined && schema !== originalSchema) {
+      schemaDirectory = await mkdtemp(
+        join(await realpath(tmpdir()), "codex-security-schema-"),
+      );
+      outputSchemaPath = resolveCliPath(schemaDirectory, "schema.json");
+      await writeFile(outputSchemaPath, schema, { mode: 0o600, flag: "wx" });
+    }
     const { prompt } = preparedPrompt;
     const appServer = patch || verify || assess;
     const threadSource =
@@ -14259,7 +14374,8 @@ async function runSkill(
       if (validate) {
         args.push("--sandbox", "read-only");
         configure('web_search="disabled"');
-        if (schemaPath !== undefined) args.push("--output-schema", schemaPath);
+        if (outputSchemaPath !== undefined)
+          args.push("--output-schema", outputSchemaPath);
         args.push("--skip-git-repo-check", "--cd", directory, "-");
       }
       return args;
@@ -14327,6 +14443,10 @@ async function runSkill(
       appServer ? undefined : prompt,
     );
   } finally {
+    if (schemaDirectory)
+      await rm(schemaDirectory, { recursive: true, force: true }).catch(
+        () => {},
+      );
     if (Symbol.asyncDispose in preparedPrompt)
       await preparedPrompt[Symbol.asyncDispose]();
   }

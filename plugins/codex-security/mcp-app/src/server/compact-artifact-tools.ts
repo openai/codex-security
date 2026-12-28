@@ -47,6 +47,7 @@ import {
   scanDraftInputSchema,
   scanDraftToolResponse,
 } from "../artifact-scan-draft.js";
+import { InvalidWorkerDraft } from "../deep-scan/worker-writer.js";
 
 import {
   readArtifactInputSchema,
@@ -312,7 +313,17 @@ function compact<Input>(
   handler: (input: Input, extra: ToolExtra) => Promise<object>,
 ): ToolCallback<ZodType<Input>> {
   return async (input, extra) => {
-    const value = await handler(input, extra);
+    let value: object;
+    try {
+      value = await handler(input, extra);
+    } catch (error) {
+      if (!(error instanceof InvalidWorkerDraft)) throw error;
+      return {
+        isError: true,
+        structuredContent: { code: InvalidWorkerDraft.code },
+        content: [{ type: "text" as const, text: error.message }],
+      };
+    }
     let structured = true;
     const text = JSON.stringify(value, (key, item: unknown) => {
       if (
