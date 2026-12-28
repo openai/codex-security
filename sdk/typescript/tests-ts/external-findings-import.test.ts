@@ -93,6 +93,7 @@ test("a deferred import rechecks the previewed checkout before storing findings"
   );
   const original = join(f.root, "original");
   await rename(f.repository, original);
+  await expect(prepared.import()).rejects.toThrow("Repository path changed");
   await rename(other.repository, f.repository);
   for (const pending of [prepared, normalized])
     await expect(pending.import()).rejects.toThrow("Repository path changed");

@@ -615,7 +615,8 @@ async function recoverStaleCredentialHomeLock(lock: string): Promise<boolean> {
   return true;
 }
 
-function sameInode(
+/** @internal */
+export function sameInode(
   left: Stats | BigIntStats,
   right: Stats | BigIntStats,
 ): boolean {

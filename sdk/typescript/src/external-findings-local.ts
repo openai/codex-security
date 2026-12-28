@@ -122,6 +122,7 @@ import {
   resolveParentTraversal,
   requireOutputOutsideRepositories,
   runWorkbench,
+  sameInode,
   workbenchEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
@@ -130,6 +131,7 @@ import {
   enclosingGitWorktreeRoot,
   gitOutput,
   normalizeRepository,
+  nullIfMissingPath,
 } from "./targets.js";
 
 const identity = z.string().min(1);
@@ -781,16 +783,17 @@ export async function selectLocalImportRepository(
   requested: string,
   signal?: AbortSignal,
 ) {
-  const selected = await abortable(
-    () => stat(requested, { bigint: true }).catch(() => null),
-    signal,
-  );
-  return async (repository: string) => {
-    const destination = await abortable(
-      () => stat(repository, { bigint: true }),
+  const inspect = (path: string) =>
+    abortable(
+      () => stat(path, { bigint: true }).catch(nullIfMissingPath),
       signal,
     );
-    if (selected?.dev !== destination.dev || selected.ino !== destination.ino)
+  const selected = await inspect(requested);
+  if (!selected?.isDirectory())
+    throw new InvalidTargetError(`Repository is not a directory: ${requested}`);
+  return async (repository: string) => {
+    const destination = await inspect(repository);
+    if (!destination?.isDirectory() || !sameInode(selected, destination))
       throw new InvalidTargetError(
         `Repository path changed while reading external findings: ${requested}`,
       );
