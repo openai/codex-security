@@ -7,7 +7,7 @@ import { fromBufferPromise, fromFdPromise } from "yauzl";
 import type { PackagePin } from "./dependency-leads.js";
 import { MAX_ZIP_ENTRY_SIZE, MAX_ZIP_EXPANDED_SIZE } from "./runtime.js";
 
-function coordinates(
+export function mavenRelease(
   group: string | undefined,
   artifact: string | undefined,
   version: string | undefined,
@@ -32,7 +32,7 @@ function properties(bytes: Buffer) {
     /^[ \t\f]*(groupId|artifactId|version)(?:[ \t\f]*[:=]|[ \t\f])(.*)$/gm;
   for (const match of bytes.toString("latin1").matchAll(property))
     fields.set(match[1]!, match[2]!.trim());
-  return coordinates(
+  return mavenRelease(
     fields.get("groupId"),
     fields.get("artifactId"),
     fields.get("version"),
@@ -81,7 +81,7 @@ function pomXml(pathname: string, bytes: Buffer) {
     posix.basename(pathname) !== artifact + "-" + version + ".pom"
   )
     return [];
-  return coordinates(
+  return mavenRelease(
     fields.get("project/groupId") ?? fields.get("project/parent/groupId"),
     artifact,
     version,
