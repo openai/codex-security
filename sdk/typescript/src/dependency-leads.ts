@@ -153,8 +153,10 @@ async function* fetchAdvisories(
       const record = osvLeadRecord.parse(
         JSON.parse(decoder.decode(files[name]!)),
       );
-      if (nxAdvisories.has(name) && !record.aliases?.includes("CVE-2025-10894"))
-        continue;
+      if (nxAdvisories.has(name)) {
+        if (record.id + ".json" !== name) continue;
+        if (!record.aliases?.includes("CVE-2025-10894")) continue;
+      }
       if (!record.withdrawn) yield record;
     }
   } catch (error) {

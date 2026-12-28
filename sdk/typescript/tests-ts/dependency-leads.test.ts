@@ -299,13 +299,8 @@ test("reports all 18 Nx releases under CVE-2025-10894 after the GHSA was withdra
     withdrawn: "2026-07-28T00:00:00Z",
     affected: records.flatMap((record) => record.affected),
   };
-  // OSV uses advisory IDs as filenames, which control both download and unzip.
-  const files = Object.fromEntries(
-    // Even an adjacent MAL ID with the CVE alias is outside the exception.
-    [...records, withdrawn, { ...records[0], id: "MAL-2025-41440" }].map(
-      (record) => [record.id + ".json", Buffer.from(JSON.stringify(record))],
-    ),
-  );
+  // Even an adjacent MAL ID with the CVE alias is outside the exception.
+  const adjacent = { ...records[0], id: "MAL-2025-41440" };
   const pins = releases.flatMap(([, name, versions]) =>
     [...versions, "21.5.1"].map((version) => ({
       ecosystem: "npm" as const,
@@ -317,7 +312,7 @@ test("reports all 18 Nx releases under CVE-2025-10894 after the GHSA was withdra
   const { matches, versionAlerts } = await matchDependencies(
     pins,
     new AbortController().signal,
-    async () => new Response(Buffer.from(zipSync(files))),
+    async () => osvArchive(...records, withdrawn, adjacent),
   );
   expect(matches).toHaveLength(18);
   expect(versionAlerts()).toMatchObject(
@@ -362,20 +357,22 @@ test.each([
   const name = "codec";
   const nx = "MAL-2025-41436";
   const build = (...ids: string[]) => {
-    const files = ids.map((id) => {
+    const files = ids.map((entry) => {
+      const id = entry === "MAL-2025-41438" ? "MAL-other" : entry;
       const affected = [
         { package: { ecosystem: "npm", name }, versions: ["1.0.0"] },
       ];
       // Only MAL-large leaves a gap worth another request.
       const size = id === "MAL-large" ? 2_000_000 : 0;
-      const aliases = id === nx ? ["CVE-2025-10894"] : [];
+      const aliases = id === "MAL-2025-41437" ? [] : ["CVE-2025-10894"];
       const record = JSON.stringify({ id, aliases, affected }).padEnd(size);
-      return [id + ".json", Buffer.from(record)];
+      return [entry + ".json", Buffer.from(record)];
     });
     return Buffer.from(zipSync(Object.fromEntries(files), { level: 0 }));
   };
-  // A listed record without the CVE alias must still be ignored.
-  const ids = ["GHSA-1", "MAL-small", "MAL-2025-41437", nx, "MAL-large"];
+  // Require the listed ID and CVE alias even if the filename matches.
+  const invalid = ["MAL-small", "MAL-2025-41437", "MAL-2025-41438"];
+  const ids = ["GHSA-1", ...invalid, nx, "MAL-large"];
   if (kind === "large directory") {
     // Each directory entry adds a 46-byte header and the file name.
     for (let i = 0; i < 1200; i++) ids.push(`MAL-${i}`);
