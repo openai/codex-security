@@ -336,7 +336,6 @@ function mutateFromDirectory(
     }
     const temp = ".codex-security-" + require("node:crypto").randomUUID();
     const out = fs.openSync(temp, "wx", 0o600);
-    const held = info(out);
     try {
       if (op.ownerReadWrite) fs.fchmodSync(out, 0o600);
       if (copy) {
@@ -356,15 +355,17 @@ function mutateFromDirectory(
       if (op.seconds !== undefined) fs.futimesSync(out, op.seconds, op.seconds);
       fs.fsyncSync(out);
       if (op.binding === "path") check(stat("."), stat(require("node:path").join(root, ...parts)));
-      check(held, stat(temp));
+      // On exFAT and FAT, a file gets its inode number with its first bytes.
       const staged = info(out);
+      check(staged, stat(temp));
       if (expected !== undefined && version(stat(leaf)) !== expected) return changed();
       fs.renameSync(temp, leaf);
       const installed = info(out);
       if (installed.size !== staged.size || installed.mtimeNs !== staged.mtimeNs) return changed();
-      check(held, stat(leaf));
+      check(installed, stat(leaf));
       if (expected !== undefined) fs.writeSync(1, version(installed));
     } finally {
+      const held = info(out);
       fs.closeSync(out);
       const entry = stat(temp);
       if (entry) {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -88,4 +89,50 @@ test("publication errors name the blocked file without internal details", async 
           "artifacts/backup: expected a regular non-symlink source: artifacts/report.html",
       },
     );
+});
+
+// On exFAT and FAT, macOS gives an empty file a temporary inode number that
+// also changes with its metadata. Reproduce that in the publishing process.
+const renumberEmptyFiles = `{
+  const fs = require("node:fs");
+  for (const name of ["fstatSync", "lstatSync"]) {
+    const read = fs[name];
+    fs[name] = (...args) => {
+      const info = read(...args);
+      if (info?.isFile() && info.size === 0n) info.ino = -info.ctimeNs;
+      return info;
+    };
+  }
+}
+`;
+
+test("publication accepts an inode number that changes with the first bytes", async (t) => {
+  const root = await testDirectories(t).create("publication-exfat-");
+  const reader = openArtifactRoot(root);
+  t.after(() => reader.close());
+  const { spawnSync } = childProcess;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const spawn = t.mock.method(
+    childProcess,
+    "spawnSync",
+    (command: string, args: string[], options: object) =>
+      spawnSync(
+        command,
+        args.map((arg, i) =>
+          args[i - 1] === "-e" ? renumberEmptyFiles + arg : arg,
+        ),
+        options,
+      ),
+  );
+  syncBuiltinESMExports();
+  const report = join(root, "artifacts", "report.md");
+  for (const text of ["first", "", "updated"]) {
+    reader.publishFile("artifacts/report.md", Buffer.from(text));
+    assert.deepEqual(fs.readdirSync(join(root, "artifacts")), ["report.md"]);
+    assert.equal(fs.readFileSync(report, "utf8"), text);
+  }
+  if (process.platform === "darwin") assert.equal(spawn.mock.callCount(), 3);
 });
