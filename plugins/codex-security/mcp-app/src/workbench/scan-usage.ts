@@ -121,10 +121,12 @@ export async function collectScanUsage(
       startedAt: started,
       completedAt: ended,
       completedTurnId: id === request.threadId ? completedTurnId : undefined,
+      // Deep Scan retries a review in the worker's own thread.
       resumeOwner:
-        scan.mode === "standard" &&
-        !!scan.dedicated &&
-        scan.continuation === id,
+        scan.workers.includes(id) ||
+        (scan.mode === "standard" &&
+          !!scan.dedicated &&
+          scan.continuation === id),
       isScanOwner: scan.mode === "deep" && scan.owner === id,
     }).catch(() => {
       missing.add(id);

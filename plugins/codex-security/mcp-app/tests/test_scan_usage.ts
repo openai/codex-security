@@ -843,6 +843,63 @@ test("a damaged rollout path cannot select another file or erase other threads",
   assert.deepEqual(await collect(), partial);
 });
 
+test("a retried Deep worker is complete once its thread total matches", async (t) => {
+  const { db, state, collect, receipt, rollout } = await indexedUsage(
+    t,
+    "deep",
+  );
+  await receipt("scan", "scan-parent", 10);
+  const { path } = await rollout("worker", 0);
+  const event = (type: string, payload: object) =>
+    JSON.stringify({ type, timestamp: begin, payload }) + "\n";
+  const turn = (id: string, type: string, error?: object) =>
+    event("event_msg", { type, turn_id: id, error });
+  // The provider was unreachable, so the first turn has no response to count.
+  const save = (ending: string, threadTotal: number) =>
+    writeFile(
+      path,
+      event("session_meta", { id: "worker", timestamp: begin }) +
+        turn("first", "task_started") +
+        ending +
+        turn("retry", "task_started") +
+        event("token_usage_record", {
+          thread_id: "worker",
+          turn_id: "retry",
+          response_id: "response",
+          usage: counts(20),
+          thread_token_usage: counts(threadTotal),
+        }) +
+        turn("retry", "task_complete"),
+    );
+  const failed = turn("first", "task_complete", { message: "unavailable" });
+  await save(failed, 20);
+  // Only a registered worker thread is known to be retried by the scan.
+  await writeReceipt(join(state, "codex-home", "worker-usage", id), null, {
+    threadId: "worker",
+  });
+  assert.equal((await collect()).coverage, "partial");
+  db.prepare(
+    "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
+  ).run(id, "discovery", "worker");
+  for (const [ending, threadTotal, warnings] of [
+    [failed, 20, undefined],
+    // Codex exited before it recorded the end of the turn.
+    ["", 20, undefined],
+    [failed, 25, ["token_record_missing", "worker_usage_unavailable"]],
+    [
+      turn("first", "turn_aborted"),
+      20,
+      ["token_record_missing", "turn_interrupted", "worker_usage_unavailable"],
+    ],
+  ] as const) {
+    await save(ending, threadTotal);
+    const usage = await collect();
+    assert.equal(usage.coverage, warnings ? "partial" : "complete");
+    assert.equal(usage.totalTokens, 30);
+    assert.deepEqual(usage.warnings, warnings);
+  }
+});
+
 test("non-text worker identities leave valid usage visible but incomplete", async (t) => {
   const { db, collect } = await indexedUsage(t, "deep");
   db.prepare(
