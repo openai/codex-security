@@ -18,9 +18,10 @@ function matchesNpmmirror(url: string, { name, version }: PackagePin) {
 // can declare the same package name and version in its manifest.
 function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
-  if (typeof url !== "string") return false;
-  const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
-  if (path === undefined) return false;
+  if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
+  // URL parsing resolves dot segments (including %2e) before checking the scope.
+  const path = URL.parse(url)?.pathname.slice(1);
+  if (!path) return false;
   if (path.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
   // Registries and mirrors can prefix the path, so bind the suffix: the
   // tarball must name this package and release, as the cnpm form does.
@@ -29,20 +30,17 @@ function registryTarball(url: unknown, pin: PackagePin) {
   const published = version.split("+", 1)[0];
   const decoded = path.replaceAll("%40", "@");
   return (
-    [published, version].some(
-      (release) =>
-        [basename, name].some((file) => {
-          const suffix = `${name}/-/${file}-${release}.tgz`;
-          if (decoded === suffix) return true;
-          if (!decoded.endsWith(`/${suffix}`)) return false;
-          // A scope directly before an unscoped name names a different,
-          // scoped package: /@fork/codec/-/codec-1.0.0.tgz is not codec.
-          const prefix = decoded.slice(0, -suffix.length - 1);
-          const before = prefix
-            .split("/")
-            .findLast((segment) => segment && segment !== ".");
-          return name.startsWith("@") || !before?.startsWith("@");
-        }),
+    [published, version].some((release) =>
+      [basename, name].some((file) => {
+        const suffix = `${name}/-/${file}-${release}.tgz`;
+        if (decoded === suffix) return true;
+        if (!decoded.endsWith(`/${suffix}`)) return false;
+        // A scope directly before an unscoped name names a different,
+        // scoped package: /@fork/codec/-/codec-1.0.0.tgz is not codec.
+        const prefix = decoded.slice(0, -suffix.length - 1);
+        const before = prefix.split("/").findLast(Boolean);
+        return name.startsWith("@") || !before?.startsWith("@");
+      }),
     ) || matchesCnpmTarball(path, pin)
   );
 }
