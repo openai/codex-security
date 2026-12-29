@@ -52,7 +52,7 @@ export function selectedDiff(
   return { kind, baseRevision, headRevision };
 }
 
-function changes(git: string, root: string, args: string[]) {
+function diffFields(git: string, root: string, args: string[]) {
   const result = checkoutGit(git, root, diffArgs(args));
   if (result.status !== 0) return;
   const fields = (
@@ -63,7 +63,30 @@ function changes(git: string, root: string, args: string[]) {
   if (fields.at(-1) === "") fields.pop();
   for (const name of fields)
     if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
-  return diffEntries(fields);
+  return fields;
+}
+
+function changes(git: string, root: string, args: string[]) {
+  const fields = diffFields(git, root, args);
+  return fields && diffEntries(fields);
+}
+
+// The file inventory omits submodules. Name each one that was added or moved to
+// another commit so completion can report code that this scan did not review.
+export function changedSubmodules(git: string, root: string, diff: Diff) {
+  const { kind, baseRevision, headRevision } = diff;
+  // Working-tree scans require submodules to match the index.
+  const selection =
+    kind === "working_tree"
+      ? ["--cached", baseRevision]
+      : [baseRevision + ".." + headRevision];
+  const fields = diffFields(git, root, [
+    "--ignore-submodules=none",
+    ...selection,
+  ]);
+  return fields?.filter(
+    (_, i) => i % 2 === 1 && /^:\d+ 160000 /u.test(fields[i - 1]),
+  );
 }
 
 export function diffPaths(git: string, root: string, diff: Diff) {
@@ -183,7 +206,9 @@ export async function captureTarget(
     try {
       if (diff) {
         scopes.diffPaths = diffPaths(git, root, diff);
-        if (!scopes.diffPaths) return;
+        const submodules = changedSubmodules(git, root, diff);
+        if (!scopes.diffPaths || !submodules) return;
+        if (submodules.length) scopes.submodules = submodules;
       }
       if (!live || (!diff && digest === cleanWorktreeDigest)) {
         Object.assign(

@@ -1,3 +1,4 @@
+import { findingPathMatcher } from "../finding-scope";
 import { parseJson } from "../helpers/json";
 import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
@@ -48,6 +49,21 @@ export function registeredDiffPaths(saved: SQLOutputValue) {
   if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
   const paths = scopes.diffPaths;
   return isPathList(paths) ? new Set(paths) : null;
+}
+
+/** Describe changed submodules that the registered diff inventory leaves out. */
+export function submoduleGap(
+  saved: SQLOutputValue,
+  excludePaths: readonly string[],
+) {
+  const scopes = saved ? parseJson(String(saved)) : undefined;
+  if (!isRecord(scopes) || !isPathList(scopes.submodules)) return;
+  const included = findingPathMatcher({ includePaths: ["."], excludePaths });
+  const names = included
+    ? scopes.submodules.filter(included)
+    : scopes.submodules;
+  if (names.length)
+    return `Changes inside submodules were not reviewed: ${names.join(", ")}.`;
 }
 
 export function registeredPathSelection(

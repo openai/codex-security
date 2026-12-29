@@ -64,6 +64,8 @@ export interface FinalizationOptions {
   completionBinding?: CompletionBinding;
   recoverUnsealed?: boolean;
   requireDependencyChainReview?: boolean;
+  /** Changed code that the host knows this scan did not review. */
+  coverageGap?: string;
   allowMissingWriteups?: boolean;
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
@@ -540,16 +542,18 @@ export async function prepareScanFinalization(
     findings.findings = selected;
     if (!wasSealed) {
       const refs = supplementary(scan, coverage);
+      const gaps = [options.coverageGap];
       if (options.requireDependencyChainReview) {
         scan.extensions = {
           ...asRecord(scan.extensions),
           dependencyChainReview: requireDependencyChainReview(coverage),
         };
-        const gap = await dependencyWarning(reader);
-        if (gap) {
-          warnings.push(gap);
-          (scan.scope.limitations ??= []).push(gap);
-        }
+        gaps.push(await dependencyWarning(reader));
+      }
+      for (const gap of gaps) {
+        if (!gap) continue;
+        warnings.push(gap);
+        (scan.scope.limitations ??= []).push(gap);
       }
       if (!scan.coverageRef) delete scan.reviewState;
       scan.artifacts = [

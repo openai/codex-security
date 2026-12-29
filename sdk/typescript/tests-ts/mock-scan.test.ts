@@ -471,6 +471,49 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
   }
 });
 
+test("change scans report submodules they did not review", async () => {
+  const { root, repository, client } = await fixture();
+  try {
+    const git = await initHistory(root, repository);
+    const move = async (path: string, commit: string) => {
+      await mkdir(join(repository, path), { recursive: true });
+      const entry = `160000,${commit},${path}`;
+      await git("update-index", "--add", "--cacheinfo", entry);
+    };
+    await move("vendor/lib", "1".repeat(40));
+    await move("vendor/skipped", "1".repeat(40));
+    await git("commit", "-m", "Add submodules");
+    await move("vendor/lib", "2".repeat(40));
+    await move("vendor/skipped", "2".repeat(40));
+    await git("commit", "-m", "Move submodules");
+    const scan = async (base: string) => {
+      const onWarning = mock<NonNullable<ScanOptions["onWarning"]>>();
+      const { manifest, reportPath } = await client.run(repository, {
+        mock: true,
+        target: DiffTarget.refs({ base }),
+        excludePaths: ["vendor/skipped"],
+        onWarning,
+      });
+      expect(manifest.scan.status).toBe("completed");
+      return {
+        warnings: onWarning.mock.calls.map(([message]) => message),
+        limitations: manifest.scan.scope.limitations,
+        report: await readFile(reportPath, "utf8"),
+      };
+    };
+    const gap = "Changes inside submodules were not reviewed: vendor/lib.";
+    const moved = await scan("HEAD~1");
+    expect(moved.warnings).toEqual([gap]);
+    expect(moved.limitations).toContain(gap);
+    expect(moved.report).toContain(gap);
+    const unchanged = await scan("HEAD");
+    expect(unchanged.warnings).toEqual([]);
+    expect(unchanged.limitations).not.toContain(gap);
+  } finally {
+    await client.close();
+  }
+});
+
 test.each(["abort", "close", "timeout"] as const)(
   "stopping mock generation via %s records its terminal outcome",
   async (stop) => {
