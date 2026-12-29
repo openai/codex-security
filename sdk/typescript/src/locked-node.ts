@@ -22,20 +22,21 @@ function registryTarball(url: unknown, pin: PackagePin) {
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
   if (path === undefined) return false;
   if (path.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
-  // Registries and mirrors can prefix the path, so bind the suffix: the
-  // tarball must name this package and release, as the cnpm form does.
-  const { name, version } = pin;
-  const basename = posix.basename(name);
-  const published = version.split("+", 1)[0];
-  const decoded = path.replaceAll("%40", "@");
-  return (
-    [published, version].some(
-      (release) =>
-        [basename, name].some((file) => {
-          const suffix = `${name}/-/${file}-${release}.tgz`;
-          return decoded === suffix || decoded.endsWith(`/${suffix}`);
-        }),
-    ) || matchesCnpmTarball(path, pin)
+  const separator = path.lastIndexOf("/-/");
+  if (separator === -1) return matchesCnpmTarball(path, pin);
+
+  // Ignore mirror prefixes, but a scope belongs to the package name.
+  const parts = path.slice(0, separator).replaceAll("%40", "@").split("/");
+  const scope = parts.at(-2);
+  const name = scope?.startsWith("@")
+    ? parts.slice(-2).join("/")
+    : parts.at(-1);
+  if (name !== pin.name) return false;
+  const file = path.slice(separator + 3).replaceAll("%40", "@");
+  return [pin.version, pin.version.split("+", 1)[0]].some(
+    (release) =>
+      file === `${posix.basename(name)}-${release}.tgz` ||
+      file === `${name}-${release}.tgz`,
   );
 }
 

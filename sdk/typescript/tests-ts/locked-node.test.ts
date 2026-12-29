@@ -370,28 +370,32 @@ snapshots:
 });
 
 test("absolute registry tarballs must name the locked release", () => {
-  for (const [name, resolved, matches] of [
-    ["codec", "https://registry.npmjs.org/codec/-/codec-1.0.0.tgz", true],
-    ["codec", "https://npm.example.org/repository/npm-all/codec/-/codec-1.0.0.tgz", true],
-    ["@lib/codec", "https://registry.npmjs.org/@lib/codec/-/codec-1.0.0.tgz", true],
-    ["@lib/codec", "https://registry.npmjs.org/%40lib/codec/-/@lib/codec-1.0.0.tgz", true],
-    ["codec", "https://example.org/fork/-/fork-2.0.0.tgz", false],
-    ["codec", "https://example.org/codec/-/codec-2.0.0.tgz", false],
-    ["codec", "https://example.org/codec/-/codec-1.0.0.tgz/extra", false],
-    ["codec", "https://example.org/x/-/anything", false],
+  for (const [name, path, matches] of [
+    ["codec", "codec/-/codec-1.0.0.tgz", true],
+    ["codec", "repository/npm-all/codec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "mirror/@lib/codec/-/codec-1.0.0.tgz", true],
+    ["@lib/codec", "%40lib/codec/-/@lib/codec-1.0.0.tgz", true],
+    ["codec", "@lib/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "mirror/%40lib/codec/-/codec-1.0.0.tgz", false],
+    ["@lib/codec", "@fork/codec/-/codec-1.0.0.tgz", false],
+    ["codec", "fork/-/fork-2.0.0.tgz", false],
+    ["codec", "codec/-/codec-2.0.0.tgz", false],
+    ["codec", "codec/-/codec-1.0.0.tgz/extra", false],
+    ["codec", "x/-/anything", false],
   ] as const) {
+    const resolved = `https://registry.example.org/${path}`;
+    const expected = matches
+      ? [{ ecosystem: "npm", name, version: "1.0.0" }]
+      : [];
     const lock = JSON.stringify({
       lockfileVersion: 3,
       packages: {
-        "": { name: "app", version: "1.0.0" },
         [`node_modules/${name}`]: { version: "1.0.0", resolved },
       },
     });
-    expect(lockfileParser("package-lock.json")!(lock)).toEqual(
-      matches ? [{ ecosystem: "npm", name, version: "1.0.0" }] : [],
-    );
+    expect(lockfileParser("package-lock.json")!(lock)).toEqual(expected);
+    const pnpm = `packages:\n  '${name}@1.0.0': {resolution: {tarball: '${resolved}'}}`;
+    expect(pnpmPackages(pnpm)).toEqual(expected);
+    expect(pnpmVersions(name, pnpm)).toEqual(matches ? ["1.0.0"] : []);
   }
-  const pnpm = `packages:\n  codec@1.0.0: {resolution: {tarball: https://example.org/fork/-/fork-2.0.0.tgz}}`;
-  expect(pnpmPackages(pnpm)).toEqual([]);
-  expect(pnpmVersions("codec", pnpm)).toEqual([]);
 });
