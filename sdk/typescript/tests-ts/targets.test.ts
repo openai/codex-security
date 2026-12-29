@@ -789,6 +789,40 @@ describe("scan target normalization", () => {
     );
   });
 
+  test.each([
+    ["letter case", "Vendor", "vendor"],
+    ["accent encoding", "Mu\u0308ller", "Mu\u0308ller"],
+  ])(
+    "validates a submodule whose folder differs from Git's path in %s",
+    async (_difference, recorded, stored) => {
+      const repo = await repository();
+      const child = join(repo, recorded, "child");
+      git(
+        repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        await repository("child"),
+        `${recorded}/child`,
+      );
+      git(repo, "commit", "-m", "add child");
+      await rename(join(repo, recorded), join(repo, "moved"));
+      await rename(join(repo, "moved"), join(repo, stored));
+      // On a case-sensitive disk, the renamed folder is a different one.
+      if (!existsSync(child)) return;
+      const target = await normalizeTarget(
+        repo,
+        DiffTarget.refs({ base: "HEAD" }),
+      );
+      await validateCommittedDiffCheckout(repo, target);
+      await writeFile(join(child, "src/app.ts"), "changed");
+      await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
+        /clean repository checkout/u,
+      );
+    },
+  );
+
   test("does not expose Git configuration to repository promisor helpers", async () => {
     const repo = await repository();
     const root = join(repo, "..");

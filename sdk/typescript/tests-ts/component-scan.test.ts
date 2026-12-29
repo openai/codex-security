@@ -1895,32 +1895,57 @@ test.each(["selected", "omitted"])(
   },
 );
 
-test("rejects a linked parent before reading a nested Git index", async () => {
-  const { root, repository } = await fixture();
-  git(repository, "init", "-q");
-  const revision = commit(repository);
-  git(
-    repository,
-    "update-index",
-    "--add",
-    "--cacheinfo",
-    `160000,${revision},libs/payments`,
-  );
-  const outside = join(root, "outside", "payments");
-  await mkdir(outside, { recursive: true });
-  git(outside, "init", "-q");
-  // Reading this index would fail with a Git error instead of rejecting the link.
-  await writeFile(join(outside, ".git", "index"), "broken index");
-  await symlink(
-    dirname(outside),
-    join(repository, "libs"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  await expect(
-    planComponents(repository, {
-      codex: fakeCodex(() => ({ components: pair })),
-    }),
-  ).rejects.toThrow("submodule path is linked");
+test.each(["outside", "inside"])(
+  "rejects a parent linked to a folder %s the repository before reading a nested Git index",
+  async (place) => {
+    const { root, repository } = await fixture();
+    git(repository, "init", "-q");
+    const revision = commit(repository);
+    git(
+      repository,
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `160000,${revision},libs/payments`,
+    );
+    const linked = join(
+      place === "inside" ? repository : root,
+      "linked",
+      "payments",
+    );
+    await writeFile(join(repository, ".git", "info", "exclude"), "linked/\n");
+    await mkdir(linked, { recursive: true });
+    git(linked, "init", "-q");
+    // Reading this index would fail with a Git error instead of rejecting the link.
+    await writeFile(join(linked, ".git", "index"), "broken index");
+    await symlink(
+      dirname(linked),
+      join(repository, "libs"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await expect(
+      planComponents(repository, {
+        codex: fakeCodex(() => ({ components: pair })),
+      }),
+    ).rejects.toThrow("submodule path is linked");
+  },
+);
+
+test("plans a nested checkout below a folder renamed in letter case", async () => {
+  const { repository } = await fixture();
+  const nested = join(repository, "Libs", "payments");
+  await mkdir(nested, { recursive: true });
+  await writeFile(join(nested, "refund.ts"), "export {};\n");
+  for (const directory of [nested, repository]) {
+    git(directory, "init", "-q");
+    commit(directory);
+  }
+  await rename(join(repository, "Libs"), join(repository, "moved"));
+  await rename(join(repository, "moved"), join(repository, "libs"));
+  const plan = await planComponents(repository, {
+    codex: fakeCodex(() => ({ components: pair })),
+  });
+  expect(plan.components.at(-1)!.paths).toContain("libs");
 });
 
 test.each(["Git", "plain directory"])(

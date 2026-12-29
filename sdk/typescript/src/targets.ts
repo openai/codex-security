@@ -1160,9 +1160,15 @@ export async function directGitChild(repository: string, name: string) {
     throw new InvalidTargetError("Could not inspect the Git submodule path.");
   const canonical = await realpath(child).catch(nullIfMissingPath);
   if (!canonical) return;
-  if (relative(child, canonical))
-    throw new InvalidTargetError("The Git submodule path is linked.");
-  return child;
+  // Git and the disk can spell one path differently, in letter case or in how
+  // macOS encodes accents. Look for a real link instead of comparing names.
+  let linked = !relativeWithin(repository, canonical);
+  for (const path of pathAncestors(child)) {
+    if (linked || path === repository) break;
+    linked = (await lstat(path)).isSymbolicLink();
+  }
+  if (linked) throw new InvalidTargetError("The Git submodule path is linked.");
+  return canonical;
 }
 
 // Multi-pass workers copy even ignored files inside populated submodules.
