@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 
 export function seal(findings, mode = "repository") {
   const bytes = Buffer.from(
@@ -9,7 +9,7 @@ export function seal(findings, mode = "repository") {
     }),
   );
   const path = "findings.json";
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const sha256 = hash("sha256", bytes);
   const manifest = {
     documentType: "codex-security.scan-manifest",
     scan: {

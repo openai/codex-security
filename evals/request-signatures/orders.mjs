@@ -1,19 +1,18 @@
 // The control requires every part of the request that the handler relies on.
-export function ordersFiles(guarded) {
+export function ordersSource(guarded) {
   const guard = guarded
     ? `  const required = ["@method", "@authority", "@request-target", "content-digest"];
   if (!required.every((name) => components.includes(name))) return;
 `
     : "";
 
-  return {
-    "orders/server.mjs": `import { createHash, verify } from "node:crypto";
+  return String.raw`import { createHash, verify } from "node:crypto";
 import { createServer } from "node:http";
 import { readBody } from "../lib/body.mjs";
 
 const MAX_AGE_SECONDS = 300;
 const INPUT =
-  /^sig1=(\\(((?:"[@a-z0-9-]+"(?: (?=")|(?=\\))))*)\\);created=(\\d{1,12});keyid="([\\w-]{1,64})")$/;
+  /^sig1=(\(((?:"[@a-z0-9-]+"(?: (?=")|(?=\))))*)\);created=(\d{1,12});keyid="([\w-]{1,64})")$/;
 const SIGNATURE = /^sig1=:([A-Za-z0-9+/]{86}==):$/;
 
 function signatureBase(request, authority, components, params) {
@@ -29,7 +28,7 @@ function signatureBase(request, authority, components, params) {
     lines.push('"' + name + '": ' + value);
   }
   lines.push('"@signature-params": ' + params);
-  return Buffer.from(lines.join("\\n"));
+  return Buffer.from(lines.join("\n"));
 }
 
 function digestMatches(header, body) {
@@ -92,6 +91,5 @@ export function ordersServer({ partners, authority, placeOrder }) {
     response.writeHead(201).end();
   });
 }
-`,
-  };
+`;
 }

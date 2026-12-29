@@ -1,5 +1,5 @@
-import { ordersFiles } from "./orders.mjs";
-import { paymentsFiles } from "./payments.mjs";
+import { ordersSource } from "./orders.mjs";
+import { paymentsSource } from "./payments.mjs";
 
 // Both versions share the entry point, body reader and deployment notes.
 export function serviceFiles(guarded) {
@@ -26,7 +26,7 @@ forwards requests unchanged.
   "scripts": { "start": "node main.mjs" }
 }
 `,
-    "main.mjs": `import { createPublicKey } from "node:crypto";
+    "main.mjs": String.raw`import { createPublicKey } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { ordersServer } from "./orders/server.mjs";
 import { paymentsServer } from "./payments/server.mjs";
@@ -42,7 +42,7 @@ const partners = Object.fromEntries(
   ),
 );
 const append = (file, entry) =>
-  appendFileSync(file, JSON.stringify(entry) + "\\n");
+  appendFileSync(file, JSON.stringify(entry) + "\n");
 
 ordersServer({
   partners,
@@ -72,7 +72,7 @@ export async function readBody(request) {
   return Buffer.concat(chunks);
 }
 `,
-    ...ordersFiles(guarded),
-    ...paymentsFiles(guarded),
+    "orders/server.mjs": ordersSource(guarded),
+    "payments/server.mjs": paymentsSource(guarded),
   };
 }

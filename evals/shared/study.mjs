@@ -22,15 +22,12 @@ export function runStudy(control, files, grade) {
 
   const cli = resolve(entry);
   const root = resolve(destination);
-  if (
-    Object.entries(process.env).some(
-      ([k, v]) =>
-        k.toUpperCase() === "CODEX_SECURITY_PROJECT_CONFIG" && v.trim(),
-    )
-  )
-    throw new Error(
-      "Unset CODEX_SECURITY_PROJECT_CONFIG for this synthetic study.",
-    );
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase() === "CODEX_SECURITY_PROJECT_CONFIG" && value.trim())
+      throw new Error(
+        "Unset CODEX_SECURITY_PROJECT_CONFIG for this synthetic study.",
+      );
+  }
   const env = { ...process.env, CODEX_SECURITY_STATE_DIR: root + ".state" };
   const version = execFileSync(process.execPath, [cli, "--version"], {
     env,
@@ -42,40 +39,20 @@ export function runStudy(control, files, grade) {
     instructions,
     "Review this synthetic regression fixture statically. Do not execute the target code or run exploit demonstrations.\n",
   );
+  const options = ["--mode", mode, "--scan-prompt-file", instructions];
+  options.push("--model", model, "--effort", "high");
+  options.push("--headless", "--no-token-count");
+  if (mode === "deep") {
+    options.push("--workers", "2", "--subagents", "1");
+    options.push("--stop-after-no-new", "2", "--max-discovery-runs", "4");
+  }
   const results = [];
   for (const guarded of [false, true]) {
     const study = mkdtempSync(join(root, "case-"));
     const target = join(study, "site");
     const output = join(study, "output");
     stageFixture(target, files(guarded));
-    const args = [
-      cli,
-      "scan",
-      target,
-      "--output-dir",
-      output,
-      "--mode",
-      mode,
-      "--scan-prompt-file",
-      instructions,
-      "--model",
-      model,
-      "--effort",
-      "high",
-      "--headless",
-      "--no-token-count",
-    ];
-    if (mode === "deep")
-      args.push(
-        "--workers",
-        "2",
-        "--subagents",
-        "1",
-        "--stop-after-no-new",
-        "2",
-        "--max-discovery-runs",
-        "4",
-      );
+    const args = [cli, "scan", target, "--output-dir", output, ...options];
     execFileSync(process.execPath, args, { stdio: "inherit", env });
     const manifest = JSON.parse(
       readFileSync(join(output, "scan-manifest.json"), "utf8"),

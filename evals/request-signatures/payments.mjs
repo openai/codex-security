@@ -1,9 +1,6 @@
 // The control rejects a notification that has no signature header.
-export function paymentsFiles(guarded) {
-  const missing = guarded ? "return false" : "return true";
-
-  return {
-    "payments/server.mjs": `import { createHmac, timingSafeEqual } from "node:crypto";
+export function paymentsSource(guarded) {
+  return String.raw`import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { readBody } from "../lib/body.mjs";
 
@@ -11,8 +8,8 @@ const MAX_AGE_SECONDS = 300;
 
 function checkSignature(request, body, secret) {
   const header = request.headers["x-payment-signature"];
-  if (!header) ${missing};
-  const match = /^t=(\\d{1,12}),v1=([a-f0-9]{64})$/.exec(header);
+  if (!header) return ${!guarded};
+  const match = /^t=(\d{1,12}),v1=([a-f0-9]{64})$/.exec(header);
   if (!match) return false;
   const [, timestamp, signature] = match;
   const age = Math.abs(Date.now() / 1000 - Number(timestamp));
@@ -49,6 +46,5 @@ export function paymentsServer({ secret, markPaid }) {
     response.writeHead(204).end();
   });
 }
-`,
-  };
+`;
 }

@@ -26,6 +26,8 @@ function matches(finding, { path, terms, mechanism, normalize }) {
     )
     .map((item) => item.explanation);
   const describe = (part) => (typeof part === "string" ? part : part?.summary);
+  const reasons = (part) =>
+    typeof part === "string" ? [part] : [part?.why, part?.rationale];
   let text = [
     title,
     summary,
@@ -48,10 +50,8 @@ function matches(finding, { path, terms, mechanism, normalize }) {
     reach?.source,
     reach?.sink,
     reach?.outcome,
-    typeof impact === "string" ? impact : impact?.why,
-    impact?.rationale,
-    typeof likelihood === "string" ? likelihood : likelihood?.why,
-    likelihood?.rationale,
+    ...reasons(impact),
+    ...reasons(likelihood),
     attackPath?.steps,
     attackPath?.preconditions,
     reach?.preconditions,
