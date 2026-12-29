@@ -644,10 +644,11 @@ const releaseOrder = new Map([
 // GitHub advisories can shorten or zero-pad a boundary, such as 0.62, 19.03.9
 // or 2.10-rc2. Like OSV, fill missing parts with zero and drop the padding.
 function semverBoundary(boundary: string) {
-  // A suffix needs a minor version before it. 2018-05-19 is a date.
+  // Require at least major.minor before a prerelease to avoid coercing dates.
   const parts = /^v?(\d+)(?:\.(\d+)(?:\.(\d+))?(-.+)?)?$/u.exec(boundary);
   if (!parts) return boundary;
   const [, major, minor = "0", patch = "0", suffix = ""] = parts;
+  // Strip zero padding from release numbers only. A suffix like rc.01 stays invalid.
   const release = `${major}.${minor}.${patch}`.replace(/\b0+(?=\d)/gu, "");
   return release + suffix;
 }

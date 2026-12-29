@@ -508,6 +508,7 @@ test.each([
   ["Go", "ECOSYSTEM", "4.0", "136", "v135.9.9", "v3.9.9"],
   ["Go", "ECOSYSTEM", "0", "17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
   ["Go", "ECOSYSTEM", "2.10.0-rc1", "2.10-rc2", "v2.10.0-rc1", "v2.10.0-rc2"],
+  ["Go", "SEMVER", "0", "1.02-rc.10", "v1.2.0-rc.9", "v1.2.0-rc.10"],
   ["Go", "ECOSYSTEM", "3.0-beta1", "7.5.15", "v3.0.0-beta1", "v2.9.0"],
   ["npm", "SEMVER", "0", "1.10", "1.10.0-rc.1", "1.10.0"],
   ["npm", "SEMVER", "00", "v001.002.003", "0.0.0", "0.0.0-rc.1"],
@@ -548,7 +549,14 @@ test("shortened boundaries also order repeated intervals and limits", () => {
 });
 
 test("a malformed SemVer boundary stays undecided", () => {
-  for (const fixed of ["1.0.25.1", "2018-05-19", "9.6.0b1", "1.x", "1."]) {
+  for (const fixed of [
+    "1.0.25.1",
+    "2018-05-19",
+    "1.02-rc.01",
+    "9.6.0b1",
+    "1.x",
+    "1.",
+  ]) {
     const range = { type: "SEMVER", events: [{ introduced: "0" }, { fixed }] };
     const affected = affectedByOsvEntry("Go", "v1.0.0", { ranges: [range] });
     expect(affected).toBeUndefined();
