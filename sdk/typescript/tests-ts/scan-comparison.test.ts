@@ -17,7 +17,13 @@ import {
 import { basename, delimiter, dirname, join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
-import { resolveCodexCommand, runCodexCommand } from "../src/runtime.js";
+import { signIn } from "./support/native-login.js";
+import {
+  importManagedAmbientAuth,
+  prepareCodexSecurityCredentialHome,
+  resolveCodexCommand,
+  runCodexCommand,
+} from "../src/runtime.js";
 import { type JsonObject } from "../src/config.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import {
@@ -754,24 +760,51 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  async function sharedLogin(store: "auto" | "keyring") {
+    const home = await temporaryDirectory();
+    const config = { cli_auth_credentials_store: store };
+    const options = comparisonOptions(home, config, {
+      OPENAI_API_KEY: "synthetic",
+    });
+    const { environment } = options;
+    const dedicated = await prepareCodexSecurityCredentialHome(environment);
+    const login = join(home, "auth.json");
+    await signIn(login);
+    await importManagedAmbientAuth(home, dedicated);
+    return { options, dedicated, login };
+  }
+
+  test.skipIf(process.platform === "win32")(
+    "component planning keeps the project key and updates the dedicated login backup",
+    async () => {
+      const { options, dedicated, login } = await sharedLogin("auto");
+      const repo = await temporaryDirectory();
+      await writeFile(join(repo, "source.ts"), "export {};\n");
+      await signIn(login, "token-2", 2);
+      const model = captureModel(dedicated, sourcePlan);
+      await planComponents(repo, {
+        ...options,
+        cyberAccessProgram: "standard",
+      });
+      expect(await model.turn()).toMatchObject({
+        config: { cli_auth_credentials_store: "file" },
+        env: { CODEX_HOME: dedicated, CODEX_API_KEY: "synthetic" },
+      });
+      const saved = join(dedicated, ".codex-security-shared-login.json");
+      expect(await readFile(saved, "utf8")).toBe(await readFile(login, "utf8"));
+    },
+  );
+
   test.skipIf(process.platform === "win32")(
     "comparisons respect an explicit keyring even when the home has a shared file",
     async () => {
-      const home = await temporaryDirectory();
-      const login = join(home, "saved.json");
-      await writeFile(login, "{}", { mode: 0o600 });
-      await symlink(login, join(home, "auth.json"));
-      await writeFile(join(home, ".codex-security-shared-login.json"), "{}", {
-        mode: 0o600,
+      const { options, dedicated } = await sharedLogin("keyring");
+      const model = captureModel(dedicated);
+      Object.assign(options.environment, {
+        CODEX_HOME: dedicated,
+        CODEX_SECURITY_SCAN_ID: "fixture",
       });
-      const model = captureModel(home);
-      await complete(
-        comparisonOptions(
-          home,
-          { cli_auth_credentials_store: "keyring" },
-          { CODEX_SECURITY_SCAN_ID: "fixture", OPENAI_API_KEY: "synthetic" },
-        ),
-      );
+      await complete(options);
       expect((await model.turn()).config["cli_auth_credentials_store"]).toBe(
         "keyring",
       );
