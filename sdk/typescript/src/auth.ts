@@ -395,8 +395,8 @@ export async function prepareLoginConfig(
     else config[key] = value;
     changed = true;
   }
-  if (changed) await writeCredentialHomeConfig(credentialHome, config);
   await releaseSharedLogin(credentialHome, ambientHome);
+  if (changed) await writeCredentialHomeConfig(credentialHome, config);
   await beginCredentialLogin(credentialHome);
 }
 

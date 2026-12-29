@@ -467,6 +467,7 @@ import {
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
   refreshChangedLogin,
+  sharedLoginDenials,
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
@@ -13337,6 +13338,9 @@ async function executeDependencyAgent(
     configuredCodexHome(dependencies.environment),
     codexSecurityCredentialHome(dependencies.environment),
   ];
+  // The first stored-login launch may still need to import the ambient link.
+  for (const home of [...deny])
+    deny.push(...(await sharedLoginDenials(home, deny)));
   const permissions = dependencyAgentPermissions(
     request.readOnly ? undefined : request.directory,
     deny,

@@ -76,6 +76,7 @@ import {
   environmentWithGit,
   executablePathForSpawn,
   hasSharedLogin,
+  sharedLoginDenials,
   refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
   requireOutputOutsideRepository,
@@ -709,8 +710,11 @@ export async function withReadOnlyCodex<T>(
     options.auth,
   );
   // Save a renewed login through the link, not to the keyring that "auto" prefers.
-  if (await hasSharedLogin(configuredCodexHome(environment)))
-    sdkConfig["cli_auth_credentials_store"] = "file";
+  if (await hasSharedLogin(configuredCodexHome(environment))) {
+    const store = providerConfig["cli_auth_credentials_store"];
+    sdkConfig["cli_auth_credentials_store"] =
+      store === undefined || store === "auto" ? "file" : store;
+  }
   // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
   const apiKey = nativeCredentials
     ? undefined
@@ -816,6 +820,13 @@ export async function withReadOnlyCodex<T>(
           filesystem: {
             ":root": "read",
             [dirname(profile.path)]: { ".": "deny" },
+            ...Object.fromEntries(
+              (
+                await sharedLoginDenials(configuredCodexHome(environment), [
+                  dirname(profile.path),
+                ])
+              ).map((path) => [path, { ".": "deny" }]),
+            ),
           },
           network: { enabled: false },
         },

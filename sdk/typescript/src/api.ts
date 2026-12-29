@@ -352,6 +352,7 @@ import {
   expandHomeForLookup,
   importManagedAmbientAuth,
   hasSharedLogin,
+  sharedLoginDenials,
   refreshChangedLogin,
   shareAmbientLogin,
   prepareCodexSecurityCredentialHome,
@@ -456,6 +457,7 @@ interface PreparedSession {
   effectiveConfig: JsonObject;
   preflightConfig: JsonObject;
   sessionConfig: JsonObject;
+  loginDenials: string[];
   modelProvider: unknown;
   providerEnvKey?: string;
   nativeProviderEnvironment?: Record<string, string>;
@@ -2097,6 +2099,7 @@ export class CodexSecurity {
       const policyFilesystem = policyFilesystemPermissions(
         [
           session.runtimeHome,
+          ...session.loginDenials,
           ...ambientCredentials.filter((path) => path !== null),
           ...(runtime.configPath === undefined ? [] : [runtime.configPath]),
           ...(runtime.deepScanConfigPath === undefined ||
@@ -5365,7 +5368,12 @@ export class CodexSecurity {
       pluginReadRoot,
     ].filter((root) => root !== undefined);
     // This snapshot outlives a Deep Scan when the client reuses its runtime.
-    if (runtime.deepScanConfigPath !== undefined || readRoots.length) {
+    const { loginDenials } = session;
+    if (
+      runtime.deepScanConfigPath !== undefined ||
+      readRoots.length ||
+      loginDenials.length
+    ) {
       configOverrides = [
         `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml({
           ":root": "read",
@@ -5374,6 +5382,9 @@ export class CodexSecurity {
             readRoots.map((root) => [root, { ".": "read" }]),
           ),
           [runtimeHome]: { ".": "deny" },
+          ...Object.fromEntries(
+            loginDenials.map((path) => [path, { ".": "deny" }]),
+          ),
           ...(runtime.deepScanConfigPath !== undefined &&
           runtime.deepScanConfigDirectory === undefined
             ? { [runtime.deepScanConfigPath]: { ".": "deny" } }
@@ -5513,6 +5524,7 @@ export class CodexSecurity {
         effectiveConfig,
         preflightConfig,
         sessionConfig: preflightConfig,
+        loginDenials: [],
         modelProvider: "host",
         apiKey: null,
         scanEnvironment: environment,
@@ -5639,9 +5651,12 @@ export class CodexSecurity {
       } else {
         delete runtime.providerProfile;
       }
+      // Freeze the active link target while this session holds the credential lock.
+      const loginDenials = await sharedLoginDenials(runtimeHome);
       const sessionConfig = scanRuntimeCodexConfig(
         effectiveConfig,
         runtimeHome,
+        loginDenials,
       );
       if (
         options.expectedPluginVersion !== undefined &&
@@ -5703,6 +5718,7 @@ export class CodexSecurity {
         effectiveConfig,
         preflightConfig,
         sessionConfig,
+        loginDenials,
         modelProvider,
         pricingContext: scanPricingContext(
           effectiveConfig,
@@ -7684,7 +7700,12 @@ export function classifyConnectionFailure(
 export function scanRuntimeCodexConfig(
   config: JsonObject,
   protectedCredentialHome?: string,
+  linkedLogins: string[] = [],
 ): JsonObject {
+  const denials =
+    protectedCredentialHome === undefined
+      ? []
+      : [protectedCredentialHome, ...linkedLogins];
   const approvalPolicy = scanApprovalPolicy(config);
   const hardened = structuredClone(config);
   delete hardened["sandbox_mode"];
@@ -7713,17 +7734,11 @@ export function scanRuntimeCodexConfig(
         filesystem: {
           ":root": "read",
           ":workspace_roots": "write",
-          ...(protectedCredentialHome === undefined
-            ? {}
-            : { [protectedCredentialHome]: { ".": "deny" } }),
+          ...Object.fromEntries(denials.map((path) => [path, { ".": "deny" }])),
         },
       },
       [POLICY_PERMISSION_PROFILE]: {
-        filesystem: policyFilesystemPermissions(
-          protectedCredentialHome === undefined
-            ? []
-            : [protectedCredentialHome],
-        ),
+        filesystem: policyFilesystemPermissions(denials),
         network: { enabled: false },
       },
     },

@@ -754,6 +754,30 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  test.skipIf(process.platform === "win32")(
+    "comparisons respect an explicit keyring even when the home has a shared file",
+    async () => {
+      const home = await temporaryDirectory();
+      const login = join(home, "saved.json");
+      await writeFile(login, "{}", { mode: 0o600 });
+      await symlink(login, join(home, "auth.json"));
+      await writeFile(join(home, ".codex-security-shared-login.json"), "{}", {
+        mode: 0o600,
+      });
+      const model = captureModel(home);
+      await complete(
+        comparisonOptions(
+          home,
+          { cli_auth_credentials_store: "keyring" },
+          { CODEX_SECURITY_SCAN_ID: "fixture", OPENAI_API_KEY: "synthetic" },
+        ),
+      );
+      expect((await model.turn()).config["cli_auth_credentials_store"]).toBe(
+        "keyring",
+      );
+    },
+  );
+
   test("automatic comparison keeps overlapping command and keyed providers isolated", async () => {
     const home = await temporaryDirectory();
     if (process.platform !== "win32") await chmod(home, 0o755);

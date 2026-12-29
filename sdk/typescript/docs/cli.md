@@ -218,12 +218,16 @@ output directories outside the target and every enclosing Git worktree,
 including when scanning a nested repository. This private home also serves
 providers with `requires_openai_auth = true`.
 
-An imported ChatGPT sign-in stays shared with Codex. `auth.json` in this home
-links to the file in `CODEX_HOME`, so either client can renew the sign-in and
-the other keeps working. Codex Security also saves the last sign-in it saw. It
-returns to that copy if Codex removes its file, switches accounts or can no
-longer replace the file. While the sign-in is shared, scans save renewals to the
-file, not to the system keyring.
+When Codex can update its file-based ChatGPT sign-in and the system supports
+symbolic links, Codex Security links `auth.json` in the private home to the
+original file. Both clients can then renew the same sign-in. Scans deny shell
+access to the private home and the resolved login file. An explicit keyring
+setting takes precedence over file sharing.
+
+Codex Security keeps a private copy of the last sign-in it saw. It returns
+to that copy if the original disappears, becomes read-only, or a renewal
+cannot be matched to the same user and workspace. If Codex has already used
+or revoked the saved token, sign in again.
 
 Run `codex-security login` to use a separate account or session. That command
 and `codex-security logout` remove a shared sign-in from this home and leave
@@ -261,10 +265,11 @@ session before using the CLI or SDK.
 $env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
 ```
 
-Some systems do not allow symbolic links, such as Windows without Developer
-Mode. There, Codex Security imports a copy that shares a single-use refresh
-token. When either client renews it, the other client's next refresh can fail
-even while its login status reports that it is signed in. Run
+If Codex cannot update its login file or the system refuses symbolic links
+(for example, on Windows without Developer Mode), Codex Security imports a
+copy that shares a single-use refresh token. When either client renews it,
+the other client's next refresh can fail even while its login status reports
+that it is signed in. Run
 `codex-security login` before your first scan or status check to give Codex
 Security its own session.
 

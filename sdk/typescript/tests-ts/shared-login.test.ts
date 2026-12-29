@@ -169,10 +169,23 @@ testPosix.each(["standard", "deep"] as const)(
         {
           environment,
           repositoryRevision: async () => "deadbeef",
-          createCodex: async ({ config, env }) => {
+          createCodex: async ({ config, env, configOverrides }) => {
             expect(env?.["CODEX_HOME"]).toBe(home);
             expect(await tokenIn(login)).toBe(token);
             if (renewed) {
+              const mask = configOverrides?.find((v) =>
+                v.startsWith("permissions.codex_security_scan.filesystem="),
+              );
+              expect(parse(mask!)).toMatchObject({
+                permissions: {
+                  codex_security_scan: {
+                    filesystem: {
+                      [home]: { ".": "deny" },
+                      [await fs.realpath(codexLogin)]: { ".": "deny" },
+                    },
+                  },
+                },
+              });
               // "auto" would save the renewed login to the keyring and remove the link.
               expect(config?.["cli_auth_credentials_store"]).toBe("file");
               const worker = env?.["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"];
@@ -272,6 +285,15 @@ describe("a login that cannot be shared stays separate", () => {
     [
       "Codex switches accounts",
       ({ codexLogin }) => signIn(codexLogin, "token-2", 2, "two"),
+    ],
+    [
+      "another user signs in to the same workspace",
+      async ({ codexLogin }) => {
+        const login = JSON.parse(await readFile(codexLogin, "utf8"));
+        login.tokens.id_token = `head.${Buffer.from('{"sub":"other"}').toString("base64url")}.sig`;
+        login.tokens.refresh_token = "another-user";
+        await writeFile(codexLogin, JSON.stringify(login));
+      },
     ],
     [
       "an older Codex login is restored",

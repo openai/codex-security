@@ -654,13 +654,35 @@ async function hasSeparateAmbientLink(
 /** Read a ChatGPT login that Codex can renew. API keys have no refresh token. */
 async function readRenewableLogin(path: string) {
   try {
+    if (!(await stat(path)).isFile()) return undefined;
     const contents = await readFile(path, "utf8");
     const login = asRecord(JSON.parse(contents));
     const tokens = asRecord(login?.["tokens"]);
     const token = tokens?.["refresh_token"];
     if (!isNonEmptyString(token)) return undefined;
     const refreshed = Date.parse(String(login?.["last_refresh"])) || 0;
-    return { contents, token, account: tokens?.["account_id"], refreshed };
+    return {
+      contents,
+      token,
+      account: tokens?.["account_id"],
+      refreshed,
+      subject: loginSubject(tokens?.["id_token"]),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+// A workspace ID alone does not distinguish the people signed in to it.
+function loginSubject(idToken: unknown): string | undefined {
+  if (typeof idToken !== "string") return undefined;
+  try {
+    const payload = idToken.split(".")[1] ?? "";
+    const claims = asRecord(
+      JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
+    );
+    const subject = claims?.["sub"];
+    return isNonEmptyString(subject) ? subject : undefined;
   } catch {
     return undefined;
   }
@@ -668,12 +690,11 @@ async function readRenewableLogin(path: string) {
 
 /** Do two separate files hold the same refresh token? */
 async function holdSameLogin(first: string, second: string): Promise<boolean> {
-  const [one, other] = await Promise.all(
-    [first, second].map(readRenewableLogin),
-  );
+  if (!(await lstat(first).catch(nullIfMissingFile))?.isFile()) return false;
+  const one = await readRenewableLogin(first);
   return (
     one !== undefined &&
-    one.token === other?.token &&
+    one.token === (await readRenewableLogin(second))?.token &&
     (await realpath(first)) !== (await realpath(second))
   );
 }
@@ -707,6 +728,20 @@ export async function hasSharedLogin(home: string): Promise<boolean> {
     ),
   );
   return login?.isSymbolicLink() === true && copy?.isFile() === true;
+}
+
+/** Directory denials mask the link, but not the file Codex renews through it. */
+export async function sharedLoginDenials(
+  home: string,
+  denied: string[] = [home],
+): Promise<string[]> {
+  const path = join(home, "auth.json");
+  if (!(await lstat(path).catch(nullIfMissingFile))?.isSymbolicLink())
+    return [];
+  const target = await realpath(path).catch(nullIfMissingFile);
+  if (!target) return [];
+  // A second mask inside a denied directory fails in the Linux sandbox.
+  return denied.some((root) => isWithin(root, target)) ? [] : [target];
 }
 
 /** Signing out of this login would also sign Codex out. */
@@ -752,7 +787,7 @@ export async function shareAmbientLogin(
 
   const temporary = join(home, `.auth-${randomUUID()}.tmp`);
   // A relative link still works when a container mounts the Codex home elsewhere.
-  const target = join(await realpath(ambientHome), "auth.json");
+  const target = await realpath(source);
   try {
     await symlink(relative(await realpath(home), target), temporary);
   } catch (error) {
@@ -793,25 +828,22 @@ export async function refreshSharedLogin(home: string): Promise<void> {
     shared === undefined ||
     last === undefined ||
     shared.account !== last.account ||
+    (shared.token !== last.token &&
+      (shared.subject === undefined || shared.subject !== last.subject)) ||
     shared.refreshed < last.refreshed ||
     !(await canReplaceLogin(login))
   )
     await separateSharedLogin(home);
-  else if (shared.token !== last.token)
+  else if (shared.contents !== last.contents)
     await writePrivateConfig(copy, shared.contents);
 }
 
-/** @internal Take the credential-home lock only when the shared login has changed. */
+/** @internal Reconcile a shared login before native reads or after renewal. */
 export async function refreshChangedLogin(
   home: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const [shared, last] = await Promise.all(
-    ["auth.json", SHARED_LOGIN_COPY].map((name) =>
-      readRenewableLogin(join(home, name)),
-    ),
-  );
-  if (last !== undefined && last.token !== shared?.token)
+  if (await hasSharedLogin(home))
     await withCredentialHomeLock(home, () => refreshSharedLogin(home), signal);
 }
 
@@ -910,7 +942,10 @@ export async function writeCredentialHomeConfig(
   const old = await credentialStore(home);
   const next = config["cli_auth_credentials_store"];
   // A keyring save would remove the link and leave a spent token in the Codex home.
-  if (canUseKeyring(next)) await separateSharedLogin(home);
+  if (canUseKeyring(next)) {
+    await refreshSharedLogin(home);
+    await separateSharedLogin(home);
+  }
   if (canUseKeyring(old) || canUseKeyring(next)) {
     const marker = join(home, KEYRING_LOGIN);
     const saved = await savedKeyringHistory(home);

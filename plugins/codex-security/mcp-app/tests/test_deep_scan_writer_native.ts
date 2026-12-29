@@ -3,14 +3,22 @@ import type { ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { globSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { json } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
-import { stringify } from "smol-toml";
+import { parse, stringify } from "smol-toml";
+import { nativeConfigOverrides } from "./assertions.ts";
 import { workerRequest } from "./deep_scan_executor_fixture.ts";
 import {
   CodexSdkWorkerExecutor,
@@ -155,7 +163,7 @@ const cases: [name: string, layers: Layers, reason?: string][] = [
   ["only code mode omitted", { home: { omit_tools_from: ["code_mode"] } }],
 ];
 
-test("native Deep Scan preflight and exec agree on the worker's draft tool", async (t) => {
+async function modelServer(t: TestContext) {
   const requestsWithDraft: boolean[] = [];
   const server = createServer(async (req, res) => {
     if (req.url !== "/v1/responses") return res.writeHead(404).end();
@@ -176,6 +184,60 @@ test("native Deep Scan preflight and exec agree on the worker's draft tool", asy
   t.after(() => server.close());
   const address = server.address();
   assert.ok(address && typeof address !== "string");
+  return { address, requestsWithDraft };
+}
+
+test("shared login stays masked when discovery resumes", async (t) => {
+  const { address } = await modelServer(t);
+  const { executor, request, linkedAuth, homePath } = await setupWorker(
+    t,
+    {},
+    address.port,
+    true,
+  );
+  const launches: string[][] = [];
+  const onChild = (event: unknown) => {
+    const child = (event as { process: ChildProcess }).process;
+    child.once("spawn", () => {
+      if (basename(child.spawnfile) === exe && child.spawnargs.includes("exec"))
+        launches.push(child.spawnargs);
+    });
+  };
+  subscribe("child_process", onChild);
+  t.after(() => unsubscribe("child_process", onChild));
+  const first = await executor.run(request);
+  assert.ok(first.threadId);
+  await executor.run({
+    ...request,
+    attemptId: "resume-shared-login",
+    resumeThreadId: first.threadId,
+    continuationPrompt: "Continue reviewing the synthetic repository.",
+  });
+  assert.equal(launches.length, 2);
+  assert.ok(launches[1]!.includes("resume"));
+  for (const args of launches) {
+    const options = nativeConfigOverrides(args);
+    const store = options.find((option) =>
+      option.startsWith("cli_auth_credentials_store="),
+    );
+    assert.ok(store);
+    assert.equal(parse(store).cli_auth_credentials_store, "file");
+    const permissions = options.find((option) =>
+      option.startsWith("permissions."),
+    );
+    assert.ok(permissions);
+    const profiles = parse(permissions).permissions as Record<
+      string,
+      { filesystem: Record<string, unknown> }
+    >;
+    const filesystem = Object.values(profiles)[0]!.filesystem;
+    for (const path of [linkedAuth, homePath])
+      assert.equal(filesystem[path], "deny");
+  }
+});
+
+test("native Deep Scan preflight and exec agree on the worker's draft tool", async (t) => {
+  const { address, requestsWithDraft } = await modelServer(t);
   for (const [name, layers, reason] of cases) {
     await t.test(name, async (t) => {
       const { executor, request } = await setupWorker(t, layers, address.port);
@@ -248,7 +310,12 @@ for (const [stop, expected] of [
   });
 }
 
-async function setupWorker(t: TestContext, layers: Layers, port = 1) {
+async function setupWorker(
+  t: TestContext,
+  layers: Layers,
+  port = 1,
+  shared = false,
+) {
   const { home = allow, profile, project, trusted = true } = layers;
   // Native Codex on Windows needs a home outside the system temp directory.
   const base = process.platform === "win32" ? process.cwd() : tmpdir();
@@ -259,7 +326,23 @@ async function setupWorker(t: TestContext, layers: Layers, port = 1) {
   const output = join(root, "output");
   const prompt = join(root, "prompt");
   const snapshot = join(root, "snapshot.toml");
-  const config = join(root, "config.toml");
+  const homePath = shared ? join(root, "credentials") : root;
+  const linkedAuth = join(root, "auth.json");
+  if (shared) {
+    await mkdir(homePath, { mode: 0o700 });
+    await writeFile(
+      linkedAuth,
+      JSON.stringify({ OPENAI_API_KEY: "synthetic" }),
+      { mode: 0o600 },
+    );
+    if (process.platform !== "win32")
+      await symlink(linkedAuth, join(homePath, "auth.json"));
+    await writeFile(
+      snapshot,
+      'worker_runtime.cli_auth_credentials_store="file"\n',
+    );
+  }
+  const config = join(homePath, "config.toml");
   await mkdir(projectConfig, { recursive: true });
   await mkdir(join(repoRoot, ".git"));
   await mkdir(output);
@@ -295,21 +378,27 @@ async function setupWorker(t: TestContext, layers: Layers, port = 1) {
   t.after(
     replaceEnvironment({
       CODEX_CLI_PATH: cli,
-      CODEX_HOME: root,
+      CODEX_HOME: homePath,
       CODEX_SECURITY_CONFIG_PATH: config,
-      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: profile ? snapshot : undefined,
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH:
+        profile || shared ? snapshot : undefined,
       OPENAI_API_KEY: undefined,
       CODEX_API_KEY: undefined,
     }),
   );
   const executor = new CodexSdkWorkerExecutor({
     model: "gpt-5.4",
-    parentSandbox: trustedParentSandbox,
+    parentSandbox: shared
+      ? {
+          ...trustedParentSandbox,
+          literalFilesystemDenies: [homePath, linkedAuth],
+        }
+      : trustedParentSandbox,
     artifactContext: { pluginRoot, repoRoot, scanId },
   });
   const request = workerRequest(prompt, repoRoot, {
     artifactContext: { layout: "worker", root: output },
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(shared ? 90_000 : 30_000),
   });
-  return { executor, request };
+  return { executor, request, linkedAuth, homePath };
 }
