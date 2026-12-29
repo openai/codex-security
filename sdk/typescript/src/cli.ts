@@ -467,7 +467,8 @@ import {
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
   refreshChangedLogin,
-  sharedLoginDenials,
+  credentialDenials,
+  literalPathRules,
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
@@ -13153,7 +13154,7 @@ function dependencyAgentPermissions(
     filesystem: {
       ":root": "read",
       ...(writableDirectory && { [writableDirectory]: { ".": "write" } }),
-      ...Object.fromEntries(deniedHomes.map((path) => [path, { ".": "deny" }])),
+      ...literalPathRules(deniedHomes, "deny"),
     },
     network: { enabled: false },
   };
@@ -13334,16 +13335,12 @@ async function executeDependencyAgent(
       "Keep validation authentication, model provider and MCP server settings in an operator-controlled file outside Git worktrees.",
     );
   }
-  const deny = [
-    configuredCodexHome(dependencies.environment),
-    codexSecurityCredentialHome(dependencies.environment),
-  ];
-  // The first stored-login launch may still need to import the ambient link.
-  for (const home of [...deny])
-    deny.push(...(await sharedLoginDenials(home, deny)));
   const permissions = dependencyAgentPermissions(
     request.readOnly ? undefined : request.directory,
-    deny,
+    await credentialDenials([
+      configuredCodexHome(dependencies.environment),
+      codexSecurityCredentialHome(dependencies.environment),
+    ]),
   );
   const validation = projectValidation(project?.input);
   const repository = !validation?.analyzers || validation.analyzers.repository;

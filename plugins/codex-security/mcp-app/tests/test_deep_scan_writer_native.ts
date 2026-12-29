@@ -134,6 +134,7 @@ type Layers = {
   profile?: Filter;
   project?: Filter;
   trusted?: boolean;
+  sharedLogin?: boolean;
 };
 
 const disabled = "disabled_tools";
@@ -205,9 +206,8 @@ test("shared login stays masked when discovery resumes", async (t) => {
   const { address, requestsWithDraft } = await modelServer(t);
   const { executor, request, linkedAuth, homePath } = await setupWorker(
     t,
-    {},
+    { sharedLogin: true },
     address.port,
-    true,
   );
   const launches: string[][] = [];
   onCodexSpawn(t, ({ spawnargs }) => {
@@ -313,12 +313,7 @@ for (const [stop, expected] of [
   });
 }
 
-async function setupWorker(
-  t: TestContext,
-  layers: Layers,
-  port = 1,
-  shared = false,
-) {
+async function setupWorker(t: TestContext, layers: Layers, port = 1) {
   const { home = allow, profile, project, trusted = true } = layers;
   // Native Codex on Windows needs a home outside the system temp directory.
   const base = process.platform === "win32" ? process.cwd() : tmpdir();
@@ -329,21 +324,16 @@ async function setupWorker(
   const output = join(root, "output");
   const prompt = join(root, "prompt");
   const snapshot = join(root, "snapshot.toml");
+  const shared = layers.sharedLogin;
   const homePath = shared ? join(root, "credentials") : root;
   const linkedAuth = join(root, "auth.json");
   if (shared) {
     await mkdir(homePath, { mode: 0o700 });
-    await writeFile(
-      linkedAuth,
-      JSON.stringify({ OPENAI_API_KEY: "synthetic" }),
-      { mode: 0o600 },
-    );
+    await writeFile(linkedAuth, '{"OPENAI_API_KEY":"synthetic"}', {
+      mode: 0o600,
+    });
     if (process.platform !== "win32")
       await symlink(linkedAuth, join(homePath, "auth.json"));
-    await writeFile(
-      snapshot,
-      'worker_runtime.cli_auth_credentials_store="file"\n',
-    );
   }
   const config = join(homePath, "config.toml");
   await mkdir(projectConfig, { recursive: true });
@@ -372,10 +362,15 @@ async function setupWorker(
     mcp_servers: { cs_artifacts: { command: process.execPath, ...home } },
   });
   await writeFile(config, user);
-  if (profile) {
-    await writeFile(snapshot, 'worker_runtime.native_profile="scan"\n');
-    await writeFile(join(root, "scan.config.toml"), writerConfig(profile));
+  if (shared || profile) {
+    const worker_runtime = {
+      ...(shared && { cli_auth_credentials_store: "file" }),
+      ...(profile && { native_profile: "scan" }),
+    };
+    await writeFile(snapshot, stringify({ worker_runtime }));
   }
+  if (profile)
+    await writeFile(join(homePath, "scan.config.toml"), writerConfig(profile));
   if (project)
     await writeFile(join(projectConfig, "config.toml"), writerConfig(project));
   t.after(

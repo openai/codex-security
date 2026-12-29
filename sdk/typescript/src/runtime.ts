@@ -660,12 +660,11 @@ async function readRenewableLogin(path: string) {
     const tokens = asRecord(login?.["tokens"]);
     const token = tokens?.["refresh_token"];
     if (!isNonEmptyString(token)) return undefined;
-    const refreshed = Date.parse(String(login?.["last_refresh"])) || 0;
     return {
       contents,
       token,
       account: tokens?.["account_id"],
-      refreshed,
+      refreshed: Date.parse(String(login?.["last_refresh"])) || 0,
       subject: loginSubject(tokens?.["id_token"]),
     };
   } catch {
@@ -678,10 +677,10 @@ function loginSubject(idToken: unknown): string | undefined {
   if (typeof idToken !== "string") return undefined;
   try {
     const payload = idToken.split(".")[1] ?? "";
-    const claims = asRecord(
-      JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
+    const claims = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
     );
-    const subject = claims?.["sub"];
+    const subject = asRecord(claims)?.["sub"];
     return isNonEmptyString(subject) ? subject : undefined;
   } catch {
     return undefined;
@@ -704,8 +703,8 @@ async function matchingLogin(
     return login;
 }
 
-/** Can Codex save a renewed login over this file? It refuses read-only files and hard links. */
-async function canReplaceLogin(path: string, links = 1): Promise<boolean> {
+/** Return the verified path Codex can replace when renewing a login. */
+async function renewableTarget(path: string, links = 1) {
   try {
     const file = await realpath(path);
     const [metadata, directory] = await Promise.all([
@@ -714,42 +713,50 @@ async function canReplaceLogin(path: string, links = 1): Promise<boolean> {
       access(dirname(file), constants.W_OK),
     ]);
     requirePrivateCredentialFile(metadata, file);
-    return (
-      (metadata.mode & 0o200) !== 0 &&
+    // Native Codex cannot replace a read-only file, hard link or mounted file.
+    if (
+      metadata.mode & 0o200 &&
       metadata.nlink <= links &&
-      // A container can mount this one file, and a mounted file cannot be replaced.
       metadata.dev === directory.dev
-    );
+    )
+      return file;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 /** @internal Is the login in this home a link made by shareAmbientLogin? */
-export async function hasSharedLogin(home: string): Promise<boolean> {
-  const login = await lstat(join(home, "auth.json")).catch(nullIfMissingFile);
-  return login?.isSymbolicLink() === true && (await hasLoginCopy(home));
-}
-
-async function hasLoginCopy(home: string) {
+export async function hasSharedLogin(home: string, file?: Stats | null) {
+  if (file === undefined)
+    file = await lstat(join(home, "auth.json")).catch(nullIfMissingFile);
+  if (!file?.isSymbolicLink()) return false;
   const copy = await lstat(join(home, SHARED_LOGIN_COPY)).catch(
     nullIfMissingFile,
   );
   return copy?.isFile() === true;
 }
 
-/** Directory denials mask the link, but not the file Codex renews through it. */
-export async function sharedLoginDenials(
-  home: string,
-  denied: string[] = [home],
-): Promise<string[]> {
-  const path = join(home, "auth.json");
-  if (!(await lstat(path).catch(nullIfMissingFile))?.isSymbolicLink())
-    return [];
-  const target = await realpath(path).catch(nullIfMissingFile);
-  if (!target) return [];
-  // A second mask inside a denied directory fails in the Linux sandbox.
-  return denied.some((root) => isWithin(root, target)) ? [] : [target];
+/** Mask each directory and any linked login outside it, including an ambient alias. */
+export async function credentialDenials(homes: string[], roots = homes) {
+  const paths = [...roots];
+  for (const home of homes) {
+    const login = join(home, "auth.json");
+    if (!(await lstat(login).catch(nullIfMissingFile))?.isSymbolicLink())
+      continue;
+    const target = await realpath(login).catch(nullIfMissingFile);
+    // A second mask inside a denied directory fails in the Linux sandbox.
+    if (target && !paths.some((path) => isWithin(path, target)))
+      paths.push(target);
+  }
+  return paths;
+}
+
+/** A scoped "." keeps native permission paths literal, including glob characters. */
+export function literalPathRules(
+  paths: readonly string[],
+  access: "read" | "deny",
+) {
+  return Object.fromEntries(paths.map((path) => [path, { ".": access }]));
 }
 
 /** Signing out of this login would also sign Codex out. */
@@ -780,25 +787,24 @@ export async function shareAmbientLogin(
   ambientHome: string,
   home: string,
 ): Promise<void> {
-  const shared = await refreshSharedLogin(home);
-  const login = join(home, "auth.json");
-  const source = join(ambientHome, "auth.json");
-  const saved = shared
-    ? undefined
-    : await matchingLogin(login, source, "contents");
-  if (!shared && !saved) return;
-  // Codex removes the file when it saves a renewed login to the keyring.
-  if (!(await credentialHomeUsesFileStorage(ambientHome).catch(() => false))) {
-    if (shared) await separateSharedLogin(home);
+  // Keyring renewal removes the file. Detach instead of losing the last login.
+  const ambientUsesFile = () =>
+    credentialHomeUsesFileStorage(ambientHome).catch(() => false);
+  if (await refreshSharedLogin(home)) {
+    if (!(await ambientUsesFile())) await separateSharedLogin(home);
     return;
   }
-  if (!saved || !(await credentialHomeUsesFileStorage(home))) return;
+  const login = join(home, "auth.json");
+  const source = join(ambientHome, "auth.json");
+  const saved = await matchingLogin(login, source, "contents");
+  if (!saved || !(await ambientUsesFile())) return;
+  if (!(await credentialHomeUsesFileStorage(home))) return;
   const linked = await hasSeparateAmbientLink(login, ambientHome);
-  if (!(await canReplaceLogin(source, linked ? 2 : 1))) return;
+  const target = await renewableTarget(source, linked ? 2 : 1);
+  if (!target) return;
 
   const temporary = join(home, `.auth-${randomUUID()}.tmp`);
   // A relative link still works when a container mounts the Codex home elsewhere.
-  const target = await realpath(source);
   try {
     await symlink(relative(await realpath(home), target), temporary);
   } catch (error) {
@@ -810,11 +816,10 @@ export async function shareAmbientLogin(
   try {
     await writePrivateConfig(join(home, SHARED_LOGIN_COPY), saved.contents);
     const config = await credentialHomeConfig(home);
-    if (config["cli_auth_credentials_store"] === "auto")
-      await writeCredentialHomeConfig(home, {
-        ...config,
-        cli_auth_credentials_store: "file",
-      });
+    if (config["cli_auth_credentials_store"] === "auto") {
+      config["cli_auth_credentials_store"] = "file";
+      await writeCredentialHomeConfig(home, config);
+    }
     await rename(temporary, login);
   } finally {
     await rm(temporary, { force: true });
@@ -840,7 +845,7 @@ export async function refreshSharedLogin(home: string): Promise<boolean> {
     shared.subject !== last.subject ||
     (shared.token !== last.token && shared.subject === undefined) ||
     shared.refreshed < last.refreshed ||
-    !(await canReplaceLogin(login))
+    !(await renewableTarget(login))
   ) {
     await separateSharedLogin(home);
     return false;
@@ -885,10 +890,7 @@ async function credentialStore(home: string): Promise<unknown> {
 
 async function hasCredentialFile(home: string): Promise<boolean> {
   const file = await lstat(join(home, "auth.json")).catch(nullIfMissingFile);
-  return (
-    file?.isFile() === true ||
-    (file?.isSymbolicLink() === true && (await hasLoginCopy(home)))
-  );
+  return file?.isFile() || hasSharedLogin(home, file);
 }
 
 function savedKeyringHistory(home: string) {
@@ -1064,7 +1066,7 @@ export async function codexSecurityHasStoredFileCredentials(
   await requireSecureCredentialHome(codexHome);
   const path = join(codexHome, "auth.json");
   let metadata = await lstat(path).catch(nullIfMissingFile);
-  if (metadata?.isSymbolicLink() && (await hasLoginCopy(codexHome)))
+  if (await hasSharedLogin(codexHome, metadata))
     metadata = await stat(path).catch(nullIfMissingFile);
   if (metadata === null) return false;
   if (!metadata.isFile()) {

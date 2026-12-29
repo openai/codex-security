@@ -76,7 +76,8 @@ import {
   environmentWithGit,
   executablePathForSpawn,
   hasSharedLogin,
-  sharedLoginDenials,
+  credentialDenials,
+  literalPathRules,
   refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
   requireOutputOutsideRepository,
@@ -709,12 +710,6 @@ export async function withReadOnlyCodex<T>(
     nativeCredentials,
     options.auth,
   );
-  // Save a renewed login through the link, not to the keyring that "auto" prefers.
-  if (await hasSharedLogin(configuredCodexHome(environment))) {
-    const store = providerConfig["cli_auth_credentials_store"];
-    sdkConfig["cli_auth_credentials_store"] =
-      store === undefined || store === "auto" ? "file" : store;
-  }
   // The SDK forwards its apiKey option as CODEX_API_KEY for Codex exec.
   const apiKey = nativeCredentials
     ? undefined
@@ -735,11 +730,18 @@ export async function withReadOnlyCodex<T>(
     const home = await prepareCodexSecurityCredentialHome(environment, (path) =>
       requireOutputOutsideRepository(componentRoot, path, "runtime"),
     );
+    await refreshChangedLogin(home, options.signal);
     environment = {
       ...withoutCodexHome(environment),
       CODEX_HOME: home,
       CODEX_SECURITY_STATE_DIR: state,
     };
+  }
+  const launchHome = configuredCodexHome(environment);
+  // Pin renewal to the shared file in the home actually used for this launch.
+  if (await hasSharedLogin(launchHome)) {
+    const store = providerConfig["cli_auth_credentials_store"] ?? "file";
+    sdkConfig["cli_auth_credentials_store"] = store === "auto" ? "file" : store;
   }
   const command = resolveCodexCommand(environment);
   const configOverrides: string[] = [requestContext.configOverride];
@@ -781,18 +783,17 @@ export async function withReadOnlyCodex<T>(
     options.nativeProfile === undefined &&
     isRecord(providers) &&
     Object.keys(providers).length > 0
-      ? await createProviderProfile(
-          configuredCodexHome(environment),
-          providerSettings,
-          { environment, headerEnvironment: hostAuth ? source : undefined },
-        )
+      ? await createProviderProfile(launchHome, providerSettings, {
+          environment,
+          headerEnvironment: hostAuth ? source : undefined,
+        })
       : undefined;
   const providerProfile = options.nativeProfile ?? ownProfile;
   let privateProfile: ProviderProfile | undefined;
   try {
     const catalogConfig = { ...codexOptions.config };
     privateProfile = await privateLaunchProfile(
-      configuredCodexHome(environment),
+      launchHome,
       codexOptions.config,
       providerProfile,
     );
@@ -819,13 +820,9 @@ export async function withReadOnlyCodex<T>(
           extends: ":read-only",
           filesystem: {
             ":root": "read",
-            [dirname(profile.path)]: { ".": "deny" },
-            ...Object.fromEntries(
-              (
-                await sharedLoginDenials(configuredCodexHome(environment), [
-                  dirname(profile.path),
-                ])
-              ).map((path) => [path, { ".": "deny" }]),
+            ...literalPathRules(
+              await credentialDenials([launchHome], [dirname(profile.path)]),
+              "deny",
             ),
           },
           network: { enabled: false },
