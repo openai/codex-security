@@ -218,11 +218,17 @@ output directories outside the target and every enclosing Git worktree,
 including when scanning a nested repository. This private home also serves
 providers with `requires_openai_auth = true`.
 
-If you manually hard-linked the two homes’ `auth.json` files, keep both homes
-accessible when running `codex-security logout`. When the CLI verifies the
-two hard links, it removes the private link before invoking native logout.
-If the ambient home is unavailable, the configured credential store handles
-logout normally.
+For a renewable ChatGPT login, Codex Security links the private `auth.json`
+to the original so both clients can save renewals. A scan or status check
+can also replace an exact copy or hard link with a symbolic link. Scans deny
+shell access to both the private home and the resolved login file. An explicit
+keyring setting takes precedence.
+
+Codex Security restores its last private copy if the original disappears,
+becomes read-only or no longer matches the same user and workspace. Sign in
+again if the saved token is spent or revoked. To start a separate session,
+run `codex-security login`. Both login and logout leave Codex signed in
+when the clients share a login.
 
 Codex carries credential-storage, forced-login, and workspace settings from the
 ambient configuration into this home. Managed-device policies still apply;
@@ -252,11 +258,11 @@ session before using the CLI or SDK.
 $env:CODEX_SECURITY_STATE_DIR = (Resolve-Path -LiteralPath 'D:\Private\MyAccount\codex-security' -ErrorAction Stop).ProviderPath
 ```
 
-If you use file-based ChatGPT credentials with both Codex and Codex Security,
-run `codex-security login` before your first scan or status check to give Codex
-Security its own session. An imported sign-in shares a single-use refresh token.
-When either client renews it, the other client's next refresh can fail even
-while its login status reports that it is signed in.
+If Codex cannot update the login file or symbolic links are unavailable
+(for example, on Windows without Developer Mode), run `codex-security login`
+before your first scan or status check. Otherwise the clients copy a single-use
+refresh token. Renewal by either client can leave the other unable to renew,
+even when it still appears signed in.
 
 If Codex Security reports that the refresh token was already used, run
 `codex-security logout`, then `codex-security login`. If your Codex CLI or app

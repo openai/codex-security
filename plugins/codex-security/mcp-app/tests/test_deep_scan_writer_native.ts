@@ -3,7 +3,14 @@ import type { ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { globSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -11,7 +18,11 @@ import { basename, dirname, join } from "node:path";
 import { json } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { stringify } from "smol-toml";
-import { workerRequest } from "./deep_scan_executor_fixture.ts";
+import { assertConfigOverrides } from "./assertions.ts";
+import {
+  assertWorkerPermissionProfile,
+  workerRequest,
+} from "./deep_scan_executor_fixture.ts";
 import {
   CodexSdkWorkerExecutor,
   coordinatorFixture,
@@ -123,6 +134,7 @@ type Layers = {
   profile?: Filter;
   project?: Filter;
   trusted?: boolean;
+  sharedLogin?: boolean;
 };
 
 const disabled = "disabled_tools";
@@ -155,7 +167,18 @@ const cases: [name: string, layers: Layers, reason?: string][] = [
   ["only code mode omitted", { home: { omit_tools_from: ["code_mode"] } }],
 ];
 
-test("native Deep Scan preflight and exec agree on the worker's draft tool", async (t) => {
+function onCodexSpawn(t: TestContext, onSpawn: (child: ChildProcess) => void) {
+  const observer = (event: unknown) => {
+    const child = (event as { process: ChildProcess }).process;
+    child.once("spawn", () => {
+      if (basename(child.spawnfile) === exe) onSpawn(child);
+    });
+  };
+  subscribe("child_process", observer);
+  t.after(() => unsubscribe("child_process", observer));
+}
+
+async function modelServer(t: TestContext) {
   const requestsWithDraft: boolean[] = [];
   const server = createServer(async (req, res) => {
     if (req.url !== "/v1/responses") return res.writeHead(404).end();
@@ -176,6 +199,54 @@ test("native Deep Scan preflight and exec agree on the worker's draft tool", asy
   t.after(() => server.close());
   const address = server.address();
   assert.ok(address && typeof address !== "string");
+  return { address, requestsWithDraft };
+}
+
+test("shared login stays masked when discovery resumes", async (t) => {
+  const { address, requestsWithDraft } = await modelServer(t);
+  const { executor, request, linkedAuth, homePath } = await setupWorker(
+    t,
+    { sharedLogin: true },
+    address.port,
+  );
+  const launches: string[][] = [];
+  onCodexSpawn(t, ({ spawnargs }) => {
+    if (spawnargs.includes("exec")) launches.push(spawnargs);
+  });
+  const first = await executor.run(request).catch((error: unknown) => {
+    if (process.platform !== "win32" || !(error instanceof Error)) throw error;
+    // An unelevated Windows sandbox must refuse before making a model request.
+    assert.equal(error.name, "DeepScanNonRetryableError");
+    assert.match(
+      error.message.trimEnd(),
+      /failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed \(code -32603\)$/,
+    );
+    assert.equal(requestsWithDraft.length, 0);
+    return null;
+  });
+  if (first !== null) {
+    assert.ok(first.threadId);
+    await executor.run({
+      ...request,
+      attemptId: "resume-shared-login",
+      resumeThreadId: first.threadId,
+      continuationPrompt: "Continue reviewing the synthetic repository.",
+    });
+    assert.ok(launches[1]?.includes("resume"));
+  }
+  assert.equal(launches.length, first === null ? 1 : 2);
+  for (const args of launches) {
+    assertConfigOverrides(args, { cli_auth_credentials_store: "file" });
+    assertWorkerPermissionProfile(args, {
+      extends: ":read-only",
+      filesystem: { ":root": "read", [linkedAuth]: "deny", [homePath]: "deny" },
+      network: { enabled: false },
+    });
+  }
+});
+
+test("native Deep Scan preflight and exec agree on the worker's draft tool", async (t) => {
+  const { address, requestsWithDraft } = await modelServer(t);
   for (const [name, layers, reason] of cases) {
     await t.test(name, async (t) => {
       const { executor, request } = await setupWorker(t, layers, address.port);
@@ -215,21 +286,15 @@ for (const [stop, expected] of [
       if (stop !== "cancel") t.mock.timers.tick(500);
       if (stop.includes("cancel")) coordinator.cancel("user canceled");
     });
-    const onChild = (event: unknown) => {
-      const child = (event as { process: ChildProcess }).process;
-      child.once("spawn", () => {
-        if (basename(child.spawnfile) !== exe) return;
-        const args = child.spawnargs;
-        if (args.includes("app-server")) {
-          if (stop === "early deadline") interrupt();
-          if (stop === "deadline") child.once("exit", interrupt);
-        } else if (args.slice(-4).join(" ") === "mcp get cs_artifacts --json") {
-          interrupt();
-        }
-      });
-    };
-    subscribe("child_process", onChild);
-    t.after(() => unsubscribe("child_process", onChild));
+    onCodexSpawn(t, (child) => {
+      const args = child.spawnargs;
+      if (args.includes("app-server")) {
+        if (stop === "early deadline") interrupt();
+        if (stop === "deadline") child.once("exit", interrupt);
+      } else if (args.slice(-4).join(" ") === "mcp get cs_artifacts --json") {
+        interrupt();
+      }
+    });
 
     coordinator.start();
     const terminal = await coordinator.wait(undefined);
@@ -259,7 +324,18 @@ async function setupWorker(t: TestContext, layers: Layers, port = 1) {
   const output = join(root, "output");
   const prompt = join(root, "prompt");
   const snapshot = join(root, "snapshot.toml");
-  const config = join(root, "config.toml");
+  const shared = layers.sharedLogin;
+  const homePath = shared ? join(root, "credentials") : root;
+  const linkedAuth = join(root, "auth.json");
+  if (shared) {
+    await mkdir(homePath, { mode: 0o700 });
+    await writeFile(linkedAuth, '{"OPENAI_API_KEY":"synthetic"}', {
+      mode: 0o600,
+    });
+    if (process.platform !== "win32")
+      await symlink(linkedAuth, join(homePath, "auth.json"));
+  }
+  const config = join(homePath, "config.toml");
   await mkdir(projectConfig, { recursive: true });
   await mkdir(join(repoRoot, ".git"));
   await mkdir(output);
@@ -286,30 +362,41 @@ async function setupWorker(t: TestContext, layers: Layers, port = 1) {
     mcp_servers: { cs_artifacts: { command: process.execPath, ...home } },
   });
   await writeFile(config, user);
-  if (profile) {
-    await writeFile(snapshot, 'worker_runtime.native_profile="scan"\n');
-    await writeFile(join(root, "scan.config.toml"), writerConfig(profile));
+  if (shared || profile) {
+    const worker_runtime = {
+      ...(shared && { cli_auth_credentials_store: "file" }),
+      ...(profile && { native_profile: "scan" }),
+    };
+    await writeFile(snapshot, stringify({ worker_runtime }));
   }
+  if (profile)
+    await writeFile(join(homePath, "scan.config.toml"), writerConfig(profile));
   if (project)
     await writeFile(join(projectConfig, "config.toml"), writerConfig(project));
   t.after(
     replaceEnvironment({
       CODEX_CLI_PATH: cli,
-      CODEX_HOME: root,
+      CODEX_HOME: homePath,
       CODEX_SECURITY_CONFIG_PATH: config,
-      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: profile ? snapshot : undefined,
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH:
+        profile || shared ? snapshot : undefined,
       OPENAI_API_KEY: undefined,
       CODEX_API_KEY: undefined,
     }),
   );
   const executor = new CodexSdkWorkerExecutor({
     model: "gpt-5.4",
-    parentSandbox: trustedParentSandbox,
+    parentSandbox: shared
+      ? {
+          ...trustedParentSandbox,
+          literalFilesystemDenies: [homePath, linkedAuth],
+        }
+      : trustedParentSandbox,
     artifactContext: { pluginRoot, repoRoot, scanId },
   });
   const request = workerRequest(prompt, repoRoot, {
     artifactContext: { layout: "worker", root: output },
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(shared ? 90_000 : 30_000),
   });
-  return { executor, request };
+  return { executor, request, linkedAuth, homePath };
 }
