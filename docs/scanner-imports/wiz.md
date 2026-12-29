@@ -83,7 +83,7 @@ The same check applies when replaying parsed CSV rows as normalized JSONL.
 CSV rows use `ID` as their occurrence ID. Severity comes from `Severity`, then
 `VendorSeverity`, then `CVSSSeverity`. The reader preserves every cell under
 `source_data.row`, including extra columns and quoted multiline values. A Git tree URL does not establish the branch or revision. The last-detected time does not establish when the record was updated.
-Duplicate headers, malformed CSV, invalid UTF-8 and duplicate IDs among
+Duplicate headers, malformed CSV, invalid encoding and duplicate IDs among
 importable rows stop the import. Review any excluded rows.
 
 Raw package findings retain their reported severity and source data. Only
@@ -188,5 +188,5 @@ For example, one complete line of normalized package input looks like this.
 {"source_finding_id":"vendor-finding-42","evidence":{"title":"Vulnerable example package","severity":"high","source_data":{"id":"vendor-finding-42"}}}
 ```
 
-Use valid UTF-8 for all inputs and export integers outside JavaScript's safe
+Use UTF-8, or UTF-16 with a byte order mark, and export integers outside JavaScript's safe
 range as strings. Read `excluded` in the preview for record-level errors.

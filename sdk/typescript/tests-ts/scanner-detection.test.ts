@@ -110,6 +110,28 @@ test("XML, CSV and JSONL use the same reader names as their JSON equivalents", a
   expect(await detectScannerProvider(report)).toBe("github");
 });
 
+test("scanner selection reads UTF-16 JSON, JSONL and CSV", async () => {
+  await using root = await scopedTemporaryDirectory("scanner-detection-");
+  const report = join(root.path, "report");
+  const jsonl = [importedAlert(), importedAdvisory()]
+    .map((row) => JSON.stringify(row))
+    .join("\r\n");
+  for (const [provider, contents] of [
+    ["trivy", JSON.stringify(trivyReport())],
+    ["github", jsonl],
+    [
+      "wiz",
+      "ID,Name,DetailedName,AssetID,WizURL,CloudPlatform,CloudProviderURL\r\n",
+    ],
+  ] as const) {
+    const bytes = Buffer.from("\uFEFF" + contents, "utf16le");
+    await writeFile(report, bytes);
+    expect(await detectScannerProvider(report)).toBe(provider);
+    await writeFile(report, bytes.swap16());
+    expect(await detectScannerProvider(report)).toBe(provider);
+  }
+});
+
 test("Checkmarx detection uses the XML root after comments and processing instructions", async () => {
   await using root = await scopedTemporaryDirectory("scanner-detection-");
   const report = join(root.path, "export.xml");
