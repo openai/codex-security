@@ -20,28 +20,18 @@ function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
   // URL parsing resolves dot segments (including %2e) before checking the scope.
-  const path = URL.parse(url)?.pathname.slice(1);
+  const path = URL.parse(url)?.pathname.replaceAll("%40", "@");
   if (!path) return false;
-  if (path.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
-  // Registries and mirrors can prefix the path, so bind the suffix: the
-  // tarball must name this package and release, as the cnpm form does.
+  if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
   const { name, version } = pin;
-  const basename = posix.basename(name);
-  const published = version.split("+", 1)[0];
-  const decoded = path.replaceAll("%40", "@");
-  return (
-    [published, version].some((release) =>
-      [basename, name].some((file) => {
-        const suffix = `${name}/-/${file}-${release}.tgz`;
-        if (decoded === suffix) return true;
-        if (!decoded.endsWith(`/${suffix}`)) return false;
-        // A scope directly before an unscoped name names a different,
-        // scoped package: /@fork/codec/-/codec-1.0.0.tgz is not codec.
-        const prefix = decoded.slice(0, -suffix.length - 1);
-        const before = prefix.split("/").findLast(Boolean);
-        return name.startsWith("@") || !before?.startsWith("@");
-      }),
-    ) || matchesCnpmTarball(path, pin)
+  const start = path.lastIndexOf(`/${name}/-/`);
+  if (start < 0) return matchesCnpmTarball(path.slice(1), pin);
+  // Strip mirror prefixes, but never strip a scope from a package name.
+  const prefix = posix.basename(path.slice(0, start));
+  if (prefix.startsWith("@") && !name.startsWith("@")) return false;
+  const tarball = path.slice(start + 1);
+  return [version, version.split("+", 1)[0]!].some((release) =>
+    matchesNpmTarball(tarball, name, release),
   );
 }
 
@@ -305,6 +295,14 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
+// Registries may repeat the scope in the tarball filename.
+function matchesNpmTarball(path: string, name: string, release: string) {
+  return (
+    path === `${name}/-/${posix.basename(name)}-${release}.tgz` ||
+    path === `${name}/-/${name}-${release}.tgz`
+  );
+}
+
 // A scoped name occurs twice and either @ can be URL-encoded.
 function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
   const published = version.split("+", 1)[0];
@@ -319,13 +317,9 @@ function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
 function registryRelativeTarball(url: unknown, pin: PackagePin) {
   if (typeof url !== "string") return false;
   const path = url.split("?", 1)[0]!;
-  const { name, version } = pin;
-  const basename = posix.basename(name);
-  // pnpm can omit build metadata and can repeat the scope in the filename.
-  const published = version.split("+", 1)[0];
+  const published = pin.version.split("+", 1)[0]!;
   return (
-    path === `${name}/-/${basename}-${published}.tgz` ||
-    path === `${name}/-/${name}-${published}.tgz` ||
+    matchesNpmTarball(path, pin.name, published) ||
     matchesCnpmTarball(path, pin)
   );
 }
