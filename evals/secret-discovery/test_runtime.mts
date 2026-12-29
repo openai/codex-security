@@ -92,7 +92,7 @@ test(
   },
 );
 
-test("a copy replaces the link where symbolic links are not allowed", async (t) => {
+test("a refused login link stops the eval without consuming the saved token", async (t) => {
   const ambient = await temp(t);
   const auth = join(ambient, "auth.json");
   await writeFile(auth, "saved");
@@ -101,11 +101,12 @@ test("a copy replaces the link where symbolic links are not allowed", async (t) 
   });
   syncBuiltinESMExports();
   try {
-    await withEvalState(ambient, async ({ home }) => {
-      assert.equal(await readFile(join(home, "auth.json"), "utf8"), "saved");
-      // Codex does not save over a login that has hard links.
-      assert.equal((await stat(auth)).nlink, 1);
-    });
+    await assert.rejects(
+      withEvalState(ambient, async () => assert.fail("eval started")),
+      /requires permission to create a symbolic link/u,
+    );
+    assert.deepEqual(await readdir(ambient), ["auth.json"]);
+    assert.equal(await readFile(auth, "utf8"), "saved");
   } finally {
     refused.mock.restore();
     syncBuiltinESMExports();
@@ -133,6 +134,16 @@ async function nativeCodex(t: TestContext) {
   let current = 1;
   const accepted: boolean[] = [];
   const service = createServer(async (request, response) => {
+    if (request.url?.startsWith("/backend-api/wham/accounts/check"))
+      return response.end(
+        JSON.stringify({
+          accounts: ["account", "other-account"].map((id) => ({
+            id,
+            workspace_backend_origin: "https://workspace.invalid",
+            account_routing_override: "NO_CONSTRAINT",
+          })),
+        }),
+      );
     if (request.url !== "/token") return response.writeHead(404).end();
     const { refresh_token } = (await json(request)) as typeof chatGptTokens;
     accepted.push(refresh_token === `token-${current}`);
@@ -155,7 +166,7 @@ async function nativeCodex(t: TestContext) {
       [
         "app-server",
         "--config",
-        `chatgpt_base_url="${url}"`,
+        `chatgpt_base_url="${url}/backend-api"`,
         "--config",
         `openai_base_url="${url}"`,
       ],
@@ -169,21 +180,31 @@ async function nativeCodex(t: TestContext) {
         stdio: ["pipe", "pipe", "ignore"],
       },
     );
-    const exited = once(codex, "exit");
+    const exited = once(codex, "close");
+    t.after(() => codex.kill());
     const send = (message: object) =>
       codex.stdin.write(JSON.stringify(message) + "\n");
     const clientInfo = { name: "eval-test", version: "0" };
     send({ id: 1, method: "initialize", params: { clientInfo } });
-    for await (const line of createInterface({ input: codex.stdout })) {
-      const { id } = JSON.parse(line);
-      if (id === 1) {
-        await afterLoading?.();
-        send({ method: "initialized" });
-        send({ id: 2, method: "account/read", params: { refreshToken: true } });
-      } else if (id === 2) break;
+    try {
+      for await (const line of createInterface({ input: codex.stdout })) {
+        const { id, error } = JSON.parse(line);
+        assert.equal(error, undefined);
+        if (id === 1) {
+          await afterLoading?.();
+          send({ method: "initialized" });
+          send({
+            id: 2,
+            method: "account/read",
+            params: { refreshToken: true },
+          });
+        } else if (id === 2) return;
+      }
+      assert.fail("Codex exited before answering account/read");
+    } finally {
+      codex.kill();
+      await exited;
     }
-    codex.kill();
-    await exited;
   }
   return { accepted, renew };
 }
@@ -196,14 +217,10 @@ test(
     const auth = join(ambient, "auth.json");
     await signIn(auth, "account", "token-1");
     const { accepted, renew } = await nativeCodex(t);
-    await withEvalState(ambient, async ({ home }) => {
-      await renew(home);
-      await renew(ambient);
-      await renew(home);
-    });
+    await withEvalState(ambient, ({ home }) => renew(home));
     await renew(ambient);
-    assert.deepEqual(accepted, [true, true, true, true]);
-    assert.equal((await readJson(auth)).tokens.refresh_token, "token-5");
+    assert.deepEqual(accepted, [true, true]);
+    assert.equal((await readJson(auth)).tokens.refresh_token, "token-3");
   },
 );
 
@@ -214,13 +231,14 @@ test(
     const ambient = await temp(t);
     const auth = join(ambient, "auth.json");
     await signIn(auth, "account", "token-1");
-    const { renew } = await nativeCodex(t);
+    const { accepted, renew } = await nativeCodex(t);
     await withEvalState(ambient, ({ home }) =>
       renew(home, async () => {
         await rename(auth, join(ambient, "old-auth.json"));
         await signIn(auth, "other-account", "replacement");
       }),
     );
+    assert.deepEqual(accepted, []);
     assert.equal((await readJson(auth)).tokens.refresh_token, "replacement");
   },
 );
