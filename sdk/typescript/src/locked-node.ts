@@ -20,10 +20,22 @@ function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string") return false;
   const path = /^https?:\/\/[^/?#]+\/([^?#]+)/u.exec(url)?.[1];
-  if (path?.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
+  if (path === undefined) return false;
+  if (path.startsWith("packages/") && matchesNpmmirror(url, pin)) return true;
+  // Registries and mirrors can prefix the path, so bind the suffix: the
+  // tarball must name this package and release, as the cnpm form does.
+  const { name, version } = pin;
+  const basename = posix.basename(name);
+  const published = version.split("+", 1)[0];
+  const decoded = path.replaceAll("%40", "@");
   return (
-    path?.includes("/-/", 1) ||
-    (path !== undefined && matchesCnpmTarball(path, pin))
+    [published, version].some(
+      (release) =>
+        [basename, name].some((file) => {
+          const suffix = `${name}/-/${file}-${release}.tgz`;
+          return decoded === suffix || decoded.endsWith(`/${suffix}`);
+        }),
+    ) || matchesCnpmTarball(path, pin)
   );
 }
 
@@ -289,8 +301,10 @@ function registryResolution(source: unknown, pin: PackagePin) {
 
 // A scoped name occurs twice and either @ can be URL-encoded.
 function matchesCnpmTarball(path: string, { name, version }: PackagePin) {
-  return (
-    path.replaceAll("%40", "@") === `${name}/download/${name}-${version}.tgz`
+  const published = version.split("+", 1)[0];
+  return [published, version].some(
+    (release) =>
+      path.replaceAll("%40", "@") === `${name}/download/${name}-${release}.tgz`,
   );
 }
 
