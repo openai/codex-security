@@ -1575,7 +1575,9 @@ ignores directory symlinks.
 
 Codex also reads Maven descriptors in WAR, EAR, and Jenkins plugin archives
 (`.hpi` and `.jpi`), including JARs bundled under `WEB-INF/lib`. In an EAR, it
-reads JARs under `lib` and the WAR and JAR modules at the root of the archive.
+reads JARs directly under `lib` and WAR and JAR modules at the root. It
+scans those modules and their nested libraries before reading JARs directly
+under WebLogic's `APP-INF/lib`.
 
 For a project's own `pom.xml`, Codex resolves properties, `dependencyManagement`
 and parent POMs that are in the checkout. It checks inherited direct
@@ -2297,7 +2299,11 @@ cs dependency alerts ./project > alerts.sarif
 ```
 
 The command writes SARIF 2.1.0 to standard output and warnings to standard
-error. It counts repeated pnpm releases once and skips conflicting IDs.
+error. Maven archive scans share a 512 MiB expansion limit across each outer
+archive and its nested contents, with a 128 MiB limit per entry. When either
+limit prevents a complete inventory, the command keeps the results it found
+and warns on standard error and in the SARIF tool execution notifications.
+It counts repeated pnpm releases once and skips conflicting IDs.
 Each result points to the files that establish the affected version. Review
 the match to determine whether the vulnerable code is reachable. For
 [relative pnpm tarballs](dependency-scans.md#check-coverage), the SARIF
