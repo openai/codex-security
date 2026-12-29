@@ -1,4 +1,4 @@
-import { runStudy } from "../input-bounds/study.mjs";
+import { runStudy } from "../shared/study.mjs";
 import { grade } from "./grade.mjs";
 import { serviceFiles } from "./service.mjs";
 

@@ -2,6 +2,14 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
+export function stageFixture(target, files) {
+  for (const [name, source] of Object.entries(files)) {
+    const file = join(target, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, source);
+  }
+}
+
 // Scan the original and its control, then record each graded result. `control`
 // names the field that is true for the control's row in results.json.
 export function runStudy(control, files, grade) {
@@ -39,11 +47,7 @@ export function runStudy(control, files, grade) {
     const study = mkdtempSync(join(root, "case-"));
     const target = join(study, "site");
     const output = join(study, "output");
-    for (const [name, source] of Object.entries(files(guarded))) {
-      const file = join(target, name);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, source);
-    }
+    stageFixture(target, files(guarded));
     const args = [
       cli,
       "scan",
@@ -77,17 +81,17 @@ export function runStudy(control, files, grade) {
       readFileSync(join(output, "scan-manifest.json"), "utf8"),
     );
     const findings = readFileSync(join(output, "findings.json"));
-    const result = grade(mode, guarded, manifest, findings);
-    results.push({
+    const result = {
       version,
       plugin: manifest.scan.producer.version,
       mode,
       model,
       [control]: guarded,
       output,
-      ...result,
-    });
-    console.log(JSON.stringify(results.at(-1)));
+      ...grade(mode, guarded, manifest, findings),
+    };
+    results.push(result);
+    console.log(JSON.stringify(result));
     writeFileSync(
       join(root, "results.json"),
       JSON.stringify(results, null, 2) + "\n",

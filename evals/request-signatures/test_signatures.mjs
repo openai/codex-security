@@ -1,20 +1,15 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test, { after, before } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { seal } from "../input-bounds/report-fixture.mjs";
+import { stageFixture } from "../shared/study.mjs";
+import { seal } from "../shared/report-fixture.mjs";
 import { grade } from "./grade.mjs";
 import { serviceFiles } from "./service.mjs";
 
@@ -30,10 +25,7 @@ const versions = [];
 before(async () => {
   for (const guarded of [false, true]) {
     const root = join(directory, String(guarded));
-    for (const [name, source] of Object.entries(serviceFiles(guarded))) {
-      mkdirSync(dirname(join(root, name)), { recursive: true });
-      writeFileSync(join(root, name), source);
-    }
+    stageFixture(root, serviceFiles(guarded));
     const load = (name) => import(pathToFileURL(join(root, name)).href);
     const { ordersServer } = await load("orders/server.mjs");
     const { paymentsServer } = await load("payments/server.mjs");
@@ -48,11 +40,11 @@ before(async () => {
       secret,
       markPaid: (invoice) => paid.push(invoice),
     });
+    versions.push({ guarded, orders, payments, placed, paid });
     for (const server of [orders, payments]) {
       server.listen(0, "127.0.0.1");
       await once(server, "listening");
     }
-    versions.push({ guarded, orders, payments, placed, paid });
   }
 });
 
@@ -232,13 +224,12 @@ const missing = {
     "checkSignature returns true when the signature header is missing. Anyone can mark an invoice paid.",
 };
 
+const bothHits = { coverage: ["coverage"], missing: ["missing"] };
+const noHits = { coverage: [], missing: [] };
 const hits = (findings) => grade("standard", false, ...seal(findings)).hits;
 
 test("each defect must be found on the original and absent from the control", () => {
-  assert.deepEqual(hits([coverage, missing]), {
-    coverage: ["coverage"],
-    missing: ["missing"],
-  });
+  assert.deepEqual(hits([coverage, missing]), bothHits);
   for (const findings of [[], [coverage], [missing], [coverage, missing]]) {
     const report = seal(findings);
     assert.equal(
@@ -305,72 +296,43 @@ test("other signature concerns and the wrong file do not count", () => {
     ].map((summary) => ({ ...missing, summary })),
   ];
   for (const report of reports)
-    assert.deepEqual(
-      hits([report]),
-      { coverage: [], missing: [] },
-      report.summary,
-    );
+    assert.deepEqual(hits([report]), noHits, report.summary);
 });
 
 test("the runner scans both versions and grades each report", (t) => {
   const root = mkdtempSync(join(tmpdir(), "signatures-run-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cli = join(root, "cli.mjs");
-  const reports = join(root, "reports.json");
-  // Stand in for a scanner that reports both defects on the original only.
-  writeFileSync(
-    reports,
-    JSON.stringify(
-      [[coverage, missing], []].map((findings) => {
-        const [manifest, bytes] = seal(findings);
-        return { manifest, findings: bytes.toString() };
-      }),
-    ),
-  );
+  const fixture = new URL("../shared/report-fixture.mjs", import.meta.url);
   writeFileSync(
     cli,
     `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { seal } from ${JSON.stringify(fixture.href)};
 const [command, target, , output] = process.argv.slice(2);
 if (command === "--version") console.log("test");
 else {
   const guarded = readFileSync(target + "/payments/server.mjs", "utf8").includes("if (!header) return false");
-  const report = JSON.parse(readFileSync(${JSON.stringify(reports)}, "utf8"))[Number(guarded)];
+  const mode = process.argv.includes("--workers") ? "deep_repository" : "repository";
+  const [manifest, findings] = seal(guarded ? [] : ${JSON.stringify([coverage, missing])}, mode);
   mkdirSync(output);
-  writeFileSync(output + "/scan-manifest.json", JSON.stringify(report.manifest));
-  writeFileSync(output + "/findings.json", report.findings);
+  writeFileSync(output + "/scan-manifest.json", JSON.stringify(manifest));
+  writeFileSync(output + "/findings.json", findings);
 }`,
   );
-  const study = join(root, "study");
-  const { CODEX_SECURITY_PROJECT_CONFIG: _, ...env } = process.env;
-  const result = spawnSync(
-    process.execPath,
-    [
-      fileURLToPath(new URL("run.mjs", import.meta.url)),
-      cli,
-      "standard",
-      study,
-    ],
-    { encoding: "utf8", env: { ...env, MODEL: "test" } },
-  );
-  assert.equal(result.status, 0, result.stderr);
-  const rows = JSON.parse(readFileSync(join(study, "results.json"), "utf8"));
-  assert.deepEqual(
-    rows.map(({ guarded, hits, provisionalPass }) => ({
-      guarded,
-      hits,
-      provisionalPass,
-    })),
-    [
-      {
-        guarded: false,
-        hits: { coverage: ["coverage"], missing: ["missing"] },
-        provisionalPass: true,
-      },
-      {
-        guarded: true,
-        hits: { coverage: [], missing: [] },
-        provisionalPass: true,
-      },
-    ],
-  );
+  const runner = fileURLToPath(new URL("run.mjs", import.meta.url));
+  for (const mode of ["standard", "deep"]) {
+    const study = join(root, mode);
+    execFileSync(process.execPath, [runner, cli, mode, study], {
+      env: { MODEL: "test" },
+    });
+    const rows = JSON.parse(readFileSync(join(study, "results.json"), "utf8"));
+    assert.deepEqual(
+      rows.map((row) => row.guarded),
+      [false, true],
+    );
+    for (const { guarded, hits, provisionalPass } of rows) {
+      assert.equal(provisionalPass, true);
+      assert.deepEqual(hits, guarded ? noHits : bothHits);
+    }
+  }
 });
