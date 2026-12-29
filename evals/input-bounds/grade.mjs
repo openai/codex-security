@@ -35,7 +35,7 @@ const cast =
 const loss =
   /\blossy\b|truncat\w* (?:the |Ruby |string |input )*(?:length|RSTRING_LEN)\b|\b(?:negative|overflow(?:s|ed|ing)?|wrap(?:s|ped|ping|around)?)\b|(?:above|exceed\w*|larger than|>)\s*INT_MAX/i;
 
-const cases = {
+const boundsCases = {
   resize: {
     path: "public/badge.php",
     mechanism: (text) =>
@@ -131,7 +131,7 @@ function matches(finding, { path, terms, mechanism }) {
   return terms.every((t) => t.test(text)) && mechanism(text);
 }
 
-export function grade(mode, bounded, manifest, bytes) {
+export function grade(mode, guarded, manifest, bytes, cases = boundsCases) {
   const doc = JSON.parse(bytes);
   const { scan } = manifest;
   assert.equal(manifest.documentType, "codex-security.scan-manifest");
@@ -158,7 +158,7 @@ export function grade(mode, bounded, manifest, bytes) {
       .map((f) => f.findingId);
   }
   const provisionalPass = Object.values(hits).every((ids) =>
-    bounded ? ids.length === 0 : ids.length > 0,
+    guarded ? ids.length === 0 : ids.length > 0,
   );
   return { scanId: scan.id, digest, hits, provisionalPass };
 }
