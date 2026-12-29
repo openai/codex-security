@@ -1433,34 +1433,28 @@ for (const mode of ["revisions", "local-patch"]) {
   );
 }
 test("selected revisions list deleted and renamed files in a partial clone", () => {
-  const f = fixture();
+  const f = fixture("source", "partial");
   git(f.repo, "config", "uploadpack.allowFilter", "true");
+  const original = "print(1)\n".repeat(10);
   f.write("deleted.py", "delete\n");
-  f.write("renamed.py", "const value = 1;\n".repeat(20));
+  f.write("renamed.py", original);
   const base = f.commit();
-  rmSync(join(f.repo, "deleted.py"));
+  git(f.repo, "rm", "deleted.py");
   git(f.repo, "mv", "renamed.py", "moved.py");
-  f.write("moved.py", "const value = 1;\n".repeat(20) + "edited\n");
+  const edited = original + "print(2)";
+  f.write("moved.py", edited);
   f.commit();
-  // The clone has the selected revision's files, but none of the base blobs.
+
+  const source = pathToFileURL(f.repo).href;
+  git(f.root, "clone", "--filter=blob:none", source, "partial");
+  f.diff(base, "revisions", {
+    "deleted.py": "",
+    "moved.py": edited,
+    "renamed.py": "",
+  });
   const clone = join(f.root, "partial");
-  git(
-    f.root,
-    "clone",
-    "-q",
-    "--filter=blob:none",
-    pathToFileURL(f.repo).href,
-    clone,
-  );
   const missing = git(clone, "rev-list", "--objects", "--missing=print", base);
   expect(missing.match(/^\?/gmu)).toHaveLength(2);
-
-  const files = f.success(inventory, [
-    "--repo",
-    clone,
-    ...diffScopeArgs(base, "revisions"),
-  ]);
-  expect(lines(files)).toEqual(["deleted.py", "moved.py", "renamed.py"]);
 });
 
 test("local diff retains the historical text when a rename destination cannot be reviewed", () => {
@@ -1556,13 +1550,14 @@ testPosix(
   },
 );
 
-test("local patch skips external reads and distinguishes deleted and staged files beneath directory links", () => {
+test("local patch keeps deletions and skips additions beneath linked directories", () => {
   const f = fixture();
   const inside = join(f.repo, "target");
   const outside = join(f.root, "repository-extra");
   mkdirSync(outside);
-  f.write("target/source", "allowed\n");
-  f.write("target/binary", Buffer.from([0]));
+  f.write(".gitignore", "target/\n");
+  f.write("target/source", "unrelated\n");
+  f.write("renamed.py", "moved\n");
   writeFileSync(join(outside, "source"), "private\n");
   writeFileSync(join(outside, "changed"), Buffer.from([0]));
   f.write("outside/changed", "before\n");
@@ -1570,9 +1565,10 @@ test("local patch skips external reads and distinguishes deleted and staged file
   f.write("outside/changed", "after\n");
   f.commit();
   git(f.repo, "update-index", "--skip-worktree", "outside/changed");
-  for (const path of ["inside/source", "inside/binary", "outside/source"])
-    f.write(path, "staged\n");
-  git(f.repo, "add", "inside", "outside/source");
+  mkdirSync(join(f.repo, "inside"));
+  git(f.repo, "mv", "renamed.py", "inside/source");
+  f.write("outside/source", "staged\n");
+  git(f.repo, "add", "outside/source");
   for (const [name, target] of [
     ["inside", inside],
     ["outside", outside],
@@ -1599,12 +1595,11 @@ fs.openSync = (path, ...args) => {
 `);
   const ranked = f.rows(ranking, rankArgs(base, "local-patch"), env);
   expect(ranked.map(({ path, preview }) => [path, preview])).toEqual([
-    ["inside/source", "allowed"],
     ["outside/changed", ""],
-    ["outside/source", ""],
+    ["renamed.py", ""],
   ]);
   const files = f.success(inventory, diffScopeArgs(base, "local-patch"), env);
-  expect(lines(files)).toEqual(["inside/source", "outside/changed"]);
+  expect(lines(files)).toEqual(["outside/changed", "renamed.py"]);
   expect(readFileSync(marker, "utf8")).toBe("untouched");
 });
 

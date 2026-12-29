@@ -1377,7 +1377,7 @@ export async function changedPaths(
     if (status === "D") return status;
     const absolute = append(repo, path);
     try {
-      if (status === "M" && linkedParent(repo, absolute)) return "D";
+      if (linkedParent(repo, absolute)) return status === "M" ? "D" : undefined;
       return regular(absolute) ? status : undefined;
     } catch (error) {
       if (!isMissingPathError(error)) throw error;
@@ -1438,7 +1438,7 @@ export async function blobPreviews(
     "--batch",
     ...(nulInput ? ["-z"] : []),
   ])?.child as ChildProcessWithoutNullStreams | undefined;
-  if (!child) return names.map(() => undefined);
+  if (!child) throw new Error("Could not start Git cat-file");
   const completion = once(child, "close");
   // A spawn failure can precede EOF. Observe it now and propagate it below.
   const settled = completion.catch(() => {});
@@ -1491,7 +1491,7 @@ export async function blobPreviews(
       remaining !== undefined ||
       result.length !== names.length
     )
-      return names.map(() => undefined);
+      throw new Error("Incomplete Git cat-file response");
     return result;
   } catch (error) {
     child.kill();
