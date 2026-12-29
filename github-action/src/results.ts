@@ -154,10 +154,13 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     return result;
   }
 
-  let value;
-  try { value = asRecord(JSON.parse(options.stdout)); } catch { return fail(); }
-  if (!value) return fail();
-  if (value.status === 'failed') return fail(typeof value.message === 'string' ? value.message : undefined);
+  let output;
+  try { output = asRecord(JSON.parse(options.stdout)); } catch { return fail(); }
+  // A scan that stopped early returns its error together with the reports it saved.
+  const message = asRecord(output?.error)?.message;
+  if (typeof message === 'string') result.errors.push(message);
+  const value = asRecord(output?.data);
+  if (!value) return result.errors.length ? result : fail();
 
   const {manifest, findings, coverage, warnings = []} = value;
   if (!isRecord(manifest) || !isRecord(manifest.scan) || !isRecord(manifest.scan.target) ||
@@ -198,10 +201,10 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   result.paths = reportPaths(options.resultsDirectory, coverage != null);
   // Execution and severity-policy outcomes come from the CLI, not coverage notes.
   // Target-change warnings still prevent publication of a changed checkout.
-  if (!options.executionFailed && status === 'completed' && !warnings.length && (options.exitCode === 0 || options.exitCode === 1)) {
+  if (!options.executionFailed && output?.ok === true && status === 'completed' && !warnings.length && (options.exitCode === 0 || options.exitCode === 1)) {
     result.scanStatus = 'completed';
     result.policyStatus = options.exitCode === 1 ? 'failed' : 'passed';
-  } else result.errors.push('CLI did not complete successfully. See the CLI diagnostics.');
+  } else if (!result.errors.length) result.errors.push('CLI did not complete successfully. See the CLI diagnostics.');
   for (const warning of warnings) result.errors.push(warning);
   const sarifPath = join(options.resultsDirectory, 'exports/results.sarif');
   if (value.sarifPath != null) {

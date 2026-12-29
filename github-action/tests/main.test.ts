@@ -122,7 +122,9 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
-    return JSON.stringify(value);
+    if (configuration.exitCode !== 2) return JSON.stringify({ok: true, data: value});
+    const {sarifPath: _, ...retained} = value;
+    return JSON.stringify({ok: false, error: {code: 'SCAN_FAILED', message: 'Synthetic cost limit reached.'}, data: retained});
   }
   return {
     repository, base, sha, git,
@@ -150,7 +152,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
             const scanOutput = await reports();
             if (configuration.mutateCheckout) await writeFile(join(repository, 'app.txt'), 'modified while scanning\n');
             return { exitCode: configuration.exitCode ?? 0, signal: null,
-              stdout: configuration.cliFailure ? JSON.stringify({status: 'failed', code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}) : scanOutput,
+              stdout: configuration.cliFailure ? JSON.stringify({ok: false, error: {code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}}) : scanOutput,
               stderr: '', interrupted: false, timedOut: false, ...configuration.scanProcess };
           },
         });
@@ -491,7 +493,9 @@ test('exit 2 fails the step even when finalized reports were retained', async (t
   assert.match(result.logs, /::error::Scan could not complete/);
   assert.equal(result.outputs['policy-status'], 'not-evaluated'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
   assert.equal(result.outputs['high-count'], '1'); assert.ok(result.outputs['json-path']);
+  assert.ok(result.args.includes('--full-output'));
   assert.match(result.summary, /absence of findings is inconclusive/);
+  assert.match(result.summary, /Synthetic cost limit reached/);
   assert.doesNotMatch(result.logs, /Provisional/);
 });
 

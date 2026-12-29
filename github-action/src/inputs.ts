@@ -65,7 +65,7 @@ export function scanArguments(inputs: Inputs, target: Pick<Target, 'repository' 
   const auth = inputs.dryRun || inputs.provider === 'amazon-bedrock' ? 'auto' : 'api-key';
   const args = ['scan', target.repository, '--auth', auth, '--provider', inputs.provider, '--mode', inputs.mode,
     ...(inputs.model ? [`--model=${inputs.model}`] : []), `--effort=${inputs.effort}`, '--headless',
-    '--output-dir', resultsDirectory, '--format', 'json'];
+    '--output-dir', resultsDirectory, '--format', 'json', '--full-output'];
   // Preserve the pinned CLI's sandbox and automatic approval-review defaults.
   // Forcing approval_policy="never" prevents recovery from hosted Linux sandbox errors.
   args.push('--codex', 'analytics.enabled=false',

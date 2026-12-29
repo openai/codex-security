@@ -89,7 +89,7 @@ try {
     const values: Values = {'fail-on-severity': policy};
     if (policy === 'high') Object.assign(values, {paths, 'cyber-access-program': 'standard'});
     const stdout = run([...scan(values, resultsDirectory), '--mock'], exitCode);
-    const report = asRecord(JSON.parse(stdout));
+    const report = asRecord(asRecord(JSON.parse(stdout))?.data);
     assert.ok(report);
     assert.equal(asRecord(report.turn)?.mock, true);
     assert.equal(report.sarifPath, join(resultsDirectory, 'exports/results.sarif'));
@@ -124,7 +124,7 @@ try {
 
   function dryRun(values: Values, environment?: NodeJS.ProcessEnv) {
     const args = scan({...values, 'fail-on-severity': 'none', 'dry-run': 'true'}, join(root, 'preflight'));
-    const result = JSON.parse(run(args, 0, environment));
+    const {data: result} = JSON.parse(run(args, 0, environment));
     assert.equal(result.dryRun, true);
     return result;
   }
@@ -146,7 +146,7 @@ try {
   assert.equal(diff.target.head, scannedSha);
   git('commit', '--allow-empty', '-m', 'Checkout advances past requested diff');
   const stale = scan({scope: 'diff', 'dry-run': 'true'}, join(root, 'stale'));
-  const {message} = JSON.parse(run(stale, 2));
+  const {error: {message}} = JSON.parse(run(stale, 2));
   assert.ok(message.includes(scannedSha) && message.includes(git('rev-parse', 'HEAD')), message);
   for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']] as const) {
     const result = dryRun({provider, mode, model: 'synthetic/model', effort: 'medium'});
@@ -339,8 +339,8 @@ try {
   // The CLI owns scan validation: an output directory inside the source checkout is forbidden.
   const resultsDirectory = join(repository, 'results');
   const stdout = run([...scan({}, resultsDirectory), '--mock'], 2);
-  const cliError = JSON.parse(stdout);
-  assert.equal(cliError.status, 'failed');
+  const {ok, error: cliError} = JSON.parse(stdout);
+  assert.equal(ok, false);
   const result = await analyzeResults({ stdout, resultsDirectory, exitCode: 2, publishable: true, scannedSha });
   assert.equal(result.scanStatus, 'failed');
   assert.equal(result.policyStatus, 'not-evaluated');

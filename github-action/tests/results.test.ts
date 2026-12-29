@@ -14,7 +14,7 @@ async function fixture(t: TestContext) {
   const value = await copyCompletedScan(root, scannedSha);
   const analyze = (overrides: Partial<ResultOptions> = {}) => analyzeResults({
     resultsDirectory: root, scannedSha, exitCode: 0, publishable: true,
-    stdout: JSON.stringify(value), ...overrides,
+    stdout: JSON.stringify({ok: true, data: value}), ...overrides,
   });
   return {root, value, analyze};
 }
@@ -145,14 +145,23 @@ test('termination without a success or policy exit retains findings but blocks p
   }
 });
 
-test('a failure envelope takes precedence over retained fields even at exit zero', async t => {
-  const {value, analyze} = await fixture(t);
-  Object.assign(value, {status: 'failed', message: 'Synthetic runtime failure.'});
-  const result = await analyze();
-  assert.equal(result.scanStatus, 'failed');
-  assert.equal(result.sarifUploadReady, false);
-  assert.equal(result.paths.jsonPath, '');
-  assert.deepEqual(result.errors, ['Synthetic runtime failure.']);
+test('a failure envelope keeps retained reports without completing the scan, even at exit zero', async t => {
+  const {root, value: {sarifPath: _, ...data}, analyze} = await fixture(t);
+  const error = {code: 'SCAN_FAILED', message: 'Synthetic runtime failure.'};
+  for (const exitCode of [2, 0]) {
+    const result = await analyze({exitCode, stdout: JSON.stringify({ok: false, error, data})});
+    assert.equal(result.scanStatus, 'failed');
+    assert.equal(result.policyStatus, 'not-evaluated');
+    assert.equal(result.reportStatus, 'partial');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.paths.jsonPath, join(root, 'findings.json'));
+    assert.equal(result.findings.length, data.findings.findings.length);
+    assert.deepEqual(result.errors, [error.message]);
+  }
+  const {paths, counts, errors} = await analyze({exitCode: 2, stdout: JSON.stringify({ok: false, error})});
+  assert.equal(paths.jsonPath, '');
+  assert.equal(counts, undefined);
+  assert.deepEqual(errors, [error.message]);
 });
 
 test('Missing or mismatched SARIF is omitted without changing the scan or policy outcome', async t => {
@@ -195,10 +204,8 @@ test('unusable CLI output cannot publish counts from leftover reports', async t 
     {severity: null}, {severity: {level: 'urgent'}}, {severity: {level: 'constructor'}},
     {title: 1}, {summary: {}}, {locations: [null]},
   ];
-  for (const output of [
-    '', null,
-    {...value, status: 'failed'},
-    {...value, status: 'failed', message: {}},
+  for (const data of [
+    undefined, null,
     {...value, findings: {...findings, scanId: 'different'}},
     {...value, coverage: {...coverage, scanId: 'different'}},
     {...value, manifest: {scan: {...scan, id: ''}}, findings: {...findings, scanId: ''}, coverage: {...coverage, scanId: ''}},
@@ -209,7 +216,7 @@ test('unusable CLI output cannot publish counts from leftover reports', async t 
     {...value, manifest: {scan: null}},
     {...value, scanDir: join(value.scanDir, '..')},
   ]) {
-    const result = await analyze({stdout: output === '' ? '' : JSON.stringify(output)});
+    const result = await analyze({stdout: data === undefined ? '' : JSON.stringify({ok: true, data})});
     assert.equal(result.scanStatus, 'failed');
     assert.equal(result.policyStatus, 'not-evaluated');
     assert.equal(result.sarifUploadReady, false);
