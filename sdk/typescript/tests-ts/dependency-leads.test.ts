@@ -578,6 +578,45 @@ test("resolves an installed wheel from its own file list before delegating", asy
   await expect(resolveDependencies(options)).rejects.toThrow("needs resolver");
 });
 
+test("single-file egg metadata identifies only its own Python installation", async () => {
+  await using tmp = await scopedTemporaryDirectory("flat-egg-");
+  const repository = tmp.path;
+  const location = "site/codec-1.0-py3.11.egg-info";
+  await writeFixture(repository, location, "Name: codec\nVersion: 1.0\n");
+  await writeFixture(
+    repository,
+    "other/codec.egg-info/PKG-INFO",
+    "Name: codec\nVersion: 2.0\n",
+  );
+  await writeFixture(repository, "site/RECORD", "unrelated.py,,\n");
+  const options = {
+    repository,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  };
+  const packages = await installedPackages(options);
+  const flat = packages.find((pin) => pin.version === "1.0");
+  expect(flat).toMatchObject({ locations: [location], roots: ["site"] });
+  const owned = (path: string) => ownsSource(flat!, { repository, path });
+  expect(await owned("site/codec.py")).toBe(true);
+  expect(await owned("site/unrelated.py")).toBe(false);
+  expect(await owned("other/codec.py")).toBe(false);
+  expect(await owned(location)).toBe(false);
+  expect(
+    await installedPackages({ ...options, excludePaths: [location] }),
+  ).toHaveLength(1);
+
+  await writeFixture(
+    repository,
+    "site/codec-2.0.dist-info/METADATA",
+    "Name: codec\nVersion: 2.0\n",
+  );
+  const ambiguous = (await installedPackages(options)).find(
+    (pin) => pin.version === "1.0",
+  );
+  expect(ambiguous?.roots).toEqual([]);
+});
+
 test("ties implementations to installed releases across vendor trees", async () => {
   await using tmp = await scopedTemporaryDirectory("source-ownership-");
   const repository = tmp.path;

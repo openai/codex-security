@@ -21,7 +21,7 @@ import {
 import { ConfigurationError } from "./errors.js";
 import { pythonName } from "./validation/package.js";
 import { findJavaSource } from "./installed-maven.js";
-import { installedMetadata } from "./installed-metadata.js";
+import { installedMetadata, pythonMetadataRoot } from "./installed-metadata.js";
 import {
   installedPackages,
   isMavenArtifact,
@@ -89,7 +89,7 @@ async function attachSources(
       if (!pin) continue;
       for (const location of pkg.locations) {
         if (pkg.ecosystem === "PyPI") {
-          const site = posix.dirname(posix.dirname(location));
+          const site = posix.dirname(pythonMetadataRoot(location));
           if (pkg.roots && !pkg.roots.includes(site)) continue;
           pin.roots?.push(posix.join(prefix, site));
         }
@@ -203,28 +203,32 @@ async function ownsPythonSource(
   requireRecord = false,
 ) {
   for (const metadata of pin.locations) {
-    const root = posix.dirname(metadata);
+    const root = pythonMetadataRoot(metadata);
     const site = posix.dirname(root);
     if (pin.roots && !pin.roots.includes(site)) continue;
     if (!isWithin(site, local) || isWithin(root, local)) continue;
     const file = posix.relative(site, local);
-    const record = posix.join(root, "RECORD");
-    if (!record.startsWith(prefix)) continue;
-    if (excludePaths.some((path) => isWithin(path, record))) continue;
-    try {
-      const csv = await readRegularInputFile(
-        join(repository, record.slice(prefix.length)),
-        repository,
-      );
-      const rows = Papa.parse<string[]>(csv, { delimiter: "," });
-      if (!rows.errors.length && rows.data.some(([path]) => path === file))
-        return true;
-    } catch (error) {
-      if (requireRecord || nodeErrorCode(error) !== "ENOENT") continue;
-      // Without a file list only trust a direct name match.
-      const name = file.split("/")[0]!.replace(/\.py$/u, "");
-      if (pythonName(name) === pythonName(pin.name)) return true;
+    if (!metadata.startsWith(prefix)) continue;
+    if (root !== metadata) {
+      const record = posix.join(root, "RECORD");
+      if (excludePaths.some((path) => isWithin(path, record))) continue;
+      try {
+        const csv = await readRegularInputFile(
+          join(repository, record.slice(prefix.length)),
+          repository,
+        );
+        const rows = Papa.parse<string[]>(csv, { delimiter: "," });
+        if (!rows.errors.length && rows.data.some(([path]) => path === file))
+          return true;
+        continue;
+      } catch (error) {
+        if (nodeErrorCode(error) !== "ENOENT") continue;
+      }
     }
+    if (requireRecord) continue;
+    // Without a file list only trust a direct name match.
+    const name = file.split("/")[0]!.replace(/\.py$/u, "");
+    if (pythonName(name) === pythonName(pin.name)) return true;
   }
   return false;
 }
@@ -237,14 +241,16 @@ async function wheelSource(
 ) {
   const name = pythonName(pin.name).replaceAll("-", "_");
   for (const metadata of pin.locations) {
-    const wheel = posix.join(posix.dirname(metadata), "WHEEL");
+    const root = pythonMetadataRoot(metadata);
+    if (root === metadata) continue;
+    const wheel = posix.join(root, "WHEEL");
     const manifest = await readSource(options, wheel);
     if (
       manifest?.path !== wheel ||
       !/^Root-Is-Purelib:\s*true\s*$/imu.test(manifest.text)
     )
       continue;
-    const site = posix.dirname(posix.dirname(metadata));
+    const site = posix.dirname(root);
     const path = posix.join(site, name, "__init__.py");
     const file = await readSource(options, path);
     if (file?.path === path && (await ownsPythonSource(pin, file, true)))

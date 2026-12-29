@@ -9,7 +9,7 @@ import {
 } from "./dependency-leads.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import { installedMetadata } from "./installed-metadata.js";
+import { installedMetadata, pythonMetadataRoot } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
@@ -45,6 +45,7 @@ const metadataNames = new Set([
 function isMetadataName(name: string) {
   return (
     metadataNames.has(name) ||
+    name.endsWith(".egg-info") ||
     name.endsWith(".yaml") ||
     name.endsWith(".pom") ||
     mavenArchive.test(name)
@@ -370,7 +371,7 @@ function assignPythonSites(packages: InstalledPackage[]) {
     for (const pin of versions) {
       pin.roots = [];
       for (const path of pin.locations) {
-        const site = posix.dirname(posix.dirname(path));
+        const site = posix.dirname(pythonMetadataRoot(path));
         const prior = owners.get(site);
         owners.set(site, prior === undefined || prior === pin ? pin : null);
       }
