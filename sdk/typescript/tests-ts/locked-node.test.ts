@@ -385,7 +385,7 @@ test("absolute registry tarballs must name the locked release", () => {
   ] as const) {
     const resolved = `https://registry.example.org/${path}`;
     const expected = matches
-      ? [{ ecosystem: "npm", name, version: "1.0.0" }]
+      ? [{ ecosystem: "npm" as const, name, version: "1.0.0" }]
       : [];
     const lock = JSON.stringify({
       lockfileVersion: 3,
