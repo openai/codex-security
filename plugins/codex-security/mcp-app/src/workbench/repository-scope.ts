@@ -453,6 +453,14 @@ function hasComponentHistory(
     .get(...scope.values);
 }
 
+// A new checkout can reuse the inode of a deleted one at the same path.
+function newerThanScans(database: DatabaseSync, { id, path }: Target) {
+  const { started } = database
+    .prepare("SELECT min(started_at) AS started FROM scans WHERE target_id=?")
+    .get(id)!;
+  return statSync(path).birthtimeMs > Date.parse(String(started));
+}
+
 export function repositoryScopeReader(
   database: DatabaseSync,
   decoder: TextDecoder,
@@ -530,13 +538,13 @@ export function repositoryScopeReader(
               process.env.CODEX_SECURITY_GIT === undefined
             ? (recordedTools ??= historyTools(database, targets, canonical))
             : historyTools(database, targets, canonical);
-      if (!tools) {
-        if (
-          hasGit &&
-          (!target || target.identity !== null || target.root !== null)
-        )
-          return;
+      // Registration accepts a checkout that Git cannot identify if its
+      // directory still matches. Read those scans back the same way.
+      const unidentified = () => {
+        if (hasGit && (!target || target.identity !== null)) return;
         if (!target) return { path, ...scanFilter() };
+        if (hasGit && target.root !== null && newerThanScans(database, target))
+          return;
         if (
           !repositoryOwner(
             database,
@@ -549,11 +557,12 @@ export function repositoryScopeReader(
         )
           return hasGit ? undefined : noMatch();
         return { path, targetId: target.id, ...scanFilter(null, target.id) };
-      }
+      };
+      if (!tools) return unidentified();
       const inspect = (selected: string) =>
         liveGeneration(database, selected, tools);
       let live = inspect(target?.path ?? path);
-      if (!live) return;
+      if (!live) return unidentified();
       // A component with its own history, even in a sibling worktree, wins
       // over the enclosing checkout.
       if (
