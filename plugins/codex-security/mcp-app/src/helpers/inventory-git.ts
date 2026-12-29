@@ -1457,13 +1457,21 @@ export async function blobPreviews(
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
           if (end < 0) break;
-          const header = pending.subarray(0, end).toString("utf8").split(" ");
-          pending = pending.subarray(end + 1);
-          if (header.at(-2) !== "blob") {
+          const header = /^[0-9a-f]+ blob (\d+)$/u.exec(
+            pending.subarray(0, end).toString("utf8"),
+          );
+          if (!header) {
+            // Even with -z, Git echoes missing names verbatim, including newlines.
+            const missing = encodeGitPath(`${names[result.length]} missing\n`);
+            if (pending.length < missing.length) break;
+            if (!pending.subarray(0, missing.length).equals(missing))
+              throw new Error("Invalid Git cat-file response");
+            pending = pending.subarray(missing.length);
             result.push(undefined);
             continue;
           }
-          remaining = Number(header.at(-1));
+          pending = pending.subarray(end + 1);
+          remaining = Number(header[1]);
           previewBytes = requests[result.length]?.previewBytes ?? 0;
           sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
@@ -1488,6 +1496,7 @@ export async function blobPreviews(
     }
     if (
       (await completion)[0] !== 0 ||
+      pending.length ||
       remaining !== undefined ||
       result.length !== names.length
     )

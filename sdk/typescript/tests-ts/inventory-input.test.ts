@@ -1436,10 +1436,10 @@ test("selected revisions list deleted and renamed files in a partial clone", () 
   const f = fixture("source", "partial");
   git(f.repo, "config", "uploadpack.allowFilter", "true");
   const original = "print(1)\n".repeat(10);
-  f.write("deleted.py", "delete\n");
+  f.write("deleted blob", "delete\n");
   f.write("renamed.py", original);
   const base = f.commit();
-  git(f.repo, "rm", "deleted.py");
+  git(f.repo, "rm", "deleted blob");
   git(f.repo, "mv", "renamed.py", "moved.py");
   const edited = original + "print(2)";
   f.write("moved.py", edited);
@@ -1448,7 +1448,7 @@ test("selected revisions list deleted and renamed files in a partial clone", () 
   const source = pathToFileURL(f.repo).href;
   git(f.root, "clone", "--filter=blob:none", source, "partial");
   f.diff(base, "revisions", {
-    "deleted.py": "",
+    "deleted blob": "",
     "moved.py": edited,
     "renamed.py": "",
   });
