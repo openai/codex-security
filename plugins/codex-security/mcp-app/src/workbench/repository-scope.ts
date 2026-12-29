@@ -14,11 +14,8 @@ import {
   sameDevice,
 } from "./git-generation";
 import { macAliases, macOwner } from "./mac-history";
-import {
-  historyPredates,
-  legacyTargetPath,
-  stableTargetId,
-} from "./repository-migrations";
+import { predatesHistory } from "./completion-time";
+import { legacyTargetPath, stableTargetId } from "./repository-migrations";
 import { canonicalScanRoot } from "./state-path";
 
 type Target = {
@@ -375,16 +372,17 @@ export function repositoryOwner(
         !sameDevice(row.target_device, device) ||
         row.target_inode !== inode ||
         (local.root !== null &&
-          !historyPredates({ predates: (time) => owner.birthtimeNs <= time }, [
-            row.started_at,
-          ])))
+          !predatesHistory(
+            (time) => owner.birthtimeNs <= time,
+            [row.started_at],
+          )))
     )
       return;
     if (
       !stored &&
       live &&
       row.target_revision !== "unversioned" &&
-      !historyPredates(live, [row.started_at, row.created_at])
+      !predatesHistory(live.predates, [row.started_at, row.created_at])
     )
       predates = false;
     if (row.target_device === null && row.target_inode === null) {

@@ -10,7 +10,7 @@ import {
   launchBoundary,
   repositoryTools,
 } from "./git-generation.ts";
-import { historicalTime } from "./completion-time.ts";
+import { predatesHistory } from "./completion-time.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 function hasColumn(database: DatabaseSync, table: string, column: string) {
@@ -75,22 +75,6 @@ function migrationTools(database: DatabaseSync) {
 }
 
 type Generation = NonNullable<ReturnType<typeof gitGeneration>>;
-
-export function historyPredates(
-  identity: Pick<Generation, "predates">,
-  timestamps: unknown[],
-) {
-  return timestamps.every((value) => {
-    const time = historicalTime(value);
-    return (
-      time !== null &&
-      identity.predates(
-        BigInt(time.second) * 1_000_000_000n +
-          BigInt(time.fraction.slice(0, 9).padEnd(9, "0")),
-      )
-    );
-  });
-}
 
 function repositoryEvidence(database: DatabaseSync, preview: boolean) {
   const tools = migrationTools(database);
@@ -169,8 +153,8 @@ export function normalizePreviewIdentities(database: DatabaseSync) {
     let replacement: string | null = null;
     if (
       identity &&
-      historyPredates(
-        identity,
+      predatesHistory(
+        identity.predates,
         timestamps.length ? timestamps : [target.created_at],
       )
     ) {
@@ -221,8 +205,8 @@ export function upgradeRepositoryGenerations(database: DatabaseSync) {
     if (
       target.repository_identity === null &&
       generations.size === 0 &&
-      !historyPredates(
-        identity,
+      !predatesHistory(
+        identity.predates,
         rows
           .filter((row) => row.target_revision !== "unversioned")
           .flatMap((row) => [row.started_at, row.created_at]),
