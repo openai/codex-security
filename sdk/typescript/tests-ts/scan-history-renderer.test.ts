@@ -553,6 +553,21 @@ describe("scan history renderer", () => {
     expect(failed).toContain(
       "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",
     );
+    const running = show({
+      progress: {
+        status: "running",
+        phase: "threat_model",
+        coverage: { filesTotal: null, closedRows: 0, worklistRows: 0 },
+        lastObservedPhase: {
+          phase: "discovery",
+          observedAt: "2026-01-02T12:01:00Z",
+        },
+      },
+    });
+    expect(running).toContain(
+      "LAST REPORTED PHASE  discovery  ·  2026-01-02T12:01:00Z",
+    );
+    expect(running).not.toContain("0 of 0 reviewed");
   });
 
   test("uses independent counts and singular nouns in match-all output", () => {

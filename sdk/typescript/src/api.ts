@@ -2735,6 +2735,9 @@ export class CodexSecurity {
         !hosted &&
         options.validationPrompt === undefined &&
         standardCapabilities?.["stoppedScanPhaseObservation"] === 1;
+      const saveRunningPhase =
+        trackStoppedPhase &&
+        standardCapabilities?.["runningScanPhaseObservation"] === 1;
       const trackScopedInventory =
         options.resumeScanId === undefined &&
         !hosted &&
@@ -3555,11 +3558,14 @@ export class CodexSecurity {
       if (
         this.#dependencies.hostedScan === undefined &&
         ((mode !== "deep" &&
-          (options.onProgress !== undefined || trackScopedInventory)) ||
+          (options.onProgress !== undefined ||
+            trackScopedInventory ||
+            saveRunningPhase)) ||
           (mode === "deep" && options.onDeepProgress !== undefined))
       ) {
         let progressWarningReported = false;
         let lastScopeReceipt: string | undefined;
+        let savedPhase: ObservedScanPhase | undefined;
         scanProgressTracker = new ScanProgressTracker({
           read: async (progressSignal) => {
             const progressOptions = {
@@ -3584,8 +3590,23 @@ export class CodexSecurity {
                   if (result["retry"] !== true) lastScopeReceipt = version;
                 }
               }
-              if (options.onProgress === undefined) return null;
             }
+            // An abrupt exit skips the stop that saves the last report. If this
+            // fails, keep reading progress and try again on the next poll.
+            const report = observedPhase;
+            if (saveRunningPhase && report && report !== savedPhase) {
+              const result = await workbench(
+                progressOptions,
+                workbenchArgs("update-progress", {
+                  scanId,
+                  observedPhase: report.phase,
+                  phaseObservedAt: report.observedAt,
+                }),
+              ).catch(() => null);
+              if (result && result["retry"] !== true) savedPhase = report;
+            }
+            if (mode !== "deep" && options.onProgress === undefined)
+              return null;
             return await workbench(
               progressOptions,
               workbenchArgs("get-scan", {

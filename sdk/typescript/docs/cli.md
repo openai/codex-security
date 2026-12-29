@@ -3453,10 +3453,12 @@ scan ID. The handoff uses that run's registration receipt without querying scan
 history. Inspect its saved status before choosing resume or rerun, and supply
 the original custom prompt files for reruns.
 
-For failed or canceled local Standard scans using the default validation
-workflow, `scans show SCAN_ID` also shows the last phase reported directly by
-the primary model, when available. In JSON, `progress.lastObservedPhase`
-contains the reported `phase` and the time the SDK received it (`observedAt`).
+For running, failed or canceled local Standard scans using the default
+validation workflow, `scans show SCAN_ID` also shows the last phase reported
+directly by the primary model, when available. The SDK saves it every few
+seconds during the scan, so it stays available if the process exits abruptly.
+In JSON, `progress.lastObservedPhase` contains the reported `phase` and the
+time the SDK received it (`observedAt`).
 The saved checkpoint supplies `progress.phase` and confirmed review counts.
 Before the first review checkpoint, the file count describes scope only.
 
