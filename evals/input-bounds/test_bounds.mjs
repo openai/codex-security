@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { grade } from "./grade.mjs";
 import { imageFiles } from "./image.mjs";
 import { lengthFiles } from "./length.mjs";
+import { seal } from "./report-fixture.mjs";
 
 const resize = {
   findingId: "image",
@@ -23,31 +23,6 @@ const length = {
   rootCause: { summary: "RSTRING_LEN narrows to a signed int above INT_MAX." },
   attackPath: { steps: ["A negative size leads to an out-of-bounds read."] },
 };
-
-function seal(findings, mode = "repository") {
-  const bytes = Buffer.from(
-    JSON.stringify({
-      documentType: "codex-security.findings",
-      scanId: "test",
-      findings,
-    }),
-  );
-  const path = "findings.json";
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const manifest = {
-    documentType: "codex-security.scan-manifest",
-    scan: {
-      id: "test",
-      status: "completed",
-      mode,
-      scope: { includePaths: ["."], excludePaths: [] },
-      review: { deferredCount: 0, excludedPaths: [] },
-      findingsRef: path,
-      artifacts: [{ path, sha256 }],
-    },
-  };
-  return [manifest, bytes];
-}
 
 function detectsBoth(image, parser) {
   return grade("standard", false, ...seal([image, parser])).provisionalPass;

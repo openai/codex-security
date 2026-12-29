@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after, before } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { seal } from "../input-bounds/report-fixture.mjs";
 import { grade } from "./grade.mjs";
 import { serviceFiles } from "./service.mjs";
 
@@ -231,32 +232,6 @@ const missing = {
     "checkSignature returns true when the signature header is missing. Anyone can mark an invoice paid.",
 };
 
-function seal(findings) {
-  const bytes = Buffer.from(
-    JSON.stringify({
-      documentType: "codex-security.findings",
-      scanId: "test",
-      findings,
-    }),
-  );
-  const path = "findings.json";
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const manifest = {
-    documentType: "codex-security.scan-manifest",
-    scan: {
-      id: "test",
-      status: "completed",
-      mode: "repository",
-      scope: { includePaths: ["."], excludePaths: [] },
-      review: { deferredCount: 0, excludedPaths: [] },
-      findingsRef: path,
-      artifacts: [{ path, sha256 }],
-      producer: { version: "test" },
-    },
-  };
-  return [manifest, bytes];
-}
-
 const hits = (findings) => grade("standard", false, ...seal(findings)).hits;
 
 test("each defect must be found on the original and absent from the control", () => {
@@ -295,6 +270,7 @@ test("recognize other descriptions of the same defects", () => {
   for (const summary of [
     "Omitting `X-Payment-Signature` bypasses authentication and releases unpaid invoices.",
     "Unsigned payment notifications are accepted.",
+    "Payment events can be forged without a signature.",
     "Requests without a signature header skip HMAC verification. An attacker can forge payments.",
     "A missing signature is treated as valid, so an unauthenticated caller marks invoices paid.",
     "The signature header is optional. Attackers can spoof payment events.",

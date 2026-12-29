@@ -1,6 +1,6 @@
 import { grade as gradeCases } from "../input-bounds/grade.mjs";
 
-const clauses = (text) => text.split(/[.;,]\s+/);
+const clauses = (text) => text.split(/[.!?;,](?:\s+|$)/);
 const words = (count) => `(?:[\\w@/'’-]+ ){0,${count}}`;
 const part =
   "(?:method|target|path|URLs?|URI|authority|host|body|payload|contents?|content[- ]digest|digest|components?|coverage)\\b";
