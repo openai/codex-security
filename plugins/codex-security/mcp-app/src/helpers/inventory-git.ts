@@ -1320,7 +1320,9 @@ export function diffArgs(args: string[]) {
     "--ignore-submodules=all",
     "--raw",
     "-z",
-    "--diff-filter=ACMRDT",
+    // Rename detection reads base blobs, which a partial clone can omit.
+    "--no-renames",
+    "--diff-filter=AMDT",
     ...args,
     "--",
   ];
@@ -1331,10 +1333,7 @@ export function diffEntries(fields: string[]) {
   for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
     const status = operation[0];
-    // Keep the removed regular path even when Git detects a rename.
     const regular = before.startsWith(":100");
-    if (status === "R" && regular) entries.push([fields[index], "D"]);
-    if (status === "R" || status === "C") index++;
     const path = fields[index++];
     if (!path) throw new Error("Missing path in Git diff");
     if (after.startsWith("100")) entries.push([path, status]);
@@ -1447,7 +1446,7 @@ export async function blobPreviews(
     "--batch",
     ...(nulInput ? ["-z"] : []),
   ])?.child as ChildProcessWithoutNullStreams | undefined;
-  if (!child) return names.map(() => undefined);
+  if (!child) throw new Error("Could not start Git cat-file");
   const completion = once(child, "close");
   // A spawn failure can precede EOF. Observe it now and propagate it below.
   const settled = completion.catch(() => {});
@@ -1466,13 +1465,21 @@ export async function blobPreviews(
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
           if (end < 0) break;
-          const header = pending.subarray(0, end).toString("utf8").split(" ");
-          pending = pending.subarray(end + 1);
-          if (header.at(-2) !== "blob") {
+          const header = /^[0-9a-f]+ blob (\d+)$/u.exec(
+            pending.subarray(0, end).toString("utf8"),
+          );
+          if (!header) {
+            // Even with -z, Git echoes missing names verbatim, including newlines.
+            const missing = encodeGitPath(`${names[result.length]} missing\n`);
+            if (pending.length < missing.length) break;
+            if (!pending.subarray(0, missing.length).equals(missing))
+              throw new Error("Invalid Git cat-file response");
+            pending = pending.subarray(missing.length);
             result.push(undefined);
             continue;
           }
-          remaining = Number(header.at(-1));
+          pending = pending.subarray(end + 1);
+          remaining = Number(header[1]);
           previewBytes = requests[result.length]?.previewBytes ?? 0;
           sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
@@ -1497,10 +1504,11 @@ export async function blobPreviews(
     }
     if (
       (await completion)[0] !== 0 ||
+      pending.length ||
       remaining !== undefined ||
       result.length !== names.length
     )
-      return names.map(() => undefined);
+      throw new Error("Incomplete Git cat-file response");
     return result;
   } catch (error) {
     child.kill();
