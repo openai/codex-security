@@ -1861,9 +1861,9 @@ credentials, and workflow resume behavior.
 For `dedupe --scan latest`, matching across worktrees or clones requires a Git
 executable outside all saved scan targets. If a historical target includes the
 available Git installation, use `codex-security dedupe --scan SCAN_ID` with an
-explicit saved scan ID. Exact-path `latest` lookup works without Git for non-Git
-scan targets; recorded Git generations require a trusted Git executable to verify
-that the checkout still owns its saved history.
+explicit saved scan ID. Exact-path `latest` lookup works without Git for scans
+with no recorded Git generation; recorded Git generations require a trusted Git
+executable to verify that the checkout still owns its saved history.
 
 Repeat `--codex KEY=VALUE` for supported native settings. For example,
 `--codex "model_reasoning_effort='high'"` passes the TOML string `high` in Bash,
@@ -3376,7 +3376,8 @@ least eight characters. Reading empty history leaves the workbench database unin
 
 Linked Git worktrees share scans, findings, and reviewer decisions when their
 scans record the same repository generation in the selected state database.
-Older scans without this evidence remain target-local. Removed worktrees retain
+Scans without this evidence, such as older scans and scans of checkouts that Git
+could not identify, remain target-local. Removed worktrees retain
 their recorded history; a reused checkout path does not inherit its previous
 owner's history. Separately verified clones can still be compared explicitly,
 but their finding histories remain separate. When comparing clone origins,
