@@ -5605,7 +5605,6 @@ export class CodexSecurity {
             validateLocation,
             scanEnvironment,
             requestedConfig,
-            authentication,
           );
         else
           await this.#refreshPersistentRuntime(
@@ -6244,7 +6243,6 @@ export class CodexSecurity {
     validateLocation: (path: string) => void,
     processEnvironment: ProcessEnvironment,
     requestedConfig: JsonObject,
-    authentication: ScanAuthentication,
   ): Promise<PreparedRuntime> {
     const paths: RuntimePaths = { codexHome };
     try {
@@ -6263,7 +6261,6 @@ export class CodexSecurity {
           signal,
           process.platform === "win32",
         );
-      const ambientHome = configuredCodexHome(processEnvironment);
       await writeSharedCredentialConfig(codexHome, requestedConfig);
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
@@ -6280,14 +6277,6 @@ export class CodexSecurity {
         signal,
       });
       await configureDeepScanWorker(paths, plugin.pluginRoot);
-      const credentialsAvailable =
-        authentication.method === "stored_credentials"
-          ? await initialCredentialsAvailable(
-              processEnvironment,
-              ambientHome,
-              codexHome,
-            )
-          : null;
       return {
         ...paths,
         pluginZipSource,
@@ -6299,7 +6288,7 @@ export class CodexSecurity {
           CODEX_SECURITY_STATE_DIR:
             codexSecurityStateDirectory(processEnvironment),
         },
-        credentialsAvailable,
+        credentialsAvailable: null,
       };
     } catch (error) {
       const cleanupErrors: unknown[] = [];

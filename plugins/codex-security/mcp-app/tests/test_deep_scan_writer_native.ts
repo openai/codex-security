@@ -166,6 +166,17 @@ const cases: [name: string, layers: Layers, reason?: string][] = [
   ["only code mode omitted", { home: { omit_tools_from: ["code_mode"] } }],
 ];
 
+function onCodexSpawn(t: TestContext, onSpawn: (child: ChildProcess) => void) {
+  const observer = (event: unknown) => {
+    const child = (event as { process: ChildProcess }).process;
+    child.once("spawn", () => {
+      if (basename(child.spawnfile) === exe) onSpawn(child);
+    });
+  };
+  subscribe("child_process", observer);
+  t.after(() => unsubscribe("child_process", observer));
+}
+
 async function modelServer(t: TestContext) {
   const requestsWithDraft: boolean[] = [];
   const server = createServer(async (req, res) => {
@@ -199,15 +210,9 @@ test("shared login stays masked when discovery resumes", async (t) => {
     true,
   );
   const launches: string[][] = [];
-  const onChild = (event: unknown) => {
-    const child = (event as { process: ChildProcess }).process;
-    child.once("spawn", () => {
-      if (basename(child.spawnfile) === exe && child.spawnargs.includes("exec"))
-        launches.push(child.spawnargs);
-    });
-  };
-  subscribe("child_process", onChild);
-  t.after(() => unsubscribe("child_process", onChild));
+  onCodexSpawn(t, ({ spawnargs }) => {
+    if (spawnargs.includes("exec")) launches.push(spawnargs);
+  });
   const first = await executor.run(request).catch((error: unknown) => {
     if (process.platform !== "win32" || !(error instanceof Error)) throw error;
     // An unelevated Windows sandbox must refuse before making a model request.
@@ -281,21 +286,15 @@ for (const [stop, expected] of [
       if (stop !== "cancel") t.mock.timers.tick(500);
       if (stop.includes("cancel")) coordinator.cancel("user canceled");
     });
-    const onChild = (event: unknown) => {
-      const child = (event as { process: ChildProcess }).process;
-      child.once("spawn", () => {
-        if (basename(child.spawnfile) !== exe) return;
-        const args = child.spawnargs;
-        if (args.includes("app-server")) {
-          if (stop === "early deadline") interrupt();
-          if (stop === "deadline") child.once("exit", interrupt);
-        } else if (args.slice(-4).join(" ") === "mcp get cs_artifacts --json") {
-          interrupt();
-        }
-      });
-    };
-    subscribe("child_process", onChild);
-    t.after(() => unsubscribe("child_process", onChild));
+    onCodexSpawn(t, (child) => {
+      const args = child.spawnargs;
+      if (args.includes("app-server")) {
+        if (stop === "early deadline") interrupt();
+        if (stop === "deadline") child.once("exit", interrupt);
+      } else if (args.slice(-4).join(" ") === "mcp get cs_artifacts --json") {
+        interrupt();
+      }
+    });
 
     coordinator.start();
     const terminal = await coordinator.wait(undefined);

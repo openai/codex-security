@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
@@ -16,7 +15,7 @@ import {
 import { dependencies } from "./cli-fixtures.js";
 import { copyCredentialTestPlugin } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
-import { chatGptTokens } from "./support/chatgpt-credentials.js";
+import { nativeLogin, signIn } from "./support/native-login.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nativeSkillEnvironment } from "./support/native-skill.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
@@ -48,21 +47,6 @@ async function homes() {
 
 type Homes = Awaited<ReturnType<typeof homes>>;
 
-/** Native Codex saves a new file over the old one. */
-async function signIn(path: string, token: string, day = 1, account = "one") {
-  const saved = `${path}.new`;
-  await writeFile(
-    saved,
-    JSON.stringify({
-      auth_mode: "chatgpt",
-      tokens: { ...chatGptTokens, refresh_token: token, account_id: account },
-      last_refresh: new Date(Date.UTC(2026, 0, day)).toISOString(),
-    }),
-    { mode: 0o600 },
-  );
-  await fs.rename(saved, path);
-}
-
 async function tokenIn(path: string): Promise<string> {
   return JSON.parse(await readFile(path, "utf8")).tokens.refresh_token;
 }
@@ -78,81 +62,32 @@ function refuseLinks() {
   );
 }
 
-/** Ask native Codex to renew the login in this home. */
-async function renew(home: string, environment: Record<string, string>) {
-  const codex = openCodexStdio(
-    spawn(resolveCodexCommand({}).command, ["app-server"], {
-      env: { ...environment, CODEX_HOME: home },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    }),
-  );
-  try {
-    codex.sendRequest(1, "initialize", {
-      clientInfo: { name: "shared-login-test", version: "0" },
-    });
-    for await (const line of codex.lines) {
-      const { id } = JSON.parse(line);
-      if (id === 1) {
-        codex.send({ method: "initialized" });
-        codex.sendRequest(2, "account/read", { refreshToken: true });
-      }
-      if (id === 2) break;
-    }
-  } finally {
-    await codex.close();
-  }
-}
-
 testPosix.each(["fresh import", "copy from an earlier release", "hard link"])(
   "either client can renew first and leave the other able to renew (%s)",
   async (start) => {
-    const { codexHome, home, codexLogin, login, environment, ready } =
-      await homes();
+    const { codexHome, home, codexLogin, login, ready } = await homes();
     if (start === "hard link") await fs.link(codexLogin, login);
     if (start === "copy from an earlier release")
       await copyFile(codexLogin, login);
-    let current = 1;
-    const accepted: boolean[] = [];
-    using server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(request) {
-        if (new URL(request.url).pathname !== "/token")
-          return new Response(null, { status: 404 });
-        // Like the sign-in service, accept each refresh token once.
-        const sent = (await request.json()) as { refresh_token: string };
-        accepted.push(sent.refresh_token === `token-${current}`);
-        if (!accepted.at(-1))
-          return Response.json(
-            { error: { code: "refresh_token_reused" } },
-            { status: 401 },
-          );
-        current += 1;
-        return Response.json({
-          ...chatGptTokens,
-          refresh_token: `token-${current}`,
-        });
-      },
-    });
-    await writeFile(
-      join(codexHome, "config.toml"),
-      `chatgpt_base_url = "${server.url.origin}/backend-api"\n`,
+    const native = await nativeLogin(
+      resolveCodexCommand({}).command,
+      openCodexStdio,
     );
-    const native = {
-      ...environment,
-      CODEX_REFRESH_TOKEN_URL_OVERRIDE: `${server.url.origin}/token`,
-    };
-
-    expect(await ready()).toBe(true);
-    for (const next of [home, codexHome, codexHome, home]) {
-      const before = accepted.length;
-      await renew(next, native);
-      expect(accepted.length).toBeGreaterThan(before);
+    try {
+      expect(await ready()).toBe(true);
+      for (const next of [home, codexHome, codexHome, home])
+        await native.renew(next);
+      expect(native.attempts).toEqual([
+        "token-1",
+        "token-2",
+        "token-3",
+        "token-4",
+      ]);
+      expect(await tokenIn(codexLogin)).toBe("token-5");
+      expect(await tokenIn(login)).toBe("token-5");
+    } finally {
+      native.close();
     }
-    expect(accepted).not.toContain(false);
-    expect(await tokenIn(codexLogin)).toBe(`token-${current}`);
-    expect(await tokenIn(login)).toBe(`token-${current}`);
   },
   60_000,
 );
