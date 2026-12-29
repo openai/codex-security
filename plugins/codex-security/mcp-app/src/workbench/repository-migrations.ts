@@ -76,7 +76,10 @@ function migrationTools(database: DatabaseSync) {
 
 type Generation = NonNullable<ReturnType<typeof gitGeneration>>;
 
-export function historyPredates(identity: Generation, timestamps: unknown[]) {
+export function historyPredates(
+  identity: Pick<Generation, "predates">,
+  timestamps: unknown[],
+) {
   return timestamps.every((value) => {
     const time = historicalTime(value);
     return (

@@ -338,6 +338,8 @@ for (const missing of ["Git", "the main repository"])
       const unverified = /Could not verify the checkout/;
       db.exec("UPDATE scans SET started_at='2000-01-01T00:00:00Z'");
       await assert.rejects(count(), unverified);
+      db.exec("UPDATE scans SET started_at='unknown'");
+      await assert.rejects(count(), unverified);
       db.exec("UPDATE scans SET started_at=created_at");
 
       // A recorded Git generation still needs Git to verify its checkout.
