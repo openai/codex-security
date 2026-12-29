@@ -364,12 +364,14 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     const args = ["--mcp", "", "two words", "--json", "one=two"];
     const httpUrl = "HTTP://mcp.example.invalid/MCP?mode=ReadOnly";
     const nonAsciiScheme = "httpſ://mcp.example.invalid";
-    await expectCliExit(2, [
-      "mcp",
-      "add",
-      "--agent=cursor",
-      '--command=./"Demo Tools/node --version',
-    ]);
+    for (const command of ['./"Demo Tools/node --version', '"" --version'])
+      await expectCliExit(2, [
+        "mcp",
+        "add",
+        "--agent=cursor",
+        "--command",
+        command,
+      ]);
     expect(await readdir(home)).toEqual([]);
     for (const [launcher, expected] of [
       // Re-register the command entry produced by older versions for this URL.
@@ -404,6 +406,7 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
         [`--command=.\\"${filename}" --mcp`],
         { command: `.\\${filename}`, args: ["--mcp"] },
       ],
+      [['--command=./"Tools"/node'], { command: "./Tools/node", args: [] }],
       [
         ['--command="./Demo Tools/node" --version'],
         { command: "./Demo Tools/node", args: ["--version"] },

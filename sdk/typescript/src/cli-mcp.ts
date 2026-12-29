@@ -53,23 +53,20 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
   const value = command.trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//i.test(value)) return { url: value, type: "http" };
-  // Preserve bare paths and existing literal paths with spaces.
+  // An existing path can contain literal quotes or spaces.
   const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
   const windowsRelative =
     process.platform === "win32" && /^\.{1,2}\\/u.test(value);
-  if (
-    (isPath && !/\s/u.test(value)) ||
-    ((isPath || windowsRelative) && existsSync(value))
-  )
+  if ((isPath || windowsRelative) && existsSync(value))
     return { command: value, args: [] };
   // Quotes can group a path segment inside the executable name. Parse
   // the whole command line and keep Windows backslashes literal.
   const tokens = splitCommand(value, "literal");
-  if (!tokens?.length)
+  if (!tokens?.[0])
     throw new Error(
       "Invalid --command quoting. Use --exec and --arg for literal values.",
     );
-  return { command: tokens[0]!, args: tokens.slice(1) };
+  return { command: tokens[0], args: tokens.slice(1) };
 }
 
 async function realpathUtf8(path: string) {
