@@ -63,10 +63,8 @@ test("line citations follow effective JSON keys, including escaped and duplicate
   assert.deepEqual(npmFacts("\uFEFF" + contents), facts);
 });
 
-test("catalog references and workspace ranges keep the declared package name", () => {
+test("workspace ranges keep the declared package name", () => {
   for (const request of [
-    "catalog:",
-    "catalog:legacy",
     "workspace:*",
     "workspace:^",
     "workspace:~",

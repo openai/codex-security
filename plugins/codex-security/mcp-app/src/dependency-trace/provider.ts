@@ -557,6 +557,21 @@ export function localProvider(
   function snapshot(path: string, maxBytes = MAX_SOURCE_BYTES) {
     const handle = readRoot.openFile(toRelative(path));
     if (!handle) throw new Error("Scan file disappeared while opening.");
+    return snapshotFile(handle, maxBytes);
+  }
+
+  function pnpmWorkspace(path: string) {
+    for (let dir = dirname(path); ; dir = dirname(dir)) {
+      const handle = readRoot.openFile(
+        toRelative(join(dir, "pnpm-workspace.yaml")),
+      );
+      if (handle)
+        return snapshotFile(handle, MAX_SOURCE_BYTES).toString("utf8");
+      if (dir === root) return;
+    }
+  }
+
+  function snapshotFile(handle: ScanFile, maxBytes: number) {
     try {
       const size = Number(handle.stat().size);
       if (size > maxBytes)
@@ -1358,6 +1373,7 @@ export function localProvider(
             "Call and flow matching requires a supported source file and sink symbol.",
           );
         const contents = snapshot(path);
+        let usedWorkspace = false;
         const result =
           analyzer === "manifest"
             ? complete(
@@ -1365,13 +1381,18 @@ export function localProvider(
                   contents.toString("utf8"),
                   file,
                   scope.package,
+                  () => {
+                    usedWorkspace = true;
+                    return pnpmWorkspace(path);
+                  },
                 ),
               )
             : (await scanCalls(scope, [{ file, contents }], signal))[0];
         if (!result.complete) return result;
-        const fingerprint = await snapshotFingerprint(scope, signal, analyzer, [
-          contents,
-        ]);
+        // A package.json fingerprint alone cannot cover edits to the catalog.
+        const fingerprint = usedWorkspace
+          ? undefined
+          : await snapshotFingerprint(scope, signal, analyzer, [contents]);
         readRoot.verify();
         return { ...result, fingerprint };
       } catch (error) {

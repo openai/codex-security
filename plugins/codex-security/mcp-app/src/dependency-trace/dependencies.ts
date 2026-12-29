@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { parseDocument } from "yaml";
 import { isRecord } from "../record.ts";
 import type { TraceEntity, TraceEvidence } from "./types.ts";
 
@@ -58,10 +59,20 @@ function declarationLine(contents: string, map: string, packageName: string) {
     : contents.slice(0, offset).split("\n").length;
 }
 
+// Catalog entries can themselves name a different package (npm: aliases).
+function catalogRequest(workspace: string, catalog: string, name: string) {
+  const doc = parseDocument(workspace, { prettyErrors: false });
+  if (doc.errors.length || doc.warnings.length) return;
+  const key = catalog || "default";
+  const entry = doc.getIn(["catalogs", key, name]);
+  return key === "default" ? (entry ?? doc.getIn(["catalog", name])) : entry;
+}
+
 function npmDeclaration(
   contents: string,
   file: string,
   packageName: string,
+  readWorkspace?: () => string | undefined,
 ): TraceEvidence[] {
   let manifest: unknown;
   try {
@@ -75,10 +86,15 @@ function npmDeclaration(
     if (!isRecord(map) || !Object.hasOwn(map, packageName)) continue;
     const request = map[packageName];
     if (typeof request !== "string") continue;
-    // Catalog references and workspace ranges keep the declared package name.
-    const version = request
-      .trim()
-      .replace(/^(?:catalog:|workspace:(?=[*^~<>=\d][^@]*$))/u, "");
+    let version = request.trim();
+    if (version.startsWith("catalog:")) {
+      const workspace = readWorkspace?.();
+      if (!workspace) continue;
+      const entry = catalogRequest(workspace, version.slice(8), packageName);
+      if (typeof entry !== "string") continue;
+      version = entry.trim();
+    }
+    version = version.replace(/^workspace:(?=[*^~<>=\d][^@]*$)/u, "");
     // Aliases, paths, tarballs and URLs can name a different package.
     if (/[:/\\]|^\.{1,2}$|\.(?:tgz|tar(?:\.gz)?)$/iu.test(version)) continue;
     const line = declarationLine(contents, name, packageName);
@@ -176,9 +192,10 @@ export function dependencyEvidence(
   contents: string,
   file: string,
   packageName: string,
+  readWorkspace?: () => string | undefined,
 ): TraceEvidence[] {
   if (!isDependencyManifest(file)) return [];
   return basename(file) === "package.json"
-    ? npmDeclaration(contents, file, packageName)
+    ? npmDeclaration(contents, file, packageName, readWorkspace)
     : buildDeclarations(contents, file, packageName);
 }
