@@ -606,8 +606,8 @@ test("local diffs use the names on disk after case-only renames", async (t) => {
   const path = (name: string) => join(targetPath, name);
   mkdirSync(path("src"));
   writeFileSync(path("src/File.ts"), "original");
-  if (!existsSync(path("Src/file.ts")))
-    return t.skip("The filesystem is case-sensitive");
+  // On a case-sensitive disk, Git sees a deleted file and a new one.
+  const same = existsSync(path("Src/file.ts"));
   git("init", "--quiet");
   git("add", ".");
   git(
@@ -624,10 +624,18 @@ test("local diffs use the names on disk after case-only renames", async (t) => {
     baseRevision: "HEAD",
     headRevision: "HEAD",
   };
-  assert.deepEqual(diffPaths(tools.git, targetPath, target), ["Src/file.ts"]);
-  assert.deepEqual(await changedPaths(targetPath, "HEAD", "HEAD", "worktree"), [
-    ["Src/file.ts", "M"],
-  ]);
+  const expected = same
+    ? [["Src/file.ts", "M"]]
+    : [
+        ["Src/file.ts", "A"],
+        ["src/File.ts", "D"],
+      ];
+  assert.deepEqual(
+    diffPaths(tools.git, targetPath, target),
+    expected.map(([name]) => name),
+  );
+  const changes = await changedPaths(targetPath, "HEAD", "HEAD", "worktree");
+  assert.deepEqual(changes.sort(), expected);
   const scan = await registerDraft("renamed", "working_tree");
   scan.findings[0].locations[0].path = "Src/file.ts";
   await writeJson(join(scan.scanDir, "findings.json"), {
