@@ -2268,9 +2268,15 @@ async function checkoutRevision(
     return result.stdout;
   };
   await git(["init", "--quiet"]);
+  // On macOS, Git composes accents in its arguments. Keep a local path's
+  // spelling, so that only a rewrite can change it.
+  const literalPath = isAbsolute(task.repository)
+    ? ["-c", "core.precomposeunicode=false"]
+    : [];
   // Inspect Git's rewrite without contacting the source. Setting an allowlist
   // on fetch would override stricter protocol.*.allow settings from the host.
   const sourceBytes = await git([
+    ...literalPath,
     "ls-remote",
     "--get-url",
     "--",
@@ -2293,6 +2299,7 @@ async function checkoutRevision(
   // Fetch the original name so Git applies the rewrite exactly once.
   await git(
     [
+      ...literalPath,
       ...(github ? buildGitHubCredentialArgs(githubHost) : []),
       // URL-specific settings outrank the generic setting. --config-env keeps
       // an '=' in the repository path from changing the configuration key.

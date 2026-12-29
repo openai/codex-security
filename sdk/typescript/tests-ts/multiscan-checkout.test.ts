@@ -1287,6 +1287,47 @@ describe("multiscan", () => {
     },
   );
 
+  isolatedTest("local paths keep their decomposed accents", async () => {
+    const { paths, source } = await repositoryFixture("Mu\u0308ller", "local");
+    // This rule names another spelling, so neither Git command may apply it.
+    process.env["GIT_CONFIG_COUNT"] = "1";
+    process.env["GIT_CONFIG_KEY_0"] = `url.${paths.root}/other.insteadOf`;
+    process.env["GIT_CONFIG_VALUE_0"] = source.path.normalize("NFC");
+    const summary = await runMultiscan(
+      options(paths, client(completeRun), { maxAttempts: 1 }),
+    );
+    expect(await results(summary.resultsPath)).toMatchObject([
+      { status: "completed" },
+    ]);
+  });
+
+  isolatedTest(
+    "remote URLs still use rewrites for composed accents",
+    async () => {
+      const { paths, source } = await repositoryFixture("selected");
+      const remote = "https://mirror.example.test/Mu\u0308ller";
+      await writeFile(
+        paths.input,
+        `id,repository,revision\nrepo,${remote},${source.revision}\n`,
+      );
+      process.env["GIT_ALLOW_PROTOCOL"] = "";
+      process.env["GIT_CONFIG_COUNT"] = "1";
+      process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}.insteadOf`;
+      process.env["GIT_CONFIG_VALUE_0"] = remote.normalize("NFC");
+      const summary = await runMultiscan(
+        options(paths, client(completeRun), { maxAttempts: 1 }),
+      );
+      // Only Git for macOS composes the URL, so only there the rule matches.
+      const error =
+        process.platform === "darwin"
+          ? "must resolve to HTTPS or SSH"
+          : "transport 'https' not allowed";
+      expect(await results(summary.resultsPath)).toMatchObject([
+        { status: "failed", error: expect.stringContaining(error) },
+      ]);
+    },
+  );
+
   isolatedTest("a Git rewrite retains a trailing carriage return", async () => {
     const { paths, source } = await repositoryFixture("selected");
     process.env["GIT_CONFIG_COUNT"] = "1";
