@@ -688,13 +688,17 @@ function loginSubject(idToken: unknown): string | undefined {
   }
 }
 
-/** Do two separate files hold the same refresh token? */
-async function holdSameLogin(first: string, second: string): Promise<boolean> {
+// Only migrate exact copies. Revocation affects every copy of the refresh token.
+async function holdSameLogin(
+  first: string,
+  second: string,
+  match: "contents" | "token",
+): Promise<boolean> {
   if (!(await lstat(first).catch(nullIfMissingFile))?.isFile()) return false;
   const one = await readRenewableLogin(first);
   return (
     one !== undefined &&
-    one.token === (await readRenewableLogin(second))?.token &&
+    one[match] === (await readRenewableLogin(second))?.[match] &&
     (await realpath(first)) !== (await realpath(second))
   );
 }
@@ -753,7 +757,7 @@ async function sharesAmbientLogin(
   return (
     (await hasSharedLogin(home)) ||
     (await hasSeparateAmbientLink(login, ambientHome)) ||
-    (await holdSameLogin(login, join(ambientHome, "auth.json")))
+    (await holdSameLogin(login, join(ambientHome, "auth.json"), "token"))
   );
 }
 
@@ -777,7 +781,7 @@ export async function shareAmbientLogin(
   const login = join(home, "auth.json");
   const source = join(ambientHome, "auth.json");
   const shared = await hasSharedLogin(home);
-  if (!shared && !(await holdSameLogin(login, source))) return;
+  if (!shared && !(await holdSameLogin(login, source, "contents"))) return;
   // Codex removes the file when it saves a renewed login to the keyring.
   if (!(await credentialHomeUsesFileStorage(ambientHome).catch(() => false)))
     return separateSharedLogin(home);
@@ -828,8 +832,8 @@ export async function refreshSharedLogin(home: string): Promise<void> {
     shared === undefined ||
     last === undefined ||
     shared.account !== last.account ||
-    (shared.token !== last.token &&
-      (shared.subject === undefined || shared.subject !== last.subject)) ||
+    shared.subject !== last.subject ||
+    (shared.token !== last.token && shared.subject === undefined) ||
     shared.refreshed < last.refreshed ||
     !(await canReplaceLogin(login))
   )

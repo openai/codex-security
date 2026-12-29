@@ -7,6 +7,7 @@ import { parse } from "smol-toml";
 import { initialCredentialsAvailable } from "../src/api.js";
 import { main } from "../src/cli.js";
 import {
+  logoutCredentialHome,
   openCodexStdio,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
@@ -281,6 +282,21 @@ describe.each(["linked", "copied"])("with a %s Codex login", (kind) => {
 });
 
 describe("a login that cannot be shared stays separate", () => {
+  test("matching refresh tokens keep distinct logins separate and prevent shared revocation", async () => {
+    const { home, login, codexLogin, codexHome, ready } = await homes();
+    const original = await readFile(codexLogin, "utf8");
+    const dedicated = JSON.parse(original);
+    dedicated.tokens.access_token = "dedicated";
+    await writeFile(login, JSON.stringify(dedicated), { mode: 0o600 });
+    expect(await ready()).toBe(true);
+    expect(await isShared(login)).toBe(false);
+    expect(await readFile(login, "utf8")).toBe(JSON.stringify(dedicated));
+    await logoutCredentialHome(home, codexHome, async () => {
+      expect(existsSync(login)).toBe(false);
+    });
+    expect(await readFile(codexLogin, "utf8")).toBe(original);
+  });
+
   testPosix.each<[string, (files: Homes) => Promise<void>]>([
     [
       "Codex switches accounts",
@@ -291,7 +307,6 @@ describe("a login that cannot be shared stays separate", () => {
       async ({ codexLogin }) => {
         const login = JSON.parse(await readFile(codexLogin, "utf8"));
         login.tokens.id_token = `head.${Buffer.from('{"sub":"other"}').toString("base64url")}.sig`;
-        login.tokens.refresh_token = "another-user";
         await writeFile(codexLogin, JSON.stringify(login));
       },
     ],

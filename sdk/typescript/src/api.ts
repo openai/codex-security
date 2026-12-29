@@ -354,6 +354,7 @@ import {
   hasSharedLogin,
   sharedLoginDenials,
   refreshChangedLogin,
+  refreshSharedLogin,
   shareAmbientLogin,
   prepareCodexSecurityCredentialHome,
   preserveCredentialHomeSettings,
@@ -5588,6 +5589,14 @@ export class CodexSecurity {
           signal,
         );
         this.#requireOpen();
+        // Native plugin setup may renew a saved login. Migrate matching copies
+        // only for stored auth. Project keys keep the dedicated workspace login.
+        if (
+          authentication.method === "stored_credentials" &&
+          (await codexSecurityCredentialAllowsAmbientImport(credentialHome))
+        )
+          await shareAmbientLogin(ambientHome, credentialHome);
+        else await refreshSharedLogin(credentialHome);
         if (this.#runtime === null)
           this.#runtime = await this.#prepareRuntime(
             credentialHome,
@@ -5789,11 +5798,7 @@ export class CodexSecurity {
     mergedConfig: JsonObject,
   ): Promise<void> {
     throwIfAborted(signal);
-    await writeSharedCredentialConfig(
-      runtime.codexHome,
-      mergedConfig,
-      configuredCodexHome(environment),
-    );
+    await writeSharedCredentialConfig(runtime.codexHome, mergedConfig);
     runtime.plugin = await bootstrapPlugin(
       runtime.codexHome,
       runtime.plugin.pluginRoot,
@@ -6259,11 +6264,7 @@ export class CodexSecurity {
           process.platform === "win32",
         );
       const ambientHome = configuredCodexHome(processEnvironment);
-      await writeSharedCredentialConfig(
-        codexHome,
-        requestedConfig,
-        ambientHome,
-      );
+      await writeSharedCredentialConfig(codexHome, requestedConfig);
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
       const codexCommand =
@@ -7833,10 +7834,7 @@ async function useSharedLoginStore(home: string, config: JsonObject) {
 async function writeSharedCredentialConfig(
   credentialHome: string,
   config: JsonObject,
-  ambientHome: string,
 ): Promise<void> {
-  // Codex can renew the login while it installs the plugin, so share it first.
-  await shareAmbientLogin(ambientHome, credentialHome);
   await useSharedLoginStore(credentialHome, config);
   // Providers stay in private session profiles. Codex merges provider tables, so
   // persisting them here would mix credentials from concurrent scans.
