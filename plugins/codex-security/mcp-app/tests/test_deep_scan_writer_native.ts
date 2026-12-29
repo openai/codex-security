@@ -17,9 +17,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { json } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
-import { parse, stringify } from "smol-toml";
-import { nativeConfigOverrides } from "./assertions.ts";
-import { workerRequest } from "./deep_scan_executor_fixture.ts";
+import { stringify } from "smol-toml";
+import { assertConfigOverrides } from "./assertions.ts";
+import {
+  assertWorkerPermissionProfile,
+  workerRequest,
+} from "./deep_scan_executor_fixture.ts";
 import {
   CodexSdkWorkerExecutor,
   coordinatorFixture,
@@ -188,7 +191,7 @@ async function modelServer(t: TestContext) {
 }
 
 test("shared login stays masked when discovery resumes", async (t) => {
-  const { address } = await modelServer(t);
+  const { address, requestsWithDraft } = await modelServer(t);
   const { executor, request, linkedAuth, homePath } = await setupWorker(
     t,
     {},
@@ -205,34 +208,35 @@ test("shared login stays masked when discovery resumes", async (t) => {
   };
   subscribe("child_process", onChild);
   t.after(() => unsubscribe("child_process", onChild));
-  const first = await executor.run(request);
-  assert.ok(first.threadId);
-  await executor.run({
-    ...request,
-    attemptId: "resume-shared-login",
-    resumeThreadId: first.threadId,
-    continuationPrompt: "Continue reviewing the synthetic repository.",
+  const first = await executor.run(request).catch((error: unknown) => {
+    if (process.platform !== "win32" || !(error instanceof Error)) throw error;
+    // An unelevated Windows sandbox must refuse before making a model request.
+    assert.equal(error.name, "DeepScanNonRetryableError");
+    assert.match(
+      error.message.trimEnd(),
+      /failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed \(code -32603\)$/,
+    );
+    assert.equal(requestsWithDraft.length, 0);
+    return null;
   });
-  assert.equal(launches.length, 2);
-  assert.ok(launches[1]!.includes("resume"));
+  if (first !== null) {
+    assert.ok(first.threadId);
+    await executor.run({
+      ...request,
+      attemptId: "resume-shared-login",
+      resumeThreadId: first.threadId,
+      continuationPrompt: "Continue reviewing the synthetic repository.",
+    });
+    assert.ok(launches[1]?.includes("resume"));
+  }
+  assert.equal(launches.length, first === null ? 1 : 2);
   for (const args of launches) {
-    const options = nativeConfigOverrides(args);
-    const store = options.find((option) =>
-      option.startsWith("cli_auth_credentials_store="),
-    );
-    assert.ok(store);
-    assert.equal(parse(store).cli_auth_credentials_store, "file");
-    const permissions = options.find((option) =>
-      option.startsWith("permissions."),
-    );
-    assert.ok(permissions);
-    const profiles = parse(permissions).permissions as Record<
-      string,
-      { filesystem: Record<string, unknown> }
-    >;
-    const filesystem = Object.values(profiles)[0]!.filesystem;
-    for (const path of [linkedAuth, homePath])
-      assert.equal(filesystem[path], "deny");
+    assertConfigOverrides(args, { cli_auth_credentials_store: "file" });
+    assertWorkerPermissionProfile(args, {
+      extends: ":read-only",
+      filesystem: { ":root": "read", [linkedAuth]: "deny", [homePath]: "deny" },
+      network: { enabled: false },
+    });
   }
 });
 
