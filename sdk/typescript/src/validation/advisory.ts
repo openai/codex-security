@@ -801,25 +801,23 @@ export function affectedByOsvEntry(
   entry: Pick<Affected, "ranges" | "versions">,
   query: "release" | "source" = "source",
 ) {
-  if (entry.versions?.includes(version)) return true;
   const versions = entry.versions ?? [];
+  if (versions.includes(version)) return true;
+  if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
+    const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
+    if (versions.includes(tag)) return true;
+  }
   const ranges = entry.ranges ?? [];
   const publicRange =
     ecosystem === "PyPI" &&
     !version.includes("+") &&
     ranges.some((range) => range.type === "ECOSYSTEM");
-  const tagPrefix = ecosystem === "SwiftURL" ? /^v(?=\d)/u : /^v/u;
-  const release = version.replace(tagPrefix, "");
   const matches =
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
       : versions.map((listed) => {
-          if (
-            ecosystem === "Go" ||
-            ecosystem === "npm" ||
-            ecosystem === "SwiftURL"
-          )
-            return listed.replace(tagPrefix, "") === release;
+          if (ecosystem === "Go" || ecosystem === "npm")
+            return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);
           const compare = releaseOrder.get(ecosystem);
