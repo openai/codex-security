@@ -4,12 +4,16 @@
 
 Directory discovery collects every matching filename, including tracked files that match ignore rules, and analyzes files in batches of 16. Exact file lists use the same batch size; dependency manifests are inspected separately. Complete source batches stay cached until a file in the batch changes. Each source file has a 1 MiB limit.
 
+For npm dependencies, the graph records direct declarations and workspace ranges. It checks pnpm catalog references against the nearest `pnpm-workspace.yaml` within the checkout before recording a dependency. Unresolved catalogs, aliases and paths cannot establish the package identity. A declaration does not establish the installed version.
+
 Pass project, file and graph node names exactly as they appear in the checkout. Leading and trailing spaces are significant. Directory discovery treats dollar signs in operation names such as `api.$read` literally.
 In Python manifests, it also finds other PyPI spellings of the package, such as `Flask_Cors` for `flask-cors`.
 
 File and directory lists have no count cutoff. Collection does not cap the total number of files, calls, scopes, evidence items, or expansions. Native scan output, cancellation, requested time or hop budgets, and graph retention limits can leave coverage incomplete; a large file count alone cannot.
 
 A session binds its reads to the original checkout. If the checkout or search directory is replaced during discovery, start a new session. An incomplete filename list leaves coverage incomplete even when some files matched.
+
+Manifest searches return text matches in package declarations and lockfiles, including .NET, PHP, Elixir, Dart, Swift and Gradle version catalogs. Only `package.json`, `Dockerfile` and `Containerfile` have analyzers that can turn a match into a cited dependency.
 
 The host graph and candidate registry receive the full collected results before the model's view is limited to pages of 128 items and 32 KiB.
 Paging does not discard candidates or mark completed collection incomplete.

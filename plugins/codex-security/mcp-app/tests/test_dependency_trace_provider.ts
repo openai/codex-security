@@ -462,7 +462,7 @@ test(
     assert.deepEqual(flow.next, []);
   },
 );
-test("discovery skips docs and keeps container filename variants as text leads", async (t) => {
+test("discovery distinguishes text leads from files with structural analyzers", async (t) => {
   if (!rg) return t.skip("rg required");
   const root = await testDirectories(t).create("trace-discovery-");
   const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
@@ -473,8 +473,31 @@ test("discovery skips docs and keeps container filename variants as text leads",
     "deploy/Dockerfile.prod": recipe,
     "prod.Dockerfile": recipe,
   };
+  const manifests = [
+    "dart/pubspec.lock",
+    "dart/pubspec.yaml",
+    "dotnet/App.csproj",
+    "dotnet/Directory.Build.props",
+    "dotnet/Directory.Packages.props",
+    "dotnet/Lib.fsproj",
+    "dotnet/Old.vbproj",
+    "dotnet/packages.config",
+    "dotnet/packages.lock.json",
+    "elixir/mix.exs",
+    "elixir/mix.lock",
+    "gradle/libs.versions.toml",
+    "php/composer.json",
+    "php/composer.lock",
+    "python/pdm.lock",
+    "python/pylock.toml",
+    "ruby/example.gemspec",
+    "swift/Package.resolved",
+    "swift/Package.swift",
+  ];
   await writeSources(root, {
     ...containers,
+    ...Object.fromEntries(manifests.map((file) => [file, '"ffmpeg"\n'])),
+    "dotnet/App.csproj.user": "ffmpeg\n",
     "docs/guide.md": "image_lib decode ffmpeg\n",
     "batch/consumer.js": "decoder.decode(input);\n",
     "preview/consumer.js": "decoder.decode(input);\n",
@@ -499,7 +522,7 @@ test("discovery skips docs and keeps container filename variants as text leads",
   await check(
     { kind: "manifests", package: "ffmpeg", path: "." },
     ["Dockerfile"],
-    Object.keys(containers).sort(),
+    [...Object.keys(containers), ...manifests].sort(),
   );
 });
 
@@ -510,6 +533,8 @@ test("Python manifests match every PyPI spelling of the package name", async (t)
     "requirements-dev.txt": "Flask_Cors==3.0.9\n",
     "api/pyproject.toml": 'dependencies = ["Flask-CORS"]\n',
     "api/uv.lock": 'name = "flask-cors"\n',
+    "api/pdm.lock": 'name = "Flask-Cors"\n',
+    "api/pylock.toml": 'name = "flask_cors"\n',
     "api/setup.py": "install_requires=['flask.cors']\n",
     // Other ecosystems can publish these spellings as separate packages.
     "web/package.json": '{"dependencies":{"flask_cors":"1"}}\n',
@@ -525,6 +550,8 @@ test("Python manifests match every PyPI spelling of the package name", async (t)
       return result.textMatches?.map(({ source }) => source).sort();
     };
     assert.deepEqual(await lookup("flask-cors"), [
+      "api/pdm.lock",
+      "api/pylock.toml",
       "api/pyproject.toml",
       "api/setup.py",
       "api/uv.lock",
