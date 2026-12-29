@@ -531,6 +531,43 @@ test("warns once about unsupported lockfiles that belong to the checkout", async
   expect(await installedPackages(strict)).toEqual([]);
 });
 
+test("uv pins share installed PyPI releases across equivalent spellings only", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-release-");
+  const location = "site/demo-1.0rc1.dist-info/METADATA";
+  await writeFixture(tmp.path, location, "Name: Demo\nVersion: 1.0rc1\n");
+  const pin = (version: string) => `[[package]]
+name = "demo"
+version = "${version}"
+source = { registry = "https://pypi.org/simple" }
+`;
+  await writeFixture(
+    tmp.path,
+    "uv.lock",
+    pin("1.0.0-rc.1") + pin("1.0rc1+vendor"),
+  );
+  const packages = await installedPackages({
+    repository: tmp.path,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  });
+  expect(packages).toEqual([
+    {
+      ecosystem: "PyPI",
+      name: "Demo",
+      version: "1.0rc1",
+      locations: [location],
+      lockfiles: ["uv.lock"],
+    },
+    {
+      ecosystem: "PyPI",
+      name: "demo",
+      version: "1.0rc1+vendor",
+      locations: [],
+      lockfiles: ["uv.lock"],
+    },
+  ]);
+});
+
 test("resolves an installed wheel from its own file list before delegating", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-wheel-");
   const repository = join(tmp.path, "repo");
@@ -723,7 +760,7 @@ source = { registry = "https://pypi.org/simple" }
   await writeFile(join(repository, "uv.lock"), lock("1.0") + lock("2.0"));
   const dist = join(site, "test_dep-1.0.dist-info");
   await mkdir(dist);
-  await writeFile(join(dist, "METADATA"), "Name: Test_Dep\nVersion: 1.0\n");
+  await writeFile(join(dist, "METADATA"), "Name: Test_Dep\nVersion: 1.0.0\n");
   await writeFile(join(dist, "RECORD"), "decoder.py,,\nescape.py,,\n");
   await writeFile(join(site, "decoder.py"), "def decode(): pass");
   await symlink(join(repository, "uv.lock"), join(site, "escape.py"));

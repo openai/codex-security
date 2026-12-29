@@ -5,7 +5,6 @@ import {
   packageKey,
   releaseKey,
   type InstalledPackage,
-  type PackagePin,
 } from "./dependency-leads.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
@@ -18,7 +17,6 @@ import {
 import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
-import { pythonVersionKey } from "./validation/python-version.js";
 
 export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
 
@@ -222,7 +220,7 @@ export async function installedPackages({
           }
           if (parse !== uvPackages) return parse(text);
           return uvPackages(text, (pin, host) =>
-            skipped.push({ key: uvKey(pin), path, host }),
+            skipped.push({ key: releaseKey(pin), path, host }),
           );
         } catch (error) {
           // Strict inventory can reject a valid file with unresolved releases.
@@ -315,10 +313,6 @@ export async function installedPackages({
 
 type SkippedUvRelease = { key: string; path: string; host: string };
 
-function uvKey(pin: PackagePin) {
-  return packageKey(pin) + "@" + pythonVersionKey(pin.version);
-}
-
 function uvCoverageWarning(
   files: MetadataFile[],
   packages: InstalledPackage[],
@@ -331,7 +325,7 @@ function uvCoverageWarning(
       projects.set(posix.dirname(file.path), new Set());
   for (const pin of packages) {
     if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
-    const key = uvKey(pin);
+    const key = releaseKey(pin);
     for (const location of pin.locations) {
       let dir = posix.dirname(location);
       while (dir !== "." && !projects.has(dir)) dir = posix.dirname(dir);
