@@ -26,11 +26,12 @@ async function fixture() {
     args: string[],
     onCodex: OnCodex,
     environment?: NodeJS.ProcessEnv,
+    currentDirectory = repo,
   ) {
     const { stdout, stderr, runCli } = createCliTest(main);
     const status = await runCli(
       args,
-      dependencies({ currentDirectory: repo, onCodex, environment }),
+      dependencies({ currentDirectory, onCodex, environment }),
     );
     return { status, stdout: stdout.text(), stderr: stderr.text() };
   }
@@ -176,6 +177,44 @@ test("checks a scan export in one read-only run and attaches answers to the orig
       },
     ],
   });
+});
+
+test("evidence can come from shared code above the source root", async () => {
+  const { repo, input, run } = await fixture();
+  const service = join(repo, "services", "api");
+  await mkdir(service, { recursive: true });
+  await writeFile(
+    join(service, "route.js"),
+    'import { page } from "../../src.js";\n',
+  );
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "Add service");
+  await writeJson(input, finding);
+  const cite = (path: string) =>
+    run(
+      ["validate", input, "--json"],
+      (_, output) => {
+        const route = { ...evidence, path: "route.js" };
+        const shared = { ...evidence, path };
+        output!.stdout.write(
+          JSON.stringify({
+            assessments: [{ ...assessment, evidence: [route, shared] }],
+          }),
+        );
+        return 0;
+      },
+      undefined,
+      service,
+    );
+  const result = await cite("../../src.js");
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).vulnerabilities[0].evidence).toEqual([
+    { ...evidence, path: "services/api/route.js" },
+    evidence,
+  ]);
+  const outside = await cite("../../../src.js");
+  expect(outside.status).toBe(2);
+  expect(outside.stderr).toContain("Finding evidence path");
 });
 
 test("validate saves an HTML validation report for first-party findings", async () => {

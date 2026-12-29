@@ -1,6 +1,6 @@
 import { createHash, hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
@@ -191,9 +191,13 @@ export function createFindingSourceCheck(
 ) {
   const prefix = relative(repository, sourceRoot).split(sep).join("/");
   if (prefix) portableRelativePath(prefix, "Finding source root");
+  // A trace can leave the source root for shared code in the same repository.
   function gitPath(value: string) {
-    const path = portableRelativePath(value, "Finding evidence path");
-    return prefix ? `${prefix}/${path}` : path;
+    const path = relative(repository, resolve(sourceRoot, value));
+    return portableRelativePath(
+      path.split(sep).join("/"),
+      "Finding evidence path",
+    );
   }
   return {
     prefix,
