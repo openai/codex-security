@@ -10,6 +10,7 @@ import { answer, promptPacket } from "./support/dependency-cli-fixture.js";
 import { checkReportSchema } from "./support/dependency-report-fixtures.js";
 import { throwing } from "./support/errors.js";
 import { readJson, readJsonLines, writeJson } from "./support/json.js";
+import { writeSource } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
@@ -26,11 +27,12 @@ async function fixture() {
     args: string[],
     onCodex: OnCodex,
     environment?: NodeJS.ProcessEnv,
+    currentDirectory = repo,
   ) {
     const { stdout, stderr, runCli } = createCliTest(main);
     const status = await runCli(
       args,
-      dependencies({ currentDirectory: repo, onCodex, environment }),
+      dependencies({ currentDirectory, onCodex, environment }),
     );
     return { status, stdout: stdout.text(), stderr: stderr.text() };
   }
@@ -567,6 +569,39 @@ test("validation leaves ambient provider definitions out of process arguments", 
     { CODEX_HOME: home },
   );
   expect(result.status, result.stderr).toBe(0);
+});
+
+test("checks a sparse checkout only where every tracked file is present", async () => {
+  const { repo, run } = await fixture();
+  writeSource(repo, "service/src.js", "export const page = render;\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "Add service");
+  git(repo, "sparse-checkout", "set", "--no-cone", "/service/");
+  let calls = 0;
+  const check = (directory: string) =>
+    run(
+      ["validate", finding.title, "--json"],
+      (args, output) => {
+        calls++;
+        return respondWithAssessment(args, output);
+      },
+      undefined,
+      directory,
+    );
+  const root = await check(repo);
+  expect(root.status).not.toBe(0);
+  expect(root.stderr).toContain("sparse checkout leaves out tracked files");
+  expect(calls).toBe(0);
+
+  const service = await check(join(repo, "service"));
+  expect(service.status, service.stderr).toBe(0);
+
+  // The same Git flag can also mark a file that is still on disk.
+  git(repo, "sparse-checkout", "disable");
+  git(repo, "update-index", "--skip-worktree", "service/src.js");
+  const flagged = await check(repo);
+  expect(flagged.status, flagged.stderr).toBe(0);
+  expect(calls).toBe(2);
 });
 
 test("plain validation uses the standalone assessment before the first commit", async () => {

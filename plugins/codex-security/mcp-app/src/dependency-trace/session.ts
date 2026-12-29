@@ -146,7 +146,7 @@ export async function createDependencyGraphSession(
             if (await traceScopeChanged(targets, signal)) {
               result.complete = false;
               result.limits.push(
-                "The traced worktree differs from the pinned revision. Repeat the search in a clean checkout.",
+                "The traced worktree differs from the pinned revision. Repeat the search in a clean, full checkout.",
               );
             }
           }

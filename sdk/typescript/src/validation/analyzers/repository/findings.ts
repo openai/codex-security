@@ -23,6 +23,7 @@ import { parseModelJson, text } from "../../schemas.js";
 import {
   createFindingSourceCheck,
   readDependencyTarget,
+  sparseCheckoutOmits,
 } from "../../source-identity.js";
 
 const finding = z.looseObject({
@@ -180,6 +181,10 @@ export async function checkFindings(
     signal,
     artifacts,
   );
+  if (await sparseCheckoutOmits(directory, [source.prefix || "."], signal))
+    throw new CodexSecurityError(
+      "This sparse checkout leaves out tracked files that the investigation has to search. Restore them with `git sparse-checkout disable`, or run the command from a fully checked out directory that the finding paths refer to.",
+    );
   const changedBefore = await source.changed();
   const extra = stacks || context || knowledgeBasePath;
   const instructions = [
