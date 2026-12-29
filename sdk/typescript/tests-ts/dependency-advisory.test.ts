@@ -1006,6 +1006,64 @@ test("ordinary npm constraints keep their partial-version semantics", () => {
   expect(versionInRange("semver", "0.9.0", "> 0")).toBe(false);
 });
 
+test("normalizes shortened and zero-padded SemVer boundaries with build metadata", () => {
+  const zeroPadded = {
+    ranges: [
+      {
+        type: "SEMVER",
+        events: [{ introduced: "0" }, { fixed: "v19.03.9+incompatible" }],
+      },
+    ],
+  };
+  expect(affectedByOsvEntry("Go", "v19.3.8+incompatible", zeroPadded)).toBe(
+    true,
+  );
+  expect(affectedByOsvEntry("Go", "v19.3.9+incompatible", zeroPadded)).toBe(
+    false,
+  );
+
+  const shortenedGo = githubRange("go", "<= 28.5+incompatible");
+  expect(
+    affectedByFrozenVersion(
+      { ecosystem: "Go", name: "example" },
+      "v28.5.0+incompatible",
+      [shortenedGo],
+    ),
+  ).toBe(true);
+  expect(
+    affectedByFrozenVersion(
+      { ecosystem: "Go", name: "example" },
+      "v28.5.1+incompatible",
+      [shortenedGo],
+    ),
+  ).toBe(false);
+
+  const shortenedNpm = githubRange("npm", "< 1.2+build.1");
+  expect(
+    affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, "1.1.9", [
+      shortenedNpm,
+    ]),
+  ).toBe(true);
+  expect(
+    affectedByFrozenVersion({ ecosystem: "npm", name: "example" }, "1.2.0", [
+      shortenedNpm,
+    ]),
+  ).toBe(false);
+
+  for (const invalid of ["2024+1", "1.2+", "1.2-rc.01+build"]) {
+    expect(
+      affectedByOsvEntry("Go", "v1.0.0", {
+        ranges: [
+          {
+            type: "SEMVER",
+            events: [{ introduced: "0" }, { fixed: invalid }],
+          },
+        ],
+      }),
+    ).toBeUndefined();
+  }
+});
+
 test("a GitHub Pub range leaves the gap before the first patched build inconclusive", () => {
   const pkg = { ecosystem: "Pub", name: "example" };
   const advisory = githubRange("pub", "<= 0.3.5", "0.3.5+1");
