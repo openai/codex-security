@@ -61,10 +61,20 @@ class OpenGrepOutputLimitError extends Error {}
 const CONTAINER_CONFIG_PATTERNS =
   "Dockerfile,Dockerfile.*,*.Dockerfile,Containerfile,Containerfile.*";
 const PROJECT_CONFIG_GLOB = `{*.yaml,*.yml,*.json,*.toml,*.tf,*.hcl,BUILD,BUILD.bazel,*.bzl,${CONTAINER_CONFIG_PATTERNS}}`;
-// NuGet, Packagist, Hex, Pub and Swift declarations and lockfiles.
-const PACKAGE_MANIFEST_PATTERNS =
-  "*.csproj,*.fsproj,*.vbproj,Directory.Packages.props,Directory.Build.props,packages.config,packages.lock.json,composer.json,composer.lock,mix.exs,mix.lock,pubspec.yaml,pubspec.lock,Package.swift,Package.resolved";
-const MANIFEST_GLOB = `{package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock,Cargo.toml,Cargo.lock,go.mod,go.sum,pyproject.toml,uv.lock,poetry.lock,pdm.lock,pylock.toml,Pipfile,Pipfile.lock,requirements*.txt,setup.cfg,setup.py,${CONTAINER_CONFIG_PATTERNS},*.Containerfile,BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,WORKSPACE,WORKSPACE.bazel,*.bzl,Gemfile,Gemfile.lock,*.gemspec,pom.xml,build.gradle,build.gradle.kts,gradle.lockfile,libs.versions.toml,${PACKAGE_MANIFEST_PATTERNS}}`;
+// Discovery yields text leads. isDependencyManifest selects files for structural analysis.
+const MANIFEST_GLOB = `{${[
+  "package.json,package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml,yarn.lock,bun.lock",
+  "Cargo.toml,Cargo.lock,go.mod,go.sum",
+  "pyproject.toml,uv.lock,poetry.lock,pdm.lock,pylock.toml,Pipfile,Pipfile.lock,requirements*.txt,setup.cfg,setup.py",
+  CONTAINER_CONFIG_PATTERNS,
+  "*.Containerfile",
+  "BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,WORKSPACE,WORKSPACE.bazel,*.bzl",
+  "Gemfile,Gemfile.lock,*.gemspec",
+  "pom.xml,build.gradle,build.gradle.kts,gradle.lockfile,libs.versions.toml",
+  "*.csproj,*.fsproj,*.vbproj,Directory.Packages.props,Directory.Build.props,packages.config,packages.lock.json",
+  "composer.json,composer.lock,mix.exs,mix.lock",
+  "pubspec.yaml,pubspec.lock,Package.swift,Package.resolved",
+].join(",")}}`;
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const languages: Record<string, string> = {
   ".go": "go",
