@@ -7,6 +7,7 @@ import {
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
+  versionInRange,
 } from "../src/validation/advisory.js";
 import { issueScopes } from "../src/validation/analyzers/repository/scopes.js";
 import {
@@ -954,7 +955,7 @@ test.each([
 );
 
 test.each([
-  // Malicious package advisories use `> 0` for every release.
+  // GitHub uses `> 0` in malware advisories. It includes 0.x releases.
   ["> 0", "0.0.1", "0.0.0"],
   ["> 0, <= 5.10.9", "0.9.0", "5.10.10"],
   ["= 12.0", "12.0.0", "12.0.1"],
@@ -970,6 +971,11 @@ test.each([
     ]);
   expect(affected(vulnerable)).toBe(true);
   expect(affected(safe)).toBe(false);
+});
+
+test("ordinary npm constraints keep their partial-version semantics", () => {
+  expect(versionInRange("semver", "12.0.1", "= 12.0")).toBe(true);
+  expect(versionInRange("semver", "0.9.0", "> 0")).toBe(false);
 });
 
 test("a GitHub Pub range leaves the gap before the first patched build inconclusive", () => {
