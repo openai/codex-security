@@ -86,12 +86,14 @@ export async function installedPackages({
   excludePaths,
   signal,
   warn,
+  onArchiveLimit = warn,
   external = false,
 }: {
   repository: string;
   excludePaths: readonly string[];
   signal: AbortSignal;
   warn?: (message: string) => void;
+  onArchiveLimit?: (message: string) => void;
   external?: boolean;
 }) {
   function unreadable(error: NodeJS.ErrnoException) {
@@ -199,7 +201,7 @@ export async function installedPackages({
       repository,
       async (file): Promise<Omit<InstalledPackage, "locations">[]> => {
         if (mavenArchive.test(path))
-          return mavenPackages(path, file.fd, signal);
+          return mavenPackages(path, file.fd, signal, onArchiveLimit);
         const bytes = await file.readFile({ signal });
         if (!parse) return mavenPackages(path, bytes, signal);
         try {

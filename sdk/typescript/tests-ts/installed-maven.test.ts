@@ -79,6 +79,32 @@ test("keeps packaged libraries beside broken nested archives", async () => {
   expect(await readArchive("app.ear", Buffer.alloc(0))).toEqual([]);
 });
 
+test("WebLogic libraries cannot crowd out a WAR's nested Maven metadata", async () => {
+  const jar = zipSync({ [descriptor]: metadata });
+  const war = zipSync({ "WEB-INF/lib/codec.jar": jar });
+  const shared = zipSync({ "other.txt": Buffer.from("utility") });
+  const entries = { "APP-INF/lib/utility.jar": shared, "web.war": war };
+  // Both outer entries fit. Spending on the shared JAR first would leave
+  // too little for the WAR's descendants, even if the WAR came first.
+  const budget = war.length + jar.length + metadata.length;
+  for (const files of [
+    entries,
+    Object.fromEntries(Object.entries(entries).reverse()),
+  ]) {
+    const warnings: string[] = [];
+    const pins = await mavenPackages(
+      "app.ear",
+      Buffer.from(zipSync(files)),
+      signal,
+      (message) => warnings.push(message),
+      budget,
+    );
+    expect(pins).toEqual([codec]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("app.ear");
+  }
+});
+
 test("inventories web and EJB modules at the root of an EAR", async () => {
   const jar = zipSync({ [descriptor]: metadata });
   const war = zipSync({ "WEB-INF/lib/codec.jar": jar });
