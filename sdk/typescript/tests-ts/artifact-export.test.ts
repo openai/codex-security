@@ -35,7 +35,7 @@ import { loadContract } from "../src/contract.js";
 
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("codex-security-export-", false);
+const fixtures = createApiTestFixtures("codex-security-export-");
 afterEach(fixtures.cleanup);
 
 describe("offline artifact export", () => {

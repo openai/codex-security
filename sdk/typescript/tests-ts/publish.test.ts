@@ -11,7 +11,7 @@ import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
 import * as childProcess from "node:child_process";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import { CodexSecurityError } from "../src/errors.js";
 import {
@@ -345,7 +345,7 @@ function dependencies(
   } = {},
 ): PublishScanDependencies {
   const stateDirectory = join(
-    tmpdir(),
+    realpathSync(tmpdir()),
     `codex-security-publication-test-${randomUUID()}`,
   );
   temporaryDirectories.track(stateDirectory);

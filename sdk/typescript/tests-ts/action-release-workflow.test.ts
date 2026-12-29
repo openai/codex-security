@@ -43,7 +43,7 @@ function path(value: string) {
   return value.replaceAll("\\", "/");
 }
 
-const directories = createTemporaryDirectoriesSync();
+const directories = createTemporaryDirectoriesSync(true);
 const version = "99.1.2";
 const packageName = "@openai/codex-security";
 const integrity = "sha512-synthetic-verified-integrity";
