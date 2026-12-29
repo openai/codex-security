@@ -808,6 +808,8 @@ export function affectedByOsvEntry(
     ecosystem === "PyPI" &&
     !version.includes("+") &&
     ranges.some((range) => range.type === "ECOSYSTEM");
+  const tagPrefix = ecosystem === "SwiftURL" ? /^v(?=\d)/u : /^v/u;
+  const release = version.replace(tagPrefix, "");
   const matches =
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
@@ -817,10 +819,7 @@ export function affectedByOsvEntry(
             ecosystem === "npm" ||
             ecosystem === "SwiftURL"
           )
-            return (
-              listed.replace(/^v(?=\d)/u, "") ===
-              version.replace(/^v(?=\d)/u, "")
-            );
+            return listed.replace(tagPrefix, "") === release;
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);
           const compare = releaseOrder.get(ecosystem);

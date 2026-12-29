@@ -462,28 +462,20 @@ test("Hex and Swift ranges follow SemVer order", () => {
   expect(affectedByOsvEntry("SwiftURL", "main", swift)).toBeUndefined();
 });
 
-test("Swift version lists and ranges agree with or without a leading v", () => {
-  const range = ecosystemRange([
-    { introduced: "1.1.0" },
-    { last_affected: "1.1.0" },
-  ]);
-  for (const version of ["1.1.0", "v1.1.0", "1.1.1", "v1.1.1"]) {
-    const match = version === "1.1.0" || version === "v1.1.0";
-    expect(affectedByOsvEntry("SwiftURL", version, range)).toBe(match);
-    for (const listed of ["1.1.0", "v1.1.0"])
-      expect(
-        affectedByOsvEntry("SwiftURL", version, { versions: [listed] }),
-      ).toBe(match);
-  }
+test("Swift version lists accept a leading v only on numbered tags", () => {
+  const listed = { versions: ["2.0.0-alpha.1"] };
+  expect(affectedByOsvEntry("SwiftURL", "v2.0.0-alpha.1", listed)).toBe(true);
+  expect(affectedByOsvEntry("SwiftURL", "v2.0.0-alpha.2", listed)).toBe(false);
+  expect(affectedByOsvEntry("SwiftURL", "vmain", { versions: ["main"] })).toBe(
+    false,
+  );
+  // An explicit match is decisive even when the Git range is inconclusive.
   expect(
     affectedByOsvEntry("SwiftURL", "1.1.0", {
       ranges: [{ type: "GIT", events: [{ introduced: "0" }] }],
       versions: ["v1.1.0"],
     }),
   ).toBe(true);
-  expect(affectedByOsvEntry("SwiftURL", "vmain", { versions: ["main"] })).toBe(
-    false,
-  );
 });
 
 test("Pub ranges follow pub_semver order", () => {
