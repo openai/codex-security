@@ -832,6 +832,18 @@ export function affectedByOsvEntry(
   return matches.length ? anyAffected(matches) : undefined;
 }
 
+// GitHub's `= 12.0` names one release. Ordinary npm ranges keep their
+// wildcard semantics. Leave `>= 0` alone to include 0.0.0 prereleases.
+function githubNpmRange(range: string) {
+  return range
+    .replaceAll(",", " ")
+    .replace(
+      /([<>]=?|=)\s*([^\s<>=|]+)/gu,
+      (term, op: string, bound: string) =>
+        op === ">=" && bound === "0" ? term : op + semverBoundary(bound),
+    );
+}
+
 // GitHub bounds describe one interval. A reversed pair cannot reopen it.
 function githubRange(
   ecosystem: string,
@@ -908,9 +920,7 @@ export function affectedByFrozenVersion(
       const spec = range.replace(/(^|,\s*)=(?!=)/gu, "$1==");
       matches.push(pythonRangeMatches(version, spec, "advisory"));
     } else if (pkg.ecosystem === "npm")
-      matches.push(
-        versionInRange("semver", version, range.replaceAll(",", " ")),
-      );
+      matches.push(versionInRange("semver", version, githubNpmRange(range)));
     else
       matches.push(
         githubRange(
