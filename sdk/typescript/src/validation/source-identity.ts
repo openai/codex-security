@@ -4,6 +4,7 @@ import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
+import { DEFAULT_HTML_REPORT } from "./options.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
 import { gitOutput } from "../targets.js";
@@ -202,7 +203,7 @@ export function createFindingSourceCheck(
       const scope = prefix || ".";
       if (await dependencyScopeChanged(repository, commit, [scope], signal))
         return true;
-      // The caller can keep inputs and progress logs alongside the source.
+      // The caller can keep inputs, reports and progress logs alongside the source.
       // They cannot serve as evidence unless they also exist in the commit.
       const untracked = await gitOutput(
         repository,
@@ -212,7 +213,12 @@ export function createFindingSourceCheck(
       );
       return untracked
         .split("\0")
-        .some((path) => path && !nonSourcePaths.has(join(repository, path)));
+        .some(
+          (path) =>
+            path &&
+            !DEFAULT_HTML_REPORT.test(path) &&
+            !nonSourcePaths.has(join(repository, path)),
+        );
     },
     async verify(ranges: SourceRange[]) {
       const files = Map.groupBy(ranges, (range) => gitPath(range.path));

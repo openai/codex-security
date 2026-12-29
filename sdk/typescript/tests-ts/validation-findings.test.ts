@@ -192,6 +192,40 @@ test("validate saves an HTML validation report for first-party findings", async 
   expect(html).toMatch(/<title>[^<]*validation/iu);
   expect(html).toContain(finding.title);
   expect(html).toContain(assessment.reason);
+
+  // The saved report is in the checkout when the next check runs.
+  const next = await run(["validate", input, "--json"], respondWithAssessment);
+  expect(next.status, next.stderr).toBe(0);
+});
+
+test("input files in the checkout do not count as source changes", async () => {
+  const { repo, validate } = await fixture();
+  const linked = join(await temporaryDirectory(), "checkout");
+  await symlink(repo, linked, "junction");
+  await writeJson(join(repo, "findings.json"), [finding]);
+  await mkdir(join(repo, "capture"));
+  await writeJson(join(repo, "capture", "stacks.json"), {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks: [{ frames: [{ name: "render" }] }] }],
+  });
+  await writeJson(join(repo, "capture", "sources.json"), {
+    format: "codex-security.sources/v2",
+    sources: [],
+  });
+  const check = () =>
+    validate(
+      join(linked, "findings.json"),
+      respondWithAssessment,
+      "--analyzer-input",
+      "stacks=" + join(linked, "capture"),
+    );
+  const result = await check();
+  expect(result.status, result.stderr).toBe(0);
+
+  await writeFile(join(repo, "capture", "other.js"), "render();\n");
+  const changed = await check();
+  expect(changed.status).not.toBe(0);
+  expect(changed.stderr).toContain("source search scope differs");
 });
 
 test("the report filter returns assessment text in a committed checkout", async () => {

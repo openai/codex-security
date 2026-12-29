@@ -104,7 +104,7 @@ cs validate CVE-2019-10744 --format html --report-file review.html
 cs validate --package npm:lodash --report-file review.json
 ```
 
-With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates `validation_report_<timestamp>.html` in the working directory. For JSON on stdout, use `--format json` or `--json`.
+With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates `validation_report_<timestamp>.html` in the working directory, where later checks do not count it as a source change. For JSON on stdout, use `--format json` or `--json`.
 
 Use a new filename on a filesystem that supports hard links. The CLI stages the report in the destination directory and links the complete file into place. Keep reports and progress logs in a trusted directory outside the checkout. The CLI follows directory links in the paths you choose.
 

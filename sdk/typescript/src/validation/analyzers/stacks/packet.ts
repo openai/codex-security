@@ -411,6 +411,8 @@ export async function readStackCaptures(
     for (const capture of doc.captures) captures.push(capture);
   }
   signal?.throwIfAborted();
+  if (directory)
+    for (const name of reservedNames) paths.push(join(directory, name));
   return { directory, captures, paths };
 }
 

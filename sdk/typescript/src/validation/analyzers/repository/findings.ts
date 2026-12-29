@@ -1,6 +1,6 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { addTokenUsage } from "../../../cost.js";
 import type { ScanTokenUsage } from "../../../cost-model.js";
@@ -125,6 +125,12 @@ type CheckOptions = Pick<DependencyAgentRequest, "directory" | "signal"> & {
   runAgent(request: DependencyAgentRequest): Promise<string>;
 };
 
+/** Git lists files under their real directory, but a caller can name a link to it. */
+async function resolveParent(path: string) {
+  const parent = dirname(path);
+  return join(await realpath(parent).catch(() => parent), basename(path));
+}
+
 export async function checkFindings(
   options: CheckOptions,
 ): Promise<FirstPartyReport> {
@@ -178,7 +184,9 @@ export async function checkFindings(
     sourceRoot,
     target.sha,
     signal,
-    artifacts,
+    artifacts.union(
+      new Set(await Promise.all([...artifacts].map(resolveParent))),
+    ),
   );
   const changedBefore = await source.changed();
   const extra = stacks || context || knowledgeBasePath;

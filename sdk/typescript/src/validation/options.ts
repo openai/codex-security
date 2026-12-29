@@ -7,6 +7,8 @@ export type ReportPrefix = "validation" | "exploitability";
 export function htmlReportFilename(prefix: ReportPrefix, timestamp: string) {
   return `${prefix}_report_${timestamp}.html`;
 }
+export const DEFAULT_HTML_REPORT =
+  /(?:^|\/)(?:validation|exploitability)_report_\d{8}T\d{9}Z\.html$/u;
 
 export function reportFileOption(prefix: ReportPrefix) {
   const filename = htmlReportFilename(prefix, "<timestamp>");
