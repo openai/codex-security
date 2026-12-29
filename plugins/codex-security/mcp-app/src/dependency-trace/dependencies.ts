@@ -59,15 +59,6 @@ function declarationLine(contents: string, map: string, packageName: string) {
     : contents.slice(0, offset).split("\n").length;
 }
 
-// Catalog entries can themselves name a different package (npm: aliases).
-function catalogRequest(workspace: string, catalog: string, name: string) {
-  const doc = parseDocument(workspace, { prettyErrors: false });
-  if (doc.errors.length || doc.warnings.length) return;
-  const key = catalog || "default";
-  const entry = doc.getIn(["catalogs", key, name]);
-  return key === "default" ? (entry ?? doc.getIn(["catalog", name])) : entry;
-}
-
 function npmDeclaration(
   contents: string,
   file: string,
@@ -81,6 +72,8 @@ function npmDeclaration(
     return [];
   }
   if (!isRecord(manifest)) return [];
+  // Resolve all catalog entries against the same workspace snapshot.
+  let workspace: ReturnType<typeof parseDocument> | undefined;
   for (const name of dependencyMaps) {
     const map = manifest[name];
     if (!isRecord(map) || !Object.hasOwn(map, packageName)) continue;
@@ -88,9 +81,14 @@ function npmDeclaration(
     if (typeof request !== "string") continue;
     let version = request.trim();
     if (version.startsWith("catalog:")) {
-      const workspace = readWorkspace?.();
-      if (!workspace) continue;
-      const entry = catalogRequest(workspace, version.slice(8), packageName);
+      workspace ??= parseDocument(readWorkspace?.() ?? "", {
+        prettyErrors: false,
+      });
+      if (workspace.errors.length || workspace.warnings.length) continue;
+      const catalog = version.slice("catalog:".length) || "default";
+      let entry = workspace.getIn(["catalogs", catalog, packageName]);
+      if (catalog === "default")
+        entry ??= workspace.getIn(["catalog", packageName]);
       if (typeof entry !== "string") continue;
       version = entry.trim();
     }

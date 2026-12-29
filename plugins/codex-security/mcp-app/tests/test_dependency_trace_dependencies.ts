@@ -64,13 +64,8 @@ test("line citations follow effective JSON keys, including escaped and duplicate
 });
 
 test("workspace ranges keep the declared package name", () => {
-  for (const request of [
-    "workspace:*",
-    "workspace:^",
-    "workspace:~",
-    "workspace:^1.2.0-beta.1",
-    "workspace:>=1 <3",
-  ]) {
+  for (const range of ["*", "^", "~", "^1.2.0-beta.1", ">=1 <3"]) {
+    const request = `workspace:${range}`;
     const facts = npmFacts(`{"dependencies":{\n"codec":"${request}"}}`);
     assert.deepEqual(
       facts.map(({ line, step }) => [line, step.to?.name]),
