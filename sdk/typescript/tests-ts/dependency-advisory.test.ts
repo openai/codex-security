@@ -463,6 +463,22 @@ test("Hex and Swift ranges follow SemVer order", () => {
   expect(affectedByOsvEntry("SwiftURL", "main", swift)).toBeUndefined();
 });
 
+test("Swift version lists accept a leading v only on numbered tags", () => {
+  const listed = { versions: ["2.0.0-alpha.1"] };
+  expect(affectedByOsvEntry("SwiftURL", "v2.0.0-alpha.1", listed)).toBe(true);
+  expect(affectedByOsvEntry("SwiftURL", "v2.0.0-alpha.2", listed)).toBe(false);
+  expect(affectedByOsvEntry("SwiftURL", "vmain", { versions: ["main"] })).toBe(
+    false,
+  );
+  // An explicit match is decisive even when the Git range is inconclusive.
+  expect(
+    affectedByOsvEntry("SwiftURL", "1.1.0", {
+      ranges: [{ type: "GIT", events: [{ introduced: "0" }] }],
+      versions: ["v1.1.0"],
+    }),
+  ).toBe(true);
+});
+
 test("Pub ranges follow pub_semver order", () => {
   // GHSA-vm9r-h74p-hg97 is fixed by a build suffix, which SemVer ignores.
   const jose = ecosystemRange([{ introduced: "0" }, { fixed: "0.3.5+1" }]);

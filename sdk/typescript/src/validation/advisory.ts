@@ -801,8 +801,12 @@ export function affectedByOsvEntry(
   entry: Pick<Affected, "ranges" | "versions">,
   query: "release" | "source" = "source",
 ) {
-  if (entry.versions?.includes(version)) return true;
   const versions = entry.versions ?? [];
+  if (versions.includes(version)) return true;
+  if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
+    const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
+    if (versions.includes(tag)) return true;
+  }
   const ranges = entry.ranges ?? [];
   const publicRange =
     ecosystem === "PyPI" &&
