@@ -9,7 +9,7 @@ import {
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { exec, spawn } from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
@@ -25,6 +25,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { promisify } from "node:util";
 import {
   InternalLinearError,
   NetworkLinearError,
@@ -1369,6 +1370,31 @@ describe("connected Linear publication", () => {
     });
     expect(result.counts.created).toBe(2);
     expect(await Bun.file(file).exists()).toBe(false);
+  });
+
+  test("the connector's command loads a publication larger than a pipe buffer", async () => {
+    const publication = preparedPublication(2);
+    for (const issue of publication.issues)
+      issue.description += "\n" + "λ".repeat(100_000);
+    await publish(publication, OPTIONS, {
+      runCodex: async (_command, _args, input) => {
+        const { publicationFile } = publicationData(input);
+        const [, command] = /exec_command\(\{ cmd: ("(?:[^"\\]|\\.)*")/u.exec(
+          input,
+        )!;
+        // Codex reads the command from a pipe. Bun uses a socket, which holds more.
+        const { stdout } = await promisify(exec)(
+          process.platform === "win32"
+            ? JSON.parse(command!)
+            : `${JSON.parse(command!)} | cat`,
+          { cwd: dirname(publicationFile) },
+        );
+        expect(JSON.parse(stdout)).toEqual(await readJson(publicationFile));
+        return successfulCodexResult(
+          publication.issues.map((issue) => issueEvent(issue)).join("\n"),
+        );
+      },
+    });
   });
 
   function connector(
