@@ -16,6 +16,7 @@ import {
   deriveFindingIdentity,
   portableRelativePath,
   SealedContractError,
+  SPLIT_SIBLINGS,
 } from "./contract-values";
 import { exportScanArtifact } from "./artifact-export";
 import { findingsSarif } from "./findings-sarif";
@@ -281,7 +282,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
       );
       if (seen.has(finding.occurrenceId))
         throw new SealedContractError(
-          `findings[${index}]: Duplicate occurrence identity; use identity.instance to split siblings.`,
+          `findings[${index}]: Duplicate occurrence identity. ${SPLIT_SIBLINGS}`,
         );
       seen.add(finding.occurrenceId);
       normalizeFindingLines(finding);

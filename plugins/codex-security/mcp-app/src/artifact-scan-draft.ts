@@ -20,6 +20,7 @@ import {
   safeRelativePath,
   SEALED_DEFERRED_PATH_RULE,
   sha256Text,
+  SPLIT_SIBLINGS,
 } from "./contract-values.js";
 import {
   coverageReceiptComponents,
@@ -489,6 +490,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
         ...(preserved.warnings ?? []),
         ...(documentWarnings ?? []),
         ...references,
+        ...repeatedIdentityWarnings(findings),
       ],
     );
     // A late progress save may leave an accepted final intact or reopen it.
@@ -3514,6 +3516,17 @@ export function scanFindingIdentity(finding: JsonObject): string {
       identity.instance ?? null,
     ]);
   return locationIdentity(finding);
+}
+
+function repeatedIdentityWarnings(findings: JsonObject[]) {
+  const named = findings.keys().filter((index) => findings[index].identity);
+  return Map.groupBy(named, (index) => scanFindingIdentity(findings[index]))
+    .values()
+    .filter((rows) => rows.length > 1)
+    .map(
+      (rows) =>
+        `findings.json: ${rows.map((index) => `findings[${index}]`).join(" and ")} share a ruleId and identity, so the scan cannot complete. ${SPLIT_SIBLINGS}`,
+    );
 }
 
 function locationIdentity(finding: JsonObject): string {

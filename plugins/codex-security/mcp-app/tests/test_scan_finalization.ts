@@ -410,7 +410,10 @@ test("draft repair errors identify the original finding and nested location", as
   const second = finding("second", "src/second.ts");
   for (const [invalid, message] of [
     [null, /findings\[1\]: expected an object/],
-    [first, /findings\[1\]: Duplicate occurrence identity/],
+    [
+      first,
+      /findings\[1\]: Duplicate occurrence identity\. .*provenance\.previousFindings/,
+    ],
     [{ ...second, identity: undefined }, /findings\[1\]\.identity/],
     [
       { ...second, remediation: undefined },

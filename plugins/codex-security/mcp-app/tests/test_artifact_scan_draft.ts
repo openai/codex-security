@@ -554,6 +554,43 @@ test("no checkpoint or canonical artifact becomes visible before the workbench a
   assert.deepEqual(await snapshotFiles(f.root), []);
 });
 
+for (const mode of ["standard", "diff"] as const) {
+  test(`${mode}: the receipt says how to split findings that share an identity`, async (t) => {
+    const f = await fixture(t, mode);
+    const identity = { anchor: "extract-entry" };
+    const first = { ...finding, identity };
+    const second = {
+      ...independent,
+      identity,
+      locations: [{ path: "src/restore.py", startLine: 12, endLine: 14 }],
+    };
+    const revised = { ...second, summary: "The restore path is affected too." };
+    await f.writeFindings([first, second]);
+    const receipt = await f.writeFindings([first, revised]);
+    assert.match(
+      receipt.warnings.join(),
+      /findings\[0\] and findings\[1\] share a ruleId and identity.*identity\.instance.*provenance\.previousFindings/,
+    );
+
+    const split = {
+      ...revised,
+      identity: { ...identity, instance: "restore" },
+      provenance: {
+        ...second.provenance,
+        previousFindings: [second, revised],
+      },
+    };
+    const repaired = await f.writeFindings([first, split], { complete: true });
+    assert.doesNotMatch((repaired.warnings ?? []).join(), /share a ruleId/);
+    assert.deepEqual(
+      (await readJson(f.findingsPath)).findings.map(
+        (row: { identity: unknown }) => row.identity,
+      ),
+      [identity, split.identity],
+    );
+  });
+}
+
 const conflict = Object.assign(new Error("Conflict"), {
   stderr: "scan_draft_conflict",
 });
