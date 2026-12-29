@@ -42,6 +42,9 @@ const DOCUMENT_EXTENSIONS = new Set([
   ".docx",
 ]);
 
+const MARKUP_COMPATIBILITY =
+  "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
 export interface PreparedKnowledgeBase {
   path: string;
   sources: string[];
@@ -438,6 +441,8 @@ async function extractDocx(
       deletedBreak?: boolean;
       ignored?: boolean;
       layout: boolean;
+      alternatives?: string[];
+      branch?: { target: string[]; start: number };
     }[] = [];
     let documentElement = false;
     let instructionText = false;
@@ -460,11 +465,28 @@ async function extractDocx(
     };
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
-    const append = (value: string) => {
+    const output = () => {
       const field = fields.at(-1);
-      if (field === undefined) text.push(value);
-      else if (!field.instructions) field.result.push(value);
-      else if (!instructionText) field.literal.push(value);
+      if (field === undefined) return text;
+      return field.instructions ? field.literal : field.result;
+    };
+    const append = (value: string) => {
+      if (!instructionText || !fields.at(-1)?.instructions)
+        output().push(value);
+    };
+    // Word repeats a text box as DrawingML and VML. Drop a branch only when its
+    // visible text matches an earlier one, so differing text is never lost.
+    const finishBranch = (
+      { target, start }: { target: string[]; start: number },
+      alternatives: string[],
+    ) => {
+      // Leave a branch alone when a field starts or ends partway through it.
+      if (output() !== target) return;
+      // Concatenate instead of joining so deeply nested alternatives stay linear.
+      const branch = target.splice(start).reduce((all, part) => all + part, "");
+      if (!branch || alternatives.includes(branch)) return;
+      alternatives.push(branch);
+      target.push(branch);
     };
     const finishField = (closed: boolean) => {
       const field = fields.pop();
@@ -512,6 +534,12 @@ async function extractDocx(
       });
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
+      if (uri === MARKUP_COMPATIBILITY) {
+        const element = elements.at(-1)!;
+        if (localName === "AlternateContent") element.alternatives = [];
+        else if (parent?.alternatives)
+          element.branch = { target: output(), start: output().length };
+      }
       if (localName === "sdt") placeholders.push(false);
       else if (localName === "showingPlcHdr" && placeholders.length)
         placeholders[placeholders.length - 1] = isEnabled(
@@ -551,6 +579,9 @@ async function extractDocx(
         if (!bindings.length) declarations.delete(key);
       }
       if (element?.ignored || element?.hidden) return;
+      const alternatives = elements.at(-1)?.alternatives;
+      if (element?.branch && alternatives)
+        finishBranch(element.branch, alternatives);
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") {
