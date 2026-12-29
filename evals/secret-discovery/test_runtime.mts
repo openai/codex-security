@@ -1,7 +1,10 @@
 import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import { readJson } from "../../plugins/codex-security/mcp-app/tests/support/json.ts";
 import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
-import { chatGptTokens } from "../../sdk/typescript/tests-ts/support/chatgpt-credentials.ts";
+import {
+  nativeLogin,
+  signIn,
+} from "../../sdk/typescript/tests-ts/support/native-login.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import childProcess, { spawn } from "node:child_process";
@@ -12,21 +15,19 @@ import fs, {
   mkdir,
   readFile,
   readdir,
-  rename,
   rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
-import type { AddressInfo } from "node:net";
 import { delimiter, dirname, join, win32 } from "node:path";
-import { createInterface } from "node:readline";
-import { json } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { Codex } from "../../sdk/typescript/scripts/eval-sdk.mjs";
+import {
+  Codex,
+  openCodexStdio,
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { codexSettings, preflightEval, semanticDraft } from "./harness.mts";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
@@ -113,135 +114,34 @@ test("a refused login link stops the eval without consuming the saved token", as
   }
 });
 
-async function signIn(auth: string, account: string, refreshToken: string) {
-  await writeFile(
-    auth,
-    JSON.stringify({
-      auth_mode: "chatgpt",
-      tokens: {
-        ...chatGptTokens,
-        refresh_token: refreshToken,
-        account_id: account,
-      },
-      last_refresh: new Date().toISOString(),
-    }),
-    { mode: 0o600 },
+for (const replace of [false, true]) {
+  test(
+    replace
+      ? "native Codex preserves a replacement login"
+      : "native Codex saves a login renewed during an eval",
+    unixOnly,
+    async (t) => {
+      const ambient = await temp(t);
+      const auth = join(ambient, "auth.json");
+      await signIn(auth);
+      const native = await nativeLogin(
+        resolveCodexCommand({}).command,
+        openCodexStdio,
+      );
+      t.after(native.close);
+      const change = replace
+        ? () => signIn(auth, "replacement", 1, "two")
+        : undefined;
+      await withEvalState(ambient, ({ home }) => native.renew(home, change));
+      if (!replace) await native.renew(ambient);
+      assert.deepEqual(native.attempts, replace ? [] : ["token-1", "token-2"]);
+      assert.equal(
+        (await readJson(auth)).tokens.refresh_token,
+        replace ? "replacement" : "token-3",
+      );
+    },
   );
 }
-
-/** Renew logins with native Codex and a local service that accepts each token once. */
-async function nativeCodex(t: TestContext) {
-  let current = 1;
-  const accepted: boolean[] = [];
-  const service = createServer(async (request, response) => {
-    if (request.url?.startsWith("/backend-api/wham/accounts/check"))
-      return response.end(
-        JSON.stringify({
-          accounts: ["account", "other-account"].map((id) => ({
-            id,
-            workspace_backend_origin: "https://workspace.invalid",
-            account_routing_override: "NO_CONSTRAINT",
-          })),
-        }),
-      );
-    if (request.url !== "/token") return response.writeHead(404).end();
-    const { refresh_token } = (await json(request)) as typeof chatGptTokens;
-    accepted.push(refresh_token === `token-${current}`);
-    if (!accepted.at(-1))
-      return response
-        .writeHead(401)
-        .end('{"error":{"code":"refresh_token_reused"}}');
-    current += 1;
-    response.end(
-      JSON.stringify({ ...chatGptTokens, refresh_token: `token-${current}` }),
-    );
-  }).listen(0, "127.0.0.1");
-  t.after(() => service.close());
-  await once(service, "listening");
-  const url = `http://127.0.0.1:${(service.address() as AddressInfo).port}`;
-
-  async function renew(home: string, afterLoading?: () => Promise<void>) {
-    const codex = spawn(
-      resolveCodexCommand({}).command,
-      [
-        "app-server",
-        "--config",
-        `chatgpt_base_url="${url}/backend-api"`,
-        "--config",
-        `openai_base_url="${url}"`,
-      ],
-      {
-        env: {
-          PATH: process.env.PATH,
-          HOME: home,
-          CODEX_HOME: home,
-          CODEX_REFRESH_TOKEN_URL_OVERRIDE: `${url}/token`,
-        },
-        stdio: ["pipe", "pipe", "ignore"],
-      },
-    );
-    const exited = once(codex, "close");
-    t.after(() => codex.kill());
-    const send = (message: object) =>
-      codex.stdin.write(JSON.stringify(message) + "\n");
-    const clientInfo = { name: "eval-test", version: "0" };
-    send({ id: 1, method: "initialize", params: { clientInfo } });
-    try {
-      for await (const line of createInterface({ input: codex.stdout })) {
-        const { id, error } = JSON.parse(line);
-        assert.equal(error, undefined);
-        if (id === 1) {
-          await afterLoading?.();
-          send({ method: "initialized" });
-          send({
-            id: 2,
-            method: "account/read",
-            params: { refreshToken: true },
-          });
-        } else if (id === 2) return;
-      }
-      assert.fail("Codex exited before answering account/read");
-    } finally {
-      codex.kill();
-      await exited;
-    }
-  }
-  return { accepted, renew };
-}
-
-test(
-  "native Codex saves a login it renews during an eval",
-  unixOnly,
-  async (t) => {
-    const ambient = await temp(t);
-    const auth = join(ambient, "auth.json");
-    await signIn(auth, "account", "token-1");
-    const { accepted, renew } = await nativeCodex(t);
-    await withEvalState(ambient, ({ home }) => renew(home));
-    await renew(ambient);
-    assert.deepEqual(accepted, [true, true]);
-    assert.equal((await readJson(auth)).tokens.refresh_token, "token-3");
-  },
-);
-
-test(
-  "native Codex keeps a login that replaces the saved one during an eval",
-  unixOnly,
-  async (t) => {
-    const ambient = await temp(t);
-    const auth = join(ambient, "auth.json");
-    await signIn(auth, "account", "token-1");
-    const { accepted, renew } = await nativeCodex(t);
-    await withEvalState(ambient, ({ home }) =>
-      renew(home, async () => {
-        await rename(auth, join(ambient, "old-auth.json"));
-        await signIn(auth, "other-account", "replacement");
-      }),
-    );
-    assert.deepEqual(accepted, []);
-    assert.equal((await readJson(auth)).tokens.refresh_token, "replacement");
-  },
-);
 
 async function asWindows<T>(action: () => T) {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
