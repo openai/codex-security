@@ -6,7 +6,10 @@ import {
 } from "../../advisory.js";
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
-import { nodeLockVersions } from "../../../locked-packages.js";
+import {
+  nodeLockVersions,
+  pnpmPackageShard,
+} from "../../../locked-packages.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
@@ -62,7 +65,7 @@ import {
   selectedReceiptValue,
   type DependencyReceiptSelection,
 } from "../../evidence.js";
-import { nameSeparator } from "../../package.js";
+import { nameSeparator, type PackageName } from "../../package.js";
 import { isRecord } from "../../../record.js";
 import { CodexSecurityError } from "../../../errors.js";
 
@@ -229,12 +232,26 @@ async function readFindingSources(
       // Interpret the excerpt while the pinned bytes are available. Keep only
       // the cited pins, separate from the evidence recorded in the ledger.
       if (checkNodePins && supports.includes("affected_copy")) {
+        const sibling = pnpmPackageShard(ref.path);
+        const packages = sibling
+          ? await readDependencyGitSource(
+              directory,
+              ref.commit,
+              sibling,
+              signal,
+            ).catch(() => {
+              // Missing or unreadable package shards leave the snapshot inconclusive.
+              signal.throwIfAborted();
+              return undefined;
+            })
+          : undefined;
         const pins = nodeLockVersions(
           ref.path,
           scope.component,
           ref.excerpt,
           file.bytes,
           ref.startLine,
+          packages?.bytes,
         );
         if (pins) nodePins.set(ref, pins);
       }
@@ -277,7 +294,7 @@ function identifier(value: string, separator?: RegExp) {
 
 // Keep each quoted version associated with its own dependency, even in a
 // multi-package deployment reply or a multi-entry lockfile excerpt.
-function packageVersions(pkg: { name: string; ecosystem?: string }) {
+function packageVersions(pkg: PackageName) {
   const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
   const nuget = pkg.ecosystem === "NuGet";
   const exact = new RegExp(`^${name.source}$`, name.flags);
@@ -603,12 +620,13 @@ export function verifyProposedUse(
       ? affectedByFrozenVersion(pkg, version, advisoryDetails)
       : undefined;
   if (indexed && version && affected === undefined) {
+    // An embedded library does not inherit its wrapper's ecosystem.
+    const component =
+      use.embeddedComponent === undefined
+        ? pkg
+        : { name: use.embeddedComponent };
     const ranges = [...indexed.sinks.values()].filter((s) =>
-      matchesSink(
-        s,
-        use.embeddedComponent ?? scope.component,
-        use.proof.sink?.function,
-      ),
+      matchesSink(s, component, use.proof.sink?.function),
     );
     affected = anyAffected(
       ranges.map((s) => affectedSinkVersion(s, version, indexed.packet.sinks)),

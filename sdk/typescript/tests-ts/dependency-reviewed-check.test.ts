@@ -42,6 +42,7 @@ import {
   reportedDeployment,
   reportedUse,
   validateDraftFinding,
+  verifyProposedUse,
   type Claim,
   type Proposal,
 } from "../src/validation/analyzers/repository/claims";
@@ -1426,8 +1427,8 @@ function returnedEvidence(
 function deploymentFor(
   f: Awaited<ReturnType<typeof fixture>>,
   service: string,
+  running = `Deployed ${service} at ${f.revision} with fixture-parser@1.0.0.`,
 ) {
-  const running = `Deployed ${service} at ${f.revision} with fixture-parser@1.0.0.`;
   const access = `An unauthenticated caller reached ${service} using its public route.`;
   const records = [
     returnedEvidence("running", running),
@@ -1458,6 +1459,77 @@ function deploymentFor(
   };
   return { records, positive };
 }
+
+test.each([
+  "valid",
+  "missing",
+  "fork",
+  "other registry",
+  "other version",
+] as const)(
+  "pnpm snapshot evidence checks the pinned package resolution (%s)",
+  async (source) => {
+    const id = "registry.example.org/fixture-parser@1.0.0";
+    const valid = id + ": {resolution: {integrity: valid}}";
+    const fork =
+      id + ": {resolution: {tarball: https://registry.example.org/fork.tgz}}";
+    const rows = {
+      valid,
+      missing: "",
+      fork,
+      "other registry": valid.replace("registry.", "mirror."),
+      "other version": valid.replace("1.0.0", "2.0.0"),
+    };
+    const row = rows[source];
+    const snapshot = id + "(peer@2.0.0): {}";
+    const packages = "web/pnpm-lock/shards/packages/f.yaml";
+    const snapshots = "web/pnpm-lock/shards/snapshots/f.yaml";
+    const flat = "pnpm-lock.yaml";
+    await using f = await fixture({
+      [flat]: `snapshots:\n  ${snapshot}\npackages:\n  ${row || "{}"}\n`,
+      [snapshots]: snapshot,
+      ...(row && { [packages]: row }),
+      "web/pnpm-lock/shards/packages/other.yaml": valid,
+    });
+    // A fix or regression in the worktree must not change the cited revision.
+    await writeFile(join(f.path, packages), source === "valid" ? fork : valid);
+    const { records, positive } = deploymentFor(
+      f,
+      "example",
+      `Deployed example at ${f.revision}.`,
+    );
+    const verify = (path: string, endLine = 1) =>
+      verifyProposedUse(
+        {
+          ...context(f.path, f.scope, records),
+          advisoryDetails: [
+            {
+              id: "CVE-2099-0001",
+              url: "https://example.invalid/advisory",
+              affected: [{ package: f.pkg, versions: ["1.0.0"] }],
+            },
+          ],
+        },
+        {
+          ...positive,
+          evidence: [
+            positive.evidence[0]!,
+            { ...positive.evidence[1]!, path, endLine },
+          ],
+        },
+      );
+    for (const [path, end] of [
+      [snapshots, 1],
+      [flat, 2],
+    ] as const) {
+      if (source === "valid")
+        await expect(verify(path, end)).resolves.toMatchObject({
+          verdict: "exploitable",
+        });
+      else await expect(verify(path, end)).rejects.toThrow("selected version");
+    }
+  },
+);
 
 test("deployment and caller access must cover this workload and selected build", async () => {
   await using f = await fixture({
