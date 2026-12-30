@@ -2589,54 +2589,25 @@ describe("connected Linear publication", () => {
     expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(result);
   });
 
-  test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
-    const publication = preparedPublication();
-    const updates: PublishScanProgress[] = [];
-    const unexpected = toolEvent(publication.issues[0]!);
-    unexpected.item.arguments.description =
-      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
-    const valid = toolEvent(publication.issues[0]!);
-
-    await publish(
-      publication,
-      { ...OPTIONS, onProgress: (event) => updates.push(event) },
-      {
-        runCodex: async (_codex, _args, _input, _environment, onEvent) => {
-          onEvent!(unexpected);
-          expect(updates.at(-1)).toEqual({
-            type: "codex_event",
-            event: unexpected,
-          });
-          onEvent!(valid);
-          onEvent!(valid);
-          return successfulCodexResult(JSON.stringify(valid));
-        },
-      },
-    );
-
-    expect(updates.filter((event) => event.type === "issue_completed")).toEqual(
-      [
-        {
-          type: "issue_completed",
-          findingId: "finding-1",
-          issueIdentifier: "SEC-1",
-          completed: 1,
-          total: 1,
-        },
-      ],
-    );
-  });
-
-  test("reports final failures when the evidence ledger invalidates streamed successes", async () => {
-    const publication = preparedPublication(2);
+  test("settles each finding once from final evidence despite unknown, repeated and conflicting streamed successes", async () => {
+    const publication = preparedPublication(3);
     const sharedUrl = "https://linear.app/example/issue/SYNTH-SHARED";
-    const rawEvents = publication.issues.map((issue, index) =>
+    const collisions = publication.issues.slice(0, 2).map((issue, index) =>
       issueEvent(issue, {
         identifier: `SYNTH-STREAM-${index + 1}`,
         url: sharedUrl,
       }),
     );
-    const events = rawEvents.map((event) => JSON.parse(event) as unknown);
+    const valid = toolEvent(publication.issues[2]!);
+    const unknown = toolEvent(publication.issues[2]!);
+    unknown.item.arguments.description =
+      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
+    const events = [
+      unknown,
+      ...collisions.map((line) => JSON.parse(line) as unknown),
+      valid,
+      valid,
+    ];
     const updates: PublishScanProgress[] = [];
 
     await expect(
@@ -2646,7 +2617,12 @@ describe("connected Linear publication", () => {
         {
           runCodex: async (_command, _args, _input, _environment, onEvent) => {
             for (const event of events) onEvent!(event);
-            return successfulCodexResult(rawEvents.join("\n"));
+            expect(updates.some((u) => u.type === "issue_completed")).toBe(
+              false,
+            );
+            return successfulCodexResult(
+              [...collisions, JSON.stringify(valid)].join("\n"),
+            );
           },
         },
       ),
@@ -2661,9 +2637,11 @@ describe("connected Linear publication", () => {
       publication.issues.map((issue, index) => ({
         type: "issue_completed",
         findingId: issue.findingId,
-        error: CLAIM_COLLISION_ERROR,
+        ...(index === 2
+          ? { issueIdentifier: "SEC-3" }
+          : { error: CLAIM_COLLISION_ERROR }),
         completed: index + 1,
-        total: 2,
+        total: 3,
       })),
     );
   });

@@ -660,58 +660,52 @@ test.each([
   },
 );
 
-test.each(["root", "child", "linked", "inverse", "aliased", "aliased-child"])(
-  "archival preserves the active workbench at a %s state path",
-  async (layout) => {
-    const context = await fixture();
-    const outputDir = join(context.root, "results");
-    await mkdir(outputDir, { mode: 0o700 });
-    let stateDirectory =
-      layout === "root"
-        ? outputDir
-        : layout === "inverse"
-          ? context.stateDirectory
-          : join(outputDir, "state");
-    if (layout === "linked" || layout.startsWith("aliased")) {
-      await mkdir(context.stateDirectory, { mode: 0o700 });
-      await linkDirectory(context.stateDirectory, stateDirectory);
-    }
-    if (layout.startsWith("aliased")) {
-      const alias = join(context.root, "alias");
-      await linkDirectory(context.root, alias);
-      stateDirectory = join(alias, "results", "state");
-      if (layout === "aliased-child")
-        stateDirectory = join(stateDirectory, "child");
-    }
-    if (layout === "inverse") {
-      const inside = join(outputDir, "state");
-      await mkdir(inside, { mode: 0o700 });
-      await linkDirectory(inside, stateDirectory);
-    }
-    context.dependencies.environment.CODEX_SECURITY_STATE_DIR = stateDirectory;
+test("archival preserves active Workbench state through parent and directory links", async () => {
+  const context = await fixture();
+  const { root, dependencies } = context;
+  const storage = join(root, "storage");
+  const state = join(storage, "state");
+  dependencies.environment.CODEX_SECURITY_STATE_DIR = state;
+  const first = await context.save({ outputDir: join(root, "previous") });
 
-    const first = await context.save({
-      outputDir: join(context.root, "previous"),
-    });
-    const repository = join(context.root, "repository");
-    await mkdir(repository);
-    await writeFile(
-      join(repository, "example.ts"),
-      "export const value = 1;\n",
-    );
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  await writeFile(join(repository, "example.ts"), "export const value = 1;\n");
+  const results = join(root, "results");
+  await mkdir(results, { mode: 0o700 });
+  const linked = join(results, "state");
+  await linkDirectory(state, linked);
+  await linkDirectory(storage, join(results, "storage"));
+  await linkDirectory(root, join(root, "alias"));
+  const alias = join(root, "alias", "results");
+  const database = await filesystem.realpath(join(state, "workbench.sqlite3"));
+
+  for (const [outputDir, configured] of [
+    [state, state],
+    [storage, state],
+    [storage, linked],
+    [results, linked],
+    [results, join(alias, "state")],
+    [results, join(alias, "storage", "state")],
+  ] as const) {
     await using client = new TestClient(context.options.config!, {
-      ...context.dependencies,
+      environment: {
+        ...dependencies.environment,
+        CODEX_SECURITY_STATE_DIR: configured,
+      },
       runWorkbench,
     });
     await expect(
       client.run(repository, { mock: true, outputDir, archiveExisting: true }),
     ).rejects.toThrow("workbench state or active database");
-    expect(await context.saved(first.manifest.scan.id)).toMatchObject({
-      scanId: first.manifest.scan.id,
-    });
-    expect((await reload(first.scanDir)).findings).toEqual(first.findings);
-  },
-);
+    expect(
+      await filesystem.realpath(join(configured, "workbench.sqlite3")),
+    ).toBe(database);
+  }
+  const scanId = first.manifest.scan.id;
+  expect(await context.saved(scanId)).toMatchObject({ scanId });
+  expect((await reload(first.scanDir)).findings).toEqual(first.findings);
+});
 
 test("registration rejects a missing parent and active scan without moving the prior output", async () => {
   const context = await fixture();

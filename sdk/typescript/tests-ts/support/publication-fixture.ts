@@ -183,10 +183,8 @@ async function fixture(
             { error: { message: "Readback unavailable" } },
             503,
           );
-        const report = [...reports.values()].find(
-          (item) =>
-            item.id === decodeURIComponent(url.pathname.split("/").at(-1)!),
-        );
+        const id = decodeURIComponent(url.pathname.split("/").at(-1)!);
+        const report = [...reports.values()].find((item) => item.id === id);
         if (report && state.materializeDefaults)
           return json(response, {
             ...report,

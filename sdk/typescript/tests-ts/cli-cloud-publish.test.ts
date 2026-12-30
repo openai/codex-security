@@ -132,7 +132,14 @@ describe("publish scan to Cloud", () => {
   test("preserves native CSV read and decode failures in CLI output", async () => {
     const root = await temporaryDirectory();
     const invalid = join(root, "invalid.csv");
-    await writeFile(invalid, Buffer.from([0xff]));
+    // Truncate a UTF-8 code point after an otherwise valid row.
+    await writeFile(
+      invalid,
+      Buffer.concat([
+        Buffer.from(csvHeader + "\n" + csvRow),
+        Buffer.from([0xe2, 0x82]),
+      ]),
+    );
     const deps = dependencies({
       onConfig: throwing("unexpected model setup"),
       onWorkbench: throwing("unexpected scan lookup"),
@@ -140,22 +147,24 @@ describe("publish scan to Cloud", () => {
     const fetchMock = mock(rejecting("unexpected request"));
     deps.cloudFetch = fetchMock;
     for (const path of [invalid, join(root, "missing.csv")]) {
-      let nativeError: Error | undefined;
-      try {
-        new TextDecoder("utf-8", { fatal: true }).decode(await readFile(path));
-      } catch (error) {
-        nativeError = error as Error;
-      }
-      expect(nativeError).toBeInstanceOf(Error);
+      const cause = await publishFindingsCsvToCloud(path, {
+        environment: {},
+        fetch: fetchMock,
+      }).then(
+        () => undefined,
+        (error: Error) => error.cause as Error,
+      );
+      if (path === invalid) expect(cause).toBeInstanceOf(TypeError);
+      else expect(cause).toMatchObject({ code: "ENOENT" });
+      const detail = cause!.message;
+      expect(detail).toContain(path === invalid ? "utf-8" : "ENOENT");
       const { stdout, stderr } = await expectCliExit(
         2,
         cloud("--csv", path, "--dry-run"),
         deps,
       );
       expect(stdout).toBe("");
-      expect(stderr).toContain(
-        `Could not read findings CSV. ${nativeError!.message}`,
-      );
+      expect(stderr).toContain(`Could not read findings CSV. ${detail}`);
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });

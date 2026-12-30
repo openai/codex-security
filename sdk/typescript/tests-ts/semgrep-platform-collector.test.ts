@@ -4,7 +4,6 @@ import {
   collectSemgrepPlatformFindings,
   type SemgrepPlatformOptions,
 } from "../src/semgrep-platform-collector.js";
-import { main } from "../src/cli.js";
 import {
   normalizeSelectedSemgrepPlatformFindings,
   normalizeSemgrepPlatformFindings,
@@ -15,7 +14,6 @@ import { selectLocalExternalFindings } from "../src/external-findings-local.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
 import { dependencies } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createCliTest } from "./support/cli-run.js";
 import { projectedSemgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { localReportFixture } from "./external-findings-local-helpers.js";
 
@@ -871,85 +869,73 @@ test("a collected alternate SSH endpoint binds the escaped checkout path", async
   await expect(fixture.prepare()).rejects.toThrow(/does not match/);
 });
 
-const cliArgs = [
+const semgrepArgs = (alias: boolean) => [
   "import",
   "semgrep",
   options.project,
-  "--semgrep-deployment",
+  alias ? "--semgrep-deployment" : "--deployment",
   options.deployment,
-  "--semgrep-ref",
+  alias ? "--semgrep-ref" : "--ref",
   options.ref,
   "--semgrep-product",
   "ai_sast",
-  "--format",
-  "json",
 ];
+const cliArgs = [...semgrepArgs(true), "--format", "json"];
 
-test("CLI emits a replayable report for the requested product", async () => {
-  const fetch = mock(projectFetch({ ...project, url: null }, [native]));
-  const flags = cliArgs.map((flag) =>
-    flag
-      .replace("--semgrep-deployment", "--deployment")
-      .replace("--semgrep-ref", "--ref"),
-  );
-  const cli = await expectCliExit(
-    0,
-    [...flags, "--source-repository-url", url],
-    {
-      ...dependencies({ environment }),
-      hostedScannerFetch: fetch,
-    },
-  );
-  expect(cli.stderr).toBe("");
-  const report = JSON.parse(cli.stdout);
-  expect(report).toMatchObject({
-    project: { id: "77", name: project.name, url },
-    ref: options.ref,
-    product: "ai_sast",
-    sourceRepositoryUrl: url,
-    findingCount: 1,
-  });
-  expect(fetch.mock.calls[1]![0].searchParams.get("issue_type")).toBe(
-    "ai_sast",
-  );
-  expect(report.findings.map((raw: string) => JSON.parse(raw))).toEqual([
-    native,
-  ]);
-});
-
-test("CLI escapes human-readable output while retaining native JSON and YAML", async () => {
+test("CLI exports the requested scope for replay and escapes terminal output", async () => {
   const alias = "display\u001b[2Jname\u009b2J\u202e";
-  const row = { id: 42, repository: { id: project.id, name: alias } };
+  const row = { ...native, repository: { id: project.id, name: alias } };
+  const fetch = mock(projectFetch({ ...project, url: null }, [row]));
+
   for (const [format, tty] of [
+    ["json", false],
+    ["json", true],
+    ["yaml", false],
     [undefined, true],
     ["toon", true],
     ["toon", false],
     ["md", true],
     ["md", false],
-    ["json", true],
-    ["yaml", false],
   ] as const) {
-    const cli = createCliTest(main, { stdout: tty });
-    const args =
-      format === undefined ? cliArgs.slice(0, -2) : cliArgs.with(-1, format);
-    const code = await cli.runCli(args, {
-      ...dependencies({ environment }),
-      hostedScannerFetch: responses(Response.json({ findings: [row] })).fetch,
-    });
-    expect(code).toBe(0);
-    const output = cli.stdout.text();
-    if (format === undefined || format === "md" || (format === "toon" && tty)) {
-      expect(output).not.toContain("\u001b");
-      expect(output).not.toContain("\u009b");
-      expect(output).not.toContain("\u202e");
-      expect(output).toContain("\\u009b2J\\u202e");
-    } else if (format === "toon") {
-      expect(output).toContain("name\u009b2J\u202e");
-    } else {
-      const report = format === "json" ? JSON.parse(output) : parseYaml(output);
+    const flags = [...semgrepArgs(tty), "--source-repository-url", url];
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      format ? [...flags, "--format", format] : flags,
+      {
+        ...dependencies({ environment }),
+        hostedScannerFetch: fetch,
+      },
+      { stdout: tty },
+    );
+    expect(stderr).toBe("");
+    if (format === "json" || format === "yaml") {
+      const report = format === "json" ? JSON.parse(stdout) : parseYaml(stdout);
+      const batch = normalizeSemgrepPlatformFindings(report);
+      expect(batch.semgrepPlatformScope).toEqual({
+        deployment: options.deployment,
+        projectId: "77",
+        ref: options.ref,
+        product: "ai_sast",
+      });
+      expect(batch.findings[0]?.evidence.source_data).toMatchObject({
+        sourceRepositoryUrl: url,
+        project: { name: project.name, url: null },
+      });
+      expect(report.project.url).toBe(url);
       expect(report.repositoryAliases).toEqual([alias]);
-      expect(JSON.parse(report.findings[0]).repository.name).toBe(alias);
+      expect(report.findings.map((raw: string) => JSON.parse(raw))).toEqual([
+        row,
+      ]);
+    } else if (format === "toon" && !tty) {
+      expect(stdout).toContain("name\u009b2J\u202e");
+    } else {
+      expect(stdout).not.toMatch(/[\u001b\u009b\u202e]/u);
+      expect(stdout).toContain("\\u009b2J\\u202e");
     }
+  }
+  for (const [endpoint] of fetch.mock.calls) {
+    if (endpoint.pathname.endsWith("/findings"))
+      expect(endpoint.searchParams.get("issue_type")).toBe("ai_sast");
   }
 });
 
