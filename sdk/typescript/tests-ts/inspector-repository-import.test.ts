@@ -132,6 +132,7 @@ const bindings: [string, string, string?][] = [
   [inspectorRepositoryUrl + "#", inspectorRepositoryUrl],
   [ssh + "?other", ssh + "?Other"],
   [ssh + "#blue", ssh + ".git#blue", ssh + "#blue.git"],
+  ["git@github.com:example/project?blue", ssh + ".git?blue", ssh + "?blue.git"],
   ["git://github.com/example/project?other", inspectorRepositoryUrl],
   ["ssh://git@github.com/~/../example/project", inspectorRepositoryUrl],
   ["alice@host.test:team/project#other", "bob@host.test:team/project#other"],

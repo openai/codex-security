@@ -11,7 +11,7 @@ import type { Provider } from "../src/external-import-models.js";
 import { normalizeInspectorFindings } from "../src/inspector-findings.js";
 import { readTenzaiFindings } from "../src/tenzai-findings.js";
 import { normalizeTrivyFindings } from "../src/trivy-findings.js";
-import { readVendorFindings } from "../src/wiz-findings.js";
+import { readWizSelection } from "../src/wiz-findings.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
 import { inspectorReport } from "./support/inspector-import-fixtures.js";
@@ -46,7 +46,8 @@ test.each([
   expect(
     normalizeInspectorFindings(inspector, repositoryUrl, "local"),
   ).toMatchObject(expected);
-  expect(await readVendorFindings(path, "local")).toMatchObject(expected);
+  const { findings: wiz } = await readWizSelection(path, "local");
+  expect(wiz).toMatchObject(expected);
   expect(normalizeEndorSarif(sarif, "local")).toMatchObject(expected);
   expect(normalizeTrivyFindings(report, "local", ".")).toMatchObject(expected);
 });

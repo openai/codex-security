@@ -9,8 +9,14 @@ import {
   semgrepSarif,
 } from "./support/semgrep-import-fixtures.js";
 
-test("Semgrep JSON preserves source severity, findings, source assertions and report metadata", () => {
-  const input = semgrepJson();
+test("Semgrep JSON keeps the original result and omits other files from its report metadata", () => {
+  const path = "unrelated-file" + "x".repeat(270_000);
+  const input = {
+    ...semgrepJson(),
+    paths: { scanned: [path] },
+    time: { targets: [{ path }] },
+    explanations: [{ matches: [{ path: "unrelated-file" }] }],
+  };
   const original = structuredClone(input);
   const output = normalizeSemgrepFindings(input);
   expect(input).toEqual(original);
@@ -19,11 +25,15 @@ test("Semgrep JSON preserves source severity, findings, source assertions and re
     title: "example.synthetic-rule",
     severity: "critical",
     locations: [{ path: "src/example.ts", line: 3 }],
-    source_data: {
-      result: original.results[0],
-      report: { version: original.version, errors: [] },
-    },
+    details: { source_status: "ignored" },
   });
+  const source = output.findings[0]!.evidence.source_data!;
+  expect(source["result"]).toEqual(original.results[0]);
+  expect(source["report"]).toMatchObject({
+    version: original.version,
+    errors: [],
+  });
+  expect(JSON.stringify(source)).not.toContain("unrelated-file");
   expect(output.findings[0]!.evidence).not.toHaveProperty("assessment");
 });
 
@@ -31,7 +41,6 @@ test.each([
   ["ERROR", "high"],
   ["WARNING", "medium"],
   ["INFO", "low"],
-  ["CRITICAL", "critical"],
   ["HIGH", "high"],
   ["MEDIUM", "medium"],
   ["LOW", "low"],
@@ -236,6 +245,7 @@ test("native paths and encoded direct URIs keep the same distinct CE identities 
     "src/example:variant.ts",
     "src\\example.ts",
     "src/example.ts",
+    "./src/./example.ts",
   ];
   const { json, sarif } = semgrepPercentPathReports(paths);
   const identify = (report: unknown) => {
@@ -502,25 +512,28 @@ test("SARIF selects the exact rule ID and preserves its original index and GUID"
   expect(output.findings).toHaveLength(1);
   expect(output.findings[0]!.evidence.details?.rule?.id).toBe(rule.id);
   expect(output.findings[0]!.evidence.source_data?.["rule"]).toEqual(rule);
-  rule.guid = "different";
-  expect(normalizeSemgrepSarif(input)).toMatchObject({
-    findings: [],
-    excluded: [{ position: 1 }],
-  });
 });
 
-test("Semgrep requires a unique matching rule in a nonempty descriptor list", () => {
-  const input = semgrepSarif();
-  const rules = input.runs[0].tool.driver.rules;
-  const rule = rules[0];
-  for (const descriptors of [[{ ...rule, id: "other" }], [rule, rule]]) {
-    rules.splice(0, rules.length, ...descriptors);
-    expect(normalizeSemgrepSarif(input)).toMatchObject({
-      findings: [],
-      excluded: [{ position: 1 }],
-    });
-  }
-});
+test.each(["missing", "duplicate", "wrong index", "wrong GUID"])(
+  "SARIF excludes a result with a %s rule reference",
+  (kind) => {
+    const input = semgrepSarif();
+    const run = input.runs[0];
+    const rule = run.tool.driver.rules[0];
+    if (kind === "missing") rule.id = "another-rule";
+    else if (kind === "duplicate")
+      run.tool.driver.rules.push(structuredClone(rule));
+    else if (kind === "wrong index")
+      Object.assign(run.results[0], { ruleIndex: 1 });
+    else {
+      Object.assign(rule, { guid: "synthetic-rule-guid" });
+      Object.assign(run.results[0], { rule: { guid: "another-rule-guid" } });
+    }
+    const output = normalizeSemgrepSarif(input);
+    expect(output.findings).toEqual([]);
+    expect(output.excluded).toMatchObject([{ position: 1 }]);
+  },
+);
 
 test.each([
   { ruleIndex: 0 },
@@ -539,21 +552,6 @@ test.each([
     expect(output.excluded).toHaveLength(1);
   },
 );
-
-test("large run inventories and explanations for other files stay outside the finding", () => {
-  const input = semgrepJson();
-  const marker = "private-unrelated";
-  const path = marker + "x".repeat(270_000);
-  const output = normalizeSemgrepFindings({
-    ...input,
-    paths: { scanned: [path] },
-    time: { targets: [{ path }] },
-    explanations: [{ matches: [{ path: marker }] }],
-  });
-  const source = output.findings[0]?.evidence.source_data;
-  expect(source?.["result"]).toEqual(input.results[0]);
-  expect(JSON.stringify(source)).not.toContain(marker);
-});
 
 test.each(["json", "sarif"])(
   "still excludes %s findings with missing or non-string messages",

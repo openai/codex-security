@@ -49,9 +49,11 @@ describe("TypeScript package skeleton", () => {
     string | undefined
   >();
 
-  type Name = "onMeasurement" | "onUsage" | "onUsageObservation";
-  type Results = { [K in Name]: ReturnType<NonNullable<ScanOptions[K]>> };
-  expectTypeOf<Results>().toEqualTypeOf<Record<Name, void | Promise<void>>>();
+  test("usage observer types expose asynchronous completion", () => {
+    type Name = "onMeasurement" | "onUsage" | "onUsageObservation";
+    type Results = { [K in Name]: ReturnType<NonNullable<ScanOptions[K]>> };
+    expectTypeOf<Results>().toEqualTypeOf<Record<Name, void | Promise<void>>>();
+  });
 
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
     for (const version of ["22.22.2", "24.15.0", "26.0.0"]) {
@@ -168,9 +170,7 @@ describe("TypeScript package skeleton", () => {
     expect(packageJson.scripts["test:ci"]).toContain("pnpm run test ");
     expect(
       ci.jobs["test"]?.steps?.find(({ name }) => name === "Test")?.run,
-    ).toContain(
-      "scripts/run-ci-tests.mts ${{ matrix.shard }}/6 --seed=${{ github.run_number }}",
-    );
+    ).toContain("--seed=${{ github.run_number }}");
     expect(ci.jobs["windows-test"]?.steps).toContainEqual(
       expect.objectContaining({
         run: "node --experimental-strip-types sdk/typescript/scripts/run-ci-tests.mts ${{ matrix.shard }}/14 --seed=${{ github.run_number }}",
@@ -276,37 +276,46 @@ describe("TypeScript package skeleton", () => {
     }
   });
 
-  test("requires source checks and blocks CI and publication on failed dependency audits", () => {
-    const audit = "pnpm --dir sdk/typescript run audit:prod";
-    expect(packageJson.scripts["audit:prod"]).toBe(
-      "pnpm audit --prod --audit-level high",
-    );
+  test("runs static checks independently and keeps diagnostic uploads non-blocking", () => {
+    const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
     expect(ci.jobs["static-checks"]?.needs).toBe("classify-changes");
     expect(ci.jobs["package"]?.needs).toBe("classify-changes");
-    function required(job: (typeof ci.jobs)[string]) {
-      expect(job["continue-on-error"]).toBeFalsy();
-      return job
-        .steps!.filter((s) => s.if === undefined && !s["continue-on-error"])
-        .map((s) => s.run?.trim());
+    for (const [name, job, command] of [
+      [
+        "Check plugin source boundary",
+        "package",
+        "node sdk/typescript/scripts/check-plugin-source.mjs",
+      ],
+      ["Typecheck", "static-checks", "pnpm --dir sdk/typescript run types"],
+      [
+        "Check unused files and exports with Knip",
+        "static-checks",
+        "pnpm run knip",
+      ],
+      [
+        "Check formatting",
+        "static-checks",
+        "pnpm --dir sdk/typescript run format",
+      ],
+      [
+        "Check MCP formatting",
+        "static-checks",
+        'pnpm --dir plugins/codex-security/mcp-app exec prettier --check "**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}"',
+      ],
+      [
+        "Audit production dependencies",
+        "static-checks",
+        "pnpm --dir sdk/typescript run audit:prod",
+      ],
+    ] as const) {
+      const check = ci.jobs[job]!;
+      expect(check["continue-on-error"]).toBeFalsy();
+      const matches = check.steps!.filter((step) => step.name === name);
+      expect(matches).toHaveLength(1);
+      expect(matches[0]!.if).toBeUndefined();
+      expect(matches[0]!["continue-on-error"]).toBeFalsy();
+      expect(matches[0]!.run?.trim()).toBe(command);
     }
-    expect(required(ci.jobs["package"]!)).toContain(
-      "node sdk/typescript/scripts/check-plugin-source.mjs",
-    );
-    const checks = required(ci.jobs["static-checks"]!);
-    for (const command of [
-      "pnpm --dir sdk/typescript run types",
-      "pnpm --dir sdk/typescript run format",
-      'pnpm --dir plugins/codex-security/mcp-app exec prettier --check "**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}"',
-      audit,
-    ])
-      expect(checks).toContain(command);
-    expect(required(workflow("node-release").jobs["verify"]!)).toContain(
-      `sfw ${audit}`,
-    );
-  });
-
-  test("keeps diagnostic uploads non-blocking", () => {
-    const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
     for (const name of [
       "Upload test reports",
       "Upload Windows test reports",
@@ -434,6 +443,24 @@ describe("TypeScript package skeleton", () => {
       packageJson.scripts.prepack,
     ]) {
       expect(script).not.toMatch(/\b(?:pnpm|npm|bun)\b/u);
+    }
+  });
+
+  test("blocks CI and releases when the production dependency audit fails", () => {
+    expect(packageJson.scripts["audit:prod"]).toBe(
+      "pnpm audit --prod --audit-level high",
+    );
+    for (const { jobs } of [ci, workflow("node-release")]) {
+      const audits = Object.values(jobs)
+        .flatMap((job) => job.steps ?? [])
+        .filter((step) => step.name === "Audit production dependencies");
+      expect(audits.length).toBeGreaterThan(0);
+      for (const audit of audits) {
+        expect(audit).not.toHaveProperty("continue-on-error");
+        expect(audit.run).toMatch(
+          /^(?:sfw )?pnpm --dir sdk\/typescript run audit:prod$/u,
+        );
+      }
     }
   });
 

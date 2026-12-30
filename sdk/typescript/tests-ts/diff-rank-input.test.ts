@@ -28,6 +28,7 @@ test("local diff previews keep Unicode paths, deleted files and links inside the
   const nested = join(repository, "src", "nested");
   mkdirSync(nested, { recursive: true });
   git(repository, "init", "-q");
+  git(repository, "config", "--local", "core.symlinks", "true");
   git(repository, "config", "--local", "core.autocrlf", "false");
   function commit(value: number, link: string) {
     writeFileSync(

@@ -23,7 +23,6 @@ import {
   CodexDeduplicationReviewer,
   type DuplicateDecision,
 } from "../src/deduplication/deduplication-reviewer.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { DeduplicationReviewError } from "../src/errors.js";
 import {
   storedReviews,
@@ -31,7 +30,10 @@ import {
   workflowFixture,
 } from "./support/workflow-fixture.js";
 import { rejecting } from "./support/errors.js";
-import { workbenchMigrations } from "./support/workbench-fixtures.js";
+import {
+  workbenchInProcess,
+  workbenchMigrations,
+} from "./support/workbench-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 
 async function fixture(count?: number) {
@@ -44,9 +46,10 @@ async function fixture(count?: number) {
       document.scanId,
       count,
     );
-  const runtime = { environment, pluginRoot: PLUGIN_ROOT };
+  // Faults and retries use the SQLite dispatcher. The terminated process,
+  // external directory and old review database still use the bundled helper.
   const workbench = (args: readonly string[], input?: string) =>
-    runWorkbench(runtime, args, input);
+    workbenchInProcess(value, args, input);
   const dedupe = (
     options: DeduplicateScanOptions,
     deps: Parameters<typeof deduplicateScanDirectoryInternal>[2],
@@ -54,7 +57,7 @@ async function fixture(count?: number) {
     deduplicateScanDirectoryInternal(
       scanDir,
       { repository, ...options },
-      { environment, ...deps },
+      { environment, runWorkbench: workbench, ...deps },
     );
   return { ...value, dedupe, workbench };
 }
@@ -235,7 +238,7 @@ test("a preview preserves a failed publication and a successful retry is reused"
     publishScanToCustomInternal(scanDir, options, dependencies),
   ).rejects.toThrow("HTTP 503");
   const failure = (await workflow.get())?.stages.publish;
-  expect(failure).toMatchObject({
+  expect({ ...failure }).toMatchObject({
     status: "failed",
     error: expect.stringContaining("HTTP 503"),
   });
@@ -581,7 +584,7 @@ async function groupWrite(withWorkflow = true) {
     workflowId: withWorkflow ? workflow.id : undefined,
     findingsUrl: "https://service.test",
   };
-  const run = (signal?: AbortSignal, runWorkbench?: typeof workbench) =>
+  const run = (signal?: AbortSignal, runWorkbench = workbench) =>
     dedupe({ ...options, signal }, { reviewer, runWorkbench, fetch });
   function expectWrites(count: number) {
     expect(post.mock.calls).toEqual(
@@ -599,6 +602,7 @@ async function groupWrite(withWorkflow = true) {
     workflow,
     stage,
     post,
+    fetch,
     pending,
     result,
     scanDir,
@@ -608,26 +612,53 @@ async function groupWrite(withWorkflow = true) {
   };
 }
 
-test.each([true, false])(
-  "cancellation after an acknowledged group write reaches the caller (workflow %j)",
-  async (withWorkflow) => {
-    const f = await groupWrite(withWorkflow);
-    const controller = new AbortController();
-    const error = new Error("Canceled after group write");
-    f.post.mockImplementationOnce(() => controller.abort(error));
-    await expect(f.run(controller.signal)).rejects.toBe(error);
-    if (withWorkflow) {
-      expect(await f.stage()).toEqual({
-        status: "completed",
-        result: f.result,
-      });
-      expect(await f.run()).toEqual(f.result);
-    }
-    f.expectWrites(1);
-  },
-);
+async function cancelAfterWrite(withWorkflow: boolean) {
+  const f = await groupWrite(withWorkflow);
+  const controller = new AbortController();
+  const error = new Error("Canceled after group write");
+  f.post.mockImplementationOnce(() => controller.abort(error));
+  await expect(f.run(controller.signal)).rejects.toBe(error);
+  f.expectWrites(1);
+  return f;
+}
 
-test("legacy replay rejects invalid groups before sending and prepares only the scan-local representative for publication", async () => {
+test("cancellation after an acknowledged write reaches the caller without a workflow", async () => {
+  await cancelAfterWrite(false);
+});
+
+test("an acknowledged group write survives cancellation and replay rejects unrelated, overlapping or misranked groups", async () => {
+  const f = await cancelAfterWrite(true);
+  const state = (await f.workflow.get())!;
+  expect(state.stages.dedupe).toEqual({
+    status: "completed",
+    result: f.result,
+  });
+  const requests = f.fetch.mock.calls.length;
+  expect(await f.run()).toEqual(f.result);
+
+  const members = f.result.duplicateGroups[0]!;
+  for (const groups of [
+    [members, ["outside", "unrelated"]],
+    [members, members.slice(0, 2)],
+    [[...members, ...members]],
+    [[...members, ""]],
+    // Same canonical ID and members, but a different first local finding.
+    [[members[0]!, ...members.slice(1).reverse()]],
+  ]) {
+    state.stages.dedupe = {
+      status: "failed",
+      error: "Interrupted",
+      result: { ...f.result, duplicateGroups: groups },
+      pendingWrite: { groups },
+    };
+    restoreLegacyWorkflow(f.environment, state);
+    await expect(f.run()).rejects.toThrow("sealed scan");
+  }
+  expect(f.fetch).toHaveBeenCalledTimes(requests);
+  f.expectWrites(1);
+});
+
+test("an interrupted request replays a legacy pending write and prepares only the scan-local representative for publication", async () => {
   const f = await groupWrite();
   const controller = new AbortController();
   const error = new Error("Canceled during group write");
@@ -638,33 +669,6 @@ test("legacy replay rejects invalid groups before sending and prepares only the 
   await expect(f.run(controller.signal)).rejects.toBe(error);
   const state = (await f.workflow.get())!;
   expect(state.stages.dedupe).toMatchObject({ status: "failed", ...f.pending });
-
-  const members = f.result.duplicateGroups.flat();
-  const unrelated = [members, ["outside", "unrelated"]];
-  for (const groups of [
-    unrelated,
-    [members, members.slice(0, 2)],
-    [[...members, ...members]],
-    [[...members, ""]],
-  ]) {
-    const invalid = structuredClone(state);
-    invalid.stages.dedupe = {
-      status: "failed",
-      error: "Interrupted",
-      result: { ...f.result, duplicateGroups: groups },
-      pendingWrite: { groups },
-    };
-    // Keep one real legacy upgrade and exercise the same SDK checks for each
-    // additional receipt without restarting the workbench.
-    if (groups === unrelated) restoreLegacyWorkflow(f.environment, invalid);
-    const replay = async () =>
-      JSON.parse(JSON.stringify({ workflow: invalid }));
-    await expect(
-      f.run(undefined, groups === unrelated ? undefined : replay),
-    ).rejects.toThrow("sealed scan");
-  }
-  f.expectWrites(1);
-
   // The old scan-ID workflow omitted the checkout path and stored only the global representative.
   delete state.repositoryPath;
   delete state.stages.dedupe.result!.scanRepresentativeFindingIds;
@@ -755,7 +759,7 @@ test("the Node workbench stores and resumes typed screening and pair decisions o
     async run<T>(review: CodexReview<T>): Promise<T> {
       calls++;
       return review.validate(
-        review.stage === "screening"
+        review.model === "gpt-5.6-luna"
           ? {
               decisions: { "pair-1": { ...distinct } },
             }
@@ -860,16 +864,16 @@ test("source snapshots include revisions and ignored content without following d
   for (const name of ["linked", "tracked-directory"]) {
     const path = join(repository, name);
     await rm(path, { recursive: true, force: true });
+    await writeFile(join(outside, "source.txt"), "before");
     await symlink(
       outside,
       path,
       process.platform === "win32" ? "junction" : "dir",
     );
+    const before = await workflow.sourceSnapshot(repository);
+    await writeFile(join(outside, "source.txt"), "after");
+    expect(await workflow.sourceSnapshot(repository)).toEqual(before);
   }
-  await writeFile(join(outside, "source.txt"), "before");
-  const before = await workflow.sourceSnapshot(repository);
-  await writeFile(join(outside, "source.txt"), "after");
-  expect(await workflow.sourceSnapshot(repository)).toEqual(before);
 });
 
 test("plain source snapshots ignore nested Git metadata and still track nested files", async () => {

@@ -67,6 +67,19 @@ test("shared chains keep each finding's CVE labels without rendering the details
   assert.equal(fixReads, 0);
 });
 
+test("a finding shows its reproduction and reachability summaries once each", () => {
+  const reproduction = "Rename an item of another tenant.";
+  const reachability = "Any signed-in caller.";
+  const summaries = (summary?: string) =>
+    findingSection(1, {
+      ...base,
+      attackPath: { summary: reproduction, reachability: { summary } },
+    }).filter((line: string) => line === reproduction || line === reachability);
+  assert.deepEqual(summaries(reachability), [reproduction, reachability]);
+  assert.deepEqual(summaries(), [reproduction]);
+  assert.deepEqual(summaries(` ${reproduction} `), [reproduction]);
+});
+
 test("grouped findings link each instance and preserve evidence and source remedies", () => {
   const provenance = {
     sourceFindings: [
@@ -133,6 +146,7 @@ test("grouped findings link each instance and preserve evidence and source remed
       ...base,
       provenance,
       title: "Broken control | [R; second]",
+      summary: "Linked detail only",
       writeup: { reportPath: "findings/report/report.md" },
     },
     { ...base, rootCause: "direct", provenance: { workerId: "different" } },
@@ -155,6 +169,15 @@ test("grouped findings link each instance and preserve evidence and source remed
   );
   for (const [i, text] of [inline, linked, direct, fallback].entries())
     assert.ok(text.includes(`id="finding-${i + 1}"`));
+  assert.ok(linked.includes("### [2] Broken control | \\[R; second\\]"));
+  assert.ok(!linked.includes("Linked detail only"));
+  for (const row of [
+    "| Severity | high |",
+    "| Confidence | medium |",
+    "| Category | Injection |",
+    "| CWE | CWE-20 |",
+  ])
+    assert.ok(inline.includes(row), row);
   assert.ok(inline.includes("src/path\\|x.py:42-43"));
   assert.ok(inline.includes("\n\\---\n"));
   function section(text: string, label: string) {
@@ -162,26 +185,33 @@ test("grouped findings link each instance and preserve evidence and source remed
     assert.ok(body, label);
     return body;
   }
+  assert.ok(section(inline, "Severity").includes("**High**"));
   const cause = section(inline, "Root Cause");
   assert.ok(cause.includes("Root cause"));
-  assert.ok(cause.includes("```\nbroken\n```"));
+  assert.ok(
+    cause.includes(
+      "**Broken control** — `src/path|x.py:42-43`\n\n```\nbroken\n```",
+    ),
+  );
   const validation = section(inline, "Validation");
   assert.ok(validation.includes("runtime"));
+  assert.ok(validation.includes("**Status:** confirmed"));
   assert.ok(validation.includes("- \\##"));
   const flow = section(inline, "Dataflow");
   for (const detail of ["data flow", "read source", "untrusted", "output"])
     assert.ok(flow.includes(detail), detail);
   assert.match(flow, /Transformations:\n- a\n- b(?:\n\n|$)/);
-  for (const body of [cause, validation, flow]) {
-    assert.ok(body.includes('`"a,b":4`'));
-    assert.ok(body.includes("`````\na````b\n`````"));
-  }
+  for (const body of [cause, validation, flow])
+    assert.ok(
+      body.includes('**Code evidence 1** — `"a,b":4`\n\n`````\na````b\n`````'),
+    );
   assert.doesNotMatch(inline, /ignored duplicate|unsafe`|wrong/);
   const reach = section(inline, "Reachability");
-  assert.ok(reach.includes("route"));
+  assert.ok(reach.includes("**Entry point:** route"));
   assert.match(reach, /Preconditions:\n- same\n- other(?:\n\n|$)/);
-  assert.ok(reach.includes("`` `loc` ``"));
-  assert.ok(reach.includes("```c++\ninline\n```"));
+  assert.ok(
+    reach.includes("**Code evidence 1** — `` `loc` ``\n\n```c++\ninline\n```"),
+  );
 
   for (const label of [
     "Summary",
@@ -197,8 +227,10 @@ test("grouped findings link each instance and preserve evidence and source remed
   for (const text of [inline, linked]) {
     const fix = section(text, "Remediation");
     assert.ok(fix.includes(base.remediation));
-    assert.ok(fix.includes("worker:0: Alternative"));
-    assert.ok(fix.includes("Historical"));
+    assert.deepEqual(
+      fix.split("\n").filter((line) => line.startsWith("Source ")),
+      ["Source worker:0: Alternative", "Source finding: Historical"],
+    );
     assert.match(fix, /Tests:\n- A\n- B(?:\n\n|$)/);
     assert.ok(fix.includes("Preventive controls:\n- Check the source."));
   }

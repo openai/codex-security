@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import * as os from "node:os";
 import { join, toNamespacedPath } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   inspectPublicationStore,
@@ -29,7 +30,9 @@ import {
   seedPublicationScan,
 } from "./support/publication-history.js";
 import { reseal } from "./support/sealed-scan.js";
+import { nodeCommand, runCommand } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 
 const scanId = "22222222-2222-4222-8222-222222222222";
 const options = {
@@ -81,6 +84,30 @@ async function fixture(settings?: Parameters<typeof publicationHistory>[2]) {
   };
 }
 
+test("the bundled Node SDK records and reads a Linear receipt with an empty PATH", async () => {
+  const f = await fixture({ count: 1 });
+  const module = await buildNodeModule("src/publication-store.ts");
+  const script = `
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    const { recordPublishedIssues, inspectPublicationStore } = await import(process.argv[1]);
+    const { publication, issue } = JSON.parse(readFileSync(0, "utf8"));
+    assert.equal(process.env.PATH, "");
+    assert.deepEqual(await recordPublishedIssues(publication, [issue], process.env), [issue]);
+    assert.deepEqual(await inspectPublicationStore(publication, process.env), [issue]);
+  `;
+  const result = await runCommand(
+    nodeCommand().command,
+    ["--input-type=module", "-e", script, pathToFileURL(module).href],
+    {
+      input: JSON.stringify({ publication: f.publication, issue: f.issue(0) }),
+      env: { ...f.environment, PATH: "" },
+      timeout: 30_000,
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+});
+
 test("inspection reads uncheckpointed receipts from native paths without temporary files", async () => {
   const f = await fixture({ stateDirectoryName: "state #% data" });
   await f.record([f.issue(0, "EXAMPLE-401")]);
@@ -117,9 +144,11 @@ test("inspection rejects unusable issue identities from earlier publications", a
   expect(await f.inspect()).toEqual([issue]);
   for (const [identifier, url] of [
     ["not-an-issue", null],
+    [issue.issueIdentifier, "invalid:untrusted"],
     [issue.issueIdentifier, "https://example.invalid/example/issue/EXAMPLE-1"],
     [issue.issueIdentifier, "https://linear.app/example/issue/invalid"],
     [issue.issueIdentifier, "https://app.linear.app/example/issue/EXAMPLE-2"],
+    [issue.issueIdentifier, "https://linear.app/example/issue/EXAMPLE-2"],
   ] as const) {
     f.sql(
       "UPDATE finding_issue_receipts SET external_id = ?, external_url = ?",
@@ -146,17 +175,15 @@ test("resealing a finding cannot replace the manifest recorded at scan completio
   await reseal(f.scanDirectory);
   const changed = await f.prepareScan();
   expect(changed.issues[0]!.description).toContain("Modified after sealing");
-  for (const action of [
-    f.inspect,
-    f.prepare,
-    () => f.record([f.issue(0)], changed),
-  ])
-    await expect(action(changed)).rejects.toThrow(
-      "sealed scan manifest changed after completion",
-    );
+  const mismatch = "sealed scan manifest changed after completion";
+  await expect(f.inspect(changed)).rejects.toThrow(mismatch);
+  await expect(f.prepare(changed)).rejects.toThrow(mismatch);
+  await expect(f.record([f.issue(0)], changed)).rejects.toThrow(mismatch);
   expect(f.sql("SELECT seal_manifest_digest FROM scans")).toEqual([
     { seal_manifest_digest: digest },
   ]);
+  f.sql("UPDATE scans SET seal_manifest_digest = 'invalid'");
+  await expect(f.record([f.issue(0)], changed)).rejects.toThrow(mismatch);
 });
 
 async function emptyDatabase() {
@@ -209,12 +236,17 @@ test("the workbench must acknowledge the selected occurrence, destination and ac
   for (const receipts of [
     [],
     [{ ...receipt, scanId: "other-scan" }],
-    [{ ...receipt, issueIdentifier: "EXAMPLE-2" }],
-    [{ ...receipt, url: "https://linear.app/example/issue/EXAMPLE-2" }],
+    [{ ...receipt, url: "https://linear.app/other/issue/EXAMPLE-1" }],
   ]) {
     workbench.mockResolvedValue({ ...response, receipts });
     await expect(f.record([issue])).rejects.toThrow(invalid);
   }
+  delete issue.url;
+  workbench.mockResolvedValue({
+    ...response,
+    receipts: [{ ...issue, scanId, issueIdentifier: "EXAMPLE-2" }],
+  });
+  await expect(f.record([issue])).rejects.toThrow(invalid);
 });
 
 test("missing or nonregular history cannot be initialized by publication", async () => {
@@ -266,6 +298,7 @@ test("inspecting v7 history without manifest digests or receipt tables is read-o
 
 test("legacy Linear receipts survive preparation and the upgrade to shared tracking", async () => {
   const f = await fixture({ databaseVersion: 47 });
+  if (process.platform === "linux") f.environment["PATH"] = "";
   const issue = f.issue(0);
   f.sql(
     `INSERT INTO finding_publications
@@ -283,9 +316,8 @@ test("legacy Linear receipts survive preparation and the upgrade to shared track
   expect(await f.inspect()).toEqual([issue]);
   expect(await readFile(f.databasePath)).toEqual(before);
   await f.prepare();
-  const second = f.issue(1);
   await expect(
-    f.record([second, { ...second, issueIdentifier: issue.issueIdentifier }]),
+    f.record([f.issue(1), f.issue(1, issue.issueIdentifier)]),
   ).rejects.toThrow("already associated");
   expect(await f.inspect()).toEqual([issue]);
   expect(
@@ -321,26 +353,23 @@ test("exact replays have one receipt, and distinct issues stay in history in fin
   const second = f.issue(1);
   const replacement = f.issue(0, "EXAMPLE-3");
   await f.record([first]);
-  for (const pending of [[second.issueIdentifier], []]) {
-    const handoffs = new Set<string>();
-    expect(
-      await recordPublishedIssues(
-        f.publication,
-        [second, replacement],
-        f.environment,
-        new Set(pending),
-      ),
-    ).toEqual([replacement, second]);
-    expect(
-      await inspectPublicationStore(
-        f.publication,
-        f.environment,
-        undefined,
-        handoffs,
-      ),
-    ).toEqual([first, second]);
-    expect([...handoffs]).toEqual(pending);
-  }
+  const receipts = [second, replacement];
+  const provisional = new Set([second.issueIdentifier]);
+  expect(
+    await recordPublishedIssues(
+      f.publication,
+      receipts,
+      f.environment,
+      provisional,
+    ),
+  ).toEqual([replacement, second]);
+  expect(
+    f.sql(
+      "SELECT external_id FROM finding_issue_receipts WHERE handoff_only = 1",
+    ),
+  ).toEqual([{ external_id: second.issueIdentifier }]);
+  expect(await f.record(receipts)).toEqual([replacement, second]);
+  expect(await f.inspect()).toEqual([first, second]);
   expect(
     await f.inspect({ ...f.publication, issues: [f.publication.issues[0]!] }),
   ).toEqual([first]);
@@ -370,9 +399,11 @@ test("exact replays have one receipt, and distinct issues stay in history in fin
       operation: "create",
     })),
   );
-  expect(f.sql("SELECT COUNT(*) AS count FROM finding_issue_receipts")).toEqual(
-    [{ count: 3 }],
-  );
+  expect(
+    f.sql(
+      "SELECT COUNT(*) AS count, SUM(handoff_only) AS provisional FROM finding_issue_receipts",
+    ),
+  ).toEqual([{ count: 3, provisional: 0 }]);
 });
 
 test("a team-only receipt can reuse a project issue identifier for a different finding", async () => {

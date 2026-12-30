@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import type { TestContext } from 'node:test';
 import { tmpdir } from 'node:os';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import sampleCoverage from '../../plugins/codex-security/examples/legacy-completed-scan/coverage.json' with { type: 'json' };
 import sampleFindings from '../../plugins/codex-security/examples/legacy-completed-scan/findings.json' with { type: 'json' };
 import sampleManifest from '../../plugins/codex-security/examples/legacy-completed-scan/scan-manifest.json' with { type: 'json' };
-import type { CoverageDocument, Finding, ScanManifest } from '../../sdk/typescript/src/models.ts';
+import type { CoverageDocument, Finding, ScanManifest } from '../../plugins/codex-security/mcp-app/src/models.ts';
 import { gitEnvironment } from '../src/targets.ts';
 
 export async function testDirectory(t: TestContext) {
@@ -39,9 +39,8 @@ export interface ScanFixture {
   sarifPath: string;
 }
 
-export const sampleSarif = new URL('./fixtures/completed-scan/exports/results.sarif', import.meta.url);
-
-export function completedScan(destination: string, revision: string): ScanFixture {
+export async function scanFixture(destination: string, revision: string): Promise<ScanFixture> {
+  await cp(new URL('./fixtures/completed-scan/', import.meta.url), destination, { recursive: true });
   const source = structuredClone(sampleManifest);
   const manifest = {...source, scan: {...source.scan, target: {...source.scan.target, kind: 'git_revision' as const, revision}}};
   return {

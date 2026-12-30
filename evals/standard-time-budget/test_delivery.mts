@@ -172,11 +172,6 @@ test("verified partial deliveries count once by the deadline, including new conf
     ],
   };
   const { baseline, candidate } = summarizeDelivery([input], 10);
-  // Confirmation at the deadline still counts even when completion is late.
-  assert.equal(baseline.withConfirmation, 1);
-  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
-  assert.equal(baseline.meanWaitForCompletionMs, 10);
-  assert.equal(baseline.meanCompletionMs, 11);
   assert.equal(baseline.confirmed, 4);
   assert.equal(baseline.attempts, 1);
   assert.equal(baseline.knownCostUsd, 4);
@@ -198,30 +193,18 @@ test("verified partial deliveries count once by the deadline, including new conf
   assert.throws(() => summarizeDelivery([input], 10), /trimmed identifier/);
 });
 
-test("waiting through the deadline includes scans that never deliver", () => {
-  const failed = pair("2");
-  failed.repository = "other";
-  failed.candidate = { completedMs: null, costsUsd: [1], reviews: [] };
-  const { baseline, candidate, byRepository } = summarizeDelivery(
-    [pair(), failed],
-    20,
-  );
+test("frequent cheap, fast repeats hide higher cost and longer waits after a failed retry", () => {
+  const pairs = ["1", "2", "3", "4"].map(pair);
+  for (const input of pairs) input.candidate.costsUsd = [0.5];
+  const failed = pairs[3];
+  failed.revision = "b";
+  failed.candidate = { completedMs: null, costsUsd: [1, 1], reviews: [] };
+  const { baseline, candidate, equalRevisionWait, equalRevisionCost } =
+    summarizeDelivery(pairs, 14);
   assert.equal(candidate.meanFirstConfirmedMs, 8);
   assert.equal(baseline.meanFirstConfirmedMs, 10);
-  assert.equal(candidate.meanWaitForFirstConfirmedMs, 14);
   assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
-  assert.equal(candidate.meanWaitForCompletionMs, 14.5);
   assert.equal(baseline.meanWaitForCompletionMs, 11);
-  assert.equal(byRepository.other.candidate.meanWaitForFirstConfirmedMs, 20);
-  assert.equal(byRepository.other.candidate.meanWaitForCompletionMs, 20);
-});
-
-test("frequent fast repeats can hide a slower revision", () => {
-  const failed = pair("4");
-  failed.revision = "b";
-  failed.candidate = { completedMs: null, costsUsd: [1], reviews: [] };
-  const runs = [pair("1"), pair("2"), pair("3"), failed];
-  const { candidate, equalRevisionWait } = summarizeDelivery(runs, 14);
   assert.equal(candidate.meanWaitForFirstConfirmedMs, 9.5);
   assert.equal(candidate.meanWaitForCompletionMs, 10.25);
   assert.deepEqual(equalRevisionWait, {
@@ -233,12 +216,37 @@ test("frequent fast repeats can hide a slower revision", () => {
     },
   });
 
+  assert.equal(baseline.knownCostUsd, 4);
+  assert.equal(candidate.knownCostUsd, 3.5);
+  assert.equal(baseline.costPerConfirmedUsd, 0.25);
+  assert.equal(candidate.costPerConfirmedUsd, 3.5 / 15);
+  assert.partialDeepStrictEqual(equalRevisionCost, {
+    baselineMeanUsd: 1,
+    candidateMeanUsd: 1.25,
+    baselinePerConfirmedUsd: 0.25,
+    candidatePerConfirmedUsd: 0.5,
+    changeFraction: 0.25,
+  });
+  assert.deepEqual(equalRevisionCost.omissions, [
+    { repository: "sample", revision: "a", pairs: 3, changeWithoutRevision: 1 },
+    {
+      repository: "sample",
+      revision: "b",
+      pairs: 1,
+      changeWithoutRevision: -0.5,
+    },
+  ]);
+
   // Identical revision labels in different repositories are separate samples.
   failed.repository = "other";
   failed.revision = "a";
+  const { other } = summarizeDelivery(pairs, 20).byRepository;
+  assert.equal(other.candidate.meanWaitForFirstConfirmedMs, 20);
+  assert.equal(other.candidate.meanWaitForCompletionMs, 20);
+
   failed.candidate.reviews = [review("a", 0)];
   const { equalRevisionWait: partial, byRepository } = summarizeDelivery(
-    runs,
+    pairs,
     14,
   );
   assert.equal(byRepository.other.candidate.meanWaitForFirstConfirmedMs, 0);
@@ -246,6 +254,19 @@ test("frequent fast repeats can hide a slower revision", () => {
   assert.equal(partial.revisions, 2);
   assert.equal(partial.candidate.meanWaitForFirstConfirmedMs, 4);
   assert.equal(partial.candidate.meanWaitForCompletionMs, 11.5);
+});
+
+test("partial delivery and late completion use independent clocks", () => {
+  const input = pair();
+  input.candidate.completedMs = null;
+  input.candidate.reviews = [review("a", 0)];
+  const { baseline, candidate } = summarizeDelivery([input], 10);
+  assert.equal(candidate.meanWaitForFirstConfirmedMs, 0);
+  assert.equal(candidate.meanWaitForCompletionMs, 10);
+  assert.equal(baseline.meanWaitForFirstConfirmedMs, 10);
+  assert.equal(baseline.withConfirmation, 1);
+  assert.equal(baseline.meanWaitForCompletionMs, 10);
+  assert.equal(baseline.meanCompletionMs, 11);
 });
 
 test("separate repositories retain empty controls and unknown ratios", () => {
@@ -382,33 +403,6 @@ test("each severity includes only revisions with known cases at that severity", 
   });
 });
 
-test("repeated scans can reverse the cost comparison across revisions", () => {
-  const pairs = ["1", "2", "3", "4"].map(pair);
-  for (const input of pairs) input.candidate.costsUsd = [0.5];
-  pairs[3].revision = "b";
-  pairs[3].candidate = { completedMs: null, costsUsd: [1, 1], reviews: [] };
-  const result = summarizeDelivery(pairs, 12);
-  assert.equal(result.baseline.knownCostUsd, 4);
-  assert.equal(result.candidate.knownCostUsd, 3.5);
-  const costs = result.equalRevisionCost;
-  assert.equal(costs.baselineMeanUsd, 1);
-  assert.equal(costs.candidateMeanUsd, 1.25);
-  assert.equal(costs.changeFraction, 0.25);
-  assert.equal(result.baseline.costPerConfirmedUsd, 0.25);
-  assert.equal(result.candidate.costPerConfirmedUsd, 3.5 / 15);
-  assert.equal(costs.baselinePerConfirmedUsd, 0.25);
-  assert.equal(costs.candidatePerConfirmedUsd, 0.5);
-  assert.deepEqual(costs.omissions, [
-    { repository: "sample", revision: "a", pairs: 3, changeWithoutRevision: 1 },
-    {
-      repository: "sample",
-      revision: "b",
-      pairs: 1,
-      changeWithoutRevision: -0.5,
-    },
-  ]);
-});
-
 test("separate repositories with the same revision and keep missing retry costs unknown", () => {
   const other = pair();
   other.repository = "other";
@@ -445,8 +439,10 @@ test("reject duplicate pairs and cases, conflicting verdicts and invalid measure
     () => summarizeDelivery([pair(), pair()], 10),
     /Duplicate delivery pair/,
   );
+  const repeat = pair("2");
+  repeat.revision = "a ";
   assert.throws(
-    () => summarizeDelivery([pair(), { ...pair("2"), revision: "a " }], 10),
+    () => summarizeDelivery([pair(), repeat], 10),
     /trimmed identifier/,
   );
   const known = pair();
@@ -506,7 +502,7 @@ test("planned scoring rejects substitutions and incomplete schedules", () => {
   );
 });
 
-test("planned delivery cannot omit a failed pair or drop a frozen critical case", () => {
+test("a failed pair and every frozen case must still count toward recall", () => {
   const phase = plan("1", "2");
   const frozen = [pair(), pair("2")];
   const failed = pair("2");
@@ -517,16 +513,15 @@ test("planned delivery cannot omit a failed pair or drop a frozen critical case"
   );
   failed.known.shift();
   const results = [failed, pair()];
-  assert.equal(
-    summarizePlannedDelivery(phase, results, 12).candidate.critical.recall,
-    1,
-  );
+  const unfrozen = () => summarizePlannedDelivery(phase, results, 12).candidate;
+  assert.equal(unfrozen().critical.recall, 1);
   const score = () => summarizePlannedDelivery(phase, results, 12, frozen);
   assert.throws(score, /Changed case list/);
   failed.known.push({ issueId: "a", severity: "low" });
   assert.throws(score, /Changed case list/);
   failed.known = pair().known.reverse();
   const { candidate, losses } = score();
+  assert.deepEqual(unfrozen(), candidate);
   assert.equal(candidate.critical.recall, 0.5);
   assert.equal(candidate.missingCosts, 1);
   assert.equal(losses.filter((x) => x.severity === "critical").length, 1);

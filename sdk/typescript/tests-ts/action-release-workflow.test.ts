@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { gitText, writeSource } from "./support/shell.js";
+import { git as fixtureGit } from "./git-fixture.js";
+import { writeSource } from "./support/shell.js";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
@@ -71,8 +72,7 @@ function fixture(includeAction = true) {
       readFileSync(new URL(`../../../${script}`, import.meta.url)),
     );
   }
-  const git = (...args: string[]) =>
-    gitText(args, { cwd: repository, stdio: "pipe" }).trim();
+  const git = (...args: string[]) => fixtureGit(repository, ...args);
   const write = (file: string, value: string) =>
     writeSource(repository, file, value);
   const json = (file: string, data: unknown) =>
@@ -84,8 +84,6 @@ function fixture(includeAction = true) {
     return git("rev-parse", "HEAD");
   }
   git("init");
-  git("config", "user.name", "Release Test");
-  git("config", "user.email", "release@example.invalid");
   git("config", "core.autocrlf", "false");
   git("config", "commit.gpgsign", "false");
   json("sdk/typescript/package.json", { name: packageName, version });
@@ -113,7 +111,16 @@ function fixture(includeAction = true) {
     },
     needs: {
       release: { outputs },
-      "action-verify": { outputs: {} },
+      "action-verify": {
+        outputs: {
+          "verified-attempt": "2",
+          "runtime-lock-artifact": "41",
+          "distribution-digest": "a".repeat(64),
+        },
+      },
+      "action-rebuild": {
+        outputs: { "distribution-artifact": "43" },
+      },
     },
   };
   const execute = releaseRunner(directory, context, {
@@ -192,12 +199,35 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
     path: "release-source",
     "persist-credentials": false,
   });
+  const artifacts = verification.steps!.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact@"),
+  );
+  expect(artifacts).toHaveLength(1);
+  expect(artifacts[0]?.with?.["path"]).toBe(
+    "release-source/github-action/runtime/package-lock.json",
+  );
+  expect(verification.outputs?.["runtime-lock-artifact"]).toBe(
+    `\${{ steps.${artifacts[0]!.id}.outputs.artifact-id }}`,
+  );
   expect(
     step(
       "action-rebuild",
       "Check Action distribution before publication",
     ).run?.trim(),
   ).toBe("npm run check-dist");
+  const distributions = rebuild.steps!.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact@"),
+  );
+  expect(distributions).toHaveLength(1);
+  const distribution = step(
+    "action-rebuild",
+    "Save independently rebuilt Action distribution",
+  );
+  expect(distributions[0]).toBe(distribution);
+  expect(distribution.with).toMatchObject({ archive: false });
+  expect(rebuild.outputs?.["distribution-artifact"]).toBe(
+    `\${{ steps.${distribution.id}.outputs.artifact-id }}`,
+  );
   const publicationCommands = publication
     .steps!.map((step) => step.run ?? "")
     .join("\n");
@@ -207,25 +237,13 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
 });
 
 test("rejects empty, multiple or nonnumeric Action artifact identifiers before downloading", () => {
-  const needs = {
-    release: { outputs: {} },
-    "action-verify": { outputs: { "distribution-digest": "a".repeat(64) } },
-    "action-rebuild": { outputs: {} },
-  };
-  const run = releaseRunner(directories.create("artifact IDs "), { needs });
+  const release = fixture();
+  const { needs } = release.context;
   for (const [job, upstream, key] of [
     ["action-rebuild", "action-verify", "runtime-lock-artifact"],
     ["action", "action-rebuild", "distribution-artifact"],
   ] as const) {
     const steps = jobs[job]!.steps!;
-    const uploads = jobs[upstream]!.steps!.filter((step) =>
-      step.uses?.startsWith("actions/upload-artifact@"),
-    );
-    expect(uploads).toHaveLength(1);
-    const upload = uploads[0]!;
-    expect(jobs[upstream]!.outputs?.[key]).toBe(
-      `\${{ steps.${upload.id}.outputs.artifact-id }}`,
-    );
     const download = steps.find((step) =>
       step.uses?.startsWith("actions/download-artifact@"),
     )!;
@@ -239,19 +257,14 @@ test("rejects empty, multiple or nonnumeric Action artifact identifiers before d
     expect(guard["continue-on-error"]).toBeFalsy();
     for (const id of ["", "1,2", "invalid", "0", "12"]) {
       Object.assign(needs[upstream].outputs, { [key]: id });
-      expect(run(flow, job, guard.name!).status).toBe(id === "12" ? 0 : 1);
+      expect(release.run(job, guard.name!).status).toBe(id === "12" ? 0 : 1);
     }
     if (job === "action") {
-      expect(upload.with?.["archive"]).toBe(false);
       expect(options["skip-decompress"]).toBe(true);
       needs["action-verify"].outputs["distribution-digest"] = "";
-      expect(run(flow, job, guard.name!).status).toBe(1);
-    } else {
-      expect(upload.with?.["path"]).toBe(
-        "release-source/github-action/runtime/package-lock.json",
-      );
+      expect(release.run(job, guard.name!).status).toBe(1);
+    } else
       expect(options["path"]).toBe("${{ runner.temp }}/action-runtime-lock");
-    }
   }
 });
 
@@ -316,13 +329,14 @@ ${validate.run}`,
   },
 );
 
-test("all jobs verify and reuse the same tagged distribution before any dependency install", () => {
+const jobsUsingDistribution = [verify, "action-rebuild", "action"];
+test("all jobs reuse the tagged distribution before installation and rebuild preserves its bytes", () => {
   const release = fixture();
   // A historical release can encode equivalent JSON differently from today's writer.
   const distribution = release.distribution(() =>
     release.json(action + "package.json", { name: "example-action", version }),
   );
-  for (const job of [verify, "action", "action-rebuild"]) {
+  for (const job of jobsUsingDistribution) {
     const steps = jobs[job]!.steps!;
     const install = steps.findIndex((s) => s.run?.includes("npm ci"));
     const check = step(job, reuse);
@@ -330,15 +344,14 @@ test("all jobs verify and reuse the same tagged distribution before any dependen
       expect(steps.indexOf(check)).toBeLessThan(install);
       expect(steps[install]?.if).toBeUndefined();
     }
-    // The rejection cases below exercise this shared guard across the three jobs.
-    expect(check.run).toBe(step(verify, reuse).run);
     expect(check["continue-on-error"]).toBeUndefined();
     expect(check.if).toBeUndefined();
     release.git("checkout", "--detach", release.source);
-    const { existing } = release.runSuccessfully(job, reuse);
+    const existing = release.runSuccessfully(job, reuse)["existing"]!;
     expect(existing).toBe("true");
-    release.context.steps.distribution.outputs.existing = existing!;
     expect(release.git("rev-parse", "HEAD")).toBe(distribution);
+    if (job === "action-rebuild")
+      release.context.steps.distribution.outputs.existing = existing;
   }
 
   const original = release.read(action + "package.json");
@@ -357,40 +370,35 @@ test("all jobs verify and reuse the same tagged distribution before any dependen
 const reviewed = "must preserve the reviewed release source";
 const scripts = { prepare: "node changed.mjs" };
 test.each([
+  ["package.json", { name: "example-action", version, scripts }, reviewed],
   [
-    verify,
-    "package.json",
-    { name: "example-action", version, scripts },
-    reviewed,
-  ],
-  [
-    "action-rebuild",
     "runtime/package.json",
     { dependencies: { [packageName]: version }, scripts },
     reviewed,
   ],
   [
-    verify,
     "runtime/package.json",
     { dependencies: { [packageName]: "99.1.3" } },
     "versions must agree",
   ],
   [
-    "action",
     "runtime/package-lock.json",
     runtimeLock("sha512-different"),
     "must install the verified npm release",
   ],
-  ["action", "src/index.ts", "changed", "outside release packaging"],
+  ["src/index.ts", "changed", "outside release packaging"],
 ] as const)(
-  "%s rejects unauthorized edits in %s (%j)",
-  (job, file, content, error) => {
+  "each job rejects unauthorized edits in %s (%j)",
+  (file, content, error) => {
     const release = fixture();
     release.distribution(() => release.json(action + file, content));
-    const result = release.run(job, reuse);
-    expect(result.status, job).not.toBe(0);
-    expect(result.stderr, job).toContain(error);
-    expect(result.outputs, job).toEqual({});
+    for (const job of jobsUsingDistribution) {
+      release.git("checkout", "--detach", release.source);
+      const result = release.run(job, reuse);
+      expect(result.status, job).not.toBe(0);
+      expect(result.stderr, job).toContain(error);
+      expect(result.outputs, job).toEqual({});
+    }
   },
 );
 
@@ -458,12 +466,24 @@ function prepareVerifiedArtifact(release: ReturnType<typeof fixture>) {
   });
   release.write(action + "build/sbom.cdx.json", assets[sbom]);
   const verified = release.runSuccessfully(verify, "distribution-identity");
-  release.context.needs[verify].outputs = bindValues(jobs[verify]!.outputs, {
+  const outputs = release.context.needs[verify].outputs;
+  const bound = bindValues(jobs[verify]!.outputs, {
     steps: {
       "distribution-identity": { outputs: verified },
       "runtime-lock": { outputs: { "artifact-id": "41" } },
     },
   });
+  expect(bound).toMatchObject({
+    "distribution-digest": verified["digest"],
+    "verified-attempt": "2",
+    "runtime-lock-artifact": "41",
+  });
+  Object.assign(outputs, bound);
+  const rebuilt = bindValues(jobs["action-rebuild"]!.outputs, {
+    steps: { "rebuilt-distribution": { outputs: { "artifact-id": "43" } } },
+  });
+  expect(rebuilt["distribution-artifact"]).toBe("43");
+  Object.assign(release.context.needs["action-rebuild"].outputs, rebuilt);
 
   // Place the rebuild's output where the writer will download it.
   const downloaded = join(release.directory, "action-rebuilt-distribution");

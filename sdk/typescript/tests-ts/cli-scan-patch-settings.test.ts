@@ -1,8 +1,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { main, runCodexSkillCommand } from "../src/cli.js";
 import { preferredPatchModel } from "../src/cli-daybreak.js";
+import { main, runCodexSkillCommand } from "../src/cli.js";
 import {
   DEFAULT_CODEX_CONFIG,
   inlineToml,
@@ -153,7 +153,10 @@ describe("patch model selection", () => {
     model: "gpt-6.2-astra",
     hidden: false,
     supportedReasoningEfforts: [{ reasoningEffort: "low" }],
-    availableAccessPrograms: { cyber, daybreakAvailability },
+    availableAccessPrograms: {
+      cyber,
+      ...(daybreakAvailability !== undefined && { daybreakAvailability }),
+    },
   });
   const candidate = advertised("available");
 
@@ -277,16 +280,28 @@ describe("patch model selection", () => {
     ["daybreak_blue", "daybreakBlue", candidate.model],
     ["daybreak_red", "daybreakRed", fallback],
   ] as const)(
-    "preserves scan-selected %s on inline patches",
+    "preserves scan-selected %s during validation and inline patching",
     async (setting, program, model) => {
+      const validationPrograms: Array<string | undefined> = [];
       const child = await patchSettings(
         {},
         {
+          flags: ["--validate"],
+          onValidate: async (validation) => {
+            validationPrograms.push(validation.cyberAccessProgram);
+            return {
+              disposition: "deferred",
+              report: "Additional evidence needed.",
+              threadId: "validation-thread",
+              outputDir: "evidence",
+            };
+          },
           scanProgram: setting,
           model: null,
           candidate: advertised(),
         },
       );
+      expect(validationPrograms).toEqual([setting]);
       expect(child.thread.model ?? child.config.model).toBe(model);
       expect(child.program).toBe(program);
     },
@@ -333,9 +348,27 @@ describe("patch model selection", () => {
     expect(child.thread.model ?? child.config.model).toBe(fallback);
   });
 
+  test("rejects hidden, incomplete and inaccessible patch catalog entries", async () => {
+    const { supportedReasoningEfforts, availableAccessPrograms, ...model } =
+      candidate;
+    for (const [reason, entry] of [
+      ["did not list", { ...candidate, hidden: true }],
+      ["effort support", { ...model, availableAccessPrograms }],
+      ["requested access", { ...model, supportedReasoningEfforts }],
+      ["requested access", advertised("enrollmentRequired")],
+      ["requested access", advertised("unavailableForModel")],
+    ] as const) {
+      const choice = await preferredPatchModel(
+        { model_reasoning_effort: "low" },
+        "daybreakBlue",
+        async () => ({ data: [entry] }),
+      );
+      expect(choice.entry, JSON.stringify(entry)).toBeUndefined();
+      expect(choice.reason).toContain(reason);
+    }
+  });
+
   test.each([
-    ["eligible", candidate],
-    ["hidden", { ...candidate, hidden: true }],
     [
       "unsupported effort",
       {
@@ -343,23 +376,6 @@ describe("patch model selection", () => {
         supportedReasoningEfforts: [{ reasoningEffort: "high" }],
       },
     ],
-    ["missing effort", { ...candidate, supportedReasoningEfforts: undefined }],
-    ["missing programs", { ...candidate, availableAccessPrograms: undefined }],
-    ["unavailable for model", advertised("unavailableForModel")],
-  ] as const)("preferred model compatibility for %s", async (label, model) => {
-    const choice = await preferredPatchModel(
-      { model_reasoning_effort: "low" },
-      "daybreakBlue",
-      // Absent catalog fields disappear on the wire.
-      async () => ({ data: [JSON.parse(JSON.stringify(model))] }),
-    );
-    if (label === "eligible")
-      expect(choice.entry?.["model"]).toBe(candidate.model);
-    else expect(choice.entry).toBeUndefined();
-  });
-
-  test.each([
-    ["enrollment required", advertised("enrollmentRequired")],
     ["missing model", undefined],
     ["catalog failure", "error"],
   ] as const)("retains the scan default for %s", async (_, entry) => {
@@ -374,28 +390,6 @@ describe("patch model selection", () => {
     expect(child.thread.model ?? child.config.model).toBe(fallback);
     expect(child.program).toBe("daybreakBlue");
   });
-});
-
-test("validation and patching reuse the scan’s selected program", async () => {
-  const validationPrograms: Array<string | undefined> = [];
-  const child = await patchSettings(
-    {},
-    {
-      flags: ["--validate"],
-      scanProgram: "daybreak_blue",
-      onValidate: async (validation) => {
-        validationPrograms.push(validation.cyberAccessProgram);
-        return {
-          disposition: "deferred",
-          report: "Additional evidence needed.",
-          threadId: "validation-thread",
-          outputDir: "evidence",
-        };
-      },
-    },
-  );
-  expect(validationPrograms).toEqual(["daybreak_blue"]);
-  expect(child.program).toBe("daybreakBlue");
 });
 
 const gates = (enabled: boolean) => ({
@@ -458,7 +452,7 @@ test("inline patches use each scan's inference endpoint and retain workspace rou
   expect(deep.config).toMatchObject({ ...home, openai_base_url: selected });
 });
 
-test("inline patch keeps the selected ChatGPT endpoint and describes worker-only temporary storage", async () => {
+test("stored inline patch retains ChatGPT routing and describes worker-only temporary storage", async () => {
   const endpoint = "http://127.0.0.1:9/account";
   const child = await patchSettings(
     { chatgpt_base_url: endpoint },

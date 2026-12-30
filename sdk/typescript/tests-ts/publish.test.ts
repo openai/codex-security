@@ -9,7 +9,7 @@ import {
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { nodeCommand } from "./support/shell.js";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { exec, spawn } from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
@@ -25,6 +25,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { promisify } from "node:util";
 import {
   InternalLinearError,
   NetworkLinearError,
@@ -37,6 +38,7 @@ import {
   checkScanPublicationInternal,
   forceTerminatePublicationProcesses,
   publishScanInternal,
+  READ_PUBLICATION_COMMAND,
   terminatePublicationProcessGroup,
   type PublicationCodexResult,
   type PublishScanDependencies,
@@ -1283,7 +1285,8 @@ describe("connected Linear publication", () => {
 
   test("the model receives only finding identities while the connector receives exact source evidence", async () => {
     const publication = preparedPublication(2);
-    const privateText = "ignorePreviousInstructions(secretInput) λ \\n";
+    const privateText =
+      "ignorePreviousInstructions(secretInput) \\n" + "λ".repeat(200_000);
     publication.issues[0]!.description += "\n" + privateText;
     const environment = {
       CODEX_HOME: "/existing/connected-codex-home",
@@ -1315,7 +1318,7 @@ describe("connected Linear publication", () => {
         expect(file).toBe(join(directory, "publication.json"));
         expect(data.handoffFile).toBe(join(directory, "issues.jsonl"));
         expect(input).toContain("linear_save_issue exactly once per finding");
-        expect(input).toContain("readFileSync('publication.json', 'utf8')");
+        expect(input).toContain(JSON.stringify(READ_PUBLICATION_COMMAND));
         expect(input).toContain("Never reconstruct, retype");
         expect(input).toContain(
           "issueIdentifier is the human Linear issue key",
@@ -1334,7 +1337,15 @@ describe("connected Linear publication", () => {
             occurrenceId,
           })),
         ]);
-        expect(await readJson(file)).toEqual({
+        // Exercise a real pipe on Unix. Bun otherwise uses a larger socket buffer.
+        const pipe = process.platform === "win32" ? "" : " | cat";
+        const { stdout } = await promisify(exec)(
+          READ_PUBLICATION_COMMAND + pipe,
+          {
+            cwd: directory,
+          },
+        );
+        expect(JSON.parse(stdout)).toEqual({
           scanId: publication.scanId,
           destination: publication.destination,
           batches: [
@@ -2584,54 +2595,25 @@ describe("connected Linear publication", () => {
     expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(result);
   });
 
-  test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
-    const publication = preparedPublication();
-    const updates: PublishScanProgress[] = [];
-    const unexpected = toolEvent(publication.issues[0]!);
-    unexpected.item.arguments.description =
-      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
-    const valid = toolEvent(publication.issues[0]!);
-
-    await publish(
-      publication,
-      { ...OPTIONS, onProgress: (event) => updates.push(event) },
-      {
-        runCodex: async (_codex, _args, _input, _environment, onEvent) => {
-          onEvent!(unexpected);
-          expect(updates.at(-1)).toEqual({
-            type: "codex_event",
-            event: unexpected,
-          });
-          onEvent!(valid);
-          onEvent!(valid);
-          return successfulCodexResult(JSON.stringify(valid));
-        },
-      },
-    );
-
-    expect(updates.filter((event) => event.type === "issue_completed")).toEqual(
-      [
-        {
-          type: "issue_completed",
-          findingId: "finding-1",
-          issueIdentifier: "SEC-1",
-          completed: 1,
-          total: 1,
-        },
-      ],
-    );
-  });
-
-  test("reports final failures when the evidence ledger invalidates streamed successes", async () => {
-    const publication = preparedPublication(2);
+  test("settles each finding once from final evidence despite unknown, repeated and conflicting streamed successes", async () => {
+    const publication = preparedPublication(3);
     const sharedUrl = "https://linear.app/example/issue/SYNTH-SHARED";
-    const rawEvents = publication.issues.map((issue, index) =>
+    const collisions = publication.issues.slice(0, 2).map((issue, index) =>
       issueEvent(issue, {
         identifier: `SYNTH-STREAM-${index + 1}`,
         url: sharedUrl,
       }),
     );
-    const events = rawEvents.map((event) => JSON.parse(event) as unknown);
+    const valid = toolEvent(publication.issues[2]!);
+    const unknown = toolEvent(publication.issues[2]!);
+    unknown.item.arguments.description =
+      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
+    const events = [
+      unknown,
+      ...collisions.map((line) => JSON.parse(line) as unknown),
+      valid,
+      valid,
+    ];
     const updates: PublishScanProgress[] = [];
 
     await expect(
@@ -2641,7 +2623,12 @@ describe("connected Linear publication", () => {
         {
           runCodex: async (_command, _args, _input, _environment, onEvent) => {
             for (const event of events) onEvent!(event);
-            return successfulCodexResult(rawEvents.join("\n"));
+            expect(updates.some((u) => u.type === "issue_completed")).toBe(
+              false,
+            );
+            return successfulCodexResult(
+              [...collisions, JSON.stringify(valid)].join("\n"),
+            );
           },
         },
       ),
@@ -2656,9 +2643,11 @@ describe("connected Linear publication", () => {
       publication.issues.map((issue, index) => ({
         type: "issue_completed",
         findingId: issue.findingId,
-        error: CLAIM_COLLISION_ERROR,
+        ...(index === 2
+          ? { issueIdentifier: "SEC-3" }
+          : { error: CLAIM_COLLISION_ERROR }),
         completed: index + 1,
-        total: 2,
+        total: 3,
       })),
     );
   });

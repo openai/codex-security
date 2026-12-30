@@ -21,9 +21,7 @@ function renderer() {
    querySelector(selector){return selector==='#viewport' ? element('viewport') : null;},
    cloneNode(){
     const viewport={...element('viewport'),attributes:new Map(element('viewport').attributes)};
-    // Only collect the appended SVG footer. The browser smoke test checks
-    // the cloned map, including removal of interactive attributes.
-    return {...this,innerHTML:'',attributes:new Map(this.attributes),querySelector:selector=>selector==='#viewport' ? viewport : null,
+    return {...this,attributes:new Map(this.attributes),querySelector:selector=>selector==='#viewport' ? viewport : null,
      querySelectorAll:()=>[],
      insertAdjacentHTML(_,html){this.innerHTML+=html;}};
    }
@@ -37,7 +35,7 @@ function renderer() {
  const context=vm.createContext({document:{getElementById:element,querySelector:element,addEventListener(type,handler){handlers[type]=handler;},activeElement:null},window:{addEventListener(){}},location,history:{replaceState(_a,_b,h){location.hash=h;}},URLSearchParams,XMLSerializer:class {serializeToString(e){exported=e;return e.innerHTML;}}});
  for (const code of scripts) vm.runInContext(code,context);
  const api = vm.runInContext(
-  '({model:M, scenario:M.scenarios[0], state, render, exportMapSvg, readHash, measureSvgText, transform, effectCard})',
+  '({model:M, scenario:M.scenarios[0], state, render, svg:exportMapSvg, readHash, measureSvgText, transform, effectCard})',
   context,
  );
  return {
@@ -45,8 +43,8 @@ function renderer() {
   select(changes) { Object.assign(api.state, changes); api.render(); },
   get map() { return element('map').innerHTML; },
   get trace() { return element('trace').innerHTML; },
-  footer() { return api.exportMapSvg().replace(/<[^>]+>/g,' ').replace(/\s+/g,' '); },
   get exported() { return exported; },
+  change:(id,value)=>handlers.change({target:{id,value}}),
   click:(attrs={})=>handlers.click({target:{id:attrs.id || '',dataset:attrs.dataset || {},hasAttribute:key=>key in attrs,closest(){return this;}}})};
 }
 function twoStepRenderer() {
@@ -59,12 +57,11 @@ test('source and route changes clear stale controls from the view, hash and expo
   const r=renderer();
   assert.match(r.map,/data-barrier="true"/);
   r.select({...selection, tab:'controls'});
-  for(const output of [r.map,r.trace])
+  const svg=r.svg();
+  for(const output of [r.map,svg,r.trace])
    assert.doesNotMatch(output,/Role denied|Scoped barrier|data-barrier="true"/);
   assert.doesNotMatch(r.location.hash,/control=|preview=/);
-  const footer=r.footer();
-  assert.match(footer,caption);
-  assert.doesNotMatch(footer,/Identity established|Scoped barrier/);
+  assert.match(svg,caption);
   r.select({source:'one', route:'r'});
   assert.match(r.map,/data-barrier="true"/);
  }
@@ -105,13 +102,13 @@ test('branch evidence remains inspectable with route context, control reach and 
  r.scenario.controls[0].effect.arrival=false;
  r.render();
  assert.match(r.trace,/data-route-branch="0" data-path-state="unreached"/);
- r.select({source:'two'});
+ r.change('source-select','two');
  trace=r.trace;
  assert.match(trace,/data-route-branch="0" data-path-state="active"/);
  assert.match(trace,/Active[^<]*Before step 1: Call/);
  assert.match(trace,/data-evidence="branch-proof"/);
  assert.match(r.map,/data-edge="auth" data-path-state="active"/);
- r.select({route:'other'});
+ r.change('route-select','other');
  trace=r.trace;
  assert.doesNotMatch(trace,/data-evidence="branch-proof"/);
  assert.match(trace,/data-evidence="other-proof"/);
@@ -130,11 +127,10 @@ test('branch evidence reports occurrence reach independently of shared edge high
   {edges:['decision-auth','shared'],beforeStep:1,evidence:['decision']}];
  r.render();
  assert.match(r.map,/data-edge="shared" data-path-state="active"/);
- const trace=r.trace;
- assert.match(trace,/data-route-branch="0" data-path-state="active"/);
- assert.match(trace,/data-route-branch="1" data-path-state="unreached"/);
- assert.match(trace,/data-evidence="early"/);
- assert.match(trace,/data-evidence="decision"/);
+ const branches=[...r.trace.matchAll(/data-route-branch="(\d+)" data-path-state="(\w+)"(.*?)<\/section>/gs)];
+ assert.deepEqual(branches.map(([,id,state,html])=>[
+  id,state,...Array.from(html.matchAll(/data-evidence="([^"]+)"/g),m=>m[1]),
+ ]), [['0','active','early'],['1','unreached','decision']]);
  r.scenario.controls[0].effect.arrival=true;
  r.model.edges.push({id:'reply',from:'c',to:'b',points:[[400,65],[300,65]],label:'Policy reply',labelX:350,labelY:80},
   {id:'write',from:'b',to:'d',points:[[300,75],[600,75]],label:'Write',labelX:450,labelY:95});
@@ -146,7 +142,7 @@ test('branch evidence reports occurrence reach independently of shared edge high
  assert.match(r.map,/data-edge="reply" data-path-state="active"/);
  assert.match(r.map,/data-edge="write" data-path-state="unreached"/);
 });
-test('scenario selection retains primary architecture beneath the route and barrier',()=>{
+test('scenario selection retains primary architecture beneath the route and barrier, including SVG',()=>{
  const r=renderer();
  r.model.edges.push({id:'bc',from:'b',to:'c',points:[[300,50],[400,50]],label:'context',labelX:350,labelY:40},
  {id:'ac',from:'a',to:'c',points:[[100,60],[400,60]],label:'extra',labelX:250,labelY:60});
@@ -161,6 +157,7 @@ test('scenario selection retains primary architecture beneath the route and barr
  assert.match(map,/data-edge="bc" data-path-state="context"/);
  assert.doesNotMatch(map,/data-edge="ac"/);
  assert.ok(map.indexOf('data-edge="bc"') < map.indexOf('data-edge="ab"'), 'draw selected route over context');
+ assert.match(r.svg(),/data-edge="bc" data-path-state="context"/);
  assert.equal(r.elements.get('edge-context').hidden,false);
  r.click({id:'edge-context'});
  assert.match(r.map,/data-edge="ac"/);
@@ -207,7 +204,7 @@ test('arrival keeps incoming delivery and owner visible, stops navigation, and e
  assert.match(r.map,/data-edge="bc" data-path-state="unreached"/);
  assert.match(r.map,/data-edge="ac" data-path-state="context"/);
  assert.match(r.map,/data-barrier="true" data-arrival="true"/);
- assert.match(r.footer(),/decision after arrival/);
+ assert.ok(r.svg().includes(r.map), 'export retains the complete selected map');
  assert.match(r.map,/decision after arrival/);
  assert.doesNotMatch(r.map,/data-route-part="unreached"/);
  r.select({source:'two'});
@@ -232,13 +229,13 @@ test('data-only block leaves ordinary navigation and SVG flow active and shows t
  assert.match(r.map,/data-barrier="false"/);
  assert.match(r.map,/this effect leaves traffic open/);
  r.select({tab:'path'});
- const footer=r.footer();
- for(const output of [r.trace,footer]) {
+ const svg=r.svg();
+ for(const output of [r.trace,svg]) {
   assert.match(output,/Assessment context/);
   assert.match(output,/existing gateway strips the credential/);
   assert.doesNotMatch(output,/before control effects/);
  }
- assert.match(footer,/Ordinary request still proceeds/);
+ assert.match(svg,/Ordinary request still proceeds/);
 });
 test('revisiting the same destination keeps only work from successful deliveries', () => {
  const r = renderer();
@@ -270,18 +267,17 @@ test('revisiting the same destination keeps only work from successful deliveries
  first.effect.outcome='limits';
  r.select({proposal:null, control:null});
  assert.match(r.map,/data-control-inspect="scoped"/);
- assert.match(r.map,/data-edge="write" data-path-state="active"/);
+ assert.match(r.svg(),/data-edge="write" data-path-state="active"/);
 });
 test('SVG explains both continuing prevention and a separate active barrier',()=>{
  const r=renderer();
- r.scenario.controls.push({id:'redact',kind:'existing',title:'Remove credential',description:'Remove credential',effect:{outcome:'blocks',basis:'declared',traffic:'continues',label:'Credential withheld',reason:'No disclosure',conditions:'Redaction enforced',residual:'Ordinary processing continues'}});
+ r.scenario.controls.push({id:'redact',kind:'existing',title:'Remove credential',description:'Remove credential',evidence:['ev'],effect:{outcome:'blocks',basis:'declared',traffic:'continues',label:'Credential withheld',reason:'No disclosure',conditions:'Redaction enforced',residual:'Ordinary processing continues'}});
  r.render();
- const text=r.footer();
- assert.match(r.map,/Role denied/);
- assert.match(text,/Identity established/);
- assert.match(text,/Credential withheld/);
- assert.match(text,/Ordinary processing continues/);
- assert.match(text,/Redaction enforced/);
+ const svg=r.svg();
+ const text=svg.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ');
+ assert.match(svg,/Role denied/);
+ assert.match(text,/Denied\. Identity established Other callers/);
+ assert.match(text,/Credential withheld\. Redaction enforced Ordinary processing continues/);
  assert.match(text,/A separate barrier may stop the flow before this effect occurs/);
 });
 test('actual renderer respects unordered empty edge overrides and exports relationship scope',()=>{
@@ -292,17 +288,17 @@ test('actual renderer respects unordered empty edge overrides and exports relati
  r.select({source:'two'});
  assert.match(r.map,/data-node="a"[^>]*data-path-state="context"/);
  assert.match(r.map,/data-node="c"[^>]*data-path-state="active"/);
- assert.match(r.footer(),/supplied for selected starting position; order unestablished/);
+ assert.match(r.svg(),/supplied for selected starting position; order unestablished/);
  delete r.model.scenarios[1].sources[1].relatedEdges;
  r.render();
  assert.match(r.map,/data-edge="ab" data-path-state="active"/);
  assert.match(r.trace,/Relationship highlights retain the scenario set/);
- assert.match(r.footer(),/supplied for selected starting position; order unestablished/);
+ assert.match(r.svg(),/supplied for selected starting position; order unestablished/);
  delete r.model.scenarios[1].sources[0].relatedNodes;
  r.select({source:'one'});
  assert.match(r.map,/data-edge="ab" data-path-state="context"/);
  assert.match(r.trace,/relationships are supplied for this source/i);
- assert.match(r.footer(),/Related components: shared scenario set; order unestablished/);
+ assert.match(r.svg(),/Related components: shared scenario set; order unestablished/);
  assert.doesNotMatch(r.location.hash,/route=/);
 });
 
@@ -314,7 +310,7 @@ test('inspected control locus is visible and exported independently of the norma
  assert.ok(node);assert.match(node,/data-route-role="transit"/);
  assert.match(node,/data-control-owner="scoped"/);assert.match(node,/selected control locus: Scoped barrier/);
  assert.match(r.trace,/C marks the selected control locus/);
- assert.match(r.footer(),/C badge: selected control locus/);
+ assert.match(r.svg(),/C badge: selected control locus/);
  r.select({source:'two'});
  assert.doesNotMatch(r.map,/data-control-owner="scoped"/);
 });
@@ -328,20 +324,18 @@ test('neutral transport retains baseline and preview content through navigation,
  s.controls.push({id:'redact',title:'Remove credential',description:'Remove credential before sending.',kind:'proposed',nodes:['a'],effect:{outcome:'blocks',basis:'hypothetical',traffic:'continues',label:'Credential withheld',reason:'The request carries no credential.',conditions:'If redaction is enforced.',residual:'Ordinary request continues.'}});
  r.select({control:null});
  assert.match(r.trace,/baseline the request carries a credential/);
- assert.match(r.footer(),/Assessment context/);
+ assert.match(r.svg(),/Assessment context/);
  r.click({'data-control':true,dataset:{control:'redact'}});
  assert.equal(r.state.proposal,'redact');
  r.click({id:'next'});
  assert.equal(r.state.step,0);
  const trace=r.trace;
  assert.match(trace,/Assessment context/);assert.match(trace,/The request carries no credential/);assert.match(trace,/The request reaches the recipient/);
- let footer=r.footer();assert.match(footer,/Assessment context/);assert.match(footer,/Ordinary request continues/);
- assert.match(r.map,/data-edge="ab" data-path-state="active"/);
+ let svg=r.svg();assert.match(svg,/Assessment context/);assert.match(svg,/Ordinary request continues/);assert.match(svg,/data-edge="ab" data-path-state="active"/);
  r.click({'data-control':true,dataset:{control:'redact'}});
  assert.equal(r.state.proposal,null);assert.equal(r.state.step,-1);
  assert.doesNotMatch(r.location.hash,/preview=/);
- footer=r.footer();assert.match(footer,/Assessment context/);assert.doesNotMatch(footer,/Credential withheld|Ordinary request continues/);
- assert.match(r.map,/data-edge="ab" data-path-state="active"/);
+ svg=r.svg();assert.match(svg,/Assessment context/);assert.doesNotMatch(svg,/Credential withheld|Ordinary request continues/);assert.match(svg,/data-edge="ab" data-path-state="active"/);
 });
 
 test('later-authored crossing inactive paths and their labels paint below active routes in the map',()=>{
@@ -405,7 +399,7 @@ test('proposed control headings, markers and cards stay concise while preserving
  r.scenario.controls=[{id:'proposal',kind:'proposed',title:'Admission policy',description:'Check the caller before admission',effect:{outcome:'blocks',basis:'hypothetical',step:1,edge:'ab',label:'Denied',reason:'Unauthorized caller denied',conditions:'Caller identity established and policy enforced',residual:'Authorized callers remain',marker:{at:.5,x:20,y:120,w:180}}}];
  r.select({proposal:'proposal', control:'proposal', tab:'controls'});
  assert.match(r.trace,/>Proposed controls</);
- for (const output of [r.trace,r.map,r.footer()]) {
+ for (const output of [r.trace,r.map,r.svg()]) {
   assert.match(output,/Proposed control/);assert.match(output,/Would block/);
  }
  assert.match(r.trace,/Caller identity established and policy enforced/);
@@ -461,7 +455,7 @@ test('SVG export retains dimensions and fonts while clearing only the clone tran
  r.state.zoom=2;
  r.transform();
  const viewport=r.elements.get('viewport'), transform=viewport.getAttribute('transform');
- r.footer();
+ r.svg();
  const exported=r.exported, height=Number(exported.getAttribute('height'));
  assert.equal(exported.getAttribute('xmlns'),'http://www.w3.org/2000/svg');
  assert.equal(exported.getAttribute('width'),'700');
@@ -492,24 +486,23 @@ test('markerless controls retain their evidence qualifications in the export foo
   Object.assign(effect,{outcome,basis});
   r.render();
   assert.match(r.trace,caption);
-  assert.match(r.footer(),caption);
+  assert.match(r.svg(),caption);
  }
 });
-test('the inspector shows full subtitles shortened in the diagram',()=>{
+test('switching inspected nodes shows full subtitles, then both authorized roles and their evidence',()=>{
  const r=renderer();
- r.model.nodes[1].subtitle='Workspace.Record.'.repeat(8)+'<3>';
- r.select({node:'b'});
+ r.model.nodes[2].subtitle='Workspace.Record.'.repeat(8)+'<3>';
+ r.select({node:'c'});
  assert.ok(r.elements.get('inspector').innerHTML.includes('Workspace.Record.'.repeat(8)+'&lt;3&gt;'));
-});
-
-test('actor inspection retains every authorized role and its evidence',()=>{
- const r=renderer();
- r.model.evidence.push({id:'approver',label:'Policy A'},{id:'requester',label:'Policy B'});
- r.model.participants=[{id:'approve',node:'b',kind:'authorized-user',label:'Approver',evidence:['approver']},
-  {id:'request',node:'b',kind:'authorized-user',label:'Requester',evidence:['requester']}];
+ r.model.nodes[1].kind='actor';
+ r.model.evidence.push({id:'approver',label:'Policy A',quote:'Source'},{id:'requester',label:'Policy B',quote:'evidence'});
+ r.model.participants=[{id:'approve',node:'b',kind:'authorized-user',label:'Approver',description:'Approves requests',evidence:['approver']},
+  {id:'request',node:'b',kind:'authorized-user',label:'Requester',description:'Submits requests',evidence:['requester']}];
  r.select({node:'b'});
  const inspector=r.elements.get('inspector').innerHTML;
- for (const label of ['Approver','Requester','Policy A','Policy B']) assert.ok(inspector.includes(label),label);
+ assert.doesNotMatch(inspector,/Workspace\.Record/);
+ for (const label of ['Approver','Requester','data-evidence="approver">Policy A','data-evidence="requester">Policy B'])
+  assert.ok(inspector.includes(label),label);
 });
 
 test('review priority does not hide a supplied severity',()=>{

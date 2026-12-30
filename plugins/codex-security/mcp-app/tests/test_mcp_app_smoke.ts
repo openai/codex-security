@@ -1,3 +1,4 @@
+import { fixtureGit, gitFixtureEnv } from "./support/git-fixture.mjs";
 import { continuumAssessmentVersion } from "../src/standalone-validation.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
 import {
@@ -7,7 +8,6 @@ import {
 } from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { readJson, writeJson } from "./support/json.ts";
-import { gitText } from "../scripts/git.mjs";
 import { assertNoError } from "./assertions.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
@@ -43,10 +43,7 @@ const choice = {
     { label: "Cancel", description: "Stop scan." },
   ],
 };
-const continuationQuestion = {
-  name: "request_codex_security_user_input",
-  arguments: { questions: [choice] },
-};
+const requestInput = "request_codex_security_user_input";
 
 const mcpAppRoot = path.resolve(import.meta.dirname, "..");
 const sdkRoot = path.resolve(mcpAppRoot, "../../../sdk/typescript");
@@ -231,6 +228,7 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
     "codex-security"
   ];
   assert.equal(config.command, "./scripts/launch_codex_security_mcp");
+  assert.equal(path.resolve(pluginRoot, config.cwd ?? "."), pluginRoot);
   assert.deepEqual(config.args, ["--stdio"]);
   assert.equal(config.tool_timeout_sec, 349_200);
   const forwardedEnvironment = new Set(config.env_vars);
@@ -297,9 +295,8 @@ test("the packaged stdio configuration forwards credentials, runtime paths and s
   );
 });
 
-test("the stdio catalog grants only the intended model and app capabilities", async (t) => {
-  const { stateDir, connect } = await fixture(t);
-  const { initialized, listTools } = await connect();
+test("the managed launcher exposes the intended stdio catalog without a system runtime", async (t) => {
+  const { initialized, listTools, read, stateDir } = await managedLauncher(t);
   assert.equal(initialized.serverInfo.name, "codex-security");
   assert.equal(initialized.serverInfo.title, "Codex Security");
   assert.equal(
@@ -327,10 +324,11 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   const roles = {
     model: [
       daybreak,
+      getContext,
+      requestInput,
       startPromptOnly,
       startStandard,
       updateContext,
-      getContext,
       startDeep,
       cancelScan,
       updateProgress,
@@ -371,10 +369,13 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     for (const name of names)
       assert.deepEqual(tool(name)._meta.ui.visibility, [role], name);
   }
-  assert.deepEqual(tool("inspect_codex_security_setup")._meta.ui.visibility, [
-    "app",
-    "model",
-  ]);
+  for (const name of [
+    "inspect_codex_security_setup",
+    "list_codex_security_finding_updates",
+  ]) {
+    assert.deepEqual(tool(name)._meta.ui.visibility, ["app", "model"], name);
+    assert.equal(tool(name).annotations.readOnlyHint, true, name);
+  }
   const retiredTools = [
     "await_codex_security_scan_start",
     "get_codex_security_setup_preference",
@@ -394,6 +395,10 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   }
   await assert.rejects(readFile(path.join(stateDir, "workbench.sqlite3")), {
     code: "ENOENT",
+  });
+
+  assert.deepEqual(await read(requestInput, { questions: [choice] }), {
+    status: "unavailable",
   });
 
   for (const name of [
@@ -471,9 +476,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     tool("update_codex_security_scan_context_from_app").inputSchema.required,
     ["scanId", "userContext"],
   );
-  assert.deepEqual(tool(continuationQuestion.name).inputSchema.required, [
-    "questions",
-  ]);
+  assert.deepEqual(tool(requestInput).inputSchema.required, ["questions"]);
   assert.deepEqual(tool(startStandard).inputSchema.required, ["targetPath"]);
   assert.deepEqual(tool(startScan).inputSchema.required, ["sessionId"]);
   const recover = "recover_codex_security_scan_results";
@@ -481,6 +484,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     listScans,
     listGlobalFindings,
     listRepositories,
+    requestInput,
     daybreak,
   ])
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
@@ -488,7 +492,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     assert.equal(tool(name).annotations.readOnlyHint, false, name);
   for (const name of [recover, startDeep, cancelScan])
     assert.equal(tool(name).annotations.idempotentHint, true, name);
-  for (const name of [openWorkspace, startScan, setRemediation])
+  for (const name of [openWorkspace, startScan, setRemediation, requestInput])
     assert.equal(tool(name).annotations.idempotentHint, false, name);
   for (const name of [recover, cancelScan, failScan])
     assert.equal(tool(name).annotations.destructiveHint, true, name);
@@ -634,6 +638,10 @@ test("Daybreak access is derived only from the current host request", async (t) 
     assert.deepEqual(structuredContent.programs, []);
   }
 
+  const inconsistent = await access({ status: "not_granted" });
+  assert.equal(inconsistent.structuredContent.status, "unknown");
+  assert.doesNotMatch(inconsistent.content[0].text, /may not be displayable/);
+
   const stale = await access({ stale: true });
   assert.deepEqual(stale.structuredContent, {
     schemaVersion: 1,
@@ -674,7 +682,7 @@ test("form elicitation returns the caller's answers and logs failures without th
   const seen = new Set();
   async function ask(questions = [choice]) {
     const id = server.begin({
-      name: continuationQuestion.name,
+      name: requestInput,
       arguments: { questions },
     });
     const prompt = await server.waitForMessage(
@@ -738,7 +746,7 @@ test("form elicitation returns the caller's answers and logs failures without th
   });
   assert.deepEqual(await result(), { status: "accepted", answers });
   await server.reject(
-    continuationQuestion.name,
+    requestInput,
     {
       questions: [
         { ...choice, options: [choice.options[0], choice.options[0]] },
@@ -760,28 +768,49 @@ test("form elicitation returns the caller's answers and logs failures without th
     server.sendResponse(prompt.id, reply);
     assert.deepEqual(await result(), { status });
   }
-  const failed = await ask();
-  assert.ok(failed.prompt.params.message.startsWith(choice.question));
-  server.sendError(failed.prompt.id, -32603, "Fixture elicitation failure");
+  const { params: invalid } = await server.waitForMessage(
+    (m) =>
+      m.method === "notifications/message" &&
+      m.params.data.event === "elicitation_failed" &&
+      m.params.data.error?.name === "Error",
+  );
+  assert.match(
+    invalid.data.error.message,
+    /did not contain structured answers/,
+  );
+
+  const question = 'Review "sample"\nnow?';
+  const failed = await ask([{ ...choice, question }]);
+  assert.ok(failed.prompt.params.message.startsWith(question));
+  server.sendError(
+    failed.prompt.id,
+    -32098,
+    "Cancelled by host. Cannot answer " +
+      question +
+      " or " +
+      JSON.stringify(question) +
+      " with Continue",
+  );
   assert.deepEqual(await failed.result(), { status: "unavailable" });
   const { params: log } = await server.waitForMessage(
     (m) =>
       m.method === "notifications/message" &&
-      m.params.data.error?.message?.includes("Fixture elicitation failure"),
+      m.params.data.error?.code === -32098,
   );
   assert.equal(log.data.event, "elicitation_failed");
   assert.equal(log.level, "warning");
   assert.equal(log.logger, "codex-security.user-input");
-  assert.match(log.data.error.message, /Fixture elicitation failure/);
+  assert.equal(log.data.error.name, "McpError");
+  assert.match(log.data.error.message, /Cancelled by host\. Cannot answer/);
+  assert.ok(!log.data.error.message.includes("Continue"));
   assert.equal(log.data.error.stack, undefined);
-  assert.ok(!JSON.stringify(log.data).includes(choice.question));
+  assert.ok(!JSON.stringify(log.data).includes("sample"));
 });
-test("the packaged launcher starts with only its managed Node runtime", async (t) => {
-  const { root: emptyPath, connect } = await fixture(t);
+async function managedLauncher(t: TestContext) {
+  const { root: emptyPath, stateDir, connect } = await fixture(t);
   const launcherPath = path.join(
     pluginRoot,
-    "scripts",
-    "launch_codex_security_mcp",
+    "scripts/launch_codex_security_mcp",
   );
   if (!windows) {
     const bundledNodePath = path.join(
@@ -818,24 +847,13 @@ test("the packaged launcher starts with only its managed Node runtime", async (t
       XDG_CACHE_HOME: emptyPath,
     },
   });
-  const input = await server.read(
-    continuationQuestion.name,
-    continuationQuestion.arguments,
-  );
-  assert.deepEqual(input, { status: "unavailable" });
-  if (windows) return;
-  assert.equal(
-    await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
-    "bundled",
-  );
-  assert.deepEqual(
-    await server.read(
-      continuationQuestion.name,
-      continuationQuestion.arguments,
-    ),
-    { status: "unavailable" },
-  );
-});
+  if (!windows)
+    assert.equal(
+      await readFile(path.join(emptyPath, "bundled-node-used"), "utf8"),
+      "bundled",
+    );
+  return { ...server, stateDir };
+}
 
 test("the bundled app lists, renames and updates a saved scan with an empty PATH", async (t) => {
   const { root, stateDir, connect } = await fixture(t);
@@ -990,7 +1008,10 @@ test(
     assert.equal(inspected.setup.deepScanConfig.settings.subagents, 0);
     const checkout = await repository("git");
     const git = (...args: string[]) =>
-      execFileSync("/usr/bin/git", args, { cwd: checkout });
+      execFileSync("/usr/bin/git", args, {
+        cwd: checkout,
+        env: gitFixtureEnv(),
+      });
     git("init", "-q");
     git(
       "-c",
@@ -1438,10 +1459,8 @@ test("diff setup resolves the commit and rejects a nested checkout as the reposi
   const { connect, repository } = await fixture(t);
   const { read, reject } = await connect();
   const gitTarget = await repository();
-  const git = (...args: string[]) => gitText(args, { cwd: gitTarget }).trim();
+  const git = (...args: string[]) => fixtureGit(gitTarget, args);
   git("init", "-q");
-  git("config", "user.name", "Fixture");
-  git("config", "user.email", "fixture@example.com");
   async function commit(subject: string) {
     await writeFile(path.join(gitTarget, "fixture.txt"), subject);
     git("add", "fixture.txt");
@@ -1807,7 +1826,22 @@ test("an app handoff reaches the owning thread, tracks progress and completes fo
   assert.deepEqual(results.findings[0].triage, { status: "open" });
   assert.deepEqual(results.findings[0].remediationState, { state: "idle" });
 });
-
+async function completedScan(t: TestContext) {
+  const data = await workspaceServer(t);
+  const { server, target } = data;
+  const { scanId, handoffClaimToken } = await server.read(
+    startStandard,
+    { targetPath: target },
+    owner,
+  );
+  await recordDraft(server, scanId, handoffClaimToken);
+  const { scan } = await server.read(
+    completeScan,
+    { scanId, handoffClaimToken },
+    owner,
+  );
+  return { ...data, scan };
+}
 test("an empty report explains deferred review without publishing raw evidence and exports retain the count", async (t) => {
   const { server, target } = await workspaceServer(t);
   await writeFile(
@@ -1866,22 +1900,6 @@ test("an empty report explains deferred review without publishing raw evidence a
   }
 });
 
-async function completedScan(t: TestContext) {
-  const data = await workspaceServer(t);
-  const { server, target } = data;
-  const { scanId, handoffClaimToken } = await server.read(
-    startStandard,
-    { targetPath: target },
-    owner,
-  );
-  await recordDraft(server, scanId, handoffClaimToken);
-  const { scan } = await server.read(
-    completeScan,
-    { scanId, handoffClaimToken },
-    owner,
-  );
-  return { ...data, scan };
-}
 test("native indexes filter before paging and exports point to the selected scan", async (t) => {
   const { target, server, scan, repository } = await completedScan(t);
   const { scanId, scanDir } = scan;
@@ -2105,6 +2123,14 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     items: [{ ...assessment, verdict: "EXPLOITABLE" }],
   });
 
+  const general = await call(getContext, { scanId, occurrenceId }, owner);
+  assert.equal(
+    general.structuredContent.scan.findings[0].remediationState.requestId,
+    generationRequest.requestId,
+  );
+  const reply = JSON.stringify(general).toLowerCase();
+  assert.ok(!reply.includes(generationRequest.actionToken));
+
   const baseline = await context(generationClaim);
   const original = baseline.scan.findings[0];
   assert.equal(original.occurrenceId, occurrenceId);
@@ -2207,6 +2233,8 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     return claim;
   }
   const apply = await next("apply", 2);
+  const expired = { scanId, ...generationClaim };
+  await reject(getContext, expired, /no longer owned/, other);
   const assigned = (await context(apply)).scan.findings[0];
   assert.equal(assigned.triage.status, "open");
   assert.equal(assigned.validationAssessments, undefined);
@@ -2216,10 +2244,11 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     apply,
   );
   assert.ok(marked.actionDeliveredAt);
-  execFileSync("git", ["apply", "--no-index", "-"], {
-    cwd: target,
-    input: await readFile(savedPatchPath),
-  });
+  fixtureGit(
+    target,
+    ["apply", "--no-index", "-"],
+    await readFile(savedPatchPath),
+  );
   assert.match(
     await readFile(path.join(target, "src/a.py"), "utf8"),
     /^fixed\r?\n$/,
@@ -2304,10 +2333,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   assert.equal(patchDigest, `sha256:${hash("sha256", latin1Patch)}`);
   const savedLatin1Patch = await readFile(latin1PatchPath);
   assert.deepEqual(savedLatin1Patch, latin1Patch);
-  execFileSync("git", ["apply", "--no-index", "-"], {
-    cwd: target,
-    input: savedLatin1Patch,
-  });
+  fixtureGit(target, ["apply", "--no-index", "-"], savedLatin1Patch);
   assert.match(await readFile(latin1Source, "latin1"), /^résolu\r?\n$/);
 });
 test("an unattached handoff requires the claim and canceling an older scan preserves the current workspace", async (t) => {

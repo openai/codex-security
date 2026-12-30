@@ -19,25 +19,10 @@ import {
   withCheckout,
   withJudge,
 } from "../src/multi-pass/workspace.js";
-import { gitText } from "./support/shell.js";
+import { git } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "multi pass role ");
-
-function git(cwd: string, ...args: string[]) {
-  return gitText(
-    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args],
-    {
-      cwd,
-      env: {
-        ...process.env,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  ).trim();
-}
 
 async function fixture(
   format = "sha1",
@@ -99,7 +84,7 @@ async function reviewCachedAndFresh(
   return patch;
 }
 
-test("solvers and judges can read the history of a shallow clone", async () => {
+test("solvers, reviewers and judges can read the history of a shallow clone", async () => {
   const source = await fixture();
   git(source.repository, "commit", "--allow-empty", "-qm", "latest");
   const clone = join(await temporaryDirectory(), "clone");
@@ -111,21 +96,32 @@ test("solvers and judges can read the history of a shallow clone", async () => {
     pathToFileURL(source.repository).href,
     clone,
   );
+  source.repository = clone;
   source.commit = git(clone, "rev-parse", "HEAD");
-  const cached = { ...source, repository: clone, cache: {} };
+  const checkHistory = async (repo: string) => {
+    expect(git(repo, "log", "--format=%s")).toBe("latest");
+  };
+  await reviewCachedAndFresh(
+    { ...source },
+    async (repo) => {
+      await checkHistory(repo);
+      await writeFile(join(repo, "target.txt"), "new");
+    },
+    checkHistory,
+  );
+  const linked = join(dirname(clone), "linked");
+  git(clone, "worktree", "add", "--quiet", "--detach", linked);
+  const cached = { ...source, cache: {} };
   await withCheckout(
     cached,
     undefined,
     async (repo, capture) => {
-      expect(git(repo, "log", "--format=%s")).toBe("latest");
+      await checkHistory(repo);
       expect(await capture()).toBe("");
     },
     "solver",
     1,
   );
-  const linked = join(dirname(clone), "linked");
-  git(clone, "worktree", "add", "--quiet", "--detach", linked);
-  // An already_fixed judgment can reuse the solver's checkout or start fresh.
   for (const workspace of [cached, { ...source, repository: linked }])
     await withJudge(workspace, {}, async (directory, _patches, base) => {
       const [, ...command] = base.inspection_command.split(" ");
@@ -133,6 +129,42 @@ test("solvers and judges can read the history of a shallow clone", async () => {
         `MULTI_PASS_PATCH_TREE base ${base.tree}`,
       );
     });
+});
+
+test.each(["symlink", "dangling symlink", "hard link", "directory"])(
+  "rejects a %s as the shallow file before running a worker",
+  async (kind) => {
+    const source = await fixture();
+    const shallow = join(source.repository, ".git", "shallow");
+    const target = join(source.repository, "target.txt");
+    if (kind === "directory") await mkdir(shallow);
+    else if (kind === "hard link") await filesystem.link(target, shallow);
+    else
+      await symlink(kind === "symlink" ? target : "missing", shallow, "file");
+
+    await expect(
+      withCheckout(source, undefined, async () => {
+        throw new Error("Worker unexpectedly started");
+      }),
+    ).rejects.toThrow(/regular, single-link Git shallow file/);
+  },
+);
+
+test("rejects a shallow file rewritten during the read", async () => {
+  const source = await fixture();
+  const shallow = join(source.repository, ".git", "shallow");
+  await writeFile(shallow, source.commit + "\n");
+  const read = filesystem.readFile;
+  using _hook = spyOn(filesystem, "readFile").mockImplementationOnce((async (
+    ...args: Parameters<typeof read>
+  ) => {
+    const bytes = await read(...args);
+    await writeFile(shallow, "");
+    return bytes;
+  }) as typeof read);
+  await expect(proposal(source)).rejects.toThrow(
+    /single-link Git shallow file/,
+  );
 });
 
 test("LF and CRLF edits give cached and fresh reviewers the configured CRLF files", async () => {

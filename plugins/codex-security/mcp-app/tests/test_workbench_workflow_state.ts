@@ -103,24 +103,28 @@ test(
     );
     await rm(extra);
     const stage = "dedupe";
-    for (const action of [
-      { action: "get" },
-      { action: "bind", binding: { scope: { allRepositories: true } } },
-      { action: "begin", stage },
-      {
-        action: "prepare-dedupe",
-        stage,
-        pendingWrite: ["pending"],
-        result: { count: 2 },
-      },
-      { action: "fail", stage, error: "retry\0here" },
-      { action: "begin", stage },
-      { action: "complete", stage, result: [] },
-      { action: "fail", stage, error: "ignored" },
-    ]) {
-      assert.deepEqual(await direct(action), await cli({ action: "get" }));
-    }
+    const scope = { allRepositories: true };
+    const pendingWrite = ["pending"];
+    const result = { count: 2 };
+    await direct({ action: "bind", binding: { scope } });
+    await direct({ action: "begin", stage });
+    await direct({ action: "prepare-dedupe", stage, pendingWrite, result });
+    await direct({ action: "fail", stage, error: "retry\0here" });
+    const { workflow } = await cli({ action: "begin", stage });
+    assert.deepEqual(workflow.scope, scope);
+    assert.deepEqual(workflow.stages.dedupe, {
+      status: "running",
+      previousError: "retry\0here",
+      pendingWrite,
+      result,
+    });
+    await direct({ action: "complete", stage, result: [] });
+    await direct({ action: "fail", stage, error: "ignored" });
     const before = await cli({ action: "get" });
+    assert.deepEqual(before.workflow.stages.dedupe, {
+      status: "completed",
+      result: [],
+    });
     await assert.rejects(
       direct({ action: "bind", binding: { scanId: "other" } }),
       /different scanId/,
@@ -132,15 +136,9 @@ test(
       evidence: true,
       optional: true,
     };
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await symlink(repository, extra);
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await rm(extra);
     const ignored = join(repository, "private");
     await writeFile(ignored, "private");
@@ -341,7 +339,7 @@ test("workflow review checkpoints belong to one workflow and require explicit va
 test("concurrent scan registrations cannot replace the workflow severity rubric", async (t) => {
   const {
     command,
-    scanRoot,
+    registerScan,
     targetPath: repository,
     openDatabase,
   } = await createWorkbenchFixture(t);
@@ -360,22 +358,14 @@ test("concurrent scan registrations cannot replace the workflow severity rubric"
       )
     ).workflow;
   await workflow("begin");
-  async function register(name: string, revision = 1, workflowId = id) {
-    const scanDir = join(scanRoot, name);
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+  function register(name: string, revision = 1, workflowId = id) {
     const markdown = "Policy";
-    const recipe = {
-      repository,
-      target: { kind: "repository", paths: [] },
-      mode: "standard",
-      config: {},
-      severityRubric: { markdown, revision, sha256: hash("sha256", markdown) },
+    const severityRubric = {
+      markdown,
+      revision,
+      sha256: hash("sha256", markdown),
     };
-    return command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({ workflowId, recipe }),
-    );
+    return registerScan(name, { workflowId, recipe: { severityRubric } });
   }
   const first = await register("first");
   await assert.rejects(register("stale", 2), /different severity rubric/);
