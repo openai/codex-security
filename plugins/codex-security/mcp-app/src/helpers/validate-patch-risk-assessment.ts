@@ -1,3 +1,4 @@
+import { mergeLabels, noOpStatuses } from "../patch-risk-dispositions.ts";
 import type { PatchRiskAssessment } from "../patch-risk-schema.js";
 import { parseArgs } from "node:util";
 import Ajv2020 from "ajv/dist/2020.js";
@@ -15,13 +16,6 @@ import { object, parseJson } from "./json";
 const ajv = new Ajv2020({ strict: false });
 const assessmentValidator = ajv.compile<PatchRiskAssessment>(assessmentSchema);
 
-const nonApplicable = new Set([
-  "no_live_effect",
-  "wrong_owner",
-  "duplicate",
-  "superseded",
-]);
-
 export function validatePatchRiskAssessment(assessment: unknown): string[] {
   if (!object(assessment)) return ["assessment must be a JSON object"];
   if (!assessmentValidator(assessment))
@@ -35,40 +29,44 @@ export function validatePatchRiskAssessment(assessment: unknown): string[] {
     workflowLabel,
     unknowns,
     evidencePlan,
+    validation,
+    regressionLikelihood,
     materialBoundaries: boundaries,
   } = assessment;
   const applicability = assessment.applicability.status;
+  const nonApplicable = noOpStatuses.some((status) => status === applicability);
+  const criticalUnknown = unknowns.some((item) => item.decisionCritical);
+  const criticalLikelihood = regressionLikelihood.rating === "critical";
+  const validationFailed = validation.some((item) => item.status === "failed");
   const affirmativeFailure =
-    assessment.regressionLikelihood.rating === "critical" ||
-    boundaries.some((item) => item.result === "contradicted") ||
-    assessment.validation.some((item) => item.status === "failed");
+    criticalLikelihood ||
+    validationFailed ||
+    boundaries.some((item) => item.result === "contradicted");
   const errors: string[] = [];
 
   if (recommendation === "merge") {
-    if (
-      !["auto_merge_candidate", "human_review_required"].includes(workflowLabel)
-    )
+    if (!mergeLabels.some((label) => label === workflowLabel))
       errors.push(
         "merge requires an auto-merge or human-review workflow label",
       );
     if (applicability !== "confirmed")
       errors.push("merge requires confirmed applicability");
-    if (unknowns.some((item) => item.decisionCritical))
+    if (criticalUnknown)
       errors.push("merge cannot retain a decision-critical unknown");
     if (boundaries.some((item) => item.result !== "supported"))
       errors.push("merge requires every material boundary to be supported");
-    if (assessment.validation.some((item) => item.status === "failed"))
+    if (validationFailed)
       errors.push("merge cannot retain a failed validation");
     if (evidencePlan.length)
       errors.push("merge cannot retain an evidence plan");
-    if (assessment.regressionLikelihood.rating === "critical")
+    if (criticalLikelihood)
       errors.push("merge cannot retain critical regression likelihood");
   } else if (workflowLabel !== recommendation) {
     errors.push("non-merge workflow label must match the recommendation");
   }
 
   if (recommendation === "hold_for_evidence") {
-    if (!unknowns.some((item) => item.decisionCritical))
+    if (!criticalUnknown)
       errors.push("hold_for_evidence requires a decision-critical unknown");
     if (!evidencePlan.length)
       errors.push("hold_for_evidence requires a bounded evidence plan");
@@ -79,11 +77,11 @@ export function validatePatchRiskAssessment(assessment: unknown): string[] {
   }
 
   if (recommendation === "no_op") {
-    if (!nonApplicable.has(applicability))
+    if (!nonApplicable)
       errors.push("no_op requires an established non-applicable disposition");
-    if (unknowns.some((item) => item.decisionCritical))
+    if (criticalUnknown)
       errors.push("no_op cannot retain a decision-critical unknown");
-  } else if (nonApplicable.has(applicability)) {
+  } else if (nonApplicable) {
     errors.push("an established non-applicable disposition requires no_op");
   }
 
@@ -91,14 +89,11 @@ export function validatePatchRiskAssessment(assessment: unknown): string[] {
     errors.push(`${recommendation} requires affirmative failure evidence`);
 
   const { exactHeadChecksPassed, rating } = assessment.regressionProtection;
-  const validationPassed = assessment.validation.every(
-    (item) => item.status === "passed",
-  );
+  const validationPassed = validation.every((item) => item.status === "passed");
   if (workflowLabel === "auto_merge_candidate") {
     const requirements: Record<string, boolean> = {
       "impact.rating": assessment.impact.rating === "low",
-      "regressionLikelihood.rating":
-        assessment.regressionLikelihood.rating === "low",
+      "regressionLikelihood.rating": regressionLikelihood.rating === "low",
       "regressionProtection.rating": rating === "strong",
       "regressionProtection.exactHeadChecksPassed": exactHeadChecksPassed,
       "recoverability.rating": assessment.recoverability.rating === "easy",
