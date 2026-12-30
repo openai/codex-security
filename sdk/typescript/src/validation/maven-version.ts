@@ -41,8 +41,8 @@ function parseQualifier(text: string) {
   // In Final1 the alias disappears, leaving a number. Maven sorts that
   // after all named qualifiers. A trailing zero disappears as well.
   if (!qualifier && serial !== 0n) rank = qualifiers.length + 1;
-  // 1.0-1 has a number there too, but Maven releases disagree on its order
-  // against Final1. A zero disappears.
+  // Keep numeric builds separate from numbered release aliases. Published
+  // ranges can place 7.4.2-1 before 7.4.2-ga3 despite Maven's ordering.
   if (!label && build !== 0n) rank = qualifiers.length + 2;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
   const dotted = separator === "." && serial !== 0n;

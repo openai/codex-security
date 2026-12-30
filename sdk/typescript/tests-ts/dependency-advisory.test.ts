@@ -630,7 +630,7 @@ test("Maven build numbers sort after the release they rebuild", () => {
   expect(affected("7.2.10.fp9", "7.2.10-1")).toBe(true);
   expect(affected("1.0-rc1-1", "1.0-rc-1-1")).toBe(false);
   expect(affected("1.0-rc1-9", "1.0-rc.1")).toBe(true);
-  // Maven 3.6 and 3.9 disagree on these, so neither order is safe.
+  // A published advisory lists 7.4.2-1 as affected before the 7.4.2-ga3 fix.
   expect(affected("7.4.2-1", "7.4.2-ga3")).toBeUndefined();
   expect(affected("7.4.2-ga3", "7.4.2-1")).toBeUndefined();
   expect(affected("1.0.Final1-1", "1.0.Final2")).toBeUndefined();
@@ -711,6 +711,19 @@ test("Maven ranges order only the latest reached group of releases", () => {
       false,
     ],
     [[{ introduced: "1184.v1a" }, { fixed: "1184.v1a" }], undefined],
+    [
+      [{ introduced: "0" }, { fixed: "7.4.2-ga3" }, { introduced: "7.4.2-1" }],
+      undefined,
+    ],
+    [
+      [
+        { introduced: "0" },
+        { fixed: "7.4.2-ga3" },
+        { introduced: "7.4.2-1" },
+        { fixed: "7.4.2-2" },
+      ],
+      undefined,
+    ],
   ];
   for (const [events, expected] of cases)
     for (const order of [events, events.toReversed()])
