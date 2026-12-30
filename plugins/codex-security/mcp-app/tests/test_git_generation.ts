@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -23,7 +24,8 @@ import { migrationsThrough, open } from "./workbench-database-fixture.ts";
 
 const temporary = testDirectories(test);
 const posix = { skip: process.platform === "win32" };
-const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
+const git = (...args: string[]) =>
+  execFileSync("/usr/bin/git", args, { env: gitFixtureEnv() });
 const generation = (path: string) =>
   gitGeneration(path, "/usr/bin/git", "/usr/bin/stat")?.generation;
 

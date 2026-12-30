@@ -107,6 +107,7 @@ test.each(["index", "receipt"])(
     expect(observed.at(-1)).toEqual([0.065, false]);
     expect(measurement).toMatchObject({
       usage: mixed,
+      cost: { estimatedUsd: 0.065 },
       coverage: "partial",
       coverageScope: ["thread:leads", "thread:standard"],
       warnings: ["usage_scope_incomplete"],
@@ -634,27 +635,30 @@ test.each([true, false])(
   },
 );
 
-test("holds the latest repeated scope until its occurrence is located", async () => {
-  const { parent, worker, updates, accept, poll } = await parentReplay();
-  const small = scanProgress("discovery", 0, 5);
-  const large = scanProgress("discovery", 0, 10);
-  accept("first", small);
-  accept("middle displayed", large);
-  accept("latest", small);
-  await poll(parent, nativeCommand("first", progressText(small)));
-  await appendRecord(parent, nativeCommand("middle", progressText(large)));
-  // The worker outruns the visible scope. A replayed lower count cannot
-  // displace its highest pending coverage when the larger inventory returns.
-  for (const completed of [3, 6, 4])
-    await poll(worker, progressMessage(completed, 10, "attack_path"));
-  expect(updates.at(-1)).toEqual(small);
-  await poll(
-    parent,
-    nativeCommand("latest", progressText(small)),
-    nativeCommand("newer", progressText(large)),
-  );
-  expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
-});
+test.each(["first", "latest"])(
+  "holds the latest repeated scope until its occurrence is located (command=%s)",
+  async (command) => {
+    const { parent, worker, updates, accept, poll } = await parentReplay();
+    const small = scanProgress("discovery", 0, 5);
+    const large = scanProgress("discovery", 0, 10);
+    accept("first", small);
+    accept("middle displayed", large);
+    accept(command, small);
+    await poll(parent, nativeCommand("first", progressText(small)));
+    await appendRecord(parent, nativeCommand("middle", progressText(large)));
+    // The worker outruns the visible scope. A replayed lower count cannot
+    // displace its highest pending coverage when the larger inventory returns.
+    for (const completed of [3, 6, 4])
+      await poll(worker, progressMessage(completed, 10, "attack_path"));
+    expect(updates.at(-1)).toEqual(small);
+    await poll(
+      parent,
+      nativeCommand(command, progressText(small)),
+      nativeCommand("newer", progressText(large)),
+    );
+    expect(updates.at(-1)).toEqual(scanProgress("attack_path", 6, 10));
+  },
+);
 
 test("recovers a worker when a single saved completion shrinks and restores its scope", async () => {
   const { parent, worker, accept, updates, poll } = await parentReplay();
@@ -3882,6 +3886,28 @@ describe("live scan cost tracking", () => {
     }
     return { workerReceipts: { directory, scanId }, save };
   }
+
+  test.each(["EPERM", "ENOSPC"])("receipt replacement on %s", async (code) => {
+    const home = await codexHome();
+    const { workerReceipts } = await receiptStore(home);
+    const { directory } = workerReceipts;
+    const onError = jest.fn();
+    const tracker = costTracker(home, { workerReceipts, onError });
+    tracker.recordUsage(null, scanThreadId);
+    await tracker.refresh();
+    const name = (await filesystem.readdir(directory))[0]!;
+    const error = Object.assign(new Error(code), { code });
+    using rename = spyOn(filesystem, "rename").mockRejectedValueOnce(error);
+    const usage = basicUsage(100, 10);
+    tracker.recordUsage(usage, scanThreadId);
+    await tracker.stop();
+    const retry = process.platform === "win32" && code === "EPERM";
+    expect(rename).toHaveBeenCalledTimes(retry ? 2 : 1);
+    expect(onError.mock.calls).toEqual(retry ? [] : [[error]]);
+    expect(await filesystem.readdir(directory)).toEqual([name]);
+    const receipt = await Bun.file(join(directory, name)).json();
+    expect(receipt.usage).toEqual(retry ? tokenUsage(usage) : null);
+  });
 
   test.each([
     ["reported zero", { cache_write_input_tokens: 0 }, {}, 0],

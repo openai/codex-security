@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -59,7 +60,7 @@ async function checkout(t: TestContext) {
           "user.email=test@example.invalid",
           ...args,
         ],
-        { cwd: root, encoding: "utf8" },
+        { cwd: root, encoding: "utf8", env: gitFixtureEnv() },
       );
     git("init", "-q");
     writeFileSync(join(root, "README.md"), "original\n");
@@ -423,7 +424,7 @@ test(
 "$0" worktree move "$old" ../moved`,
         gitPath,
       ],
-      { cwd: root },
+      { cwd: root, env: gitFixtureEnv() },
     );
     const moved = join(dir, "moved");
     assert.deepEqual(list(moved), ["main"]);
