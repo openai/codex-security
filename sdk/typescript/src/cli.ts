@@ -866,11 +866,9 @@ function remediationInputOptions(verb: "Patch" | "Verify") {
     linearIssue: repeatedValue("--linear-issue").describe(
       "Linear issue identifier or URL; repeat for more issues.",
     ),
-    linearProject:
-      verb === "Patch"
-        ? "Patch every open issue in this Linear project."
-        : "Verify issues in this Linear project.",
-    linearFilter: "JSON Linear issue filter for --linear-project.",
+    linearProject: `${verb} matching issues in this Linear project.`,
+    linearFilter:
+      "JSON filter for --linear-project. A top-level state overrides the default exclusion of completed, canceled and duplicate issues.",
     linearApiKey: LINEAR_API_KEY_OPTION,
   });
 }
