@@ -5,6 +5,7 @@ import {
 import type { ExternalFindings } from "./external-findings.js";
 import { asRecord } from "./record.js";
 import {
+  calendarTimestampSeconds,
   locationLine,
   normalizeScannerFindings,
   array,
@@ -228,8 +229,9 @@ export function normalizeEndorObjects(
               "Endor source code version",
             )["sha"],
           ),
-          source_updated_at:
-            updated === null ? null : Math.floor(Date.parse(updated) / 1000),
+          source_updated_at: updated
+            ? Math.floor(calendarTimestampSeconds(updated))
+            : null,
           advisory_ids: requiredIds,
           packages: requiredPackages,
           locations,

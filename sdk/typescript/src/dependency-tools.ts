@@ -295,10 +295,27 @@ export async function readSource(
 
 export function dependencySarif(
   results: Pick<DependencyAlert, "ruleId" | "message" | "properties">[],
+  warnings: string[] = [],
 ) {
   return {
     version: "2.1.0",
-    runs: [{ tool: { driver: { name: "OSV" } }, results }],
+    runs: [
+      {
+        tool: { driver: { name: "OSV" } },
+        results,
+        ...(warnings.length > 0 && {
+          invocations: [
+            {
+              executionSuccessful: true,
+              toolExecutionNotifications: warnings.map((text) => ({
+                level: "warning",
+                message: { text },
+              })),
+            },
+          ],
+        }),
+      },
+    ],
   };
 }
 
@@ -309,6 +326,7 @@ export async function exportDependencyAlerts(
   warn: (message: string) => void,
   request?: LeadRequest,
 ) {
+  const archiveWarnings: string[] = [];
   const { versionAlerts, inconclusive, inconclusiveExample } =
     await lookupDependencies({
       repository,
@@ -316,6 +334,10 @@ export async function exportDependencyAlerts(
       signal,
       request,
       warn,
+      onArchiveLimit(message) {
+        archiveWarnings.push(message);
+        warn(message);
+      },
     });
   if (inconclusive)
     warn(
@@ -336,14 +358,11 @@ export async function exportDependencyAlerts(
       return { ruleId, message, properties, locations };
     },
   );
-  return dependencySarif(results);
+  return dependencySarif(results, archiveWarnings);
 }
 
 async function lookupDependencies(
-  options: Pick<
-    DependencyResolution,
-    "repository" | "signal" | "excludePaths" | "request" | "warn"
-  >,
+  options: Parameters<typeof installedPackages>[0] & { request?: LeadRequest },
 ) {
   const packages = await installedPackages(options);
   const result = await matchDependencies(

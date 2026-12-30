@@ -78,3 +78,19 @@ export function historicalTime(value: unknown): CompletionTime | null {
       .replace(/(?<!0)0+$/u, ""),
   };
 }
+
+export function predatesHistory(
+  predates: (time: bigint) => boolean,
+  timestamps: unknown[],
+) {
+  return timestamps.every((value) => {
+    const time = historicalTime(value);
+    return (
+      time !== null &&
+      predates(
+        BigInt(time.second) * 1_000_000_000n +
+          BigInt(time.fraction.slice(0, 9).padEnd(9, "0")),
+      )
+    );
+  });
+}
