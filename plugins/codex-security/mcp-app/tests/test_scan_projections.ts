@@ -481,11 +481,14 @@ test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directori
   await mkdir(source);
   await writeFile(join(source, "control.ts"), "root control\n");
   await writeFile(join(source, "legacy.ts"), Buffer.from([0xff, 0x0a]));
-  const paths = ["src/control.ts", "src/legacy.ts", "missing.ts", "src"];
-  if (process.platform !== "win32") {
-    await symlink(join(source, "control.ts"), join(root, "alias.ts"));
-    paths.push("alias.ts");
-  }
+  await symlink(join(source, "control.ts"), join(root, "alias.ts"), "file");
+  const paths = [
+    "src/control.ts",
+    "src/legacy.ts",
+    "missing.ts",
+    "src",
+    "alias.ts",
+  ];
   const locations = paths.map((path) => ({ path, startLine: 1 }));
   const hashes = await sarifSourceHashes(Buffer.from(root), locations);
   assert.equal(hashes.get(locations[0]), "41499a4b14756ba2:1");

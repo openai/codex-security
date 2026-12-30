@@ -629,6 +629,24 @@ jobs:
           plugins/codex-security/mcp-app/tests/test_artifact_scan_draft_recovery.ts
           plugins/codex-security/mcp-app/tests/test_artifact_scan_identity.ts
           plugins/codex-security/mcp-app/tests/test_threat_model_document.ts
+      - name: Test saved reports and SARIF paths on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(SARIF |reports keep structured|grouped findings link|scan history exposes|latest confirmation|rediscovery after|history orders UTC|only an explained dismissal|same-target feedback|unscoped history|Standard model progress|external imports preserve|history repairs a lost|database-info upgrades a linked|Python session previews|publication and service writers|an empty legacy coverage|a saved scan keeps|native dependency review|.* handoff gives only)"
+          plugins/codex-security/mcp-app/tests/test_scan_projections.ts
+          plugins/codex-security/mcp-app/tests/test_report_findings.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_history_queries.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_list.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_progress.ts
+          plugins/codex-security/mcp-app/tests/test_external_findings.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_database.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_findings.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_completion.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_start.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_handoff.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
