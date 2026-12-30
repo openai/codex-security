@@ -518,11 +518,9 @@ export async function acquireCodexSecurityCredentialHomeLock(
       throw error;
     }
 
-    const heartbeat = setInterval(async () => {
-      try {
-        const now = new Date();
-        await utimes(lock, now, now);
-      } catch {}
+    const heartbeat = setInterval(() => {
+      const now = new Date();
+      utimes(lock, now, now).catch(() => {});
     }, CREDENTIAL_LOCK_HEARTBEAT_MILLISECONDS);
     heartbeat.unref();
 
