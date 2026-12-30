@@ -438,6 +438,10 @@ export function sameVersion(a?: BigIntStats, b?: BigIntStats) {
   return versionFields.every((key) => a?.[key] === b?.[key]);
 }
 
+export function changedVersionFields(before: BigIntStats, after: BigIntStats) {
+  return versionFields.filter((key) => before[key] !== after[key]);
+}
+
 export function openScanReadRoot(
   path: string,
   readable = false,

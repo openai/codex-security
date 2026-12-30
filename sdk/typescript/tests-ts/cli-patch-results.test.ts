@@ -177,12 +177,36 @@ async function sandboxPatch(
   return outcome;
 }
 
+function gitEnvironment(overrides: Record<string, string>) {
+  const previous = Object.keys(overrides).map(
+    (key) => [key, process.env[key]] as const,
+  );
+  Object.assign(process.env, overrides);
+  return {
+    [Symbol.dispose]() {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    },
+  };
+}
+
 async function runSandboxPatch(
   fixture: Awaited<ReturnType<typeof repositoryFixture>>,
   flags: string[],
   settings: (index: number) => NodeJS.ProcessEnv,
   afterTurn?: (index: number, file: string, directory: string) => Promise<void>,
+  tools: string[] = [],
 ) {
+  // Windows checks every hard link on Git's PATH, including DLLs. Keep
+  // unrelated runner software out of the synthetic worker's host tool view.
+  const hostPath =
+    process.platform === "win32"
+      ? dirname(Bun.which("git")!)
+      : process.env["PATH"];
+  const path = [...tools, hostPath].join(delimiter);
+  using _env = gitEnvironment({ PATH: path });
   const log = fixture.path("../requests.jsonl");
   const batch = flags.includes("--scan");
   const invocation = proxyInvocation();
@@ -213,6 +237,7 @@ async function runSandboxPatch(
       return status;
     },
   });
+  expect(process.env["PATH"]).toBe(path);
   const requests = await readJsonLines(log);
   return {
     ...outcome,
@@ -454,12 +479,6 @@ describe("patch outcomes", () => {
       const second = "sandbox_workspace_write.writable_roots.1";
       if (origin === "project") configuration.origins[second] = projectOrigin;
       if (!origin) delete configuration.origins[second];
-      // Windows monitors every hard link on PATH. System DLLs can change
-      // independently of the workspace grants this fixture exercises.
-      using _tools =
-        process.platform === "win32"
-          ? gitEnvironment({ PATH: dirname(Bun.which("git")!) })
-          : undefined;
       const result = await sandboxPatch(
         [],
         undefined,
@@ -528,6 +547,45 @@ describe("patch outcomes", () => {
   );
 
   const unix = process.platform !== "win32";
+  test.skipIf(unix).each(["ambient", "retained"])(
+    "handles a hard-linked DLL rewrite on the %s Windows PATH",
+    async (location) => {
+      await using f = await repositoryFixture();
+      const tools = f.path("../tools");
+      const grant = f.path("../grant");
+      await mkdir(tools);
+      await mkdir(grant);
+      const dll = join(tools, "synthetic.dll");
+      const alias = join(grant, "alias");
+      await writeFile(dll, "before");
+      await link(dll, alias);
+      const time = new Date("2020-01-01");
+      await utimes(dll, time, time);
+      using _env = gitEnvironment({
+        PATH: [tools, process.env["PATH"]].join(delimiter),
+      });
+      const result = await runSandboxPatch(
+        f,
+        ["--scan", "scan-1"],
+        () => grantedPatch([grant]),
+        async (index) => {
+          if (index !== 0) return;
+          await writeFile(alias, "edited");
+          await utimes(alias, time, time);
+        },
+        location === "retained" ? [tools] : [],
+      );
+      expect(await readFile(dll, "utf8")).toBe("edited");
+      if (location === "ambient") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.threads).toBe(2);
+      } else {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("synthetic.dll (ctimeNs)");
+        expect(result.threads).toBe(1);
+      }
+    },
+  );
   // Windows treats the whole PATH directory as a helper directory.
   test.each(unix ? ["unlink", "excluded", "chmod"] : ["unlink"])(
     "checks hard-linked PATH entries between saved patch turns (%s)",
@@ -544,9 +602,6 @@ describe("patch outcomes", () => {
       const text = excluded ? `#!${join(grant, "loader")}\n` : "example";
       await writeFile(file, text, { mode: excluded ? 0o755 : 0o644 });
       await link(file, alias);
-      using _env = gitEnvironment({
-        PATH: [tools, process.env["PATH"]].join(delimiter),
-      });
       const result = await runSandboxPatch(
         f,
         ["--scan", "scan-1"],
@@ -555,6 +610,7 @@ describe("patch outcomes", () => {
           if (index === 0)
             await (change === "chmod" ? chmod(alias, 0o755) : rm(alias));
         },
+        [tools],
       );
       expect(await readFile(file, "utf8")).toBe(text);
       // Only POSIX can rule out execution by checking mode bits after unlink.
@@ -618,8 +674,6 @@ describe("patch outcomes", () => {
           mode: 0o755,
         });
       }
-      const path = [alias, helpers, process.env["PATH"]].join(delimiter);
-      using _env = gitEnvironment({ PATH: path });
       const result = await runSandboxPatch(
         f,
         mode === "saved" ? ["--scan", "scan-1"] : [],
@@ -628,6 +682,7 @@ describe("patch outcomes", () => {
           SYNTHETIC_GIT_SHIM: index === 0 ? shim : undefined,
         }),
         unix ? probeGit : undefined,
+        [alias, helpers],
       );
       expect(result.status, result.stderr).toBe(0);
       expect(result.result.files).toEqual(
@@ -637,7 +692,6 @@ describe("patch outcomes", () => {
       await expect(readFile(f.path("shim-ran"))).rejects.toMatchObject({
         code: "ENOENT",
       });
-      expect(process.env["PATH"]).toBe(path);
     },
   );
 
@@ -791,11 +845,10 @@ describe("patch outcomes", () => {
         await link(child, interpreter);
         await writeFile(helper, `#!${interpreter}\n`, { mode: 0o755 });
       } else await link(child, helper);
-      using _env = gitEnvironment(
+      using _env =
         route === "exec path"
-          ? { GIT_EXEC_PATH: tools }
-          : { PATH: [tools, process.env["PATH"]].join(delimiter) },
-      );
+          ? gitEnvironment({ GIT_EXEC_PATH: tools })
+          : undefined;
       const result = await runSandboxPatch(
         f,
         [],
@@ -805,6 +858,7 @@ describe("patch outcomes", () => {
           SYNTHETIC_EXIT_AFTER_PATCH: route === "PATH" ? "1" : undefined,
         }),
         unix && route === "unchanged" ? probeGit : undefined,
+        route === "exec path" ? [] : [tools],
       );
       expect(result.source, result.stderr).toBe("fixed\n");
       if (route === "unchanged") {
@@ -1732,21 +1786,6 @@ clean = "echo ran > filter-ran; cat"
       }
     },
   );
-
-  function gitEnvironment(overrides: Record<string, string>) {
-    const previous = Object.keys(overrides).map(
-      (key) => [key, process.env[key]] as const,
-    );
-    Object.assign(process.env, overrides);
-    return {
-      [Symbol.dispose]() {
-        for (const [key, value] of previous) {
-          if (value === undefined) delete process.env[key];
-          else process.env[key] = value;
-        }
-      },
-    };
-  }
 
   test("rejects another worktree's inherited GIT_DIR before publishing from the checkout root", async () => {
     await using f = await repositoryFixture();

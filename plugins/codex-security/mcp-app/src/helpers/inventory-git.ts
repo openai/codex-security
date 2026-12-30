@@ -1,6 +1,10 @@
 import { unicodeEscape } from "./json.ts";
 import { isWithin } from "../trusted-executable.ts";
-import { sameFileMetadata, sameVersion } from "../scan-read-root.ts";
+import {
+  changedVersionFields,
+  sameFileMetadata,
+  sameVersion,
+} from "../scan-read-root.ts";
 import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,
@@ -497,8 +501,11 @@ function patchGrantAliases(roots: readonly string[]) {
           sameFileMetadata(info, now)
         )
           continue;
+        const change = now
+          ? changedVersionFields(info, now).join(", ")
+          : "missing";
         throw new Error(
-          `Hard-linked host tool changed during patching: ${path}`,
+          `Hard-linked host tool changed during patching: ${path} (${change})`,
         );
       }
     },
