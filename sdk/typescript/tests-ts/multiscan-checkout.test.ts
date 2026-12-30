@@ -1010,8 +1010,11 @@ describe("multiscan", () => {
     }
   });
 
-  isolatedTest("fetch isolates Git variables and credentials", async () => {
-    const { paths } = await repositoryFixture("isolated");
+  isolatedTest("Git isolates credentials and keeps local accents", async () => {
+    const { paths, source } = await repositoryFixture(
+      "Mu\u0308ller",
+      "isolated",
+    );
     const trace = join(paths.root, "git-events.jsonl");
 
     const repositoryVariables = [
@@ -1032,7 +1035,15 @@ describe("multiscan", () => {
     }
     process.env["GIT_TRACE2_EVENT"] = trace;
     process.env["GIT_TRACE2_ENV_VARS"] = repositoryVariables.join(",");
-    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "core.fsmonitor";
+    // Only the composed spelling has a rewrite. Both commands must use the
+    // original local path even when Git is configured to compose accents.
+    process.env["GIT_CONFIG_COUNT"] = "2";
+    process.env["GIT_CONFIG_KEY_0"] = "core.precomposeunicode";
+    process.env["GIT_CONFIG_VALUE_0"] = "true";
+    process.env["GIT_CONFIG_KEY_1"] = `url.${paths.root}/other.insteadOf`;
+    process.env["GIT_CONFIG_VALUE_1"] = source.path.normalize("NFC");
+    process.env["GIT_TRACE2_CONFIG_PARAMS"] =
+      "core.fsmonitor,core.precomposeunicode";
     const inherited = repositoryVariables.map((name) => process.env[name]);
     const configured = options(paths, client(completeRun), {
       githubHost: "github.acme.example",
@@ -1050,11 +1061,16 @@ describe("multiscan", () => {
     const traceEvents = await readJsonLines(trace);
     const params = traceEvents.filter(({ event }) => event === "def_param");
     expect(params.filter(({ value }) => inherited.includes(value))).toEqual([]);
-    for (const stage of ["fetch", "checkout"]) {
+    for (const stage of ["ls-remote", "fetch", "checkout"]) {
       const cmd = traceEvents.find(
         ({ event, name }) => event === "cmd_name" && name === stage,
       );
       const settings = params.filter(({ sid }) => sid === cmd.sid);
+      expect(
+        settings
+          .filter(({ param }) => param === "core.precomposeunicode")
+          .at(-1)?.value,
+      ).toBe(stage === "checkout" ? "true" : "false");
       expect(settings).toContainEqual(
         expect.objectContaining({
           param: "core.fsmonitor",
@@ -1267,14 +1283,26 @@ describe("multiscan", () => {
     "a Git rewrite cannot substitute an unselected local checkout",
     async () => {
       const { paths, source } = await repositoryFixture("selected");
-      const remote = "https://mirror.example.test/sample";
+      const remote = "https://mirror.example.test/Mu\u0308ller";
       await writeFile(
         paths.input,
         `id,repository,revision\nrepo,${remote},${source.revision}\n`,
       );
+      process.env["GIT_ALLOW_PROTOCOL"] = "";
       process.env["GIT_CONFIG_COUNT"] = "1";
-      process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}.insteadOf`;
-      process.env["GIT_CONFIG_VALUE_0"] = remote;
+      process.env["GIT_CONFIG_KEY_0"] = "core.precomposeunicode";
+      process.env["GIT_CONFIG_VALUE_0"] = "true";
+      // Use this Git's spelling of a remote URL, which may compose accents.
+      const effective = git(
+        source.path,
+        "ls-remote",
+        "--get-url",
+        "--",
+        remote,
+      );
+      process.env["GIT_CONFIG_COUNT"] = "2";
+      process.env["GIT_CONFIG_KEY_1"] = `url.${source.path}.insteadOf`;
+      process.env["GIT_CONFIG_VALUE_1"] = effective;
       const summary = await runMultiscan(
         options(paths, client(completeRun), { maxAttempts: 1 }),
       );
@@ -1283,47 +1311,6 @@ describe("multiscan", () => {
           status: "failed",
           error: expect.stringContaining("must resolve to HTTPS or SSH"),
         },
-      ]);
-    },
-  );
-
-  isolatedTest("local paths keep their decomposed accents", async () => {
-    const { paths, source } = await repositoryFixture("Mu\u0308ller", "local");
-    // This rule names another spelling, so neither Git command may apply it.
-    process.env["GIT_CONFIG_COUNT"] = "1";
-    process.env["GIT_CONFIG_KEY_0"] = `url.${paths.root}/other.insteadOf`;
-    process.env["GIT_CONFIG_VALUE_0"] = source.path.normalize("NFC");
-    const summary = await runMultiscan(
-      options(paths, client(completeRun), { maxAttempts: 1 }),
-    );
-    expect(await results(summary.resultsPath)).toMatchObject([
-      { status: "completed" },
-    ]);
-  });
-
-  isolatedTest(
-    "remote URLs still use rewrites for composed accents",
-    async () => {
-      const { paths, source } = await repositoryFixture("selected");
-      const remote = "https://mirror.example.test/Mu\u0308ller";
-      await writeFile(
-        paths.input,
-        `id,repository,revision\nrepo,${remote},${source.revision}\n`,
-      );
-      process.env["GIT_ALLOW_PROTOCOL"] = "";
-      process.env["GIT_CONFIG_COUNT"] = "1";
-      process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}.insteadOf`;
-      process.env["GIT_CONFIG_VALUE_0"] = remote.normalize("NFC");
-      const summary = await runMultiscan(
-        options(paths, client(completeRun), { maxAttempts: 1 }),
-      );
-      // Only Git for macOS composes the URL, so only there the rule matches.
-      const error =
-        process.platform === "darwin"
-          ? "must resolve to HTTPS or SSH"
-          : "transport 'https' not allowed";
-      expect(await results(summary.resultsPath)).toMatchObject([
-        { status: "failed", error: expect.stringContaining(error) },
       ]);
     },
   );
