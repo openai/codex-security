@@ -1837,7 +1837,7 @@ async function nearestRealpath(
   const missing: string[] = [];
   for (;;) {
     try {
-      return { canonical: await realpath(path), existing: path, missing };
+      return { canonical: await realpath(path), missing };
     } catch (error) {
       const parent = dirname(path);
       if (nodeErrorCode(error) !== "ENOENT" || parent === path)
@@ -1859,25 +1859,32 @@ export async function resolveWorkbenchStateDirectory(input: string): Promise<{
   stateDirectory: string;
   raw?: string;
 }> {
-  const canonical = await canonicalizeModelSafePath(input);
-  if (process.platform !== "win32" && canonical.includes("\ufffd")) {
+  const path = resolve(expandHome(input));
+  requireModelSafeOutputDir(path);
+  for (const ancestor of pathAncestors(path)) {
+    const bytes = await realpath(ancestor, { encoding: "buffer" }).catch(
+      nullIfMissingFile,
+    );
+    if (!bytes) continue;
+    const suffix = relative(ancestor, path);
+    const canonical = join(bytes.toString(), suffix);
+    requireModelSafeOutputDir(canonical);
+    if (isUtf8(bytes)) return { canonical, stateDirectory: canonical };
+
     // A POSIX alias may be the only Unicode spelling SQLite can open. Keep
     // its exact target for comparison, including any not-yet-created suffix.
-    const { existing, missing } = await nearestRealpath(input);
-    const bytes = await realpath(existing, { encoding: "buffer" });
-    if (!isUtf8(bytes))
-      return {
-        canonical,
-        stateDirectory: input,
-        raw: join(
-          bytes.toString("latin1"),
-          ...missing
-            .reverse()
-            .map((name) => Buffer.from(name).toString("latin1")),
-        ),
-      };
+    return {
+      canonical,
+      stateDirectory: path,
+      raw: join(
+        bytes.toString("latin1"),
+        Buffer.from(suffix).toString("latin1"),
+      ),
+    };
   }
-  return { canonical, stateDirectory: canonical };
+  throw new OutputDirectoryError(
+    `Unable to resolve workbench state directory: ${path}`,
+  );
 }
 
 export async function prepareOutputDir(
