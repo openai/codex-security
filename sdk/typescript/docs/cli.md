@@ -214,6 +214,11 @@ configured providers, including per-launch aliases, even with
 for authentication. The saved recipe keeps the mappings private. Set the
 original variables again to use their current values when resuming.
 
+On Windows, use one spelling per provider variable in the SDK environment.
+If the environment contains both `GATEWAY_KEY` and `gateway_key`, a custom
+provider that declares `env_key = "gateway_key"` uses the lowercase entry,
+even when it is blank. The same rule applies to `env_http_headers`.
+
 Local scans, validation, deduplication reviews, patching, patch risk assessments
 and fix verification block sandboxed shell access to `.codex-security-launches`
 in the OS account's home directory. The directory
@@ -224,6 +229,9 @@ into the managed Codex home. On Windows those profiles require permission to
 create file symlinks, for example through Developer Mode. Validation, patching,
 patch risk assessment, and fix verification default to the elevated Windows
 sandbox. An explicitly selected backend must support read restrictions.
+If the elevated sandbox reports `CreateProcessWithLogonW failed: 1326`
+while starting separate Codex homes, let other sandbox launches finish
+before retrying. Keep the elevated backend enabled.
 
 Temporary files are removed when validation exits or the SDK client closes.
 An abrupt exit can leave files behind. Saved private replay settings persist
@@ -237,7 +245,10 @@ and managed Codex homes. Linked credential paths must be valid UTF-8.
 On Unix, deduplication reviewers can read the checkout, the Codex executable
 and the sandbox’s minimal system paths. Tools installed elsewhere may be
 unavailable during review. Scan shells and Windows’ elevated sandbox have
-broader filesystem read access. Use separate OS accounts or containers to
+broader filesystem read access. Windows reviewers also deny reads of
+`auth.json`, `config.toml`, `*.config.toml` and `*.config.json` under the
+shared temporary directory. Windows resolves these patterns when a sandboxed
+command starts. Use separate OS accounts or containers to
 isolate unrelated persistent credentials outside the protected directories.
 
 Automatic component planning and finding comparison follow the same provider
