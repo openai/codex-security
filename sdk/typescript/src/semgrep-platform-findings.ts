@@ -1,6 +1,5 @@
 import {
   DEFAULT_CLOUD_STRING_BYTES,
-  canonicalNumber,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type {
@@ -39,7 +38,7 @@ import {
   hostedNativeRepositoryUrl,
   hostedRepositoryUrl,
 } from "./hosted-scanner-http.js";
-import { isRecord } from "./record.js";
+import { canonicalNumber, isRecord } from "./record.js";
 import {
   declaredScannerRepositoryUrl,
   validScannerRepositoryUrl,
@@ -167,7 +166,7 @@ function sourceLine(value: unknown, coerceStrings: boolean): number | null {
   return position(value, "Semgrep source line");
 }
 
-export function parseSemgrepResponse(json: string): Record<string, unknown> {
+function parseSemgrepResponse(json: string): Record<string, unknown> {
   return responseRecord(
     parseHostedScannerJson(json.replace(/^\uFEFF/u, "")),
     "Semgrep API response",
