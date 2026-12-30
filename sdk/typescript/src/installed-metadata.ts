@@ -2,7 +2,7 @@ import { join, posix, sep } from "node:path";
 import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
-import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
+import type { InstalledPackage, PackagePin } from "./validation/package.js";
 import { isPythonVersion } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
 
@@ -38,6 +38,23 @@ function distribution(text: string): PackagePin[] {
   const name = /(?:^|\n)Name:([^\n]*)/iu.exec(headers)?.[1]?.trim();
   const version = /(?:^|\n)Version:([^\n]*)/iu.exec(headers)?.[1]?.trim();
   return packageRelease("PyPI", { name, version });
+}
+
+// `cargo vendor` records each crate's origin in .cargo-checksum.json:
+// registry crates carry the .crate sha256, git sources carry null. A missing
+// key, malformed file or any other value proves nothing, so only a present
+// null marks a git source.
+export function cargoChecksumGitSource(text: string): boolean {
+  try {
+    const checksum = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
+    return (
+      checksum !== undefined &&
+      "package" in checksum &&
+      checksum["package"] === null
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function goModule(pair: string): PackagePin | undefined {

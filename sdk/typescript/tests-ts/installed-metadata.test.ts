@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { installedMetadata } from "../src/installed-metadata.js";
+import {
+  cargoChecksumGitSource,
+  installedMetadata,
+} from "../src/installed-metadata.js";
 
 test("reads a package's own release even when npm installs it under an alias", () => {
   const manifest = JSON.stringify({
@@ -132,4 +135,24 @@ test("skips project manifests, lockfiles and package subpath helpers", () => {
     "modules.txt",
   ])
     expect(installedMetadata(path)).toBeUndefined();
+});
+
+test("only a present null package marks a vendored git crate", () => {
+  expect(cargoChecksumGitSource('{"files":{},"package":null}')).toBe(true);
+  expect(cargoChecksumGitSource('\uFEFF{"package":null}')).toBe(true);
+  for (const text of [
+    '{"files":{},"package":"' + "a".repeat(64) + '"}',
+    '{"files":{}}',
+    "{}",
+    "{nope",
+    '{"package":42}',
+    '{"package":true}',
+    '{"package":""}',
+    '{"package":[]}',
+    '{"package":{}}',
+    "null",
+    "[]",
+    '"package"',
+  ])
+    expect(cargoChecksumGitSource(text)).toBe(false);
 });

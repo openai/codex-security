@@ -13,6 +13,12 @@ Each match with readable source becomes a [lead](lead-scans.md). An extra
 reviewer traces calls from your application to the affected code and adds
 findings to your Standard scan report.
 
+Under the [bundled severity rubric](cli.md#choose-a-severity-rubric), a crash
+in a dependency alone does not establish control of the calling service.
+Evidence of that control can support High on the tested build. Critical also
+requires evidence that an external attacker can achieve the same result on
+a reachable deployment.
+
 With a resolved dependency and a second distinct lead, the CLI saves both reviews and starts one
 fresh reviewer to check for [attack chains](lead-scans.md#check-for-chains).
 This uses more of the scan's time and cost budget.
@@ -81,6 +87,13 @@ scan stops if any of these releases remain unchecked. For a trusted project,
 run `uv sync` inside the project. An installed copy counts toward the nearest
 `uv.lock` above it. Matching names and versions in other projects do not
 show which release this project installed.
+
+A git fork can declare the same name and version as a crates.io release.
+When a vendored crate's `.cargo-checksum.json` records a git source
+(`"package": null`), the scan skips that copy and warns that it was not
+checked against crates.io advisories. Registry-vendored copies, copies
+without a readable checksum record, and public `Cargo.lock` entries still
+count.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 

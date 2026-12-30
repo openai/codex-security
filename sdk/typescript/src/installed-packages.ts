@@ -6,10 +6,13 @@ import {
   releaseKey,
   type InstalledPackage,
   type PackagePin,
-} from "./dependency-leads.js";
+} from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import { installedMetadata } from "./installed-metadata.js";
+import {
+  cargoChecksumGitSource,
+  installedMetadata,
+} from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
@@ -56,6 +59,8 @@ interface MetadataFile {
   parse: ReturnType<typeof installedMetadata>;
   locked: boolean;
   project: boolean;
+  // Sibling .cargo-checksum.json of a vendored crate, when present.
+  cargoChecksum?: string;
   parts: string[];
 }
 
@@ -88,12 +93,14 @@ export async function installedPackages({
   excludePaths,
   signal,
   warn,
+  onArchiveLimit = warn,
   external = false,
 }: {
   repository: string;
   excludePaths: readonly string[];
   signal: AbortSignal;
   warn?: (message: string) => void;
+  onArchiveLimit?: (message: string) => void;
   external?: boolean;
 }) {
   function unreadable(error: NodeJS.ErrnoException) {
@@ -176,11 +183,26 @@ export async function installedPackages({
         process.platform === "win32"
           ? path
           : Buffer.from(path).toString("latin1");
+      // A vendored crate's origin sits beside its manifest, not in it.
+      let cargoChecksum: string | undefined;
+      if (
+        name === "Cargo.toml" &&
+        /(?:^|\/)vendor\/[^/]+\/Cargo\.toml$/u.test(path)
+      ) {
+        const sidecar = entries.find(
+          (entry) => entry.name === ".cargo-checksum.json",
+        );
+        if (sidecar?.isFile()) {
+          const relative = posix.join(directory, sidecar.name);
+          if (!pruned(relative)) cargoChecksum = relative;
+        }
+      }
       files.push({
         path,
         parse,
         locked: Boolean(lock) || project,
         project,
+        cargoChecksum,
         parts: raw.split("/"),
       });
     }
@@ -205,13 +227,19 @@ export async function installedPackages({
   const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
-  async function read({ path, parse, locked, project }: MetadataFile) {
+  async function read({
+    path,
+    parse,
+    locked,
+    project,
+    cargoChecksum,
+  }: MetadataFile) {
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
       async (file): Promise<Omit<InstalledPackage, "locations">[]> => {
         if (mavenArchive.test(path))
-          return mavenPackages(path, file.fd, signal);
+          return mavenPackages(path, file.fd, signal, onArchiveLimit);
         const bytes = await file.readFile({ signal });
         if (!parse && !project) return mavenPackages(path, bytes, signal);
         try {
@@ -233,7 +261,21 @@ export async function installedPackages({
       },
     ).catch(unreadable);
 
-    return { path, packages, locked };
+    if (!cargoChecksum || !packages.length) return { path, packages, locked };
+    // An unreadable or unrecognized origin keeps counting: only cargo's
+    // positive git marker suppresses this copy.
+    const gitSource = await withRegularInputFile(
+      join(repository, cargoChecksum),
+      repository,
+      async (file) =>
+        cargoChecksumGitSource(
+          await file.readFile({ encoding: "utf8", signal }),
+        ),
+    ).catch((error: NodeJS.ErrnoException) => {
+      unreadable(error);
+      return false;
+    });
+    return { path, packages, locked, gitSource };
   }
 
   const releases = new Map<string, InstalledPackage>();
@@ -241,8 +283,15 @@ export async function installedPackages({
     path,
     packages,
     locked,
+    gitSource,
   }: Awaited<ReturnType<typeof read>>) {
     for (const pin of packages) {
+      if (gitSource) {
+        warn?.(
+          `Skipped vendored crate ${pin.name}@${pin.version} at ${path} because .cargo-checksum.json records a git source; it was not checked against crates.io advisories.`,
+        );
+        continue;
+      }
       if (pin.roots) {
         pin.roots = pin.roots.filter((root) => !excluded(root));
         if (!pin.roots.length) continue;
@@ -276,6 +325,7 @@ export async function installedPackages({
   const {
     packages: declared,
     unresolved,
+    unresolvedModules,
     unresolvedParents,
   } = projectDependencies(projects);
   for (const { path } of files) {
@@ -289,6 +339,10 @@ export async function installedPackages({
   if (unresolvedParents.length)
     warn?.(
       `Could not resolve ${unresolvedParents.length} Maven parent POM${unresolvedParents.length === 1 ? "" : "s"} with version ranges in the checkout: ${unresolvedParents.slice(0, 3).join(", ")}. Inherited dependencies may be missing.`,
+    );
+  if (unresolvedModules.length)
+    warn?.(
+      `Could not resolve ${unresolvedModules.length} Maven module path${unresolvedModules.length === 1 ? "" : "s"} in the checkout: ${unresolvedModules.slice(0, 3).join(", ")}. Local dependencies may be reported as external.`,
     );
   if (malformed.size) {
     incomplete(
