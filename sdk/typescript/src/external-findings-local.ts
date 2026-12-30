@@ -380,14 +380,7 @@ function remoteRepository(
   // hosts too; other providers can refer to VCS hosts with case-sensitive paths.
   const key = platform === "github" ? cloudRepositoryUrlKey : repositoryUrlKey;
   const origin = `${protocol}//${hostname}${port ? `:${port}` : ""}/`;
-  if (!bound)
-    return {
-      // Azure Repos uses another host and path for SSH.
-      key: key(origin + path).replace(
-        /^https:\/\/ssh\.dev\.azure\.com\/v3\/([^/]+)\/([^/]+)\/([^/]+)$/u,
-        "https://dev.azure.com/$1/$2/_git/$3",
-      ),
-    };
+  if (!bound) return { key: key(origin + path) };
 
   if (!ssh && url.protocol !== "git:") {
     if (url.protocol === "http:" || url.protocol === "https:") {
@@ -763,6 +756,18 @@ export async function requireMatchingRepository(
     const target = identity(source.url);
     if (target && targets.some((remote) => matchingRemote(remote, target)))
       continue;
+    // Azure's SSH clone URL has a second spelling on dev.azure.com.
+    // Verify the original Git transport and path before accepting that alias.
+    if (!bound && /^https:\/\/dev\.azure\.com\//iu.test(source.url)) {
+      const key = repositoryUrlKey(source.url);
+      if (
+        comparable.some((remote) => {
+          const verified = sonarRepositoryForRemote(remote);
+          return verified !== undefined && repositoryUrlKey(verified) === key;
+        })
+      )
+        continue;
+    }
     allSourcesMatched = false;
     // A custom SSH upstream can agree with a manual mapping even when a
     // recognized HTTPS remote points at a fork. It cannot prove a Cloud binding.

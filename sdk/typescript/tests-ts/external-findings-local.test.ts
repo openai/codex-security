@@ -1343,6 +1343,22 @@ describe("local normalized scanner findings", () => {
     },
   );
 
+  test.each([
+    "https://ssh.dev.azure.com/v3/example/project/repo",
+    "ftp://ssh.dev.azure.com/v3/example/project/repo",
+    "git://ssh.dev.azure.com/v3/example/project/repo",
+    "other@ssh.dev.azure.com:v3/example/project/repo",
+    "ssh://git@ssh.dev.azure.com:2222/v3/example/project/repo",
+    "ssh://git@ssh.dev.azure.com/v3/example/project/other/../repo",
+    "ssh://git@ssh.dev.azure.com/v3/example/project/repo?other",
+    "git@ssh.dev.azure.com:v3/example/project/repo#other",
+  ])("rejects %s as an Azure Repos SSH alias", async (remote) => {
+    const { match } = await fixture({ remote });
+    await expect(
+      match("https://dev.azure.com/example/project/_git/repo"),
+    ).rejects.toThrow(mismatch);
+  });
+
   test("matches all fetch URLs after local and global Git rewrites", async () => {
     const { git, match } = await fixture({
       remote: "gh:example/project.git",
