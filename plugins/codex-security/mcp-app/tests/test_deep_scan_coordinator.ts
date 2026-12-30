@@ -26,6 +26,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { testDeepScanLifecycle } from "./deep_scan_lifecycle_cases.ts";
 import {
   DeepScanCoordinatorRegistry,
@@ -408,11 +409,24 @@ test("a classified terminal failure stops after the first attempt", async () => 
   const { fixture, store } = await coordinatorFixture();
   const message = "Request blocked by cyberPolicy.";
   const executor = new FakeExecutor({ nonRetryableDiscoveryMessage: message });
-  const terminal = await runCoordinator(fixture, store, executor);
+  // Without receipt I/O, cleanup could finish before the failure write.
+  delete fixture.run.workerUsageDirectory;
+  const updateWorker = store.updateWorker.bind(store);
+  store.updateWorker = async (update) => {
+    if (update.terminalFailure) await setImmediate();
+    return updateWorker(update);
+  };
+  const statesAtFinish: string[] = [];
+  const terminal = await runCoordinator(fixture, store, executor, {
+    log: (event) => {
+      if (event.event === "worker_finished")
+        statesAtFinish.push(discoveries(store)[0].status);
+    },
+  });
   assert.equal(terminal.status, "failed");
   assert.equal(terminal.error, message);
   assert.equal(executor.discoveryCalls, 1);
-  assert.equal(discoveries(store)[0].status, "failed");
+  assert.deepEqual(statesAtFinish, ["failed"]);
 });
 
 test("a thrown worker denial survives adoption if the coordinator cannot mark the run failed", async () => {
@@ -1082,6 +1096,40 @@ async function testCoordinatorHeartbeatsStopAfterOwnershipChanges() {
   );
 }
 
+test("heartbeat retries a failed parent check and honors a subsequent refusal", async () => {
+  const fixture = await fixtureRun(twoRunConfig());
+  fixture.run.coordinatorGeneration = 2;
+  const store = new FakeStore(fixture.run);
+  const refusal = "Parent stopped the scan";
+  let failures = 0;
+  let reads = 0;
+  class RefusingExecutor extends FakeExecutor {
+    async readParentRefusal() {
+      if (++reads === 1) throw new Error("parent check failed");
+      return refusal;
+    }
+  }
+  const executor = new RefusingExecutor({ blockDiscoveryAfterCalls: 0 });
+  const coordinator = startCoordinator(fixture, store, executor, {
+    threadId: "thread-fixture",
+    heartbeatIntervalMs: 5,
+    log: (event) => {
+      if (event.event === "coordinator_heartbeat_failed") failures++;
+    },
+  });
+  try {
+    const terminal = await coordinator.wait(undefined, 5_000);
+    assert.equal(terminal?.status, "failed");
+    assert.equal(terminal.error, refusal);
+    assert.equal(store.finishCalls.length, 0);
+    assert.equal(failures, 1);
+    assert.equal(reads, 2);
+  } finally {
+    coordinator.cancel("heartbeat test completed");
+    await coordinator.settled();
+  }
+});
+
 async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   const fixture = await fixtureRun(twoRunConfig());
   const run = { ...fixture.run, coordinatorGeneration: 2 };
@@ -1728,6 +1776,40 @@ test("a sub-millisecond limit can expire before the first dispatch", async () =>
   assert.equal(terminal?.terminalReason, "capped", terminal?.error);
   assert.deepEqual(drafts[0].findings, []);
   assert.equal(store.workers.size, 0);
+});
+
+test("worker_finished follows the terminal failure write even if executor cleanup finishes first", async () => {
+  for (const cleanupThrows of [false, true]) {
+    const { fixture, store } = await coordinatorFixture({ workers: 1 });
+    // Without usage-file I/O, a finish event can overtake the store write.
+    delete fixture.run.workerUsageDirectory;
+    const update = store.updateWorker.bind(store);
+    store.updateWorker = async (input) => {
+      if (input.terminalFailure) await setImmediate();
+      return update(input);
+    };
+    const message = "Request blocked by cyberPolicy.";
+    const savedAtFinish: (string | undefined)[] = [];
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          request.onNonRetryableError?.(codexWorkerTurnError(message));
+          if (cleanupThrows) throw new Error("later cleanup failure");
+          return {};
+        },
+      },
+      {
+        log(event) {
+          if (event.event === "worker_finished")
+            savedAtFinish.push(store.run.error);
+        },
+      },
+    );
+    assert.equal(terminal?.error, message);
+    assert.deepEqual(savedAtFinish, [message]);
+  }
 });
 
 async function testTerminalFailureStopsDispatchBeforeWorkerShutdown() {

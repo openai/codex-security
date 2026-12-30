@@ -2718,6 +2718,7 @@ Check the source repository and destination for each scanner.
 
 - **Tenable One Code Repository.** Use `--provider tenable` and set `--source-repository-url` to the verified HTTPS remote of the checkout or connected Cloud repository. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
 - **Tenzai Test (local only).** Run `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. The import retains native code references and runtime evidence without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
+- **Apiiro risks (local only).** Save the SAST, OSS or secrets risk pages of one repository, then use `--provider apiiro --to local` and `--source-repository-url` for that repository. The URL must match the export and a Git fetch remote of the selected checkout. AI-triaged false-positive SAST risks are imported with `FalsePositive` as the scanner verdict, OSS license risks are left out and counted under `report.skipped` in JSON output, and secret previews are not stored. See the [Apiiro export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md).
 - **ModelScan (local only).** Import a saved JSON report with a checkout-relative input path. Use `--provider modelscan --to local` and set `--source-repository-url` to a Git fetch remote of the checkout containing the models. See the [ModelScan import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/modelscan.md).
 
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. For Cloud, run from the scanned Git checkout, use `--to cloud --repository CONNECTED_REPOSITORY --source-repository-url CLONE_URL`, and preview with `--dry-run`. Each detection must still match the checked-out file, and the checkout and Cloud destination must identify the same repository. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
@@ -3405,8 +3406,9 @@ By default, `findings list` returns all open findings for the repository.
 Use `--all-repositories` for all saved repositories or `--scan` with an ID
 or unique prefix for one run. Omit the repository argument with either option.
 Narrow results with `--query TEXT`, `--severity LEVEL` or `--status open|closed`.
-Search matches every recorded source path on the displayed occurrence, even
-when the list shows a different path.
+`--query` searches the displayed occurrence's title, summary and every recorded
+source path, including paths omitted from the list. To search saved checkout
+paths as well, use `--all-repositories`.
 Filtered lists and explicit scan or all-repository views return a page of 20
 by default. Use `--limit` for a smaller page and pass `nextOffset` to
 `--offset` to continue. Repository views return at most 20 groups per page.
@@ -3826,6 +3828,9 @@ codex-security export /path/to/scan-results --source-root . --output results.sar
 
 The `.` selects the current directory as the source root. Its source files must
 be unchanged since the scan. `--source-root` is supported only for SARIF.
+Locations inside Git or Subversion metadata remain in the report without a
+source-line fingerprint. On Windows this also applies to unsafe components such
+as stream or reserved device names.
 
 In SARIF, read the scan ID from `runs[].properties.codexSecurityScanId`.
 For older, unmodified exports, fall back to `runs[].automationDetails.id`.
@@ -4183,6 +4188,17 @@ The CLI loads the requested publication verifier and patch-risk helpers
 before the first patch turn, but a write through a hardlink still changes
 the installation on disk.
 
+For a Git checkout, keep Git and its helper directory outside every
+directory the patch worker can write to. If the CLI reports that Git
+is unavailable on a trusted `PATH`, add the directory containing a
+separate Git installation to `PATH`. Check that links along the path
+are also outside the worker's writable directories.
+
+If the CLI rejects the helper directory, unset `GIT_EXEC_PATH` and
+run `git --exec-path` with that installation to locate its helpers.
+If you need the override, set it to a single absolute directory. Both
+the installed helper directory and the override must pass the check.
+
 Standard patches request Codex's built-in workspace-write policy. The
 CLI stops if the thread has a different active permission profile,
 because the patch policy cannot preserve that profile's restrictions.
@@ -4284,6 +4300,8 @@ codex-security verify-fix finding.md --verification-mode static
 
 `--assess-patch-risk` runs an advisory assessment after patching. Human-readable
 output prints its report and saved-finding JSON includes `patchRisk.report`.
+For supplied issues in standard mode, the assessment and file list cover
+changes under the current directory and use paths relative to the Git root.
 For saved findings the assessment covers verified patch files. The report
 notes how many other changed files need separate review.
 With `--create-pr`, the draft description includes the concise Markdown summary.
@@ -4536,9 +4554,11 @@ without a digest use the current settings.
 
 ### Patch Linear issues
 
-Repeat `--linear-issue ISSUE` (ID or URL), or select `--linear-project "PROJECT"`
-with optional native JSON `--linear-filter`. Completed/canceled issues are
-excluded unless the filter sets `state`.
+Repeat `--linear-issue ISSUE` for specific IDs or URLs. By default,
+`--linear-project "PROJECT"` skips completed, canceled and duplicate issues.
+Set a top-level `state` in the native JSON filter to replace that default.
+For example, `--linear-filter '{"state":{"type":{"eq":"duplicate"}}}'`
+selects only duplicates.
 
 Use `CODEX_SECURITY_LINEAR_API_KEY` or `LINEAR_API_KEY` for an API key, or
 `LINEAR_ACCESS_TOKEN` for OAuth. Prefer environment variables over

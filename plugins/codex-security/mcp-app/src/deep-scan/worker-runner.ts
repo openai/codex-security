@@ -495,7 +495,7 @@ export class DeepScanWorkerRunner {
     attempt: number,
     threadId: string | undefined,
   ) {
-    const { reason } = this.options.signal;
+    const reason: unknown = this.options.signal.reason;
     // The plugin host and the direct CLI engine both stop coordinators this way.
     const coordinatorShutdown =
       reason === "mcp_transport_closed" ||
