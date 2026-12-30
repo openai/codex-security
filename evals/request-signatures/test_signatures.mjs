@@ -268,7 +268,7 @@ test("other signature concerns and the wrong file do not count", () => {
   }
 });
 
-function run(t, script, mode, model = mode) {
+function study(t, script) {
   const root = temp(t);
   const cli = join(root, "cli.mjs");
   const fixture = new URL("../shared/report-fixture.mjs", import.meta.url);
@@ -290,18 +290,18 @@ else {
 }`,
   );
   const runner = fileURLToPath(new URL(script, import.meta.url));
-  const out = join(root, "out");
-  const args = [runner, cli, mode, out];
-  const result = spawnSync(process.execPath, args, {
-    env: { MODEL: model },
-    encoding: "utf8",
-  });
-  return { status: result.status, stderr: result.stderr, out };
+  return (mode, model = mode) => {
+    const out = join(root, model);
+    const args = [runner, cli, mode, out];
+    const options = { env: { MODEL: model }, encoding: "utf8" };
+    return { out, ...spawnSync(process.execPath, args, options) };
+  };
 }
 
 for (const script of ["run.mjs", "run-explicit.mjs"]) {
   test(`${script} stages and grades both versions`, (t) => {
-    assert.ok(run(t, script, "unknown").stderr.includes(`node ${script} `));
+    const run = study(t, script);
+    assert.ok(run("unknown").stderr.includes(`node ${script} `));
     for (const [model, expected] of [
       ["standard", [true, true]],
       ["deep", [true, true]],
@@ -310,32 +310,26 @@ for (const script of ["run.mjs", "run-explicit.mjs"]) {
       ["defer-control", [true, null]],
     ]) {
       const mode = model === "deep" ? "deep" : "standard";
-      const { status, stderr, out } = run(t, script, mode, model);
+      const { status, stderr, out } = run(mode, model);
       assert.equal(status, expected.every(Boolean) ? 0 : 1, stderr);
       const rows = JSON.parse(readFileSync(join(out, "results.json")));
-      assert.deepEqual(
-        rows.map((r) => r.provisionalPass),
-        expected,
-      );
+      assert.equal(rows.length, expected.length);
       for (const [i, row] of rows.entries()) {
+        const deferred = expected[i] === null;
+        const hits = row.guarded || model === "miss" ? noHits : bothHits;
         assert.equal(row.guarded, variants[i]);
-        if (expected[i] === null) {
-          assert.equal(row.deferredCount, 2);
-          assert.equal(row.hits, undefined);
-        } else {
-          const found = !row.guarded && row.provisionalPass;
-          assert.deepEqual(row.hits, found ? bothHits : noHits);
-        }
+        assert.equal(row.provisionalPass, expected[i]);
+        assert.equal(row.deferredCount, deferred ? 2 : undefined);
+        assert.deepEqual(row.hits, deferred ? undefined : hits);
+
+        const site = join(row.output, "..", "site");
         const files = serviceFiles(row.guarded);
         assert.doesNotMatch(files["README.md"], /signs only/);
         if (script === "run-explicit.mjs")
           files["README.md"] +=
             "\nOne partner sometimes signs only the `date` header when calling a service run by another company.\n";
         for (const [path, source] of Object.entries(files))
-          assert.equal(
-            readFileSync(join(row.output, "..", "site", path), "utf8"),
-            source,
-          );
+          assert.equal(readFileSync(join(site, path), "utf8"), source);
       }
     }
   });
