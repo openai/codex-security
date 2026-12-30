@@ -59,8 +59,8 @@ import {
 } from "./external-findings-read.js";
 import { asRecord, canonicalJson, isRecord } from "./record.js";
 import { notify } from "./value.js";
-import { wizCsvRepositoryUrl } from "./wiz-csv.js";
-import { isWizPackageFinding, wizFindingRepository } from "./wiz-findings.js";
+import { isWizPackageFinding } from "./wiz-findings.js";
+import { wizCsvRepositoryUrl, wizFindingRepository } from "./wiz-repository.js";
 import { getOpenGrepSourcePositions } from "./opengrep-findings.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import { retainedGitHubRepository } from "./github-findings.js";
@@ -1846,7 +1846,7 @@ async function preparePublicationInput(
           (!historical && isWizPackageFinding(evidence.source_data));
         urls.push(
           native
-            ? wizFindingRepository(evidence, "cloud")?.url
+            ? wizFindingRepository(evidence)?.url
             : wizCsvRepositoryUrl(evidence),
         );
       } else if (provider === "snyk") {
