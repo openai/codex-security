@@ -316,6 +316,22 @@ test("an inventory leaves out Git-ignored dependencies", () => {
   ]);
 });
 
+test("an inventory distinguishes separate directories with canonically equivalent names", () => {
+  const { root } = fixture();
+  git(root, "init", "-q");
+  git(root, "config", "core.precomposeunicode", "true");
+  const composed = "café";
+  const decomposed = composed.normalize("NFD");
+  write(root, ".gitignore", composed + "/node_modules/\n");
+  const policy = "node_modules/pkg/SECURITY.md";
+  write(root, `${decomposed}/${policy}`, "policy");
+  const distinct = !lstatSync(join(root, composed), { throwIfNoEntry: false });
+  if (distinct) write(root, `${composed}/${policy}`, "ignored");
+  expect(JSON.parse(inventory(root))).toEqual(
+    distinct ? [`${decomposed}/${policy}`] : [],
+  );
+});
+
 test("scoped guidance preserves policy order, UTF-8 and platform line endings in a C locale", () => {
   const { root, output } = fixture();
   write(root, "SECURITY.md", "\ufeff");
@@ -394,6 +410,25 @@ posix(
     rejected(resolve(root, "outside/.."), "outside the scan root");
     symlinkSync("loop", join(root, "loop"));
     rejected(resolve(root, "loop"), "scan scope does not exist");
+  },
+);
+
+test.skipIf(windows || process.getuid?.() === 0)(
+  "an ignored policy link does not require access to its target",
+  () => {
+    const { root, output } = fixture();
+    git(root, "init", "-q");
+    write(root, ".gitignore", "app/SECURITY.md\n");
+    write(root, "app/index.ts", "export {};");
+    write(root, "SECURITY.md", "root");
+    write(output, "SECURITY.md", "unreadable");
+    symlinkSync(join(output, "SECURITY.md"), join(root, "app/SECURITY.md"));
+    chmodSync(output, 0);
+    try {
+      expect(JSON.parse(inventory(root))).toEqual(["SECURITY.md"]);
+    } finally {
+      chmodSync(output, 0o700);
+    }
   },
 );
 

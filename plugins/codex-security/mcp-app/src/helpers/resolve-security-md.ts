@@ -243,7 +243,7 @@ async function listSecurityMd(
   async function walk(
     directory: Buffer,
     prefix: string,
-    ignored: Set<string>,
+    ignored?: (source: string) => boolean,
   ): Promise<void> {
     const entries = readdirSync(directory, {
       encoding: "buffer",
@@ -257,9 +257,19 @@ async function listSecurityMd(
     });
     // Only the rules of a nested repository apply to its files.
     const repositoryRoot = entries.some(({ name }) => name === ".git");
-    if (prefix === "" || repositoryRoot) {
-      const paths = await ignoredPaths(directory, repositoryRoot);
-      ignored = new Set(paths.map((path) => posix.join(prefix, path)));
+    if (!ignored || repositoryRoot) {
+      const paths = new Set(await ignoredPaths(directory, repositoryRoot));
+      const base = decodePath(directory);
+      ignored = (source) => {
+        const path = prefix ? source.slice(prefix.length + 1) : source;
+        if (paths.has(path)) return true;
+        // Git on macOS can return composed names for decomposed directories.
+        // Compare directories, never policy link targets or distinct siblings.
+        const composed = path.normalize();
+        if (composed === path || !paths.has(composed)) return false;
+        const dir = path.endsWith("/") ? path : posix.dirname(path);
+        return sameFile(resolve(base, dir), resolve(base, dir.normalize()));
+      };
     }
     for (const { raw, bytes, name, listedDirectory } of entries) {
       if (name === ".git") continue;
@@ -281,19 +291,20 @@ async function listSecurityMd(
       if (entry === undefined) continue;
       if (listedDirectory && !entry.isDirectory()) continue;
       if (entry.isDirectory()) {
-        if (!ignored.has(source + "/")) await walk(path, source, ignored);
+        if (!ignored(source + "/")) await walk(path, source, ignored);
       } else if (
         name === "SECURITY.md" &&
+        // Keep the selected directory's policy, even when Git ignores it.
+        (prefix === "" || !ignored(source)) &&
         (entry.isFile() || entry.isSymbolicLink())
       ) {
         // Directory links, including junctions named SECURITY.md, are not policies.
         if (entry.isSymbolicLink() && fileStat(path)?.isDirectory()) continue;
-        // The selected directory's own policy applies even when Git ignores it.
-        if (prefix === "" || !ignored.has(source)) policies.push(source);
+        policies.push(source);
       }
     }
   }
-  await walk(root, "", new Set());
+  await walk(root, "");
   return policies.sort();
 }
 
