@@ -125,11 +125,7 @@ export async function classifyScanDirectorySeverityInternal(
       findings,
       options,
       surface,
-      store.checkpoint(
-        contract.manifest.scan.id,
-        findings.map(({ findingId }) => findingId),
-        options.reprocess ?? false,
-      ),
+      store.checkpoint(contract.manifest.scan.id, options.reprocess ?? false),
       sourceRoots && [scanDirectory, ...sourceRoots],
     )),
     scanId: contract.manifest.scan.id,
