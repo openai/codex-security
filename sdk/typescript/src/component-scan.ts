@@ -171,6 +171,15 @@ export interface ComponentScanResult {
 const componentSettings = ScanSettingsSchema.omit({ outputDir: true }).keyof()
   .options;
 
+// Reused ScanOptions and JavaScript callers can supply mock even though the
+// component API omits it. Neither planning nor matching has a mock runtime.
+function rejectComponentMock(scanOptions: ScanOptions | undefined): void {
+  if (scanOptions?.mock)
+    throw new ConfigurationError(
+      "Component scans and matching do not support mock mode.",
+    );
+}
+
 function captureMatchingOptions(input: MatchingOptions) {
   const { config, environment } = input;
   const onWarning = input.onWarning?.bind(input);
@@ -195,9 +204,8 @@ export async function runComponentScans(
 ): Promise<ComponentScanResult> {
   // Read each supported option once before yielding. Object spread skips
   // inherited getters, including the caller's cost limits and policy.
-  const scanOptions: ScanOptions | undefined = input.scanOptions;
-  // A reused ScanOptions may request a synthetic worker.
-  const mock = scanOptions?.mock;
+  const { scanOptions } = input;
+  rejectComponentMock(scanOptions);
   const { components } = input;
   const options: ComponentScanOptions = {
     ...captureMatchingOptions(input),
@@ -302,6 +310,7 @@ export async function runComponentScans(
   let next = 0;
   const settled = await Promise.allSettled(
     Array.from({ length: Math.min(workers, receipts.length) }, async () => {
+      if (options.signal?.aborted) return;
       const security = (
         options.createSecurity ??
         ((config) =>
@@ -354,7 +363,6 @@ export async function runComponentScans(
             notify(() => options.onProgress?.(structuredClone(receipt)));
             const result = await security.run(repository, {
               ...options.scanOptions,
-              mock,
               ...budget,
               maxCostUsd: receipt.maxCostUsd,
               ...observers,
@@ -502,7 +510,7 @@ export async function runComponentScans(
     renderReport(summary, receipts, findings),
     { flag: "wx", mode: 0o600 },
   );
-  notify(() => options.onComplete?.(summary));
+  notify(() => options.onComplete?.(structuredClone(summary)));
   options.signal?.throwIfAborted();
   if (failed?.status === "rejected") throw failed.reason;
   return summary;
@@ -555,6 +563,15 @@ export async function resumeComponentMatching(
   },
   options: MatchingOptions,
 ): Promise<ScanComparisonResult & { findings: CombinedFinding[] }> {
+  const { scanOptions } = options;
+  rejectComponentMock(scanOptions);
+  options = {
+    ...captureMatchingOptions(options),
+    scanOptions: {
+      auth: scanOptions?.auth,
+      cyberAccessProgram: scanOptions?.cyberAccessProgram,
+    },
+  };
   options.signal?.throwIfAborted();
   if (
     saved?.documentType !== "codex-security.component-findings" ||
