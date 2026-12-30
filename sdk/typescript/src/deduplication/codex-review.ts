@@ -1,3 +1,5 @@
+import { aliasProviderHeaders } from "../provider-profile.js";
+import { privateLaunchRoot } from "../launch-profile-files.js";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -15,11 +17,15 @@ import {
 import {
   appServerTurnId,
   canonicalConfigPath,
+  codexExecutableReadPaths,
+  credentialPathRules,
+  literalPathRules,
   codexSecurityCredentialHome,
   codexSecurityStateDirectory,
   executablePathForSpawn,
   expandHome,
   openCodexStdio,
+  realCredentialPath,
   resolveCodexCommand,
   type StartCodex,
 } from "../runtime.js";
@@ -32,14 +38,26 @@ import {
   type DeduplicationReviewFailureCategory,
   errorMessage,
 } from "../errors.js";
-import { configuredCodexHome, readCodexHomeConfig } from "../auth.js";
 import {
-  DEFAULT_CODEX_CONFIG,
+  filterProviderEnvironment,
+  selectedProviderEnvironment,
+  providerShellAssignments,
+} from "../scan-environment.js";
+import {
+  configuredCodexHome,
+  readCodexHomeConfig,
+  withoutProviderKeys,
+} from "../auth.js";
+import { nullIfMissingPath } from "../targets.js";
+import { isWithin } from "../trusted-executable.js";
+import {
+  windowsSandboxConfig,
   inlineToml,
   modelProviderConfigOverride,
   normalizeLegacyWindowsSandboxOverride,
-  resolveCommandAuthConfig,
+  providerEntry,
   resolveCodexProfile,
+  reviewAuthOverrides,
   scanProviderAuth,
 } from "../config.js";
 import {
@@ -132,6 +150,19 @@ export function reviewSqliteHome(
       );
 }
 
+function githubConfigDirectories(environment: NodeJS.ProcessEnv): string[] {
+  const override = environmentEntry(environment, "GH_CONFIG_DIR");
+  if (override) return [override];
+  // Keep the default protected even if gh now uses another location.
+  const fallback = join(homedir(), ".config", "gh");
+  const xdg = environmentEntry(environment, "XDG_CONFIG_HOME");
+  if (xdg) return [fallback, join(xdg, "gh")];
+  const appData = environmentEntry(environment, "APPDATA");
+  if (process.platform === "win32" && appData)
+    return [fallback, join(appData, "GitHub CLI")];
+  return [fallback, join(expandHome("~", environment), ".config", "gh")];
+}
+
 export class CodexReviewRunner {
   constructor(
     private readonly environment: NodeJS.ProcessEnv = process.env,
@@ -220,11 +251,39 @@ export class CodexReviewRunner {
     const workingDirectory = resolve(this.workingDirectory);
     const directory = await mkdtemp(join(tmpdir(), "codex-security-dedupe-"));
     try {
-      const environment = await comparisonEnvironment(
+      const inherited = await comparisonEnvironment(
         this.environment,
         undefined,
         this.signal,
       );
+      const config = await readCodexHomeConfig(inherited, this.signal);
+      const executionConfig = resolveCodexProfile(config);
+      const auth = scanProviderAuth(config, executionConfig);
+      const providers = executionConfig["model_providers"];
+      const selected = filterProviderEnvironment(
+        inherited,
+        providers,
+        auth.modelProvider,
+      );
+      // An account-named header is an inference input, not a login. Rewrite
+      // its mapping before collecting the selected environment.
+      const definition = providerEntry(executionConfig, auth.modelProvider);
+      const aliases = auth.providerManaged
+        ? aliasProviderHeaders(definition, inherited)
+        : {};
+      const nativeProvider =
+        auth.providerManaged || auth.providerEnvKey !== undefined;
+      const environment = nativeProvider
+        ? {
+            ...withoutProviderKeys(selected),
+            ...aliases,
+            ...selectedProviderEnvironment(
+              providers,
+              auth.modelProvider,
+              inherited,
+            ),
+          }
+        : selected;
       const command = resolveCodexCommand(environment);
       const servers = await disabledMcpServers(
         command,
@@ -232,13 +291,13 @@ export class CodexReviewRunner {
         environment,
         { workingDirectory: this.workingDirectory, signal: this.signal },
       );
-      const apiKey = [
-        environmentEntry(environment, "OPENAI_API_KEY"),
-        environmentEntry(environment, "CODEX_API_KEY"),
-      ].find((value) => value?.trim());
+      const apiKey = nativeProvider
+        ? undefined
+        : [
+            environmentEntry(environment, "OPENAI_API_KEY"),
+            environmentEntry(environment, "CODEX_API_KEY"),
+          ].find((value) => value?.trim());
       const args = ["app-server", "--stdio", "--disable", "plugins"];
-      const config = await readCodexHomeConfig(environment, this.signal);
-      const executionConfig = resolveCodexProfile(config);
       normalizeLegacyWindowsSandboxOverride(executionConfig);
       // Reuse native state instead of importing the caller's history into a new
       // database for every ephemeral review. Resolve an environment-relative
@@ -257,43 +316,122 @@ export class CodexReviewRunner {
           expandHome(inheritedSqliteHome, environment),
         );
       }
-      if (scanProviderAuth(config, executionConfig).commandAuth) {
-        args.push(
-          ...modelProviderConfigOverride(
-            resolveCommandAuthConfig(config, configuredCodexHome(environment)),
-          ).flatMap((value) => ["--config", value]),
-        );
+      const headers = definition?.["env_http_headers"];
+      if (
+        Object.keys(aliases).length &&
+        typeof auth.modelProvider === "string" &&
+        headers
+      ) {
+        for (const value of modelProviderConfigOverride({
+          model_providers: {
+            [auth.modelProvider]: { env_http_headers: headers },
+          },
+        }))
+          args.push("--config", value);
       }
+      for (const value of reviewAuthOverrides(
+        executionConfig,
+        configuredCodexHome(environment),
+      ))
+        args.push("--config", value);
       const stateDatabase = join(
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",
       );
-      const filesystem: JsonObject = {};
-      for (const path of new Set([
+      // Other clients can use unrelated credential homes that this reviewer
+      // cannot enumerate. Give tools the checkout and the native sandbox
+      // executable. The elevated Windows sandbox requires root read access.
+      const filesystem: JsonObject =
+        process.platform === "win32"
+          ? { ":root": "read", ...literalPathRules([workingDirectory], "read") }
+          : {
+              ":minimal": "read",
+              ":workspace_roots": "read",
+              ...literalPathRules(
+                await codexExecutableReadPaths(command.command),
+                "read",
+              ),
+            };
+      // A scoped "." keeps paths literal even when they contain glob syntax.
+      const deny = { ".": "deny" };
+      async function protect(path: string, files: string[] = []) {
+        const root = await canonicalConfigPath(expandHome(path, environment));
+        filesystem[root] = deny;
+        // Deny linked targets and Windows files with independent permissions.
+        for (const file of files) {
+          const target = await realCredentialPath(join(root, file)).catch(
+            nullIfMissingPath,
+          );
+          if (
+            target &&
+            (process.platform === "win32" || !isWithin(root, target))
+          )
+            filesystem[target] = deny;
+        }
+      }
+      for (const home of new Set([
         this.originalCodexHome,
         configuredCodexHome(environment),
         codexSecurityCredentialHome(environment),
+      ]))
+        await protect(home, ["auth.json", "config.toml"]);
+      for (const home of new Set(githubConfigDirectories(environment)))
+        await protect(home, ["hosts.yml", "config.yml"]);
+      for (const path of new Set([
         reviewSqliteHome(environment, executionConfig),
         join(homedir(), ".ssh"),
-        environmentEntry(environment, "GH_CONFIG_DIR") ||
-          join(homedir(), ".config", "gh"),
+        join(expandHome("~", environment), ".ssh"),
+        directory,
+      ]))
+        await protect(path);
+      Object.assign(
+        filesystem,
+        credentialPathRules([await canonicalConfigPath(privateLaunchRoot())]),
+      );
+      // Exact Windows denials create directories at missing file paths,
+      // which would prevent SQLite from creating the database or sidecars.
+      const databaseFiles = [
         stateDatabase,
         `${stateDatabase}-wal`,
         `${stateDatabase}-shm`,
-        directory,
-      ])) {
-        // A scoped "." keeps paths literal even when they contain glob syntax.
-        const root = await canonicalConfigPath(expandHome(path, environment));
-        filesystem[root] = { ".": "deny" };
+      ];
+      if (process.platform === "win32") {
+        // The elevated backend grants its sandbox users read access to the
+        // shared temporary directory. Protect native logins in other
+        // temporary homes, even when reached through a checkout symlink.
+        const temporary = await canonicalConfigPath(tmpdir());
+        filesystem[
+          join(
+            temporary.replace(/[*?[\]{}]/gu, "[$&]"),
+            "**",
+            "{auth.json,config.toml,*.config.toml,*.config.json}",
+          )
+        ] = "deny";
+        const state = await canonicalConfigPath(
+          codexSecurityStateDirectory(environment),
+        );
+        filesystem[
+          join(
+            state.replace(/[*?[\]{}]/gu, "[$&]"),
+            "{workbench.sqlite3,workbench.sqlite3-wal,workbench.sqlite3-shm}",
+          )
+        ] = "deny";
+        for (const file of databaseFiles) {
+          const target =
+            await realCredentialPath(file).catch(nullIfMissingPath);
+          if (target) filesystem[target] = deny;
+        }
+      } else {
+        for (const file of databaseFiles) await protect(file);
       }
-      const permissions = { extends: ":read-only", filesystem };
+      const permissions = { filesystem, network: { enabled: false } };
       args.push(
         "--config",
         'default_permissions="codex_security_review"',
         "--config",
         `permissions.codex_security_review=${inlineToml(permissions)}`,
         "--config",
-        `windows=${inlineToml(executionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"]!)}`,
+        `windows=${inlineToml(windowsSandboxConfig(executionConfig["windows"]))}`,
       );
       if (apiKey)
         args.push("--config", 'cli_auth_credentials_store="ephemeral"');
@@ -340,6 +478,7 @@ export class CodexReviewRunner {
             project_doc_max_bytes: 0,
             shell_environment_policy: {
               inherit: "core",
+              set: providerShellAssignments(executionConfig),
               ignore_default_excludes: false,
               exclude: ["CODEX_HOME", "*KEY*", "*SECRET*", "*TOKEN*"],
             },
