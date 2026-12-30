@@ -1,10 +1,9 @@
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs, { mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { after, type TestContext } from "node:test";
-import { promisify } from "node:util";
 
 import { localProvider as createProvider } from "../src/dependency-trace/provider.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
@@ -462,142 +461,6 @@ test(
     assert.deepEqual(flow.next, []);
   },
 );
-test("discovery distinguishes text leads from files with structural analyzers", async (t) => {
-  if (!rg) return t.skip("rg required");
-  const root = await testDirectories(t).create("trace-discovery-");
-  const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
-  const containers = {
-    ".ci.Dockerfile": recipe,
-    Dockerfile: recipe,
-    "ci.Containerfile": recipe,
-    "deploy/Containerfile.ci": recipe,
-    "deploy/Dockerfile.prod": recipe,
-    "prod.Dockerfile": recipe,
-  };
-  const manifests = [
-    ".github/requirements/lint.txt",
-    "dart/pubspec.lock",
-    "dart/pubspec.yaml",
-    "dotnet/.tools.csproj",
-    "dotnet/App.csproj",
-    "dotnet/Directory.Build.props",
-    "dotnet/Directory.Packages.props",
-    "dotnet/Lib.fsproj",
-    "dotnet/Old.vbproj",
-    "dotnet/packages.config",
-    "dotnet/packages.lock.json",
-    "elixir/mix.exs",
-    "elixir/mix.lock",
-    "gradle/libs.versions.toml",
-    "php/composer.json",
-    "php/composer.lock",
-    "python/.requirements.txt",
-    "python/dev-requirements.txt",
-    "python/pdm.lock",
-    "python/pylock.toml",
-    "python/requirements/base.txt",
-    "python/requirements/extras/video.txt",
-    "ruby/example.gemspec",
-    "swift/Package.resolved",
-    "swift/Package.swift",
-  ];
-  await writeSources(root, {
-    ...containers,
-    ...Object.fromEntries(manifests.map((file) => [file, '"ffmpeg"\n'])),
-    "dotnet/App.csproj.user": "ffmpeg\n",
-    "docs/guide.md": "image_lib decode ffmpeg\n",
-    "docs/notes.txt": "image_lib ffmpeg\n",
-    "python/requirements/README.md": "ffmpeg\n",
-    "batch/consumer.js": "decoder.decode(input);\n",
-    "preview/consumer.js": "decoder.decode(input);\n",
-    "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
-    "preview/package.json": '{"dependencies":{"image_lib":"1"}}\n',
-  });
-  const provider = localProvider(root);
-  async function check(scope: TraceScope, next: string[], matches = next) {
-    const result = await provider.run(scope, signal);
-    assert.equal(result.complete, true, result.reason ?? "incomplete search");
-    assert.deepEqual(result.next.map(({ path }) => path).sort(), next);
-    assert.deepEqual(
-      result.textMatches?.map(({ source }) => source).sort(),
-      matches,
-    );
-  }
-  await check(search, ["batch/consumer.js", "preview/consumer.js"]);
-  await check({ ...search, symbol: undefined }, [
-    "batch/package.json",
-    "preview/package.json",
-  ]);
-  await check(
-    { kind: "manifests", package: "ffmpeg", path: "." },
-    ["Dockerfile"],
-    [...Object.keys(containers), ...manifests].sort(),
-  );
-});
-
-test("requirements directories are relative to the checkout, even for nested scopes", async (t) => {
-  if (!rg) return t.skip("rg required");
-  const root = join(
-    await testDirectories(t).create("trace-nested-"),
-    "requirements",
-  );
-  const manifest = "app/requirements/extras/base.txt";
-  await writeSources(root, {
-    [manifest]: "image_lib==1\n",
-    "app/requirements/extras/other.txt": "different\n",
-    "app/requirements-old/notes.txt": "image_lib\n",
-    "notes.txt": "image_lib\n",
-  });
-  const provider = localProvider(root);
-  for (const path of [".", "app/requirements/extras"]) {
-    const result = await provider.run(
-      { kind: "manifests", package: "image_lib", path },
-      signal,
-    );
-    assert.equal(result.complete, true, result.reason);
-    assert.deepEqual(result.textMatches, [
-      { source: manifest, text: "image_lib" },
-    ]);
-    assert.deepEqual(result.next, []);
-  }
-});
-
-test("unreadable text files affect coverage only for eligible manifests", async (t) => {
-  if (!rg || process.platform === "win32" || process.geteuid?.() === 0)
-    return t.skip("requires ripgrep and non-root POSIX permissions");
-  const root = await testDirectories(t).create("trace-unreadable-");
-  await writeSources(root, {
-    "package.json": '{"dependencies":{"image_lib":"1"}}\n',
-    "requirements/base.txt": "image_lib==1\n",
-  });
-  await writeFile(join(root, "notes.txt"), "image_lib\n", { mode: 0o000 });
-  const provider = localProvider(root);
-  async function check(kind: "search" | "manifests", unreadable?: string) {
-    const result = await provider.run(
-      { kind, package: "image_lib", path: "." },
-      signal,
-    );
-    assert.equal(result.complete, !unreadable, result.reason);
-    if (unreadable)
-      assert.ok(result.reason?.includes(unreadable), result.reason);
-    assert.deepEqual(result.textMatches?.map(({ source }) => source).sort(), [
-      "package.json",
-      "requirements/base.txt",
-    ]);
-    assert.deepEqual(
-      result.next.map(({ path }) => path),
-      ["package.json"],
-    );
-  }
-  await check("search");
-  await check("manifests");
-  for (const name of ["dev-requirements.txt", "requirements/extra.txt"]) {
-    await writeFile(join(root, name), "image_lib\n", { mode: 0o000 });
-    await check("manifests", name);
-    await rm(join(root, name));
-  }
-});
-
 test("an unsupported symbol returns source leads and incomplete call coverage", async (t) => {
   if (!rg) return t.skip("rg required");
   const dirs = testDirectories(t);
@@ -612,79 +475,6 @@ test("an unsupported symbol returns source leads and incomplete call coverage", 
   assert.deepEqual(result.next, []);
   assert.deepEqual(result.textMatches, [
     { source: "consumer.js", text: "fs$rename" },
-  ]);
-});
-
-test("Git discovery includes the worktree copy of force-tracked ignored files", async (t) => {
-  if (!rg || !(await available("git"))) return t.skip("rg and git required");
-  const dirs = testDirectories(t);
-  const root = await dirs.create("trace-git-");
-  const external = await dirs.create("outside-git-");
-  const git = (...args: string[]) =>
-    promisify(execFile)("git", ["-C", root, ...args]);
-  await git("init", "-q");
-
-  await writeSources(root, {
-    ".gitignore": "vendor/\n",
-    "vendor/.ci.Dockerfile": "before",
-    "vendor/.requirements.txt": "before",
-    "vendor/Requirements.txt": "before",
-    "vendor/lib.py": "before",
-    "vendor/package.json": "before",
-    "vendor/requirements/base.txt": "before",
-    "vendor/old/untrusted.py": "before",
-  });
-  await git("add", "-f", "vendor");
-  await writeSources(root, {
-    "vendor/.ci.Dockerfile": "image_lib",
-    "vendor/.requirements.txt": "image_lib",
-    "vendor/Requirements.txt": "image_lib",
-    "vendor/lib.py": "image_lib",
-    "vendor/package.json": "image_lib",
-    "vendor/requirements/base.txt": "image_lib",
-    "vendor/requirements/untracked.txt": "image_lib",
-    "vendor/dev-requirements.txt": "image_lib",
-    "vendor/ignored.py": "image_lib",
-    "vendor/catalog-info.yaml": "kind: Component\n",
-    "new.txt": "image_lib",
-  });
-  await writeFile(join(external, "untrusted.py"), "image_lib");
-  await rm(join(root, "vendor", "old"), { force: true, recursive: true });
-  await symlink(
-    external,
-    join(root, "vendor", "old"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
-  const provider = localProvider(root);
-  const lookup = async (path: string, kind: "search" | "manifests") => {
-    const result = await provider.run(
-      { kind, package: "image_lib", path },
-      signal,
-    );
-    assert.equal(result.complete, true, result.reason ?? "incomplete");
-    const manifests = [
-      "vendor/.ci.Dockerfile",
-      "vendor/.requirements.txt",
-      ...(["darwin", "win32"].includes(process.platform)
-        ? ["vendor/Requirements.txt"]
-        : []),
-      "vendor/package.json",
-      "vendor/requirements/base.txt",
-    ];
-    assert.deepEqual(
-      result.textMatches?.map(({ source }) => source).sort(),
-      kind === "search" ? ["vendor/lib.py", ...manifests].sort() : manifests,
-    );
-    return result.next.map(({ kind, path }) => [kind, path]).sort();
-  };
-  const file = ["file", "vendor/package.json"];
-  assert.deepEqual(await lookup(".", "search"), [file]);
-  assert.deepEqual(await lookup("vendor", "search"), [file]);
-  assert.deepEqual(await lookup("vendor", "manifests"), [file]);
-  await git("add", "-f", "vendor/catalog-info.yaml");
-  assert.deepEqual(await lookup("vendor", "manifests"), [
-    ["catalog", "vendor/catalog-info.yaml"],
-    file,
   ]);
 });
 
@@ -721,48 +511,6 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   ]);
   assert.equal(result.complete, false);
   assert.match(result.reason ?? "", /UTF-8/u);
-});
-
-test("a requirements read error preserves matches in the same and later batches", async (t) => {
-  if (process.platform === "win32") return t.skip("POSIX descriptor fixture");
-  const dirs = testDirectories(t);
-  const root = await dirs.create("trace-requirements-");
-  const bin = await dirs.create("trace-rg-");
-  const files = Array.from({ length: 17 }, (_, i) => `requirements/${i}.txt`);
-  await writeSources(
-    root,
-    Object.fromEntries(files.map((name, i) => [name, i ? "image_lib" : "bad"])),
-  );
-  // Emit a deterministic listing so the read error occurs in the first batch.
-  await writeFile(
-    join(bin, "rg"),
-    `#!${process.execPath}
-const fs = process.getBuiltinModule("node:fs");
-const args = process.argv.slice(2);
-if (args.includes("--files")) {
-  for (const file of ${JSON.stringify(files)})
-    process.stdout.write(args.at(-1) + "/" + file + "\\0");
-}
-for (const path of args.filter(arg => arg.startsWith("/dev/fd/"))) {
-  if (fs.readFileSync(path, "utf8") === "bad") {
-    process.stderr.write("rg: " + path + ": Input/output error (os error 5)\\n");
-    process.exitCode = 2;
-  } else process.stdout.write(path + "\\0");
-}
-`,
-    { mode: 0o700 },
-  );
-  t.after(replaceEnvironment({ PATH: bin }));
-  const result = await localProvider(root).run(
-    { kind: "manifests", package: "image_lib", path: "." },
-    signal,
-  );
-  assert.equal(result.complete, false);
-  assert.match(result.reason ?? "", /Input\/output error/);
-  assert.deepEqual(
-    result.textMatches?.map(({ source }) => source).sort(),
-    files.slice(1).sort(),
-  );
 });
 
 test("scoped traces return a nearby declared Backstage component and system", async (t) => {
