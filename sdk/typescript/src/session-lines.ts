@@ -7,10 +7,18 @@ import { pathToFileURL } from "node:url";
 import { bundledPluginRoot } from "./runtime.js";
 import { parseJson } from "./value.js";
 import { asRecord } from "./record.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 
 export function parseSessionLine(line: string | undefined) {
-  if (!line?.trim()) return null;
-  return asRecord(parseJson(() => line));
+  if (!line) return null;
+  const event = asRecord(parseJson(() => line));
+  if (!event) return null;
+  // Skipping a conflicting header can turn copied history into owned activity.
+  assertUniqueJsonKeys(line, "Saved session contains duplicate JSON keys.");
+  // Empty placeholders carry no history. A live writer can still append its header.
+  if (event["type"] === undefined && Object.keys(event).length === 0)
+    return null;
+  return event;
 }
 
 export type HeaderDamage = { error?: Error };

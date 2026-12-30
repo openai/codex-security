@@ -17,9 +17,9 @@ import { compareTokenQuality } from "./usage-merge";
 import {
   addTokens,
   emptyTokens,
+  hasTokenBreakdown,
   isoformat,
   timestamp,
-  uncachedInput,
   UsageError,
   type Tokens,
 } from "./usage-values";
@@ -65,26 +65,16 @@ export async function collectScanUsage(
     scan.roots.add(id);
     scan.parents.add(id);
   }
-  let graph: string | undefined;
+  let rollouts;
   try {
-    graph = stateDatabase(env);
+    const graph = stateDatabase(env);
+    if (graph) rollouts = await discoverRollouts(graph, scan, started, ended);
   } catch {
-    warnings.add("codex_state_unavailable");
+    // An unreadable index, like an absent one, still permits receipt recovery.
   }
-  let sessions = new Map<string, Session>();
-  let missing = new Set(scan.roots);
-  if (graph) {
-    try {
-      ({ sessions, missing } = await discoverRollouts(
-        graph,
-        scan,
-        started,
-        ended,
-      ));
-    } catch {
-      warnings.add("codex_state_unavailable");
-    }
-  } else warnings.add("codex_state_unavailable");
+  if (!rollouts) warnings.add("codex_state_unavailable");
+  const sessions = rollouts?.sessions ?? new Map<string, Session>();
+  const missing = rollouts?.missing ?? new Set(scan.roots);
   if (!sessions.size && !runtime.receipts.size)
     return unavailable(
       warnings.has("codex_state_unavailable")
@@ -228,10 +218,7 @@ export async function collectScanUsage(
       scope.add(`thread:${id}`);
     }
     for (const role of Object.values(byRole)) {
-      if (
-        uncachedInput(role) < 0 ||
-        role.totalTokens !== role.inputTokens + role.outputTokens
-      )
+      if (!hasTokenBreakdown(role))
         return unavailable(noBreakdown, warnings, accountRateLimits);
       addTokens(tokens, role);
     }

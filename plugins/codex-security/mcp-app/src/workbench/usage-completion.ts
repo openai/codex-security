@@ -69,28 +69,25 @@ export async function finalizeScanUsage(
       { threadId, turnId },
     );
     const context = await readContext();
-    let usage: Record<string, unknown>;
-    if (measured.coverage === "unavailable") {
-      if (!measured.accountRateLimits?.length) return context;
-      usage = {
-        ...stored.usage,
-        accountRateLimits: measured.accountRateLimits,
-      };
-    } else {
-      const finalized = !measured.warnings?.includes(
-        "completion_turn_unavailable",
-      );
-      usage = { ...measured, completion: { ...completion, finalized } };
-      if (turnStatus !== "completed") {
-        usage.coverage = "partial";
-        usage.warnings = [
-          ...(measured.warnings ?? []),
-          `scan_turn_${turnStatus}`,
-        ];
-      }
-    }
-    const fields = mergeScanUsageFields(stored, { usage });
-    fields.usage.completion = usage.completion;
+    const unavailable = measured.coverage === "unavailable";
+    if (
+      unavailable &&
+      turnStatus === "completed" &&
+      !measured.accountRateLimits?.length
+    )
+      return context;
+    if (turnStatus !== "completed")
+      measured.warnings = [
+        ...(measured.warnings ?? []),
+        `scan_turn_${turnStatus}`,
+      ];
+    const fields = mergeScanUsageFields(stored, { usage: measured });
+    fields.usage.completion = {
+      ...completion,
+      finalized:
+        !unavailable &&
+        !measured.warnings?.includes("completion_turn_unavailable"),
+    };
     const cost = encodeScanCost(fields);
     const write = db
       .prepare(

@@ -2,23 +2,14 @@ import { isDeepStrictEqual } from "node:util";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { isSafeNonNegativeInteger } from "../token-usage";
-import { receiptScope } from "./scan-summary";
-
+import { receiptScope, scanStartKey } from "./scan-summary";
 import { costWarning } from "./usage-schema";
 export { encodeScanCost, parseScanCost } from "./usage-schema";
-import { historicalTime } from "./completion-time";
 import { tokenFields, UsageError } from "./usage-values";
 
 type Fields = Record<string, unknown>;
 
-function time(value: unknown) {
-  const instant = historicalTime(value);
-  return instant
-    ? String(instant.second + 62135596800).padStart(12, "0") +
-        "." +
-        instant.fraction
-    : "";
-}
+const time = (value: unknown) => scanStartKey(value) ?? "";
 
 function count(value: unknown) {
   if (!isSafeNonNegativeInteger(value)) throw new UsageError();
@@ -221,6 +212,19 @@ export function mergeScanUsageFields(
       delete usage.byRole;
   }
 
+  // A terminal turn outcome survives fresh readings, even if no tokens
+  // could be measured when the outcome was reported.
+  const outcomes = measurements.flatMap((value) =>
+    strings(value.warnings ?? []).filter(
+      (warning) =>
+        warning === "scan_turn_interrupted" || warning === "scan_turn_failed",
+    ),
+  );
+  if (outcomes.length) {
+    usage.warnings = union(outcomes, strings(usage.warnings ?? []));
+    if (coverage) usage.coverage = "partial";
+  }
+
   const limits = new Map<string, Fields>();
   for (const value of measurements) {
     const snapshots = value.accountRateLimits ?? [];
@@ -241,7 +245,7 @@ export function mergeScanUsageFields(
   const { cost, at: pricedAt } = estimate;
   if (hasCoverage(usage) && "totalTokens" in usage) {
     const warnings = new Set(strings(usage.warnings ?? []));
-    const stale = !priceMatches(cost, usage);
+    const stale = !estimate.matches;
     if (stale !== warnings.has(costWarning)) {
       warnings.delete(costWarning);
       usage.coverage =

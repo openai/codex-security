@@ -1,5 +1,6 @@
 import { scanUuid } from "../workbench-arguments";
 import { isRecord } from "../record";
+import { DuplicateJsonKey } from "../json-keys";
 import { LegacyCounters, usageCounts } from "./rollout-snapshots";
 import {
   addTokens,
@@ -12,7 +13,6 @@ import {
   type Tokens,
 } from "./usage-values";
 
-export { usageCounts };
 type Payload = Record<string, unknown>;
 
 export function sessionParentThreadId(payload: Payload): string | undefined {
@@ -137,6 +137,7 @@ export async function readRolloutUsage(
   let boundary = false;
   let directControl = false;
   let current: unknown;
+  let afterCompletion = false;
   let completionMeasured = false;
   let receipts: Tokens | undefined;
   let observed = emptyTokens();
@@ -220,16 +221,19 @@ export async function readRolloutUsage(
   for await (const line of lines) {
     const first = ++lineNumber === 1;
     if (line.at(-1) !== 10) {
-      warnings.add("rollout_record_incomplete");
+      if (!afterCompletion) warnings.add("rollout_record_incomplete");
       continue;
     }
     let event: unknown;
     try {
       event = parseUsageJson(line);
-    } catch {
+    } catch (error) {
       if (first) throw new Error("The rollout session metadata is unreadable.");
-      if (boundary) warnings.add("rollout_record_invalid");
-      continue;
+      // A conflicting terminal record could leave an owned turn open.
+      if (error instanceof DuplicateJsonKey) {
+        warnings.add("rollout_record_invalid");
+        break;
+      }
     }
     if (first) {
       const payload = sessionMetadata(event, threadId);
@@ -250,13 +254,24 @@ export async function readRolloutUsage(
       continue;
     }
     if (!isRecord(event)) {
-      if (boundary) warnings.add("rollout_record_invalid");
+      if (boundary && !afterCompletion) warnings.add("rollout_record_invalid");
       continue;
     }
     const { payload, type } = event;
     if (!isRecord(payload)) continue;
     const message = type === "event_msg" ? payload.type : undefined;
     const turn = payload.turn_id ?? undefined;
+    // A response receipt can trail a terminal event. Only its explicit
+    // thread and turn can bind it to the scan after the counter window closes.
+    if (afterCompletion) {
+      if (message === "task_started") break;
+      if (
+        type !== "token_usage_record" ||
+        turn !== completedTurnId ||
+        payload.thread_id !== threadId
+      )
+        continue;
+    }
     if (!boundary) {
       if (message === "task_started" && ownsTurn(threadId, turn)) {
         const time = timestamp(event.timestamp);
@@ -310,12 +325,8 @@ export async function readRolloutUsage(
           if (message === "turn_aborted") warnings.add("turn_interrupted");
         }
       }
-      if (
-        message === "task_complete" &&
-        completedTurnId !== undefined &&
-        turn === completedTurnId
-      )
-        break;
+      afterCompletion =
+        completedTurnId !== undefined && terminal === completedTurnId;
     } else if (type === "compacted") {
       legacy.compacted();
       const time = timestamp(event.timestamp);
