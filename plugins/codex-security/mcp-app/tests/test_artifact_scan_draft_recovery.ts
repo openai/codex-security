@@ -2647,11 +2647,11 @@ test("an unchanged sibling batch retries, but editing one gap requires its saved
   const original = await snapshotFiles(f.root);
   await assert.rejects(
     f.writeReviewState({ deferred: [edit] }),
-    /Reuse the saved task ID explicitly/,
+    /reviewState\.deferred\[0\].*Reuse the saved task ID explicitly/,
   );
   await assert.rejects(
     f.writeReviewState({ deferred: [{ ...edit, candidateId: "proof-2" }] }),
-    /belongs to candidate proof/,
+    /reviewState\.deferred\[0\] belongs to another candidate/,
   );
   assert.deepEqual(await snapshotFiles(f.root), original);
   const updated = { ...edit, id: assignedDeferred[0].id };

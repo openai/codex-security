@@ -169,7 +169,7 @@ export function validateTaskOwners(
       const owner = task.candidateId;
       if (candidateId && owner && owner !== candidateId)
         throw new Error(
-          `scan draft: deferred task ${id} belongs to candidate ${candidateId}. Reuse the saved task ID for ${owner} or give new work an unused explicit ID.`,
+          `scan draft: the task ID for reviewState.deferred[${tasks.indexOf(task)}] belongs to another candidate. Reuse this candidate's saved task ID or give new work an unused explicit ID.`,
         );
       if (!explicitIds.has(id) && !inferred.has(id)) inferred.set(id, previous);
     }
@@ -193,7 +193,7 @@ export function validateTaskOwners(
     }
     if (conflict)
       throw new Error(
-        `scan draft: generated task ID ${id} would replace different saved work. Reuse the saved task ID explicitly or give new work an unused ID.`,
+        `scan draft: the generated ID for reviewState.deferred[${tasks.indexOf(task)}] would replace different saved work. Reuse the saved task ID explicitly or give new work an unused ID.`,
       );
   }
 }
