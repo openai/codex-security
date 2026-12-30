@@ -516,7 +516,7 @@ async function readFindingInput(path: string): Promise<FindingInput> {
     }
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV: ${errorMessage(cause)}`,
+      `Could not read vendor findings as JSON, JSONL, or Wiz CSV (UTF-8 or BOM-marked UTF-16): ${errorMessage(cause)}`,
       { cause },
     );
   }

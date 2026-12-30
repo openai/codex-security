@@ -466,6 +466,9 @@ import {
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
+  refreshChangedLogin,
+  credentialDenials,
+  literalPathRules,
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
@@ -2168,6 +2171,7 @@ export async function hasStoredChatGPTSignIn(
   const command = resolveCodexCommand(storedEnvironment);
   if (existsSync(codexSecurityCredentialHome(environment))) {
     const home = await prepareCodexSecurityCredentialHome(environment);
+    await refreshChangedLogin(home, signal);
     const dedicated = await accountStatus(
       command,
       { ...storedEnvironment, CODEX_HOME: home },
@@ -9490,12 +9494,11 @@ export async function main(
             );
           const authentication = scanAuthentication(dependencies.environment);
           exitCode = await withLoginEnvironment(async (environment) => {
+            const ambientHome = configuredCodexHome(dependencies.environment);
             await prepareLoginConfig(
               environment.CODEX_HOME,
-              await readCodexAuthConfig(
-                configuredCodexHome(dependencies.environment),
-                true,
-              ),
+              await readCodexAuthConfig(ambientHome, true),
+              ambientHome,
             );
             const status = await dependencies.runCodex(
               ["login", ...modes],
@@ -9612,6 +9615,12 @@ export async function main(
                 undefined,
                 environment,
               ),
+            (shared) => {
+              if (shared)
+                errorOutput.write(
+                  "Signed out of Codex Security. Codex keeps its own sign-in.\n",
+                );
+            },
           ),
         );
       },
@@ -13217,7 +13226,7 @@ function dependencyAgentPermissions(
     filesystem: {
       ":root": "read",
       ...(writableDirectory && { [writableDirectory]: { ".": "write" } }),
-      ...Object.fromEntries(deniedHomes.map((path) => [path, { ".": "deny" }])),
+      ...literalPathRules(deniedHomes, "deny"),
     },
     network: { enabled: false },
   };
@@ -13398,13 +13407,12 @@ async function executeDependencyAgent(
       "Keep validation authentication, model provider and MCP server settings in an operator-controlled file outside Git worktrees.",
     );
   }
-  const deny = [
-    configuredCodexHome(dependencies.environment),
-    codexSecurityCredentialHome(dependencies.environment),
-  ];
   const permissions = dependencyAgentPermissions(
     request.readOnly ? undefined : request.directory,
-    deny,
+    await credentialDenials([
+      configuredCodexHome(dependencies.environment),
+      codexSecurityCredentialHome(dependencies.environment),
+    ]),
   );
   const validation = projectValidation(project?.input);
   const repository = !validation?.analyzers || validation.analyzers.repository;
@@ -14221,12 +14229,15 @@ async function runSkill(
     options.outputSchema === undefined
       ? undefined
       : resolveCliPath(directory, options.outputSchema);
-  const responseSchema =
+  const originalSchema =
     schemaPath === undefined
       ? undefined
-      : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readUtf8InputFile(schemaPath, directory)),
-        );
+      : await readUtf8InputFile(schemaPath, directory);
+  const schema = originalSchema?.replace(/^\uFEFF/u, "");
+  const responseSchema =
+    schema === undefined
+      ? undefined
+      : new Ajv2020({ strict: false }).compile(JSON.parse(schema));
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
   const patch = skill === "fix-finding";
@@ -14325,7 +14336,17 @@ async function runSkill(
       },
       standaloneFileContents,
     ));
+  let schemaDirectory: string | undefined;
   try {
+    // Codex exec reopens the file and rejects a leading byte order mark.
+    let outputSchemaPath = schemaPath;
+    if (schema !== undefined && schema !== originalSchema) {
+      schemaDirectory = await mkdtemp(
+        join(await realpath(tmpdir()), "codex-security-schema-"),
+      );
+      outputSchemaPath = resolveCliPath(schemaDirectory, "schema.json");
+      await writeFile(outputSchemaPath, schema, { mode: 0o600, flag: "wx" });
+    }
     const { prompt } = preparedPrompt;
     const appServer = patch || verify || assess;
     const threadSource =
@@ -14387,7 +14408,8 @@ async function runSkill(
       if (validate) {
         args.push("--sandbox", "read-only");
         configure('web_search="disabled"');
-        if (schemaPath !== undefined) args.push("--output-schema", schemaPath);
+        if (outputSchemaPath !== undefined)
+          args.push("--output-schema", outputSchemaPath);
         args.push("--skip-git-repo-check", "--cd", directory, "-");
       }
       return args;
@@ -14455,6 +14477,10 @@ async function runSkill(
       appServer ? undefined : prompt,
     );
   } finally {
+    if (schemaDirectory)
+      await rm(schemaDirectory, { recursive: true, force: true }).catch(
+        () => {},
+      );
     if (Symbol.asyncDispose in preparedPrompt)
       await preparedPrompt[Symbol.asyncDispose]();
   }
