@@ -1272,6 +1272,40 @@ describe("skill authentication", () => {
     },
   );
 
+  test.each([
+    ["patch", undefined, "elevated"],
+    ["verify-fix", undefined, "elevated"],
+    ["patch", 'windows.sandbox = "unelevated"', "unelevated"],
+    ["verify-fix", "features.elevated_windows_sandbox = false", "unelevated"],
+  ] as const)(
+    "%s selects the Windows sandbox for private profiles with %p",
+    async (command, ambientConfig, backend) => {
+      const result = await runProviderSkill(stateDirectory, {
+        command,
+        ambientConfig,
+        overrides: [],
+        environment: { OPENAI_API_KEY: "SYNTHETIC_KEY" },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.launch.args).toContain(`windows={"sandbox"="${backend}"}`);
+    },
+  );
+
+  test("patch preserves a Windows backend configured only in the stored login home", async () => {
+    const home = await createCredentialHome();
+    await writeFile(
+      join(home, "config.toml"),
+      'windows.sandbox = "unelevated"',
+    );
+    const result = await runProviderSkill(stateDirectory, {
+      auth: "chatgpt",
+      storedCredentials: true,
+      overrides: [],
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.launch.args).toContain('windows={"sandbox"="unelevated"}');
+  });
+
   test("verify-fix inherits ambient command authentication through a null override", async () => {
     const result = await runProviderSkill(stateDirectory, {
       command: "verify-fix",
