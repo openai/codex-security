@@ -787,8 +787,8 @@ export class ScanDashboard {
     }
     const publication = this.#options.presentation === "publication";
     const verification = this.#options.presentation === "verification";
-    const findingProgress = this.#findingProgress;
-    const { width, footer, details, availableRows, rows } = this.#layout();
+    const { width, findingProgress, footer, details, availableRows, rows } =
+      this.#layout();
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     const time = formatElapsed(this.#elapsed(this.#finishedAt));
     let history = this.#activityLines(width, rows + this.#scrollOffset);
@@ -1098,16 +1098,13 @@ export class ScanDashboard {
     return Math.max(1, Math.min(this.#stream.columns ?? 88, 160));
   }
 
-  get #findingProgress() {
-    const { presentation } = this.#options;
-    return presentation === "publication" || presentation === "verification";
-  }
-
   #layout() {
     const width = this.#width();
-    let footer = this.#findingProgress ? [] : this.#usageReadings(width);
-    const stageRows =
-      this.#options.mode === "deep" && !this.#findingProgress ? 0 : 2;
+    const { mode, presentation } = this.#options;
+    const findingProgress =
+      presentation === "publication" || presentation === "verification";
+    let footer = findingProgress ? [] : this.#usageReadings(width);
+    const stageRows = mode === "deep" && !findingProgress ? 0 : 2;
     const room =
       (this.#stream.rows ?? 24) -
       FIXED_SCREEN_ROWS -
@@ -1132,6 +1129,7 @@ export class ScanDashboard {
     const availableRows = room - footer.length;
     return {
       width,
+      findingProgress,
       footer,
       details,
       availableRows,
@@ -1140,6 +1138,7 @@ export class ScanDashboard {
   }
 
   #usageReadings(width: number): string[] {
+    // Short terminals can move the end of a reading into the details view.
     const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
     const tokens =
       this.#usageCoverage === "unavailable"
