@@ -13721,7 +13721,10 @@ async function runMultiPassPatches(
   const { dependencies } = snapshots;
   const environment = options.environment ?? dependencies.environment;
   const repository = await realpath(options.repository);
-  const patches: Record<string, unknown>[] = [];
+  const patches: {
+    [field: string]: unknown;
+    finalVerification?: FindingVerification;
+  }[] = [];
   Object.assign(output, { repository, mode: "multi-pass", patches });
   if (!findings.length)
     throw new PatchCommandError(
@@ -13803,7 +13806,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, { body: string; reviewNote: string }>();
+  const descriptions = [];
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13926,11 +13929,7 @@ async function runMultiPassPatches(
         ? changed
         : await patchTreePaths(repository, local, base, head);
     for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
-    descriptions.set(i, {
-      body: candidate.output.pr_desc_md,
-      reviewNote: `This patch received ${rating.score}/10 in its final review.\n\n${rating.feedback}`,
-    });
-    patches.push({
+    const patch: (typeof patches)[number] = {
       ...id,
       status: result.status,
       files: changed,
@@ -13939,12 +13938,14 @@ async function runMultiPassPatches(
       ...rating,
       justification,
       ...candidate.report,
-    });
+    };
+    patches.push(patch);
     Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
     notify(() => progress.reportRepair(summary, limitations));
 
     if (publication) {
+      descriptions.push({ patch, body: candidate.output.pr_desc_md });
       const recorded = await publication.record(["."], before, after);
       if (typeof recorded === "string")
         throw new CodexSecurityError(
@@ -14018,10 +14019,7 @@ async function runMultiPassPatches(
               `Rechecking ${safePatchText(id)} against the final tree.\n`,
             );
             const verification = await verifyFinal(directory, id, finding);
-            patches[index]!["finalVerification"] = verification;
-            // The original description may describe edits that no longer exist.
-            const description = descriptions.get(index);
-            if (description) description.body = verification.evidence;
+            patches[index]!.finalVerification = verification;
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -14061,8 +14059,11 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      [...descriptions.values()]
-        .map(({ body, reviewNote }) => `${body}\n\n${reviewNote}`)
+      descriptions
+        .map(({ patch: { finalVerification, score, feedback }, body }) => {
+          if (finalVerification) return finalVerification.evidence;
+          return `${body}\n\nThis patch received ${score}/10 in its final review.\n\n${feedback}`;
+        })
         .join("\n\n---\n\n"),
       signal,
     );
