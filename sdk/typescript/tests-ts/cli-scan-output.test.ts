@@ -6,6 +6,7 @@ import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
+import type { JsonObject } from "../src/index.js";
 import type { ThreatModel } from "../src/models.js";
 import { ScanResult } from "../src/result.js";
 import {
@@ -90,18 +91,35 @@ describe("scan output schema", () => {
         ...savedRecipe(),
         scanDir: join(tmpdir(), "saved-scan"),
       });
-      async function output(flags: string[], failure?: CliOptions) {
+      async function output(flags: string[], options?: CliOptions, status = 0) {
         const { stdout } = await run(
           [...command, "scan-original", "--json", ...flags],
-          { onWorkbench: saved, ...failure },
-          failure ? 2 : 0,
+          { onWorkbench: saved, ...options },
+          status,
         );
         const data = JSON.parse(stdout);
         expect(accepts(data), JSON.stringify(accepts.errors)).toBe(true);
         return data;
       }
       expect(await output([])).toHaveProperty("manifest");
-      expect(await output(["--full-output"])).toHaveProperty("data.manifest");
+      const result = fakeResult(["high"]);
+      result.review.excludedPaths.push("vendor");
+      const scan = saved();
+      if (verb === "resume") scan.recipe.mode = "deep";
+      const full = await output(["--full-output"], {
+        result,
+        onWorkbench: ([action]): JsonObject => {
+          if (verb === "resume" && action === "get-cli-scan-resume")
+            return scan;
+          if (verb === "rerun" && action === "get-scan-recipe")
+            return { recipe: scan.recipe };
+          return {};
+        },
+      });
+      expect(full.ok).toBe(true);
+      expect(full.data.manifest).toEqual(result.manifest);
+      expect(full.data.findings).toEqual(result.findings);
+      expect(full.data.review).toEqual(result.review);
       const count = await output(["--token-count"]);
       expect(count).toBeGreaterThan(2);
       const excerpt = await output(["--token-limit=2"]);
@@ -113,7 +131,7 @@ describe("scan output schema", () => {
         [{ onRun: throwing(message) }, "SCAN_FAILED"],
         [{ onWorkbench: throwing(message) }, unavailable],
       ] as const) {
-        const envelope = await output(window, failure);
+        const envelope = await output(window, failure, 2);
         expect(envelope).toMatchObject({ ok: false, error: { code, message } });
       }
     },
@@ -343,7 +361,7 @@ describe("scan argument errors", () => {
     { args: ["--format", "jsonl", "--workers", "0"], message: "--workers" },
     {
       args: ["--json", "--patch-severity", "high"],
-      message: "requires --patch",
+      message: "--patch-severity requires --patch",
     },
     { args: ["--json", "--path"], message: "Missing value" },
     { args: ["--json", "one", "two"], message: "Unexpected positional" },

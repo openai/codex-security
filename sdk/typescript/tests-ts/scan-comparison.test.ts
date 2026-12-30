@@ -1469,98 +1469,13 @@ describe("semantic scan comparison", () => {
     );
   });
 
-  test("rejects a confirmed match with conflicting same-scan uncertainty", async () => {
-    const open = { findingId: "open", occurrenceId: "old-open" };
-    const dismissed = { findingId: "dismissed", occurrenceId: "old-dismissed" };
-    const after = { findingId: "renamed", occurrenceId: "new-renamed" };
-    const commands: (readonly string[])[] = [];
-    let input: ScanComparisonInput | undefined;
-    await expect(
-      matchCompletedScan({
-        scanId: "current",
-        repository: "/repository",
-        previousFindings: [open],
-        falsePositives: [{ findingId: "dismissed", sourceScanId: "prior" }],
-        findings: [after],
-        environment: {
-          CODEX_HOME: "/provider-home",
-          CODEX_SECURITY_SCAN_ID: "current",
-          FIREWORKS_API_KEY: "synthetic-provider-key",
-        },
-        async workbench(args) {
-          commands.push(args);
-          return args[0] === "list-unmatched-scan-pairs"
-            ? {
-                batches: [
-                  {
-                    afterScanId: "current",
-                    afterFindings: [after],
-                    knownFindingGroups: [["dismissed", "historical-alias"]],
-                    beforeScans: [
-                      {
-                        scanId: "another-target",
-                        findings: [{ ...dismissed, occurrenceId: "foreign" }],
-                      },
-                      { scanId: "prior", findings: [open, dismissed] },
-                    ],
-                  },
-                ],
-              }
-            : {};
-        },
-        async matchFindings(value, options) {
-          input = value;
-          expect(options).toMatchObject({
-            environment: {
-              CODEX_HOME: "/provider-home",
-              CODEX_SECURITY_SCAN_ID: "current",
-            },
-          });
-          const response = {
-            matches: [
-              confirmedGroup(
-                ["old-dismissed"],
-                ["new-renamed"],
-                "Same dismissed root cause.",
-              ),
-            ],
-            uncertain: [
-              findingPair("old-open", "new-renamed", "Possible match."),
-            ],
-          };
-          return await matchScanFindings(value, {
-            ...options,
-            codex: recordingCodex(response).codex,
-          });
-        },
-      }),
-    ).rejects.toThrow("conflicting confirmed and uncertain findings");
-    expect(input).toEqual({
-      before: [open, dismissed],
-      after: [after],
-      knownFindingGroups: [["dismissed", "historical-alias"]],
-    });
-    expect(commands).toEqual([
-      [
-        "list-unmatched-scan-pairs",
-        "--repository",
-        "/repository",
-        "--after-scan-id",
-        "current",
-      ],
-    ]);
-  });
-
-  test("compares complete selected scans before caching automatic matches", async () => {
+  test("compares complete selected scans and rejects conflicting uncertainty before saving one batch", async () => {
     const firstShared = { findingId: "shared", occurrenceId: "first-shared" };
     const firstOther = { findingId: "other", occurrenceId: "first-other" };
     const latestShared = { findingId: "shared", occurrenceId: "latest-shared" };
     const unselected = { findingId: "unselected", occurrenceId: "unselected" };
     const after = { findingId: "renamed", occurrenceId: "current-renamed" };
-    const saved: [string, ScanComparisonResult][] = [];
-    const matchFindings = mock<typeof matchScanFindings>((input, options) => {
-      return matchScanFindings(input, { ...options, codex: model.codex });
-    });
+    const saved: unknown[] = [];
     const uncertain = (before: string) => ({
       matches: [],
       uncertain: [
@@ -1571,29 +1486,67 @@ describe("semantic scan comparison", () => {
         ),
       ],
     });
-    const model = recordingCodex(uncertain(latestShared.occurrenceId));
+    const response = uncertain(latestShared.occurrenceId);
+    const environment = {
+      CODEX_HOME: "/provider-home",
+      CODEX_SECURITY_SCAN_ID: "current",
+      FIREWORKS_API_KEY: "synthetic-provider-key",
+    };
 
-    await matchCompletedScan({
+    const expectedInput = {
+      before: [firstShared, firstOther, latestShared],
+      after: [after],
+      knownLeadIds: ["unselected"],
+      knownFindingGroups: [["other", "historical-alias"]],
+      crossModeOccurrenceIds: [latestShared.occurrenceId, after.occurrenceId],
+    };
+    const matcher =
+      (answer: ScanComparisonResult): typeof matchScanFindings =>
+      async (input, options) => {
+        expect(options?.environment).toEqual(environment);
+        expect(input).toEqual(expectedInput);
+        const model = recordingCodex(answer);
+        const result = await matchScanFindings(input, {
+          ...options,
+          codex: model.codex,
+        });
+        expect(model.calls[0]!.turn.cyberAccessProgram).toBe("daybreak_red");
+        return result;
+      };
+    const options = {
       scanId: "current",
       repository: "/repository",
       // The later representative is all that remains of the first scan's group.
       previousFindings: [{ ...latestShared, knownScanIds: ["first"] }],
       falsePositives: [],
+      environment,
       findings: [after],
       cyberAccessProgram: "daybreak_red",
       async workbench(args, commandInput) {
         if (args[0] === "list-unmatched-scan-pairs") {
+          expect(args.slice(1)).toEqual([
+            "--repository",
+            "/repository",
+            "--after-scan-id",
+            "current",
+          ]);
           return {
             findingsByScanId: {
               current: [after],
-              unselected: [unselected],
+              unselected: [
+                unselected,
+                { ...firstOther, occurrenceId: "foreign" },
+              ],
               first: [firstShared, firstOther],
               latest: [latestShared],
             },
             batches: [
               {
                 afterScanId: "current",
+                supportsBatchSave: true,
+                saveIfMissing: true,
                 knownLeadIds: ["unselected"],
+                knownFindingGroups: [["other", "historical-alias"]],
                 beforeScans: [
                   {
                     scanId: "unselected",
@@ -1615,23 +1568,47 @@ describe("semantic scan comparison", () => {
             ],
           };
         }
-        expect(args[0]).toBe("save-scan-comparison");
-        saved.push([args[2]!, JSON.parse(commandInput!)]);
+        expect(args).toEqual([
+          "save-scan-comparison",
+          "--before-scan-id",
+          "first",
+          "--after-scan-id",
+          "current",
+          "--matches-json-stdin",
+          "--save-if-missing",
+        ]);
+        saved.push(JSON.parse(commandInput!));
         return {};
       },
-      matchFindings,
-    });
+    } satisfies Parameters<typeof matchCompletedScan>[0];
 
-    expect(matchFindings.mock.lastCall?.[0]).toMatchObject({
-      before: [firstShared, firstOther, latestShared],
-      after: [after],
-      knownLeadIds: ["unselected"],
-      crossModeOccurrenceIds: [latestShared.occurrenceId, after.occurrenceId],
-    });
-    expect(model.calls[0]!.turn.cyberAccessProgram).toBe("daybreak_red");
+    // The uncertainty also projects onto the first scan. It conflicts there
+    // with confirmation of a dismissed finding, so neither scan can be saved.
+    await expect(
+      matchCompletedScan({
+        ...options,
+        falsePositives: [{ findingId: "other", sourceScanId: "first" }],
+        matchFindings: matcher({
+          ...response,
+          matches: [
+            confirmedGroup(
+              ["first-other"],
+              ["current-renamed"],
+              "Same dismissed root cause.",
+            ),
+          ],
+        }),
+      }),
+    ).rejects.toThrow("conflicting confirmed and uncertain findings");
+    expect(saved).toEqual([]);
+    await matchCompletedScan({ ...options, matchFindings: matcher(response) });
     expect(saved).toEqual([
-      ["first", uncertain(firstShared.occurrenceId)],
-      ["latest", uncertain(latestShared.occurrenceId)],
+      {
+        comparisons: {
+          first: uncertain(firstShared.occurrenceId),
+          latest: uncertain(latestShared.occurrenceId),
+        },
+      },
     ]);
   });
 
@@ -1691,15 +1668,24 @@ describe("semantic scan comparison", () => {
       matches: [confirmedGroup(["old-a"], ["new-b"], "Renamed finding")],
       uncertain: [],
     };
-    const { saved } = await automaticComparison(
-      { before: [oldA], after: [newB] },
-      response,
-      {
+    const check = (
+      falsePositives: { findingId: string; sourceScanId: string }[],
+    ) =>
+      automaticComparison({ before: [oldA], after: [newB] }, response, {
         previousFindings: [],
-        falsePositives: [{ findingId: "a", sourceScanId: "prior" }],
-      },
-    );
-    expect(saved).toEqual([response]);
+        falsePositives,
+      });
+    // Both IDs occur, but no single dismissal identifies this finding in this scan.
+    const unrelated = [
+      { findingId: "a", sourceScanId: "another-target" },
+      { findingId: "another-finding", sourceScanId: "prior" },
+    ];
+    expect(await check(unrelated)).toMatchObject({ turns: 0, saved: [] });
+    const matched = await check([
+      ...unrelated,
+      { findingId: "a", sourceScanId: "prior" },
+    ]);
+    expect(matched.saved).toEqual([response]);
   });
 
   test("saves all occurrences linked by overlapping aliases without starting the model", async () => {
@@ -1758,32 +1744,26 @@ describe("semantic scan comparison", () => {
       [oldA],
       [newA, newB],
       confirmedGroup(["old-a"], ["new-b"], "Split"),
+      confirmedGroup(["old-a"], ["new-b", "new-a"], "Split"),
     ],
     [
       "combined",
       [oldA, oldB],
       [newA],
       confirmedGroup(["old-b"], ["new-a"], "Combined"),
+      confirmedGroup(["old-b", "old-a"], ["new-a"], "Combined"),
     ],
   ] as const)(
     "joins a %s model match to the stable identity before saving",
-    async (_, before, after, match) => {
+    async (_, before, after, match, merged) => {
       const { saved } = await automaticComparison(
         { before, after },
         { matches: [match], uncertain: [], related: [contradiction] },
       );
-      expect(saved).toHaveLength(1);
-      const comparison = saved[0]!;
-      expect(comparison.uncertain).toEqual([]);
-      expect(comparison.related).toEqual([]);
-      expect(comparison.matches).toHaveLength(1);
-      const merged = comparison.matches[0]!;
-      expect([...merged.beforeOccurrenceIds].sort()).toEqual(
-        before.map((f) => f.occurrenceId),
-      );
-      expect([...merged.afterOccurrenceIds].sort()).toEqual(
-        after.map((f) => f.occurrenceId),
-      );
+      // The workbench uses saved order to break severity ties.
+      expect(saved).toEqual([
+        { matches: [merged], uncertain: [], related: [] },
+      ]);
     },
   );
 
