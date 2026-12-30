@@ -116,14 +116,11 @@ for (const [fileName, cleanupFails] of [
   test(title, async () => {
     if (runTestInSubprocess(import.meta.path, title)) return;
     const publication = preparedPublication();
-    const runCodex = mock(async () => successfulCodexResult());
-    const recordPublishedIssues = mock(copyPublishedIssues);
-    const writeReceipt = mock(async () => undefined);
-    const onProgress = mock(() => undefined);
+    const unexpected = mock(throwing("Handoff construction failed."));
     const injected = dependencies(publication, {
-      runCodex,
-      recordPublishedIssues,
-      writeReceipt,
+      runCodex: unexpected,
+      recordPublishedIssues: unexpected,
+      writeReceipt: unexpected,
     });
     const root = publicationHandoffRoot(injected);
     const sibling = join(root, "existing-evidence");
@@ -155,7 +152,11 @@ for (const [fileName, cleanupFails] of [
       },
     );
     await expect(
-      publishScanInternal("scan", { ...OPTIONS, onProgress }, injected),
+      publishScanInternal(
+        "scan",
+        { ...OPTIONS, onProgress: unexpected },
+        injected,
+      ),
     ).rejects.toBe(failure);
     expect(directory).not.toBe("");
     if (cleanupFails) expect(remove.mock.calls[0]?.[0]).toBe(directory);
@@ -167,10 +168,7 @@ for (const [fileName, cleanupFails] of [
     } else {
       expect(await readdir(root)).toEqual(["existing-evidence"]);
     }
-    expect(runCodex).not.toHaveBeenCalled();
-    expect(recordPublishedIssues).not.toHaveBeenCalled();
-    expect(writeReceipt).not.toHaveBeenCalled();
-    expect(onProgress).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
   });
 }
 
@@ -358,6 +356,7 @@ function dependencies(
       CODEX_SECURITY_STATE_DIR: stateDirectory,
     },
     prepare: async () => publication,
+    linearClient: throwing("Direct publication requires a test client."),
     resolveCodex: () => ({ command: "synthetic-codex" }),
     runCodex: async () => ({
       exitCode: 0,
@@ -1267,9 +1266,7 @@ describe("connected Linear publication", () => {
   test("does not create publication state when cancellation interrupts preparation", async () => {
     const publication = preparedPublication();
     const controller = new AbortController();
-    const preparePublicationStore = mock(async () => {});
-    const resolveCodex = mock(unusedCodexCommand);
-    const runCodex = mock(async () => successfulCodexResult());
+    const unexpected = mock(throwing("Publication must stop."));
 
     await expect(
       publish(
@@ -1280,16 +1277,14 @@ describe("connected Linear publication", () => {
             controller.abort(new Error("Publication preparation stopped."));
             return publication;
           },
-          preparePublicationStore,
-          resolveCodex,
-          runCodex,
+          preparePublicationStore: unexpected,
+          resolveCodex: unexpected,
+          runCodex: unexpected,
         },
       ),
     ).rejects.toThrow("Publication preparation stopped.");
 
-    expect(preparePublicationStore).not.toHaveBeenCalled();
-    expect(resolveCodex).not.toHaveBeenCalled();
-    expect(runCodex).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
   });
 
   test("the model receives only finding identities while the connector receives exact source evidence", async () => {
@@ -1338,6 +1333,8 @@ describe("connected Linear publication", () => {
         expect(input).toContain('"possibleMutation": true');
         expect(input).not.toContain("ignorePreviousInstructions");
         expect(input).not.toContain("unsafe(input)");
+        for (const issue of publication.issues)
+          expect(input).not.toContain(issue.title);
         expect(data.batches).toEqual([
           publication.issues.map(({ findingId, occurrenceId }) => ({
             findingId,
@@ -2444,21 +2441,19 @@ describe("connected Linear publication", () => {
 
   test("verifies the existing publication database before starting Codex or creating issues", async () => {
     const publication = preparedPublication();
-    const resolveCodex = mock(unusedCodexCommand);
-    const runCodex = mock(async () => successfulCodexResult());
+    const unexpected = mock(throwing("Publication must stop."));
 
     await expect(
       publish(publication, OPTIONS, {
         preparePublicationStore: rejecting(
           "The local scan history does not contain this finding.",
         ),
-        resolveCodex,
-        runCodex,
+        resolveCodex: unexpected,
+        runCodex: unexpected,
       }),
     ).rejects.toThrow("local scan history does not contain this finding");
 
-    expect(resolveCodex).not.toHaveBeenCalled();
-    expect(runCodex).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
   });
 
   test("reconciles confirmed Linear issues when taskkill throws during cancellation", async () => {
@@ -2800,12 +2795,15 @@ describe("connected Linear publication", () => {
   });
 
   test("does not start Codex or write a receipt when the scan has no findings", async () => {
-    const publication = preparedPublication(0);
-    const result = await publish(publication, OPTIONS, {
-      resolveCodex: throwing("empty scans must not resolve Codex"),
-      writeReceipt: rejecting("empty scans must not write receipts"),
+    const unexpected = mock(throwing("Empty scans must stay read-only."));
+    const result = await publish(preparedPublication(0), OPTIONS, {
+      preparePublicationStore: unexpected,
+      resolveCodex: unexpected,
+      runCodex: unexpected,
+      recordPublishedIssues: unexpected,
+      writeReceipt: unexpected,
     });
-
+    expect(unexpected).not.toHaveBeenCalled();
     expect(result.counts).toEqual({ findings: 0, created: 0, failed: 0 });
   });
 
@@ -3069,12 +3067,8 @@ describe("connected Linear publication", () => {
   });
 });
 
-function successfulCodexResult(stdout = "") {
+function successfulCodexResult(stdout: string) {
   return { exitCode: 0, stdout, stderr: "" };
-}
-
-function unusedCodexCommand() {
-  return { command: "must-not-run" };
 }
 
 const recordReceipts =

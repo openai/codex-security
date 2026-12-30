@@ -681,7 +681,8 @@ jobs:
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(SARIF |reports keep structured|grouped findings link|scan history exposes|latest confirmation|rediscovery after|history orders UTC|only an explained dismissal|same-target feedback|unscoped history|Standard model progress|external imports preserve|history repairs a lost|database-info upgrades a linked|Python session previews|publication and service writers|an empty legacy coverage|a saved scan keeps|native dependency review|.* handoff gives only)"
+          --test-name-pattern="^(a final draft can resolve|standard checkpoints assign|SARIF |reports keep structured|grouped findings link|scan history exposes|latest confirmation|rediscovery after|history orders UTC|only an explained dismissal|same-target feedback|unscoped history|Standard model progress|external imports preserve|history repairs a lost|database-info upgrades a linked|Python session previews|publication and service writers|an empty legacy coverage|a saved scan keeps|native dependency review|.* handoff gives only)"
+          plugins/codex-security/mcp-app/tests/test_compact_artifact_server.ts
           plugins/codex-security/mcp-app/tests/test_scan_projections.ts
           plugins/codex-security/mcp-app/tests/test_report_findings.ts
           plugins/codex-security/mcp-app/tests/test_workbench_history_queries.ts
