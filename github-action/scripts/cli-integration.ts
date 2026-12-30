@@ -13,9 +13,8 @@ import { parseInputs, scanArguments } from '../src/inputs.ts';
 import { asRecord, isRecord } from '../src/json.ts';
 import { parseSarif } from '../src/sarif.ts';
 import { analyzeResults } from '../src/results.ts';
-import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, SUPPORTED_CLI_VERSION, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
-import runtimeManifest from '../runtime/package.json' with { type: 'json' };
 
 const [candidatePackage, candidateVersion] = process.argv.slice(2);
 assert.ok(process.argv.length === 2 || process.argv.length === 4,
@@ -25,7 +24,7 @@ const cliPackage = candidatePackage === undefined
   : resolve(candidatePackage);
 const installed = JSON.parse(await readFile(join(cliPackage, 'package.json'), 'utf8'));
 assert.equal(installed.name, '@openai/codex-security');
-assert.equal(installed.version, candidateVersion ?? runtimeManifest.dependencies['@openai/codex-security']);
+assert.equal(installed.version, candidateVersion ?? SUPPORTED_CLI_VERSION);
 const cli = join(cliPackage, 'bin/codex-security.mjs');
 const root = await mkdtemp(join(await realpath(tmpdir()), 'codex-action-cli-test-'));
 try {
