@@ -16,6 +16,7 @@ interface Step {
   condition?: string;
   fetchDepth?: number;
   persistCredentials?: boolean;
+  continueOnError?: boolean;
   env?: Record<string, string>;
   inputs?: Record<string, string | boolean>;
 }
@@ -30,8 +31,10 @@ const pipeline = parse(
   ),
 ) as {
   trigger: string;
+  parameters: { name: string; default: unknown; values?: string[] }[];
   resources: { repositories: { repository: string; trigger: string }[] };
   jobs: {
+    continueOnError?: boolean;
     variables: Record<string, string>;
     steps: (Step | Record<string, Step[]>)[];
   }[];
@@ -88,9 +91,6 @@ function runStep(
       TARGET_DIRECTORY: `${root}/repository with spaces`,
       SCAN_DIRECTORY: `${root}/scan`,
       REPORT_DIRECTORY: `${root}/reports`,
-      SCAN_MODE: "full",
-      BASE_REVISION: "HEAD^",
-      FAIL_ON_SEVERITY: "none",
       ...overrides,
     },
     [], // Azure inline Bash does not enable errexit or pipefail.
@@ -98,51 +98,44 @@ function runStep(
   return { ...result, directory, root };
 }
 
-test("runs a report-only full scan outside the target checkout", () => {
-  const result = runStep(scan);
-  expect(result.status).toBe(0);
-  expect(result.stdout).toContain(
-    "##vso[task.setvariable variable=scanExitCode]0\n",
-  );
-  expect(argumentsFor(result.directory)).toEqual([
-    "scan",
-    `${result.root}/repository with spaces`,
-    "--provider",
-    "amazon-bedrock",
-    "--model",
-    "example.model",
-    "--mode",
-    "standard",
-    "--effort",
-    "high",
-    "--codex",
-    'responses_api_metadata.codex_security_integration="azure_pipelines"',
-    "--output-dir",
-    `${result.root}/scan`,
-    "--json",
-  ]);
-});
-
-test("passes a diff revision literally, without evaluating shell syntax", () => {
-  const base = "revision with spaces; $(exit 99)";
-  const result = runStep(scan, { SCAN_MODE: "diff", BASE_REVISION: base });
-  expect(result.status).toBe(0);
-  expect(argumentsFor(result.directory).slice(-2)).toEqual(["--diff", base]);
-});
-
 const diagnostic = "##vso[task.setvariable variable=synthetic]unexpected\n";
 
-for (const status of [0, 1, 2, 130]) {
-  test(`keeps scan output out of the agent log and preserves exit ${status}`, () => {
+test.each([
+  ["full", "none", 0],
+  ["diff", "none", 0],
+  ["diff", "high", 1],
+  ["full", "high", 2],
+  ["full", "high", 130],
+] as const)(
+  "%s scan with threshold %s keeps diagnostics out of the agent log and returns %p",
+  (mode, threshold, status) => {
+    const base = "revision with spaces; $(exit 99)";
     const result = runStep(scan, {
       MOCK_STDERR: diagnostic,
       MOCK_EXIT_CODE: String(status),
-      FAIL_ON_SEVERITY: "high",
+      SCAN_MODE: mode,
+      BASE_REVISION: base,
+      FAIL_ON_SEVERITY: threshold,
     });
     expect(result.status).toBe(status);
-    expect(argumentsFor(result.directory).slice(-2)).toEqual([
-      "--fail-on-severity",
+    expect(argumentsFor(result.directory)).toEqual([
+      "scan",
+      `${result.root}/repository with spaces`,
+      "--provider",
+      "amazon-bedrock",
+      "--model",
+      "example.model",
+      "--mode",
+      "standard",
+      "--effort",
       "high",
+      "--codex",
+      'responses_api_metadata.codex_security_integration="azure_pipelines"',
+      "--output-dir",
+      `${result.root}/scan`,
+      "--json",
+      ...(mode === "diff" ? ["--diff", base] : []),
+      ...(threshold === "none" ? [] : ["--fail-on-severity", threshold]),
     ]);
     expect(result.stdout).toBe(
       `##vso[task.setvariable variable=scanExitCode]${status}\n`,
@@ -153,8 +146,8 @@ for (const status of [0, 1, 2, 130]) {
       '{"mock":true}\n',
     );
     expect(readFileSync(join(reports, "scan.log"), "utf8")).toBe(diagnostic);
-  });
-}
+  },
+);
 
 function exportSarif(status: number) {
   const result = runStep(sarif, {
@@ -231,6 +224,25 @@ test("uses the explicit target resource and keeps setup separate from scanning",
     persistCredentials: false,
   });
   expect(scan.inputs?.["disableAutoCwd"]).toBe(true);
+  const threshold = pipeline.parameters.find(
+    ({ name }) => name === "failOnSeverity",
+  );
+  expect(threshold?.default).toBe("none");
+  expect(threshold?.values).toEqual([
+    "none",
+    "low",
+    "medium",
+    "high",
+    "critical",
+  ]);
+  expect(scan.env).toMatchObject({
+    BEDROCK_MODEL_ID: "$(bedrockModelId)",
+    SCAN_MODE: "${{ parameters.scanMode }}",
+    BASE_REVISION: "${{ parameters.baseRevision }}",
+    FAIL_ON_SEVERITY: "${{ parameters.failOnSeverity }}",
+  });
+  expect(job.continueOnError ?? false).toBe(false);
+  expect(scan.continueOnError ?? false).toBe(false);
   for (const step of steps) {
     expect(step.env ?? {}).not.toHaveProperty("SYSTEM_ACCESSTOKEN");
   }
