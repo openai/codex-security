@@ -1,10 +1,24 @@
+import { nodeErrorCode } from "./record.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { parse, stringify } from "smol-toml";
-import { ConfigurationError } from "./errors.js";
+import {
+  parse,
+  stringify,
+  TomlError,
+  type TomlValue,
+  type TomlTable,
+} from "smol-toml";
+import { z } from "zod";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
+import { readUtf8File } from "./utf8.js";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
@@ -12,9 +26,21 @@ export interface JsonObject {
   [key: string]: JsonValue;
 }
 
+// A managed TOML file can contain both native values and SDK overrides.
+export type NativeCodexConfig = Record<string, TomlValue | JsonValue>;
+
+export function jsonCodexConfig(value: unknown): JsonObject {
+  if (!isConfigTable(value))
+    throw new ConfigurationError(
+      "Codex settings used by the SDK must contain JSON-compatible values.",
+    );
+  return value;
+}
+
 export interface CodexSecurityConfig {
   pluginPath?: string;
   codexOverrides?: JsonObject;
+  /** @deprecated Ignored by the Node.js runtime. */
   pythonPath?: string;
 }
 
@@ -37,17 +63,9 @@ export const FIREWORKS_CODEX_PROVIDER = {
   wire_api: "responses",
 } as const satisfies JsonObject;
 
-export const CHEAPERINFERENCE_CODEX_PROVIDER = {
-  name: "Cheaper Inference",
-  base_url: "https://api.cheaperinference.com/v1",
-  env_key: "CHEAPER_INFERENCE_API_KEY",
-  wire_api: "responses",
-} as const satisfies JsonObject;
-
 export const EXTERNAL_CODEX_PROVIDERS = {
   openrouter: OPENROUTER_CODEX_PROVIDER,
   fireworks: FIREWORKS_CODEX_PROVIDER,
-  cheaperinference: CHEAPERINFERENCE_CODEX_PROVIDER,
 } as const;
 
 export type ExternalModelProvider = keyof typeof EXTERNAL_CODEX_PROVIDERS;
@@ -61,11 +79,19 @@ export function isExternalModelProvider(
   );
 }
 
+export const DAYBREAK_FEATURES = [
+  "cli_daybreak",
+  "api_key_cyber_access_programs",
+  "api_key_model_discovery",
+] as const;
+
 export const MODEL_FILE_SETTINGS = [
   "model_instructions_file",
   "model_catalog_json",
   "experimental_compact_prompt_file",
 ] as const;
+
+export { PREFERRED_PATCH_MODEL } from "./cli-daybreak.js";
 
 export const DEFAULT_CODEX_CONFIG: Readonly<JsonObject> = Object.freeze({
   approval_policy: "on-request",
@@ -89,38 +115,110 @@ export const DEFAULT_CODEX_CONFIG: Readonly<JsonObject> = Object.freeze({
   }),
 });
 
+/** @internal Authentication settings shared by login and model commands. */
+export const CODEX_AUTH_CONFIG_KEYS = [
+  "cli_auth_credentials_store",
+  "forced_login_method",
+  "forced_chatgpt_workspace_id",
+] as const;
+
+/** Report the parser reason and location for Codex settings. */
+export function parseCodexSettings(contents: string): TomlTable {
+  try {
+    return parse(contents, { integersAsBigInt: "asNeeded" });
+  } catch (error) {
+    if (!(error instanceof TomlError)) throw error;
+    const reason = error.message.slice(0, -error.codeblock.length - 2);
+    throw new ConfigurationError(
+      `${reason} (line ${error.line}, column ${error.column})`,
+    );
+  }
+}
+
+/**
+ * @internal Login requires UTF-8. Scans may lack access to the ambient home,
+ * but a bad byte in a comment must not discard readable sign-in restrictions.
+ */
+export async function readCodexAuthConfig(
+  home: string,
+  login = false,
+): Promise<JsonObject> {
+  const path = join(home, "config.toml");
+  let config: TomlTable;
+  try {
+    const source = login ? readUtf8File(path) : readFile(path, "utf8");
+    config = parseCodexSettings(await source);
+  } catch (error) {
+    if (!login || nodeErrorCode(error) === "ENOENT") return {};
+    const detail = errorMessage(error);
+    const from = detail.includes(path) ? "" : ` from ${path}`;
+    throw new ConfigurationError(
+      `Could not read Codex sign-in settings${from}: ${detail}`,
+      { cause: error },
+    );
+  }
+  return codexAuthConfig(config);
+}
+
+export function codexAuthConfig(config: NativeCodexConfig): JsonObject {
+  return jsonCodexConfig(
+    Object.fromEntries(
+      CODEX_AUTH_CONFIG_KEYS.flatMap((key) =>
+        config[key] === undefined ? [] : [[key, config[key]]],
+      ),
+    ),
+  );
+}
+
+function selectedSetting(config: Readonly<JsonObject>, key: string) {
+  return selectedScanProfile(config)?.[key] ?? config[key];
+}
+
+function requireModelSetting(value: unknown, label: string) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ConfigurationError(
+      `The configured Codex ${label} must be a nonempty string.`,
+    );
+  }
+  return value;
+}
+
 export function scanModelConfiguration(
   config: Readonly<JsonObject>,
 ): ScanModelConfiguration {
-  const selectedProfile = selectedScanProfile(config);
-  const model = scanModel(config);
-  if (typeof model !== "string" || model.trim().length === 0) {
-    throw new ConfigurationError(
-      "The configured Codex model must be a nonempty string.",
-    );
-  }
-  const reasoningEffort =
-    selectedProfile?.["model_reasoning_effort"] ??
-    config["model_reasoning_effort"];
-  if (
-    typeof reasoningEffort !== "string" ||
-    reasoningEffort.trim().length === 0
-  ) {
-    throw new ConfigurationError(
-      "The configured Codex reasoning effort must be a nonempty string.",
-    );
-  }
-  return { model, reasoningEffort };
+  return {
+    model: requireModelSetting(scanModel(config), "model"),
+    reasoningEffort: requireModelSetting(
+      selectedSetting(config, "model_reasoning_effort"),
+      "reasoning effort",
+    ),
+  };
 }
 
 export function scanModel(config: Readonly<JsonObject>): unknown {
-  const selectedProfile = selectedScanProfile(config);
-  return selectedProfile?.["model"] ?? config["model"];
+  return selectedSetting(config, "model");
 }
 
 export function scanModelProvider(config: Readonly<JsonObject>): unknown {
-  const selectedProfile = selectedScanProfile(config);
-  return selectedProfile?.["model_provider"] ?? config["model_provider"];
+  return selectedSetting(config, "model_provider");
+}
+
+/** @internal Mantle and Runtime both authenticate with AWS and select Daybreak by model ID. */
+export function isBedrockProvider(
+  provider: unknown,
+): provider is "amazon-bedrock" | "amazon-bedrock-runtime" {
+  return provider === "amazon-bedrock" || provider === "amazon-bedrock-runtime";
+}
+
+/** @internal */
+export function validateScanCyberAccessProgram(
+  provider: unknown,
+  program: CyberAccessProgram | undefined,
+) {
+  if (program !== undefined && isBedrockProvider(provider))
+    throw new ConfigurationError(
+      "Amazon Bedrock selects Cyber access through the provisioned model ID. Remove --cyber-access-program and choose the appropriate Bedrock model.",
+    );
 }
 
 function bedrockPricingRegion(
@@ -159,7 +257,7 @@ export function scanPricingContext(
     : config;
   const providers = resolved["model_providers"];
   const provider = isObject(providers) ? providers[selected] : undefined;
-  if (selected === "amazon-bedrock" || selected === "amazon-bedrock-runtime") {
+  if (isBedrockProvider(selected)) {
     return {
       provider: "amazon-bedrock",
       region: bedrockPricingRegion(provider, environment),
@@ -195,34 +293,41 @@ export function scanPricingContext(
   return { provider: "gcp", managedEndpoint };
 }
 
-/** @internal Use the selected native provider's configured credential key. */
-export function scanProviderEnvKey(
+/** @internal Resolve the credential source and command auth from the same provider. */
+export function scanProviderAuth(
   config: Readonly<JsonObject>,
-): string | undefined {
-  const selected = scanModelProvider(config);
+  resolved = resolveCodexProfile(config),
+) {
+  const modelProvider = scanModelProvider(config);
+  const providers = resolved["model_providers"];
+  const entry =
+    typeof modelProvider === "string" && isObject(providers)
+      ? providers[modelProvider]
+      : undefined;
+  const provider = isObject(entry) ? entry : undefined;
+  let providerEnvKey: string | undefined;
+  let providerManaged = false;
   if (
-    typeof selected !== "string" ||
-    ["openai", "ollama", "lmstudio", "amazon-bedrock"].includes(selected)
-  )
-    return undefined;
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider = isObject(providers) ? providers[selected] : undefined;
-  return isObject(provider) && typeof provider["env_key"] === "string"
-    ? provider["env_key"]
-    : isExternalModelProvider(selected)
-      ? EXTERNAL_CODEX_PROVIDERS[selected].env_key
-      : undefined;
-}
-
-/** @internal Native Codex validates the auth table, including invalid selections. */
-export function hasCommandAuth(config: Readonly<JsonObject>): boolean {
-  const selected = scanModelProvider(config);
-  const providers = resolveCodexProfile(config)["model_providers"];
-  const provider =
-    typeof selected === "string" && isObject(providers)
-      ? providers[selected]
-      : undefined;
-  return isObject(provider) && provider["auth"] != null;
+    typeof modelProvider === "string" &&
+    !isBedrockProvider(modelProvider) &&
+    !["openai", "ollama", "lmstudio"].includes(modelProvider)
+  ) {
+    const key = provider?.["env_key"];
+    if (typeof key === "string") providerEnvKey = key;
+    else if (isExternalModelProvider(modelProvider))
+      providerEnvKey = EXTERNAL_CODEX_PROVIDERS[modelProvider].env_key;
+    else
+      providerManaged =
+        provider?.["requires_openai_auth"] === false &&
+        provider["auth"] == null;
+  }
+  // Native Codex validates the auth table, including invalid selections.
+  return {
+    modelProvider,
+    providerEnvKey,
+    providerManaged,
+    commandAuth: provider?.["auth"] != null,
+  };
 }
 
 /** @internal Keep host-side helpers independent of the source checkout. */
@@ -237,13 +342,8 @@ export function resolveCommandAuthConfig(
     for (const provider of Object.values(providers)) {
       if (!isObject(provider) || !isObject(provider["auth"])) continue;
       const auth = provider["auth"];
-      const cwd = auth["cwd"];
-      if (
-        cwd == null ||
-        (typeof cwd === "string" && !/^~(?:[/\\]|$)/u.test(cwd))
-      ) {
-        auth["cwd"] = resolve(home, cwd ?? ".");
-      }
+      auth["cwd"] ??= ".";
+      resolveConfigPath(auth, "cwd", home);
     }
   }
   return resolved;
@@ -256,13 +356,15 @@ export function modelProviderConfigOverride(config: JsonObject): string[] {
     : [`model_providers=${inlineToml(config["model_providers"])}`];
 }
 
-/** @internal Resolve settings; literal-key tables use native file layers. */
+/** @internal Literal-key tables belong in native files, never SDK flags. */
+export function splitCodexConfig(config: JsonObject = {}) {
+  const resolved = resolveCodexProfile(config);
+  const { projects, permissions, model_providers, ...structured } = resolved;
+  return { resolved, structured };
+}
+
 export function structuredCodexConfig(config: JsonObject = {}): JsonObject {
-  const structured = resolveCodexProfile(config);
-  delete structured["projects"];
-  delete structured["permissions"];
-  delete structured["model_providers"];
-  return structured;
+  return splitCodexConfig(config).structured;
 }
 
 /** @internal Quote a TOML string without changing its contents. */
@@ -270,12 +372,12 @@ export function quoteTomlString(value: string): string {
   return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
 }
 
+const NULL_TOML_VALUE_MESSAGE =
+  "Codex TOML overrides cannot contain null values.";
+
 /** @internal Serialize one Codex CLI override value without flattening its keys. */
 export function inlineToml(value: JsonValue): string {
-  if (value === null)
-    throw new ConfigurationError(
-      "Codex TOML overrides cannot contain null values.",
-    );
+  if (value === null) throw new ConfigurationError(NULL_TOML_VALUE_MESSAGE);
   // Match the Codex SDK's numeric spelling, including integers above 2**53 - 1.
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
   if (Array.isArray(value)) return `[${value.map(inlineToml).join(",")}]`;
@@ -290,14 +392,37 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
+  onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
-  const configured =
-    selectedScanProfile(config)?.["approval_policy"] ??
-    config["approval_policy"];
-  return configured === "never" ? "never" : "on-request";
+  const policy = selectedSetting(config, "approval_policy") ?? "on-request";
+  if (policy === "never" || policy === "on-request") return policy;
+  onWarning?.(
+    `Ignoring ${approvalSetting(config, policy)}. Local scans will use on-request.`,
+  );
+  return "on-request";
 }
 
-function selectedScanProfile(
+function approvalSetting(config: Readonly<JsonObject>, policy: JsonValue) {
+  const profile = config["profile"];
+  const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
+  return `approval_policy=${inspect(policy)}${context}`;
+}
+
+const scanPolicy = z.union([
+  z.enum(["never", "on-request", "on-failure"]),
+  z.strictObject({
+    granular: z.strictObject({
+      sandbox_approval: z.boolean(),
+      rules: z.boolean(),
+      mcp_elicitations: z.boolean(),
+      request_permissions: z.boolean().optional(),
+      skill_approval: z.boolean().optional(),
+    }),
+  }),
+]);
+
+/** @internal */
+export function selectedScanProfile(
   config: Readonly<JsonObject>,
 ): Record<string, JsonValue> | undefined {
   const profileName = config["profile"];
@@ -311,9 +436,155 @@ function selectedScanProfile(
   return isObject(configuredProfile) ? configuredProfile : undefined;
 }
 
+// Match native Codex's whitespace handling for the flags we read before
+// launch. Literal keys inside provider definitions and other tables stay intact.
+function scanFlagName(key: string): string {
+  return key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
+function normalizeScanFlags(
+  table: JsonObject,
+  names: readonly string[],
+  target = table,
+): number {
+  let count = 0;
+  for (const [key, value] of Object.entries(table)) {
+    const name = scanFlagName(key);
+    if (!names.includes(name)) continue;
+    if (key !== name || table !== target) delete table[key];
+    target[name] = value;
+    count++;
+  }
+  return count;
+}
+
+/** @internal The recipe owns the effective policy. Older private snapshots
+ * can repeat it under a whitespace-padded key or retain an explicit clear. */
+export function removeReplayApprovalPolicy(
+  overrides: JsonObject,
+  recipe: JsonObject,
+): void {
+  const key = "approval_policy";
+  if (!Object.hasOwn(recipe, key)) return;
+  const saved: JsonObject = {};
+  const count = normalizeScanFlags(overrides, [key], saved);
+  const policy = saved[key];
+  if (
+    count > 1 ||
+    (policy != null &&
+      (!scanPolicy.safeParse(policy).success ||
+        scanApprovalPolicy(saved) !== recipe[key]))
+  )
+    throw new ConfigurationError(
+      "Conflicting approval_policy settings in the saved scan. Start a new scan with an explicit policy.",
+    );
+}
+
+// TOML emits literal scalar flags before nested tables. Fold these per layer
+// so inline profiles win and workers can forward a single features table.
+function normalizeCyberSettings(layer: JsonObject): void {
+  normalizeScanFlags(layer, [
+    "chatgpt_base_url",
+    "openai_base_url",
+    "daybreak",
+    ...DAYBREAK_FEATURES.map((name) => `features.${name}`),
+  ]);
+  // The SDK emits a nested setting as `features.name`. Only leading
+  // whitespace on the table name reaches the outside of that flag.
+  const featureFlags: JsonObject = {};
+  for (const [key, value] of Object.entries(layer)) {
+    if (!/^\p{White_Space}*features$/u.test(key) || !isObject(value)) continue;
+    normalizeScanFlags(value, DAYBREAK_FEATURES, featureFlags);
+    if (key !== "features" && !Object.keys(value).length) delete layer[key];
+  }
+  if (Object.keys(featureFlags).length)
+    deepMerge(layer, { features: featureFlags });
+  for (const name of DAYBREAK_FEATURES) {
+    const key = `features.${name}`;
+    const value = layer[key];
+    if (typeof value !== "boolean") continue;
+    const features = isObject(layer["features"]) ? layer["features"] : {};
+    features[name] ??= value;
+    layer["features"] = features;
+    delete layer[key];
+  }
+  normalizeProviderTables(layer);
+}
+
+function normalizeProviderTables(layer: JsonObject): void {
+  // Literal SDK overrides and nested provider tables must share the same
+  // private profile. Merge provider tables last so they win over sibling fields.
+  const providerFields: JsonObject = {};
+  const nested = [layer["model_providers"]];
+  const providerTables: JsonObject[] = [];
+  for (const [key, value] of Object.entries(layer)) {
+    const [table, id, ...fields] = scanFlagName(key).split(".");
+    if (table !== "model_providers" || key === table) continue;
+    if (id === undefined) {
+      if (!isObject(value)) nested.length = 0;
+      nested.push(value);
+      layer["model_providers"] = value;
+    } else if (fields.length) {
+      const field = { [id]: { [fields.join(".")]: value } };
+      validateOverrideKeys(field);
+      deepMerge(providerFields, field);
+    } else {
+      providerTables.push({ [id]: value });
+    }
+    delete layer[key];
+  }
+  // Expand each source first so a dotted override can replace a nested value.
+  const providers: JsonObject = {};
+  for (const source of [providerFields, ...nested, ...providerTables]) {
+    if (!isObject(source)) continue;
+    validateOverrideKeys(source);
+    for (const [id, provider] of Object.entries(source)) {
+      const settings = isObject(provider)
+        ? expandProviderSettings(provider)
+        : provider;
+      deepMerge(providers, { [id]: settings });
+    }
+  }
+  if (Object.keys(providers).length) layer["model_providers"] = providers;
+}
+
+// Dotted paths can start inside a table too. Expand each level before merging
+// its explicit tables, without splitting literal header and query names.
+function expandProviderSettings(settings: JsonObject): JsonObject {
+  const dotted: JsonObject = {};
+  const direct: JsonObject = {};
+  for (const [key, value] of Object.entries(settings)) {
+    const dot = key.indexOf(".");
+    if (dot < 0) {
+      direct[key] = value;
+      continue;
+    }
+    const field = { [key.slice(0, dot)]: { [key.slice(dot + 1)]: value } };
+    validateOverrideKeys(field);
+    deepMerge(dotted, field);
+  }
+  for (const source of [dotted, direct]) {
+    for (const [name, value] of Object.entries(source)) {
+      if (
+        isObject(value) &&
+        name !== "http_headers" &&
+        name !== "env_http_headers" &&
+        name !== "query_params"
+      )
+        source[name] = expandProviderSettings(value);
+    }
+  }
+  return deepMerge(dotted, direct);
+}
+
 export function resolveCodexProfile(config: JsonObject): JsonObject {
-  const normalized = parse(stringify(config)) as JsonObject;
-  const resolved = deepMerge(normalized, selectedScanProfile(normalized) ?? {});
+  const normalized = jsonCodexConfig(
+    parseCodexSettings(serializeCodexConfig(config)),
+  );
+  const selected = selectedScanProfile(normalized) ?? {};
+  normalizeCyberSettings(normalized);
+  normalizeCyberSettings(selected);
+  const resolved = deepMerge(normalized, selected);
   delete resolved["profile"];
   delete resolved["profiles"];
   return resolved;
@@ -342,47 +613,43 @@ export async function readCodexFileProfile(
   overrides: JsonObject,
   profileHome?: string,
 ): Promise<JsonObject> {
-  let nativeProfile: JsonObject = {};
   const profileName = overrides["profile"];
-  if (profileName != null && typeof profileName !== "string") {
+  if (profileName == null) return {};
+  if (typeof profileName !== "string") {
     throw new ConfigurationError("Codex profile must be a name.");
   }
-  if (
-    profileHome !== undefined &&
-    typeof profileName === "string" &&
-    selectedScanProfile(overrides) === undefined
-  ) {
-    if (!/^[A-Za-z0-9_-]+$/u.test(profileName)) {
-      throw new ConfigurationError("Codex profile must be a plain name.");
-    }
-    try {
-      nativeProfile = parse(
-        await readFile(join(profileHome, `${profileName}.config.toml`), "utf8"),
-      ) as JsonObject;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw new ConfigurationError(
-          `Could not read Codex profile ${profileName}.`,
-          {
-            cause: error,
-          },
-        );
-      }
-    }
-    if ("profile" in nativeProfile || "profiles" in nativeProfile) {
-      throw new ConfigurationError(
-        `Codex profile ${profileName} contains legacy profile settings.`,
-      );
-    }
-    validateOverrideKeys(nativeProfile);
-    validateOverrides(nativeProfile);
-    // CLI overrides otherwise resolve this file against the scan directory.
-    for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home", "log_dir"]) {
-      resolveConfigPath(nativeProfile, key, profileHome);
-    }
-    resolveNestedConfigPaths(nativeProfile, profileHome);
-    normalizeLegacyWindowsSandboxOverride(nativeProfile);
+  if (profileHome === undefined || selectedScanProfile(overrides) !== undefined)
+    return {};
+  if (!/^[A-Za-z0-9_-]+$/u.test(profileName)) {
+    throw new ConfigurationError("Codex profile must be a plain name.");
   }
+  let nativeProfile: JsonObject;
+  try {
+    const path = join(profileHome, `${profileName}.config.toml`);
+    nativeProfile = jsonCodexConfig(
+      parse(await readUtf8File(path), { integersAsBigInt: "asNeeded" }),
+    );
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") return {};
+    throw new ConfigurationError(
+      error instanceof CodexSecurityError
+        ? error.message
+        : `Could not read Codex profile ${profileName}.`,
+      { cause: error },
+    );
+  }
+  if ("profile" in nativeProfile || "profiles" in nativeProfile) {
+    throw new ConfigurationError(
+      `Codex profile ${profileName} contains legacy profile settings.`,
+    );
+  }
+  validateOverrideKeys(nativeProfile);
+  prepareOverrides(nativeProfile);
+  // CLI overrides otherwise resolve this file against the scan directory.
+  for (const key of [...MODEL_FILE_SETTINGS, "sqlite_home", "log_dir"]) {
+    resolveConfigPath(nativeProfile, key, profileHome);
+  }
+  resolveNestedConfigPaths(nativeProfile, profileHome);
   return nativeProfile;
 }
 
@@ -438,31 +705,58 @@ export function resolveNestedConfigPaths(
 export async function mergedCodexConfig(
   config: CodexSecurityConfig,
   profileHome?: string,
+  purpose?: "scan" | "login",
 ): Promise<JsonObject> {
+  return (await loadCodexConfig(config, profileHome, purpose)).config;
+}
+
+/** @internal Keep the requested settings and SDK defaults from a single profile read. */
+export async function loadCodexConfig(
+  config: CodexSecurityConfig,
+  profileHome?: string,
+  purpose?: "scan" | "login",
+) {
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
   }
   validateOverrideKeys(config.codexOverrides ?? {});
   const overrides = structuredClone(config.codexOverrides ?? {});
-  validateOverrides(overrides);
-  normalizeLegacyWindowsSandboxOverride(overrides);
+  prepareOverrides(overrides);
   const nativeProfile = await readCodexFileProfile(overrides, profileHome);
-  const profiles = overrides["profiles"];
-  if (isObject(profiles)) {
-    for (const profile of Object.values(profiles)) {
-      if (isObject(profile)) {
-        normalizeLegacyWindowsSandboxOverride(profile);
-      }
-    }
+  if (purpose === "scan") {
+    // Resolve the whole policy before merging other settings, including tables.
+    const key = "approval_policy";
+    const selected = selectedScanProfile(overrides) ?? {};
+    const profile = normalizeScanFlags(selected, [key]);
+    const root = normalizeScanFlags(overrides, [key]);
+    const file = normalizeScanFlags(nativeProfile, [key]);
+    if (profile > 1 || (selected[key] == null && (root || file) > 1))
+      throw new ConfigurationError("Duplicate approval_policy setting.");
+    if (root) delete nativeProfile[key];
+    const policy = selected[key] ?? overrides[key] ?? nativeProfile[key];
+    if (policy != null && !scanPolicy.safeParse(policy).success)
+      throw new ConfigurationError(
+        `Invalid ${approvalSetting(overrides, policy)}. Use 'never' to deny permission requests or 'on-request' for automatic review.`,
+      );
   }
   const defaults: JsonObject = structuredClone(DEFAULT_CODEX_CONFIG);
+  // Native login keeps the credential home's existing store unless one was requested.
+  if (purpose === "login") delete defaults["cli_auth_credentials_store"];
+  if (profileHome !== undefined)
+    Object.assign(
+      defaults,
+      await readCodexAuthConfig(profileHome, purpose === "login"),
+    );
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
-  if (scanModelProvider(effectiveOverrides) === "amazon-bedrock") {
+  if (isBedrockProvider(scanModelProvider(effectiveOverrides))) {
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }
-  return deepMerge(defaults, effectiveOverrides);
+  return {
+    config: deepMerge(defaults, effectiveOverrides),
+    overrides: effectiveOverrides,
+  };
 }
 
 /** @internal Preserve existing native Windows backend selections. */
@@ -490,19 +784,31 @@ export function normalizeLegacyWindowsSandboxOverride(
   };
 }
 
+function containsNullArrayElement(value: unknown): boolean {
+  if (Array.isArray(value))
+    return value.some(
+      (item) => item === null || containsNullArrayElement(item),
+    );
+  return isObject(value) && Object.values(value).some(containsNullArrayElement);
+}
+
+function serializeCodexConfig(config: NativeCodexConfig): string {
+  try {
+    return stringify(config);
+  } catch (error) {
+    const message =
+      error instanceof TypeError && containsNullArrayElement(config)
+        ? NULL_TOML_VALUE_MESSAGE
+        : `Invalid Codex configuration: ${errorMessage(error)}`;
+    throw new ConfigurationError(message, { cause: error });
+  }
+}
+
 export async function writeCodexConfig(
   path: string,
-  config: JsonObject,
+  config: NativeCodexConfig,
 ): Promise<void> {
-  let contents: string;
-  try {
-    contents = stringify(config);
-  } catch (error) {
-    throw new ConfigurationError("Invalid Codex configuration.", {
-      cause: error,
-    });
-  }
-  await writePrivateConfig(path, contents);
+  await writePrivateConfig(path, serializeCodexConfig(config));
 }
 
 /** @internal Write private configuration without changing its serialized contents. */
@@ -513,10 +819,8 @@ export async function writePrivateConfig(
   const parent = dirname(path);
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const temporary = join(parent, `.${randomUUID()}.config.toml.tmp`);
-  let created = false;
+  const handle = await open(temporary, "wx", 0o600);
   try {
-    const handle = await open(temporary, "wx", 0o600);
-    created = true;
     try {
       await handle.chmod(0o600);
       await handle.writeFile(contents, "utf8");
@@ -525,11 +829,9 @@ export async function writePrivateConfig(
       await handle.close();
     }
     await rename(temporary, path);
-    created = false;
-  } finally {
-    if (created) {
-      await unlink(temporary).catch(() => undefined);
-    }
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -547,27 +849,13 @@ function validateOverrideKeys(value: JsonValue): void {
   }
 }
 
-function validateOverrides(overrides: JsonObject): void {
-  if ("plugins" in overrides || "marketplaces" in overrides) {
-    throw new ConfigurationError(
-      "Codex Security owns plugin loading configuration.",
-    );
-  }
-  const features = overrides["features"];
-  if ("features" in overrides && !isObject(features)) {
-    throw new ConfigurationError(
-      "Codex override features must be a TOML table.",
-    );
-  }
-  if (isObject(features) && "plugins" in features) {
-    throw new ConfigurationError(
-      "Codex Security owns plugin loading configuration.",
-    );
-  }
+// Validate the root before visiting profiles in configuration order.
+function* overrideTables(
+  overrides: JsonObject,
+): Generator<[JsonObject, string?]> {
+  yield [overrides];
   const profiles = overrides["profiles"];
-  if (profiles === undefined) {
-    return;
-  }
+  if (profiles === undefined) return;
   if (!isObject(profiles)) {
     throw new ConfigurationError(
       "Codex override profiles must be TOML tables.",
@@ -579,81 +867,94 @@ function validateOverrides(overrides: JsonObject): void {
         `Codex override profile ${name} must be a TOML table.`,
       );
     }
-    if ("plugins" in profile || "marketplaces" in profile) {
+    yield [profile, name];
+  }
+}
+
+function prepareOverrides(overrides: JsonObject): void {
+  for (const [table, name] of overrideTables(overrides)) {
+    const features = table["features"];
+    if (
+      "plugins" in table ||
+      "marketplaces" in table ||
+      (isObject(features) && "plugins" in features)
+    ) {
+      const location = name === undefined ? "" : ` in profile ${name}`;
       throw new ConfigurationError(
-        `Codex Security owns plugin loading configuration in profile ${name}.`,
+        `Codex Security owns plugin loading configuration${location}.`,
       );
     }
-    const profileFeatures = profile["features"];
-    if (profileFeatures !== undefined && !isObject(profileFeatures)) {
+    if (
+      !isObject(features) &&
+      (features !== undefined || (name === undefined && "features" in table))
+    ) {
+      const location = name === undefined ? "" : ` profile ${name}`;
       throw new ConfigurationError(
-        `Codex override profile ${name} features must be a TOML table.`,
+        `Codex override${location} features must be a TOML table.`,
       );
     }
-    if (isObject(profileFeatures) && "plugins" in profileFeatures) {
-      throw new ConfigurationError(
-        `Codex Security owns plugin loading configuration in profile ${name}.`,
-      );
-    }
+    normalizeLegacyWindowsSandboxOverride(table);
+    normalizeCyberSettings(table);
   }
 }
 
 function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
-  const agents = overrides["agents"];
-  if (isObject(agents) && "max_threads" in agents) {
-    throw new ConfigurationError(
-      "The selected Codex Security plugin requires native multi-agent v2; " +
-        "agents.max_threads is a legacy v1 setting. Use " +
-        "features.multi_agent_v2.max_concurrent_threads_per_session instead.",
-    );
-  }
-  const features = overrides["features"];
-  if (isObject(features)) {
-    if ("multi_agent_v2" in features) {
-      const multiAgentV2 = features["multi_agent_v2"];
-      if (!isObject(multiAgentV2)) {
-        throw new ConfigurationError(
-          "The selected Codex Security plugin requires native multi-agent v2; " +
-            "features.multi_agent_v2 must remain a table with enabled = true.",
-        );
-      }
-      if ("enabled" in multiAgentV2 && multiAgentV2["enabled"] !== true) {
-        throw new ConfigurationError(
-          "The selected Codex Security plugin requires native multi-agent v2; " +
-            "features.multi_agent_v2.enabled cannot be disabled.",
-        );
-      }
+  const required =
+    "The selected Codex Security plugin requires native multi-agent v2; ";
+  for (const [table, name] of overrideTables(overrides)) {
+    const agents = table["agents"];
+    if (isObject(agents) && "max_threads" in agents) {
+      const message =
+        name === undefined
+          ? "agents.max_threads is a legacy v1 setting. Use features.multi_agent_v2.max_concurrent_threads_per_session instead."
+          : `profile ${name} agents.max_threads is a legacy v1 setting.`;
+      throw new ConfigurationError(required + message);
     }
-  }
-
-  const profiles = overrides["profiles"];
-  if (!isObject(profiles)) {
-    return;
-  }
-  for (const [name, profile] of Object.entries(profiles)) {
-    if (!isObject(profile)) {
-      continue;
-    }
-    const profileAgents = profile["agents"];
-    if (isObject(profileAgents) && "max_threads" in profileAgents) {
-      throw new ConfigurationError(
-        `The selected Codex Security plugin requires native multi-agent v2; profile ${name} agents.max_threads is a legacy v1 setting.`,
-      );
-    }
-    const profileFeatures = profile["features"];
-    if (!isObject(profileFeatures) || !("multi_agent_v2" in profileFeatures)) {
-      continue;
-    }
-    const profileV2 = profileFeatures["multi_agent_v2"];
+    const features = table["features"];
+    if (!isObject(features) || !("multi_agent_v2" in features)) continue;
+    const setting = features["multi_agent_v2"];
     if (
-      !isObject(profileV2) ||
-      ("enabled" in profileV2 && profileV2["enabled"] !== true)
-    ) {
-      throw new ConfigurationError(
-        `The selected Codex Security plugin requires native multi-agent v2; profile ${name} features.multi_agent_v2 cannot be disabled.`,
-      );
-    }
+      isObject(setting) &&
+      (!("enabled" in setting) || setting["enabled"] === true)
+    )
+      continue;
+    const message =
+      name !== undefined
+        ? `profile ${name} features.multi_agent_v2 cannot be disabled.`
+        : isObject(setting)
+          ? "features.multi_agent_v2.enabled cannot be disabled."
+          : "features.multi_agent_v2 must remain a table with enabled = true.";
+    throw new ConfigurationError(required + message);
   }
+}
+
+// Resolve providers within a source and discard policies replaced by the CLI.
+export function nativeOverrideLayer(
+  source: JsonObject = {},
+  higher: JsonObject = {},
+): JsonObject {
+  validateOverrideKeys(source);
+  const layer = structuredClone(source);
+  function normalize(table: JsonObject, override?: JsonValue) {
+    normalizeProviderTables(table);
+    if (
+      isObject(override) &&
+      Object.keys(override).some(
+        (key) => scanFlagName(key) === "approval_policy",
+      )
+    )
+      normalizeScanFlags(table, ["approval_policy"], {});
+  }
+  normalize(layer, higher);
+  // Higher layers can replace a scalar profile. Validate the merged profiles later.
+  const profiles = layer["profiles"];
+  if (isObject(profiles)) {
+    const overrides = higher["profiles"];
+    for (const [name, profile] of Object.entries(profiles))
+      if (isObject(profile))
+        normalize(profile, isObject(overrides) ? overrides[name] : undefined);
+  }
+  return layer;
 }
 
 export function mergeCodexOverrides(
@@ -677,10 +978,34 @@ export function deepMerge(base: JsonObject, overrides: JsonObject): JsonObject {
   return base;
 }
 
-function isObject(value: unknown): value is Record<string, JsonValue> {
+function isObject(value: JsonValue | undefined): value is JsonObject;
+function isObject(value: unknown): value is Record<string, unknown>;
+function isObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+/** @internal TOML tables are plain objects. Dates and arrays are separate value types. */
+export function isTomlTable(value: TomlValue | undefined): value is TomlTable {
+  return isObject(value);
+}
+
+/** Check the original entries, including literal keys that Zod records omit. */
+export function isJsonSetting(value: unknown): value is JsonValue {
+  if (Array.isArray(value)) return value.every(isJsonSetting);
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    Number.isFinite(value) ||
+    isConfigTable(value)
+  );
+}
+
+/** @internal Validate unknown settings when forwarding a JSON table. */
+export function isConfigTable(value: unknown): value is JsonObject {
+  return isObject(value) && Object.values(value).every(isJsonSetting);
 }

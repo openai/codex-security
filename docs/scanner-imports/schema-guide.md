@@ -1,11 +1,10 @@
 # Imported finding identity and evidence
 
-See the [scanner import guides](README.md) for accepted inputs, repository
-requirements and export examples.
-This reference explains which records a repeat import updates, what the fields
-mean and how to interpret the result.
+A finding's identity determines which record a repeat import updates. Its
+evidence fields describe what the scanner observed. For accepted inputs,
+repository requirements, and export examples, see the [scanner import guides](README.md).
 
-## Choose the record and source key
+## Record identity and source keys
 
 Keep the same provider and source key for later exports of the same vendor
 project and finding family. For example, use
@@ -24,9 +23,14 @@ which changes can give an occurrence a different ID.
 | Report                                                                                | What identifies one record                                                                                                                                                               |
 | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [Amazon Inspector](inspector.md), [Endor Labs](endor.md), [SonarQube Cloud](sonar.md) | Inspector finding ARN, Endor Finding UUID or Sonar issue key. Endor native JSON and SARIF use the same UUID.                                                                             |
-| [AWS Continuum](continuum.md)                                                         | Continuum finding ARN. A list summary and a detailed response for that ARN identify the same finding.                                                                                    |
-| [Tenable One](tenable.md)                                                             | Exact Tenable `finding_id` within the local checkout and a stable tenant/asset source key. Use the Code Repository asset UUID in the key.                                                |
+| [ArmorCode](armorcode.md)                                                             | ArmorCode finding ID (`id`) within the source key.                                                                                                                                       |
+| [AWS Continuum](continuum.md)                                                         | Issue ARN for issue exports. For finding exports, a list summary and a detailed response share the finding ARN.                                                                          |
+| [Tenable One](tenable.md)                                                             | Exact Tenable `finding_id` within the repository and a stable tenant/asset source key. Use the Code Repository asset UUID in the key.                                                    |
+| [Tenzai](tenzai.md)                                                                   | Native finding `id` UUID within the local checkout and an application/Test source key. Display IDs are not occurrence IDs.                                                               |
+| [Apiiro](apiiro.md)                                                                   | Apiiro risk `id` within the local checkout and a repository-key source key. Reuse the key for the repository's SAST, OSS and secrets exports.                                            |
 | [Checkmarx SAST](checkmarx.md)                                                        | Checkmarx One uses the similarity ID and result hash. CxSAST scopes the similarity ID and ordered flow to the project and query.                                                         |
+| [CrowdStrike](crowdstrike.md)                                                         | FCS IaC rule UUID, file, line, resource type and name, reason and module path. A detection on a new line gets a new ID.                                                                  |
+| [ModelScan](modelscan.md)                                                             | Checkout-relative model file, archive member, scanner, module and operator. Moving the file gives a new ID.                                                                              |
 | [Wiz](wiz.md)                                                                         | Package occurrence ID, or a SAST, repository-secret or IaC occurrence ID prefixed with its family. Normalized JSONL uses the supplied ID.                                                |
 | [GitHub Dependabot](github-dependabot.md), [code scanning](github-code-scanning.md)   | Host, repository, alert family and alert number. Code scanning also includes the selected ref. Two alerts citing one GHSA remain separate.                                               |
 | [GitHub advisories](github-security-advisories.md)                                    | Host, repository or global scope, and GHSA ID. This identifies a disclosure. Check installed packages separately.                                                                        |
@@ -44,19 +48,23 @@ For example, importing Endor SARIF after native JSON for the same UUID can
 remove details from the stored snapshot. If one export contains colliding IDs,
 inspect the reader’s exclusions or input error before retrying.
 
-## Read the right field
+## Evidence fields
 
 Imported records start with `assessment.state` set to `not_assessed`. The
 [evidence schema](../../sdk/typescript/schemas/external-findings.schema.json)
-defines the fields the reader can populate.
+defines the fields under `evidence`. Read the normalized fields first. Use the
+saved vendor record to investigate a detail the scanner did not expose there.
 
-| Field                          | How to use it                                                                                                                                             |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `title`, `severity`            | Required source evidence. Severity can be `unknown`. A scanner verdict or suppression can be reported alongside it.                                       |
-| `packages[]`                   | Compare an observed `installed_version` with the reported `vulnerable_version_range` and `fixed_versions`. An advisory may supply only a range or fix.    |
-| `locations[]`, `code_revision` | Navigate to a reported repository path and line at the scanned revision when available. `details.code.end_line` extends the first location.               |
-| `details`                      | Optional context for `sast`, `secret`, `iac` or `advisory` findings. For GHSA, `details.advisory.source` distinguishes repository and global disclosures. |
-| `source_data`                  | The vendor fields retained for this record. Keep the original export when you need scan-wide diagnostics or inventory.                                    |
+| Field                                                      | How to use it                                                                                                                                             |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `title`, `description`, `severity`                         | The title identifies what the scanner reported. An optional description explains the finding. Severity can be `unknown`.                                  |
+| `url`                                                      | Open the scanner finding or advisory supplied by the reader. This link can lead to a vendor portal that requires sign-in.                                 |
+| `details.repository.url`, `details.file_url`               | Open the source repository or the reported file. A repository link alone does not identify a file or revision.                                            |
+| `advisory_ids[]`, `details.weakness_ids[]`, `details.rule` | CVE and GHSA IDs identify vulnerabilities or advisories. CWEs classify weaknesses. A rule ID identifies the scanner check.                                |
+| `packages[]`                                               | Compare an observed `installed_version` with the reported `vulnerable_version_range` and `fixed_versions`. An advisory may supply only a range or fix.    |
+| `locations[]`, `code_revision`                             | Navigate to a reported repository path and line at the scanned revision when available. `details.code.end_line` extends the first location.               |
+| `details`                                                  | Optional context for `sast`, `secret`, `iac` or `advisory` findings. For GHSA, `details.advisory.source` distinguishes repository and global disclosures. |
+| `source_data`                                              | The vendor fields retained for this record. Keep the original export when you need scan-wide diagnostics or inventory.                                    |
 
 Use finite JSON numbers in evidence and report metadata. Supply integers outside
 JavaScript’s safe range as strings to preserve their value. In SDK inputs, use
@@ -69,11 +77,22 @@ representation. For example, `new Number(7)` exports as `7`. If its `toJSON()`
 returns `9`, the new import uses `9`. The GitHub code-scanning and advisory
 readers also apply the Cloud size limit to the evidence they return.
 
-## Operate the two destinations
+## Verify local and Cloud imports
 
-**Local.** Run `codex-security findings imported PATH --format json` with the
-repository path from the preview. Each record includes
+**Local.** Run `codex-security findings imported PATH` with the repository path
+from the preview. In a terminal, the list shows the source key and finding ID,
+severity and title. It also shows reported packages, the first location,
+the primary reference, and a distinct file link when available. Trivy and
+normalized Grype findings are grouped by primary advisory when it can be
+identified. Installed, affected and fixed package versions appear when the
+scanner supplied them. If the reported scanner differs from the stored
+provider, both appear (for example, OpenGrep and `semgrep`). A rule-ID title
+can include a short scanner message. Pass `--format json` for
+all locations and the complete saved evidence. Each record includes
 `sourceKey`, `sourceFindingId`, `version`, `evidence` and `assessment`.
+
+Both Cloud destinations limit each finding’s evidence to 256 KiB and 20 levels
+of nesting. Check the preview for exclusions even if you saved the report locally.
 
 **Private Cloud inbox.** Check the format, size and digest under
 `privateImport` in the preview, then inspect the job receipt for errors and
@@ -81,22 +100,18 @@ unprocessed findings. Open a finding in the inbox to assess it and publish
 the assessment when you're ready to share it.
 
 Reimporting identical evidence for the same occurrence leaves the saved
-observation in place. If the job reports `source_order_unknown`, Cloud
-received different evidence for an existing finding and needs its current
-observation version before replacing it. Check the previous observation and
-the new evidence before retrying. A newer scanner timestamp alone cannot
-authorize that update.
+observation in place. For `source_order_unknown`, compare the incoming evidence
+with the saved observation and pause retries until you resolve the conflict.
+A newer scanner timestamp alone won’t resolve it. If the preview includes
+`privateImport.sourceCheckpoint`, follow the [Continuum instructions](continuum.md#publish-to-cloud).
 
-**Cloud repository publisher.** Each item includes a `source_finding_id` and an `expected_version`.
+**Cloud repository publisher.** Each request holds up to 100 items and 5 MiB.
+Each item includes a `source_finding_id` and an `expected_version`.
 Check the per-item result for conflicts. The receipt's source-report,
 observation and canonical-finding IDs identify Cloud records. Read the source
 report for the imported evidence. If this destination requires a known
 severity, findings whose scanner reported no severity appear in the preview's
 exclusions. The private inbox also accepts unknown severity.
-
-The repository publisher allows up to 256 KiB and 20 levels of nesting per finding. The publisher
-batches up to 100 items and 5 MiB per request. Local file imports do not apply
-these Cloud limits.
 
 Select only authorized scanner metadata when collecting a report. Exclude
 credential values before import. A reader can retain the entire selected record in
@@ -133,26 +148,18 @@ With the SDK, repeat the preparation call that created the submission, using
 the same options. For `prepareExternalPublication()`, supply the original
 export file. For `prepareNormalizedExternalPublication()`, supply the original
 `ExternalFindings`. Check `preview.resumed` before calling `publish()`.
-Use the same SDK version throughout a submission when possible.
+For stored findings, reprepare the interrupted source group with its saved selection
+and review ID. Its checkpoint belongs to the selected checkout and finding versions.
+After a repository reset, the workbench records any acknowledged receipts before
+retiring the old request. Review the new destination before publishing again.
 
-For hosted Semgrep or Snyk imports, finish any pending request before sending
-updated evidence for the same finding IDs. Selections with distinct
-scanner-issued IDs can proceed independently. If the checkpoint records
-only the source, finish that request before starting another for the same
-source and destination.
-
-**Resuming across SDK versions.** Keep the SDK input that produced the
-checkpoint, including report context and caller-added fields. Serializing it
-as JSON can change the values used to identify the approved request. Retry on
-the original deployment. If the SDK can verify the saved selection, it reuses
-the request IDs and skips batches with receipts. Otherwise it preserves the
-checkpoint and stops before uploading. If it cannot identify the approved
-findings, a new submission for the same source and destination can also be blocked.
-
-After a repository rename, a checkpoint that records only the repository ID
-can still be retried with the original normalized findings and report metadata.
-Omit supplemental repository declarations for that retry. A new declaration
-requires a matching catalog entry or a URL recorded in the approval.
+**Upgrading from an earlier import client.** Finish pending Cloud submissions with
+the CLI or SDK build that created their checkpoints. Keep the original input and
+state directory. If the outcome is uncertain, check the private inbox job or
+read back the repository’s source reports to identify the accepted findings
+before preparing a fresh submission. The current client starts a new approval
+for a submission made with the retired checkpoint format.
+[Verify an import](README.md#verify-the-import)
 
 See [results and exit codes](../../sdk/typescript/docs/cli.md#results-and-exit-codes)
 for cumulative counts and interrupted readback.

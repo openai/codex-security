@@ -1,34 +1,60 @@
+import { readScanFile, type ScanFile } from "./scan-read-root.js";
+import { isRecord } from "./record.js";
 import { canonicalDirectory } from "./artifact-context.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 export interface DiscoveryBoardContext {
   root: string;
   author: string;
 }
 
+export interface WorkerFindingScope {
+  scope?: string;
+  includePaths?: readonly string[];
+  excludePaths?: readonly string[];
+  filePaths?: readonly string[];
+}
+
 /**
  * Host-bound artifact state. Never construct this object from model tool input.
  */
-export interface ArtifactContext {
+interface ArtifactContextBase extends WorkerFindingScope {
   root: string;
+  /** The owning scan directory when recovering a saved worker layout. */
+  scanRoot?: string;
   repoRoot: string;
-  layout: "scan" | "worker";
   discoveryBoard?: DiscoveryBoardContext;
-  scanId?: string;
-  scope?: string;
-  includePaths?: readonly string[];
-  filePaths?: readonly string[];
   pluginRoot?: string;
-  pythonCommand?: string;
   targetContract?: Readonly<Record<string, unknown>>;
   targetRevision?: string;
+  sealManifestDigest?: string;
   handoffClaimToken?: string;
+  modelThreadId?: string;
   status?: string;
   mode?: string;
 }
+
+export type StandaloneArtifactContext = ArtifactContextBase & {
+  layout: "scan";
+  scanId?: never;
+};
+export type ParentArtifactContext = ArtifactContextBase & {
+  layout: "scan";
+  scanId: string;
+};
+export type WorkerArtifactContext = ArtifactContextBase & {
+  layout: "worker";
+  /** Coordinator-owned marker for this worker's active draft attempt. */
+  draftAttempt?: string;
+  // Receipt and checkpoint readers can open a worker before a scan is bound.
+  scanId?: string;
+};
+export type ArtifactContext =
+  StandaloneArtifactContext | ParentArtifactContext | WorkerArtifactContext;
 
 export interface ArtifactPage {
   cursor?: string;
@@ -43,15 +69,8 @@ export async function readArtifactText(
   components: readonly string[],
   label: string,
 ): Promise<string> {
-  const canonical = await artifactSourcePath(context, components, label);
-  try {
-    return await fs.readFile(canonical, "utf8");
-  } catch (error) {
-    throw new Error(
-      `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  }
+  return (await readArtifactTextWithMetadata(context, components, label))
+    .contents;
 }
 
 export async function readArtifactTextWithMetadata(
@@ -59,16 +78,20 @@ export async function readArtifactTextWithMetadata(
   components: readonly string[],
   label: string,
 ): Promise<{ contents: string; modifiedMs: number }> {
-  const canonical = await artifactSourcePath(context, components, label);
+  return readArtifactFile(context, components, label, (file) =>
+    file.readText(),
+  );
+}
+
+export async function readArtifactFile<T>(
+  context: ArtifactContext,
+  components: readonly string[],
+  label: string,
+  read: (file: ScanFile) => Promise<T>,
+) {
+  const root = await artifactSource(context, components, label);
   try {
-    const handle = await fs.open(canonical, "r");
-    try {
-      const contents = await handle.readFile("utf8");
-      const metadata = await handle.stat();
-      return { contents, modifiedMs: Number(metadata.mtimeMs) };
-    } finally {
-      await handle.close();
-    }
+    return await readScanFile(root, components.join("/"), read);
   } catch (error) {
     throw new Error(
       `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
@@ -77,11 +100,13 @@ export async function readArtifactTextWithMetadata(
   }
 }
 
-export async function artifactSourcePath(
+export class ArtifactUnavailable extends Error {}
+
+export async function artifactSource(
   context: ArtifactContext,
   components: readonly string[],
   label: string,
-): Promise<string> {
+) {
   validateArtifactComponents(components, label);
   const root = await requireArtifactRoot(context.root, label);
   let current = root;
@@ -90,7 +115,9 @@ export async function artifactSourcePath(
     current = join(current, component);
     const metadata = await inspectOptionalPath(current, label);
     if (!metadata) {
-      throw new Error(label + ": the requested artifact is unavailable.");
+      throw new ArtifactUnavailable(
+        label + ": the requested artifact is unavailable.",
+      );
     }
     const isLast = index === components.length - 1;
     if (isLast ? !metadata.isFile() : !metadata.isDirectory()) {
@@ -106,7 +133,7 @@ export async function artifactSourcePath(
       label + ": the requested artifact escaped its bound context.",
     );
   }
-  return canonical;
+  return root;
 }
 
 export async function readArtifactJsonObject(
@@ -121,10 +148,10 @@ export async function readArtifactJsonObject(
   } catch {
     throw new Error(label + ": stored JSON is malformed.");
   }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new Error(label + ": stored JSON must contain an object.");
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 export async function readArtifactJsonl<Row>(
@@ -229,6 +256,33 @@ export async function artifactDestination(
   return destination;
 }
 
+const WINDOWS_RENAME_RETRY_MS = [10, 25, 50, 100, 200, 400];
+
+async function publishArtifact(
+  temporary: string,
+  destination: string,
+): Promise<void> {
+  // Windows can deny replacement while a reader or another publisher still
+  // holds the previous file. Retry the same rename, keeping the old file visible.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.rename(temporary, destination);
+      return;
+    } catch (error) {
+      const delay = WINDOWS_RENAME_RETRY_MS[attempt];
+      if (
+        process.platform !== "win32" ||
+        delay === undefined ||
+        !isNodeError(error) ||
+        !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")
+      ) {
+        throw error;
+      }
+      await sleep(delay);
+    }
+  }
+}
+
 export async function replaceArtifactText(
   path: string,
   content: string,
@@ -250,7 +304,7 @@ export async function replaceArtifactText(
         throw writeError;
       },
     );
-    await fs.rename(temporary, path);
+    await publishArtifact(temporary, path);
   } catch (error) {
     await fs.rm(temporary, { force: true });
     throw error;
@@ -307,14 +361,15 @@ export function requireArtifactRoot(
   return canonicalDirectory(artifactRoot, label + ": artifact context");
 }
 
-async function inspectOptionalPath(
+export async function inspectOptionalPath(
   path: string,
-  label: string,
+  label?: string,
 ): Promise<Awaited<ReturnType<typeof fs.lstat>> | undefined> {
   try {
     return await fs.lstat(path);
   } catch (error) {
     if (isNodeError(error) && error.code === "ENOENT") return undefined;
+    if (label === undefined) throw error;
     throw new Error(
       `${label}: artifact path cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },

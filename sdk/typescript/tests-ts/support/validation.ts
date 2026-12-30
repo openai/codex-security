@@ -3,51 +3,27 @@ import { mkdir } from "node:fs/promises";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type {
-  CodexOptions,
-  ThreadEvent,
-  ThreadOptions,
-  TurnOptions,
-} from "@openai/codex-sdk";
+import type { ThreadEvent } from "@openai/codex-sdk";
+import { captureCodexTurn } from "./codex.js";
 import { afterEach, beforeEach, mock, spyOn } from "bun:test";
 import type { JsonObject } from "../../src/config.js";
-import { resolvePluginPython, runWorkbench } from "../../src/runtime.js";
+import { runWorkbench } from "../../src/runtime.js";
 
 import { PLUGIN_ROOT } from "../plugin-root.js";
 import { TestClient } from "./api-client.js";
-import { preparedRuntime } from "./api-events.js";
+import { completedMessage } from "./usage-rollout.js";
+import { preparedRuntime, completedTurn } from "./api-events.js";
 import { createApiTestFixtures } from "./temporary-directories.js";
 import { FindingWorkflow } from "../../src/finding-workflow.js";
 
 export function createValidationFixtures() {
-  const { cleanup, temporaryDirectory } = createApiTestFixtures();
-
-  async function repositoryDirectories() {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    await mkdir(repository);
-    return { root, repository };
-  }
-
-  async function runtimeDirectories() {
-    const { root, repository } = await repositoryDirectories();
-    const codexHome = join(root, "codex-home");
-    await mkdir(codexHome);
-    return { root, repository, codexHome };
-  }
-
-  function runtimePreparer(
-    codexHome: string,
-    overrides: () => Partial<ReturnType<typeof preparedRuntime>>,
-  ) {
-    return async () => ({
-      ...preparedRuntime(codexHome),
-      ...overrides(),
-    });
-  }
+  const { cleanup, temporaryDirectory, repositoryDirectories } =
+    createApiTestFixtures();
   const actualLstat = fsPromises.lstat;
+  let systemConfig: string | undefined;
   let guidanceLookup: ReturnType<typeof spyOn<typeof fsPromises, "lstat">>;
   beforeEach(async () => {
+    systemConfig = undefined;
     const ambientGuidance = new Set([
       process.platform === "win32"
         ? join("C:\\ProgramData", "OpenAI", "Codex", "config.toml")
@@ -56,6 +32,8 @@ export function createValidationFixtures() {
     guidanceLookup = spyOn(fsPromises, "lstat").mockImplementation((async (
       ...args: Parameters<typeof actualLstat>
     ) => {
+      if (systemConfig && args[0] === "/etc/codex/config.toml")
+        return await actualLstat(systemConfig, args[1]);
       if (typeof args[0] === "string" && ambientGuidance.has(args[0]))
         throw Object.assign(new Error("Synthetic absent native guidance"), {
           code: "ENOENT",
@@ -92,31 +70,14 @@ export function createValidationFixtures() {
     complete = true,
   ): AsyncGenerator<ThreadEvent> {
     yield { type: "thread.started", thread_id: "validation-thread" };
-    yield {
-      type: "item.completed",
-      item: { id: "result", type: "agent_message", text: response },
-    };
-    if (complete) {
-      yield {
-        type: "turn.completed",
-        usage: {
-          input_tokens: 10,
-          cached_input_tokens: 0,
-          cache_write_input_tokens: 0,
-          output_tokens: 3,
-          reasoning_output_tokens: 0,
-        },
-      };
-    }
+    yield completedMessage("result", response);
+    if (complete) yield completedTurn({ input_tokens: 10, output_tokens: 3 });
   }
-
-  let fixturePython: Promise<string> | undefined;
 
   async function validationClient(
     events: (signal: AbortSignal) => AsyncGenerator<ThreadEvent> = () =>
       validationEvents(),
     pluginRoot = PLUGIN_ROOT,
-    pythonPath = "/managed/python",
     fixtureRoot?: string,
     environmentOverrides: Record<string, string> = {},
   ) {
@@ -127,12 +88,7 @@ export function createValidationFixtures() {
     const stateDirectory =
       environmentOverrides["CODEX_SECURITY_STATE_DIR"] ?? join(root, "state");
     await mkdir(repository, { recursive: true });
-    const captured: {
-      codex?: CodexOptions;
-      thread?: ThreadOptions;
-      prompt?: string;
-      turn?: TurnOptions;
-    } = {};
+    const { captured, createCodex } = captureCodexTurn(events);
     const workbench = mock(
       async (
         _options: Parameters<typeof runWorkbench>[0],
@@ -152,10 +108,12 @@ export function createValidationFixtures() {
       OPENAI_API_KEY: "synthetic-validation-key",
       ...environmentOverrides,
     };
+    const runtime = preparedRuntime(codexHome);
+    runtime.plugin.pluginRoot = pluginRoot;
+    runtime.environment = environment;
     const client = new TestClient(
       {
         pluginPath: pluginRoot === PLUGIN_ROOT ? undefined : pluginRoot,
-        pythonPath,
         codexOverrides: {
           model: "test-model",
           model_reasoning_effort: "high",
@@ -167,28 +125,9 @@ export function createValidationFixtures() {
         environment,
         createOperationTelemetry: (options) =>
           telemetryEnabled ? new OperationTelemetry(options) : null,
-        prepareRuntime: runtimePreparer(codexHome, () => ({
-          plugin: { ...preparedRuntime(codexHome).plugin, pluginRoot },
-          environment,
-        })),
-        resolvePluginPython: async ({ configuredPath } = {}) => configuredPath!,
+        prepareRuntime: async () => runtime,
         runWorkbench: workbench,
-        createCodex: (options) => {
-          captured.codex = options;
-          return {
-            startThread: (options) => {
-              captured.thread = options;
-              return {
-                id: null,
-                async runStreamed(prompt, options) {
-                  captured.prompt = prompt;
-                  captured.turn = options;
-                  return { events: events(options.signal!) };
-                },
-              };
-            },
-          };
-        },
+        createCodex,
       },
     );
     const options = {
@@ -198,6 +137,7 @@ export function createValidationFixtures() {
     };
     return {
       client,
+      runtime,
       options,
       stateDirectory,
       captured,
@@ -216,45 +156,44 @@ export function createValidationFixtures() {
     fixtureRoot?: string,
     environmentOverrides?: Record<string, string>,
   ) {
-    const python = await (fixturePython ??= resolvePluginPython());
+    const model = mock(events ?? (() => validationEvents()));
     const fixture = await validationClient(
-      events,
+      model,
       pluginRoot,
-      python,
       fixtureRoot,
       environmentOverrides,
     );
     fixture.workbench.mockImplementation(runWorkbench);
-    async function bindWorkflow(
-      id: string,
+    async function workflowRequest(
       environment: NodeJS.ProcessEnv = {
         CODEX_SECURITY_STATE_DIR: fixture.stateDirectory,
       },
     ) {
+      const workflowId = "validation-workflow";
       const workflow = new FindingWorkflow(
-        id,
+        workflowId,
         environment,
         runWorkbench,
-        python,
         {
-          workbenchOptions: { python, pluginRoot: PLUGIN_ROOT, environment },
+          workbenchOptions: { pluginRoot: PLUGIN_ROOT, environment },
         },
       );
       await workflow.bind({ repositoryPath: fixture.options.repositoryPath });
-      return id;
+      const { repositoryPath, finding } = fixture.options;
+      return { repositoryPath, finding, workflowId };
     }
-    return { ...fixture, python, bindWorkflow };
+    return { ...fixture, model, workflowRequest };
   }
 
   return {
-    actualLstat,
+    setSystemConfig(path: string) {
+      systemConfig = path;
+    },
     assessment,
     validationEvents,
     validationClient,
     persistedValidationClient,
     temporaryDirectory,
     repositoryDirectories,
-    runtimeDirectories,
-    runtimePreparer,
   };
 }

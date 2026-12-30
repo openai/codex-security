@@ -1,12 +1,14 @@
+import { nodeErrorCode } from "./record.js";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
-import { Octokit } from "@octokit/core";
+import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
-import { expandHome } from "./runtime.js";
+import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import { CLI_NAME } from "./version.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -32,7 +34,6 @@ const GITHUB_REPOSITORIES_QUERY = `
 
 interface GitHubRepository {
   fullName: string;
-  url: string;
   revision: string;
 }
 
@@ -41,13 +42,16 @@ interface GitHubRepositoriesResponse {
     repositories: {
       nodes: Array<{
         nameWithOwner: string;
-        pushedAt: string;
-        defaultBranchRef: { target: { oid: string } } | null;
-      }>;
+        pushedAt: string | null;
+        defaultBranchRef: { target: { oid: string } | null } | null;
+      } | null> | null;
       pageInfo: { hasNextPage: boolean; endCursor: string | null };
     };
   } | null;
 }
+
+type PromptOption<Value> = { label: string; value: Value; short?: string };
+type SearchOption<Value> = PromptOption<Value> & { searchText?: string };
 
 export interface BulkScanPrompt {
   isInteractive(): boolean;
@@ -64,13 +68,13 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly SearchOption<Value>[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
   checkbox<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly PromptOption<Value>[],
     presentation?: { header?: string; required?: boolean },
     signal?: AbortSignal,
   ): Promise<Value[]>;
@@ -125,7 +129,7 @@ export async function runBulkScanWizard(
   const { prompt } = dependencies;
   if (!prompt.isInteractive()) {
     throw new Error(
-      "Interactive repository selection requires a terminal. Provide a CSV with 'codex-security bulk-scan repositories.csv --output-dir ./security-scans'.",
+      `Interactive repository selection requires a terminal. Provide a CSV with '${CLI_NAME} bulk-scan repositories.csv --output-dir ./security-scans'.`,
     );
   }
   signal?.throwIfAborted();
@@ -136,7 +140,6 @@ export async function runBulkScanWizard(
   prompt.write("\nFinding active repositories...\n");
   const discovered = await discoverGitHubRepositories(
     github,
-    githubHost,
     owner,
     dependencies.now() - 90 * 86_400_000,
     signal,
@@ -153,14 +156,14 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = resolve(
-    dependencies.currentDirectory(),
-    expandHome(
+  const outputDir = await resolveScanOutputPath(
+    resolveInputPath(
       await prompt.input(
         "Where should scan results be saved?",
         defaultOutputDir,
         signal,
       ),
+      dependencies.currentDirectory(),
     ),
   );
   const inputPath = join(outputDir, "repositories.csv");
@@ -179,9 +182,9 @@ export async function runBulkScanWizard(
   await writeFile(
     inputPath,
     `${Papa.unparse(
-      repositories.map(({ fullName, url, revision }) => ({
+      repositories.map(({ fullName, revision }) => ({
         id: repositoryId(fullName),
-        repository: url,
+        repository: `https://${githubHost}/${fullName}.git`,
         revision,
       })),
     )}\n`,
@@ -233,7 +236,7 @@ async function selectGitHubRepositories(
   repositories: GitHubRepository[],
   prompt: BulkScanPrompt,
   signal?: AbortSignal,
-): Promise<GitHubRepository[]> {
+) {
   const allLabel =
     repositories.length === 1
       ? "All repositories"
@@ -264,40 +267,43 @@ async function selectGitHubRepositories(
 
 async function discoverGitHubRepositories(
   github: Octokit,
-  host: string,
   owner: string,
   cutoff: number,
   signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
-  const repositories: GitHubRepository[] = [];
+  const repositories = new Map<string, GitHubRepository>();
+  const cursors = new Set<string>();
   let cursor: string | null = null;
 
-  do {
+  while (true) {
     signal?.throwIfAborted();
     const result: GitHubRepositoriesResponse = await github.graphql(
       GITHUB_REPOSITORIES_QUERY,
       { owner, cursor, request: { signal } },
     );
     const connection = result.repositoryOwner?.repositories;
-    if (connection === undefined) {
+    if (!connection?.nodes) {
       throw new Error("GitHub could not list repositories for this account.");
     }
 
     for (const repository of connection.nodes) {
-      if (Date.parse(repository.pushedAt) < cutoff) return repositories;
-      if (repository.defaultBranchRef === null) continue;
-      repositories.push({
+      if (!repository?.pushedAt) continue;
+      if (Date.parse(repository.pushedAt) < cutoff)
+        return [...repositories.values()];
+      if (!repository.defaultBranchRef?.target) continue;
+      const key = repository.nameWithOwner.toLowerCase();
+      if (repositories.has(key)) continue;
+      repositories.set(key, {
         fullName: repository.nameWithOwner,
-        url: `https://${host}/${repository.nameWithOwner}.git`,
         revision: repository.defaultBranchRef.target.oid.toLowerCase(),
       });
     }
-    cursor = connection.pageInfo.hasNextPage
-      ? connection.pageInfo.endCursor
-      : null;
-  } while (cursor !== null);
-
-  return repositories;
+    if (!connection.pageInfo.hasNextPage) return [...repositories.values()];
+    cursor = connection.pageInfo.endCursor;
+    if (!cursor || cursors.has(cursor))
+      throw new Error("GitHub returned invalid repository pagination.");
+    cursors.add(cursor);
+  }
 }
 
 function repositoryId(fullName: string): string {
@@ -311,24 +317,52 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
   try {
     metadata = await lstat(outputDir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (nodeErrorCode(error) === "ENOENT") return;
     throw error;
   }
   if (!metadata.isDirectory()) {
     throw new Error("The scan output must be a real directory.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json"]) {
+  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
     try {
       await lstat(join(outputDir, name));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      if (nodeErrorCode(error) === "ENOENT") continue;
       throw error;
     }
     throw new Error(
       "The selected output directory already contains a repository list or scan. Choose a new directory or resume the existing scan.",
     );
   }
+}
+
+function promptChoice<Value>({ label, value, short }: PromptOption<Value>) {
+  return { name: label, value, short };
+}
+
+function folded(value: string) {
+  return value.normalize("NFD").toLowerCase().normalize("NFC");
+}
+
+export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
+  const entries = options.map((option) => ({
+    choice: promptChoice(option),
+    label: folded(option.label),
+    searchText:
+      option.searchText && option.searchText !== option.label
+        ? folded(option.searchText)
+        : undefined,
+  }));
+  return (term = "") => {
+    const query = folded(term);
+    const matches = [];
+    for (const { label, searchText, choice } of entries) {
+      if (label.includes(query) || searchText?.includes(query))
+        matches.push(choice);
+    }
+    return matches;
+  };
 }
 
 export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
@@ -352,15 +386,16 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
       output.write(value);
     },
     async confirm(message, defaultValue = false, signal) {
-      const { confirm } = await import("@inquirer/prompts");
+      const { default: confirm } = await import("@inquirer/confirm");
       return confirm({ message, default: defaultValue }, context(signal));
     },
     async input(message, defaultValue, signal) {
-      const { input } = await import("@inquirer/prompts");
+      const { default: input } = await import("@inquirer/input");
       return input({ message, default: defaultValue }, context(signal));
     },
     async checkbox(message, options, presentation, signal) {
-      const { checkbox, Separator } = await import("@inquirer/prompts");
+      const { default: checkbox, Separator } =
+        await import("@inquirer/checkbox");
       return checkbox(
         {
           message,
@@ -368,11 +403,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
             ...(presentation?.header === undefined
               ? []
               : [new Separator(presentation.header)]),
-            ...options.map(({ label, value, short }) => ({
-              name: label,
-              value,
-              ...(short === undefined ? {} : { short }),
-            })),
+            ...options.map(promptChoice),
           ],
           required: presentation?.required,
         },
@@ -380,30 +411,20 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
       );
     },
     async select(message, options, presentation, signal) {
-      const { search } = await import("@inquirer/prompts");
+      const { default: search } = await import("@inquirer/search");
+      const header = presentation?.header;
       return search(
         {
           message,
-          ...(presentation?.header === undefined
-            ? {}
-            : {
-                theme: {
+          theme:
+            header === undefined
+              ? undefined
+              : {
                   style: {
-                    searchTerm: (term: string) =>
-                      `${term}\n  ${presentation.header}`,
+                    searchTerm: (term: string) => `${term}\n  ${header}`,
                   },
                 },
-              }),
-          source: (term) =>
-            options
-              .filter(({ label }) =>
-                label.toLowerCase().includes(term?.toLowerCase() ?? ""),
-              )
-              .map(({ label, value, short }) => ({
-                name: label,
-                value,
-                ...(short === undefined ? {} : { short }),
-              })),
+          source: pickerSource(options),
         },
         context(signal),
       );

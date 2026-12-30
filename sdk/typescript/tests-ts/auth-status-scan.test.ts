@@ -7,10 +7,9 @@ import { capture, dependencies } from "./cli-fixtures.js";
 import { copyCredentialTestPlugin } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each(["CLI", "SDK"] as const)(
   "%s status keeps a later scan authenticated after the ambient login file disappears",
@@ -67,7 +66,6 @@ test.each(["CLI", "SDK"] as const)(
       { pluginPath: await copyCredentialTestPlugin(root) },
       {
         environment,
-        resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scanDir,
         repositoryRevision: async () => "deadbeef",
         createCodex: (options) => {

@@ -29,20 +29,11 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      native-cache-group: ${{ steps.native-cache.outputs.cold-group }}
-      native-cache-week: ${{ steps.native-cache.outputs.week }}
       source-run: ${{ steps.proof.outputs.source-run }}
       edit-attempt: ${{ steps.proof.outputs.edit-attempt }}
-      source-required: ${{ steps.scope.outputs.source-required }}
-      container-required: ${{ steps.scope.outputs.container-required }}
-      plugin-tests-required: ${{ steps.scope.outputs.plugin-tests-required }}
-      package-required: ${{ steps.scope.outputs.package-required }}
+      required: ${{ steps.scope.outputs.required || '{}' }}
       audit-lockfiles: ${{ steps.scope.outputs.audit-lockfiles }}
-      action-ci: ${{ steps.scope.outputs.action-ci }}
-      eval-contracts: ${{ steps.scope.outputs.eval-contracts }}
-      workflow-quality: ${{ steps.scope.outputs.workflow-quality }}
       compatibility-matrix: ${{ steps.scope.outputs.compatibility-matrix }}
-      python-matrix: ${{ steps.scope.outputs.python-matrix }}
     steps:
       - name: Checkout repository for change classification
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,7 +42,7 @@ jobs:
           persist-credentials: false
       - name: Verify pull request source
         id: proof
-        if: &metadata-edit github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null
+        if: &pr-edit github.event_name == 'pull_request' && github.event.action == 'edited'
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/verify-pr-source.mjs
@@ -63,29 +54,21 @@ jobs:
           BASE_CHANGED: ${{ github.event.action == 'edited' }}
         run: node .github/scripts/select-ci-checks.mjs
 
-      - name: Group protected pushes waiting for the same native cache
-        id: native-cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/actions/native-cache-key/key.sh cold-group >> "$GITHUB_OUTPUT"
-
   workflow-quality:
     needs: classify-changes
-    if: needs.classify-changes.outputs.workflow-quality == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).workflow-quality
     uses: ./.github/workflows/workflow-quality.yml
 
   action-ci:
     needs: classify-changes
-    if: needs.classify-changes.outputs.action-ci == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).action-ci
     uses: ./.github/workflows/action-ci.yml
     with:
-      sdk-contracts: ${{ needs.classify-changes.outputs.source-required == 'false' }}
+      sdk-contracts: ${{ !fromJSON(needs.classify-changes.outputs.required).test }}
 
   static-checks:
     name: typecheck and formatting
-    if: needs.classify-changes.outputs.source-run == ''
+    if: fromJSON(needs.classify-changes.outputs.required).static-checks
     needs: classify-changes
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -119,6 +102,12 @@ jobs:
         run: node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
       - name: Typecheck
         run: pnpm --dir sdk/typescript run types
+      - name: Lint SDK and MCP sources
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run lint
+      - name: Check unused files and exports with Knip
+        run: pnpm run knip
       - name: Check formatting
         run: pnpm --dir sdk/typescript run format
       - name: Check MCP formatting
@@ -131,27 +120,15 @@ jobs:
       - name: Audit production dependencies
         run: pnpm --dir sdk/typescript run audit:prod
 
-  native:
-    if: needs.classify-changes.outputs.package-required == 'true'
-    needs: classify-changes
-    # Hits and PRs keep a unique group. Every entrant restores or rebuilds on its own commit.
-    concurrency:
-      group: native-producer-${{ github.run_attempt == 1 && needs.classify-changes.outputs.native-cache-group || github.run_id }}
-      queue: max
-    uses: ./.github/workflows/native-artifacts.yml
-    with:
-      reuse-verified: true
-      cache-week: ${{ fromJSON(github.run_attempt == 1 && needs.classify-changes.outputs.native-cache-week || '0') }}
-
   container-validate:
-    needs: [classify-changes, native, static-checks]
-    if: needs.classify-changes.outputs.container-required == 'true'
+    needs: [classify-changes, static-checks]
+    if: fromJSON(needs.classify-changes.outputs.required).container-validate
     uses: ./.github/workflows/container-validate.yml
 
   package:
-    if: needs.classify-changes.outputs.package-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).package
     name: build and check package
-    needs: [classify-changes, native]
+    needs: classify-changes
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -162,8 +139,6 @@ jobs:
           persist-credentials: false
       - name: Check plugin source boundary
         run: node sdk/typescript/scripts/check-plugin-source.mjs
-      - name: Prepare native runtime
-        uses: ./.github/actions/download-native
       - *set-up-typescript-tools
       - *install-dependencies
       - name: Pack
@@ -171,20 +146,24 @@ jobs:
         run: pnpm pack --pack-destination ../../dist
       - name: Inspect archive contents
         working-directory: sdk/typescript
-        run: node scripts/check-package.mjs ../../dist/*.tgz ../../plugins/codex-security/plugin-files.json
+        run: |
+          node scripts/check-package.mjs --pack-daybreak ../../dist/daybreak ../../dist/*.tgz ../../plugins/codex-security/plugin-files.json
+          node scripts/check-package.mjs --daybreak ../../dist/daybreak/*.tgz ../../plugins/codex-security/plugin-files.json
       - name: Upload package for this commit
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ github.sha }}
           overwrite: true
-          path: dist/*.tgz
+          path: |
+            dist/*.tgz
+            dist/daybreak/*.tgz
           if-no-files-found: error
           retention-days: 7
 
   test:
-    if: &run-sdk-shards >-
+    if: >-
       ${{ !cancelled() && needs.package.result == 'success' &&
-      needs['classify-changes'].outputs['source-required'] == 'true' &&
+      fromJSON(needs['classify-changes'].outputs.required)['test'] &&
       (github.event_name != 'pull_request' || github.event.action == 'edited' ||
       needs['static-checks'].result == 'success') }}
     name: tests / ${{ matrix.os }} / shard-${{ matrix.shard }}
@@ -203,7 +182,7 @@ jobs:
         name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.3.14"
+          bun-version-file: .bun-version
       - *install-dependencies
       - &download-package-for-this-commit
         name: Download package for this commit
@@ -214,13 +193,20 @@ jobs:
       - &restore-sdk-test-plugin
         name: Restore bundled plugin
         shell: bash
-        run: |
-          tar -xzf dist/*.tgz --strip-components=1 -C sdk/typescript package/_bundled_plugin
-          cp -R sdk/typescript/_bundled_plugin/mcp/native/. plugins/codex-security/native/prebuilt
-          python3 -I -m compileall -q --invalidation-mode checked-hash sdk/typescript/_bundled_plugin/scripts
+        run: tar -xzf dist/*.tgz --strip-components=1 -C sdk/typescript package/_bundled_plugin
       - name: Install ripgrep
         if: matrix.os == 'ubuntu-latest'
         run: .github/scripts/install-ripgrep.sh
+      - name: Warm campaign executable lookup
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: sdk/typescript
+        # The first campaign reads tool headers across PATH on a cold runner.
+        # Do that I/O before Bun starts the first campaign test's timeout.
+        run: |
+          bun --eval '
+            import helpers from "./_bundled_plugin/mcp/helpers.mjs";
+            helpers.inventoryToolPath(process.env.PATH, process.cwd(), [], "campaign").cleanup();
+          '
       - name: Test
         working-directory: sdk/typescript
         env:
@@ -228,8 +214,8 @@ jobs:
           TMP: ${{ runner.temp }}
           TMPDIR: ${{ runner.temp }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
-          CODEX_SECURITY_TEST_MCP_WORKERS_SEPARATE: ${{ needs.classify-changes.outputs.plugin-tests-required }}
-        run: node --experimental-strip-types scripts/run-ci-tests.mts ${{ matrix.shard }}/6 --seed=${{ github.run_number }} ${{ matrix.os == 'ubuntu-latest' && '--coverage --coverage-reporter=text --coverage-reporter=lcov' || '' }}
+          CODEX_SECURITY_TEST_MCP_WORKERS_SEPARATE: ${{ fromJSON(needs.classify-changes.outputs.required).mcp }}
+        run: exec node --experimental-strip-types scripts/run-ci-tests.mts ${{ matrix.shard }}/6 --seed=${{ github.run_number }} ${{ matrix.os == 'ubuntu-latest' && '--coverage --coverage-reporter=text --coverage-reporter=lcov' || '' }}
       - name: Upload test reports
         if: always()
         continue-on-error: true
@@ -244,8 +230,67 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  sdk-reports:
+    name: SDK review reports (advisory)
+    needs: [classify-changes, test]
+    if: github.event_name == 'pull_request' && needs.test.result == 'success'
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Download Linux shard reports
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bun-Linux-*
+          path: ${{ runner.temp }}/sdk-shards
+      - name: Report changed SDK line coverage
+        id: coverage
+        continue-on-error: true
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/diff-cover"
+          source "$RUNNER_TEMP/diff-cover/bin/activate"
+          python -m pip install --require-hashes --only-binary=:all: -r sdk/reports/requirements.txt
+          node --test sdk/reports/coverage.test.mjs
+          node sdk/reports/coverage.mjs "$RUNNER_TEMP/sdk-shards" "$RUNNER_TEMP/sdk-reports"
+      - uses: ./.github/actions/setup-tools
+        with:
+          cache-dependency-path: |
+            sdk/typescript/pnpm-lock.yaml
+            sdk/reports/pnpm-lock.yaml
+            plugins/codex-security/mcp-app/pnpm-lock.yaml
+      - name: Compare public SDK declarations
+        id: api
+        run: |
+          pnpm --dir sdk/reports install --frozen-lockfile --ignore-scripts
+          node --test sdk/reports/api.test.mjs
+          git worktree add --detach "$RUNNER_TEMP/sdk-base" HEAD^1
+          for root in . "$RUNNER_TEMP/sdk-base"; do
+            # The SDK typechecks the plugin's Codex profile adapter.
+            pnpm --dir "$root/plugins/codex-security/mcp-app" install --frozen-lockfile --ignore-scripts
+            pnpm --dir "$root/sdk/typescript" install --frozen-lockfile --ignore-scripts
+            node "$root/sdk/typescript/scripts/sync-patchflow.mjs"
+            pnpm --dir "$root/sdk/typescript" exec tsc -p tsconfig.build.json --emitDeclarationOnly --declarationMap false
+          done
+          node sdk/reports/api.mjs "$RUNNER_TEMP/sdk-base" "$RUNNER_TEMP/sdk-reports"
+      - name: Flag unavailable reports
+        if: ${{ !cancelled() && (steps.coverage.outcome != 'success' || steps.api.outcome != 'success') }}
+        run: echo 'Some SDK review reports are unavailable. Check the job log.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload SDK review reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-review-reports
+          path: ${{ runner.temp }}/sdk-reports/
+          overwrite: true
+          retention-days: 14
+
   compatibility:
-    if: needs.classify-changes.outputs.package-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).compatibility
     name: installed package / ${{ matrix.os }} / node-${{ matrix.node }}
     needs: [classify-changes, package]
     runs-on: ${{ matrix.os }}
@@ -255,14 +300,9 @@ jobs:
       matrix: ${{ fromJSON(needs.classify-changes.outputs.compatibility-matrix) }}
     steps:
       - *checkout-repository
-      - name: Set up Python on Windows
-        if: runner.os == 'Windows'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - name: Set up Node.js
         id: node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -289,15 +329,28 @@ jobs:
         shell: bash
         env:
           # A successful main push can be tagged for release. Only PRs sample retries by runtime.
-          PACKAGE_DEEP_RETRY: ${{ github.event_name != 'pull_request' || matrix.node == '22.13.0' || strategy.job-total == 1 }}
+          PACKAGE_DEEP_RETRY: ${{ github.event_name != 'pull_request' || matrix.node == '22.22.2' || strategy.job-total == 1 }}
         run: node scripts/check-package.mjs ../../dist/*.tgz
 
+      - name: Check Daybreak alone and alongside Codex Security
+        shell: bash
+        run: node sdk/typescript/scripts/smoke-daybreak.mjs dist/*.tgz dist/daybreak/*.tgz
+
       - name: Check Action against the release candidate
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: &check-action-candidate matrix.os == 'ubuntu-latest' && matrix.node == '24'
         uses: ./.github/actions/check-action-candidate
 
+      - name: Set up pnpm for the headless Action candidate
+        if: *check-action-candidate
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: package.json
+      - name: Check Action against the headless SDK candidate
+        if: *check-action-candidate
+        run: node github-action/scripts/check-headless-runtime.mjs ./dist/*.tgz
+
   mcp:
-    if: needs.classify-changes.outputs.plugin-tests-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).mcp
     name: MCP app tests (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [classify-changes, package]
     runs-on: ubuntu-latest
@@ -313,8 +366,7 @@ jobs:
         uses: ./.github/actions/setup-tools
         with:
           cache-dependency-path: plugins/codex-security/mcp-app/pnpm-lock.yaml
-      - name: Install dependencies
-        run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
+      - *install-dependencies
       - name: Install ripgrep
         run: .github/scripts/install-ripgrep.sh
       - *download-package-for-this-commit
@@ -337,7 +389,7 @@ jobs:
           retention-days: 14
 
   plugin-host:
-    if: needs.classify-changes.outputs.plugin-tests-required == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).plugin-host
     name: standalone plugin / ${{ matrix.os }}
     needs: classify-changes
     runs-on: ${{ matrix.os }}
@@ -355,89 +407,86 @@ jobs:
             plugins/codex-security
             .github/actions/setup-tools
       - *set-up-mcp-tools
-      - name: Install plugin dependencies
+      - &install-plugin-dependencies
+        name: Install plugin dependencies
         run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
       - name: Build and test the standalone host runtime
         run: node --experimental-strip-types --test plugins/codex-security/mcp-app/scripts/test_host_build.mts
 
   plugin-source:
-    if: needs.classify-changes.outputs.plugin-tests-required == 'true'
-    name: plugin source contracts / ${{ matrix.os }} / python-${{ matrix.python }}
+    if: fromJSON(needs.classify-changes.outputs.required).plugin-source
+    name: plugin source contracts / ${{ matrix.os }}
     needs: classify-changes
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.classify-changes.outputs.python-matrix) }}
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - *checkout-repository
-      - name: Set up TypeScript tools
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-        uses: ./.github/actions/setup-tools
-        with:
-          compile: true
-          cache-dependency-path: |
-            sdk/typescript/pnpm-lock.yaml
-            plugins/codex-security/mcp-app/pnpm-lock.yaml
-      - name: Install plugin dependencies
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-        run: pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: plugins/codex-security/requirements-test.txt
-      - name: Install Python test dependencies
-        run: python -m pip install --disable-pip-version-check --no-input -r plugins/codex-security/requirements-test.txt
-      - name: Install ripgrep
-        if: runner.os == 'Linux'
-        run: .github/scripts/install-ripgrep.sh
+      - *set-up-mcp-tools
+      - *install-plugin-dependencies
+      - name: Compile source checks
+        run: pnpm --dir plugins/codex-security/mcp-app exec tsc -p ../../../sdk/typescript/tsconfig.ci.json --typeRoots ./node_modules/@types
       - name: Check plugin source compatibility
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        if: runner.os == 'Linux'
         run: |
-          python -m ruff check --config plugins/codex-security/pyproject.toml plugins/codex-security
-          python -m ruff format --check --config plugins/codex-security/pyproject.toml plugins/codex-security
           node .github/scripts/check_plugin_source_compatibility.mjs
-      - name: Test source compatibility checker
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
-        run: node --test .github/scripts/test_check_plugin_source_compatibility.mjs
-      - name: Test the native Python report gate
-        if: matrix.python == '3.12'
-        run: python -m pytest -q .github/scripts/test_require_native_python_report.py
+          node --test .github/scripts/test_check_plugin_source_compatibility.mjs
+      - name: Build bundled plugin for native tests
+        working-directory: sdk/typescript
+        run: node --run build:plugin
+      - name: Test the native report gate
+        run: node --test .github/scripts/test_require_native_report.mjs
       - name: Prepare private Windows test root
         if: runner.os == 'Windows'
         id: windows-temp
         shell: pwsh
         run: ./sdk/typescript/scripts/prepare-windows-test-root.ps1
-      - name: Test Python source contracts
+      - name: Test native platform contracts
         shell: bash
         env:
-          PYTEST_MARKERS: ${{ matrix.markers }}
           WINDOWS_TEST_ROOT: ${{ steps.windows-temp.outputs.path }}
         run: |
           if [ -n "$WINDOWS_TEST_ROOT" ]; then
             export TEMP="$WINDOWS_TEST_ROOT" TMP="$WINDOWS_TEST_ROOT" TMPDIR="$WINDOWS_TEST_ROOT"
           fi
-          python -m pytest plugins/codex-security/tests -m "$PYTEST_MARKERS" -q -n 4 --dist worksteal --max-worker-restart 0 --durations=30 --junitxml=reports/python.xml
-      - name: Require native platform coverage
-        if: runner.os != 'Linux'
-        run: python .github/scripts/require_native_python_report.py
-      - name: Upload Python test reports
+          mkdir -p reports
+          node --experimental-strip-types --test \
+            --test-reporter=./.github/scripts/require_native_report.mjs --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=reports/native.xml \
+            "plugins/codex-security/mcp-app/tests/test_*_native.ts"
+      - name: Save registration runtime for Windows upgrade
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"PREVIOUS_NODE=$((Get-Command node).Source)" >> $env:GITHUB_ENV'
+      - name: Set up Windows resume runtime
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.15.0"
+      - name: Test Windows resume across Node versions
+        if: runner.os == 'Windows'
+        env:
+          TEMP: ${{ steps.windows-temp.outputs.path }}
+          TMP: ${{ steps.windows-temp.outputs.path }}
+        run: node --experimental-strip-types --test --test-name-pattern "Windows resume across" plugins/codex-security/mcp-app/tests/test_windows_scan_output.ts
+      - name: Upload native test reports
         if: always()
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: python-test-reports-${{ matrix.os }}-${{ matrix.python }}
+          name: native-test-reports-${{ matrix.os }}
           overwrite: true
-          path: reports/python*.xml
+          path: reports/native.xml
           if-no-files-found: warn
           retention-days: 14
 
   eval-contracts:
     name: deterministic eval contracts
     needs: classify-changes
-    if: needs.classify-changes.outputs.eval-contracts == 'true'
+    if: fromJSON(needs.classify-changes.outputs.required).eval-contracts
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -453,12 +502,7 @@ jobs:
             sdk/typescript/pnpm-lock.yaml
             plugins/codex-security/mcp-app/pnpm-lock.yaml
             evals/triage-finding/pnpm-lock.yaml
-      - &set-up-python
-        name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Set up eval dependencies and host runtime
+      - name: Set up eval dependencies
         run: |
           pnpm --dir sdk/typescript install --frozen-lockfile
           pnpm --dir evals/triage-finding run setup
@@ -467,12 +511,26 @@ jobs:
         run: node --run test:deterministic
       - name: Test secret discovery eval contracts
         run: node --experimental-strip-types --test evals/secret-discovery/test_*.mts
-      - name: Build host plugin for Standard eval integration
+      - name: Test finding chain fixture
+        run: node --test evals/finding-chains/test_fixture.mjs
+      - name: Test input bounds fixtures and grading
+        run: node --test evals/input-bounds/test_bounds.mjs
+      - name: Test request signature fixtures and grading
+        run: node --test evals/request-signatures/test_signatures.mjs
+      - name: Build plugin for Standard eval integration
+        run: pnpm --dir sdk/typescript run build:plugin
+      - name: Test dependency validation eval contracts
         run: |
-          node plugins/codex-security/mcp-app/scripts/build_mcp_app.mjs --output plugins/codex-security/mcp --native host
-          ln -s ../../plugins/codex-security sdk/typescript/_bundled_plugin
+          node --test evals/dependency-validation/test-eval.mjs
+          node --experimental-strip-types --test evals/package-application-mapping/test_grade.mts
+          node --experimental-strip-types --test evals/dependency-validation/upstream/fixtures/zip/test_catalog.mts
+          node evals/dependency-validation/run.mjs contracts --cli sdk/typescript/bin/codex-security.mjs
       - name: Test Standard time-budget eval contracts
         run: node --experimental-strip-types --test evals/standard-time-budget/test_*.mts
+      - name: Test encryption and PQC eval contracts
+        run: node --experimental-strip-types --test evals/encryption-pqc-audit/test_*.mts
+      - name: Test container optimization eval contracts
+        run: node --test evals/optimize-container/test-eval.mjs
       - name: Test workflow routing eval contracts
         run: node --experimental-strip-types --test evals/workflow-routing/test_*.mts
 
@@ -484,7 +542,6 @@ jobs:
         static-checks,
         action-ci,
         eval-contracts,
-        native,
         package,
         test,
         compatibility,
@@ -508,7 +565,7 @@ jobs:
           CI_RESULTS: ${{ toJSON(needs) }}
         run: node .github/scripts/check-ci-results.mjs
       - name: Confirm pull request target
-        if: *metadata-edit
+        if: *pr-edit
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_SOURCE_RUN: ${{ needs.classify-changes.outputs.source-run }}
@@ -516,7 +573,11 @@ jobs:
         run: node .github/scripts/verify-pr-source.mjs confirm-target
 
   windows-test:
-    if: *run-sdk-shards
+    if: >-
+      ${{ !cancelled() && needs.package.result == 'success' &&
+      fromJSON(needs['classify-changes'].outputs.required)['windows-test'] &&
+      (github.event_name != 'pull_request' || github.event.action == 'edited' ||
+      needs['static-checks'].result == 'success') }}
     name: windows-latest / node-22 / tests-${{ matrix.shard }}
     needs: *sdk-shard-needs
     runs-on: windows-latest
@@ -527,7 +588,6 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - *checkout-repository
-      - *set-up-python
       - *set-up-typescript-tools
       - *set-up-bun
       - *install-dependencies
@@ -544,11 +604,74 @@ jobs:
           TMPDIR: ${{ steps.windows-temp.outputs.path }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
         run: node --experimental-strip-types sdk/typescript/scripts/run-ci-tests.mts ${{ matrix.shard }}/14 --seed=${{ github.run_number }}
+      - name: Test native profiles and draft fixtures on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          plugins/codex-security/mcp-app/tests/test_codex_profile.ts
+          plugins/codex-security/mcp-app/tests/test_threat_model_document.ts
+      - name: Test Deep Scan worker cleanup and discovery deadlines on Windows
+        if: matrix.shard == 2
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test --test-reporter=tap
+          --test-name-pattern="reaps .*worker|deadline"
+          tests/test_deep_scan_permission_profile_preflight.ts tests/test_deep_scan_coordinator.ts
+      - name: Test Deep Scan worker settings and executable selection on Windows
+        if: matrix.shard == 3
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test --test-reporter=tap
+          --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
+          tests/test_deep_scan_executor.ts
+      - name: Test coordinator failure and heartbeat recovery on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(a classified terminal failure|heartbeat retries)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
-        run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts
+        run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
+      - name: Test scan projections and SARIF source paths on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          plugins/codex-security/mcp-app/tests/test_scan_projections.ts
+      - name: Test MCP app with long saved patch paths on Windows
+        if: matrix.shard == 4
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        shell: pwsh
+        run: |
+          $version = '16.0.0'
+          $ripgrep = "ripgrep-$version-x86_64-pc-windows-msvc"
+          $zip = Join-Path $env:RUNNER_TEMP "$ripgrep.zip"
+          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/$version/$ripgrep.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931') {
+            throw 'Unexpected ripgrep archive checksum'
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $env:PATH = (Join-Path $env:RUNNER_TEMP $ripgrep) + ";" + $env:PATH
+          $deepTemp = Join-Path $env:TEMP 'remediation-smoke\local-app-workspace\temporary-files'
+          New-Item -ItemType Directory -Path $deepTemp -Force | Out-Null
+          $env:TEMP = $env:TMP = $env:TMPDIR = $deepTemp
+          node --experimental-strip-types --test --test-reporter=tap tests/test_mcp_app_smoke.ts
+      - name: Test Apiiro export and credentials on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        working-directory: examples/apiiro
+        run: python -m unittest -v test_export
       - name: Upload Windows test reports
         if: always()
         continue-on-error: true
@@ -559,6 +682,15 @@ jobs:
           path: sdk/typescript/reports/junit-*.xml
           if-no-files-found: warn
           retention-days: 14
+      - name: Test coverage and progress records on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(registered targets determine|model progress preserves)"
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_metadata.ts
+          plugins/codex-security/mcp-app/tests/test_workbench_scan_progress.ts
       - name: Test machine-wide PowerShell policy
         if: matrix.shard == 3 && runner.environment == 'github-hosted'
         timeout-minutes: 7
@@ -569,3 +701,26 @@ jobs:
           TMPDIR: ${{ steps.windows-temp.outputs.path }}
           CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "true"
         run: bun test --timeout 360000 ./tests-ts/windows-machine-policy.test.ts
+      - name: Set up Node 26 for the Windows UNC helper test
+        if: matrix.shard == 3
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - name: Test worker failure ordering on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(worker_finished follows|Deep Scan lifecycle$)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+      - name: Run the PowerShell scope helper over UNC on Node 26
+        if: matrix.shard == 3
+        working-directory: sdk/typescript
+        env: *windows-shard-env
+        shell: pwsh
+        run: |
+          bun -e "import { hasWindowsLoopbackShare } from './tests-ts/windows-helper-location.ts'; if (!hasWindowsLoopbackShare) throw new Error('The UNC fixture requires the loopback share')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun test --timeout 30000 tests-ts/bind-repo-scopes.test.ts -t 'preserve unc literal paths'

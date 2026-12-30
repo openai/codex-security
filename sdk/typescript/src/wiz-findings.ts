@@ -1,13 +1,22 @@
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
+  cloudRepositoryUrlKey,
   repositoryUrlKey,
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
+import type { ImportedRepositoryReference } from "./external-import-models.js";
 import { asRecord, canonicalJson } from "./record.js";
-import { parseJsonOrJsonl, readScannerText, text } from "./scanner-import.js";
-import { isGitHubCloudHost } from "./git-remote.js";
-import { readWizCsv, wizCsvFinding, wizCsvRepositoryUrl } from "./wiz-csv.js";
+import {
+  calendarTimestampSeconds,
+  exclusionReason,
+  parseJsonOrJsonl,
+  readScannerText,
+  scannerPrimaryUrl,
+  text,
+} from "./scanner-import.js";
+import { wizFindingRepository } from "./wiz-repository.js";
+import { readWizCsv, wizCsvFinding } from "./wiz-csv.js";
 import type {
   ExternalFinding as VendorFinding,
   ExternalFindings as VendorFindings,
@@ -92,7 +101,7 @@ function wizFinding(
       [packageName, version, name].filter(Boolean).join(" "),
     description: text(record["description"]),
     severity: severity === "none" ? "unknown" : severity,
-    url: text(record["portalUrl"]),
+    url: scannerPrimaryUrl(record["portalUrl"], "Wiz"),
     advisory_ids: [text(record["vulnerabilityExternalId"]) ?? name],
     packages: [
       {
@@ -130,16 +139,11 @@ type InputRecord = {
   kind?: "sca" | "sca_csv" | RepositoryFindingKind | "cloud_configuration";
 };
 
-type RepositoryMetadata = {
-  id: string | null;
-  name: string | null;
-  url: string;
-};
+type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
 type FindingInput = {
   records: InputRecord[];
   repositories: Map<string, RepositoryMetadata & { platform: string | null }>;
-  legacyRepositories?: FindingInput["repositories"];
 };
 
 // Wiz's documented inventory platform establishes custom GitHub host semantics.
@@ -148,8 +152,9 @@ function inventoryRepositoryUrlKey(
   value: string,
   platform: string | null | undefined,
 ): string {
-  const key = repositoryUrlKey(value);
-  return platform === "GITHUB" ? key.toLowerCase() : key;
+  return platform === "GITHUB"
+    ? cloudRepositoryUrlKey(value)
+    : repositoryUrlKey(value);
 }
 
 function sourceRepository(
@@ -180,46 +185,10 @@ function sourceRepository(
   };
 }
 
-function sourceBranch(
-  branch: Record<string, unknown> | undefined,
-  repository: RepositoryMetadata,
-  legacy = false,
-): string | null {
-  const name = text(branch?.["name"]);
-  if (!name) return null;
-  // Repository names and URL paths can both be literal branch prefixes. Keep
-  // the old mapping only for an already approved publication checkpoint.
-  if (!legacy) return name;
-  const qualifiers = repository.name ? [repository.name] : [];
-
-  // Include the URL qualifier before selecting the longest repository prefix.
-  // Keep URL normalization and the branch suffix's original case and slashes.
-  const repositoryKey = repositoryUrlKey(repository.url).toLowerCase();
-  const url = /^(https?:\/\/[^/?#]+)\/([^?#]+)$/iu.exec(repositoryKey);
-  if (url) {
-    const prefixParts = url[2]!.split("/").length;
-    const parts = name.split("/");
-    const qualifier = parts.slice(0, prefixParts).join("/");
-    if (
-      parts.length > prefixParts &&
-      repositoryUrlKey(url[1] + "/" + qualifier).toLowerCase() === repositoryKey
-    )
-      qualifiers.push(qualifier);
-  }
-  for (const qualifier of qualifiers.sort(
-    (left, right) => right.length - left.length,
-  )) {
-    const prefix = qualifier + "/";
-    if (name.toLowerCase().startsWith(prefix.toLowerCase()))
-      return name.slice(prefix.length) || null;
-  }
-  return url || repository.name ? name : null;
-}
-
 function updatedAt(value: unknown, field: string): number | null {
   const timestamp = text(value);
   if (!timestamp) return null;
-  const seconds = Date.parse(timestamp) / 1000;
+  const seconds = calendarTimestampSeconds(timestamp);
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error(`Wiz ${field} is not a valid timestamp.`);
   return Math.floor(seconds);
@@ -235,7 +204,6 @@ function repositoryFinding(
   kind: RepositoryFindingKind,
   record: Record<string, unknown>,
   repositories: FindingInput["repositories"],
-  legacy = false,
   target: ExternalImportTarget = "cloud",
 ): VendorFinding {
   const id = sourceFindingId(record["id"], target);
@@ -321,9 +289,12 @@ function repositoryFinding(
         title: text(record["name"]) ?? text(rule?.["name"]),
         severity: text(record["severity"])?.toLowerCase(),
         description: text(record["description"]) ?? text(rule?.["description"]),
-        url: text(record["wizUrl"]) ?? text(record["portalUrl"]),
+        url: scannerPrimaryUrl(
+          text(record["wizUrl"]) ?? record["portalUrl"],
+          "Wiz",
+        ),
         locations: path ? [{ path, line: line ?? null }] : [],
-        branch: sourceBranch(branch, repository, legacy),
+        branch: text(branch?.["name"]),
         code_revision: null,
         source_scan_id: null,
         source_updated_at:
@@ -342,7 +313,6 @@ function repositoryFinding(
 
 function records(payload: unknown): FindingInput {
   const repositories: FindingInput["repositories"] = new Map();
-  const legacyRepositories: FindingInput["repositories"] = new Map();
   if (Array.isArray(payload))
     return { records: payload.map((value) => ({ value })), repositories };
   const envelope = asRecord(payload);
@@ -412,10 +382,6 @@ function records(payload: unknown): FindingInput {
             : entry.name,
         platform: entry.platform ?? previous?.platform ?? null,
       });
-      legacyRepositories.set(entry.id, {
-        ...entry,
-        platform: entry.platform ?? previous?.platform ?? null,
-      });
     }
     for (const entry of entries) {
       const resolved = repositories.get(entry.id)!;
@@ -458,157 +424,67 @@ function records(payload: unknown): FindingInput {
     throw new Error(
       `Wiz ${countedCollection}.totalCount reports findings, but the export contains no finding nodes.`,
     );
-  if (found)
-    return {
-      records: selected,
-      repositories,
-      legacyRepositories,
-    };
+  if (found) return { records: selected, repositories };
   throw new Error(
     "Unsupported Wiz export. Supply repository vulnerability CSV, vulnerability finding objects, named sastFindings/secretInstances/iacFindings collections, or normalized JSONL. Other CSV reports need an explicit normalized JSONL mapping.",
   );
-}
-
-/** The source repository retained by a Wiz package finding or CSV row. */
-export function wizFindingRepository(
-  evidence: VendorFinding["evidence"],
-  target: ExternalImportTarget = "local",
-): ExternalSourceRepository | undefined {
-  const csvUrl = wizCsvRepositoryUrl(evidence);
-  if (csvUrl) return { url: csvUrl, platform: "github" };
-  const asset = asRecord(evidence.source_data?.["vulnerableAsset"]);
-  if (!asset || typeof asset["cloudProviderURL"] !== "string") return;
-  const url = URL.parse(asset["cloudProviderURL"]);
-  if (!url) return;
-  const github =
-    asset["nativeType"] === "github#repositoryBranch" ||
-    (asset["type"] === "REPOSITORY_BRANCH" &&
-      (text(asset["cloudPlatform"])?.toLowerCase() === "github" ||
-        isGitHubCloudHost(url.hostname)));
-  if (!github)
-    return asset["type"] === "REPOSITORY_BRANCH"
-      ? { url: asset["cloudProviderURL"] }
-      : undefined;
-  const [, owner, repository] = url.pathname.split("/");
-  if (!owner || !repository) return;
-  // URL.origin drops explicit default ports, which the Cloud catalog retains.
-  const port =
-    target === "cloud"
-      ? /^https?:\/\/[^/?#\\]*:(\d+)(?:[/?#]|$)/iu.exec(
-          asset["cloudProviderURL"],
-        )?.[1]
-      : undefined;
-  const origin = port ? `${url.protocol}//${url.hostname}:${port}` : url.origin;
-  return { url: `${origin}/${owner}/${repository}`, platform: "github" };
 }
 
 export async function readVendorFindings(
   path: string,
   target: ExternalImportTarget = "cloud",
 ): Promise<VendorFindings> {
-  return normalizeFindings(await readFindingInput(path), target);
+  return (await readWizSelection(path, target)).findings;
 }
 
-function inventorySources(input: FindingInput, current: VendorFindings) {
-  return current.findings.flatMap(({ evidence }) => {
-    const repository = evidence.details?.repository;
-    const inventory = input.repositories.get(repository?.id ?? "");
-    // Forward provenance only for selected findings that match the inventory.
-    // Use the emitted spelling so typed evidence and reader hints share it.
-    return repository &&
-      inventory?.platform === "GITHUB" &&
-      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
-        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-      ? [{ url: repository.url, platform: "github" as const }]
-      : [];
-  });
+/** @internal Reopen a native JSON selection with the same rules as a Wiz file. */
+export function normalizeWizJson(
+  payload: unknown,
+  target: ExternalImportTarget,
+) {
+  return normalizeSelection(records(payload), target).findings;
 }
 
-export async function readLocalWizFindings(path: string) {
-  const input = await readFindingInput(path);
-  const current = normalizeFindings(input, "local");
-  return { current, sourceRepositories: inventorySources(input, current) };
+function inventorySource(
+  input: FindingInput,
+  evidence: VendorFinding["evidence"],
+): ExternalSourceRepository | undefined {
+  const repository = evidence.details?.repository;
+  if (!repository?.id) return;
+  const inventory = input.repositories.get(repository.id);
+  // Use the emitted spelling so typed evidence and reader hints share it.
+  if (
+    inventory?.platform === "GITHUB" &&
+    cloudRepositoryUrlKey(repository.url) ===
+      cloudRepositoryUrlKey(inventory.url)
+  )
+    return { url: repository.url, platform: "github" };
 }
 
-/** @internal Preserve older inventory projections only for saved publication replay. */
-export async function readVendorFindingsForPublication(
+export async function readWizSelection(
   path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<{
-  current: VendorFindings;
-  legacy: VendorFindings;
-  currentIdentity: unknown[];
-  legacyIdentity: unknown[];
-  sourceRepositories: ExternalSourceRepository[];
-}> {
-  const input = await readFindingInput(path);
-  const normalized = new WeakSet<VendorFinding>();
-  const current = normalizeFindings(input, target, normalized);
-  // Only repository finding families use historical inventory and branch mapping.
-  const hasRepositoryFindings = input.records.some(
-    ({ kind }) => kind === "sast" || kind === "secret" || kind === "iac",
-  );
-  const legacy = hasRepositoryFindings
-    ? normalizeFindings(
-        {
-          ...input,
-          repositories: input.legacyRepositories ?? input.repositories,
-        },
-        target,
-        normalized,
-        true,
-      )
-    : current;
-  const identity = (parsed: VendorFindings) =>
-    parsed.findings.map((finding) => {
-      if (normalized.has(finding)) return finding;
-      const repository = finding.evidence.details?.repository;
-      return {
-        source_finding_id: finding.source_finding_id,
-        evidence: {
-          // Raw vendor records retain every original branch/ref and source field.
-          // Inventory display aliases must not change an outstanding request's identity.
-          source_data: finding.evidence.source_data,
-          repository: repository
-            ? {
-                id: repository.id,
-                // Publication targets use Cloud's GitHub URL semantics. Input
-                // joins above still require provenance for custom-host folding.
-                url: repositoryUrlKey(repository.url).toLowerCase(),
-              }
-            : null,
-        },
-      };
-    });
-  const currentIdentity = identity(current);
-  return {
-    current,
-    legacy,
-    currentIdentity,
-    legacyIdentity: legacy === current ? currentIdentity : identity(legacy),
-    sourceRepositories: inventorySources(input, current),
-  };
+  target: ExternalImportTarget,
+) {
+  return normalizeSelection(await readFindingInput(path), target);
 }
 
 async function readFindingInput(path: string): Promise<FindingInput> {
   try {
     const contents = await readScannerText(path);
-    let payload: unknown;
     try {
-      payload = JSON.parse(contents);
-    } catch {
-      const csv = readWizCsv(contents);
-      if (csv)
-        return {
-          records: csv.map((value) => ({ value, kind: "sca_csv" })),
-          repositories: new Map(),
-        };
-      payload = parseJsonOrJsonl(contents);
+      return records(parseJsonOrJsonl(contents));
+    } catch (error) {
+      // Only probe CSV if even the first JSON record failed to parse.
+      const csv = error instanceof SyntaxError && readWizCsv(contents);
+      if (!csv) throw error;
+      return {
+        records: csv.map((value) => ({ value, kind: "sca_csv" })),
+        repositories: new Map(),
+      };
     }
-    return records(payload);
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `Could not read vendor findings as JSON, JSONL, or Wiz CSV (UTF-8 or BOM-marked UTF-16): ${errorMessage(cause)}`,
       { cause },
     );
   }
@@ -646,22 +522,16 @@ export function isWizOccurrence(
     ...validateExternalEvidence(finding.evidence, target),
     source_data: undefined,
   });
-  const matches = (legacy: boolean) => {
-    const [row] = normalizeFindings(input, target, undefined, legacy).findings;
-    return (
-      row !== undefined &&
-      canonicalJson({ ...row.evidence, source_data: undefined }) === selected
-    );
-  };
-  return matches(false) || (scoped && matches(true));
+  const { findings } = normalizeSelection(input, target);
+  const [row] = findings.findings;
+  return (
+    row !== undefined &&
+    canonicalJson({ ...row.evidence, source_data: undefined }) === selected
+  );
 }
 
-function normalizeFindings(
-  input: FindingInput,
-  target: ExternalImportTarget,
-  normalized?: WeakSet<VendorFinding>,
-  legacy = false,
-): VendorFindings {
+function normalizeSelection(input: FindingInput, target: ExternalImportTarget) {
+  const sourceRepositories: ExternalSourceRepository[] = [];
   const result: VendorFindings = {
     read: input.records.length,
     findings: [],
@@ -705,7 +575,6 @@ function normalizeFindings(
           item.kind,
           record,
           input.repositories,
-          legacy,
           target,
         );
       } else {
@@ -720,6 +589,9 @@ function normalizeFindings(
           );
         finding = wizFinding(record, target);
       }
+      // Reject malformed claims before reserving the ID, including on JSONL replay.
+      const source = wizFindingRepository(finding.evidence);
+      const inventory = inventorySource(input, finding.evidence);
       if (identities.has(finding.source_finding_id)) {
         throw new CodexSecurityError(
           `Duplicate source finding id ${JSON.stringify(finding.source_finding_id)}. Select each vendor occurrence once.`,
@@ -727,8 +599,8 @@ function normalizeFindings(
       }
       identities.add(finding.source_finding_id);
       result.findings.push(finding);
-      if (item.kind !== "sca_csv" && "source_finding_id" in record)
-        normalized?.add(finding);
+      if (inventory) sourceRepositories.push(inventory);
+      if (source) sourceRepositories.push(source);
     } catch (error) {
       if (error instanceof CodexSecurityError) throw error;
       result.excluded.push({
@@ -737,9 +609,9 @@ function normalizeFindings(
           item.kind === "sca_csv"
             ? text(record?.["ID"])
             : (text(record?.["source_finding_id"]) ?? text(record?.["id"])),
-        reason: error instanceof Error ? error.message : String(error),
+        reason: exclusionReason(error),
       });
     }
   }
-  return result;
+  return { findings: result, sourceRepositories };
 }

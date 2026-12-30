@@ -9,13 +9,13 @@ import { canonicalJson, isRecord } from "./record.js";
 import {
   array,
   normalizeRecords,
-  readScannerJson,
+  scannerJsonReader,
   record,
+  reportableScannerSeverity,
   requiredText,
   stableId,
   text,
 } from "./scanner-import.js";
-import { FailureSeveritySchema } from "./scan-settings.js";
 import {
   declaredScannerRepositoryUrl,
   repositoryScopeValidator,
@@ -87,10 +87,7 @@ function retainedRepository(
   )
     throw new Error("Invalid retained Black Duck project-version URL.");
   const projectVersion = `${resource.base}/${resource.path}`;
-  const actual = occurrenceId(
-    scopedRow(data["row"], projectVersion, false),
-    projectVersion,
-  );
+  const actual = occurrenceId(scopedRow(data["row"], projectVersion, false));
   if (id !== actual)
     throw new Error(
       "Black Duck source finding ID contradicts the retained native occurrence.",
@@ -200,22 +197,20 @@ function scopedRow(
     .map((link) => projectReference(link["href"], "matched-files"));
   if (isRecord(meta) && meta["href"] !== undefined)
     matched.push(projectReference(meta["href"], "remediation"));
-  if (selected && !matched.length)
+  const projectVersion = scope ?? matched[0]?.scope;
+  if (!projectVersion || (selected && !matched.length))
     throw new Error(
       "Each selected Black Duck row must identify its project version with a remediation or matched-files link.",
     );
-  for (const reference of matched) {
-    if (scope !== undefined && scope !== reference.scope)
-      throw new Error(
-        "Black Duck rows must belong to the same project version and server as the collection or selection.",
-      );
-    scope = reference.scope;
-  }
+  if (matched.some((reference) => reference.scope !== projectVersion))
+    throw new Error(
+      "Black Duck rows must belong to the same project version and server as the collection or selection.",
+    );
   const vulnerability = row["vulnerabilityWithRemediation"];
   return {
     row,
     matched,
-    scope,
+    projectVersion,
     // Shape errors are row exclusions; project-scope errors abort the report.
     get vulnerability() {
       record(value, "Black Duck BOM component");
@@ -224,10 +219,12 @@ function scopedRow(
   };
 }
 
-function occurrenceId(
-  { row, vulnerability, matched }: ReturnType<typeof scopedRow>,
-  projectVersion: string,
-) {
+function occurrenceId({
+  row,
+  vulnerability,
+  matched,
+  projectVersion,
+}: ReturnType<typeof scopedRow>) {
   const resource = apiResource(row["componentVersion"], "componentVersion");
   const component = `${resource.base}/${resource.path}`;
   if (
@@ -357,7 +354,7 @@ function blackDuckPackages(row: Record<string, unknown>) {
             ? decodeURIComponent(purl[3])
             : text(row["componentVersionName"]),
         };
-        // Earlier versions used the origin fallback for owner/repository PURLs.
+        // Retain the origin coordinate if the qualified owner/repository PURL exceeds a Cloud limit.
         return ecosystem === "github" && name.includes("/")
           ? { packages: fallback, enrichment: { packages: [pkg] } }
           : { packages: [pkg] };
@@ -370,11 +367,10 @@ function blackDuckPackages(row: Record<string, unknown>) {
   return { packages: fallback };
 }
 
-function normalizeReport(
+export function normalizeBlackDuckFindings(
   input: unknown,
   sourceRepositoryUrl: string,
-  target: ExternalImportTarget,
-  previous: boolean,
+  target: ExternalImportTarget = "cloud",
 ): ExternalFindings {
   const repository = declaredScannerRepositoryUrl(
     sourceRepositoryUrl,
@@ -398,17 +394,16 @@ function normalizeReport(
 
   const rows = items.map((value) => {
     const entry = scopedRow(value, scope, selected);
-    scope = entry.scope;
+    scope ??= entry.projectVersion;
     return entry;
   });
   if (!scope)
     throw new Error(
       "An empty Black Duck selection cannot identify a project version. Supply its complete collection envelope.",
     );
-  const projectVersion = scope;
   const result = normalizeRecords(
     rows,
-    ({ row, vulnerability }) => {
+    ({ row, vulnerability, projectVersion }) => {
       const advisory = requiredText(
         vulnerability["vulnerabilityName"],
         "Black Duck vulnerability name",
@@ -417,14 +412,13 @@ function normalizeReport(
         row["componentName"],
         "Black Duck component name",
       );
-      const severity = text(vulnerability["severity"])?.toLowerCase();
       const related = text(vulnerability["relatedVulnerability"]);
       const { packages, enrichment } = blackDuckPackages(row);
       return validateEnrichedExternalEvidence(
         {
           title: `${advisory} in ${name}`,
           description: text(vulnerability["description"]),
-          severity: FailureSeveritySchema.safeParse(severity).data ?? "unknown",
+          severity: reportableScannerSeverity(vulnerability["severity"]),
           advisory_ids:
             related && related !== advisory ? [advisory, related] : [advisory],
           packages,
@@ -436,10 +430,10 @@ function normalizeReport(
           },
         },
         target,
-        previous ? undefined : enrichment,
+        enrichment,
       );
     },
-    (entry) => occurrenceId(entry, projectVersion),
+    occurrenceId,
     target,
   );
   if (!selected) {
@@ -460,42 +454,6 @@ function normalizeReport(
   return result;
 }
 
-export function normalizeBlackDuckFindings(
-  input: unknown,
-  sourceRepositoryUrl: string,
-  target: ExternalImportTarget = "cloud",
-): ExternalFindings {
-  return normalizeReport(input, sourceRepositoryUrl, target, false);
-}
-
-/** @internal Earlier readers used the native origin fallback for GitHub package URLs. */
-export function needsPreviousBlackDuckProjection({
-  findings,
-}: ExternalFindings) {
-  return findings.some(({ evidence }) =>
-    evidence.packages?.some(
-      (pkg) => pkg.ecosystem === "github" && pkg.name.includes("/"),
-    ),
-  );
-}
-
-/** @internal Reconstruct the original evidence for an interrupted Cloud request. */
-export function normalizePreviousBlackDuckFindings(
-  input: unknown,
-  sourceRepositoryUrl: string,
-  target: ExternalImportTarget = "cloud",
-): ExternalFindings {
-  return normalizeReport(input, sourceRepositoryUrl, target, true);
-}
-
-export async function readBlackDuckFindings(
-  path: string,
-  sourceRepositoryUrl: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<ExternalFindings> {
-  return normalizeBlackDuckFindings(
-    await readScannerJson(path),
-    sourceRepositoryUrl,
-    target,
-  );
-}
+export const readBlackDuckFindings = scannerJsonReader(
+  normalizeBlackDuckFindings,
+);

@@ -1,46 +1,107 @@
+import migrations from "../../../../plugins/codex-security/shared/workbench-migrations.json" with { type: "json" };
+import { DatabaseSync } from "node:sqlite";
+import { mkdir } from "node:fs/promises";
+import {
+  workbenchCommand,
+  scanRegistrationArguments,
+} from "./workbench-command.js";
 import { join } from "node:path";
 import type { JsonObject } from "../../src/config.js";
-import { PLUGIN_ROOT } from "../plugin-root.js";
-import { runCommand } from "./shell.js";
+import { readJson, writeJson } from "./json.js";
+import { copyCompletedScanFixture } from "../plugin-root.js";
 
-const setupProgram = String.raw`
-import contextlib, io, json, runpy, sys
-script = sys.argv[1]
-commands = json.load(sys.stdin)
-workbench = runpy.run_path(script)
-results = []
-for arguments in commands:
-    sys.argv = [script, *arguments]
-    sys.stdin = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        workbench["main"]()
-    results.append(json.loads(output.getvalue()))
-print(json.dumps(results))
-`;
+export function workbenchMigrations(from: number, to: number) {
+  return migrations.filter(({ version }) => from <= version && version <= to);
+}
 
-/** Run fixture setup through the real parser and transitions, sharing Python startup. */
-export async function runWorkbenchFixtureCommands(
-  python: string,
-  environment: NodeJS.ProcessEnv,
-  commands: readonly (readonly string[])[],
-): Promise<JsonObject[]> {
-  const result = await runCommand(
-    python,
-    [
-      "-I",
-      "-X",
-      "utf8",
-      "-B",
-      "-c",
-      setupProgram,
-      join(PLUGIN_ROOT, "scripts", "workbench_db.py"),
-    ],
-    { env: environment, input: JSON.stringify(commands), timeout: 0 },
+export async function createLegacyWorkbench(
+  state: string,
+  throughVersion: number,
+  copyScansFrom?: string,
+) {
+  const module =
+    "../../../../plugins/codex-security/mcp-app/src/workbench/migrations.ts";
+  const { applyMigrations } = await import(module);
+  await mkdir(state, { mode: 0o700 });
+  using db = new DatabaseSync(":memory:");
+  applyMigrations(db, workbenchMigrations(1, throughVersion));
+  db.exec("UPDATE schema_migrations SET applied_at = '2026-01-01T00:00:00Z'");
+  if (copyScansFrom !== undefined) {
+    db.exec("BEGIN; PRAGMA defer_foreign_keys = ON");
+    db.prepare("ATTACH DATABASE ? AS source").run(copyScansFrom);
+    const columns = db.prepare(
+      "SELECT group_concat(name) AS names FROM pragma_table_info(?, 'main')",
+    );
+    const tables = ["security_targets", "workspaces", "scans", "scan_progress"];
+    for (const table of tables) {
+      const names = columns.get(table)!["names"];
+      if (names)
+        db.exec(
+          `INSERT INTO main.${table} (${names}) SELECT ${names} FROM source.${table}`,
+        );
+    }
+    db.exec("COMMIT");
+  }
+  db.prepare("VACUUM main INTO ?").run(join(state, "workbench.sqlite3"));
+}
+
+/** Give the example draft the identity of a real workbench registration. */
+export async function copyRegisteredDraft(
+  scanDir: string,
+  scanId: string,
+  target: JsonObject = { kind: "directory_snapshot" },
+  completedAt?: string,
+) {
+  await copyCompletedScanFixture(scanDir);
+  const manifestPath = join(scanDir, "scan-manifest.json");
+  const manifest = await readJson<{ scan: JsonObject }>(manifestPath);
+  manifest.scan["id"] = scanId;
+  manifest.scan["target"] = target;
+  delete manifest.scan["artifacts"];
+  if (completedAt !== undefined) manifest.scan["completedAt"] = completedAt;
+  await writeJson(manifestPath, manifest);
+  const findingsPath = join(scanDir, "findings.json");
+  const findings = await readJson<{ scanId: string; findings: JsonObject[] }>(
+    findingsPath,
   );
-  if (result.status !== 0)
-    throw new Error(result.stderr || "Workbench fixture setup failed.", {
-      cause: result.error,
+  findings.scanId = scanId;
+  findings.findings[0]!["identity"] = { anchor: scanId };
+  findings.findings[0]!["locations"] = [
+    { path: "src/extract.py", startLine: 1, endLine: 1, role: "root_control" },
+  ];
+  await writeJson(findingsPath, findings);
+  const coveragePath = join(scanDir, "coverage.json");
+  await writeJson(coveragePath, {
+    ...(await readJson<JsonObject>(coveragePath)),
+    scanId,
+  });
+}
+
+export async function registerFixtureScans(
+  environment: NodeJS.ProcessEnv,
+  scans: { target: string; scanDir: string }[],
+) {
+  for (const { scanDir } of scans) await mkdir(scanDir, { mode: 0o700 });
+  const run = workbenchCommand(environment);
+  const registrations = [];
+  for (const scan of scans) {
+    const registered = await run(
+      scanRegistrationArguments(scan.target, scan.scanDir),
+    );
+    registrations.push({
+      ...scan,
+      registered,
+      scanId: registered["scanId"] as string,
     });
-  return JSON.parse(result.stdout) as JsonObject[];
+  }
+  return registrations;
+}
+
+export async function completeFixtureScans(
+  environment: NodeJS.ProcessEnv,
+  scans: { scanId: string }[],
+) {
+  const run = workbenchCommand(environment);
+  for (const { scanId } of scans)
+    await run(["complete-scan", "--scan-id", scanId]);
 }

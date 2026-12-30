@@ -1,10 +1,10 @@
-import type { CoverageDocument } from "./models.js";
-
-export type CoverageSummary = Pick<
-  CoverageDocument,
-  "mode" | "includePaths" | "excludePaths"
-> &
-  Partial<Pick<CoverageDocument, "explicitExclusions">>;
+/** The saved fields needed to label a scope, including legacy mode names. */
+export interface CoverageSummary {
+  mode: string;
+  includePaths: readonly string[];
+  excludePaths: readonly string[];
+  explicitExclusions?: readonly { pattern: string; reason?: string }[];
+}
 
 export function formatScopePath(path: string): string {
   if (path.length > 0 && !/[\s,;'"\\\u0000-\u001f\u007f-\u009f]/u.test(path)) {
