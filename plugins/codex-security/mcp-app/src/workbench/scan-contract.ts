@@ -1,4 +1,5 @@
 import { findingPathMatcher } from "../finding-scope";
+import { pathLabel } from "../threat-model-format";
 import { parseJson } from "../helpers/json";
 import { basename } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
@@ -62,8 +63,10 @@ export function submoduleGap(
   const names = included
     ? scopes.submodules.filter(included)
     : scopes.submodules;
-  if (names.length)
-    return `Changes inside submodules were not reviewed: ${names.join(", ")}.`;
+  if (names.length) {
+    const labels = names.map((name) => pathLabel(name));
+    return `Changes inside submodules were not reviewed: ${labels.join(", ")}.`;
+  }
 }
 
 export function registeredPathSelection(

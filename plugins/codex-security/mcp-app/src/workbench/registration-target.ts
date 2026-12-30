@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
+  inventoryEntry,
   decodeGitPath,
   diffArgs,
   diffEntries,
@@ -52,8 +53,13 @@ export function selectedDiff(
   return { kind, baseRevision, headRevision };
 }
 
-function diffFields(git: string, root: string, args: string[]) {
-  const result = checkoutGit(git, root, diffArgs(args));
+function changes(
+  git: string,
+  root: string,
+  args: string[],
+  onSubmodule?: (name: string) => void,
+) {
+  const result = checkoutGit(git, root, diffArgs(args, !!onSubmodule));
   if (result.status !== 0) return;
   const fields = (
     process.platform === "win32"
@@ -63,44 +69,33 @@ function diffFields(git: string, root: string, args: string[]) {
   if (fields.at(-1) === "") fields.pop();
   for (const name of fields)
     if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
-  return fields;
+  return diffEntries(fields, onSubmodule);
 }
 
-function changes(git: string, root: string, args: string[]) {
-  const fields = diffFields(git, root, args);
-  return fields && diffEntries(fields);
-}
-
-// The file inventory omits submodules. Name each one that was added or moved to
-// another commit so completion can report code that this scan did not review.
-export function changedSubmodules(git: string, root: string, diff: Diff) {
-  const { kind, baseRevision, headRevision } = diff;
-  // Working-tree scans require submodules to match the index.
-  const selection =
-    kind === "working_tree"
-      ? ["--cached", baseRevision]
-      : [baseRevision + ".." + headRevision];
-  const fields = diffFields(git, root, [
-    "--ignore-submodules=none",
-    ...selection,
-  ]);
-  return fields?.filter(
-    (_, i) => i % 2 === 1 && /^:\d+ 160000 /u.test(fields[i - 1]),
-  );
-}
-
-export function diffPaths(git: string, root: string, diff: Diff) {
+export function diffPaths(
+  git: string,
+  root: string,
+  diff: Diff,
+  submodules: string[] = [],
+) {
   const { baseRevision, headRevision } = diff;
-  if (diff.kind !== "working_tree")
-    return changes(git, root, [baseRevision + ".." + headRevision])?.map(
-      ([name]) => name,
-    );
-  const staged = changes(git, root, ["--cached", baseRevision]);
+  const workingTree = diff.kind === "working_tree";
+  const selection = workingTree
+    ? ["--cached", baseRevision]
+    : [baseRevision + ".." + headRevision];
+  const entries = changes(git, root, selection, (name) => {
+    // Initialized submodules must match the index. A staged gitlink can
+    // still have been removed or replaced on disk.
+    if (!workingTree || inventoryEntry(root, join(root, name))?.isDirectory())
+      submodules.push(name);
+  });
+  if (!entries) return;
+  if (!workingTree) return entries.map(([name]) => name);
   const current = changes(git, root, [baseRevision]);
-  if (!staged || !current) return;
+  if (!current) return;
   // A deletion and an untracked replacement can share a name. Filter them
   // independently so skipping a symlink cannot erase the deleted file.
-  const files = [...worktreeDiff(staged, current)];
+  const files = [...worktreeDiff(entries, current)];
   const untracked = untrackedNames(git, root);
   if (!untracked) return;
   for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
@@ -205,9 +200,9 @@ export async function captureTarget(
   if (root) {
     try {
       if (diff) {
-        scopes.diffPaths = diffPaths(git, root, diff);
-        const submodules = changedSubmodules(git, root, diff);
-        if (!scopes.diffPaths || !submodules) return;
+        const submodules: string[] = [];
+        scopes.diffPaths = diffPaths(git, root, diff, submodules);
+        if (!scopes.diffPaths) return;
         if (submodules.length) scopes.submodules = submodules;
       }
       if (!live || (!diff && digest === cleanWorktreeDigest)) {

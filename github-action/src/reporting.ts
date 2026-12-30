@@ -74,7 +74,8 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   }
   for (const part of parts) append('metadata', part);
   for (const [index, note] of notes.entries()) {
-    if (!append('scope limitations', (index ? '' : '**Scope limitations**\n\n') + `- ${esc(note)}`)) break;
+    // Keep each limitation intact or count its omission, even for long lists of paths.
+    if (!append('scope limitations', (index ? '' : '**Scope limitations**\n\n') + `- ${esc(note, remaining)}`)) break;
   }
   const noticeIndex = blocks.length;
   for (const error of result.errors.slice(0, 10)) append('diagnostics', `<pre>${esc(error)}</pre>`);
