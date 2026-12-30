@@ -38,7 +38,8 @@ export interface ProgressItem {
 export interface SessionCompletion {
   position: number;
   item: ProgressItem | null;
-  kind?: ProgressItem["kind"];
+  // Keep the command slot after its output signature has been consumed.
+  kind?: "command";
   lastCommandProgress?: SessionProgress;
   // An exact completion, or a complete projection bounded by an exact anchor.
   // The latter does not identify the live command's occurrence.

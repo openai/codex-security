@@ -18,11 +18,16 @@ import {
 } from "./import-module.ts";
 
 const define = bundledMcpDefine("helpers");
-const { blobPreviews, runTool } = await importSource(
-  "src/helpers/inventory-git.ts",
-  {
-    define,
-  },
+const {
+  blobPreviews,
+  directoryPaths,
+  gitlinkQuery,
+  runTool,
+  scopedGitListing,
+} = await importSource("src/helpers/inventory-git.ts", { define });
+const { generateInventory } = await importSource(
+  "src/helpers/generate-inventory.ts",
+  { define },
 );
 
 const posix = { skip: process.platform === "win32" };
@@ -37,10 +42,6 @@ test(
   "scoped Git inventories reject ambiguous case changes only inside the selection",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { generateInventory } = await importSource(
-      "src/helpers/generate-inventory.ts",
-      { define },
-    );
     const root = directory(t);
     const repo = join(root, "repo");
     const scopesFile = join(root, "scopes.json");
@@ -100,41 +101,29 @@ test(
   },
 );
 
-test(
-  "a Unicode scope skips unreadable unrelated index paths",
-  posix,
-  async (t) => {
-    const { scopedGitListing } = await importSource(
-      "src/helpers/inventory-git.ts",
-      { define },
-    );
-    const root = directory(t);
-    const scope = "Équipe/src";
-    const target = join(root, scope);
-    fs.mkdirSync(target, { recursive: true });
-    const other = join(root, "private");
-    fs.mkdirSync(join(other, "lib"), { recursive: true });
-    const { selected } = scopedGitListing(
-      root,
-      target,
-      scope,
-      Buffer.from("false"),
-    );
-    fs.chmodSync(other, 0);
-    try {
-      assert.equal(selected("private/lib/file.ts"), undefined);
-      assert.deepEqual(selected(scope + "/file.ts"), ["file.ts"]);
-    } finally {
-      fs.chmodSync(other, 0o700);
-    }
-  },
-);
+test("a Unicode scope skips unreadable unrelated index paths", posix, (t) => {
+  const root = directory(t);
+  const scope = "Équipe/src";
+  const target = join(root, scope);
+  fs.mkdirSync(target, { recursive: true });
+  const other = join(root, "private");
+  fs.mkdirSync(join(other, "lib"), { recursive: true });
+  const { selected } = scopedGitListing(
+    root,
+    target,
+    scope,
+    Buffer.from("false"),
+  );
+  fs.chmodSync(other, 0);
+  try {
+    assert.equal(selected("private/lib/file.ts"), undefined);
+    assert.deepEqual(selected(scope + "/file.ts"), ["file.ts"]);
+  } finally {
+    fs.chmodSync(other, 0o700);
+  }
+});
 
 test("root and scoped inventories preserve a Unicode gitlink renamed to ASCII", async (t) => {
-  const { directoryPaths } = await importSource(
-    "src/helpers/inventory-git.ts",
-    { define },
-  );
   const root = directory(t);
   const git = (...args: string[]) =>
     childProcess.execFileSync("git", args, { cwd: root });
@@ -155,10 +144,7 @@ test("root and scoped inventories preserve a Unicode gitlink renamed to ASCII", 
   assert.ok((await directoryPaths(target)).includes(file));
 });
 
-test("deep gitlink scopes fit the Windows command line", async (t) => {
-  const { gitlinkQuery } = await importSource("src/helpers/inventory-git.ts", {
-    define,
-  });
+test("deep gitlink scopes fit the Windows command line", (t) => {
   const root = directory(t);
   const git = (...args: string[]) =>
     childProcess.execFileSync("git", args, { cwd: root });
@@ -181,10 +167,6 @@ test("deep gitlink scopes fit the Windows command line", async (t) => {
 });
 
 test("scoped inventories include admitted gitlink descendants", async (t) => {
-  const { generateInventory } = await importSource(
-    "src/helpers/generate-inventory.ts",
-    { define },
-  );
   const root = directory(t);
   const repo = join(root, "repo");
   const scopesFile = join(root, "scopes.json");
@@ -256,10 +238,6 @@ test("scoped inventories include admitted gitlink descendants", async (t) => {
 });
 
 test("inventory keeps a competing writer's temporary file", async (t) => {
-  const { generateInventory } = await importSource(
-    "src/helpers/generate-inventory.ts",
-    { define },
-  );
   const repo = directory(t);
   const options = { repo, scope: ".git", out: join(repo, "inventory") };
   fs.mkdirSync(join(repo, options.scope));
@@ -577,16 +555,18 @@ test("Git returns only requested preview text and checks the whole blob for bina
   assert.deepEqual(
     await blobPreviews(cwd, [
       { name: text, previewBytes: 0 },
-      { name: "missing", previewBytes: 10 },
+      { name: "missing\nfile blob", previewBytes: 0, allowMissing: true },
       { name: binary, previewBytes: 4 },
       { name: text, previewBytes: 3 },
     ]),
-    [
-      { binary: false, preview: "" },
-      undefined,
-      { binary: true, preview: "" },
-      { binary: false, preview: "ré" },
-    ],
+    ["", "", null, "ré"],
+  );
+  await assert.rejects(
+    blobPreviews(
+      cwd,
+      [text, "missing", binary].map((name) => ({ name, previewBytes: 0 })),
+    ),
+    /Unable to read committed diff blob: missing/,
   );
 });
 

@@ -93,30 +93,18 @@ test(
       command,
       git,
       commit,
-      state,
+      dbPath,
       openDatabase,
-      scanRoot,
+      prepareRegistration,
       targetPath: repository,
     } = await createRepositoryHistory(t);
-    const scanDir = join(scanRoot, "output");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    await writeFile(join(repository, "log.txt"), "untracked");
-    const recipe = {
-      repository,
-      mode: "standard",
-      config: {},
-      target: { kind: "paths", paths: ["fixture.py"] },
-    };
-    const registration = JSON.stringify({
-      recipe,
+    const args = await prepareRegistration("output", {
+      recipe: { target: { kind: "paths", paths: ["fixture.py"] } },
       userContext: "scan\0context",
       hosted: true,
     });
-    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
-      repository,
-      scanDir,
-      registration,
-    });
+    await writeFile(join(repository, "log.txt"), "untracked");
+    const { scanId } = await registerCliScan(dbPath, args);
     const db = openDatabase();
     const compare = async () => {
       const actual = await resumeCliScan(db, scanId.slice(0, 8), true);
@@ -193,8 +181,8 @@ test(
   async (t) => {
     const {
       targetPath: repository,
-      scanRoot,
-      state,
+      prepareRegistration,
+      dbPath,
       openDatabase,
     } = await createRepositoryHistory(t);
     const raw = Buffer.concat([
@@ -202,20 +190,10 @@ test(
       Buffer.of(0xff),
     ]);
     await writeFile(raw, "x", { mode: 0o600 });
-    const scanDir = join(scanRoot, "raw");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
-      repository,
-      scanDir,
-      registration: JSON.stringify({
-        recipe: {
-          repository,
-          mode: "standard",
-          config: {},
-          target: { kind: "paths", paths: ["fixture.py"] },
-        },
-      }),
+    const args = await prepareRegistration("raw", {
+      recipe: { target: { kind: "paths", paths: ["fixture.py"] } },
     });
+    const { scanId } = await registerCliScan(dbPath, args);
     const db = openDatabase();
     // The v1 digest includes bytes 61 ff, even outside the selected scope.
     assert.equal(
@@ -237,12 +215,12 @@ test(
   "resume ignores other scans' writes but rejects changed sessions and protected tools",
   { skip: process.platform === "win32" },
   async (t) => {
-    const { registerStandard, openDatabase, state } =
+    const { registerStandard, openDatabase, dbPath } =
       await createRepositoryHistory(t);
     const { scanId } = await registerStandard("first");
     const other = await registerStandard("second");
     const db = openDatabase();
-    const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
+    const writer = new DatabaseSync(dbPath);
     t.after(() => writer.close());
     const bind = writer.prepare(
       "UPDATE scans SET continuation_thread_id=? WHERE id=?",
@@ -286,18 +264,50 @@ test(
   },
 );
 
+async function deliveredDeepScan(
+  t: TestContext,
+  budget: { maxCostUsd?: number } = {},
+) {
+  const fixture = await createDeepScan(t);
+  fixture.db
+    .prepare(
+      `UPDATE scans SET recipe_json=?, continuation_thread_id='owner',
+     handoff_status='delivered',handoff_claim_token=NULL WHERE id=?`,
+    )
+    .run(
+      JSON.stringify({
+        repository: fixture.targetPath,
+        mode: "deep",
+        config: {},
+        target: { kind: "repository", paths: [] },
+        ...budget,
+      }),
+      fixture.scanId,
+    );
+  return fixture;
+}
+
+async function interruptSeal(
+  db: DatabaseSync,
+  prepare: () => Promise<unknown>,
+) {
+  db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
+    WHEN OLD.finalized_review_json IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
+  await assert.rejects(prepare(), /interrupted seal/);
+  db.exec("DROP TRIGGER interrupt_seal");
+}
+
+async function assertSealRejected(resume: Promise<{ unavailable: string }>) {
+  assert.match((await resume).unavailable, /Cannot resume sealed scan/);
+}
+
 for (const inline of [false, true])
   test(
     `finished Deep resume verifies the original ${inline ? "inline" : "external"} seal without republishing`,
     linux,
     async (t) => {
-      const {
-        scanId,
-        scanDir,
-        command,
-        db,
-        targetPath: repository,
-      } = await createDeepScan(t);
+      const { scanId, scanDir, command, db } = await deliveredDeepScan(t);
       const compare = async () => {
         const actual = await resumeCliScan(db, scanId, true);
         const expected = await command("get-cli-scan-resume", {
@@ -307,18 +317,6 @@ for (const inline of [false, true])
         assert.deepEqual(actual, expected);
         return actual;
       };
-      db.prepare(
-        `UPDATE scans SET recipe_json=?, continuation_thread_id='owner',
-         handoff_status='delivered',handoff_claim_token=NULL WHERE id=?`,
-      ).run(
-        JSON.stringify({
-          repository,
-          mode: "deep",
-          config: {},
-          target: { kind: "repository", paths: [] },
-        }),
-        scanId,
-      );
       const manifest = join(scanDir, "scan-manifest.json");
       await writePrivateFile(manifest, "{");
       const { contract } = await compare();
@@ -326,10 +324,7 @@ for (const inline of [false, true])
         `UPDATE deep_scan_runs SET status='succeeded',terminal_reason='saturated',
          manifest_path=? WHERE scan_id=?`,
       ).run(manifest, scanId);
-      assert.match(
-        (await resumeCliScan(db, scanId, true)).unavailable,
-        /Cannot resume sealed scan/,
-      );
+      await assertSealRejected(resumeCliScan(db, scanId, true));
       await unlink(manifest);
       assert.ok(!("sealedProducerVersion" in (await compare())));
       const receipt = "artifacts/review.md";
@@ -368,14 +363,9 @@ for (const inline of [false, true])
           scanId,
         );
       {
-        db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
-          WHEN OLD.finalized_review_json IS NOT NULL
-          BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
-        await assert.rejects(
+        await interruptSeal(db, () =>
           command("prepare-scan-completion", { scanId }),
-          /interrupted seal/,
         );
-        db.exec("DROP TRIGGER interrupt_seal");
         const seal = await readFile(manifest);
         if (!inline) {
           const { producer } = JSON.parse(seal.toString()).scan;
@@ -391,40 +381,25 @@ for (const inline of [false, true])
         const savedFindings = await readFile(findings);
         assert.ok((await compare()).recipe);
         await writeFile(findings, '{"findings":[]}');
-        assert.match(
-          (await compare()).unavailable,
-          /Cannot resume sealed scan/,
-        );
+        await assertSealRejected(compare());
         await writeFile(findings, savedFindings);
         if (!inline) {
           const path = join(scanDir, "coverage.json");
           const coverage = await readFile(path);
           await writeFile(path, "{}");
-          assert.match(
-            (await compare()).unavailable,
-            /Cannot resume sealed scan/,
-          );
+          await assertSealRejected(compare());
           await writeFile(path, coverage);
         }
         await unlink(manifest);
-        assert.match(
-          (await compare()).unavailable,
-          /Cannot resume sealed scan/,
-        );
+        await assertSealRejected(compare());
         await writePrivateFile(manifest, draft.toString() + " ");
-        assert.match(
-          (await compare()).unavailable,
-          /Cannot resume sealed scan/,
-        );
+        await assertSealRejected(compare());
         // After a successful resume verifies the seal, the old draft must
         // no longer be eligible even if the last database commit was lost.
         await writeFile(manifest, seal);
         assert.ok((await compare()).sealedProducerVersion);
         await writeFile(manifest, draft);
-        assert.match(
-          (await compare()).unavailable,
-          /Cannot resume sealed scan/,
-        );
+        await assertSealRejected(compare());
         await writeFile(manifest, seal);
       }
       await command("prepare-scan-completion", { scanId });
@@ -437,10 +412,7 @@ for (const inline of [false, true])
       assert.equal(await readFile(manifest, "utf8"), published);
       if (inline) {
         await writeFile(manifest, draft);
-        assert.match(
-          (await compare()).unavailable,
-          /Cannot resume sealed scan/,
-        );
+        await assertSealRejected(compare());
       }
       if (!inline) {
         // The first successful resume of an older scan records the
@@ -457,10 +429,7 @@ for (const inline of [false, true])
       saved.scan.producer.version = "0.0.8";
       await writeFile(manifest, JSON.stringify(saved));
       // Both layouts now pin the exact prepared manifest.
-      assert.match(
-        (await resumeCliScan(db, scanId, true)).unavailable,
-        /Cannot resume sealed scan/,
-      );
+      await assertSealRejected(resumeCliScan(db, scanId, true));
       if (inline) return;
       // Older external preparations did not persist a digest.
       db.prepare("UPDATE scans SET finalized_review_json=NULL WHERE id=?").run(
@@ -472,15 +441,9 @@ for (const inline of [false, true])
         `UPDATE scans SET seal_manifest_digest=?, retained_source_digests_json=? WHERE id=?`,
       );
       freeze.run("sha256:" + "0".repeat(64), null, scanId);
-      assert.match(
-        (await resumeCliScan(db, scanId, true)).unavailable,
-        /Cannot resume sealed scan/,
-      );
+      await assertSealRejected(resumeCliScan(db, scanId, true));
       freeze.run(null, "{}", scanId);
-      assert.match(
-        (await resumeCliScan(db, scanId, true)).unavailable,
-        /Cannot resume sealed scan/,
-      );
+      await assertSealRejected(resumeCliScan(db, scanId, true));
       freeze.run(null, null, scanId);
       await writeFile(
         manifest,
@@ -541,26 +504,12 @@ async function archiveFixture(
   name = "output",
 ) {
   const fixture = await createWorkbenchFixture(t);
-  const { state, scanRoot, targetPath: repository } = fixture;
-  const scanDir = join(scanRoot, name);
-  const registration = JSON.stringify({
-    recipe: {
-      repository,
-      mode,
-      config: {},
-      target: { kind: "repository", paths: [] },
-    },
-  });
+  const args = await fixture.prepareRegistration(name, { recipe: { mode } });
   return {
     ...fixture,
-    scanDir,
+    scanDir: args.scanDir,
     register: (flags: Partial<Registration> = {}) =>
-      registerCliScan(join(state, "workbench.sqlite3"), {
-        repository,
-        scanDir,
-        registration,
-        ...flags,
-      }),
+      registerCliScan(fixture.dbPath, { ...args, ...flags }),
   };
 }
 
@@ -568,11 +517,10 @@ test(
   "incomplete checkout history permits only fresh output",
   linux,
   async (t) => {
-    const { openDatabase, scanRoot, scanDir, register } = await archiveFixture(
+    const { openDatabase, scanRoot, register } = await archiveFixture(
       t,
       "standard",
     );
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
     const { scanId } = await register();
     const db = openDatabase();
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
@@ -602,7 +550,6 @@ test(
   async (t) => {
     const { state, openDatabase, scanRoot, scanDir, register } =
       await archiveFixture(t, "deep");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
     const { scanId } = await register();
     const db = openDatabase(),
       artifact = join(scanDir, "report.md");
@@ -666,7 +613,6 @@ test(
         archivedScanDir: sibling,
       });
     await mkdir(child, { recursive: true, mode: 0o700 });
-    await mkdir(scanDir, { mode: 0o700 });
     const { scanId } = await register(child);
     const db = openDatabase();
     await writeFile(join(child, "marker"), "saved");
@@ -706,22 +652,20 @@ test(
   linux,
   async (t) => {
     for (const name of ["a".repeat(237), "a".repeat(238), "é".repeat(119)]) {
-      const { scanDir, openDatabase, register, runWorkbench } =
-        await archiveFixture(t, "standard", name);
-      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      const { scanDir, openDatabase, register, command } = await archiveFixture(
+        t,
+        "standard",
+        name,
+      );
       await writeFile(join(scanDir, "marker"), "saved");
       const { scanId, archivedScanDir } = await register({
         archiveExisting: true,
       });
-      const expected = await runWorkbench([
-        "restore-cli-scan-archive",
-        "--scan-dir",
+      const expected = await command("restore-cli-scan-archive", {
         scanDir,
-        "--archived-scan-dir",
         archivedScanDir,
-        "--previous-scan-id",
-        scanId,
-      ]);
+        previousScanId: scanId,
+      });
       assert.equal(expected.disposition, "restored");
       await rename(scanDir, archivedScanDir);
       const db = openDatabase();
@@ -753,7 +697,6 @@ test(
       register,
     } = await archiveFixture(t, "standard");
     const archivedScanDir = scanDir + ".previous-one";
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
     const { scanId } = await register();
     const db = openDatabase();
     await mkdir(archivedScanDir, { mode: 0o700 });
@@ -795,8 +738,8 @@ test(
     const {
       targetPath: repository,
       git,
-      state,
-      scanRoot,
+      dbPath,
+      prepareRegistration,
       openDatabase,
     } = await createRepositoryHistory(t);
     git("checkout", "--quiet", "--orphan", "fresh");
@@ -807,19 +750,10 @@ test(
       Buffer.from(".ts"),
     ]);
     await writeFile(raw, "x");
-    const scanDir = join(scanRoot, "first");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const recipe = {
-      repository,
-      mode: "standard",
-      config: {},
-      target: { kind: "repository", paths: [] },
-    };
-    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
-      repository,
-      scanDir,
-      registration: JSON.stringify({ recipe }),
-    });
+    const { scanId } = await registerCliScan(
+      dbPath,
+      await prepareRegistration("first"),
+    );
     const db = openDatabase();
     db.prepare(
       "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
@@ -847,29 +781,9 @@ test(
   "budget recovery without a draft manifest verifies the pending head and findings on resume",
   linux,
   async (t) => {
-    const {
-      targetPath: repository,
-      request,
-      command,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const {
-      deepScan: { scanId, scanDir },
-    } = await command("begin-deep-scan", request);
-    const db = openDatabase();
-    db.prepare(
-      `UPDATE scans SET recipe_json=?, continuation_thread_id='owner',
-       handoff_status='delivered',handoff_claim_token=NULL WHERE id=?`,
-    ).run(
-      JSON.stringify({
-        repository,
-        mode: "deep",
-        config: {},
-        target: { kind: "repository", paths: [] },
-        maxCostUsd: 1,
-      }),
-      scanId,
-    );
+    const { scanId, scanDir, command, db } = await deliveredDeepScan(t, {
+      maxCostUsd: 1,
+    });
     const discovery = join(scanDir, "artifacts", "02_discovery");
     db.prepare(
       `UPDATE deep_scan_runs SET status='succeeded',terminal_reason='saturated',
@@ -888,14 +802,9 @@ test(
       outputTokens: 1,
       estimatedUsd: 2,
     });
-    db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
-      WHEN OLD.finalized_review_json IS NOT NULL
-      BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
-    await assert.rejects(
+    await interruptSeal(db, () =>
       command("complete-budget-exhausted-scan", { scanId, costJson }),
-      /interrupted seal/,
     );
-    db.exec("DROP TRIGGER interrupt_seal");
     // Recreate the instant before the first manifest was written.
     const manifest = join(scanDir, "scan-manifest.json");
     const seal = await readFile(manifest);
@@ -906,11 +815,11 @@ test(
       const path = join(scanDir, name);
       const saved = await readFile(path);
       await writeFile(path, Buffer.concat([saved, Buffer.from(" ")]));
-      assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
+      await assertSealRejected(resume());
       await writeFile(path, saved);
     }
     await writePrivateFile(manifest, '{"scan":{}}');
-    assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
+    await assertSealRejected(resume());
     await unlink(manifest);
     assert.equal(
       (await command("get-cli-scan-resume", { scanId })).pendingBudgetStop,

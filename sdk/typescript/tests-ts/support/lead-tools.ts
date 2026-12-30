@@ -6,12 +6,11 @@ import type { JsonObject } from "../../src/config.js";
 import { PLUGIN_ROOT } from "../plugin-root.js";
 import { readJson } from "./json.js";
 
-export function osvArchive(...records: unknown[]) {
+export function osvArchive(
+  ...records: { id: string; [key: string]: unknown }[]
+) {
   const files = Object.fromEntries(
-    records.map((record, i) => [
-      i + ".json",
-      Buffer.from(JSON.stringify(record)),
-    ]),
+    records.map((r) => [r.id + ".json", Buffer.from(JSON.stringify(r))]),
   );
   return new Response(Buffer.from(zipSync(files)));
 }
