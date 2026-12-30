@@ -426,12 +426,13 @@ require("node:module").syncBuiltinESMExports();
       "--out: must not replace --in-scope-files",
     );
     expect(readFileSync(f.scope)).toEqual(scopeBefore);
+    const alias = join(f.root, "output-alias");
+    symlinkSync(source, alias, "file");
+    expect(invoke({ ...f, output: alias }, [source]).stderr).toContain(
+      "--out: must not also be an input",
+    );
     if (process.platform !== "win32") {
-      const alias = join(f.root, "output-alias");
-      symlinkSync(source, alias);
-      expect(invoke({ ...f, output: alias }, [source]).stderr).toContain(
-        "--out: must not also be an input",
-      );
+      // The POSIX resolver retries dangling destinations in strict mode.
       const missing = join(f.root, "missing.jsonl");
       const dangling = join(f.root, "dangling-output");
       symlinkSync(missing, dangling);
@@ -439,16 +440,20 @@ require("node:module").syncBuiltinESMExports();
         status: 2,
       });
       expect(existsSync(missing)).toBe(false);
-
-      symlinkSync(f.root, join(f.root, "directory-alias"), "dir");
-      for (const protectedPath of [source, f.scope]) {
-        const before = readFileSync(protectedPath);
-        const output = `${f.root}/missing/../directory-alias/${basename(protectedPath)}`;
-        expect(invoke({ ...f, output }, [source])).toMatchObject({ status: 2 });
-        expect(readFileSync(protectedPath)).toEqual(before);
-      }
-      expect(existsSync(join(f.root, "missing"))).toBe(false);
     }
+
+    symlinkSync(
+      f.root,
+      join(f.root, "directory-alias"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    for (const protectedPath of [source, f.scope]) {
+      const before = readFileSync(protectedPath);
+      const output = `${f.root}/missing/../directory-alias/${basename(protectedPath)}`;
+      expect(invoke({ ...f, output }, [source])).toMatchObject({ status: 2 });
+      expect(readFileSync(protectedPath)).toEqual(before);
+    }
+    expect(existsSync(join(f.root, "missing"))).toBe(false);
   });
 
   test("allows deleted inventory paths only when requested and keeps candidate files strict", () => {

@@ -512,24 +512,25 @@ test("validation keeps provider routing private and outside the checkout", async
   await reject();
   await reject("--config", config);
   const alias = join(home, "checkout");
-  await symlink(repo, alias, process.platform === "win32" ? "junction" : "dir");
+  const dirLink = process.platform === "win32" ? "junction" : "dir";
+  await symlink(repo, alias, dirLink);
   await reject("-c", join(alias, "project.json"));
+  const child = join(repo, "child");
+  await mkdir(child);
   if (process.platform !== "win32") {
-    const child = join(repo, "child");
     const nested = join(home, "nested");
-    await mkdir(child);
     await symlink(child, nested);
     await reject("-c", `${nested}/../project.json`);
-    const operator = join(repo, "operator");
-    await symlink(home, operator);
-    await reject("-c", "child/../operator/operator.json");
-    await mkdir(join(home, "settings"));
-    await reject("-c", "operator/settings/../operator.json");
-    await unlink(operator);
-    const linked = join(home, "linked.json");
-    await symlink(config, linked);
-    await reject("-c", linked);
   }
+  const operator = join(repo, "operator");
+  await symlink(home, operator, dirLink);
+  await reject("-c", "child/../operator/operator.json");
+  await mkdir(join(home, "settings"));
+  await reject("-c", "operator/settings/../operator.json");
+  await unlink(operator);
+  const linked = join(home, "linked.json");
+  await symlink(config, linked, "file");
+  await reject("-c", linked);
   await writeJson(config, {
     codex: { model_providers: project.codex.model_providers },
   });
