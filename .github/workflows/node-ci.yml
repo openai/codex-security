@@ -582,6 +582,14 @@ jobs:
           plugins/codex-security/mcp-app/tests/test_workbench_database.ts
           plugins/codex-security/mcp-app/tests/test_workbench_history_queries.ts
           plugins/codex-security/mcp-app/tests/test_workbench_workflow_state.ts
+      - name: Test MCP transport disconnects on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^disconnect rejects queued responses"
+          plugins/codex-security/mcp-app/tests/test_stdio_transport.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
