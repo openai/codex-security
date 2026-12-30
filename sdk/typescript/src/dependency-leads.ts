@@ -16,7 +16,7 @@ import {
 } from "./validation/package.js";
 
 export const packagePin = z.object({
-  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
+  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven", "Packagist"]),
   name: z.string().trim().min(1),
   version: z.string().trim().min(1),
 });

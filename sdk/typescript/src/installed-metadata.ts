@@ -3,6 +3,7 @@ import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
+import { compareComposerVersions } from "./validation/composer-version.js";
 import { isPythonVersion } from "./validation/python-version.js";
 import { asRecord } from "./record.js";
 
@@ -10,6 +11,15 @@ const packageNames = {
   npm: /^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u,
   "crates.io": /^[\w-]+$/u,
   PyPI: /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/iu,
+  Packagist: /^[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*$/iu,
+};
+
+const versionChecks = {
+  npm: semverValid,
+  "crates.io": semverValid,
+  PyPI: isPythonVersion,
+  Packagist: (version: string) =>
+    compareComposerVersions(version, version) !== undefined,
 };
 
 export function packageRelease(
@@ -22,9 +32,7 @@ export function packageRelease(
   if (typeof name !== "string" || !packageNames[ecosystem].test(name))
     return [];
   if (typeof version !== "string") return [];
-  const valid =
-    ecosystem === "PyPI" ? isPythonVersion(version) : semverValid(version);
-  if (!valid) return [];
+  if (!versionChecks[ecosystem](version)) return [];
   return [{ ecosystem, name, version: version.trim() }];
 }
 

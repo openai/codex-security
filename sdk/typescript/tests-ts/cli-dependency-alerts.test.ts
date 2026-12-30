@@ -313,7 +313,6 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
     "pylock.toml",
     "gradle.lockfile",
     "Gemfile.lock",
-    "composer.lock",
     "packages.lock.json",
   ])
     await writeFile(join(tmp.path, lockfile), "");
@@ -323,7 +322,7 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
   expect(await runCli(["dependency", "alerts"], deps), stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
   expect(stderr.text()).toContain(
-    "11 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
+    "10 unsupported dependency lockfiles: Gemfile.lock, Pipfile.lock, bun.lock.",
   );
   expect(stderr.text()).toContain(
     "Versions listed only there were not checked",

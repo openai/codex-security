@@ -18,6 +18,7 @@ const parsers = new Map<string, Parser>([
   ["uv.lock", uvPackages],
   ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
   ["go.mod", goRequirements],
+  ["composer.lock", composerPackages],
 ]);
 
 // Recognize these names even when no parser is available so an empty result
@@ -33,7 +34,6 @@ export const lockfileNames = new Set([
   "pylock.toml",
   "gradle.lockfile",
   "Gemfile.lock",
-  "composer.lock",
   "packages.lock.json",
 ]);
 
@@ -88,6 +88,29 @@ function tomlPackages(
     if (!pin) throw new Error("Expected an exact registry package release.");
     if (index === undefined) pins.push(pin);
     else skip?.(pin, URL.parse(index)?.host || "unknown");
+  }
+  return pins;
+}
+
+// Packages from Packagist report installs to its download counter. Path, Git
+// and private repositories can reuse a public name. Branches such as dev-main
+// and 2.x-dev name a commit, not a release.
+function composerPackages(text: string) {
+  const lock = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
+  const rows = [lock?.["packages"], lock?.["packages-dev"] ?? []];
+  if (!rows.every(Array.isArray))
+    throw new Error("Expected Composer package lists.");
+  const pins: PackagePin[] = [];
+  for (const row of rows.flat()) {
+    const pkg = asRecord(row);
+    if (!pkg) throw new Error("Expected a Composer package.");
+    const notify = pkg["notification-url"];
+    // Older lockfiles record the plain HTTP address.
+    if (
+      notify === "https://packagist.org/downloads/" ||
+      notify === "http://packagist.org/downloads/"
+    )
+      pins.push(...packageRelease("Packagist", pkg));
   }
   return pins;
 }
