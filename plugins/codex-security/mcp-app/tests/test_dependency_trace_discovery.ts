@@ -316,6 +316,17 @@ test("bundled ripgrep cannot bypass an ignored directory when Git is unavailable
   assert.match(scoped.reason ?? "", /Git unavailable/);
   assert.deepEqual(scoped.textMatches ?? [], []);
   assert.deepEqual(scoped.next, []);
+
+  // An explicit file request does not ask discovery to walk the directory.
+  const exact = await provider.run(
+    { kind: "file", package: scope.package, path: "vendor/package.json" },
+    signal,
+  );
+  assert.equal(exact.complete, true, exact.reason);
+  assert.deepEqual(
+    exact.evidence.map(({ step }) => step.relation),
+    ["depends_on"],
+  );
   assert.equal(bundledTools.mock.callCount(), 0);
 
   const all = await provider.run({ ...scope, path: "." }, signal);
