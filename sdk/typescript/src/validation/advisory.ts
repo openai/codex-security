@@ -1,6 +1,8 @@
 import { nonempty as text } from "./schemas.js";
 import SemVerRange from "semver/classes/range.js";
 import semverParse from "semver/functions/parse.js";
+import semverSatisfies from "semver/functions/satisfies.js";
+import semverValidRange from "semver/ranges/valid.js";
 import semverCompare from "semver/functions/compare.js";
 import semverValid from "semver/functions/valid.js";
 import { z } from "zod";
@@ -627,18 +629,10 @@ export function validateTriggerAnalysis(
 type Affected = FrozenDependencyAdvisory["affected"][number];
 type Range = NonNullable<Affected["ranges"]>[number];
 
-function parseSemverRange(range: string) {
-  try {
-    return new SemVerRange(range, { includePrerelease: true });
-  } catch {
-    return;
-  }
-}
-
 export function versionInRange(scheme: string, version: string, range: string) {
   if (scheme === "semver") {
-    const current = semverParse(version);
-    if (current) return parseSemverRange(range)?.test(current);
+    if (!semverValid(version) || !semverValidRange(range)) return;
+    return semverSatisfies(version, range, { includePrerelease: true });
   }
   if (scheme === "pep440") return pythonRangeMatches(version, range);
 }
@@ -930,7 +924,11 @@ function githubNpmRange(range: string) {
   // node-semver strips even malformed build metadata before parsing a range.
   for (const bound of spec.split(/[\s<>=|~^]+/u))
     if (bound.includes("+") && !semverValid(bound)) return;
-  return parseSemverRange(spec);
+  try {
+    return new SemVerRange(spec, { includePrerelease: true });
+  } catch {
+    return;
+  }
 }
 
 function githubRange(
