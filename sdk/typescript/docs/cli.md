@@ -3796,8 +3796,8 @@ codex-security export --scan SCAN_ID --export-format json --output findings.json
 ```
 
 Replace `SCAN_ID` with the ID printed by `scan`. If you omit both the results
-directory and `--scan`, `export` uses the current repository's latest completed
-scan.
+directory and `--scan`, `export` uses the most recent completed scan in this
+worktree. Use an ID to export a scan from another worktree.
 
 When a scan records deferred review items, JSON, CSV, HTML, and ServiceNow AVIT
 exports print the count to stderr. HTML and SARIF include deferred review

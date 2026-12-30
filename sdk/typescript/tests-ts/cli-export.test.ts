@@ -333,17 +333,24 @@ describe("CLI", () => {
     expect(await readFile(template, "utf8")).toBe(sample);
   });
 
-  test("reports default-source history failures once without running the exporter", async () => {
-    const deps = dependencies({ onWorkbench: () => ({ scans: [] }) });
-    deps.exportFindings = mock(async () => undefined);
+  test.each([
+    [[], "No completed scans found for the current repository."],
+    [
+      [{ scanId: "sibling", inCurrentWorktree: false }],
+      "No completed scan in this worktree. To use the saved checkout, pass --scan sibling.",
+    ],
+  ])(
+    "reports default-source history failures once without running the exporter",
+    async (scans, message) => {
+      const deps = dependencies({ onWorkbench: () => ({ scans }) });
+      deps.exportFindings = mock(async () => undefined);
 
-    const { stdout, stderr } = await expectCliExit(2, ["export"], deps);
-    expect(stderr).toBe(
-      "codex-security: No completed scans found for the current repository.\n",
-    );
-    expect(stdout).toBe("");
-    expect(deps.exportFindings).not.toHaveBeenCalled();
-  });
+      const { stdout, stderr } = await expectCliExit(2, ["export"], deps);
+      expect(stderr).toBe(`codex-security: ${message}\n`);
+      expect(stdout).toBe("");
+      expect(deps.exportFindings).not.toHaveBeenCalled();
+    },
+  );
 
   const saved = "exports a saved model and rejects a changed manifest";
   test(saved, async () => {

@@ -3929,7 +3929,7 @@ export async function main(
     }
   };
   const recentScans = async (
-    { status = "complete", preferWorktree, protectedRoots }: HistoryQuery,
+    { status = "complete", preferWorktree }: HistoryQuery,
     limit = 1,
   ) => {
     const { scans } = await dependencies.runWorkbench(
@@ -3940,9 +3940,6 @@ export async function main(
         sort: status === "any" ? "started_desc" : undefined,
         limit,
       }),
-      undefined,
-      undefined,
-      { protectedRoots },
     );
     return scanList.parse(scans);
   };
@@ -8236,7 +8233,7 @@ export async function main(
       destructive: true,
       args: z.object({
         scanDir: optionalText.describe(
-          "Saved result directory (default: latest completed scan).",
+          "Saved result directory (default: latest completed scan in this worktree).",
         ),
       }),
       options: commandOptions({
@@ -8244,7 +8241,7 @@ export async function main(
           .enum(["findings", "threat-model"])
           .default("findings")
           .describe("Saved artifact to export"),
-        scan: "Saved scan ID, unique prefix, or latest completed scan ('latest').",
+        scan: "Saved scan ID, unique prefix, or latest in this worktree.",
         exportFormat: z
           .enum(Object.keys(ARTIFACT_EXPORT_FILENAMES) as ExportFormat[])
           .optional()
@@ -8317,17 +8314,22 @@ export async function main(
               scanDir: resolveInputPath(args.scanDir, currentDirectory),
             };
           } else {
+            const runWorkbench = (args: readonly string[]) =>
+              dependencies.runWorkbench(args, undefined, undefined, {
+                protectedRoots,
+              });
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
-              scanId = (await latestScan({ protectedRoots })).scanId;
+              scanId = await latestCompletedScanId(
+                { ...dependencies, runWorkbench },
+                "worktree",
+                "No completed scans found for the current repository.",
+              );
             }
             source = await resolveSavedArtifact(
               scanId,
               options.artifact,
-              (args) =>
-                dependencies.runWorkbench(args, undefined, undefined, {
-                  protectedRoots,
-                }),
+              runWorkbench,
             );
           }
           const destination =
@@ -11167,7 +11169,6 @@ const worktreeScan = scanRef.extend({
 type HistoryQuery = {
   status?: "complete" | "any";
   preferWorktree?: boolean;
-  protectedRoots?: readonly string[];
 };
 const feedbackScans = z.array(scanRef.extend({ startedAt: z.string() }));
 const selectionScan = savedScanSource.extend({

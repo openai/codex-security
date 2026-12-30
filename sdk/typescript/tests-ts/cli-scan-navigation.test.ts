@@ -90,7 +90,7 @@ async function history(root: string, status = "failed") {
 }
 
 describe("scan navigation", () => {
-  test.each(["patch", "verify-fix", "publish scan"])(
+  test.each(["patch", "verify-fix", "publish scan", "export"])(
     "%s --scan latest refuses to fall back to a sibling worktree",
     async (command) => {
       const cli = createCliTest(main);
