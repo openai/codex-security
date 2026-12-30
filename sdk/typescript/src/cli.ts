@@ -2824,12 +2824,7 @@ async function runCodexSkillProcess(
         processEnvironment,
         ambientConfig,
       );
-      const {
-        provider,
-        providerConfiguration,
-        providerEnvKey,
-        requiresOpenAiAuth,
-      } = resolved;
+      const { provider, providerConfiguration, requiresOpenAiAuth } = resolved;
       authentication = resolved.authentication;
       modelProvider = output.modelProvider;
       // Native exec ignores even a named profile with --ignore-user-config.
@@ -2962,15 +2957,6 @@ async function runCodexSkillProcess(
             "--config",
             'cli_auth_credentials_store="ephemeral"',
           ];
-        }
-      }
-      if (authentication.method === "api_key" && providerEnvKey !== undefined) {
-        const providerKey = environmentEntry(
-          processEnvironment,
-          providerEnvKey,
-        );
-        if (providerKey !== undefined) {
-          selected = { ...selected, [providerEnvKey]: providerKey };
         }
       }
       if (isolated) {
@@ -3776,7 +3762,11 @@ export async function main(
         !!jsonFormat &&
         filters.length > 0;
       const outputFormat = keepTotals ? jsonFormat : scanFormat;
-      if (!outputFormat) return data;
+      if (!outputFormat) {
+        escapeFindings = output.isTTY === true && format === "toon";
+        if (escapeFindings && filters.length) findingResult = data;
+        return data;
+      }
       // Incur can't return data and an error together. Give it no scan data
       // to format, and use only its command metadata (including notices).
       const paths = keepTotals ? batchFailurePaths(data) : outputPaths();
@@ -10253,6 +10243,9 @@ export async function main(
     }
     return frameworkFlags.tokenError;
   }
+  let escapeFindings =
+    !inspection &&
+    ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath);
   const scanCommand = command === "scan" && !scanImport;
   const batchScan =
     commandPath === "bulk-scan" || commandPath === "scan-components";
@@ -10583,17 +10576,19 @@ export async function main(
     return exitCode;
   try {
     if (scanOutput) {
-      const response = fullOutput
-        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
-        : { data: scanOutput.data };
+      const formatted = formatOutputView(
+        fullOutput
+          ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+          : { data: scanOutput.data },
+        scanOutput.format,
+        fullOutput,
+        frameworkFlags.tokenView,
+      );
       await writeCliOutput(
         output,
-        formatOutputView(
-          response,
-          scanOutput.format,
-          fullOutput,
-          frameworkFlags.tokenView,
-        ),
+        output.isTTY && scanOutput.format === "toon"
+          ? escapeReportOutput(formatted, "toon")
+          : formatted,
       );
       return scanOutput.exitCode;
     }
@@ -10678,10 +10673,7 @@ export async function main(
           !!reportFormat,
         );
     }
-    if (
-      !inspection &&
-      ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
-    ) {
+    if (escapeFindings) {
       response = escapeFindingOutput(
         response,
         formats.at(-1) ?? "toon",
@@ -11734,20 +11726,13 @@ async function publishPatchBranch(
       body,
       publisher,
       pushBranch: async (branch) => {
-        await run("git", ["push", "origin", `${commit}:refs/heads/${branch}`]);
+        const ref = `refs/heads/${branch}`;
+        const refspec = `${commit}:${ref}`;
+        await run("git", ["push", "--no-follow-tags", "origin", refspec]);
         // A SHA refspec cannot set upstream implicitly.
-        await run("git", [
-          "config",
-          "--local",
-          `branch.${branch}.remote`,
-          "origin",
-        ]);
-        await run("git", [
-          "config",
-          "--local",
-          `branch.${branch}.merge`,
-          `refs/heads/${branch}`,
-        ]);
+        const key = `branch.${branch}`;
+        await run("git", ["config", "--local", `${key}.remote`, "origin"]);
+        await run("git", ["config", "--local", `${key}.merge`, ref]);
       },
     });
     stderr.write(`${publisher.label}: ${safePatchText(url)}\n`);
@@ -13744,7 +13729,10 @@ async function runMultiPassPatches(
   const { dependencies } = snapshots;
   const environment = options.environment ?? dependencies.environment;
   const repository = await realpath(options.repository);
-  const patches: Record<string, unknown>[] = [];
+  const patches: {
+    [field: string]: unknown;
+    finalVerification?: FindingVerification;
+  }[] = [];
   Object.assign(output, { repository, mode: "multi-pass", patches });
   if (!findings.length)
     throw new PatchCommandError(
@@ -13826,7 +13814,7 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
-  const descriptions = new Map<number, { body: string; reviewNote: string }>();
+  const descriptions = [];
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
@@ -13949,11 +13937,7 @@ async function runMultiPassPatches(
         ? changed
         : await patchTreePaths(repository, local, base, head);
     for (const line of rating.feedback.split(/\r?\n/u)) progress.note(line);
-    descriptions.set(i, {
-      body: candidate.output.pr_desc_md,
-      reviewNote: `This patch received ${rating.score}/10 in its final review.\n\n${rating.feedback}`,
-    });
-    patches.push({
+    const patch: (typeof patches)[number] = {
       ...id,
       status: result.status,
       files: changed,
@@ -13962,12 +13946,14 @@ async function runMultiPassPatches(
       ...rating,
       justification,
       ...candidate.report,
-    });
+    };
+    patches.push(patch);
     Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
     notify(() => progress.reportRepair(summary, limitations));
 
     if (publication) {
+      descriptions.push({ patch, body: candidate.output.pr_desc_md });
       const recorded = await publication.record(["."], before, after);
       if (typeof recorded === "string")
         throw new CodexSecurityError(
@@ -14041,10 +14027,7 @@ async function runMultiPassPatches(
               `Rechecking ${safePatchText(id)} against the final tree.\n`,
             );
             const verification = await verifyFinal(directory, id, finding);
-            patches[index]!["finalVerification"] = verification;
-            // The original description may describe edits that no longer exist.
-            const description = descriptions.get(index);
-            if (description) description.body = verification.evidence;
+            patches[index]!.finalVerification = verification;
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
               if (verification.status === "still_vulnerable")
@@ -14084,8 +14067,11 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      [...descriptions.values()]
-        .map(({ body, reviewNote }) => `${body}\n\n${reviewNote}`)
+      descriptions
+        .map(({ patch: { finalVerification, score, feedback }, body }) => {
+          if (finalVerification) return finalVerification.evidence;
+          return `${body}\n\nThis patch received ${score}/10 in its final review.\n\n${feedback}`;
+        })
         .join("\n\n---\n\n"),
       signal,
     );
