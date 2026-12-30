@@ -524,6 +524,32 @@ function observedUsage(input: number, percent: number | null, at: string) {
 const firstUsage = observedUsage(42, 5, "2026-07-26T12:00:00.000Z");
 const finalUsage = observedUsage(5000, 50, "2026-07-26T12:01:00.000Z");
 
+test("a reassigned rollout cannot contribute usage, progress or raw events", async () => {
+  const home = await codexHome();
+  const meta = (id: string) => ({ type: "session_meta", payload: { id } });
+  const rows = [meta(scanThreadId), firstUsage];
+  await writeRollout(home, scanThreadId, rows);
+  const events: unknown[] = [];
+  const updates: ScanProgress[] = [];
+  const tracker = startCostTracker(home, {
+    onSessionEvent: ({ event }) => events.push(event),
+    onProgress: (update) => updates.push(update),
+  });
+  await tracker.refresh();
+  // Same inode and header length, with new records beyond the old offset.
+  await writeRollout(home, scanThreadId, [
+    meta("else-thread"),
+    firstUsage,
+    progressMessage(8),
+    finalUsage,
+  ]);
+  const { measurement } = await tracker.stop();
+  expect(measurement.usage?.input_tokens).toBe(42);
+  expect(measurement.coverage).toBe("partial");
+  expect(events).toEqual(rows);
+  expect(updates).toEqual([]);
+});
+
 test.each(["missing", "short"])(
   "keeps the measured cost when an identified validation log is %s, then recovers its history",
   async (scenario) => {

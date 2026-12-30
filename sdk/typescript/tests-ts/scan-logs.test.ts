@@ -12,7 +12,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { unlinkSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -745,6 +745,34 @@ describe("saved scan logs", () => {
     expect(ids(await read())).toEqual([]);
     await write("expired", before);
     expect(ids(await read())).toEqual([]);
+  });
+
+  test("rejects a rollout reassigned after discovery before replaying later turns", async () => {
+    const home = await temporaryHome();
+    const path = await writeSession(home, "parent", [], { timestamp: start });
+    const replacement = [
+      { type: "session_meta", payload: { id: "another", timestamp: during } },
+      {
+        type: "event_msg",
+        timestamp: during,
+        payload: {
+          type: "task_started",
+          started_at: Math.floor(Date.parse(during) / 1000),
+        },
+      },
+      legacyMessage("another session"),
+    ];
+    const parse = JSON.parse;
+    using _spy = spyOn(JSON, "parse").mockImplementation((line, reviver) => {
+      const event = parse(line, reviver);
+      if (event?.payload?.id === "parent")
+        writeFileSync(
+          path,
+          replacement.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+      return event;
+    });
+    await expect(readParentLogs(home)).rejects.toThrow("Saved session changed");
   });
 
   test("keeps worker events if the parent disappears after discovery", async () => {
