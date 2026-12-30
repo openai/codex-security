@@ -553,6 +553,11 @@ jobs:
           node --experimental-strip-types --test --test-reporter=tap
           --test-name-pattern="^Deep worker (runtime settings|executable selection)$"
           tests/test_deep_scan_executor.ts
+      - name: Test Apiiro export and credentials on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        working-directory: examples/apiiro
+        run: python -m unittest -v test_export
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
