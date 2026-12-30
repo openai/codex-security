@@ -53,7 +53,12 @@ test(
       await createLinkedHistory(t);
     async function compareFindings(filters: Filters = {}) {
       const page = (await compareRead("list-global-findings", filters)) as {
-        findings: { occurrenceId: string; targetId: string }[];
+        findings: {
+          occurrenceId: string;
+          targetId: string;
+          title: string;
+          summary: string;
+        }[];
       };
       return page.findings;
     }
@@ -145,6 +150,8 @@ test(
       page.map((row) => row.occurrenceId),
       ["c", "d", "clone", "e"],
     );
+    assert.equal(page[0].title, "界".repeat(170));
+    assert.equal(page[0].summary, "test\0" + "界".repeat(665));
     const targetId = page[0].targetId;
     await compareFindings({
       repository: linked,
@@ -154,7 +161,16 @@ test(
     });
     await compareFindings({ targetId, offset: 1, limit: 1 });
     await compareFindings({ query: "\u0085STRASSE\u3000" });
-    await compareFindings({ query: "%" });
+    // The literal percent sign is beyond the title preview.
+    const matches = await compareFindings({
+      repository: targetPath,
+      query: "%",
+    });
+    assert.deepEqual(
+      matches.map((row) => row.occurrenceId),
+      ["c"],
+    );
+    assert.equal(matches[0].title, page[0].title);
 
     await compareRepositories();
     await compareRepositories({ status: "not_scanned" });
