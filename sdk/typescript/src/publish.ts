@@ -583,7 +583,7 @@ async function publishScanAttempt(
         : result.created.length
           ? `Linear issues were recorded in local history, but the recovery copy failed: ${persistenceFailure.detail}`
           : `Could not persist created Linear issues: ${persistenceFailure.detail}`;
-    const cause =
+    const cause: unknown =
       persistenceFailure === undefined
         ? options.signal?.aborted
           ? options.signal.reason
@@ -1579,25 +1579,27 @@ async function runPublicationCodex(
     });
     child.stdin.on("error", () => undefined);
     child.once("close", (code, terminationSignal) => {
-      void (termination ?? Promise.resolve()).finally(() => {
-        if (termination && process.platform !== "win32") {
-          terminatePublicationProcessGroup(child, "SIGKILL");
-        }
-        cleanup();
-        resolve({
-          exitCode: terminationSignal === null ? (code ?? 1) : 1,
-          stdout,
-          stderr,
-          ...(terminationSignal === null ? {} : { terminatedBySignal: true }),
-        });
-      });
+      void (termination ?? Promise.resolve())
+        .then(() => {
+          if (termination && process.platform !== "win32") {
+            terminatePublicationProcessGroup(child, "SIGKILL");
+          }
+          cleanup();
+          resolve({
+            exitCode: terminationSignal === null ? (code ?? 1) : 1,
+            stdout,
+            stderr,
+            ...(terminationSignal === null ? {} : { terminatedBySignal: true }),
+          });
+        })
+        .catch(reject);
     });
     beginSubmission?.();
     child.stdin.end(input);
   });
 }
 
-function terminatePublicationProcess(
+async function terminatePublicationProcess(
   child: ChildProcessWithoutNullStreams,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -1606,14 +1608,11 @@ function terminatePublicationProcess(
       child,
       signal?.reason === "SIGINT" ? "SIGINT" : "SIGTERM",
     );
-    return Promise.resolve();
+    return;
   }
-  if (child.pid === undefined) {
-    terminatePublicationProcessGroup(child, "SIGKILL");
-    return Promise.resolve();
-  }
+  if (child.pid === undefined) return;
 
-  return new Promise((resolve) => {
+  try {
     const command = win32.join(
       process.env["SystemRoot"] ?? "C:\\Windows",
       "System32",
@@ -1624,15 +1623,12 @@ function terminatePublicationProcess(
       stdio: "ignore",
       windowsHide: true,
     });
-    taskkill.once("error", () => {
-      terminatePublicationProcessGroup(child, "SIGKILL");
-      resolve();
-    });
-    taskkill.once("close", (code) => {
-      if (code !== 0) terminatePublicationProcessGroup(child, "SIGKILL");
-      resolve();
-    });
-  });
+    const [code]: unknown[] = await once(taskkill, "close");
+    if (code === 0) return;
+  } catch {
+    // Even if taskkill cannot start, drain connector events on child close.
+  }
+  terminatePublicationProcessGroup(child, "SIGKILL");
 }
 
 function forceTerminatePublicationProcess(

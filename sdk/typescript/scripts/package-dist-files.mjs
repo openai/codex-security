@@ -27,6 +27,7 @@ export const stagedModules = [
   "multi-pass/turn",
   "multi-pass/workers",
   "multi-pass/workspace",
+  "preflight-helpers",
   "repository-origin",
   "scan-archive-path",
   "scan-cost-schema",
