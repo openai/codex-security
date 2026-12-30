@@ -351,6 +351,8 @@ test(
     await invoke("complete-scan");
     const result = await feed();
     assert.equal(result.updates[0].kind, "finalized");
+    db.exec("UPDATE finding_occurrences SET details_json='[]'");
+    await assert.rejects(feed(), /Invalid indexed finding preview/u);
     db.exec(
       "UPDATE scans SET completion_warnings_json='[]'; UPDATE finding_occurrences SET details_json='{}'",
     );

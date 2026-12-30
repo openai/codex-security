@@ -24,6 +24,30 @@ SDK shards wait for static checks and a successful package build on opening, reo
 
 The two Linux MCP jobs split the same test files as local MCP testing. Each starts the longest files first on its two Node workers. Refresh the slow-file estimates in [the MCP shard runner](../sdk/typescript/scripts/run-mcp-test-shard.mts) when shard durations drift apart.
 
+## Advisory SDK reports
+
+When the SDK test shards pass on a pull request, the **SDK review reports
+(advisory)** job compares GitHub's test merge with its first parent, the
+target branch revision used for the run. Open the Actions run summary for
+the results or download the `sdk-review-reports` artifact for details.
+GitHub retains the artifact for 14 days. This job is independent of the
+required `ci` check.
+
+- **Changed-line coverage.** `diff-cover` combines the six Linux shard
+  reports for `sdk/typescript/src/`. `coverage.txt` lists uncovered lines.
+  Only changed lines present in the coverage data count toward the percentage.
+  A missing shard or a diff with no measured lines produces no score.
+- **Public API changes.** API Extractor compares declarations for the package
+  root (`.`) and `./server`, including types referenced by public signatures.
+  Review `index.diff` and `server.diff` alongside the reports in `base/` and
+  `current/`. An empty diff means the signatures are unchanged. Reviewers
+  decide whether a change affects compatibility.
+
+PRs that skip the SDK shards also skip both reports. The
+[workflow](../.github/workflows/node-ci.yml) installs the
+[report tools](../sdk/reports/) separately from the SDK. No coverage threshold
+or checked-in API snapshot is required.
+
 ## Reusing checks after a PR edit
 
 Every push to `main`, nightly run, manual `node-ci` dispatch, and pull-request
