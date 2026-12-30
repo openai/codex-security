@@ -1,23 +1,10 @@
-import { isRecord } from './json.ts';
+import { isRecord, parseUniqueJson } from './json.ts';
 
 export function safeSourcePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 &&
     !/[\\\x00-\x1f\x7f]/u.test(value) && !value.startsWith('/') &&
     !/^(?:[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/iu.test(value) &&
     value.split('/').every((part) => part !== '..');
-}
-
-// For valid JSON each colon outside a string corresponds to one object member.
-// JSON.parse collapses duplicate keys, so the parsed tree would have fewer.
-function memberCount(source: string): number {
-  let count = 0;
-  let quoted = false;
-  for (let i = 0; i < source.length; i++) {
-    if (quoted && source[i] === '\\') i++;
-    else if (source[i] === '"') quoted = !quoted;
-    else if (!quoted && source[i] === ':') count++;
-  }
-  return count;
 }
 
 function hasResultMessage(result: unknown): boolean {
@@ -38,17 +25,15 @@ function isSarifReport(value: unknown): value is {runs: Record<string, unknown>[
 /** Check the upload envelope and references without duplicating the CLI's SARIF contract. */
 export function parseSarif(bytes: Buffer) {
   const source = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
-  const value: unknown = JSON.parse(source);
+  const value = parseUniqueJson(source);
   if (!isSarifReport(value)) throw new Error('Invalid SARIF report.');
 
-  let members = 0;
   const pending: unknown[] = [value];
   while (pending.length) {
     const item = pending.pop();
     if (Array.isArray(item)) { for (const child of item) pending.push(child); }
     else if (isRecord(item)) {
       for (const [key, child] of Object.entries(item)) {
-        members++;
         if (key === 'externalPropertyFileReferences' || key === 'originalUriBaseIds')
           throw new Error('External SARIF references are unsupported.');
         if (key === 'artifactLocation') {
@@ -60,6 +45,5 @@ export function parseSarif(bytes: Buffer) {
       }
     }
   }
-  if (members !== memberCount(source)) throw new Error('Duplicate SARIF object member.');
   return value;
 }

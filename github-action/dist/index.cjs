@@ -99656,6 +99656,43 @@ var import_node_child_process = require("node:child_process");
 var import_node_path = require("node:path");
 var import_node_string_decoder = require("node:string_decoder");
 
+// ../plugins/codex-security/mcp-app/src/json-keys.ts
+var DuplicateJsonKey = class extends SyntaxError {
+};
+function parseUniqueJson(source, reviver) {
+  const value = JSON.parse(source, reviver);
+  assertUniqueJsonKeys(source);
+  return value;
+}
+function assertUniqueJsonKeys(source, message) {
+  const objects = [];
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === "{") objects.push(/* @__PURE__ */ new Set());
+    else if (source[i] === "}") objects.pop();
+    else if (source[i] === '"') {
+      const start = i;
+      for (; ; ) {
+        i = source.indexOf('"', i + 1);
+        if (i < 0) throw new SyntaxError("Unterminated JSON string.");
+        let slash = i;
+        while (source[slash - 1] === "\\") slash--;
+        if ((i - slash) % 2 === 0) break;
+      }
+      const end = i + 1;
+      while (i + 1 < source.length && /\s/u.test(source[i + 1])) i++;
+      if (source[i + 1] !== ":") continue;
+      const literal = source.slice(start + 1, end - 1);
+      const key = literal.includes("\\") ? JSON.parse(source.slice(start, end)) : literal;
+      const keys = objects.at(-1);
+      if (keys.has(key))
+        throw new DuplicateJsonKey(
+          message ?? `Duplicate JSON key ${JSON.stringify(key)}.`
+        );
+      keys.add(key);
+    }
+  }
+}
+
 // src/json.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -100293,16 +100330,6 @@ var import_node_path5 = require("node:path");
 function safeSourcePath(value) {
   return typeof value === "string" && value.length > 0 && !/[\\\x00-\x1f\x7f]/u.test(value) && !value.startsWith("/") && !/^(?:[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/iu.test(value) && value.split("/").every((part) => part !== "..");
 }
-function memberCount(source) {
-  let count = 0;
-  let quoted = false;
-  for (let i = 0; i < source.length; i++) {
-    if (quoted && source[i] === "\\") i++;
-    else if (source[i] === '"') quoted = !quoted;
-    else if (!quoted && source[i] === ":") count++;
-  }
-  return count;
-}
 function hasResultMessage(result) {
   if (!isRecord(result) || !isRecord(result.message)) return false;
   const { text, id, markdown, arguments: args } = result.message;
@@ -100313,9 +100340,8 @@ function isSarifReport(value) {
 }
 function parseSarif(bytes) {
   const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  const value = JSON.parse(source);
+  const value = parseUniqueJson(source);
   if (!isSarifReport(value)) throw new Error("Invalid SARIF report.");
-  let members = 0;
   const pending = [value];
   while (pending.length) {
     const item = pending.pop();
@@ -100323,7 +100349,6 @@ function parseSarif(bytes) {
       for (const child of item) pending.push(child);
     } else if (isRecord(item)) {
       for (const [key, child] of Object.entries(item)) {
-        members++;
         if (key === "externalPropertyFileReferences" || key === "originalUriBaseIds")
           throw new Error("External SARIF references are unsupported.");
         if (key === "artifactLocation") {
@@ -100333,7 +100358,6 @@ function parseSarif(bytes) {
       }
     }
   }
-  if (members !== memberCount(source)) throw new Error("Duplicate SARIF object member.");
   return value;
 }
 
@@ -100452,7 +100476,7 @@ async function analyzeResults(options) {
   }
   let value;
   try {
-    value = asRecord(JSON.parse(options.stdout));
+    value = asRecord(parseUniqueJson(options.stdout));
   } catch {
     return fail();
   }
@@ -100526,7 +100550,7 @@ async function collectReports(result) {
     let document2;
     let annotations;
     try {
-      document2 = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)));
+      document2 = asRecord(parseUniqueJson(new TextDecoder("utf-8", { fatal: true }).decode(data)));
       if (name === "findings.json" && Array.isArray(document2?.findings))
         annotations = document2.findings.map((item) => annotation(readFinding(item)));
     } catch (error2) {
