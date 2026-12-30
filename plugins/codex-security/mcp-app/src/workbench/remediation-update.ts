@@ -6,10 +6,10 @@ import * as z from "zod/v4";
 import {
   type PatchCheck,
   readScan,
-  remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
 import {
+  attemptCheckout,
   changed,
   versionedCredential,
   requireOpen,
@@ -184,7 +184,6 @@ export async function prepareWorker(
   const check: PatchCheck = { digestOnly: action === "verify" };
   let replay = current.replay_paths_json;
   if (action === "generate" || action === "verify") {
-    const generate = action === "generate";
     const reviewed =
       bytes ??
       (await requireMatchingPatchDigest(
@@ -194,17 +193,8 @@ export async function prepareWorker(
         patch.digest,
         check,
       ));
-    if (
-      !(await remediationCheckoutSnapshot(
-        database,
-        scanId,
-        current.base_revision,
-        generate ? current.base_content_digest : current.applied_content_digest,
-        generate ? null : replay,
-      ))
-    )
-      return;
-    if (generate) {
+    if (!(await attemptCheckout(database, scanId, current, action))) return;
+    if (action === "generate") {
       if (!reviewed) return;
       replay = validateNewPatch(database, scanId, reviewed);
     }

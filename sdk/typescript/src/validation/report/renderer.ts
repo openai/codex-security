@@ -474,7 +474,8 @@ function content(section: model.Section, e: Entry) {
      ${findingAudit(f)}`;
 }
 
-function renderPreparedDependencyReport(report: model.Report): string {
+export function renderDependencyReport(value: unknown): string {
+  const report = model.prepareDependencyReport(value);
   const groups = report.sections.map((section, i) => ({
     section,
     sites: sites(section, i + 1),
@@ -504,7 +505,4 @@ function renderPreparedDependencyReport(report: model.Report): string {
 <div class="workspace">${rail(groups)}
   <main class="reader"><p data-no-results hidden>No findings match these filters.</p>${pages || empty}</main>
 </div><script>${reportInteractions}</script></body></html>\n`;
-}
-export function renderDependencyReport(value: unknown) {
-  return renderPreparedDependencyReport(model.prepareDependencyReport(value));
 }

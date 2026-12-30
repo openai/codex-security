@@ -11,9 +11,9 @@ import {
 import { dirname, join, posix } from "node:path";
 import {
   matchDependencies,
-  type InstalledPackage,
   type LeadRequest,
 } from "../src/dependency-leads.js";
+import type { InstalledPackage } from "../src/validation/package.js";
 import {
   ownsSource,
   readSource,
