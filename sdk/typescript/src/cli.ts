@@ -464,7 +464,6 @@ import {
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
   preparePrivateLaunchRoot,
-  credentialHomePaths,
   requireWorkbenchCli,
   canonicalConfigPath,
   validateDirectoryLinks,
@@ -472,6 +471,9 @@ import {
   codexSecurityCredentialAllowsAmbientImport,
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
+  refreshChangedLogin,
+  credentialDenials,
+  literalPathRules,
   codexSecurityStateDirectory,
   logoutCredentialHome,
   appServerRequests,
@@ -2174,6 +2176,7 @@ export async function hasStoredChatGPTSignIn(
   const command = resolveCodexCommand(storedEnvironment);
   if (existsSync(codexSecurityCredentialHome(environment))) {
     const home = await prepareCodexSecurityCredentialHome(environment);
+    await refreshChangedLogin(home, signal);
     const dedicated = await accountStatus(
       command,
       { ...storedEnvironment, CODEX_HOME: home },
@@ -2488,7 +2491,6 @@ async function pinValidationHelper(
 async function checkSkillHome(
   environment: NodeJS.ProcessEnv,
   protectedRoots: readonly string[],
-  profile?: unknown,
 ) {
   // A checkout must not choose the endpoint for a provider credential.
   const home = configuredCodexHome(environment);
@@ -2502,7 +2504,7 @@ async function checkSkillHome(
     throw new ConfigurationError(
       "Keep CODEX_HOME and its config.toml outside the target and any enclosing Git worktree.",
     );
-  return credentialHomePaths(directory, profile);
+  return directory;
 }
 
 // realpath keeps both spellings of a macOS Data volume firmlink.
@@ -2814,10 +2816,9 @@ async function runCodexSkillProcess(
           )),
         );
 
-      const ambientPaths = await checkSkillHome(
+      const ambientHome = await checkSkillHome(
         processEnvironment,
         protectedRoots,
-        output.codexOverrides?.["profile"],
       );
       const ambientAuthConfig = await readCodexHomeConfig(
         processEnvironment,
@@ -2999,11 +3000,11 @@ async function runCodexSkillProcess(
         );
         const permissions = dependencyAgentPermissions(
           output.stackTarget && !output.readOnly ? output.directory : undefined,
-          [
-            ...ambientPaths,
-            ...(await credentialHomePaths(managedHome)),
-            launchRoot,
-          ],
+          await credentialDenials(
+            [ambientHome, managedHome],
+            [ambientHome, managedHome, launchRoot],
+            output.codexOverrides?.["profile"],
+          ),
         );
         args = [
           ...args,
@@ -9545,12 +9546,11 @@ export async function main(
             );
           const authentication = scanAuthentication(dependencies.environment);
           exitCode = await withLoginEnvironment(async (environment) => {
+            const ambientHome = configuredCodexHome(dependencies.environment);
             await prepareLoginConfig(
               environment.CODEX_HOME,
-              await readCodexAuthConfig(
-                configuredCodexHome(dependencies.environment),
-                true,
-              ),
+              await readCodexAuthConfig(ambientHome, true),
+              ambientHome,
             );
             const status = await dependencies.runCodex(
               ["login", ...modes],
@@ -9667,6 +9667,12 @@ export async function main(
                 undefined,
                 environment,
               ),
+            (shared) => {
+              if (shared)
+                errorOutput.write(
+                  "Signed out of Codex Security. Codex keeps its own sign-in.\n",
+                );
+            },
           ),
         );
       },
@@ -11764,20 +11770,13 @@ async function publishPatchBranch(
       body,
       publisher,
       pushBranch: async (branch) => {
-        await run("git", ["push", "origin", `${commit}:refs/heads/${branch}`]);
+        const ref = `refs/heads/${branch}`;
+        const refspec = `${commit}:${ref}`;
+        await run("git", ["push", "--no-follow-tags", "origin", refspec]);
         // A SHA refspec cannot set upstream implicitly.
-        await run("git", [
-          "config",
-          "--local",
-          `branch.${branch}.remote`,
-          "origin",
-        ]);
-        await run("git", [
-          "config",
-          "--local",
-          `branch.${branch}.merge`,
-          `refs/heads/${branch}`,
-        ]);
+        const key = `branch.${branch}`;
+        await run("git", ["config", "--local", `${key}.remote`, "origin"]);
+        await run("git", ["config", "--local", `${key}.merge`, ref]);
       },
     });
     stderr.write(`${publisher.label}: ${safePatchText(url)}\n`);
@@ -13200,7 +13199,7 @@ function dependencyAgentPermissions(
     filesystem: {
       ":root": "read",
       ...(writableDirectory && { [writableDirectory]: { ".": "write" } }),
-      ...Object.fromEntries(deniedHomes.map((path) => [path, { ".": "deny" }])),
+      ...literalPathRules(deniedHomes, "deny"),
     },
     network: { enabled: false },
   };
