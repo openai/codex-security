@@ -198,3 +198,28 @@ test("a check shares memory-limited slots across simultaneous traces", async (t)
       ["a", "b"],
     );
 });
+
+test("a slow directory leaves the other worker free for remaining text searches", async () => {
+  const release = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const result = await processTrace(
+    { ...request, paths: ["a", "b", "c"] },
+    async ({ path }, signal, defer) => {
+      defer(async () => {
+        started.push(path ?? "");
+        if (path === "a") {
+          signal.addEventListener("abort", () => release.resolve(), {
+            once: true,
+          });
+          await release.promise;
+        }
+        if (path === "c") release.resolve();
+        return finished();
+      });
+      return finished();
+    },
+    2,
+  );
+  assert.equal(result.complete, true);
+  assert.deepEqual(started.sort(), ["a", "b", "c"]);
+});

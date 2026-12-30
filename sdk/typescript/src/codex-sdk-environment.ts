@@ -46,21 +46,25 @@ export function isBundledExecutable(command: string): boolean {
   }
 }
 
+export function bundledCodexToolsDirectory(command?: string) {
+  try {
+    const binary = realpathSync.native(
+      command ?? resolveBundledCodexExecutable(),
+    );
+    const directory = join(dirname(dirname(binary)), "codex-path");
+    if (statSync(directory).isDirectory()) return directory;
+  } catch {
+    // An installation may supply only an external launcher.
+  }
+}
+
 export function bundledCodexSdkEnvironment(
   command: string,
   environment: Record<string, string>,
 ): Record<string, string> {
   // An SDK executable override disables its bundled-tool PATH setup.
-  let toolsDirectory: string;
-  try {
-    toolsDirectory = join(
-      dirname(dirname(realpathSync.native(command))),
-      "codex-path",
-    );
-    if (!statSync(toolsDirectory).isDirectory()) return environment;
-  } catch {
-    return environment;
-  }
+  const toolsDirectory = bundledCodexToolsDirectory(command);
+  if (!toolsDirectory) return environment;
   const result = { ...environment };
   const pathKeys = Object.keys(result).filter((key) =>
     process.platform === "win32"

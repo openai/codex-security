@@ -88,9 +88,17 @@ export interface ScopeResult {
   reason?: string;
 }
 
+// Directory searches can finish their text-only work after the scheduler
+// has recorded primary matches and followed structural declarations.
+export type DeferDiscovery = (finish: () => Promise<ScopeResult>) => void;
+
 export interface TraceProvider {
   close?(): void;
-  run(scope: TraceScope, signal: AbortSignal): Promise<ScopeResult>;
+  run(
+    scope: TraceScope,
+    signal: AbortSignal,
+    defer?: DeferDiscovery,
+  ): Promise<ScopeResult>;
   fingerprint?(
     scope: TraceScope,
     signal: AbortSignal,

@@ -4,6 +4,7 @@ import { nonempty as text } from "./schemas.js";
 import { z } from "zod";
 import { dependencyScopeChanged } from "./source-identity.js";
 import { contractHelper } from "../bundled-plugin.js";
+import { bundledCodexToolsDirectory } from "../codex-sdk-environment.js";
 import type { DependencyAttemptStore } from "./attempt-store.js";
 import { dependencyRecordHash } from "./record-hash.js";
 import {
@@ -62,6 +63,7 @@ export interface InvestigationHelpers {
     catalog: boolean,
     options: {
       productionDiscovery: boolean;
+      bundledTools?: () => string | undefined;
       traceScopeChanged?: (
         paths: string[],
         signal?: AbortSignal,
@@ -87,6 +89,8 @@ export async function openInvestigationGraph(
   const helper = await contractHelper();
   return helper.createDependencyGraphSession(repository, catalog, {
     ...options,
+    // The investigation server runs here, outside the Codex child's PATH.
+    bundledTools: bundledCodexToolsDirectory,
     traceScopeChanged: (paths, signal) =>
       dependencyScopeChanged(repository, revision, paths, signal),
   });

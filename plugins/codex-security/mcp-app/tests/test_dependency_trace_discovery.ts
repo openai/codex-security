@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import childProcess, { execFile, type SpawnOptions } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
 import { open, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import { promisify } from "node:util";
-import { localProvider as createProvider } from "../src/dependency-trace/provider.ts";
+import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
+import { traceResponse } from "../src/dependency-trace/response.ts";
+import {
+  localProvider as createProvider,
+  openTraceCheckout,
+} from "../src/dependency-trace/provider.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
 import { syncBuiltinMocks } from "./import-module.ts";
 import { writeSources } from "./support/dependency-trace.ts";
@@ -191,6 +196,7 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     "vendor/package.json": "before",
     "vendor/requirements/base.txt": "before",
     "vendor/old/untrusted.py": "before",
+    "vendor/old/requirements.txt": "before",
   });
   await git("add", "-f", "vendor");
   await writeSources(root, {
@@ -207,6 +213,7 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     "new.txt": "image_lib",
   });
   await writeFile(join(external, "untrusted.py"), "image_lib");
+  await writeFile(join(external, "requirements.txt"), "image_lib");
   await rm(join(root, "vendor", "old"), { force: true, recursive: true });
   await symlink(
     external,
@@ -252,47 +259,24 @@ test("a requirements read error preserves matches in the same and later batches"
   const files = Array.from({ length: 17 }, (_, i) => `requirements/${i}.txt`);
   await writeSources(
     root,
-    Object.fromEntries(files.map((name, i) => [name, i ? "image_lib" : "bad"])),
+    Object.fromEntries(files.map((name) => [name, "image_lib"])),
   );
-  // Make the first file fail after opening. POSIX rg can still return matches
-  // for the rest of that batch. Windows searches one file at a time on stdin.
-  const { spawn } = childProcess;
-  t.mock.method(
-    childProcess,
-    "spawn",
-    (command: string, args: readonly string[], options: SpawnOptions) => {
-      if (args.includes("--files")) {
-        const listing = files.map((name) => join(root, name)).join("\0") + "\0";
-        return spawn(
-          process.execPath,
-          ["-e", `process.stdout.write(${JSON.stringify(listing)})`],
-          options,
-        );
-      }
-      const descriptors = args.filter((arg) => arg.startsWith("/dev/fd/"));
-      if (descriptors.length || args.at(-1) === "-") {
-        return spawn(
-          process.execPath,
-          [
-            "-e",
-            `
-        const fs = process.getBuiltinModule("node:fs");
-        for (const file of ${descriptors.length ? JSON.stringify(descriptors) : "[0]"}) {
-          if (fs.readFileSync(file, "utf8") === "bad") {
-            console.error("rg: " + file + ": Input/output error (os error 5)");
-            process.exitCode = 2;
-          } else process.stdout.write(file === 0 ? "1" : file + "\\0");
-        }
-      `,
-          ],
-          options,
-        );
-      }
-      return spawn(command, args, options);
-    },
-  );
-  syncBuiltinMocks(t);
-  const result = await localProvider(root).run(
+  const checkout = openTraceCheckout(root);
+  const provider = createProvider(checkout);
+  t.after(provider.close);
+  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+  let failed: string | undefined;
+  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+    const handle = openFile(name);
+    if (handle && !failed) {
+      failed = name;
+      t.mock.method(handle, "read", () => {
+        throw new Error("Input/output error");
+      });
+    }
+    return handle;
+  });
+  const result = await provider.run(
     { kind: "manifests", package: "image_lib", path: "." },
     signal,
   );
@@ -300,6 +284,85 @@ test("a requirements read error preserves matches in the same and later batches"
   assert.match(result.reason ?? "", /Input\/output error/);
   assert.deepEqual(
     result.textMatches?.map(({ source }) => source).sort(),
-    files.slice(1).sort(),
+    files.filter((name) => name !== failed).sort(),
+  );
+});
+
+test("split requirements use bounded reads and a constant number of searches", async (t) => {
+  if (!rg) return t.skip("rg required");
+  const root = await testDirectories(t).create("trace-many-");
+  const files = Array.from({ length: 256 }, (_, i) => `requirements/${i}.txt`);
+  await writeSources(root, {
+    ...Object.fromEntries(files.map((name) => [name, "other==1"])),
+    "requirements/long.txt": " ".repeat(1024 * 1024 - 4) + "image_lib",
+    "requirements/binary.txt": "\0image_lib",
+    "requirements/utf16.txt": "",
+  });
+  await writeFile(
+    join(root, "requirements", "utf16.txt"),
+    "\ufeffimage_lib==1",
+    "utf16le",
+  );
+  const launches = t.mock.method(childProcess, "spawn");
+  syncBuiltinMocks(t);
+  const tracer = createDependencyTracer(root);
+  t.after(() => tracer.close());
+  const result = traceResponse(
+    await tracer.trace({
+      package: "image_lib",
+      max_hops: 0,
+      time_budget_ms: 30000,
+    }),
+  );
+  assert.equal(result.coverage.complete, true, JSON.stringify(result.coverage));
+  assert.deepEqual(result.textMatches.map(({ source }) => source).sort(), [
+    "requirements/long.txt",
+    "requirements/utf16.txt",
+  ]);
+  // One search for known names and one filename listing, irrespective of count.
+  assert.equal(launches.mock.callCount(), 2);
+});
+
+test("a deadline during requirements discovery retains earlier matches and declarations", async (t) => {
+  if (!rg) return t.skip("rg required");
+  const root = await testDirectories(t).create("trace-deadline-");
+  await writeSources(root, {
+    "package.json": '{"dependencies":{"image_lib":"1"}}',
+    "requirements.txt": "image_lib",
+    "requirements/one.txt": "image_lib",
+    "requirements/two.txt": "image_lib",
+  });
+  const checkout = openTraceCheckout(root);
+  const tracer = createDependencyTracer(root, createProvider(checkout), 1);
+  t.after(() => tracer.close());
+  let first: string | undefined;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+    if (name.startsWith("requirements/")) {
+      if (first) t.mock.timers.tick(5000);
+      else first = name;
+    }
+    return openFile(name);
+  });
+  const response = traceResponse(
+    await tracer.trace({
+      package: "image_lib",
+      max_hops: 1,
+      time_budget_ms: 5000,
+    }),
+  );
+  assert.equal(response.coverage.complete, false);
+  assert.deepEqual(response.coverage.limits, ["time budget"]);
+  assert.deepEqual(response.coverage.searched_paths, []);
+  assert.ok(first);
+  assert.deepEqual(response.textMatches.map((hit) => hit.source).sort(), [
+    "package.json",
+    "requirements.txt",
+    first,
+  ]);
+  assert.deepEqual(
+    response.trace.map((entry) => entry.relation),
+    ["depends_on"],
   );
 });

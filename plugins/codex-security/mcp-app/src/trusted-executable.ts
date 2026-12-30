@@ -13,6 +13,7 @@ export async function resolveTrustedExecutable(
   name: TraceTool,
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string,
+  bundledTools?: () => string | undefined,
 ): Promise<TrustedExecutable | null> {
   const root = await realpath(protectedRoot).catch(() =>
     resolve(protectedRoot),
@@ -23,23 +24,25 @@ export async function resolveTrustedExecutable(
     Object.entries(environment).find(
       ([name]) => name.toUpperCase() === "PATH",
     )?.[1];
+  async function toolDirectory(entry: string) {
+    const canonical = await realpath(entry).catch(() => null);
+    if (canonical !== null && !isWithin(root, canonical)) return canonical;
+  }
   const entries: string[] = [];
   for (let entry of searchPath?.split(delimiter) ?? []) {
     if (windows && entry.startsWith('"') && entry.endsWith('"')) {
       entry = entry.slice(1, -1);
     }
     if (entry.length === 0) continue;
-    const canonical = await realpath(entry).catch(() => null);
-    if (canonical === null || isWithin(root, canonical)) continue;
-    if (!entries.includes(canonical)) entries.push(canonical);
+    const canonical = await toolDirectory(entry);
+    if (canonical && !entries.includes(canonical)) entries.push(canonical);
   }
 
   // Inspect all entries, even after finding a runnable tool. Batch files and
   // later symlinks into the checkout can still make the inherited PATH unsafe.
-  const suffixes = windows ? [".exe", ".com", ".bat", ".cmd", ""] : [""];
   const unsafeEntries = new Set<string>();
   let executable: string | null = null;
-  for (const entry of entries) {
+  async function inspect(entry: string, suffixes: string[]) {
     for (const suffix of suffixes) {
       const path = join(entry, name + suffix);
       const canonical = await realpath(path).catch(() => null);
@@ -58,6 +61,17 @@ export async function resolveTrustedExecutable(
       } catch {
         continue;
       }
+    }
+  }
+  const suffixes = windows ? [".exe", ".com", ".bat", ".cmd", ""] : [""];
+  for (const entry of entries) await inspect(entry, suffixes);
+  // Only the SDK host can select the bundled directory. Keep it out of the
+  // inherited PATH so it cannot change resolution for other commands.
+  if (executable === null && name === "rg") {
+    const directory = bundledTools?.();
+    if (directory && isAbsolute(directory) && !isWithin(root, directory)) {
+      const canonical = await toolDirectory(directory);
+      if (canonical) await inspect(canonical, [windows ? ".exe" : ""]);
     }
   }
   if (executable === null) return null;

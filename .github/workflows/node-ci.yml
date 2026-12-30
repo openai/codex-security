@@ -580,6 +580,8 @@ jobs:
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
           plugins/codex-security/mcp-app/tests/test_dependency_trace_discovery.ts
+          plugins/codex-security/mcp-app/tests/test_dependency_trace_ripgrep.ts
+          plugins/codex-security/mcp-app/tests/test_dependency_trace_scheduler.ts
       - name: Test MCP app with long saved patch paths on Windows
         if: matrix.shard == 4
         working-directory: plugins/codex-security/mcp-app
