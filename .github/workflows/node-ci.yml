@@ -674,6 +674,14 @@ jobs:
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
         run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
+      - name: Test MCP transport disconnects on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^disconnect rejects queued responses"
+          plugins/codex-security/mcp-app/tests/test_stdio_transport.ts
       - name: Test scan projections and SARIF source paths on Windows
         if: matrix.shard == 1
         env: *windows-shard-env
