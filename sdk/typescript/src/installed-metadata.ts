@@ -40,25 +40,24 @@ function distribution(text: string): PackagePin[] {
   return packageRelease("PyPI", { name, version });
 }
 
-// PEP 610: installers record direct_url.json only for direct URL installs,
-// never for an index install. A VCS checkout or editable install that kept
-// the upstream name and version is not the PyPI release. Other origins stay:
-// conda packages can ship a build-directory dir_info, and a local release
-// wheel records file://, so neither proves a fork.
+// PEP 610 records an installation's origin separately from its coordinates.
 export function directUrlOrigin(
   text: string,
-): "VCS checkout" | "editable install" | undefined {
-  let origin;
+): "VCS checkout" | "editable install" | "unknown" | undefined {
   try {
-    origin = asRecord(JSON.parse(text));
+    const origin = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
+    const vcs = asRecord(origin?.["vcs_info"])?.["vcs"];
+    if (typeof vcs === "string" && vcs) return "VCS checkout";
+    const dir = asRecord(origin?.["dir_info"]);
+    if (dir?.["editable"] === true) return "editable install";
+    // Release wheels and non-editable build directories still count.
+    if (dir && (dir["editable"] === undefined || dir["editable"] === false))
+      return undefined;
+    if (asRecord(origin?.["archive_info"])) return undefined;
   } catch {
-    return undefined;
+    // An unreadable origin is different from an absent sidecar.
   }
-  if (!origin) return undefined;
-  if (origin["vcs_info"] !== undefined) return "VCS checkout";
-  if (asRecord(origin["dir_info"])?.["editable"] === true)
-    return "editable install";
-  return undefined;
+  return "unknown";
 }
 
 export function goModule(pair: string): PackagePin | undefined {

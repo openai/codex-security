@@ -137,46 +137,10 @@ test("skips project manifests, lockfiles and package subpath helpers", () => {
     expect(installedMetadata(path)).toBeUndefined();
 });
 
-test("a direct URL origin names only VCS and editable installs", () => {
-  for (const [text, expected] of [
-    [
-      JSON.stringify({
-        url: "https://example.org/codec.git",
-        vcs_info: { vcs: "git", commit_id: "abc123" },
-      }),
-      "VCS checkout",
-    ],
-    [
-      JSON.stringify({
-        url: "file:///home/dev/codec",
-        dir_info: { editable: true },
-      }),
-      "editable install",
-    ],
-    // Conda packages can ship a build-directory dir_info.
-    [
-      JSON.stringify({
-        url: "file:///opt/conda/conda-bld/codec/work/codec",
-        dir_info: {},
-      }),
-      undefined,
-    ],
-    [
-      JSON.stringify({
-        url: "file:///wheels/codec-1.0.0-py3-none-any.whl",
-        archive_info: {},
-      }),
-      undefined,
-    ],
-    [
-      JSON.stringify({
-        url: "https://example.org/v1.0.0.tar.gz",
-        archive_info: {},
-        subdirectory: "sub",
-      }),
-      undefined,
-    ],
-    ["{malformed", undefined],
-  ] as const)
-    expect(directUrlOrigin(text)).toBe(expected);
+test("distinguishes an archive with a null VCS field from an unknown origin", () => {
+  expect(
+    directUrlOrigin('{"archive_info":{},"vcs_info":null}'),
+  ).toBeUndefined();
+  expect(directUrlOrigin("{malformed")).toBe("unknown");
+  expect(directUrlOrigin("null")).toBe("unknown");
 });

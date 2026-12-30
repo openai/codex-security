@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { readdir } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { basename, join, posix } from "node:path";
 import {
   packageKey,
   releaseKey,
@@ -35,7 +35,6 @@ const metadataNames = new Set([
   "package.json",
   "METADATA",
   "PKG-INFO",
-  "direct_url.json",
   "modules.txt",
   "Cargo.toml",
   "pom.xml",
@@ -57,7 +56,8 @@ interface MetadataFile {
   parse: ReturnType<typeof installedMetadata>;
   locked: boolean;
   project: boolean;
-  origin: boolean;
+  // A null path means the sidecar exists but cannot be read in this scope.
+  directUrl?: string | null;
   parts: string[];
 }
 
@@ -162,13 +162,9 @@ export async function installedPackages({
         unsupported.push(path);
         continue;
       }
-      const origin =
-        name === "direct_url.json" &&
-        /(?:^|\/)[^/]+\.dist-info\/direct_url\.json$/u.test(path);
       const parse =
         lock ?? installedMetadata(path, external ? repository : undefined);
-      if (!parse && !project && !origin && (external || !isMavenArtifact(path)))
-        continue;
+      if (!parse && !project && (external || !isMavenArtifact(path))) continue;
       // A cached POM alone is not an installed artifact.
       if (path.endsWith(".pom")) {
         const jar = name.slice(0, -4) + ".jar";
@@ -184,12 +180,26 @@ export async function installedPackages({
         process.platform === "win32"
           ? path
           : Buffer.from(path).toString("latin1");
+      // An external source can itself be the dist-info directory.
+      let directUrl: string | null | undefined;
+      if (
+        name === "METADATA" &&
+        (directory || basename(repository)).endsWith(".dist-info")
+      ) {
+        const sidecar = entries.find(
+          (entry) => entry.name === "direct_url.json",
+        );
+        if (sidecar) {
+          const relative = posix.join(directory, sidecar.name);
+          directUrl = sidecar.isFile() && !pruned(relative) ? relative : null;
+        }
+      }
       files.push({
+        directUrl,
         path,
         parse,
         locked: Boolean(lock) || project,
         project,
-        origin,
         parts: raw.split("/"),
       });
     }
@@ -206,9 +216,6 @@ export async function installedPackages({
   files.sort(
     (a, b) => Number(a.locked) - Number(b.locked) || inventoryOrder(a, b),
   );
-  // A dist-info origin decides whether its METADATA names a PyPI release.
-  // Read every origin before recording any pin it could suppress.
-  files.sort((a, b) => Number(b.origin) - Number(a.origin));
 
   function incomplete(message: string) {
     if (!warn) throw new ConfigurationError(message);
@@ -217,8 +224,8 @@ export async function installedPackages({
   const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
-  const origins = new Map<string, string>();
-  async function read({ path, parse, locked, project, origin }: MetadataFile) {
+  async function read(file: MetadataFile) {
+    const { path, parse, locked, project, directUrl } = file;
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
@@ -226,10 +233,6 @@ export async function installedPackages({
         if (mavenArchive.test(path))
           return mavenPackages(path, file.fd, signal, onArchiveLimit);
         const bytes = await file.readFile({ signal });
-        if (origin) {
-          origins.set(posix.dirname(path), bytes.toString("utf8"));
-          return [];
-        }
         if (!parse && !project) return mavenPackages(path, bytes, signal);
         try {
           const text = bytes.toString("utf8");
@@ -250,27 +253,42 @@ export async function installedPackages({
       },
     ).catch(unreadable);
 
-    return { path, packages, locked };
+    if (directUrl === undefined || !packages.length)
+      return { path, packages, locked };
+    const direct =
+      directUrl === null
+        ? "unknown"
+        : await withRegularInputFile(
+            join(repository, directUrl),
+            repository,
+            async (file) =>
+              directUrlOrigin(
+                await file.readFile({ encoding: "utf8", signal }),
+              ),
+          ).catch((error: NodeJS.ErrnoException) => {
+            unreadable(error);
+            return "unknown" as const;
+          });
+    return { path, packages, locked, direct };
   }
 
   const releases = new Map<string, InstalledPackage>();
+  const skippedCopies: InstalledPackage[] = [];
   function record({
+    direct,
     path,
     packages,
     locked,
   }: Awaited<ReturnType<typeof read>>) {
     for (const pin of packages) {
-      // A direct URL install does not establish the PyPI release its
-      // METADATA declares. A lockfile pin for the same release still counts.
-      const origin =
-        !locked && pin.ecosystem === "PyPI"
-          ? origins.get(posix.dirname(path))
-          : undefined;
-      const direct = origin === undefined ? undefined : directUrlOrigin(origin);
       if (direct) {
-        warn?.(
-          `Skipped installed Python package ${pin.name}@${pin.version} at ${path}: its direct_url.json records a ${direct}, not the PyPI release. This copy was not counted.`,
-        );
+        const copy = `Skipped installed Python package ${pin.name}@${pin.version} at ${path}`;
+        if (direct === "unknown")
+          incomplete(
+            `${copy} because direct_url.json could not identify its origin.`,
+          );
+        else warn?.(`${copy} (${direct} in direct_url.json).`);
+        skippedCopies.push({ ...pin, locations: [path] });
         continue;
       }
       if (pin.roots) {
@@ -339,7 +357,8 @@ export async function installedPackages({
     );
     if (message) incomplete(message);
   }
-  assignPythonSites(packages);
+  // A skipped copy can still own the code in a site with stale metadata.
+  assignPythonSites(packages.concat(skippedCopies));
   return packages;
 }
 

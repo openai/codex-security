@@ -82,11 +82,12 @@ run `uv sync` inside the project. An installed copy counts toward the nearest
 `uv.lock` above it. Matching names and versions in other projects do not
 show which release this project installed.
 
-An installed Python package whose `direct_url.json` records a VCS checkout
-or an editable install is not checked as the PyPI release its metadata
-declares, because a fork can keep the upstream name and version; the scan
-warns instead. Other direct URL origins, such as a local release wheel,
-still count.
+A fork can declare the same name and version as a PyPI release. When
+`direct_url.json` identifies a VCS checkout or an editable install, the scan
+skips that copy and warns by default. It still counts separate index installs,
+release archives, non-editable directories and public lockfile entries.
+If a recorded origin is excluded, unreadable or unrecognized, the scan skips
+that copy with a warning. Strict inventory fails on an unknown origin.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 
