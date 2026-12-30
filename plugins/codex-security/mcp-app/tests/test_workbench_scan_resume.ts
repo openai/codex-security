@@ -296,10 +296,12 @@ for (const inline of [false, true])
       ).run(manifest, scanId);
       assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
       await unlink(manifest);
-      assert.equal(
-        (await resumeCliScan(db, scanId)).sealedProducerVersion,
-        undefined,
-      );
+      const checkUnsealed = async () => {
+        const result = await resumeCliScan(db, scanId);
+        assert.ok(!("sealedProducerVersion" in result));
+        assert.deepEqual(await inspect(), result);
+      };
+      await checkUnsealed();
       const receipt = "artifacts/review.md";
       await writePrivateFile(join(scanDir, receipt), "review");
       await writePrivateFile(
@@ -328,10 +330,7 @@ for (const inline of [false, true])
           },
         }),
       );
-      assert.equal(
-        (await resumeCliScan(db, scanId)).sealedProducerVersion,
-        undefined,
-      );
+      await checkUnsealed();
       const draft = await readFile(manifest);
       // An external seal can predate the recorded bundle measurement.
       if (!inline)

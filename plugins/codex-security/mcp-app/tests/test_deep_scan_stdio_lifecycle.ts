@@ -550,6 +550,34 @@ lifecycle(
   },
 );
 
+async function terminateHost(
+  fixture: Fixture,
+  rpc: ReturnType<typeof startRpcServer>,
+  pid: number,
+) {
+  process.kill(rpc.pid!, "SIGTERM");
+  await fixture.exited(pid);
+  await waitFor("SIGTERM exit", () => rpc.exitCode() !== null);
+  assert.equal(rpc.exitCode(), 143);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+}
+
+lifecycle(
+  "SIGTERM before the first completed review leaves discovery resumable",
+  async (fixture) => {
+    await fixture.workerMode("wait");
+    const { rpc, start } = await fixture.connect();
+    const { scanId } = await start({ targetPath: fixture.targetPath });
+    const [worker] = await fixture.workers(1);
+    await terminateHost(fixture, rpc, worker.pid);
+    const scan = await fixture.scan(scanId);
+    assert.equal(scan.progress.status, "running");
+    assert.equal(scan.progress.independentReviews.completed, 0);
+    assert.equal(scan.progress.independentReviews.active, 0);
+    assert.equal(scan.reportAvailable, false);
+  },
+);
+
 lifecycle(
   "a host restarted after SIGTERM reuses the completed review and seals after its caller detaches",
   async (fixture) => {
@@ -623,12 +651,7 @@ lifecycle(
     );
     for (const dir of ["references", "schemas"])
       await rm(path.join(fixture.installed, dir), { recursive: true });
-    const { pid } = launches[1];
-    process.kill(first.rpc.pid!, "SIGTERM");
-    await fixture.exited(pid);
-    await waitFor("SIGTERM exit", () => first.rpc.exitCode() !== null);
-    assert.equal(first.rpc.exitCode(), 143);
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    await terminateHost(fixture, first.rpc, launches[1].pid);
     const paused = await fixture.scan(scanId);
     assert.equal(paused.progress.status, "running");
     assert.equal(paused.progress.phase, "discovery");

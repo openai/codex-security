@@ -542,6 +542,7 @@ describe("CLI help", () => {
     const fish = await commandOutput(["completions", "fish"]);
     expect(fish).toContain("--command cs");
     expect(fish).not.toContain("--exclusive");
+    expect(await commandOutput(["completions", "zsh"])).toContain("_files");
     expect(await commandOutput(["completions", "nushell"])).toContain(
       "is-empty) { null }",
     );

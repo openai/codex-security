@@ -165,7 +165,13 @@ describe("multiscan", () => {
 
   test("reuses a read-only legacy receipt missing cache write counts", async () => {
     const { paths } = await repositoryFixture("project");
-    const { configured, ledger, receipt, run } = await sealed(paths);
+    const run = mock<SecurityClient["run"]>(async (...args) =>
+      Object.assign(await completeRun(...args), { cost }),
+    );
+    const configured = options(paths, client(run));
+    const { resultsPath: ledger } = await runMultiscan(configured);
+    const [receipt] = await results(ledger);
+    expect(receipt).toMatchObject({ status: "completed", cost });
     const legacy = { ...cost, cacheWriteInputTokens: undefined };
     const bytes = JSON.stringify({ ...receipt, cost: legacy }) + "\n";
     await writeFile(ledger, bytes);
@@ -1008,6 +1014,12 @@ describe("multiscan", () => {
     for (const row of rows) {
       delete row["targetId"];
       delete row["resolvedScope"];
+    }
+    await writeFile(resultsPath, jsonLines(rows) + "\n");
+    await replay();
+    for (const row of rows) {
+      delete row["scanId"];
+      delete row["resolvedPaths"];
     }
     await writeFile(resultsPath, jsonLines(rows) + "\n");
     await replay();
@@ -2697,14 +2709,16 @@ describe("multiscan", () => {
     },
   );
 
+  const legacyOmissions = ["scanId", "resolvedPaths", "resolvedScope"];
   test.each([
-    ["scan ID", "", "", false],
-    ["repository scope", "", "src", true],
-    ["path scope", "src", "src/app.ts", true],
-    ["coverage mode", "", "", true],
+    ["scan ID", "", "", []],
+    ["sibling scan without scan ID", "", "", ["scanId"]],
+    ["repository scope", "", "src", legacyOmissions],
+    ["path scope", "src", "src/app.ts", legacyOmissions],
+    ["coverage mode", "", "", legacyOmissions],
   ] as const)(
     "preserves a different completed scan and retries only the mismatched %s",
-    async (mismatch, first, second, legacy) => {
+    async (mismatch, first, second, omissions) => {
       const { paths, source } = await repositoryFixture("project");
       await writeFile(
         paths.input,
@@ -2718,16 +2732,10 @@ describe("multiscan", () => {
       const configured = options(paths, client(run));
       const { resultsPath } = await runMultiscan(configured);
       const receipts = await results(resultsPath);
-      if (legacy) {
-        for (const row of receipts) {
-          delete row["scanId"];
-          delete row["resolvedPaths"];
-          delete row["resolvedScope"];
-        }
-        await writeFile(
-          resultsPath,
-          receipts.map((r) => JSON.stringify(r) + "\n").join(""),
-        );
+      if (omissions.length) {
+        for (const row of receipts)
+          for (const key of omissions) delete row[key];
+        await writeFile(resultsPath, jsonLines(receipts) + "\n");
       }
       expect(await runMultiscan(configured)).toMatchObject({
         completed: 2,
@@ -2735,6 +2743,7 @@ describe("multiscan", () => {
       });
       const destination = receipts[0]!["outputDir"] as string;
       const donor = receipts[1]!["outputDir"] as string;
+      const before = await artifactBytes(donor);
       await rename(destination, join(paths.root, "original"));
       await cp(donor, destination, { recursive: true });
       const recoverScan = mock(
@@ -2747,9 +2756,8 @@ describe("multiscan", () => {
       });
       expect(run).toHaveBeenCalledTimes(3);
       expect(recoverScan).not.toHaveBeenCalled();
-      expect(await artifactBytes(destination)).toEqual(
-        await artifactBytes(donor),
-      );
+      expect(await artifactBytes(destination)).toEqual(before);
+      expect(await artifactBytes(donor)).toEqual(before);
       expect((await results(resultsPath)).at(-1)).toMatchObject({
         id: "first",
         attempt: 2,

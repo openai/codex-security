@@ -869,7 +869,16 @@ test("caller scope narrows discovery and reaches both agents and the empty repor
     "tests/package.json": '{"dependencies":{"fixture-parser":"1.0.0"}}',
   });
   const limitation = "No matching call site was identified.";
-  for (const scope of [undefined, "Include independent test utilities."]) {
+  const filters = {
+    endpointScope: { sources: [], sinks: ["parse"] },
+    excludePaths: ["examples"],
+  };
+  for (const [scope, boundaries] of [
+    [undefined, undefined],
+    [undefined, filters],
+    ["Only production services. Independent tests are outside scope.", filters],
+    ["Include independent test utilities.", filters],
+  ] as const) {
     const expected = scope ?? defaultDependencyCallerScope;
     if (!scope)
       expect(expected).toMatch(
@@ -883,8 +892,7 @@ test("caller scope narrows discovery and reaches both agents and the empty repor
         signal,
         vulnDescription: "Unsafe parse.",
         scope,
-        endpointScope: { sources: [], sinks: ["parse"] },
-        excludePaths: ["examples"],
+        ...boundaries,
       },
       {
         runAgent: async ({ prompt, coordinator, investigationTools }) => {
@@ -893,9 +901,11 @@ test("caller scope narrows discovery and reaches both agents and the empty repor
           roles.push(coordinator ? "investigator" : "reviewer");
           expect(input.callerScope).toBe(expected);
           expect(input.scopes).toMatchObject([{ component: "fixture-parser" }]);
-          expect(input.sources).toEqual([]);
-          expect(input.sinks).toEqual([{ function: "parse" }]);
-          expect(input.excludedSourcePaths).toEqual(["examples"]);
+          if (boundaries) {
+            expect(input.sources).toEqual([]);
+            expect(input.sinks).toEqual([{ function: "parse" }]);
+            expect(input.excludedSourcePaths).toEqual(["examples"]);
+          }
           if (claims) return approvedReview(claims);
           const { call } = await investigationTools!();
           await call("trace-code", {
@@ -926,11 +936,13 @@ test("caller scope narrows discovery and reaches both agents and the empty repor
       expect(search.result).toBe("unknown");
       expect(search.details.join("\n")).toContain("ripgrep is unavailable");
     }
-    const [boundaries] = report.assumptions;
-    expect(boundaries).toContain(expected);
-    expect(boundaries).toContain("source boundary: []");
-    expect(boundaries).toContain('sink boundary: [{"function":"parse"}]');
-    expect(boundaries).toContain('broad source searches: ["examples"]');
+    if (boundaries) {
+      const [assumptions] = report.assumptions;
+      expect(assumptions).toContain(expected);
+      expect(assumptions).toContain("source boundary: []");
+      expect(assumptions).toContain('sink boundary: [{"function":"parse"}]');
+      expect(assumptions).toContain('broad source searches: ["examples"]');
+    } else expect(report.assumptions).toEqual([defaultDependencyCallerScope]);
   }
 });
 

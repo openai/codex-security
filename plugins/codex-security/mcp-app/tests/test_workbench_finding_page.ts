@@ -164,9 +164,13 @@ test(
     for (const stored of ["NFC", "NFD"]) {
       setTitle.run("Café 설정".normalize(stored));
       setPath.run("docs/レポート.md".normalize(stored));
-      const typed = stored === "NFD" ? "NFC" : "NFD";
-      await compare({ query: "CAFÉ 설정".normalize(typed) }, ["c"]);
-      await compare({ query: "レポート".normalize(typed) }, ["b"]);
+      for (const typed of ["NFC", "NFD"]) {
+        await compare({ query: "CAFÉ".normalize(typed) }, ["c"]);
+        await compare({ query: "설정".normalize(typed) }, ["c"]);
+        await compare({ query: "レポート".normalize(typed) }, ["b"]);
+        if (typed !== stored)
+          await compare({ query: "CAFÉ 설정".normalize(typed) }, ["c"]);
+      }
     }
     // A query ending at the base letter must not split a decomposed accent.
     await compare({ query: "cafe" }, []);

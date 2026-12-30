@@ -73,6 +73,7 @@ async function reviewCachedAndFresh(
     source,
     undefined,
     async (repo, capture) => {
+      expect(await capture()).toBe("");
       await edit(repo);
       return capture();
     },
@@ -110,10 +111,12 @@ test("solvers, reviewers and judges can read the history of a shallow clone", as
     },
     checkHistory,
   );
+  const tree = git(clone, "rev-parse", "HEAD^{tree}");
   const linked = join(dirname(clone), "linked");
   git(clone, "worktree", "add", "--quiet", "--detach", linked);
   for (const workspace of [cached, { ...source, repository: linked }])
     await withJudge(workspace, {}, async (directory, _patches, base) => {
+      expect(base.tree).toBe(tree);
       const [, ...command] = base.inspection_command.split(" ");
       expect(git(directory, ...command)).toBe(
         `MULTI_PASS_PATCH_TREE base ${base.tree}`,

@@ -23,7 +23,8 @@ function renderer() {
     const viewport={...element('viewport'),attributes:new Map(element('viewport').attributes)};
     return {...this,attributes:new Map(this.attributes),querySelector:selector=>selector==='#viewport' ? viewport : null,
      querySelectorAll:()=>[],
-     insertAdjacentHTML(_,html){this.innerHTML+=html;}};
+     footer:'',
+     insertAdjacentHTML(_,html){this.innerHTML+=html;this.footer+=html;}};
    }
   });
   return elements.get(id);
@@ -61,7 +62,8 @@ test('source and route changes clear stale controls from the view, hash and expo
   for(const output of [r.map,svg,r.trace])
    assert.doesNotMatch(output,/Role denied|Scoped barrier|data-barrier="true"/);
   assert.doesNotMatch(r.location.hash,/control=|preview=/);
-  assert.match(svg,caption);
+  assert.match(r.exported.footer,caption);
+  assert.doesNotMatch(r.exported.footer,/Identity established|Scoped barrier/);
   r.select({source:'one', route:'r'});
   assert.match(r.map,/data-barrier="true"/);
  }

@@ -229,6 +229,7 @@ test("successful registration retains private clears when the client closes", as
 type Mode = "standard" | "deep";
 const interrupted = "Stopped after scan registration";
 type Launch = {
+  scanId: string;
   threadId: string;
   config: JsonObject;
   providers: unknown;
@@ -416,6 +417,7 @@ async function campaign(
             ? parse(await readFile(profile, "utf8"))["model_providers"]
             : undefined;
           launch ??= {
+            scanId: options.env!["CODEX_SECURITY_SCAN_ID"]!,
             threadId: id,
             config: options.config as JsonObject,
             providers,
@@ -509,8 +511,8 @@ async function campaign(
     const scans = (await command(["list-scans", "--repository", repository]))[
       "scans"
     ] as { scanId: string }[];
-    expect(scans).toHaveLength(1);
-    const id = scans[0]!.scanId;
+    const id = launch.scanId;
+    expect(scans.map((scan) => scan.scanId)).toEqual([id]);
     const recipe = (await command(["get-scan-recipe", "--scan-id", id]))[
       "recipe"
     ] as JsonObject;

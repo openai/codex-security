@@ -23,22 +23,24 @@ test.each([
 ] as const)(
   "uses the Standard rates for %s in %s",
   (model, region, input, cacheRead, cacheWrite, output) => {
-    const cost = estimateScanCost(
-      model,
-      {
-        input_tokens: 1_000_000,
-        cache_write_input_tokens: 1_000_000,
-        output_tokens: 0,
-      },
+    const usage = {
+      input_tokens: 1_000_000,
+      cache_write_input_tokens: 1_000_000,
+      output_tokens: 0,
+    };
+    for (const context of [
+      region,
       { provider: "amazon-bedrock", region },
-    );
-    expect(cost?.pricing?.usdPerMillionTokens).toEqual({
-      input,
-      cacheRead,
-      cacheWrite,
-      output,
-    });
-    expect(cost?.estimatedUsd).toBe(cacheWrite);
+    ] as const) {
+      const cost = estimateScanCost(model, usage, context);
+      expect(cost?.pricing?.usdPerMillionTokens).toEqual({
+        input,
+        cacheRead,
+        cacheWrite,
+        output,
+      });
+      expect(cost?.estimatedUsd).toBe(cacheWrite);
+    }
   },
 );
 

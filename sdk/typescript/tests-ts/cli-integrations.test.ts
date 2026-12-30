@@ -126,6 +126,13 @@ describe("integration command dispatch", () => {
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
     ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
+    ["fish", "cs validate s", undefined, "session\t"],
+    ["fish", "cs scans sh", undefined, "show\t"],
+    ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
+    ["bash", "cs login status --format j", undefined, "json\vjsonl"],
+    ["nushell", "cs --unknown=sk", undefined, "[]"],
+    ["nushell", "cs info --format=js", undefined, '"value":"--format=json"'],
+    ["nushell", "cs sk", undefined, '"value":"skills"'],
   ] as const)(
     "%s completes %s at the supplied cursor without dispatching",
     async (shell, words, index, candidate) => {

@@ -1187,8 +1187,10 @@ describe("CodexSecurity orchestration", () => {
   });
 
   test.each([
+    ["standard", "openai.gpt-daybreak-blue-5.6-sol", "us-east-2"],
     ["deep", "openai.gpt-5.6-cyber", "us-east-2"],
     ["standard", "openai.gpt-daybreak-blue-6-sol", "us-east-1"],
+    ["deep", "openai.gpt-daybreak-blue-6-luna", "us-east-1"],
     ["deep", "openai.gpt-6-cyber", "us-east-1"],
   ] as const)(
     "%s preflight prices %s in %s without starting inference",

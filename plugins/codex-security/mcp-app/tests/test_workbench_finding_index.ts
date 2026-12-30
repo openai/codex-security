@@ -169,7 +169,23 @@ test(
     });
     assert.deepEqual(lastOpen.findings, [findings[1]]);
     assert.equal(lastOpen.nextOffset, null);
+    const firstHigh = await list("list-global-findings", {
+      repository: linked,
+      status: "open",
+      severity: "high",
+      limit: 1,
+    });
+    assert.deepEqual(firstHigh.findings, [findings[0]]);
+    assert.equal(firstHigh.nextOffset, 1);
+    const next = await list("list-global-findings", {
+      targetId,
+      offset: 1,
+      limit: 1,
+    });
+    assert.deepEqual(next.findings, [findings[1]]);
+    assert.equal(next.nextOffset, 2);
     assert.deepEqual(await ids({ targetId, offset: 1 }), ["d", "e"]);
+    assert.deepEqual(await ids({ query: "\u0085STRASSE\u3000" }), ["c"]);
     assert.deepEqual(await ids({ severity: "medium" }), ["clone"]);
     assert.deepEqual(await ids({ query: "%" }), ["c"]);
 
@@ -179,6 +195,26 @@ test(
     });
     assert.equal(pending.total, 1);
     assert.equal(pending.repositories[0].targetId, "empty");
+
+    const active = await list("list-repositories", {
+      status: "open_findings",
+      sort: "updated_desc",
+      limit: 2,
+    });
+    assert.equal(active.repositories[0].latestScan.scanId, last);
+    assert.equal(active.nextOffset, 2);
+    // Root and clone have the same folder name. Their IDs break the tie.
+    const named = await list("list-repositories", {
+      status: "scanned",
+      sort: "name_asc",
+      offset: 1,
+      limit: 1,
+    });
+    assert.equal(
+      named.repositories[0].targetId,
+      [targetId, findings[2].targetId].sort()[1],
+    );
+    assert.equal(named.nextOffset, 2);
 
     const { repositories: filtered } = await command("list-repositories", {
       query: "STRASSE",

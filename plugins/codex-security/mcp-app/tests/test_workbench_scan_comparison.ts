@@ -133,6 +133,10 @@ test(
       compact.findingsByScanId[id].map(
         (finding: { occurrenceId: string }) => finding.occurrenceId,
       );
+    assert.deepEqual(
+      Object.keys(compact.findingsByScanId).sort(),
+      [first, second].sort(),
+    );
     assert.deepEqual(ids(predecessor.scanId), ["a", "b", "c"]);
     assert.deepEqual(ids(second), ["d", "e", "f"]);
     delete process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT;
@@ -293,7 +297,10 @@ test(
       repository: linked,
       force: true,
     });
-    assert.equal(forced.batches[0].afterScanId, later);
+    assert.deepEqual(
+      forced.batches.map((batch) => batch.afterScanId),
+      [later, third],
+    );
     assert.equal(forced.batches[0].beforeScans[0].scanId, earlier);
     assert.equal(forced.batches[0].saveIfMissing, false);
 
@@ -341,28 +348,25 @@ test(
         comparisons: { [first]: empty, [second]: secondPayload },
       }),
     });
-    const invalid = batch(matches);
-    await assert.rejects(saveCli(invalid), /distinct scan findings/);
-    assert.equal(
-      db
-        .prepare("SELECT 1 FROM scan_comparisons WHERE after_scan_id=?")
-        .get(third),
-      undefined,
+    const predecessors = db.prepare(
+      "SELECT before_scan_id, result_json FROM scan_comparisons WHERE after_scan_id=?",
     );
+    await assert.rejects(saveCli(batch(matches)), /distinct scan findings/);
+    assert.deepEqual(predecessors.all(third), []);
+    // Make an overwrite visible even when the predecessor stays the same.
+    const prior = JSON.stringify({ ...empty, related: [] });
     await save({
       beforeScanId: second,
       afterScanId: third,
-      matchesJson: JSON.stringify(empty),
+      matchesJson: prior,
     });
     const guarded = { ...batch(empty), saveIfMissing: true };
     await assert.rejects(saveCli(guarded), /already saved/);
-    assert.equal(
-      db
-        .prepare(
-          "SELECT count(*) AS n FROM scan_comparisons WHERE after_scan_id=?",
-        )
-        .get(third)!.n,
-      1,
+    assert.deepEqual(
+      predecessors
+        .all(third)
+        .map((row) => [row.before_scan_id, row.result_json]),
+      [[second, prior]],
     );
     assert.deepEqual(await saveCli(batch(empty)), {
       saved: 2,

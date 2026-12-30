@@ -224,18 +224,20 @@ test(async function testMalformedStreamFailsClosed() {
   }
 });
 
-for (const [problem, page] of [
-  ["a repeated cursor", { data: [], nextCursor: "second-page" }],
-  ["a duplicate profile", catalogResult(false)],
+const emptyPage = { data: [], nextCursor: "second-page" };
+const allowedPage = { ...catalogResult(true), nextCursor: "second-page" };
+for (const [problem, first, second] of [
+  ["a repeated cursor after an empty page", emptyPage, emptyPage],
+  ["a repeated cursor after an allowed profile", allowedPage, emptyPage],
+  [
+    "a duplicate profile after an allowed profile",
+    allowedPage,
+    catalogResult(false),
+  ],
 ] as const) {
-  test(`rejects ${problem} after an allowed profile on page one`, async () => {
+  test(`rejects ${problem}`, async () => {
     await withFakeCodex(
-      {
-        catalogResults: [
-          { ...catalogResult(true), nextCursor: "second-page" },
-          page,
-        ],
-      },
+      { catalogResults: [first, second] },
       async ({ codexPath, cwd, callsPath }) => {
         await assert.rejects(
           preflight(codexPath, cwd),

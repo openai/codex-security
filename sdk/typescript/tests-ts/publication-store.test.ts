@@ -368,8 +368,21 @@ test("exact replays have one receipt, and distinct issues stay in history in fin
       "SELECT external_id FROM finding_issue_receipts WHERE handoff_only = 1",
     ),
   ).toEqual([{ external_id: second.issueIdentifier }]);
+  async function checkHandoffs(expected: string[]) {
+    const handoffs = new Set<string>();
+    expect(
+      await inspectPublicationStore(
+        f.publication,
+        f.environment,
+        undefined,
+        handoffs,
+      ),
+    ).toEqual([first, second]);
+    expect([...handoffs]).toEqual(expected);
+  }
+  await checkHandoffs([second.issueIdentifier]);
   expect(await f.record(receipts)).toEqual([replacement, second]);
-  expect(await f.inspect()).toEqual([first, second]);
+  await checkHandoffs([]);
   expect(
     await f.inspect({ ...f.publication, issues: [f.publication.issues[0]!] }),
   ).toEqual([first]);

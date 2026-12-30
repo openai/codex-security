@@ -174,7 +174,7 @@ test(
     await command("release-finding-remediation-claim", request);
     assert.equal((await command(claim, retry)).actionToken, retry.actionToken);
     assert.throws(() => assigned(), /no longer owned/);
-    await act(cancel, request, /different action token/);
+    await assert.rejects(command(cancel, request), /different action token/);
 
     const patch =
       "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n@@ -1 +1 @@\n-old\n+new\n";

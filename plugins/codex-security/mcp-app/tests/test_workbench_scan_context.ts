@@ -64,7 +64,7 @@ test(
   "scan context preserves running inputs and limits the workspace finding page",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, openDatabase, request, state } =
+    const { command, openDatabase, request, state, runWorkbench } =
       await createWorkbenchFixture(t);
     const { deepScan } = await command("begin-deep-scan", request);
     const id: string = deepScan.scanId;
@@ -94,6 +94,12 @@ test(
     assert.equal(running.scan.userContext, "Before\0After");
     assert.equal(running.scan.continuationThreadId, "continuation");
     assert.equal(running.scan.usage.tokens, 9007199254740993n);
+    const text = await runWorkbench(
+      ["get-scan", "--scan-id", scanId],
+      undefined,
+      "text",
+    );
+    assert.deepEqual(parseJson(text), running);
 
     const recipe = {
       target: { kind: "paths", paths: ["fixture.py"] },

@@ -146,21 +146,22 @@ test("only the host validates and reports completed review counts", () => {
 });
 
 test("reports valid progress in order through mixed command output, ignoring dispatch markers", () => {
-  const event = command(
-    [
-      progress(0),
-      "--- server.py ---",
-      progress(3),
-      dispatch(1),
-      `50%\r   \r${progress(2)}`,
-    ].join("\r\n"),
-  );
-  const { updates, workerStatus } = scanProgressFromEvent(event);
-  expect(updates).toEqual([
+  const output = [
+    progress(0),
+    "--- server.py ---",
+    progress(3),
+    dispatch(1),
+    `50%\r   \r${progress(2)}`,
+  ].join("\r\n");
+  const expected: ScanProgress[] = [
     { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ]);
-  expect(workerStatus).toBeNull();
+  ];
+  expect(scanProgressFromEvent(command(output))).toEqual({
+    updates: expected,
+    workerStatus: null,
+  });
+  expect(scanProgressUpdatesFromText(output)).toEqual(expected);
 });
 
 test("reads multiple updates and a large dispatch after verbose output and Markdown examples", () => {

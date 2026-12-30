@@ -581,6 +581,7 @@ test.each([
     await expect(loaded).rejects.toThrow(/resolved deferred|still active/);
   } else {
     const { contract } = await loaded;
+    expect(contract.findings).toEqual(findings);
     if (["partial", "failed", "canceled", "interrupted"].includes(kind)) {
       expect(contract.manifest.scan.status).toBe(manifest.scan.status);
       expect(contract.review.deferredCount).toBe(1);

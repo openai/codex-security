@@ -348,6 +348,28 @@ describe("patch model selection", () => {
     expect(child.thread.model ?? child.config.model).toBe(fallback);
   });
 
+  const { supportedReasoningEfforts, availableAccessPrograms, ...model } =
+    candidate;
+  const incompatible = [
+    ["hidden", { ...candidate, hidden: true }, "did not list"],
+    ["missing effort", { ...model, availableAccessPrograms }, "effort support"],
+    [
+      "missing programs",
+      { ...model, supportedReasoningEfforts },
+      "requested access",
+    ],
+    [
+      "enrollment required",
+      advertised("enrollmentRequired"),
+      "requested access",
+    ],
+    [
+      "unavailable for model",
+      advertised("unavailableForModel"),
+      "requested access",
+    ],
+  ] as const;
+
   test("selects only visible, compatible and accessible patch catalog entries", async () => {
     const eligible = await preferredPatchModel(
       { model_reasoning_effort: "low" },
@@ -355,15 +377,7 @@ describe("patch model selection", () => {
       async () => ({ data: [candidate] }),
     );
     expect(eligible.entry?.["model"]).toBe(candidate.model);
-    const { supportedReasoningEfforts, availableAccessPrograms, ...model } =
-      candidate;
-    for (const [reason, entry] of [
-      ["did not list", { ...candidate, hidden: true }],
-      ["effort support", { ...model, availableAccessPrograms }],
-      ["requested access", { ...model, supportedReasoningEfforts }],
-      ["requested access", advertised("enrollmentRequired")],
-      ["requested access", advertised("unavailableForModel")],
-    ] as const) {
+    for (const [, entry, reason] of incompatible) {
       const choice = await preferredPatchModel(
         { model_reasoning_effort: "low" },
         "daybreakBlue",
@@ -375,6 +389,7 @@ describe("patch model selection", () => {
   });
 
   test.each([
+    ...incompatible.map(([name, entry]) => [name, entry] as const),
     [
       "unsupported effort",
       {

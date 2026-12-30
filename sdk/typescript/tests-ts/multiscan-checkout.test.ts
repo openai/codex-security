@@ -594,7 +594,7 @@ describe("multiscan", () => {
       incomplete: undefined,
       legacy: { pid: process.pid },
       reused: { ...owner, processStartedAt: performance.timeOrigin - 60_000 },
-      foreign: { ...owner, hostname: "other-host" },
+      foreign: { ...owner, hostname: owner.hostname + "-other" },
       missing: { ...owner, pid: deadPid },
     })) {
       await mkdir(lock, { recursive: true, mode: 0o700 });

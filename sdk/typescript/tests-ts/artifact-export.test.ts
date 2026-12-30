@@ -197,31 +197,45 @@ describe("offline artifact export", () => {
     ).rejects.toThrow("source root: expected an existing directory");
   });
 
-  test.skipIf(process.platform !== "linux")(
-    "publishes private AVIT bytes and diagnostics and requires explicit replacement",
-    async () => {
+  test.skipIf(process.platform !== "linux").each([...formats, "json"] as const)(
+    "writes %s with the stdout bytes, private permissions and diagnostics",
+    async (format) => {
       const root = await fixtures.temporaryDirectory();
       const output = join(root, "export");
-      const args = { ...projection(scanDir, "servicenow-avit"), output };
-      const diagnostics = new PassThrough();
-      await runArtifactExport(
-        { ...args, noClobber: true },
-        undefined,
-        diagnostics,
+      const args = {
+        ...(format === "json"
+          ? { scanDir, ...json }
+          : projection(scanDir, format)),
+        output,
+      };
+      const expected = new PassThrough();
+      const reference = Buffer.from(
+        (await runArtifactExport(
+          { ...args, output: "-" },
+          undefined,
+          expected,
+        ))!,
       );
-      const report = await readFile(output);
-      expect(report.toString()).toContain("src/extract.py");
-      const warnings = diagnostics.read().toString();
-      expect(warnings).toContain("Deferred review items: 3");
-      expect(warnings).toContain("Review Steps to reproduce");
+      const actual = new PassThrough();
+      await runArtifactExport({ ...args, noClobber: true }, undefined, actual);
+      expect(await readFile(output)).toEqual(reference);
       expect((await stat(output)).mode & 0o777).toBe(0o600);
+      const warnings = actual.read();
+      expect(warnings).toEqual(expected.read());
+      if (format === "servicenow-avit") {
+        expect(reference.toString()).toContain("src/extract.py");
+        expect(warnings.toString()).toContain("Deferred review items: 3");
+        expect(warnings.toString()).toContain("Review Steps to reproduce");
+      }
       await writeFile(output, "previous");
       await expect(
         runArtifactExport({ ...args, noClobber: true }),
-      ).rejects.toThrow(`${output} already exists`);
+      ).rejects.toThrow(
+        `${output} already exists. Use --output FILE to choose or replace a file.`,
+      );
       expect(await readFile(output, "utf8")).toBe("previous");
-      await runArtifactExport(args, undefined, diagnostics);
-      expect(await readFile(output)).toEqual(report);
+      await runArtifactExport(args, undefined, actual);
+      expect(await readFile(output)).toEqual(reference);
       expect(await readdir(root)).toEqual(["export"]);
     },
   );
@@ -442,7 +456,7 @@ describe("offline artifact export", () => {
   test("exports to the selected parent whether or not the volume folds case", async () => {
     const root = await fixtures.temporaryDirectory();
     await mkdir(join(root, "reports"));
-    await mkdir(join(root, "REPORTS"), { recursive: true });
+    const created = await mkdir(join(root, "REPORTS"), { recursive: true });
     const output = join(root, "REPORTS", "result.json");
     const result = await resolveArtifactExportOutput(
       { scanDir: join(root, "scan"), format: "json", output },
@@ -450,6 +464,10 @@ describe("offline artifact export", () => {
     );
     await writeFile(result.output, "synthetic export");
     await expect(readFile(output, "utf8")).resolves.toBe("synthetic export");
+    if (!created)
+      expect(await readFile(join(root, "reports", "result.json"), "utf8")).toBe(
+        "synthetic export",
+      );
   });
 
   test("resolves real export directories while refusing linked repository parents", async () => {

@@ -667,13 +667,15 @@ test('Action path input preserves leading and trailing filename spaces', async t
     requested.map(path => '--path=./' + path));
 });
 
-test('Action rejects surrounding tabs in a scan path before setup', async t => {
+test('Action rejects backslashes and tabs in paths before setup', async t => {
   const app = await harness(t);
-  app.setInput('paths', '\tname.txt\t');
-  const result = await app.run();
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.setups, 0);
-  assert.match(result.logs, /backslashes or control characters/u);
+  for (const path of ['slash\\name.txt', '\tname.txt\t']) {
+    app.setInput('paths', path);
+    const result = await app.run();
+    assert.equal(result.exitCode, 1, path);
+    assert.equal(result.setups, 0);
+    assert.match(result.logs, /backslashes or control characters/u);
+  }
 });
 
 test('scope conflict fails without runtime setup', async (t) => {

@@ -759,7 +759,7 @@ test("the Node workbench stores and resumes typed screening and pair decisions o
     async run<T>(review: CodexReview<T>): Promise<T> {
       calls++;
       return review.validate(
-        review.model === "gpt-5.6-luna"
+        review.stage === "screening"
           ? {
               decisions: { "pair-1": { ...distinct } },
             }

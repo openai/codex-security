@@ -67,11 +67,12 @@ test(
         GIT_CONFIG_NOSYSTEM: "1",
       });
     }
-    function version() {
-      return cliDb
-        .prepare("SELECT version FROM finding_remediation_attempts")
-        .get()!.version;
-    }
+    const attempt = cliDb.prepare(
+      `SELECT state, version, patch_path, summary, verification_summary,
+              pending_action, pending_action_claim_token
+       FROM finding_remediation_attempts WHERE occurrence_id=? AND request_id=?`,
+    );
+    const stored = () => attempt.get(grant.occurrenceId, grant.requestId)!;
     assert.throws(
       () => run(update, { ...generate, actionToken: randomUUID() }, patch),
       /different action token/,
@@ -98,18 +99,30 @@ test(
     cliDb.exec("UPDATE scans SET seal_manifest_digest=NULL");
     assert.throws(() => run(update, generate, patch), /Could not save/);
     cliDb.prepare("UPDATE scans SET seal_manifest_digest=?").run(seal);
-    assert.equal(version(), 1);
+    assert.equal(stored().version, 1);
     assert.equal(existsSync(alias), false);
+
+    const relative = join(
+      "artifacts/remediation",
+      grant.occurrenceId,
+      grant.requestId,
+      grant.actionToken + ".patch",
+    );
+    const patchPath = join(dir, relative);
+    // Invalidate the seal after recording the attempt but before publishing.
+    const requested = stored();
+    cliDb.exec(`CREATE TRIGGER invalidate_seal AFTER UPDATE ON finding_remediation_attempts
+      BEGIN UPDATE scans SET seal_manifest_digest=NULL; END`);
+    assert.throws(() => run(update, generate, patch), /manifest changed/);
+    cliDb.exec("DROP TRIGGER invalidate_seal");
+    assert.deepEqual(stored(), requested);
+    if (existsSync(dirname(patchPath)))
+      assert.deepEqual(readdirSync(dirname(patchPath)), []);
 
     const generated = run(update, generate, patch).scan.findings[0]
       .remediationState;
     assert.equal(generated.patchDigest, "sha256:" + hash("sha256", patch));
-    const patchPath = join(dir, generated.patchPath);
-    assert.equal(
-      dirname(generated.patchPath),
-      join("artifacts/remediation", grant.occurrenceId, grant.requestId),
-    );
-    assert.match(generated.patchPath, /\.patch$/);
+    assert.equal(generated.patchPath, relative);
     assert.deepEqual(readFileSync(patchPath), patch);
     assert.equal(statSync(patchPath).mode & 0o777, 0o600);
     run(action, { ...grant, action: "apply", expectedVersion: 2 });
@@ -134,7 +147,7 @@ test(
     writeFileSync(patchPath, "tampered");
     assert.throws(() => run(update, apply), /Patch digest/);
     writeFileSync(patchPath, patch);
-    assert.equal(version(), 3);
+    assert.equal(stored().version, 3);
     run(update, apply);
     run(action, { ...grant, action: "verify", expectedVersion: 4 });
     run(update, {
@@ -146,7 +159,7 @@ test(
       () => run(update, { ...apply, state: "verified", expectedVersion: 6 }),
       /verification summary/,
     );
-    assert.equal(version(), 6);
+    assert.equal(stored().version, 6);
     const failed = await command(update, {
       ...apply,
       state: "failed",
@@ -154,6 +167,7 @@ test(
       expectedVersion: 6,
     });
     assert.equal(failed.scan.findings[0].remediationState.summary, "Failure");
+    assert.equal(stored().summary, "Failure");
     run("claim-finding-remediation-resend", grant);
     const verified = run(update, {
       ...apply,
@@ -164,7 +178,18 @@ test(
     const result = verified.scan.findings[0].remediationState;
     assert.equal(result.state, "verified");
     assert.equal(result.version, 8);
-    assert.equal(version(), 8);
+    assert.deepEqual(
+      { ...stored() },
+      {
+        state: "verified",
+        version: 8,
+        patch_path: relative,
+        summary: null,
+        verification_summary: "Checked",
+        pending_action: null,
+        pending_action_claim_token: null,
+      },
+    );
     assert.equal(result.verificationSummary, "Checked");
     assert.equal(result.summary, null);
     assert.equal(result.pendingAction, null);

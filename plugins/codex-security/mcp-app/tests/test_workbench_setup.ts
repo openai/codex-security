@@ -134,6 +134,7 @@ test(
     ] as const) {
       const setup = { targetPath, mode: "standard", scope: ".", ...selection };
       await assert.rejects(inspectSetup(setup), error);
+      await assert.rejects(command("inspect-setup", setup), error);
     }
     // Even an explicitly selected executable inside an enclosing checkout cannot run.
     const trap = join(targetPath, "git");

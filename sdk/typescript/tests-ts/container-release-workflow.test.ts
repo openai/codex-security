@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import {
@@ -545,6 +546,24 @@ test("stages verified scanner inputs for current and historical Debian Dockerfil
   expect(
     JSON.parse(readFileSync(join(destination, "package.json"), "utf8")),
   ).toEqual(packages[""]);
+
+  // The workflow always creates a fresh directory. Exercise reuse at the helper boundary.
+  writeFileSync(archive, "changed after verification");
+  const retry = spawnSync(
+    "node",
+    [
+      helper,
+      archive,
+      join(dir, "scanner-artifacts/package-lock.json"),
+      destination,
+    ],
+    { cwd: dir, encoding: "utf8" },
+  );
+  expect(retry.status).toBe(1);
+  expect(retry.stderr).toContain(
+    "Scanner archive differs from the release runtime lock",
+  );
+  expect(readFileSync(join(destination, "scanner.tgz"))).toEqual(bytes);
 });
 
 function published(name: string | undefined, ...tags: string[]) {

@@ -6644,6 +6644,34 @@ test("a private dry run shows the reviewed bytes and a changed inbox needs fresh
   expect(f.posts).toHaveLength(0);
 });
 
+test.each([
+  ["Sat, 01 Jan 2000 00:00:12 GMT", [12_000]],
+  ["2147484", [2_147_483_647, 353]],
+  ["later", [1_000]],
+] as const)(
+  "fresh private import respects the first Retry-After %s",
+  async (hint, expected) => {
+    const { inbox, prepareFile, polls } = await privateUploadFixture(
+      sonarReport,
+      "sonar",
+      undefined,
+      3,
+    );
+    inbox.interruptUpload = false;
+    inbox.queued = [hint];
+    const prepared = await prepareFile({
+      sourceRepositoryUrl: exampleRepository,
+    });
+    const wait = timers.setTimeout;
+    using delay = spyOn(timers, "setTimeout").mockImplementation((_, value) =>
+      wait(0, value),
+    );
+    const result = await prepared.publish();
+    expect(delay.mock.calls.map(([ms]) => ms)).toEqual([...expected]);
+    expect(polls).toEqual([result.privateJob!.id]);
+  },
+);
+
 test("a private import recovers lost upload and job responses and honors each Retry-After on the original versioned route", async () => {
   const { f, inbox, uploads, jobs, polls, prepareFile } =
     await privateUploadFixture(sonarReport, "sonar", undefined, 3);

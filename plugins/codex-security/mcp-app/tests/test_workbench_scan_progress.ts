@@ -105,7 +105,14 @@ test("Standard model progress enforces ownership and monotonic counters", async 
   db.exec(
     "CREATE TRIGGER reject_progress BEFORE UPDATE ON scan_progress BEGIN SELECT RAISE(ABORT, 'busy fixture'); END",
   );
-  await reject({ phase: "reporting", claimToken: token }, /busy fixture/);
+  const reporting = { phase: "reporting", claimToken: token };
+  await reject(reporting, /busy fixture/);
+  const before = read();
+  assert.throws(
+    () => native(state, "update-progress", { ...fields, ...reporting }),
+    /busy fixture/,
+  );
+  assert.deepEqual(read(), before);
 });
 
 test("progress-only never returns scan context when combined with other get-scan options", async (t) => {
