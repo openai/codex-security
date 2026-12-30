@@ -188,6 +188,7 @@ const distModules = [
   "crowdstrike-findings",
   "modelscan-findings",
   "wiz-findings",
+  "wiz-repository",
   "codex-sdk-environment",
   "component-plan",
   "component-scan",

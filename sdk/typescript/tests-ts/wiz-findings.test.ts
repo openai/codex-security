@@ -14,6 +14,7 @@ import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { ExternalFindingEvidence } from "../src/external-import-models.js";
+import { readExternalFindings } from "../src/external-findings-read.js";
 import { readWizSelection, normalizeWizJson } from "../src/wiz-findings.js";
 import { capture } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -583,13 +584,20 @@ test("gzipped CSV with a BOM preserves the package and opaque cells", async () =
   expect(Object.hasOwn(stored as object, "__proto__")).toBe(true);
 });
 
-test("CSV uses vendor then CVSS severity only when the higher-priority column is empty", async () => {
-  const rows = [
+test("CSV requires a severity and uses the first nonempty severity column", async () => {
+  const changes: Record<string, string>[] = [
     { Severity: "", VendorSeverity: "MEDIUM" },
     { Severity: "", VendorSeverity: "" },
     { Severity: "", VendorSeverity: "NONE" },
-  ].map((fields, i) => ({ ...csvRow, ...fields, ID: String(i) }));
-  const { findings } = await read(csvReport(rows));
+    { Severity: "", VendorSeverity: "", CVSSSeverity: "" },
+  ];
+  const rows = changes.map((fields, i) => ({
+    ...csvRow,
+    ...fields,
+    ID: String(i),
+  }));
+  const { findings, excluded } = await read(csvReport(rows));
+  expect(excluded).toMatchObject([{ position: 4 }]);
   expect(findings.map(({ evidence }) => evidence.severity)).toEqual([
     "medium",
     "critical",
@@ -647,6 +655,118 @@ test("CSV reports malformed row positions and retains an independent occurrence"
   expect(findings).toMatchObject([{ source_finding_id: "valid" }]);
   expect(excluded.map((row) => row.position)).toEqual([1, 2, 4, 5, 6, 7, 8, 9]);
 });
+
+test("Wiz rejects ambiguous GitHub repository claims before URL normalization", async () => {
+  const urls = [
+    "not-a-url",
+    "https://@github.com/example/project/tree/main",
+    "https://github.com\\example/project/tree/main",
+    "https://github.com/ex\tample/project/tree/main",
+    "https://github.com/example/%2e%2e/tree/main",
+    "https://github.com/example/project%2Fother/tree/main",
+    repositoryUrl + "/../other/tree/main",
+    repositoryUrl + "/%2e%2e/other/tree/main",
+    repositoryUrl + "/tree/../tree/main",
+    repositoryUrl + "/tree/feature%2F..%2Fother",
+    repositoryUrl + "/tree/main//src",
+    repositoryUrl + "/tree/%5C",
+    repositoryUrl + "/tree/%zz",
+  ];
+  const csv = await read(
+    csvReport(
+      urls.map((CloudProviderURL, i) => ({
+        ...csvRow,
+        ID: String(i),
+        CloudProviderURL,
+      })),
+    ),
+  );
+  const json = parse(
+    urls.map((cloudProviderURL, i) => ({
+      ...wizPackage,
+      id: String(i),
+      vulnerableAsset: {
+        id: "branch",
+        nativeType: "github#repositoryBranch",
+        cloudProviderURL,
+      },
+    })),
+  );
+  for (const batch of [csv, json]) {
+    expect(batch.findings).toBeEmpty();
+    expect(batch.excluded.map((row) => row.position)).toEqual(
+      urls.map((_, i) => i + 1),
+    );
+    for (const row of batch.excluded)
+      expect(row.reason).toContain("GitHub repository");
+  }
+});
+
+test("Wiz preserves native repository claims and rejects conflicting sources", async () => {
+  const branch = (id: string, cloudProviderURL: string) => ({
+    ...wizPackage,
+    id,
+    vulnerableAsset: { id, type: "REPOSITORY_BRANCH", cloudProviderURL },
+  });
+  const group = "https://git.example.test/org/group/repo";
+  const rows = [
+    branch("github", repositoryUrl + "/tree/feature/parser"),
+    branch("group", group),
+    branch("port", "https://github.com:99999/example/project/tree/main"),
+    {
+      ...branch("conflict", repositoryUrl + "/tree/main"),
+      format: "wiz-code-vulnerability-csv",
+      row: {
+        ...csvRow,
+        CloudProviderURL: "https://github.com/example/other/tree/main",
+      },
+    },
+  ];
+  await using dir = await scopedTemporaryDirectory("wiz-branches-");
+  const file = join(dir.path, "report.json");
+  await writeFile(file, JSON.stringify(rows));
+  const { findings, sourceRepositories } = await readExternalFindings(file, {
+    provider: "wiz",
+  });
+  expect(sourceRepositories).toEqual([
+    { url: repositoryUrl, platform: "github" },
+    { url: group },
+  ]);
+  expect(findings.excluded.map((row) => row.source_finding_id)).toEqual([
+    "port",
+    "conflict",
+  ]);
+});
+
+test.each(["local", "cloud"] as const)(
+  "Wiz keeps encoded refs and excludes only malformed replay rows (%s)",
+  async (target) => {
+    await using dir = await scopedTemporaryDirectory("wiz-replay-");
+    const file = join(dir.path, "report");
+    const url = "HTTPS://Git.Example.test:443/Org/Repo";
+    const row = {
+      ...csvRow,
+      CloudProviderURL: url + "/tree/release%2Fv1.2/?ref=1#top",
+    };
+    const invalid = { ...row, CloudProviderURL: url + "/TREE/main" };
+    const select = () =>
+      readExternalFindings(file, { provider: "wiz" }, target);
+    await writeFile(file, csvReport([invalid, row]));
+    const csv = await select();
+    expect(csv.sourceRepositories).toEqual([{ url, platform: "github" }]);
+    expect(csv.findings.excluded).toMatchObject([{ position: 1 }]);
+    const [valid] = csv.findings.findings;
+    expect(valid?.evidence.source_data).toMatchObject({ row });
+
+    const bad = structuredClone(valid!);
+    bad.evidence.source_data!["row"] = invalid;
+    await writeFile(
+      file,
+      [bad, valid].map((item) => JSON.stringify(item)).join("\n"),
+    );
+    expect(await select()).toEqual(csv);
+  },
+);
 
 test("Wiz CSV accepts an empty report and rejects duplicate occurrence IDs", async () => {
   expect(await read(csvReport([]))).toEqual({
@@ -1008,6 +1128,15 @@ test("a GitHub inventory hint accepts an equivalent supplied URL and preserves i
     details: { repository: { url } },
     source_data: record,
   });
+});
+
+test("Wiz GitHub inventory only folds ASCII letters in repository paths", () => {
+  const urls = [
+    "https://github.example.test/org/kit",
+    "https://github.example.test/org/Kit",
+  ];
+  const nodes = urls.map((url) => inventoryNode("GITHUB", url));
+  expect(() => parse(sastInventory(sast, nodes))).toThrow("conflicting URLs");
 });
 
 test.each([undefined, "GITLAB", "github"])(

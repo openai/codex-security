@@ -48,7 +48,8 @@ import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
 import { asRecord, isRecord } from "./record.js";
-import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
+import { readWizSelection } from "./wiz-findings.js";
+import { wizFindingRepository } from "./wiz-repository.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
 export interface LocalReaderContext {
@@ -167,7 +168,7 @@ export function localFindingRepositories(
   if (provider === "endor")
     return endorRepositoryUrls(evidence.source_data).map((url) => ({ url }));
   if (provider === "wiz") {
-    const repository = wizFindingRepository(evidence, "local");
+    const repository = wizFindingRepository(evidence);
     return repository ? [repository] : [];
   }
   if (provider === "github") {
