@@ -5,25 +5,19 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { workerDraft, scanId } from "./scan-draft-fixture.ts";
 import { importSource } from "./import-module.ts";
-import {
-  draftFixture,
-  saveThreatModelDocument,
-  scanId,
-} from "./scan-draft-recovery-fixture.ts";
+import { draftApi, draftFixture } from "./scan-draft-recovery-fixture.ts";
 
 const pluginRoot = join(import.meta.dirname, "../../");
-// Read the fixture's saved model in a separate module, as after a restart.
 const {
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
   scanDraftInputSchema,
-} = await importSource("src/artifact-scan-draft.ts");
-const reviewState = {
-  surfaces: [],
-  explicitExclusions: [],
-  deferred: [],
-};
+} = draftApi;
+const { saveThreatModelDocument } = await importSource(
+  "src/threat-model-document.ts",
+);
 const markdown =
   "# Example model\n\n| Boundary | Control |\n| --- | --- |\n| API | Login |\n\n```text\nexact  spacing\n```\n";
 const threatModel = {
@@ -143,13 +137,7 @@ test("terminal Deep model inheritance retries a changed canonical draft", async 
 });
 
 test("draft schema accepts legacy summary fields and rejects blank authored Markdown", () => {
-  const checkpoint = {
-    scanId,
-    complete: false,
-    threatModel,
-    findings: [],
-    reviewState,
-  };
+  const checkpoint = workerDraft([], { complete: false, threatModel });
   assert.deepEqual(
     scanDraftInputSchema.parse(checkpoint).threatModel,
     threatModel,
@@ -184,13 +172,11 @@ test("draft schema accepts legacy summary fields and rejects blank authored Mark
 });
 
 test("a convenience-document failure preserves the worker result and reports a warning", async (t) => {
-  const root = await testDirectories(t, false).create(
-    "threatmodel-write-failure-",
-  );
+  const root = await testDirectories(t).create("threatmodel-write-failure-");
   await mkdir(join(root, "threatmodel.md"));
   const result = await recordCodexSecurityWorkerScanDraft(
     { root, repoRoot: root, layout: "worker", scanId, pluginRoot },
-    { scanId, complete: false, threatModel, findings: [], reviewState },
+    workerDraft([], { complete: false, threatModel }),
   );
   assert.match(result.warnings[0], /threatmodel\.md could not be written/);
   assert.deepEqual(
@@ -199,21 +185,35 @@ test("a convenience-document failure preserves the worker result and reports a w
   );
 });
 
-test("a renderer failure preserves saved canonical bytes and reports a warning", async (t) => {
+test("a stale caller reports malformed saved content and projects the repaired model", async (t) => {
   const root = await testDirectories(t).create("threatmodel-render-failure-");
   const resultPath = join(root, "result.json");
   const canonical = Buffer.from('{ "threatModel": { "summary": "" } }\n');
   await writeFile(resultPath, canonical);
-  const warning = await saveThreatModelDocument(
-    { root, repoRoot: root, layout: "worker", scanId, pluginRoot },
-    threatModel,
-  );
+  const context = {
+    root,
+    repoRoot: root,
+    layout: "worker",
+    scanId,
+    pluginRoot,
+    targetRevision: "example-revision",
+    targetContract: { target: { requiredSnapshotDigest: "example-snapshot" } },
+  };
+  const warning = await saveThreatModelDocument(context, threatModel);
   assert.match(warning, /threatmodel\.md/);
   assert.match(warning, /threatModel\.summary/);
   assert.deepEqual(await readFile(resultPath), canonical);
   await assert.rejects(readFile(join(root, "threatmodel.md")), {
     code: "ENOENT",
   });
+
+  const latest = { format: "markdown", content: "# Latest model\n" };
+  await writeFile(resultPath, JSON.stringify({ threatModel: latest }));
+  assert.equal(await saveThreatModelDocument(context, threatModel), undefined);
+  const document = await readFile(join(root, "threatmodel.md"), "utf8");
+  assert.ok(document.startsWith(latest.content));
+  assert.match(document, /Revision: example-revision/);
+  assert.match(document, /Snapshot: example-snapshot/);
 });
 
 test(
