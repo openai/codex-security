@@ -3816,7 +3816,11 @@ export async function main(
         !!jsonFormat &&
         filters.length > 0;
       const outputFormat = keepTotals ? jsonFormat : scanFormat;
-      if (!outputFormat) return data;
+      if (!outputFormat) {
+        escapeFindings = output.isTTY === true && format === "toon";
+        if (escapeFindings && filters.length) findingResult = data;
+        return data;
+      }
       // Incur can't return data and an error together. Give it no scan data
       // to format, and use only its command metadata (including notices).
       const paths = keepTotals ? batchFailurePaths(data) : outputPaths();
@@ -10280,6 +10284,9 @@ export async function main(
     }
     return frameworkFlags.tokenError;
   }
+  let escapeFindings =
+    !inspection &&
+    ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath);
   const scanCommand = command === "scan" && !scanImport;
   const batchScan =
     commandPath === "bulk-scan" || commandPath === "scan-components";
@@ -10609,17 +10616,19 @@ export async function main(
     return exitCode;
   try {
     if (scanOutput) {
-      const response = fullOutput
-        ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
-        : { data: scanOutput.data };
+      const formatted = formatOutputView(
+        fullOutput
+          ? scanEnvelope(scanOutput, JSON.parse(frameworkOutput).meta)
+          : { data: scanOutput.data },
+        scanOutput.format,
+        fullOutput,
+        frameworkFlags.tokenView,
+      );
       await writeCliOutput(
         output,
-        formatOutputView(
-          response,
-          scanOutput.format,
-          fullOutput,
-          frameworkFlags.tokenView,
-        ),
+        output.isTTY && scanOutput.format === "toon"
+          ? escapeReportOutput(formatted, "toon")
+          : formatted,
       );
       return scanOutput.exitCode;
     }
@@ -10704,10 +10713,7 @@ export async function main(
           !!reportFormat,
         );
     }
-    if (
-      !inspection &&
-      ["suggest-owners", "classify-severity", "dedupe"].includes(commandPath)
-    ) {
+    if (escapeFindings) {
       response = escapeFindingOutput(
         response,
         formats.at(-1) ?? "toon",
