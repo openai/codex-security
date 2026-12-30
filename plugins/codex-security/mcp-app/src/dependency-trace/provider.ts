@@ -1536,6 +1536,8 @@ export function localProvider(
             };
           }
           if (!defer) return await finish();
+          // A first omission can arrive during the supplemental search.
+          if (discoveryScope) result.omissions = omissions;
           defer(finish);
           return result;
         }

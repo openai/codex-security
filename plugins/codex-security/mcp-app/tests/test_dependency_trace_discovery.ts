@@ -11,11 +11,14 @@ import {
   openTraceCheckout,
 } from "../src/dependency-trace/provider.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
-import { syncBuiltinMocks } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { writeSources } from "./support/dependency-trace.ts";
 import { available } from "./support/native-trace-rules.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
+const { createDiscoveryScope } = await importSource(
+  "src/dependency-trace/discovery-scope.ts",
+);
 const rg = await available("rg");
 const signal = new AbortController().signal;
 
@@ -323,46 +326,61 @@ test("split requirements use bounded reads and a constant number of searches", a
   assert.equal(launches.mock.callCount(), 2);
 });
 
-test("a deadline during requirements discovery retains earlier matches and declarations", async (t) => {
-  if (!rg) return t.skip("rg required");
-  const root = await testDirectories(t).create("trace-deadline-");
-  await writeSources(root, {
-    "package.json": '{"dependencies":{"image_lib":"1"}}',
-    "requirements.txt": "image_lib",
-    "requirements/one.txt": "image_lib",
-    "requirements/two.txt": "image_lib",
+for (const production of [false, true]) {
+  const retained = production ? "omissions" : "text matches";
+  test(`a requirements deadline preserves verified ${retained} and declarations`, async (t) => {
+    if (!rg) return t.skip("rg required");
+    const root = await testDirectories(t).create("trace-deadline-");
+    await writeSources(root, {
+      "package.json": '{"dependencies":{"image_lib":"1"}}',
+      "requirements.txt": "image_lib",
+      "SECURITY.md": "root",
+      "docs/requirements/one.txt": "image_lib",
+      "docs/requirements/two.txt": "image_lib",
+    });
+    const checkout = openTraceCheckout(root);
+    const filter = production
+      ? await createDiscoveryScope(checkout.root, checkout.readRoot, [], true)
+      : undefined;
+    const tracer = createDependencyTracer(
+      root,
+      createProvider(checkout, filter),
+      1,
+    );
+    t.after(() => tracer.close());
+    let first: string | undefined;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
+    t.mock.method(checkout.readRoot, "openFile", (name: string) => {
+      if (name.startsWith("docs/requirements/")) {
+        if (first) t.mock.timers.tick(5000);
+        else first = name;
+      }
+      return openFile(name);
+    });
+    const response = traceResponse(
+      await tracer.trace({
+        package: "image_lib",
+        max_hops: 1,
+        time_budget_ms: 5000,
+      }),
+    );
+    assert.equal(response.coverage.complete, false);
+    assert.deepEqual(response.coverage.limits, ["time budget"]);
+    assert.deepEqual(response.coverage.searched_paths, []);
+    assert.ok(first);
+    assert.deepEqual(response.textMatches.map((hit) => hit.source).sort(), [
+      ...(production ? [] : [first]),
+      "package.json",
+      "requirements.txt",
+    ]);
+    if (production)
+      assert.deepEqual(response.coverage.discovery_omissions, [
+        { path: first, excludedBy: "docs", basis: "production_default" },
+      ]);
+    assert.deepEqual(
+      response.trace.map((entry) => entry.relation),
+      ["depends_on"],
+    );
   });
-  const checkout = openTraceCheckout(root);
-  const tracer = createDependencyTracer(root, createProvider(checkout), 1);
-  t.after(() => tracer.close());
-  let first: string | undefined;
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const openFile = checkout.readRoot.openFile.bind(checkout.readRoot);
-  t.mock.method(checkout.readRoot, "openFile", (name: string) => {
-    if (name.startsWith("requirements/")) {
-      if (first) t.mock.timers.tick(5000);
-      else first = name;
-    }
-    return openFile(name);
-  });
-  const response = traceResponse(
-    await tracer.trace({
-      package: "image_lib",
-      max_hops: 1,
-      time_budget_ms: 5000,
-    }),
-  );
-  assert.equal(response.coverage.complete, false);
-  assert.deepEqual(response.coverage.limits, ["time budget"]);
-  assert.deepEqual(response.coverage.searched_paths, []);
-  assert.ok(first);
-  assert.deepEqual(response.textMatches.map((hit) => hit.source).sort(), [
-    "package.json",
-    "requirements.txt",
-    first,
-  ]);
-  assert.deepEqual(
-    response.trace.map((entry) => entry.relation),
-    ["depends_on"],
-  );
-});
+}
