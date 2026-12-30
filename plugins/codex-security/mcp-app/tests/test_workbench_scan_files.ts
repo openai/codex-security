@@ -74,6 +74,9 @@ test(
     );
     assert.equal(full.reportAvailable, false);
     assert.ok(full.threatModelAvailable);
+    assert.equal(full.threatModelProvenance?.scanId, scanId);
+    assert.equal(full.threatModelProvenance?.revision, row.target_revision);
+    assert.equal(full.threatModelPath, undefined);
     assert.ok(full.remediationAvailable);
     assert.deepEqual(full.coverage?.deferredReview, [
       { reason: "Needs another review", paths: [] },
@@ -83,10 +86,13 @@ test(
     const altered = await read();
     assert.equal(altered.coverage, undefined);
     assert.equal(altered.threatModelAvailable, false);
+    assert.equal(altered.threatModelProvenance, undefined);
 
     manifest.scan.target.displayName = "foreign";
     await pin();
-    assert.equal((await read()).threatModelAvailable, false);
+    const foreign = await read();
+    assert.equal(foreign.threatModelAvailable, false);
+    assert.equal(foreign.coverage?.deferredCount, undefined);
     manifest.scan.target.displayName = basename(targetPath);
     delete manifest.scan.threatModel;
     manifest.scan.review.deferredCount = 2;
@@ -109,7 +115,10 @@ test(
     owner.run(row.target_inode, scanId);
 
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
-    assert.equal((await read()).remediationAvailable, false);
+    const failed = await read();
+    assert.equal(failed.remediationAvailable, false);
+    assert.equal(failed.resultsRecoveryNeeded, false);
+    assert.equal(failed.coverage?.deferredCount, undefined);
     db.prepare(
       "UPDATE deep_scan_runs SET publication_error_message='failed' WHERE scan_id=?",
     ).run(scanId);

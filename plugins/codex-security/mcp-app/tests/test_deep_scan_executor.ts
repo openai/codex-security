@@ -34,7 +34,8 @@ import {
   trustedParentSandbox,
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
+import os from "node:os";
 import { resolveDeepWorkerParentSandbox } from "./support/parent-sandbox.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
@@ -119,28 +120,6 @@ try {
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
     }
-    await t.test(
-      "a resumed worker removes only the inputs it created",
-      async (t) => {
-        const root = await temporaryDirectories.create("worker-inputs-");
-        const scan = await configureScan(root, "snapshot");
-        t.after(replaceEnvironment(scan.ambient));
-        const inputs: PathLike[] = [];
-        t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
-          if (args[1] === "wx") {
-            inputs.push(args[0]);
-            if (inputs.length === 2)
-              await writeFile(args[0], "another worker", { flag: "wx" });
-          }
-          return open(...args);
-        });
-
-        await assert.rejects(scan.run(true), { code: "EEXIST" });
-        assert.equal(inputs.length, 2);
-        await assert.rejects(readFile(inputs[0]), { code: "ENOENT" });
-        assert.equal(await readFile(inputs[1], "utf8"), "another worker");
-      },
-    );
   });
 
   await test(
@@ -148,10 +127,31 @@ try {
     testWorkerRuntimeSettings,
   );
 
+  await test("a resumed worker removes only the inputs it created", async (t) => {
+    const root = await temporaryDirectories.create("worker-inputs-");
+    const scan = await configureScan(root, "snapshot");
+    t.after(replaceEnvironment(scan.ambient));
+    const inputs: PathLike[] = [];
+    t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      if (args[1] === "wx") {
+        inputs.push(args[0]);
+        if (inputs.length === 2)
+          await writeFile(args[0], "another worker", { flag: "wx" });
+      }
+      return open(...args);
+    });
+
+    await assert.rejects(scan.run(true), { code: "EEXIST" });
+    assert.equal(inputs.length, 2);
+    await assert.rejects(readFile(inputs[0]), { code: "ENOENT" });
+    assert.equal(await readFile(inputs[1], "utf8"), "another worker");
+  });
+
   await test("Deep worker runtime settings", async (t) => {
     await check(t, testManagedWorkerApprovals);
     await check(t, testLargeScopeTransport);
     await check(t, testOpenAiCredentialsReachWorker);
+    await check(t, testExternalProviderCredentialsReachWorker);
     await check(t, testWorkerSelectedProfileFiles, "selected profile files");
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
@@ -168,8 +168,8 @@ try {
       await check(t, testRuntimePermissionProfileFallbackStopsAndDiscards);
       await check(t, testSdkInvocationAndThreadCapture);
       await check(t, testBedrockCredentialsReachWorker);
-      await check(t, testExternalProviderCredentialsReachWorker);
     }
+    await check(t, testExternalProviderCredentialsReachWorker);
   });
 
   await test("Deep worker executable selection", async (t) => {
@@ -1308,7 +1308,11 @@ function plainToml(text: string) {
   return JSON.parse(JSON.stringify(parseToml(text)));
 }
 
-async function configureScan(root: string, mode: "inherited" | "snapshot") {
+async function configureScan(
+  root: string,
+  mode: "inherited" | "snapshot",
+  launchRoot?: string,
+) {
   const explicit = mode === "snapshot";
   const dir = path.join(root, mode);
   const home = path.join(
@@ -1316,7 +1320,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     process.platform === "win32" ? "[home]" : "[home] ",
   );
   const config = path.join(dir, "[scan].toml");
-  const deep = path.join(dir, "[worker].toml");
+  const deep = launchRoot
+    ? path.join(
+        await mkdtemp(path.join(launchRoot, "worker-")),
+        "deep-scan-config.toml",
+      )
+    : path.join(dir, "[worker].toml");
   const plugin = path.join(dir, "plugin");
   const knowledge = path.join(dir, "knowledge");
   const cache = path.join(dir, "cache ");
@@ -1358,10 +1367,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
         access: "deny",
         path: { type: "glob_pattern", pattern },
       })),
-      ...[...literalFilesystemDenies, deep, home, literal].map((path) => ({
-        access: "deny",
-        path: { type: "path", path },
-      })),
+      ...[...literalFilesystemDenies, launchRoot ?? deep, home, literal].map(
+        (path) => ({
+          access: "deny",
+          path: { type: "path", path },
+        }),
+      ),
     ],
   };
   const permissionProfile = { type: "managed", file_system };
@@ -1377,7 +1388,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       glob_scan_max_depth: explicit ? 4 : 3,
       [source]: { ".": "read" },
       [literal]: "deny",
-      [deep]: { ".": "deny" },
+      [launchRoot ?? deep]: { ".": "deny" },
       [home]: { ".": "deny" },
       ...(explicit && { [plugin]: { ".": "read" } }),
       ...((explicit || process.platform !== "linux") && {
@@ -1404,6 +1415,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     env_http_headers: {
       "X-Test": "SYNTHETIC_HEADER_VALUE",
       "X-Api-Key": headerKey,
+      "X-Missing": "FIREWORKS_API_KEY",
     },
     aws: { region: "us-east-2", profile: mode },
     experimental_bearer_token: "private-input-bearer",
@@ -1441,7 +1453,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     SYNTHETIC_GATEWAY_KEY: undefined,
     SYNTHETIC_HEADER_VALUE: explicit ? "ambient-header" : undefined,
     OPENROUTER_API_KEY: undefined,
-    FIREWORKS_API_KEY: undefined,
+    FIREWORKS_API_KEY: explicit ? "private-input-stale" : undefined,
     CODEX_SECURITY_PLUGIN_ROOT: path.join(root, "host plugin"),
     CODEX_MCP_NODE_PATH: node,
     _CODEX_SECURITY_SDK_NODE_SEARCH_PATH: tools,
@@ -1518,7 +1530,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       inherit: "none",
       include_only: ["PATH"],
       exclude: ["EXCLUDED"],
-      set: { SHELL_MARKER: `private-input-shell-${mode}` },
+      set: {
+        SHELL_MARKER: `private-input-shell-${mode}`,
+        SYNTHETIC_HEADER_VALUE: "private-input-overridden",
+      },
     },
     features: {
       goals: true,
@@ -1610,6 +1625,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
           ...sdk,
           ...forbidden,
           environment: selectedEnv,
+          artifact_environment_id: "windows",
           native_profile: mode,
         },
       }),
@@ -1723,6 +1739,17 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
             }
           : {},
       );
+      if (explicit)
+        assertConfigOverrides(child.argv, {
+          "shell_environment_policy.set.SYNTHETIC_GATEWAY_KEY": "",
+          "shell_environment_policy.set.SYNTHETIC_HEADER_VALUE": "",
+          "shell_environment_policy.set.FIREWORKS_API_KEY": "",
+          "shell_environment_policy.set.OPENROUTER_API_KEY": "",
+        });
+      assertConfigOverrides(child.argv, {
+        "shell_environment_policy.set.OPENAI_API_KEY": "",
+        "shell_environment_policy.set.CODEX_API_KEY": "",
+      });
       assert.doesNotMatch(JSON.stringify(child.argv), /private-input-/);
     }
     assert.equal(preflight.stateDirectory, ambient.CODEX_SECURITY_STATE_DIR);
@@ -1794,9 +1821,13 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     });
     const overlay = worker.argv[worker.argv.indexOf("--profile") + 1];
     assert.match(overlay, /^codex_security_worker_/);
-    await assert.rejects(readFile(path.join(home, overlay + ".config.toml")), {
-      code: "ENOENT",
-    });
+    const name = overlay + ".config.toml";
+    assert.equal(
+      worker.profileFile,
+      path.join(await realpath(launchRoot ? path.dirname(deep) : home), name),
+    );
+    await assert.rejects(fs.lstat(path.join(home, name)), { code: "ENOENT" });
+    await assert.rejects(fs.lstat(worker.profileFile), { code: "ENOENT" });
     Object.assign(runtime, plainToml(worker.profileContents));
     if (explicit) {
       assert.deepEqual(model_providers, {
@@ -1870,6 +1901,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     ]);
     assert.equal(mcp_servers["codex-security"].enabled, false);
     const writer = mcp_servers.cs_artifacts;
+    assert.equal(writer.environment_id, explicit ? "windows" : undefined);
+    assert.equal(writer.cwd, explicit ? plugin : undefined);
+    assert.equal(runtime.artifact_environment_id, undefined);
     assert.equal(writer.command, process.execPath);
     assert.deepEqual(writer.args, [
       path.join(plugin, "mcp", "server.mjs"),
@@ -1915,17 +1949,24 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       assert.ok(launch);
       const invocation = await readJson(launch.markerPath);
       const overrides = nativeConfigOverrides(invocation.argv);
+      const overlay = plainToml(invocation.profileContents);
       const selected = {
-        ...plainToml(invocation.profileContents),
+        ...overlay,
         ...plainToml(overrides.join("\n")),
       };
+      assert.deepEqual(
+        overlay.shell_environment_policy,
+        sdk.shell_environment_policy,
+      );
+      assertConfigOverrides(invocation.argv, {
+        "shell_environment_policy.set.SYNTHETIC_HEADER_VALUE": "",
+      });
       for (const name of [
         "analytics",
         "cli_auth_credentials_store",
         "forced_login_method",
         "forced_chatgpt_workspace_id",
         "openai_base_url",
-        "shell_environment_policy",
         "otel",
         "skills",
         "model_catalog_json",
@@ -1970,9 +2011,23 @@ async function testWorkerRuntimeSettings(t: TestContext) {
     account: null,
     requiresOpenaiAuth: false,
   });
+  const account = {
+    ...os.userInfo(),
+    homedir: path.join(fixture.root, "[user]"),
+  };
+  t.mock.method(os, "userInfo", () => account);
+  syncBuiltinMocks(t);
+  // The directory may have been created with different casing on NTFS.
+  const launchRoot = path.join(
+    account.homedir,
+    process.platform === "win32"
+      ? ".CODEX-SECURITY-LAUNCHES"
+      : ".codex-security-launches",
+  );
+  await mkdir(launchRoot, { recursive: true, mode: 0o700 });
   const scans = [
     await configureScan(fixture.root, "inherited"),
-    await configureScan(fixture.root, "snapshot"),
+    await configureScan(fixture.root, "snapshot", launchRoot),
   ];
   const pinned = path.join(scans[1].ambient.CODEX_HOME, "snapshot.config.toml");
   const originalProfile = await readFile(pinned, "utf8");
@@ -2048,7 +2103,11 @@ async function testWorkerRuntimeSettings(t: TestContext) {
       syncBuiltinESMExports();
       await assert.rejects(scans[1].run(true), expected);
       assert.ok(temporaryProfile);
-      await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
+      await assert.rejects(fs.lstat(temporaryProfile), { code: "ENOENT" });
+      const snapshot = scans[1].ambient.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH!;
+      assert.deepEqual(await readdir(path.dirname(snapshot)), [
+        path.basename(snapshot),
+      ]);
       assert.equal(await readFile(pinned, "utf8"), originalProfile);
     }
   } finally {
@@ -2217,7 +2276,9 @@ async function testExternalProviderCredentialsReachWorker() {
               name: provider,
               base_url: `https://${provider}.example.test/v1`,
               wire_api: "responses",
-              env_key: key,
+              // The snapshot can spell the key differently on Windows. A
+              // header named OPENAI_API_KEY must never become CODEX_API_KEY.
+              env_key: process.platform === "win32" ? key.toLowerCase() : key,
               ...(headerKey === "OPENAI_API_KEY"
                 ? { requires_openai_auth: true }
                 : {}),
@@ -2259,29 +2320,28 @@ async function testExternalProviderCredentialsReachWorker() {
               }),
             );
           }
-          const invocation = await readJson(fixture.markerPath);
-          assert.equal(
-            invocation.providerKey ?? invocation.providerHeaders[key],
-            selectedKey,
-          );
-          assert.deepEqual(invocation.openaiAuthentication, accountHeaders);
-          assertFlagPair(invocation.argv, "--profile", profile);
-          assertConfigOverrides(invocation.argv, {
+          const { argv, providerHeaders, providerKey, openaiAuthentication } =
+            await readJson(fixture.markerPath);
+          if (turn === "resumed")
+            assert.deepEqual(argv.slice(-3), ["resume", "--", "prior"]);
+          assert.equal(providerHeaders[key], selectedKey);
+          assert.equal(providerKey, undefined);
+          assert.deepEqual(openaiAuthentication, accountHeaders);
+          assertFlagPair(argv, "--profile", profile);
+          assertConfigOverrides(argv, {
             model_provider: provider,
             "mcp_servers.codex-security.enabled": false,
             "responses_api_metadata.codex_security_worker_role":
               turn === "compare" ? "compare" : "discovery",
           });
 
-          await writeFile(
-            deepPath,
-            stringifyToml({
-              worker_runtime: {
-                ...settings,
-                environment: { [key]: "changed-snapshot-key" },
-              },
-            }),
-          );
+          if (turn === "fresh") {
+            settings.environment = { [key]: "changed-snapshot-key" };
+            await writeFile(
+              deepPath,
+              stringifyToml({ worker_runtime: settings }),
+            );
+          }
         }
       } finally {
         restore();
@@ -2571,15 +2631,10 @@ async function testWorkerWriterPreflight() {
 async function testDraftCallTracking() {
   await withWorkerFixture(async (fixture, prompt, output) => {
     const run = writerFixture(fixture.root, prompt, output);
+    await writeFile(prompt, "original prompt");
     const call = (status: string, server = "cs_artifacts") => ({
       type: status === "in_progress" ? "item.started" : "item.completed",
-      item: {
-        id: "draft",
-        type: "mcp_tool_call",
-        server,
-        tool: "record_codex_security_scan_draft",
-        status,
-      },
+      item: { ...failedArtifactTool, id: "draft", server, status },
     });
     for (const [events, expected] of [
       [[call("failed")], "failed"],
@@ -2588,8 +2643,8 @@ async function testDraftCallTracking() {
       [[call("failed"), call("completed")], "completed"],
     ] as const) {
       const input = "STREAM_EVENTS\n" + JSON.stringify(events);
-      await writeFile(prompt, input);
       const result = await run("resumed", input);
+      assert.equal(result.threadId, "resumed");
       assert.equal(result.draftCall, expected);
     }
   });

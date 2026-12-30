@@ -1,3 +1,4 @@
+import { git } from "./git-fixture.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -350,7 +351,7 @@ test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
     const { projectRoutes, requests, programs, bundle } = endpoints;
     using _server = endpoints.server;
     const repository = await temporaryDirectory();
-    execFileSync("git", ["init", "-q", repository]);
+    git(repository, "init", "-q");
     await writeFile(join(repository, "source.ts"), "export {};\n");
     const environment = keyEnvironment();
     const { managed, saved } = await endpoints.saveLogin(environment);
@@ -403,7 +404,7 @@ test("component planning keeps an ambient catalog login separate from the scan w
   ).toBe(false);
   requests.length = 0;
   const repository = await temporaryDirectory();
-  execFileSync("git", ["init", "-q", repository]);
+  git(repository, "init", "-q");
   await writeFile(join(repository, "source.ts"), "export {};\n");
   await expect(
     planComponents(repository, {

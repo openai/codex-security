@@ -18,7 +18,7 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import {
   resolveTrustedExecutable,
@@ -266,7 +266,42 @@ describe("multiscan", () => {
     ]);
   });
 
-  test("a completed receipt defers failed checkout cleanup to the next supervisor", async () => {
+  // Forge the opposite cleanup request while the real checkout and its marker
+  // are still present. Neither that checkout nor the other path may be removed.
+  async function rejectSwappedCleanup(
+    campaign: MultiscanOptions,
+    checkout: string,
+    completed: number,
+  ) {
+    const ledger = join(campaign.outputDir, "results.jsonl");
+    const saved = await readFile(ledger, "utf8");
+    const receipts = parseJsonLines(saved);
+    const id = basename(checkout);
+    const receipt = receipts.find(
+      (row) => row.id === id && row.status === "completed",
+    );
+    receipt.cleanupPending =
+      receipt.cleanupPending === "checkout" ? "recovery-checkout" : "checkout";
+    await writeFile(ledger, jsonLines(receipts) + "\n");
+    const path =
+      receipt.cleanupPending === "checkout"
+        ? ["checkouts", id]
+        : ["recovery-checkouts", id, `attempt-${receipt.attempt}`, id];
+    const other = join(campaign.outputDir, ...path);
+    await mkdir(other, { recursive: true, mode: 0o700 });
+    const note = join(other, "retained.txt");
+    await writeFile(note, "Keep this work.");
+    expect(await runMultiscan(campaign)).toMatchObject({
+      completed,
+      skipped: completed,
+      failed: 0,
+    });
+    expect(await readFile(note, "utf8")).toBe("Keep this work.");
+    await access(join(checkout, ".git"));
+    await writeFile(ledger, saved);
+  }
+
+  test("a completed receipt authorizes deferred cleanup only of its original checkout", async () => {
     const { paths } = await repositoryFixture("stubborn");
     const checkout = join(paths.output, "checkouts", "stubborn");
     const run = mock(completeRun);
@@ -291,17 +326,15 @@ describe("multiscan", () => {
         }),
       );
     }
+    await rejectSwappedCleanup(configured, checkout, 1);
     expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
     expect(run).toHaveBeenCalledTimes(1);
     await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  test("records recovery before cleanup and continues after failed removal without rewriting the receipt", async () => {
+  test("recovery records success before cleanup, continues on failure, and refuses swapped or linked checkouts", async () => {
     const { paths, source } = await repositoryFixture("stubborn");
-    await appendFile(
-      paths.input,
-      ["next", source.path, source.revision].join(",") + "\n",
-    );
+    await appendFile(paths.input, `next,${source.path},${source.revision}\n`);
     const initial = await runMultiscan(
       options(paths, client(rejecting("Interrupted scan")), { maxAttempts: 1 }),
     );
@@ -312,9 +345,7 @@ describe("multiscan", () => {
       "attempt-2",
       "stubborn",
     );
-    const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
-      () => {},
-    );
+    const progress = mock();
     const run = mock(completeRun);
     const configured = options(paths, client(run));
     let committed = "";
@@ -354,41 +385,24 @@ describe("multiscan", () => {
     expect(parseJsonLines(ledger.slice(committed.length))).toMatchObject([
       { id: "next", status: "completed" },
     ]);
-    await access(checkout);
-    expect(await runMultiscan(configured)).toMatchObject({ skipped: 2 });
-    expect(run).toHaveBeenCalledTimes(2);
-    await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  test("resumed cleanup refuses linked parents even with a valid checkout marker", async () => {
-    const { paths } = await repositoryFixture("done");
-    const run = mock(completeRun);
-    const configured = options(paths, client(run));
-    const root = join(paths.output, "recovery-checkouts");
-    const task = join(root, "done");
-    const checkout = join(task, "attempt-2", "done");
-    await runMultiscan(
-      options(paths, client(rejecting("Interrupted scan")), { maxAttempts: 1 }),
-    );
-    {
-      using _remove = failRemoval(checkout);
-      await runMultiscan({ ...configured, recoverScan: async () => undefined });
-    }
+    await rejectSwappedCleanup(configured, checkout, 2);
+    // Even with a valid marker and the correct receipt, both parents must be safe.
+    const task = dirname(dirname(checkout));
     const moved = join(paths.root, "outside");
-    for (const parent of [root, task]) {
+    for (const parent of [dirname(task), task]) {
       await rename(parent, moved);
       await linkDirectory(moved, parent);
       expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        skipped: 1,
+        completed: 2,
+        skipped: 2,
       });
       await access(join(checkout, ".git"));
       await rm(parent);
       await rename(moved, parent);
     }
-    expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
+    expect(await runMultiscan(configured)).toMatchObject({ skipped: 2 });
+    expect(run).toHaveBeenCalledTimes(2);
     await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(run).toHaveBeenCalledTimes(1);
   });
 
   test("recovers a dispatched checkout interrupted before its first scan output", async () => {
@@ -556,40 +570,45 @@ describe("multiscan", () => {
     }
   });
 
-  const oldOwner = {
-    pid: process.pid,
-    hostname: hostname(),
-    processStartedAt: performance.timeOrigin,
-    ownerId: 'previous: "owner"',
-  };
   test("keeps a live process lease and reclaims incomplete, legacy or foreign leases on expiry", async () => {
     const { paths } = await repositoryFixture("lease");
-    const configured = options(paths, client(completeRun));
     const lock = join(paths.output, ".lock");
-    const path = join(lock, "owner.json");
+    const configured = options(paths, client(completeRun));
+    const owner = {
+      pid: process.pid,
+      hostname: hostname(),
+      processStartedAt: performance.timeOrigin,
+      ownerId: 'previous: "owner"',
+    };
+    const ownerPath = join(lock, "owner.json");
     await mkdir(lock, { recursive: true, mode: 0o700 });
-    await writeFile(path, JSON.stringify(oldOwner));
-    await expire(path);
+    await writeFile(ownerPath, JSON.stringify(owner));
+    await expire(ownerPath);
     // No SQLite writer is present to hide a failure to recognize this process.
     await expect(runMultiscan(configured)).rejects.toThrow(alreadyRunning);
-    expect(await readFile(path, "utf8")).toBe(JSON.stringify(oldOwner));
-    await rm(path);
-    for (const owner of [
-      undefined,
-      { pid: process.pid },
-      { ...oldOwner, processStartedAt: performance.timeOrigin - 60_000 },
-      { ...oldOwner, hostname: hostname() + "-other" },
-      { ...oldOwner, pid: deadPid },
-    ]) {
+    expect(await readFile(ownerPath, "utf8")).toBe(JSON.stringify(owner));
+    await rm(ownerPath);
+    // Every resume must acquire the lease, even when the receipt is complete.
+    for (const [name, identity] of Object.entries({
+      incomplete: undefined,
+      legacy: { pid: process.pid },
+      reused: { ...owner, processStartedAt: performance.timeOrigin - 60_000 },
+      foreign: { ...owner, hostname: "other-host" },
+      missing: { ...owner, pid: deadPid },
+    })) {
       await mkdir(lock, { recursive: true, mode: 0o700 });
-      if (owner) await writeFile(path, JSON.stringify(owner));
-      await expect(runMultiscan(configured)).rejects.toThrow(alreadyRunning);
-      if (owner)
-        expect(await readFile(path, "utf8")).toBe(JSON.stringify(owner));
-      await expire(owner ? path : lock);
-      expect(await runMultiscan(configured)).toMatchObject({
+      const path = identity ? join(lock, "owner.json") : lock;
+      if (identity) await writeFile(path, JSON.stringify(identity));
+      await expect(runMultiscan(configured), name).rejects.toThrow(
+        alreadyRunning,
+      );
+      if (identity)
+        expect(await readFile(path, "utf8")).toBe(JSON.stringify(identity));
+      await expire(path);
+      expect(await runMultiscan(configured), name).toMatchObject({
         completed: 1,
-        skipped: owner ? 1 : 0,
+        skipped: identity ? 1 : 0,
+        failed: 0,
       });
       expect(
         (await readdir(paths.output)).filter((name) =>
@@ -598,27 +617,35 @@ describe("multiscan", () => {
       ).toEqual([]);
     }
   });
-  test("preserves malformed owners even after expiry", async () => {
+
+  test("preserves malformed lease owners byte for byte even after expiry", async () => {
     const { paths } = await repositoryFixture("ambiguous");
+    const configured = options(paths, client(completeRun));
     const lock = join(paths.output, ".lock");
     await mkdir(lock, { recursive: true, mode: 0o700 });
     const path = join(lock, "owner.json");
     for (const owner of [
+      `{"pid":${process.pid},"pid":${deadPid}}`,
       `{"pid":${process.pid},"p\\u0069d":${deadPid}}`,
       `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"first","ownerId":"second"}`,
+      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1e999,"ownerId":"previous"}`,
       Buffer.from(
         `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"\xff"}`,
         "latin1",
       ),
-      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1e999,"ownerId":"previous"}`,
     ]) {
       await writeFile(path, owner);
       await expire(path);
-      await expect(
-        runMultiscan(options(paths, client(completeRun))),
-      ).rejects.toThrow(/unrecognized multiscan lock|valid UTF-8/u);
+      await expect(runMultiscan(configured), String(owner)).rejects.toThrow(
+        typeof owner === "string"
+          ? "unrecognized multiscan lock"
+          : "valid UTF-8",
+      );
       expect(await readFile(path)).toEqual(Buffer.from(owner));
     }
+    await expect(
+      lstat(join(paths.output, "manifest.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("never reclaims a linked lock or unrelated lock contents", async () => {
@@ -1212,7 +1239,10 @@ describe("multiscan", () => {
           ? []
           : ["g:team/repo.git", "g:/srv/git/repo.git"]),
       ];
+      // A reachable unselected checkout with the exact pinned SHA is still forbidden.
+      const unselected = await repository(paths.root, "unselected");
       const blocked = [
+        unselected.path,
         "ext::test",
         "12::test",
         "C:\\source\\repo",
@@ -1225,7 +1255,7 @@ describe("multiscan", () => {
         "DOMAIN\\scanner@git.example.test:org/repo.git",
         "scanner@domain@git.example.test:org/repo.git",
       ];
-      const revision = "a".repeat(40);
+      const { revision } = unselected;
       process.env["GIT_ALLOW_PROTOCOL"] = "";
       process.env["GIT_CONFIG_COUNT"] = String(destinations.length);
       const rows = destinations.map((destination, index) => {
@@ -1254,30 +1284,6 @@ describe("multiscan", () => {
           error: expect.stringContaining(error),
         })),
       );
-    },
-  );
-
-  isolatedTest(
-    "a Git rewrite cannot substitute an unselected local checkout",
-    async () => {
-      const { paths, source } = await repositoryFixture("selected");
-      const remote = "https://mirror.example.test/sample";
-      await writeFile(
-        paths.input,
-        `id,repository,revision\nrepo,${remote},${source.revision}\n`,
-      );
-      process.env["GIT_CONFIG_COUNT"] = "1";
-      process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}.insteadOf`;
-      process.env["GIT_CONFIG_VALUE_0"] = remote;
-      const summary = await runMultiscan(
-        options(paths, client(completeRun), { maxAttempts: 1 }),
-      );
-      expect(await results(summary.resultsPath)).toMatchObject([
-        {
-          status: "failed",
-          error: expect.stringContaining("must resolve to HTTPS or SSH"),
-        },
-      ]);
     },
   );
 
@@ -1613,44 +1619,3 @@ test("recovery advances past an ordinary retry interrupted during checkout alloc
     "Retained interrupted checkout.\n",
   );
 });
-
-test.each([false, true])(
-  "a forged cleanup kind preserves retained work (recovered=%p)",
-  async (recover) => {
-    const { paths } = await repositoryFixture("cleanup-kind", "done");
-    const scans = mock<SecurityClient["run"]>(completeRun);
-    const configured = options(paths, client(scans), { maxAttempts: 1 });
-    if (recover) {
-      scans.mockRejectedValueOnce(new Error("Interrupted"));
-      expect((await runMultiscan(configured)).failed).toBe(1);
-    }
-    const { resultsPath } = await runMultiscan(
-      recover
-        ? { ...configured, recoverScan: async () => undefined }
-        : configured,
-    );
-    const receipts = await results(resultsPath);
-    const receipt = receipts.at(-1)!;
-    expect(receipt["status"]).toBe("completed");
-    receipt["cleanupPending"] = recover ? "checkout" : "recovery-checkout";
-    await writeFile(resultsPath, jsonLines(receipts) + "\n");
-    const other = recover
-      ? join(paths.output, "checkouts", "done")
-      : join(
-          paths.output,
-          "recovery-checkouts",
-          "done",
-          `attempt-${receipt["attempt"]}`,
-          "done",
-        );
-    await mkdir(other, { recursive: true, mode: 0o700 });
-    const retained = join(other, "retained.txt");
-    await writeFile(retained, "Keep this work.");
-    expect(await runMultiscan(configured)).toMatchObject({
-      completed: 1,
-      skipped: 1,
-      failed: 0,
-    });
-    expect(await readFile(retained, "utf8")).toBe("Keep this work.");
-  },
-);

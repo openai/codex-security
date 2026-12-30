@@ -1232,7 +1232,7 @@ for (const [kind, mode, digest] of [
     "ef022f152e521ecd776addfe710387f3cb68724d3c7218212ead069f3b723f4f",
   ],
 ]) {
-  test(`${kind} binds its snapshot and both revisions in the diff manifest`, async (t) => {
+  test(`${kind} binds its snapshot and both revisions in the manifest and threat model`, async (t) => {
     const f = await fixture(t, "diff");
     const revisions = { baseRevision: "base123", headRevision: "head456" };
     const snapshotDigest = "codex-security-snapshot/v1:sha256:" + digest;
@@ -1244,19 +1244,30 @@ for (const [kind, mode, digest] of [
         ...(kind === "working_tree" ? { contentDigest: snapshotDigest } : {}),
       },
     };
+    f.context.pluginRoot = path.resolve(import.meta.dirname, "../..");
     // A diff can reference a file deleted from the working tree.
-    const { draft, result } = await submittedDraft(f.context, input);
-    assert.equal(result.warnings, undefined);
-    assert.deepEqual(draft.manifest.scan.target, {
-      kind: "git_diff",
-      targetId: "target_example",
-      displayName: "example",
-      ...revisions,
-      snapshotDigest,
-    });
-    const saved = draft.reviewState;
+    assert.equal((await f.write(input)).warnings, undefined);
+    assert.deepEqual(
+      (await readJson(f.root, "scan-manifest.json")).scan.target,
+      {
+        kind: "git_diff",
+        targetId: "target_example",
+        displayName: "example",
+        ...revisions,
+        snapshotDigest,
+      },
+    );
+    const saved = await f.read();
     assert.equal(saved.mode, mode);
     assert.equal(saved.inventoryStrategy, "diff");
+    const document = await readFile(
+      path.join(f.root, "threatmodel.md"),
+      "utf8",
+    );
+    const lines = document.split("\n");
+    assert.ok(lines.includes("- Diff base: base123"));
+    assert.ok(lines.includes("- Revision: head456"));
+    assert.ok(lines.includes(`- Snapshot: ${snapshotDigest}`));
   });
 }
 

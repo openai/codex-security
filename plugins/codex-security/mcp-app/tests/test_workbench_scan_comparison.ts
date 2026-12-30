@@ -3,7 +3,8 @@ import { hash } from "node:crypto";
 import { appendFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { saveEnvironment } from "./support/environment.ts";
+import { reviewSurface } from "./scan-draft-fixture.ts";
+import { replaceEnvironment, saveEnvironment } from "./support/environment.ts";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { repositoryOrigin } from "../src/repository-origin.ts";
@@ -108,34 +109,42 @@ test(
     const pair = { beforeScanId: first, afterScanId: second };
     const reverse = { beforeScanId: second, afterScanId: first };
     t.after(saveEnvironment(["CODEX_SECURITY_MATCHING_PLAN_FORMAT"]));
-    const plan = (force = false) =>
-      listUnmatchedScanPairs(path, {
-        repository: linked,
-        force,
-        compact: false,
-      });
-    const compare = compareScans.bind(null, path);
-    const save = saveScanComparison.bind(null, path);
+    const plan = (options: { afterScanId?: string; force?: boolean } = {}) =>
+      command("list-unmatched-scan-pairs", { repository: linked, ...options });
+    type Request = Parameters<typeof compareScans>[1];
+    const read = (fields: Request) => compareScans(path, fields);
+    const compareCli = (fields: Request) => command("compare-scans", fields);
     await assert.rejects(
-      command("compare-scans", { ...pair, requireMatches: true }),
+      compareCli({ ...pair, requireMatches: true }),
       /No saved matches/,
     );
     process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT = "compact";
-    const compact = await command("list-unmatched-scan-pairs", {
-      repository: linked,
-      afterScanId: second,
-    });
+    const compact = await plan({ afterScanId: second });
     assert.deepEqual(
       Object.keys(compact.findingsByScanId).sort(),
       [first, second].sort(),
     );
     assert.equal(compact.batches.length, 1);
-    assert.equal(compact.batches[0].afterFindings, undefined);
-    const initial = await compare({
+    const [selected] = compact.batches;
+    const [predecessor] = selected.beforeScans;
+    assert.equal(selected.afterScanId, second);
+    assert.equal(selected.saveIfMissing, true);
+    assert.equal(selected.supportsBatchSave, true);
+    assert.deepEqual(predecessor.crossModeOccurrenceIds, ["a", "d"]);
+    assert.equal(selected.afterFindings, undefined);
+    assert.equal(predecessor.findings, undefined);
+    const ids = (id: string) =>
+      compact.findingsByScanId[id].map(
+        (finding: { occurrenceId: string }) => finding.occurrenceId,
+      );
+    assert.deepEqual(ids(predecessor.scanId), ["a", "b", "c"]);
+    assert.deepEqual(ids(second), ["d", "e", "f"]);
+    delete process.env.CODEX_SECURITY_MATCHING_PLAN_FORMAT;
+    const initial = await compareCli({
       ...pair,
       includeMatchingInputs: "if-missing",
     });
-    assert.ok("saveIfMissing" in initial && initial.matchingInputs);
+    assert.equal(initial.matchingCached, false);
     assert.equal(initial.saveIfMissing, true);
     assert.equal(initial.summary.resolved, 0);
     assert.equal(initial.summary.not_observed, 2);
@@ -153,7 +162,7 @@ test(
       for (const covered of [false, true]) {
         const diffPaths = [covered ? "fixture.py" : "docs.md", "vendor/包.py"];
         setInventory.run("diff", kind, JSON.stringify({ diffPaths }), second);
-        const { summary } = await compare(pair);
+        const { summary } = await read(pair);
         assert.equal(summary.resolved, 0);
         assert.equal(summary.not_observed, covered ? 2 : 0);
         assert.equal(summary.unknown, covered ? 1 : 3);
@@ -170,7 +179,7 @@ test(
     );
     for (const spelling of ["vendor/x.py", "./vendor/x.py", "vendor//x.py"]) {
       setLocation.run(spelling);
-      const { summary } = await compare(pair);
+      const { summary } = await read(pair);
       assert.equal(summary.resolved, 0);
       assert.equal(summary.unknown, 2);
     }
@@ -197,12 +206,15 @@ test(
       ],
     };
     const fields = { ...pair, matchesJson: JSON.stringify(matches) };
-    const bytes = () =>
+    const bytes = ({ beforeScanId, afterScanId } = pair) =>
       db
         .prepare(
           "SELECT result_json FROM scan_comparisons WHERE before_scan_id=? AND after_scan_id=?",
         )
-        .get(first, second)?.result_json;
+        .get(beforeScanId, afterScanId)?.result_json;
+    type Save = Parameters<typeof saveScanComparison>[1];
+    const save = (request: Save) => saveScanComparison(path, request);
+    const saveCli = (request: Save) => command("save-scan-comparison", request);
     const result = await save({ ...fields, saveIfMissing: true });
     const saved = bytes();
     assert.ok("summary" in result);
@@ -212,6 +224,8 @@ test(
       4,
     );
     assert.equal(saved, fields.matchesJson);
+    assert.deepEqual(result, await saveCli(fields));
+    assert.equal(bytes(), saved);
     const overwrite = db.prepare(
       "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
     );
@@ -220,7 +234,7 @@ test(
       matches: [{ ...matches.matches[0], beforeOccurrenceIds: ["d"] }],
     };
     overwrite.run(JSON.stringify(stale), first, second);
-    await assert.rejects(compare(pair), /must identify distinct scan findings/);
+    await assert.rejects(read(pair), /must identify distinct scan findings/);
     overwrite.run(saved!, first, second);
     for (const [changed, error] of [
       [
@@ -251,34 +265,52 @@ test(
     assert.equal(bytes(), extended);
     await save(fields);
     assert.equal(bytes(), saved);
-    const cached = await command("compare-scans", {
+    const cached = await compareCli({
       ...pair,
       requireMatches: true,
       includeMatchingInputs: "if-missing",
     });
     assert.equal(cached.matchingCached, true);
     assert.equal(cached.matchingInputs, undefined);
-    const next = await plan();
-    assert.equal(next.skippedPairs, 1);
-    assert.deepEqual(
-      next.batches.map((b) => b.afterScanId),
-      [third],
-    );
-    assert.deepEqual(next.batches[0].knownFindingGroups, [
-      ["a", "b", "d", "e"],
-    ]);
+    assert.equal(cached.summary.reopened, 1);
+    const groups = [["a", "b", "d", "e"]];
+    const history = await compareCli({
+      beforeScanId: second,
+      afterScanId: third,
+      includeMatchingInputs: "always",
+    });
+    assert.deepEqual(history.matchingInputs.knownFindingGroups, groups);
+    const next = await plan({ afterScanId: third });
+    assert.equal(next.batches[0].afterFindings[0].occurrenceId, "g");
+    assert.deepEqual(next.batches[0].knownFindingGroups, groups);
+    // Both seals must be healthy for their order to affect matching.
+    const [later, earlier] = [first, second].sort();
+    const setStart = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
+    setStart.run("2026-06-01T00:00:00.000000002Z", later);
+    setStart.run("2026-06-01T00:00:00.000000001Z", earlier);
+    const forced = await listUnmatchedScanPairs(path, {
+      repository: linked,
+      force: true,
+    });
+    assert.equal(forced.batches[0].afterScanId, later);
+    assert.equal(forced.batches[0].beforeScans[0].scanId, earlier);
+    assert.equal(forced.batches[0].saveIfMissing, false);
+
+    assert.equal(forced.batches[1].knownFindingGroups, undefined);
     await assert.rejects(
       save({ ...fields, saveIfMissing: true }),
       /already saved/,
     );
     await assert.rejects(
-      compare({ ...reverse, requireMatches: true }),
+      read({ ...reverse, requireMatches: true }),
       /wrong order/,
     );
     // Guards also cover comparisons written with different whitespace.
     const historical = JSON.stringify(matches, null, 2);
-    overwrite.run(historical, first, second);
-    const reversePlan = await command("compare-scans", {
+    db.prepare(
+      "UPDATE scan_comparisons SET result_json=? WHERE before_scan_id=? AND after_scan_id=?",
+    ).run(historical, first, second);
+    const reversePlan = await compareCli({
       ...reverse,
       includeMatchingInputs: "always",
     });
@@ -288,7 +320,7 @@ test(
     const empty = { matches: [], uncertain: [] };
     const reversed = { ...reverse, matchesJson: JSON.stringify(empty) };
     await assert.rejects(
-      command("save-scan-comparison", {
+      saveCli({
         ...reversed,
         expectedReverseHash: "stale",
       }),
@@ -308,59 +340,51 @@ test(
         comparisons: { [first]: empty, [second]: secondPayload },
       }),
     });
-    const savedBefore = () =>
+    const invalid = batch(matches);
+    await assert.rejects(saveCli(invalid), /distinct scan findings/);
+    assert.equal(
       db
-        .prepare(
-          "SELECT before_scan_id FROM scan_comparisons WHERE after_scan_id=?",
-        )
-        .all(third)
-        .map((row) => row.before_scan_id);
-    await assert.rejects(save(batch(matches)), /distinct scan findings/);
-    assert.deepEqual(savedBefore(), []);
+        .prepare("SELECT 1 FROM scan_comparisons WHERE after_scan_id=?")
+        .get(third),
+      undefined,
+    );
     await save({
       beforeScanId: second,
       afterScanId: third,
       matchesJson: JSON.stringify(empty),
     });
     const guarded = { ...batch(empty), saveIfMissing: true };
-    await assert.rejects(
-      command("save-scan-comparison", guarded),
-      /already saved/,
+    await assert.rejects(saveCli(guarded), /already saved/);
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM scan_comparisons WHERE after_scan_id=?",
+        )
+        .get(third)!.n,
+      1,
     );
-    assert.deepEqual(savedBefore(), [second]);
-    assert.deepEqual(await command("save-scan-comparison", batch(empty)), {
+    assert.deepEqual(await saveCli(batch(empty)), {
       saved: 2,
     });
-    assert.deepEqual((await plan()).batches, []);
-
-    // The earlier scan can have a larger ID even within one microsecond.
-    const [a, b] = [first, second].sort();
-    const setStart = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
-    setStart.run("2026-06-01T00:00:00.000000002Z", a);
-    setStart.run("2026-06-01T00:00:00.000000001Z", b);
-    const forced = await plan(true);
-    assert.deepEqual(
-      forced.batches.map((item) => item.afterScanId),
-      [a, third],
-    );
-    assert.equal(forced.batches[0].saveIfMissing, false);
+    const cachedPlan = await listUnmatchedScanPairs(path, {
+      repository: linked,
+    });
+    assert.equal(cachedPlan.skippedPairs, 3);
+    assert.deepEqual(cachedPlan.batches, []);
 
     const dir = db
       .prepare("SELECT scan_dir FROM scans WHERE id=?")
       .get(second)!.scan_dir;
     await appendFile(join(String(dir), "scan-manifest.json"), "\n");
-    await assert.rejects(compare(pair), /manifest changed after completion/);
+    await assert.rejects(read(pair), /manifest changed after completion/);
     await assert.rejects(save(fields), /manifest changed after completion/);
     assert.equal(bytes(), undefined);
 
     // A malformed seal in a linked worktree cannot block the healthy pair.
     await writeFile(join(String(dir), "scan-manifest.json"), "{");
-    await assert.rejects(compare(pair), /invalid JSON/);
+    await assert.rejects(read(pair), /invalid JSON/);
     await assert.rejects(save(fields), /invalid JSON/);
-    const pending = await command("list-unmatched-scan-pairs", {
-      repository: linked,
-      force: true,
-    });
+    const pending = await plan({ force: true });
     assert.equal(pending.unavailableScans, 1);
     assert.equal(pending.batches.length, 1);
     assert.equal(pending.batches[0].afterScanId, third);
@@ -384,10 +408,15 @@ test(
       third,
     );
     await assert.rejects(
-      compare({ ...pair, afterScanId: third }),
+      read({ ...pair, afterScanId: third }),
       /Only sealed scans/,
     );
-    assert.deepEqual((await plan(true)).batches, []);
+    const unsealed = await listUnmatchedScanPairs(path, {
+      repository: linked,
+      force: true,
+    });
+    assert.equal(unsealed.unavailableScans, 2);
+    assert.deepEqual(unsealed.batches, []);
 
     // Clones with equivalent remotes can be compared explicitly. Automatic
     // plans must continue to use the local checkout generation.
@@ -406,31 +435,27 @@ test(
     ).run(fourth);
     const explicit = { beforeScanId: first, afterScanId: fourth };
     const record = { ...explicit, matchesJson: JSON.stringify(empty) };
-    git(
-      "-C",
-      clone,
-      "remote",
-      "set-url",
-      "origin",
-      "git@git.bücher.example:owner/other",
-    );
-    await assert.rejects(compare(explicit), /same repository target/);
+    const setOrigin = (checkout: string, url: string) =>
+      git("-C", checkout, "remote", "set-url", "origin", url);
+    setOrigin(clone, "git@git.bücher.example:owner/project");
+    await assert.rejects(read(explicit), /same repository target/);
     await assert.rejects(save(record), /same repository target/);
-    git(
-      "-C",
-      clone,
-      "remote",
-      "set-url",
-      "origin",
-      "git@GIT.BÜCHER.EXAMPLE:owner/project",
-    );
-    const comparison = await compare({
+    assert.equal(bytes(explicit), undefined);
+    setOrigin(clone, "git@GIT.BÜCHER.EXAMPLE:owner/project.git");
+    const comparison = await compareCli({
       ...explicit,
       includeMatchingInputs: "always",
     });
     assert.equal(comparison.summary.new, 1);
-    assert.ok("matchingInputs" in comparison && comparison.matchingInputs);
     assert.equal(comparison.matchingInputs.crossModeOccurrenceIds, undefined);
+    setOrigin(targetPath, "https://[2001:db8::1]/owner/project.git");
+    for (const remote of [
+      "ssh://git@[2001:0db8::1]:22/owner/project.git",
+      "git@[2001:db8::1]:owner/project.git",
+    ]) {
+      setOrigin(clone, remote);
+      assert.deepEqual((await read(explicit)).summary, comparison.summary);
+    }
     const savedResult = await save(record);
     assert.ok("summary" in savedResult);
     assert.deepEqual(savedResult.summary, comparison.summary);
@@ -440,7 +465,9 @@ test(
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
       fourth,
     );
-    await assert.rejects(compare(explicit), /same repository target/);
+    await assert.rejects(read(explicit), /same repository target/);
+    await assert.rejects(save(record), /same repository target/);
+    assert.equal(bytes(explicit), record.matchesJson);
   },
 );
 
@@ -483,15 +510,42 @@ test("SSH URLs decode repository paths once and SCP paths stay literal", () => {
   );
 });
 
+test("only known providers treat .git as a repository alias", () => {
+  for (const host of [
+    "GITHUB.COM",
+    "tenant.ghe.com",
+    "gitlab.com.",
+    "bitbucket.org",
+  ]) {
+    const project = repositoryOrigin(`https://${host}/team/repo`);
+    assert.ok(project);
+    assert.equal(repositoryOrigin(`git@${host}:team/repo.git`), project);
+    assert.notEqual(
+      repositoryOrigin(`https://${host}:8443/team/repo.git`),
+      project,
+    );
+  }
+  for (const host of ["example.test", "github.com.example.test"]) {
+    const project = repositoryOrigin(`https://${host}/team/repo.git`);
+    assert.ok(project);
+    assert.notEqual(repositoryOrigin(`https://${host}/team/repo`), project);
+    assert.equal(
+      repositoryOrigin(`ssh://git@${host}/team/repo%2Egit`),
+      project,
+    );
+  }
+});
+
 test("HTTPS origin matching keeps escaped dot segments distinct", () => {
   const origin = (path: string) =>
-    repositoryOrigin("https://example.test/" + path);
+    repositoryOrigin("https://github.com/" + path);
   for (const segment of ["%2e%2e", "%2E.", ".%2e"]) {
     assert.notEqual(origin(`team/${segment}/repo`), origin("team/../repo"));
     assert.notEqual(origin(`team/${segment}/repo`), origin("repo"));
   }
   assert.notEqual(origin("team/%2e/repo"), origin("team/./repo"));
   assert.notEqual(origin("team/%2e/repo"), origin("team/repo"));
+  assert.ok(origin(".git"));
   assert.notEqual(origin("team/%2e.git"), origin("team/."));
   assert.notEqual(origin("team/%2e%2E.git"), origin("team/.."));
   assert.equal(origin("team/repo%2Ename"), origin("team/repo.name"));
@@ -501,21 +555,21 @@ test("remote matching folds only host names and ignores credentials and default 
   const project = repositoryOrigin("git@example.invalid:Org/project");
   assert.ok(project);
   for (const remote of [
-    "https://user:secret@EXAMPLE.invalid:443/Org/project.git",
+    "https://user:secret@EXAMPLE.invalid:443/Org/project",
     "ssh://git@example.invalid:22/Org/project/",
     "ssh://user@realm@example.invalid/Org/project",
     "user@realm@example.invalid:Org/project",
   ])
     assert.equal(repositoryOrigin(remote), project);
   for (const remote of [
-    "https://example.invalid/org/project.git",
-    "ssh://example.invalid:2022/Org/project.git",
+    "https://example.invalid/org/project",
+    "ssh://example.invalid:2022/Org/project",
   ])
     assert.notEqual(repositoryOrigin(remote), project);
   const interior = "/".repeat(80000);
   assert.equal(
     repositoryOrigin(`https://example.invalid///Org${interior}project.git///`),
-    JSON.stringify(["example.invalid", `Org${interior}project`]),
+    JSON.stringify(["example.invalid", `Org${interior}project.git`]),
   );
   assert.equal(
     repositoryOrigin("[::1]:Org/project"),
@@ -532,15 +586,12 @@ test("remote matching folds only host names and ignores credentials and default 
     repositoryOrigin("https://git.b%C3%BCcher.example/Org/project"),
     escaped,
   );
-  const ipv6 = repositoryOrigin("https://[2001:db8::1]/Org/project.git");
-  assert.ok(ipv6);
   assert.equal(
-    repositoryOrigin("ssh://git@[2001:0db8::1]:22/Org/project"),
-    ipv6,
+    repositoryOrigin("ssh://git@[::1]:22/Org/project"),
+    repositoryOrigin("https://[::1]/Org/project"),
   );
-  assert.equal(repositoryOrigin("git@[2001:db8::1]:Org/project.git"), ipv6);
   for (const remote of [
-    "https://user:secret@GIT.BÜCHER.EXAMPLE:443/Org/project.git",
+    "https://user:secret@GIT.BÜCHER.EXAMPLE:443/Org/project",
     "ssh://git@git.bücher.example:22/Org/project/",
   ])
     assert.equal(repositoryOrigin(remote), unicode);
@@ -579,6 +630,10 @@ test(
       git,
       registerDraft,
     } = await createRemediationHistory(t, occurrenceId, "cause");
+    t.after(replaceEnvironment({ CODEX_HOME: join(state, "../codex-home") }));
+    const { completionCommand } = await importPluginSource(
+      "src/workbench/scan-completion.ts",
+    );
     const site =
       db.prepare(`INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,sort_order)
       VALUES (?, ?, 1, 1, ?)`);
@@ -609,12 +664,7 @@ test(
       draft.scan.reviewState.explicitExclusions = [];
       if (followUp)
         draft.scan.reviewState.surfaces = [
-          {
-            id: "boundary",
-            label: "Boundary",
-            disposition: "needs_follow_up",
-            receiptRefs: [],
-          },
+          reviewSurface("boundary", "Boundary", "needs_follow_up"),
         ];
       if (deferred)
         draft.scan.reviewState.deferred = [
@@ -626,7 +676,7 @@ test(
           },
         ];
       await writeJson(manifest, draft);
-      await command("complete-scan", { scanId });
+      await completionCommand(db, state, "complete-scan", { scanId });
       return scanId;
     }
     const afterScanId = await finish("after");

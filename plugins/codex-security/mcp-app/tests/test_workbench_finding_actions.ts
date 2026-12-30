@@ -50,15 +50,17 @@ test(
       cliDb: db,
       state,
       command,
+      inProcess,
       scanId,
       scanDir,
     } = await createRemediationHistory(t, occurrenceId, { summary: "cause" });
+    // Each action crosses the packaged CLI once. Repeated calls use the same parser in process.
     function act(
       name: string,
       fields: Record<string, string | number>,
       error?: RegExp,
     ) {
-      const result = command(name, { occurrenceId, ...fields });
+      const result = inProcess(name, { occurrenceId, ...fields });
       return error ? assert.rejects(result, error) : result;
     }
     const decisions = db.prepare("SELECT count(*) n FROM finding_decisions");
@@ -76,14 +78,18 @@ test(
       closeReason: "false_positive",
       note: "  reviewed  ",
     };
-    const request = { requestId: randomUUID(), actionToken: randomUUID() };
+    const request = {
+      occurrenceId,
+      requestId: randomUUID(),
+      actionToken: randomUUID(),
+    };
     db.exec("UPDATE scans SET status='running'");
     await act(generate, request, /successfully completed scans/);
     assert.equal(attempts.get()!.n, 0);
     db.exec("UPDATE scans SET status='complete'");
     const retry = { ...request, actionToken: randomUUID() };
 
-    const grant = { scanId, occurrenceId, ...request };
+    const grant = { scanId, ...request };
     function assigned(fields: Record<string, string> = grant) {
       return pipedWorkbench(state, "get-scan", fields);
     }
@@ -117,7 +123,7 @@ test(
       assert.equal(scan.findings[0].triage.note, "reviewed");
     }
     await act(triage, { ...closed, note: " " }, /Explain why/);
-    await act(triage, closed);
+    await command(triage, { occurrenceId, ...closed });
     await act(triage, closed);
     assert.equal(decisions.get()!.n, 3);
     await act(generate, request, /Reopen this finding/);
@@ -126,9 +132,9 @@ test(
     await act(generate, request, /successfully completed scans/);
     assert.equal(attempts.get()!.n, 0);
     db.exec("UPDATE scans SET status='complete'");
-    await act(generate, request);
+    await command(generate, request);
     await act(cancel, retry, /different action token/);
-    await act(cancel, request);
+    await command(cancel, request);
     await act(cancel, request);
     assert.equal(attempts.get()!.n, 0);
     await act(generate, request);
@@ -156,10 +162,10 @@ test(
     await act(triage, closed, /pending remediation operation/);
     await act(claim, retry, /owned by another panel/);
     await act(deliver, retry, /no longer owned/);
-    await act(deliver, request);
+    await command(deliver, request);
     await act(claim, retry, /execution lease/);
-    await act("release-finding-remediation-claim", request);
-    assert.equal((await act(claim, retry)).actionToken, retry.actionToken);
+    await command("release-finding-remediation-claim", request);
+    assert.equal((await command(claim, retry)).actionToken, retry.actionToken);
     assert.throws(() => assigned(), /no longer owned/);
     await act(cancel, request, /different action token/);
 
@@ -185,7 +191,7 @@ test(
     await writePrivateFile(patchPath, "tampered");
     await act(action, apply, /Patch digest/);
     await writePrivateFile(patchPath, patch);
-    await act(action, apply);
+    await command(action, apply);
     await act(action, apply);
     await act(cancel, request);
 

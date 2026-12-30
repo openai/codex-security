@@ -1,6 +1,13 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmod, cp, mkdir, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  cp,
+  mkdir,
+  readFile,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { PLUGIN_ROOT as pluginRoot } from "./plugin-root.js";
 import {
@@ -81,7 +88,9 @@ test("campaign recovery distinguishes invalid registrations from unavailable his
   }
 });
 
-async function fixture(registerOnly = false) {
+async function fixture(
+  outcome: "empty" | "interrupted" | "findings" = "empty",
+) {
   const root = await temporaryDirectory();
   const { path: source, revision } = await repository(root, "source");
   const state = join(root, "state");
@@ -113,7 +122,7 @@ async function fixture(registerOnly = false) {
           config,
           checkout,
           scan,
-          registerOnly ? "interrupted" : "empty",
+          outcome,
         );
       }),
   };
@@ -141,34 +150,31 @@ async function fixture(registerOnly = false) {
   };
 }
 
-test("concurrent campaigns retain independent authority during replay and recovery", async () => {
+test("concurrent campaigns retain independent invocation authority during reuse and recovery", async () => {
   const ambientState = process.env["CODEX_SECURITY_STATE_DIR"];
   const campaigns = await Promise.all([fixture(), fixture()]);
-  async function runBoth(skipped: number) {
+  const runBoth = async (skipped: number) => {
     await Promise.all(
       campaigns.map(({ expectCompleted }) => expectCompleted(skipped)),
     );
     expect(campaigns.map(({ runs }) => runs())).toEqual([1, 1]);
     expect(process.env["CODEX_SECURITY_STATE_DIR"]).toBe(ambientState);
-  }
+  };
   await runBoth(0);
   await runBoth(1);
-  const recovered: string[] = [];
+  let recovered = 0;
   for (const { ledger, options, scanDir } of campaigns) {
+    const [receipt] = await results(ledger);
     await writeFile(ledger, "");
-    options.recoverScan = async (directory) => {
-      expect(directory).toBe(scanDir);
-      recovered.push(scanDir);
-      return {
-        ...(await loadContract(scanDir, { pluginRoot })),
-        cost: null,
-      };
+    options.recoverScan = async (path, { scanId }) => {
+      recovered++;
+      expect(path).toBe(scanDir);
+      expect(receipt?.["scanId"]).toBe(scanId);
+      return { alreadyCompleted: true, cost: null };
     };
   }
   await runBoth(0);
-  expect(recovered.sort()).toEqual(
-    campaigns.map(({ scanDir }) => scanDir).sort(),
-  );
+  expect(recovered).toBe(2);
 });
 
 function registration(databasePath: string, scanDir: string) {
@@ -196,7 +202,7 @@ for (const registerOnly of [false, true]) {
         scanDir,
         manifestPath,
         amendReceipt,
-      } = await fixture(registerOnly);
+      } = await fixture(registerOnly ? "interrupted" : "empty");
       expect(await run()).toMatchObject({
         completed: registerOnly ? 0 : 1,
         failed: registerOnly ? 1 : 0,
@@ -223,16 +229,12 @@ for (const registerOnly of [false, true]) {
         error: "Synthetic interruption after registration or completion.",
       });
       let recovered = 0;
-      options.recoverScan = async (path) => {
+      options.recoverScan = async (path, { scanId }) => {
         recovered++;
-        if (registerOnly) return undefined;
-        return {
-          ...(await loadContract(path, {
-            pluginRoot,
-            expectedScanId: registered.id,
-          })),
-          cost: null,
-        };
+        expect(path).toBe(scanDir);
+        expect(scanId).toBe(registered.id);
+        if (!registerOnly) return { alreadyCompleted: true, cost: null };
+        return undefined;
       };
       const freshRevisions: string[] = [];
       options.createSecurity = () =>
@@ -255,9 +257,12 @@ for (const registerOnly of [false, true]) {
 }
 
 test("a receipt cannot apply another scan mode's failure policy", async () => {
-  const { options, run, amendReceipt } = await fixture();
+  const { options, run, amendReceipt, scanDir } = await fixture("findings");
   options.scanOptionsByMode = { deep: { failureSeverity: "high" } };
   expect(await run()).toMatchObject({ policyFailed: false });
+  expect(await readJson(join(scanDir, "findings.json"))).toMatchObject({
+    findings: [{ severity: { level: "high" } }],
+  });
   await amendReceipt({ policyFailed: true });
   expect(await run()).toMatchObject({
     completed: 1,
@@ -265,21 +270,6 @@ test("a receipt cannot apply another scan mode's failure policy", async () => {
     policyFailed: false,
   });
 });
-
-test.each([false, true])(
-  "a receipt naming another scan cannot authorize reuse (recover=%p)",
-  async (recover) => {
-    const { options, amendReceipt, expectCompleted, runs } = await fixture();
-    await expectCompleted();
-    await amendReceipt({ scanId: "different-scan" });
-    if (recover)
-      options.recoverScan = rejecting(
-        "The contradictory receipt must not authorize recovery.",
-      );
-    await expectCompleted();
-    expect(runs()).toBe(2);
-  },
-);
 
 test("a cleaned checkout preserves normalized campaign exclusions", async () => {
   const { options, expectCompleted, runs } = await fixture();
@@ -319,53 +309,65 @@ function configurationDigest({
   });
 }
 
-test.each(["prompt", "configuration", "legacy", "seal", "seal with --recover"])(
-  "registered campaign rejects editable %s reuse authority",
+test.each(["prompt", "configuration", "legacy"] as const)(
+  "registered campaign requires explicit recovery to replace unverified %s settings",
   async (kind) => {
-    const {
-      options,
-      expectCompleted,
-      run,
-      runs,
-      manifestPath,
-      databasePath,
-      scanDir,
-    } = await fixture();
-    await expectCompleted();
-    const campaign = await readJson<Record<string, unknown>>(manifestPath);
-    if (kind === "prompt") {
-      options.scanPrompt = "Different requested instructions.";
-      campaign["scanPrompt"] = options.scanPrompt;
-    } else if (kind === "configuration") {
-      options.config.codexOverrides = { analytics: { enabled: false } };
-      campaign["configurationDigest"] = configurationDigest(options);
-    } else if (kind === "legacy") {
-      using database = new Database(databasePath);
+    const campaign = await fixture();
+    const { options, ledger, manifestPath } = campaign;
+    await campaign.expectCompleted();
+    if (kind === "legacy") {
+      using database = new Database(campaign.databasePath);
       database.run(
         "UPDATE scans SET recipe_json = json_remove(recipe_json, '$.scanRequestDigest')",
       );
     } else {
-      const path = join(scanDir, "scan-manifest.json");
-      const scan = await readJson<{ scan: Record<string, unknown> }>(path);
-      scan.scan["extensions"] = { syntheticChanged: true };
-      await writeJson(path, scan);
-      // The bundle is still internally sealed, but no longer the registered manifest bytes.
-      await loadContract(scanDir, { pluginRoot });
+      const manifest = await readJson<Record<string, unknown>>(manifestPath);
+      if (kind === "prompt") {
+        options.scanPrompt = "Different requested instructions.";
+        manifest["scanPrompt"] = options.scanPrompt;
+      } else {
+        options.config.codexOverrides = { analytics: { enabled: false } };
+        manifest["configurationDigest"] = configurationDigest(options);
+      }
+      await writeJson(manifestPath, manifest);
     }
-    await writeJson(manifestPath, campaign);
-    if (kind !== "seal" && kind !== "seal with --recover") {
-      await expect(run()).rejects.toThrow("--recover");
-      expect(runs()).toBe(1);
-    }
-    const recover = mock(
-      rejecting("Unverified settings must not reach recovery."),
+    const receipt = await readFile(ledger);
+    await expect(campaign.run()).rejects.toThrow("--recover");
+    expect(campaign.runs()).toBe(1);
+    expect(await readFile(ledger)).toEqual(receipt);
+    options.recoverScan = rejecting(
+      "Unverified settings must not reach recovery.",
     );
-    if (kind !== "seal") options.recoverScan = recover;
-    await expectCompleted();
-    expect(recover).not.toHaveBeenCalled();
-    expect(runs()).toBe(2);
+    await campaign.expectCompleted();
+    expect(campaign.runs()).toBe(2);
   },
 );
+
+for (const kind of ["scan ID", "manifest seal"] as const) {
+  test.each([false, true])(
+    `an unregistered ${kind} cannot authorize reuse (recover=%p)`,
+    async (recover) => {
+      const { options, amendReceipt, expectCompleted, runs, scanDir } =
+        await fixture();
+      await expectCompleted();
+      if (kind === "scan ID") await amendReceipt({ scanId: "different-scan" });
+      else {
+        const path = join(scanDir, "scan-manifest.json");
+        const scan = await readJson<{ scan: Record<string, unknown> }>(path);
+        scan.scan["extensions"] = { syntheticChanged: true };
+        await writeJson(path, scan);
+        // The bundle is still internally sealed, but no longer the registered manifest bytes.
+        await loadContract(scanDir, { pluginRoot });
+      }
+      if (recover)
+        options.recoverScan = rejecting(
+          "Unverified results must not reach recovery.",
+        );
+      await expectCompleted();
+      expect(runs()).toBe(2);
+    },
+  );
+}
 
 test.skipIf(process.platform === "win32")(
   "a cleaned checkout preserves physical scope identity",
@@ -402,15 +404,15 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test("a saved batch reservation can be reused with a lower or absent invocation budget", async () => {
+test("a saved batch reservation can be reused with a smaller or absent invocation budget", async () => {
   const { options, expectCompleted, runs } = await fixture();
   options.maxTotalCostUsd = 6;
   await expectCompleted();
-  for (const budget of [3, undefined]) {
-    options.maxTotalCostUsd = budget;
-    await expectCompleted(1);
-    expect(runs()).toBe(1);
-  }
+  options.maxTotalCostUsd = 3;
+  await expectCompleted(1);
+  delete options.maxTotalCostUsd;
+  await expectCompleted(1);
+  expect(runs()).toBe(1);
 });
 
 test.each([
@@ -472,23 +474,25 @@ test.each([
       );
       if (alias)
         expect(recipe?.["excludePaths"]).toEqual(["alias/skip", "src/skip"]);
+      const target = alias
+        ? { paths: [join(repository, "alias")] }
+        : "repository";
       expect(recipe?.["scanRequestDigest"]).toBe(
-        alias
-          ? scanRequestDigest(config, options, repository)
-          : workflowDigest({
-              config,
-              options: { ...options, target: "repository" },
-            }),
+        workflowDigest({ config, options: { ...options, target } }),
       );
       expect(recipe?.["maxCostUsd"]).toBe(maxCostUsd);
       if (maxCostUsd === undefined)
         expect(recipe).not.toHaveProperty("scanRequestMaxCostUsd");
       else expect(recipe?.["scanRequestMaxCostUsd"]).toBe(maxCostUsd);
       expect(recipe?.["scanRequestDigest"]).not.toBe(
-        scanRequestDigest(config, {
-          ...options,
-          validationPrompt: "Different verification instructions.",
-        }),
+        scanRequestDigest(
+          config,
+          {
+            ...options,
+            validationPrompt: "Different verification instructions.",
+          },
+          repository,
+        ),
       );
     } finally {
       await client.close();
@@ -496,7 +500,18 @@ test.each([
   },
 );
 
-test("partial coverage and retained work are readable after completion or interruption", async () => {
+test.each([
+  "duplicate-resolved",
+  "active-id",
+  "active-candidate",
+  "nested-legacy",
+  "reachability-legacy",
+  "duplicate-legacy-catalog",
+  "partial",
+  "failed",
+  "canceled",
+  "interrupted",
+] as const)("checks sealed recovery coverage for %s", async (kind) => {
   const root = await temporaryDirectory();
   const scanDir = join(root, "scan");
   await cp(join(pluginRoot, "examples/legacy-completed-scan"), scanDir, {
@@ -505,27 +520,65 @@ test("partial coverage and retained work are readable after completion or interr
   await chmod(scanDir, 0o700);
   const read = (name: string) =>
     readJson<ReturnType<typeof JSON.parse>>(join(scanDir, name + ".json"));
-  const manifest = await read("scan-manifest");
-  const coverage = await read("coverage");
+  const manifest = await read("scan-manifest"),
+    coverage = await read("coverage"),
+    findings = await read("findings");
   coverage.completeness = "partial";
-  coverage.deferred = [
-    { id: "still-open", reason: "Retained work after stop." },
-  ];
-  coverage.surfaces[0].disposition = "needs_follow_up";
-  await writeJson(join(scanDir, "coverage.json"), coverage);
-  for (const status of [
-    "completed",
-    "failed",
-    "canceled",
-    "interrupted",
-  ] as const) {
-    manifest.scan.status = status;
-    await reseal(scanDir, manifest);
-    const { contract } = await loadContractWithScanDirectory(scanDir, {
-      pluginRoot,
-      validateRecoveryCoverage: true,
-    });
-    expect(contract.manifest.scan.status).toBe(status);
-    expect(contract.review).toMatchObject({ deferredCount: 1 });
+  if (kind === "duplicate-resolved")
+    coverage.resolvedDeferred = [
+      { id: "task", reason: "Closed once." },
+      { id: "task", reason: "Closed twice." },
+    ];
+  else if (kind === "active-id" || kind === "active-candidate") {
+    coverage.resolvedDeferred = [{ id: "task", reason: "Closed." }];
+    coverage.deferred = [
+      {
+        id: kind === "active-id" ? "task" : "other-task",
+        ...(kind === "active-candidate" ? { candidateId: "task" } : {}),
+        reason: "Still open.",
+      },
+    ];
+  } else if (kind === "nested-legacy")
+    findings.findings[0].attackPath = {
+      dataFlow: { summary: "Saved path", evidenceRefs: ["missing-evidence"] },
+    };
+  else if (kind === "reachability-legacy")
+    findings.findings[0].attackPath = {
+      reachability: {
+        summary: "Saved reachability",
+        evidence_refs: ["missing-evidence"],
+      },
+    };
+  else if (kind === "duplicate-legacy-catalog") {
+    findings.findings[0].code_evidence = [
+      { id: "same", code: "a()" },
+      { id: "same", code: "b()" },
+    ];
+    findings.findings[0].root_cause = {
+      summary: "Saved cause",
+      evidence_refs: ["same", "missing"],
+    };
+  } else {
+    manifest.scan.status = kind === "partial" ? "completed" : kind;
+    coverage.deferred = [
+      { id: "still-open", reason: "Retained work after stop." },
+    ];
+    coverage.surfaces[0].disposition = "needs_follow_up";
   }
+  await writeJson(join(scanDir, "coverage.json"), coverage);
+  await writeJson(join(scanDir, "findings.json"), findings);
+  await reseal(scanDir, manifest);
+  const before = await readFile(join(scanDir, "findings.json"));
+  const loaded = loadContractWithScanDirectory(scanDir, {
+    pluginRoot,
+    validateRecoveryCoverage: true,
+  });
+  if (
+    kind === "duplicate-resolved" ||
+    kind === "active-id" ||
+    kind === "active-candidate"
+  ) {
+    await expect(loaded).rejects.toThrow(/resolved deferred|still active/);
+  } else await loaded;
+  expect(await readFile(join(scanDir, "findings.json"))).toEqual(before);
 });

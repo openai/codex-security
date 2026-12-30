@@ -14,8 +14,40 @@ import {
   migrationsThrough,
 } from "./workbench-database-fixture.ts";
 
+test("model progress preserves saved warnings and rolls back if they are malformed", async (t) => {
+  const { command, openDatabase, request } = await createWorkbenchFixture(t);
+  const {
+    scan: { scanId },
+  } = await command("start-headless-standard-scan", request);
+  const db = openDatabase();
+  const save = db.prepare(`UPDATE scans SET handoff_claim_token=NULL,
+    continuation_thread_id='owner', completion_warnings_json=? WHERE id=?`);
+  const read = () =>
+    db.prepare("SELECT * FROM scan_progress WHERE scan_id=?").get(scanId);
+  const update = () =>
+    command("update-progress", {
+      scanId,
+      modelUpdate: true,
+      modelThreadId: "owner",
+      phase: "discovery",
+    });
+  save.run('["partial",null]', scanId);
+  const before = read();
+  await assert.rejects(
+    update(),
+    /completion warnings must be a list of strings/u,
+  );
+  assert.deepEqual(read(), before);
+  save.run('["partial","other","partial"]', scanId);
+  assert.deepEqual((await update()).scan.warnings, [
+    "partial",
+    "other",
+    "partial",
+  ]);
+});
+
 test("Standard model progress enforces ownership and monotonic counters", async (t) => {
-  const { state, request, command, openDatabase } =
+  const { state, request, command, openDatabase, inProcess } =
     await createWorkbenchFixture(t);
   const {
     scan: { scanId },
@@ -38,12 +70,14 @@ test("Standard model progress enforces ownership and monotonic counters", async 
     return scan.progress;
   };
   const reject = async (args: WorkbenchFields, error: RegExp) => {
-    const before = read();
+    const progress = () =>
+      inProcess("get-scan", { scanId, progressOnly: true });
+    const before = await progress();
     await assert.rejects(
       command("update-progress", { ...fields, ...args }),
       error,
     );
-    assert.deepEqual(read(), before);
+    assert.deepEqual(await progress(), before);
   };
   await reject(
     { modelThreadId: "intruder" },
@@ -340,8 +374,10 @@ test(
     }
     assert.deepEqual(refresh(), { scopeFileCount: 2 });
     assert.deepEqual(refresh(), await command("update-progress", args));
-    await writeFile(receipt, report.replace('"count":2', '"count":3.0'));
-    assert.deepEqual(refresh(), { scopeFileCount: null });
+    for (const count of ["3.0", "3e0", "9007199254740993", "-1", '"3"']) {
+      await writeFile(receipt, report.replace('"count":2', '"count":' + count));
+      assert.deepEqual(refresh(), { scopeFileCount: null });
+    }
     assert.equal(
       db.prepare("SELECT scope_file_count FROM scan_progress").get()!
         .scope_file_count,

@@ -52,7 +52,7 @@ Choose **Run pipeline** from the trusted tooling branch, then set:
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `targetRef`                 | Target branch or tag, defaulting to `refs/heads/main`.                                                                 |
 | `scanMode`                  | `full` for a baseline, or `diff` for changes relative to a base revision.                                              |
-| `baseRevision`              | Used only for `diff`; defaults to `HEAD^` (the preceding commit). Prefer an exact base commit SHA for reproducibility. |
+| `baseRevision`              | Literal diff base, default `HEAD^` (the previous commit). Prefer an exact commit SHA. Empty bases or `$(` are invalid. |
 | `failOnSeverity`            | `none` is report-only; select a severity to fail on findings at or above it.                                           |
 | `publishToAdvancedSecurity` | Opt in to native SARIF publishing after completing its setup.                                                          |
 
@@ -79,7 +79,12 @@ bypass the findings policy; exit `2` indicates an execution error.
 Download the artifact to read scan progress and errors in `scan.log` and,
 if export ran, its output in `export.log`. Keep both CLI streams out of the
 task log. Do not print or replay these files into another task log.
-If you already copied the template, update both the scan and export steps.
+When updating a copy of the template, include the scan, export, staging, and
+publication steps together. The scan creates a fresh private report directory
+directly under the agent’s temporary directory. Keep it exclusive to this job.
+Staging skips linked scan reports and checks the existing diagnostics and SARIF
+before either publisher runs. Unexpected files or links in the report directory
+stop publication, including after a failed scan.
 
 | Scan exit     | Pipeline behavior                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------- |

@@ -149,21 +149,26 @@ test(
       scopeFilePaths: recipe.scopeFilePaths,
     });
     assert.equal(page.scan.sourceFileCountEstimated, true);
-    assert.equal(page.scan.findings.at(-1).occurrenceId, "20");
+    assert.equal(page.scan.findingsTruncated, false);
+    assert.deepEqual(
+      page.scan.findings.map(
+        (row: { occurrenceId: string }) => row.occurrenceId,
+      ),
+      Array.from({ length: 21 }, (_, i) => String(i).padStart(2, "0")),
+    );
     const { results } = page.workspace;
     assert.equal(results.sourceFileCountEstimated, undefined);
     assert.equal(results.findingsTruncated, true);
-    assert.equal(results.findings.length, 20);
-    assert.ok(
-      results.findings.every(
-        (f: { occurrenceId: string }) => f.occurrenceId !== "20",
-      ),
-    );
+    assert.deepEqual(results.findings, page.scan.findings.slice(0, 20));
     db.prepare(
       "UPDATE scans SET updated_at='2000-01-01T00:00:00Z' WHERE id=?",
     ).run(other.scanId);
     // The coordinator still has a recent update even though its parent is idle.
-    const { otherRunningDeepScans } = await command("get-scan", { scanId });
+    const { otherRunningDeepScans, scan } = await command("get-scan", {
+      scanId,
+    });
+    assert.equal(scan.findingsTruncated, true);
+    assert.deepEqual(scan.findings, results.findings);
     assert.deepEqual(
       otherRunningDeepScans.map((s: { scanId: string }) => s.scanId),
       [other.scanId],

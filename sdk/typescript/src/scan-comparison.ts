@@ -19,7 +19,13 @@ import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
 import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
-import { scanHelperEnvironment, withoutCodexHome } from "./scan-environment.js";
+import {
+  environmentApiKey,
+  filterProviderEnvironment,
+  scanHelperEnvironment,
+  withoutCodexHome,
+  usesHostAuth,
+} from "./scan-environment.js";
 import {
   accountStatus,
   configuredCodexHome,
@@ -28,7 +34,7 @@ import {
   withoutProviderKeys,
 } from "./auth.js";
 import {
-  DEFAULT_CODEX_CONFIG,
+  windowsSandboxConfig,
   deepMerge,
   isBedrockProvider,
   isExternalModelProvider,
@@ -77,9 +83,10 @@ import {
   executablePathForSpawn,
   hasSharedLogin,
   credentialDenials,
-  literalPathRules,
+  credentialPathRules,
   refreshChangedLogin,
   prepareCodexSecurityCredentialHome,
+  preparePrivateLaunchRoot,
   requireOutputOutsideRepository,
   resolveCodexCommand,
   runCodexCommand,
@@ -396,27 +403,19 @@ export async function matchScanFindingsInternal(
     }
   }
   let omittedEvidence = emptyEvidenceIds();
-  let pages = [initialCatalogue];
-  const pagePrompt = (page: number) =>
-    comparisonPrompt(
-      pages[page]!,
-      page,
-      pages.length,
-      crossModeSites,
-      !!compareCatalogue,
-    );
-  if (characterCount(pagePrompt(0)) > MAX_CODEX_INPUT_CHARACTERS) {
+  const render = (page: CataloguePage, index: number, count: number) =>
+    comparisonPrompt(page, index, count, crossModeSites, !!compareCatalogue);
+  const first = render(initialCatalogue, 0, 1);
+  let pages = new Map<number, string | CataloguePage>([[0, first]]);
+  if (characterCount(first) > MAX_CODEX_INPUT_CHARACTERS) {
     // Cost-limited scans retain the existing one-call post-scan allowance.
-    if (singleTurn) {
-      throw new CodexSecurityError(limitMessage);
-    }
+    if (singleTurn) throw new CodexSecurityError(limitMessage);
     ({ pages, omittedEvidence } = paginateCatalogue(
       initialCatalogue,
       crossModeSites,
     ));
   }
-  const remainingPages = new Set(pages.keys());
-  remainingPages.delete(0);
+  const pageCount = pages.size;
   const cursorBySelection = new Map<string, EvidenceCursor>();
   const cursorByOccurrence = new Map<string, EvidenceCursor>();
   const progress = (phase: ScanComparisonProgress["phase"], page?: number) => {
@@ -426,14 +425,25 @@ export async function matchScanFindingsInternal(
         beforeFindings: input.before.length,
         beforeIssues: catalogue.size,
         afterFindings: input.after.length,
-        ...(page === undefined ? {} : { page, pages: pages.length }),
+        ...(page === undefined ? {} : { page, pages: pageCount }),
       }),
     );
   };
+  function readPage(index: number) {
+    const page = pages.get(index);
+    if (!page)
+      throw new CodexSecurityError(
+        index >= pageCount
+          ? "Scan comparison requested an unknown catalogue page."
+          : "Scan comparison repeated a request without making progress.",
+      );
+    pages.delete(index);
+    progress("catalogue", index + 1);
+    return typeof page === "string" ? page : render(page, index, pageCount);
+  }
   const compare = async (startThread: StartReadOnlyThread) => {
     const thread = startThread();
-    let prompt = pagePrompt(0);
-    progress("catalogue", 1);
+    let prompt = readPage(0);
     for (;;) {
       options.signal?.throwIfAborted();
       const finalResponse = await thread.run(prompt);
@@ -453,7 +463,7 @@ export async function matchScanFindingsInternal(
       }
       let { request, ...result } = parsed.data;
       if (request == null) {
-        const unseenPage = remainingPages.values().next().value;
+        const unseenPage = pages.keys().next().value;
         if (unseenPage !== undefined) {
           request = { kind: "catalogue", page: unseenPage };
         } else {
@@ -487,18 +497,7 @@ export async function matchScanFindingsInternal(
         throw new CodexSecurityError(limitMessage);
       }
       if (request.kind === "catalogue") {
-        if (pages[request.page] === undefined) {
-          throw new CodexSecurityError(
-            "Scan comparison requested an unknown catalogue page.",
-          );
-        }
-        if (!remainingPages.delete(request.page)) {
-          throw new CodexSecurityError(
-            "Scan comparison repeated a request without making progress.",
-          );
-        }
-        prompt = pagePrompt(request.page);
-        progress("catalogue", request.page + 1);
+        prompt = readPage(request.page);
         continue;
       }
       const ids = {
@@ -657,13 +656,14 @@ export async function withReadOnlyCodex<T>(
     deepMerge(structuredClone(homeExecutionConfig), resolved),
     home,
   );
-  const windows =
+  const windows = windowsSandboxConfig(
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
-      ? (homeExecutionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"])
-      : resolved["windows"];
-  const { modelProvider, commandAuth, providerEnvKey, providerManaged } =
-    scanProviderAuth(providerConfig);
-  const hostAuth = providerManaged && (options.auth ?? "auto") === "auto";
+      ? homeExecutionConfig["windows"]
+      : resolved["windows"],
+  );
+  const route = scanProviderAuth(providerConfig);
+  const { modelProvider, commandAuth, providerEnvKey } = route;
+  const hostAuth = usesHostAuth(route, options.auth);
   if (commandAuth && options.auth !== undefined && options.auth !== "auto") {
     const requested = scanProviderAuth(config ?? {}, resolved);
     if (!requested.commandAuth || requested.modelProvider !== modelProvider)
@@ -779,12 +779,16 @@ export async function withReadOnlyCodex<T>(
     hostAuth,
   );
   const providers = providerSettings["model_providers"];
+  const launchRoot = await preparePrivateLaunchRoot(
+    componentRoot ? [componentRoot] : [],
+  );
   const ownProfile =
     options.nativeProfile === undefined &&
     isRecord(providers) &&
     Object.keys(providers).length > 0
       ? await createProviderProfile(launchHome, providerSettings, {
           environment,
+          launchRoot,
           headerEnvironment: hostAuth ? source : undefined,
         })
       : undefined;
@@ -796,6 +800,7 @@ export async function withReadOnlyCodex<T>(
       launchHome,
       codexOptions.config,
       providerProfile,
+      launchRoot,
     );
     const profile = privateProfile ?? providerProfile;
     let requestedPermissionProfile: string | undefined;
@@ -820,9 +825,11 @@ export async function withReadOnlyCodex<T>(
           extends: ":read-only",
           filesystem: {
             ":root": "read",
-            ...literalPathRules(
-              await credentialDenials([launchHome], [dirname(profile.path)]),
-              "deny",
+            ...credentialPathRules(
+              await credentialDenials(
+                [launchHome],
+                [dirname(profile.path), launchRoot],
+              ),
             ),
           },
           network: { enabled: false },
@@ -1244,7 +1251,7 @@ function paginateCatalogue(input: CataloguePage, crossModeSites: boolean) {
     comparisonPrompt(empty(), maximumPages, maximumPages, crossModeSites),
   );
   let page = empty();
-  const pages = [page];
+  const pages = new Map([[0, page]]);
   let size = overhead;
   for (const side of ["before", "after"] as const) {
     for (const original of input[side]) {
@@ -1267,7 +1274,7 @@ function paginateCatalogue(input: CataloguePage, crossModeSites: boolean) {
       const separator = page[side].length > 0 ? 1 : 0;
       if (size + length + separator > MAX_CODEX_INPUT_CHARACTERS) {
         page = empty();
-        pages.push(page);
+        pages.set(pages.size, page);
         size = overhead;
       }
       size += length + (page[side].length > 0 ? 1 : 0);
@@ -1411,8 +1418,19 @@ export async function comparisonEnvironment(
   }
   const effectiveConfig =
     config ?? (await readCodexHomeConfig(environment, signal));
-  const { commandAuth, modelProvider } = scanProviderAuth(effectiveConfig);
+  const resolved = resolveCodexProfile(effectiveConfig);
+  const { commandAuth, modelProvider, providerManaged, providerEnvKey } =
+    scanProviderAuth(effectiveConfig, resolved);
   if (commandAuth) return withoutProviderKeys(environment);
+  // Standalone reviewers keep the native provider when it handles auth or
+  // its key is available. An unset key still permits a stored login.
+  if (
+    config === undefined &&
+    (providerManaged ||
+      (providerEnvKey !== undefined &&
+        environmentApiKey(environment, modelProvider, providerEnvKey) !== null))
+  )
+    return environment;
   const provider = modelProvider ?? "openai";
   if (
     isBedrockProvider(provider) ||
@@ -1443,8 +1461,18 @@ export async function comparisonEnvironment(
     const canonicalCredentialHome = await prepareCredentialHome(source);
     await refreshChangedLogin(canonicalCredentialHome, signal);
     signal?.throwIfAborted();
+    // A standalone review switching homes must leave the original provider's
+    // keys and headers behind, including during the account probe.
+    const storedSource =
+      config === undefined && home !== canonicalCredentialHome
+        ? filterProviderEnvironment(
+            environment,
+            resolved["model_providers"],
+            undefined,
+          )
+        : environment;
     const storedEnvironment = {
-      ...withoutCodexHome(withoutProviderKeys(environment)),
+      ...withoutCodexHome(withoutProviderKeys(storedSource)),
       CODEX_HOME: canonicalCredentialHome,
     };
     const status = await nativeAccountStatus(

@@ -49,14 +49,22 @@ test(
   "indexed findings and repository pages stay scoped across checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { state, command, openDatabase, targetPath, linked, git, start } =
-      await createLinkedHistory(t);
+    const {
+      state,
+      command,
+      inProcess: list,
+      openDatabase,
+      targetPath,
+      linked,
+      git,
+      start,
+    } = await createLinkedHistory(t);
     async function ids(filters: Filters) {
-      const { findings } = await command("list-global-findings", filters);
+      const { findings } = await list("list-global-findings", filters);
       return findings.map((row: { occurrenceId: string }) => row.occurrenceId);
     }
     async function repositories(filters: Filters = {}) {
-      const page = (await command("list-repositories", filters)) as {
+      const page = (await list("list-repositories", filters)) as {
         repositories: {
           duplicateName?: boolean;
           latestScan: { scanId: string } | null;
@@ -138,28 +146,50 @@ test(
 
     // The exact tie selects b's decision. Rediscovery as c reopens
     // the entire component, but the unrelated clone remains separate.
-    const { findings } = await command("list-global-findings", {});
+    const { findings } = await list("list-global-findings", {});
     assert.deepEqual(
       findings.map((row: { occurrenceId: string }) => row.occurrenceId),
       ["c", "d", "clone", "e"],
     );
-    const targetId = findings[0].targetId;
-    assert.deepEqual(
-      await ids({
-        repository: linked,
-        status: "open",
-        severity: "high",
-        limit: 1,
-      }),
-      ["c"],
-    );
-    assert.deepEqual(await ids({ targetId, offset: 1, limit: 1 }), ["d"]);
-    assert.deepEqual(await ids({ query: "%" }), ["c"]);
+    const { targetId } = findings[0];
+    assert.partialDeepStrictEqual(findings[0], {
+      matchedFindingIds: ["a", "b", "c"],
+      status: "open",
+      updatedAt: tie,
+      locationPath: "Straße.py",
+      title: wide.slice(0, 170),
+      summary: "test\0" + wide.slice(0, 665),
+    });
+    // Dropping either filter adds another page.
+    const lastOpen = await command("list-global-findings", {
+      repository: linked,
+      status: "open",
+      offset: 1,
+      limit: 1,
+    });
+    assert.deepEqual(lastOpen.findings, [findings[1]]);
+    assert.equal(lastOpen.nextOffset, null);
+    assert.deepEqual(await ids({ targetId, offset: 1 }), ["d", "e"]);
+    assert.deepEqual(await ids({ severity: "medium" }), ["clone"]);
+    // The literal percent sign is beyond the title preview.
+    const matches = await list("list-global-findings", {
+      repository: targetPath,
+      query: "%",
+    });
+    assert.deepEqual(matches.findings, [findings[0]]);
 
-    const filtered = await repositories({
+    const pending = await list("list-repositories", {
+      status: "not_scanned",
+      limit: 1,
+    });
+    assert.equal(pending.total, 1);
+    assert.equal(pending.repositories[0].targetId, "empty");
+
+    const { repositories: filtered } = await command("list-repositories", {
       query: "STRASSE",
       sort: "name_desc",
     });
+    assert.equal(filtered.length, 1);
     assert.equal(filtered[0].duplicateName, true);
     assert.equal(filtered[0].latestScan?.scanId, last);
 

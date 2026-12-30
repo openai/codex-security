@@ -14,7 +14,10 @@ test("unscoped history filters and orders scans before pagination", async (t) =>
     targetPath,
     compareScanList: compare,
   } = await createWorkbenchFixture(t);
-  await compare({ limit: 2, offset: 1 }, []);
+  assert.deepEqual(
+    (await command("list-scans", { limit: 2, offset: 1 })).scans,
+    [],
+  );
   assert.equal(existsSync(state), false);
   await command("database-info", {});
   const db = openDatabase();
@@ -37,21 +40,18 @@ test("unscoped history filters and orders scans before pagination", async (t) =>
   add.run("done", join(root, "child"), "complete", later, later, later);
   add.run("stopped", root + "-other", "failed", earlier, earlier, earlier);
   db.exec(`INSERT INTO scan_progress (scan_id,updated_at) SELECT id,updated_at FROM scans;
-    INSERT INTO findings (id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-      VALUES ('f','fingerprint','rule','anchor','then','then');
-    INSERT INTO finding_occurrences (id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
-      VALUES ('occurrence','f','done','title','summary','high','high','fix','then');
     UPDATE scans SET canceled_at=started_at, cost_json='{"usd":2}' WHERE id='stopped';
     UPDATE scans SET mode='deep', name='test' || char(0) || 'scan',
       completed_at='2026-01-02T00:00:00Z', completion_warnings_json='["partial"]',
-      recipe_json='{"_codexSecurityHostedScanId":"private"}',
-      cost_json='{"cost":{"usd":1},"usage":{"totalTokens":3},"costObservedAt":"private"}'
+      recipe_json='{"_codexSecurityHostedScanId":"invisible-test-metadata"}',
+      cost_json='{"cost":{"usd":1},"usage":{"totalTokens":3},"costObservedAt":"invisible-test-metadata"}'
       WHERE id='done';
-    UPDATE scan_progress SET updated_at='2026-01-02T00:00:00Z',
-      reportable_findings_count=1, review_items_total=7, review_items_completed=6
-      WHERE scan_id='done'`);
+    UPDATE scan_progress SET updated_at='2026-01-02T00:00:00Z' WHERE scan_id='done'`);
 
-  await compare({}, ["active", "done", "stopped"]);
+  const [, done, stopped] = await compare({}, ["active", "done", "stopped"]);
+  assert.deepEqual(done.warnings, ["partial"]);
+  assert.deepEqual(done.cost, { usd: 1 });
+  assert.deepEqual(stopped.cost, { usd: 2 });
   // Activity, then start time, must beat the ID tie-breaker before pagination.
   const dates = db.prepare(
     "UPDATE scans SET updated_at=?, started_at=? WHERE id='stopped'",
@@ -65,14 +65,17 @@ test("unscoped history filters and orders scans before pagination", async (t) =>
   await compare({ sort: "started_asc", offset: 1 }, ["stopped", "done"]);
   await compare({ status: "failed" }, []);
   await compare({ status: "canceled" }, ["stopped"]);
-  await compare({ scanId: "DONE", targetId: "target", mode: "deep" }, ["done"]);
+  await compare({ targetId: "target", mode: "deep" }, ["done"]);
   await compare({ scanRoot: root }, ["active", "done"]);
 
   db.prepare(
     "INSERT INTO workspaces (id,target_path,created_at,updated_at) VALUES ('other',?,'then','then')",
   ).run(join(targetPath, "unscanned"));
-  db.exec("UPDATE scans SET target_id=NULL WHERE id='done'");
+  const detach = db.prepare("UPDATE scans SET target_id=NULL WHERE id='done'");
+  detach.run();
   await compare({ targetId: "target" }, ["active", "done", "stopped"]);
+  detach.run();
+  await compare({ targetId: "unrelated" }, []);
   await command("database-info", {});
   await compare({ targetId: "target", status: "complete" }, ["done"]);
 
@@ -89,7 +92,12 @@ test("unscoped history filters and orders scans before pagination", async (t) =>
   await compare({ query: "strasse", sort: "name_desc", offset: 1, limit: 1 }, [
     "active",
   ]);
-  await compare({ query: "\u0085%\u3000" }, ["done"]); // Literal % after the NUL.
+  const { scans } = await command("list-scans", { query: "\u0085%\u3000" });
+  assert.deepEqual(
+    scans.map((row: { name: string }) => row.name),
+    ["test\0scan%"],
+  );
+  assert.ok(!JSON.stringify(scans).includes("invisible-test-metadata"));
   await compare({ query: "οσ" }, ["active", "stopped"]);
   await compare({ query: "STANDARD" }, ["active", "stopped"]);
   await compare({ query: "\u1c89" }, []);
@@ -98,7 +106,6 @@ test("unscoped history filters and orders scans before pagination", async (t) =>
   await compare({ sort: "name_desc", limit: 1 }, ["stopped"]);
   folder.run(join(targetPath, "レポート".normalize("NFD")), "stopped");
   await compare({ query: "レポート" }, ["stopped"]);
-  await compare({ query: "unmatched" }, []);
 
   db.exec(
     "UPDATE scans SET started_at='2026-01-01T00:00:00+01:00:00.500000' WHERE id='done'",
@@ -107,7 +114,7 @@ test("unscoped history filters and orders scans before pagination", async (t) =>
   // though its local clock reads midnight.
   await compare({ sort: "started_desc", limit: 1 }, ["active"]);
   db.exec("UPDATE scans SET updated_at=started_at WHERE id='done'");
-  await compare({ scanId: "done" }, ["done"]);
+  await compare({ scanId: "DONE" }, ["done"]);
 
   // Progress can be newer even when both instants round to the same millisecond.
   db.prepare("UPDATE scans SET started_at=?, updated_at=?").run(

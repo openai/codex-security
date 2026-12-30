@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import { execFileSync } from "node:child_process";
 import { chmod } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,7 +16,11 @@ export async function createRepositoryHistory(t: TestContext) {
   const { command, request, targetPath, openDatabase } = fixture;
   t.after(replaceEnvironment({ CODEX_SECURITY_GIT: gitPath }));
   function git(...args: string[]) {
-    return execFileSync(gitPath, args, { cwd: targetPath, encoding: "utf8" });
+    return execFileSync(gitPath, args, {
+      cwd: targetPath,
+      encoding: "utf8",
+      env: gitFixtureEnv(),
+    });
   }
   function commit(...args: string[]) {
     git(

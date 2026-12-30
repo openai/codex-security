@@ -1,4 +1,3 @@
-import { setFindingIdentity } from "./support/finding-identity.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { workflowDigest } from "../src/finding-workflow.js";
 import type { ScanResult } from "../src/result.js";
@@ -6,7 +5,13 @@ import * as artifactExport from "../src/artifact-export.js";
 import { zipSync } from "fflate";
 import { fileURLToPath } from "node:url";
 import { expectCliExit } from "./support/cli-expect.js";
-import { readJson, writeJson, writeCompactJson } from "./support/json.js";
+import { setFindingIdentity } from "./support/finding-identity.js";
+import {
+  readJson,
+  writeJson,
+  jsonLines,
+  writeCompactJson,
+} from "./support/json.js";
 import {
   access,
   appendFile,
@@ -46,6 +51,7 @@ import {
   commit,
   git,
   repository,
+  writeRepositoryTask,
   customPlugin,
   client,
   results,
@@ -58,14 +64,29 @@ const {
   completedScan,
   completeRun,
   options,
-  sealRegisteredScan,
-  registerRunning,
-  interruptedRun,
+  reseal,
+  recordFixtureAuthority,
   recordFixtureRequest,
   fixtureRequests,
 } = createMultiscanFixtures();
 
-const testPosix = test.skipIf(process.platform === "win32");
+// Git for Windows can check out a symlink as a plain file. Keep the
+// override local to the test process that clones the fixture.
+function runWithGitSymlinks(name: string) {
+  const count = Number(process.env["GIT_CONFIG_COUNT"] ?? "0");
+  return runTestInSubprocess(fileURLToPath(import.meta.url), name, {
+    GIT_CONFIG_COUNT: String(count + 1),
+    [`GIT_CONFIG_KEY_${count}`]: "core.symlinks",
+    [`GIT_CONFIG_VALUE_${count}`]: "true",
+  });
+}
+
+function testWithGitSymlinks(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    if (!runWithGitSymlinks(name)) await run();
+  });
+}
+
 afterEach(cleanup);
 
 type Paths = Awaited<ReturnType<typeof fixture>>;
@@ -149,12 +170,29 @@ async function expectCleanup(output: string) {
 }
 
 describe("multiscan", () => {
-  test("reuses a complete ledger without write access", async () => {
+  const cost = {
+    model: "gpt-5.6-sol",
+    inputTokens: 1250,
+    cachedInputTokens: 200,
+    cacheWriteInputTokens: 0,
+    outputTokens: 30,
+    estimatedUsd: 12.5,
+  };
+
+  test("reuses a read-only legacy receipt missing cache write counts", async () => {
     const { paths } = await repositoryFixture("project");
-    const { configured, ledger, run } = await sealed(paths);
+    const { configured, ledger, receipt, run } = await sealed(paths);
+    const legacy = { ...cost, cacheWriteInputTokens: undefined };
+    const bytes = JSON.stringify({ ...receipt, cost: legacy }) + "\n";
+    await writeFile(ledger, bytes);
     await filesystem.chmod(ledger, 0o400);
     try {
-      expect((await runMultiscan(configured)).skipped).toBe(1);
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 1,
+        skipped: 1,
+        failed: 0,
+      });
+      expect(await readFile(ledger, "utf8")).toBe(bytes);
       expect(run).toHaveBeenCalledTimes(1);
     } finally {
       await filesystem.chmod(ledger, 0o600);
@@ -227,16 +265,13 @@ describe("multiscan", () => {
     await expectCleanup(paths.output);
   });
 
-  testPosix(
+  testWithGitSymlinks(
     "keeps aliased checkout until the scoped receipt is durable",
     async () => {
       const { paths, source } = await repositoryFixture("scoped");
-      await symlink("src", join(source.path, "alias"));
-      const revision = commit(source.path);
-      await writeFile(
-        paths.input,
-        `id,repository,revision,scope\nscoped,${source.path},${revision},alias\n`,
-      );
+      await symlink("src", join(source.path, "alias"), "dir");
+      source.revision = commit(source.path);
+      await writeRepositoryTask(paths.input, "scoped", source, "alias");
       const ledger = join(paths.output, "results.jsonl");
       const run = mock(completeRun).mockImplementationOnce(async (...args) => {
         const result = await completeRun(...args);
@@ -265,10 +300,10 @@ describe("multiscan", () => {
   );
 
   test("reuses completed scoped output after checkout cleanup partially succeeds", async () => {
-    const { paths, source } = await repositoryFixture("partial-cleanup");
-    await writeFile(
-      paths.input,
-      `id,repository,revision,scope\npartial-cleanup,${source.path},${source.revision},src\n`,
+    const { paths } = await repositoryFixture(
+      "partial-cleanup",
+      undefined,
+      "src",
     );
     const run = mock(completeRun);
     const configured = options(paths, client(run), { maxAttempts: 1 });
@@ -317,9 +352,7 @@ describe("multiscan", () => {
         `id,repository,revision,mode\nrejected-resume,${source.path},${source.revision},deep\n`,
       );
       await runMultiscan(
-        options(paths, client(interruptedRun), {
-          maxAttempts: 1,
-        }),
+        options(paths, client(rejecting("Interrupted")), { maxAttempts: 1 }),
       );
       const ledger = join(paths.output, "results.jsonl");
       const [receipt] = await results(ledger);
@@ -393,7 +426,7 @@ describe("multiscan", () => {
           config: {},
           options: { ...inputs, telemetryContext: { operationId } },
         });
-        await sealRegisteredScan(outputDir);
+        await recordFixtureAuthority(outputDir);
       }
 
       expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
@@ -622,33 +655,17 @@ describe("multiscan", () => {
   });
 
   test("rescans corrupt, modified, and mismatched sealed repository artifacts", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "resume-integrity");
-    await writeFile(
-      paths.input,
-      `id,repository,revision\nresume-integrity,${source.path},${source.revision}\n`,
-    );
-    let attempts = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      attempts += 1;
-      return await completedScan(scanOptions.outputDir!);
-    });
-    const first = await runMultiscan(options(paths, security));
+    const { paths } = await repositoryFixture("resume-integrity");
+    const {
+      configured,
+      ledger,
+      run,
+      receipt: firstReceipt,
+    } = await sealed(paths);
     const foreignPaths = await fixture();
-    await writeFile(
-      foreignPaths.input,
-      `id,repository,revision\nresume-integrity,${source.path},${source.revision}\n`,
-    );
-    const foreign = await runMultiscan(
-      options(
-        foreignPaths,
-        client(async (_repository, scanOptions = {}) =>
-          completedScan(scanOptions.outputDir!),
-        ),
-      ),
-    );
-    const [foreignReceipt] = await results(foreign.resultsPath);
-    const [firstReceipt] = await results(first.resultsPath);
+    await cp(paths.input, foreignPaths.input);
+    const { receipt: foreignReceipt, scanDir: donor } =
+      await sealed(foreignPaths);
     expect(foreignReceipt!["targetId"]).not.toBe(firstReceipt!["targetId"]);
 
     const modify = async (
@@ -667,7 +684,7 @@ describe("multiscan", () => {
       > & { scan?: ScanResult["manifest"]["scan"] };
       update(document);
       await writeFile(path, `${JSON.stringify(document, null, 2)}\n`);
-      await sealRegisteredScan(outputDir);
+      await reseal(outputDir);
     };
     await modify(
       firstReceipt!["outputDir"] as string,
@@ -676,7 +693,7 @@ describe("multiscan", () => {
         manifest.scan!.producer.version = "0.0.1";
       },
     );
-    expect(await runMultiscan(options(paths, security))).toMatchObject({
+    expect(await runMultiscan(configured)).toMatchObject({
       completed: 1,
       skipped: 1,
     });
@@ -697,7 +714,7 @@ describe("multiscan", () => {
       },
       async (outputDir) => {
         await writeFile(join(outputDir, "findings.json"), "{}\n");
-        await sealRegisteredScan(outputDir);
+        await reseal(outputDir);
       },
       async (outputDir) => {
         await appendFile(join(outputDir, "coverage.json"), "\n");
@@ -710,27 +727,24 @@ describe("multiscan", () => {
         modify(outputDir, "scan-manifest.json", (manifest) => {
           manifest.scan!.target.displayName = "another-repository";
         }),
-      async (outputDir) => {
-        await cp(foreignReceipt!["outputDir"] as string, outputDir, {
-          recursive: true,
-          force: true,
-        });
-        const contract = await loadContract(outputDir, {
-          pluginRoot: PLUGIN_ROOT,
-        });
-        expect(contract.manifest.scan.target.targetId).toBe(
-          foreignReceipt!["targetId"] as string,
-        );
-      },
-      async (outputDir) => {
-        const receipts = await results(first.resultsPath);
-        receipts.at(-1)!["targetId"] = foreignReceipt!["targetId"];
-        await writeFile(
-          first.resultsPath,
-          `${receipts.map((receipt) => JSON.stringify(receipt)).join("\n")}\n`,
-        );
-        await loadContract(outputDir, { pluginRoot: PLUGIN_ROOT });
-      },
+      ...["bundle", "receipt", "both"].map(
+        (swap) => async (outputDir: string) => {
+          if (swap !== "receipt")
+            await cp(donor, outputDir, { recursive: true });
+          if (swap !== "bundle") {
+            const receipts = await results(ledger);
+            receipts.at(-1)!["targetId"] = foreignReceipt!["targetId"];
+            await writeFile(ledger, jsonLines(receipts) + "\n");
+          }
+          const contract = await loadContract(outputDir, {
+            pluginRoot: PLUGIN_ROOT,
+          });
+          if (swap !== "receipt")
+            expect(contract.manifest.scan.target.targetId).toBe(
+              foreignReceipt!["targetId"] as string,
+            );
+        },
+      ),
       async (outputDir) => {
         await modify(outputDir, "scan-manifest.json", (manifest) => {
           manifest.scan!.producer.name = "another-security-plugin";
@@ -774,10 +788,10 @@ describe("multiscan", () => {
         paths.output,
         "artifacts",
         "resume-integrity",
-        `attempt-${attempts}`,
+        `attempt-${run.mock.calls.length}`,
       );
       await corrupt(previous);
-      expect(await runMultiscan(options(paths, security))).toMatchObject({
+      expect(await runMultiscan(configured)).toMatchObject({
         completed: 1,
         failed: 0,
         skipped: 0,
@@ -785,92 +799,36 @@ describe("multiscan", () => {
       await access(previous);
     }
 
-    expect(attempts).toBe(corruptions.length + 1);
-    expect(await results(join(paths.output, "results.jsonl"))).toHaveLength(
-      corruptions.length + 1,
-    );
-  });
-
-  test("a sealed target matching the receipt must still identify the registered checkout", async () => {
-    const { paths } = await repositoryFixture("target");
-    const { configured, ledger, receipt, run, scanDir } = await sealed(paths);
-    const manifestPath = join(scanDir, "scan-manifest.json");
-    const findingsPath = join(scanDir, "findings.json");
-    const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
-    const findings = await readJson<ScanResult["findings"]>(findingsPath);
-    const targetId = "target_sha256_" + "0".repeat(64);
-    manifest.scan.target.targetId = targetId;
-    for (const finding of findings.findings)
-      setFindingIdentity(manifest.scan, finding);
-    await writeJson(findingsPath, findings);
-    await writeFile(ledger, JSON.stringify({ ...receipt, targetId }) + "\n");
-    await sealRegisteredScan(scanDir, manifest);
-    await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
-    expect(await runMultiscan(configured)).toMatchObject({
-      completed: 1,
-      skipped: 0,
-    });
-    expect(run).toHaveBeenCalledTimes(2);
-    expect((await results(ledger)).at(-1)).toMatchObject({
-      attempt: 2,
-      status: "completed",
-    });
+    expect(run).toHaveBeenCalledTimes(corruptions.length + 1);
+    expect(await results(ledger)).toHaveLength(corruptions.length + 1);
   });
 
   test.each([
+    "forged campaign target identity",
     "forged resolved repository scope",
     "forged lexical symlink scope",
     "forged worktree snapshot digest",
     "unsealed canonical findings",
     "unsealed canonical coverage",
+    "duplicate coverage surface identities",
+    "duplicate finding identities",
+    "reversed finding line range",
     "duplicate evidence identifiers",
   ] as const)("checks sealed artifacts with %s", async (corruption) => {
-    if (corruption === "forged lexical symlink scope") {
-      const count = Number(process.env["GIT_CONFIG_COUNT"] ?? "0");
-      if (
-        runTestInSubprocess(
-          fileURLToPath(import.meta.url),
-          `checks sealed artifacts with ${corruption}`,
-          {
-            ...process.env,
-            GIT_CONFIG_COUNT: String(count + 1),
-            [`GIT_CONFIG_KEY_${count}`]: "core.symlinks",
-            [`GIT_CONFIG_VALUE_${count}`]: "true",
-          },
-        )
-      )
-        return;
-    }
+    if (
+      corruption === "forged lexical symlink scope" &&
+      runWithGitSymlinks(`checks sealed artifacts with ${corruption}`)
+    )
+      return;
     const paths = await fixture();
     const source = await repository(paths.root, "sealed-resume-integrity");
-    let revision = source.revision;
+    let scope: string | undefined;
     if (corruption === "forged lexical symlink scope") {
-      await symlink("src", join(source.path, "alias"), "dir");
-      git(source.path, "add", "alias");
-      git(
-        source.path,
-        "-c",
-        "user.name=Multiscan Test",
-        "-c",
-        "user.email=multiscan@example.test",
-        "commit",
-        "-qm",
-        "add scoped directory alias",
-      );
-      revision = git(source.path, "rev-parse", "HEAD");
-    }
-    const inventory =
-      corruption === "forged resolved repository scope"
-        ? `id,repository,revision,scope\nsealed-resume,${source.path},${revision},src\n`
-        : corruption === "forged lexical symlink scope"
-          ? `id,repository,revision,scope\nsealed-resume,${source.path},${revision},alias\n`
-          : `id,repository,revision\nsealed-resume,${source.path},${revision}\n`;
-    await writeFile(paths.input, inventory);
-    let attempts = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      attempts += 1;
-      return await completedScan(scanOptions.outputDir!);
-    });
+      scope = "alias";
+      await symlink("src", join(source.path, scope), "dir");
+      source.revision = commit(source.path);
+    } else if (corruption === "forged resolved repository scope") scope = "src";
+    await writeRepositoryTask(paths.input, "sealed-resume", source, scope);
     let pluginRoot = PLUGIN_ROOT;
     if (
       corruption === "unsealed canonical findings" ||
@@ -897,67 +855,81 @@ describe("multiscan", () => {
       delete schema.properties?.scan?.allOf;
       await writeFile(schemaPath, `${JSON.stringify(schema, null, 2)}\n`);
     }
-    const campaign = options(
+    const {
+      configured,
+      receipt,
+      ledger,
+      run,
+      scanDir: outputDir,
+    } = await sealed(
       paths,
-      security,
       pluginRoot === PLUGIN_ROOT ? {} : { config: { pluginPath: pluginRoot } },
     );
-    const first = await runMultiscan(campaign);
-    const [receipt] = await results(first.resultsPath);
-    const outputDir = receipt!["outputDir"] as string;
-
-    if (
+    const manifestPath = join(outputDir, "scan-manifest.json");
+    const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
+    if (corruption === "forged campaign target identity") {
+      // Keep the registered scan ID and seal valid so the target check is decisive.
+      const targetId = `target_sha256_${"0".repeat(64)}`;
+      manifest.scan.target.targetId = targetId;
+      receipt!["targetId"] = targetId;
+      const path = join(outputDir, "findings.json");
+      const findings = await readJson<ScanResult["findings"]>(path);
+      for (const finding of findings.findings)
+        setFindingIdentity(manifest.scan, finding);
+      await writeJson(path, findings);
+      await writeFile(ledger, jsonLines([receipt]) + "\n");
+    } else if (
       corruption === "forged resolved repository scope" ||
       corruption === "forged lexical symlink scope"
     ) {
-      const manifestPath = join(outputDir, "scan-manifest.json");
-      const manifest = JSON.parse(
-        await readFile(manifestPath, "utf8"),
-      ) as ScanResult["manifest"];
       const forgedScope =
         corruption === "forged lexical symlink scope" ? "alias" : ".";
       manifest.scan.scope.includePaths = [forgedScope];
-      await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
       const coveragePath = join(outputDir, "coverage.json");
-      const coverage = JSON.parse(
-        await readFile(coveragePath, "utf8"),
-      ) as CoverageDocument;
+      const coverage = await readJson<CoverageDocument>(coveragePath);
       coverage.includePaths = [forgedScope];
-      await writeFile(coveragePath, `${JSON.stringify(coverage, null, 2)}\n`);
+      await writeJson(coveragePath, coverage);
       receipt!["resolvedScope"] = forgedScope;
-      await writeFile(first.resultsPath, `${JSON.stringify(receipt)}\n`);
+      receipt!["resolvedPaths"] = [forgedScope];
+      await writeFile(ledger, jsonLines([receipt]) + "\n");
     } else if (corruption === "forged worktree snapshot digest") {
-      const manifestPath = join(outputDir, "scan-manifest.json");
-      const manifest = JSON.parse(
-        await readFile(manifestPath, "utf8"),
-      ) as ScanResult["manifest"];
       const forgedDigest = `codex-security-snapshot/v1:sha256:${"0".repeat(64)}`;
       manifest.scan.target.kind = "git_worktree";
       manifest.scan.target.snapshotDigest = forgedDigest;
-      await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
       receipt!["snapshotDigest"] = forgedDigest;
-      await writeFile(first.resultsPath, `${JSON.stringify(receipt)}\n`);
-    } else if (corruption === "duplicate evidence identifiers") {
+      await writeFile(ledger, jsonLines([receipt]) + "\n");
+    } else if (
+      corruption === "duplicate finding identities" ||
+      corruption === "reversed finding line range" ||
+      corruption === "duplicate evidence identifiers"
+    ) {
       const findingsPath = join(outputDir, "findings.json");
       const findings = await readJson<ScanResult["findings"]>(findingsPath);
       const finding = findings.findings[0]!;
-      const evidence = {
-        id: "source-evidence",
-        label: "Source evidence",
-        path: "src/extract.py",
-        startLine: 41,
-        endLine: 44,
-        code: "extract()",
-        explanation: "Source evidence",
-      };
-      finding.codeEvidence = [evidence, structuredClone(evidence)];
+      if (corruption === "duplicate finding identities") {
+        findings.findings.push(structuredClone(finding));
+      } else if (corruption === "reversed finding line range") {
+        finding.locations[0]!.endLine = finding.locations[0]!.startLine - 1;
+      } else {
+        const evidence = {
+          id: "source-evidence",
+          label: "Source evidence",
+          path: "src/extract.py",
+          startLine: 41,
+          endLine: 44,
+          code: "extract()",
+          explanation: "Source evidence",
+        };
+        finding.codeEvidence = [evidence, structuredClone(evidence)];
+      }
       await writeJson(findingsPath, findings);
+    } else if (corruption === "duplicate coverage surface identities") {
+      const coveragePath = join(outputDir, "coverage.json");
+      const coverage = await readJson<CoverageDocument>(coveragePath);
+      coverage.surfaces.push(structuredClone(coverage.surfaces[0]!));
+      await writeJson(coveragePath, coverage);
     }
 
-    const manifestPath = join(outputDir, "scan-manifest.json");
-    const manifest = JSON.parse(
-      await readFile(manifestPath, "utf8"),
-    ) as ScanResult["manifest"];
     if (corruption === "unsealed canonical findings") {
       manifest.scan.artifacts = manifest.scan.artifacts.filter(
         (artifact) => artifact.path !== "findings.json",
@@ -972,64 +944,66 @@ describe("multiscan", () => {
       sha256: "0".repeat(64),
       mediaType: "text/markdown",
     });
-    await sealRegisteredScan(outputDir, manifest);
-    expect(await runMultiscan(campaign)).toMatchObject({
+    await writeJson(manifestPath, manifest);
+    await reseal(outputDir);
+    if (corruption === "forged campaign target identity")
+      await loadContract(outputDir, { pluginRoot });
+    expect(await runMultiscan(configured)).toMatchObject({
       completed: 1,
       failed: 0,
       skipped: 0,
     });
-    expect(attempts).toBe(2);
+    expect(run).toHaveBeenCalledTimes(2);
   });
 
-  test.each([
-    ["scoped", "src", "standard"],
-    ["trailing-scope", "src/", "standard"],
-    ["root-scope", "./", "standard"],
-    ["deep", "", "deep"],
-  ] as const)(
-    "resumes current and legacy sealed %s scans matching the requested mode and scope",
-    async (id, scope, mode) => {
-      const paths = await fixture();
-      const source = await repository(paths.root, id);
-      await writeFile(
-        paths.input,
-        `id,repository,revision,scope,mode\n${id},${source.path},${source.revision},${scope},${mode}\n`,
-      );
-      let attempts = 0;
-      const security = client(async (_repository, scanOptions = {}) => {
-        attempts += 1;
-        return await completedScan(scanOptions.outputDir!);
+  test("resumes current and legacy sealed scans matching each requested mode and scope", async () => {
+    const paths = await fixture();
+    const { path, revision } = await repository(paths.root, "project");
+    await writeFile(
+      paths.input,
+      [
+        "id,repository,revision,scope,mode",
+        `scoped,${path},${revision},src,standard`,
+        `trailing-scope,${path},${revision},src/,standard`,
+        `root-scope,${path},${revision},./,standard`,
+        `deep,${path},${revision},,deep`,
+      ].join("\n"),
+    );
+    const run = mock(completeRun);
+    const configured = options(paths, client(run));
+    const { resultsPath } = await runMultiscan(configured);
+    const rows = await results(resultsPath);
+    expect(rows).toMatchObject([
+      { id: "scoped", mode: "standard", resolvedScope: "src" },
+      { id: "trailing-scope", mode: "standard", resolvedScope: "src" },
+      { id: "root-scope", mode: "standard", resolvedScope: "." },
+      { id: "deep", mode: "deep" },
+    ]);
+    const replay = async () => {
+      const before = await readFile(resultsPath);
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 4,
+        skipped: 4,
       });
-
-      const first = await runMultiscan(options(paths, security));
-      expect(await runMultiscan(options(paths, security))).toMatchObject({
-        completed: 1,
-        skipped: 1,
-      });
-
-      const [legacy] = await results(first.resultsPath);
-      delete legacy!["targetId"];
-      delete legacy!["scanId"];
-      delete legacy!["resolvedScope"];
-      delete legacy!["resolvedPaths"];
-      const ledger = `${JSON.stringify(legacy)}\n`;
-      await writeFile(first.resultsPath, ledger);
-      expect(await runMultiscan(options(paths, security))).toMatchObject({
-        completed: 1,
-        skipped: 1,
-      });
-      expect(await readFile(first.resultsPath, "utf8")).toBe(ledger);
-      expect(attempts).toBe(1);
-    },
-  );
+      expect(await readFile(resultsPath)).toEqual(before);
+    };
+    await replay();
+    for (const row of rows) {
+      delete row["targetId"];
+      delete row["resolvedScope"];
+    }
+    await writeFile(resultsPath, jsonLines(rows) + "\n");
+    await replay();
+    expect(run).toHaveBeenCalledTimes(4);
+  });
 
   test.each([false, true])(
     "reuses the registered scope when its spelling differs from checkout preflight (interrupted=%p)",
     async (interrupted) => {
-      const { paths, source } = await repositoryFixture("scope-spelling");
-      await writeFile(
-        paths.input,
-        `id,repository,revision,scope\nscope-spelling,${source.path},${source.revision},src\n`,
+      const { paths } = await repositoryFixture(
+        "scope-spelling",
+        undefined,
+        "src",
       );
       const run = mock<SecurityClient["run"]>(async (_checkout, scan = {}) => {
         // Simulate a casefolded mount whose realpath echoes the input name.
@@ -1040,7 +1014,7 @@ describe("multiscan", () => {
         };
         if (interrupted) {
           scan.onScanRegistrationStart?.(request.target.paths);
-          registerRunning(scan.outputDir!);
+          await recordFixtureAuthority(scan.outputDir!);
           throw new Error("Interrupted after registration");
         }
         return completedScan(scan.outputDir!);
@@ -1071,33 +1045,15 @@ describe("multiscan", () => {
     },
   );
 
-  testPosix(
+  testWithGitSymlinks(
     "resumes a sealed scope reached through an in-repository symlink",
     async () => {
       const paths = await fixture();
       const source = await repository(paths.root, "symlink-scope");
       await symlink("src", join(source.path, "alias"), "dir");
-      git(source.path, "add", "alias");
-      git(
-        source.path,
-        "-c",
-        "user.name=Multiscan Test",
-        "-c",
-        "user.email=multiscan@example.test",
-        "commit",
-        "-qm",
-        "add scoped directory alias",
-      );
-      const revision = git(source.path, "rev-parse", "HEAD");
-      await writeFile(
-        paths.input,
-        `id,repository,revision,scope\nsymlink-scope,${source.path},${revision},alias\n`,
-      );
-      let attempts = 0;
-      const security = client(async (_repository, scanOptions = {}) => {
-        attempts += 1;
-        return await completedScan(scanOptions.outputDir!);
-      });
+      source.revision = commit(source.path);
+      await writeRepositoryTask(paths.input, "symlink-scope", source, "alias");
+      const security = client(mock(completeRun));
 
       const first = await runMultiscan(options(paths, security));
       expect(await results(first.resultsPath)).toMatchObject([
@@ -1111,10 +1067,11 @@ describe("multiscan", () => {
         completed: 1,
         skipped: 1,
       });
-      expect(attempts).toBe(1);
+      expect(security.run).toHaveBeenCalledTimes(1);
 
       const [legacy] = await results(first.resultsPath);
       delete legacy!["resolvedScope"];
+      delete legacy!["resolvedPaths"];
       await writeFile(first.resultsPath, `${JSON.stringify(legacy)}\n`);
       expect(await runMultiscan(options(paths, security))).toMatchObject({
         completed: 1,
@@ -1141,17 +1098,12 @@ describe("multiscan", () => {
         completed: 1,
         skipped: 1,
       });
-      expect(attempts).toBe(2);
+      expect(security.run).toHaveBeenCalledTimes(2);
     },
   );
 
   test("validates resumed artifacts with a configured plugin archive", async () => {
-    const paths = await fixture();
-    const source = await repository(paths.root, "custom-plugin");
-    await writeFile(
-      paths.input,
-      `id,repository,revision\ncustom,${source.path},${source.revision}\n`,
-    );
+    const { paths } = await repositoryFixture("custom-plugin", "custom");
     const pluginPath = join(paths.root, "plugin.zip");
     const entries: Record<string, Uint8Array> = {};
     for (const path of [
@@ -1163,11 +1115,7 @@ describe("multiscan", () => {
       entries[`release/${path}`] = await readFile(join(PLUGIN_ROOT, path));
     }
     await writeFile(pluginPath, zipSync(entries));
-    let attempts = 0;
-    const security = client(async (_repository, scanOptions = {}) => {
-      attempts += 1;
-      return await completedScan(scanOptions.outputDir!);
-    });
+    const security = client(mock(completeRun));
     const campaign = options(paths, security, { config: { pluginPath } });
 
     await runMultiscan(campaign);
@@ -1175,7 +1123,7 @@ describe("multiscan", () => {
       completed: 1,
       skipped: 1,
     });
-    expect(attempts).toBe(1);
+    expect(security.run).toHaveBeenCalledTimes(1);
     expect(
       (await readdir(paths.output)).some((name) =>
         name.startsWith(".resume-plugin-"),
@@ -1440,12 +1388,11 @@ describe("multiscan", () => {
     async (phase) => {
       const { paths } = await repositoryFixture("cancel-preflight", "repo");
       await runMultiscan(
-        options(paths, client(interruptedRun), { maxAttempts: 1 }),
+        options(paths, client(rejecting("Stopped")), { maxAttempts: 1 }),
       );
       const controller = new AbortController();
       const reason = new Error("Interrupted recovery");
       const security = client(async (_, scan = {}) => {
-        if (phase !== "preflight") registerRunning(scan.outputDir!);
         if (phase === "registration") scan.onScanRegistrationStart?.();
         if (phase === "registered")
           scan.onScanRegistered?.({
@@ -1478,7 +1425,7 @@ describe("multiscan", () => {
     "canceling recovery during %s keeps the interrupted attempt visible",
     async (phase) => {
       const { paths } = await repositoryFixture("cancel-lookup", "repo");
-      const configured = options(paths, client(interruptedRun), {
+      const configured = options(paths, client(rejecting("Stopped")), {
         maxAttempts: 1,
       });
       await runMultiscan(configured);
@@ -1837,14 +1784,18 @@ describe("multiscan", () => {
     const receipt = JSON.parse(valid);
     const report = join(receipt.outputDir, "report.md");
     const originalReport = await readFile(report);
-    const pending = JSON.stringify({ ...receipt, status: "pending" });
+    const unsupported = JSON.stringify({
+      ...receipt,
+      cost,
+      status: "unsupported",
+    });
     const damaged = [
       "{",
       "null",
       '{"id":42,"attempt":1}',
       '{"id":"unknown","attempt":1}',
       JSON.stringify({
-        ...JSON.parse(valid),
+        ...receipt,
         attempt: "1/../../../../other-scan",
         outputDir: join(paths.root, "other-scan"),
         cleanupPending: "recovery-checkout",
@@ -1889,12 +1840,19 @@ describe("multiscan", () => {
       expect(await readFile(ledger)).toEqual(contents);
       expect(await readFile(report)).toEqual(originalReport);
       expect(await backupFiles(ledger)).toEqual([]);
+      return stderr;
     };
     await verify("{", false);
-    await verify(pending, false);
+    expect(await verify(unsupported, false)).toContain("receipt status");
     for (const line of damaged) await verify(line, true);
-    await writeFile(ledger, JSON.stringify({ ...receipt, id: "REPO" }) + "\n");
-    expect((await bulk()).summary.skipped).toBe(1);
+    const priced = JSON.stringify({ ...receipt, cost, id: "REPO" }) + "\n";
+    await writeFile(ledger, priced);
+    expect((await bulk()).summary).toMatchObject({
+      completed: 1,
+      skipped: 1,
+      failed: 0,
+    });
+    expect(await readFile(ledger, "utf8")).toBe(priced);
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -2089,7 +2047,7 @@ describe("multiscan", () => {
       { outputDir: orphan, mode: "deep" },
       source.revision,
     );
-    registerRunning(orphan);
+    await recordFixtureAuthority(orphan);
     const inode = (await lstat(checkout)).ino;
     const resumed = mock(resolving<undefined, [string]>(undefined));
     const runs = mock<SecurityClient["run"]>(async (repo, scan = {}) => {
@@ -2145,7 +2103,7 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("retained");
     const document = join(paths.root, "context.md");
     await writeFile(document, "context");
-    const run = mock(interruptedRun);
+    const run = mock(completeRun).mockImplementation(rejecting("Stopped"));
     const configured = options(paths, client(run), {
       knowledgeBasePaths: [document],
       maxAttempts: 1,
@@ -2210,7 +2168,7 @@ describe("multiscan", () => {
         { outputDir: original, mode: "standard" },
         source.revision,
       );
-      registerRunning(original);
+      await recordFixtureAuthority(original);
       const recoverScan = mock(async (dir: string) => {
         const { manifest, findings, cost } = await completedScan(dir);
         // Older resumptions need a separate threat model lookup.
@@ -2245,7 +2203,7 @@ describe("multiscan", () => {
     "recovery applies the %s threshold to a sealed high finding despite missing or stale receipt flags",
     async (failureSeverity, expectedCount) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
-      const configured = options(paths, client(interruptedRun), {
+      const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
         scanOptionsByMode: { standard: { failureSeverity } },
@@ -2258,7 +2216,7 @@ describe("multiscan", () => {
         ...configured,
         recoverScan: async (scanDir, prompts) => {
           expect(prompts.scanPrompt).toBe("Shared scan instructions.");
-          const { manifest } = await completedScan(scanDir);
+          const { manifest, findings, review } = await completedScan(scanDir);
           // The sealed coverage summary (including zero) supersedes inline review counts.
           manifest.scan.review = { excludedPaths: [], deferredCount: 3 };
           if (expectedCount === 3) {
@@ -2268,11 +2226,16 @@ describe("multiscan", () => {
               (artifact) => artifact.path !== "coverage.json",
             );
           }
-          await sealRegisteredScan(scanDir, manifest);
-          const contract = await loadContract(scanDir, {
-            pluginRoot: PLUGIN_ROOT,
-          });
-          return { ...contract, cost: null };
+          await writeFile(
+            join(scanDir, "scan-manifest.json"),
+            JSON.stringify(manifest),
+          );
+          await reseal(scanDir);
+          // The worker returns stale in-memory values after the artifacts are sealed.
+          findings.findings[0]!.severity.level =
+            failureSeverity === "high" ? "low" : "critical";
+          review.deferredCount = expectedCount === 0 ? 3 : 0;
+          return { manifest, findings, review, cost: null };
         },
       });
       expect(result).toMatchObject({
@@ -2332,14 +2295,6 @@ describe("multiscan", () => {
     }
   });
 
-  const cost = {
-    model: "gpt-5.6-sol",
-    inputTokens: 1250,
-    cachedInputTokens: 200,
-    cacheWriteInputTokens: 0,
-    outputTokens: 30,
-    estimatedUsd: 12.5,
-  };
   const incomplete = "Multiscan repository coverage is incomplete.";
   const previousStatus = "completed_with_incomplete_coverage";
 
@@ -2366,7 +2321,7 @@ describe("multiscan", () => {
     "bulk recovery reports only whole scan prices for %s usage",
     async (_, usage, priced, missingReport) => {
       const { paths } = await repositoryFixture("recovered-cost", "repo");
-      const configured = options(paths, client(interruptedRun), {
+      const configured = options(paths, client(rejecting("Interrupted scan")), {
         maxAttempts: 1,
       });
       await runMultiscan(configured);
@@ -2548,7 +2503,6 @@ describe("multiscan", () => {
     await writeFile(document, "Synthetic architecture.");
     const knowledgeBasePaths = [document];
 
-    let attempts = 0;
     const operationIds: string[] = [];
     const summary = await runMultiscan(
       options(
@@ -2557,8 +2511,7 @@ describe("multiscan", () => {
           expect(scanOptions.knowledgeBasePaths).toEqual(knowledgeBasePaths);
           expect(scanOptions.telemetryContext?.operationId).toBeString();
           operationIds.push(scanOptions.telemetryContext!.operationId);
-          attempts += 1;
-          if (attempts === 1) {
+          if (operationIds.length === 1) {
             scanOptions.onWarning?.("Warning from the failed attempt.");
             throw new Error(failure);
           }
@@ -2568,7 +2521,7 @@ describe("multiscan", () => {
       ),
     );
 
-    expect(attempts).toBe(2);
+    expect(operationIds).toHaveLength(2);
     expect(new Set(operationIds).size).toBe(1);
     expect(summary).toMatchObject({ completed: 1, failed: 0 });
     expect(summary).not.toHaveProperty("warnings");
@@ -2697,6 +2650,66 @@ describe("multiscan", () => {
     },
   );
 
+  test.each([
+    ["scan ID", "", "", false],
+    ["repository scope", "", "src", true],
+    ["path scope", "src", "src/app.ts", true],
+    ["coverage mode", "", "", true],
+  ] as const)(
+    "preserves a different completed scan and retries only the mismatched %s",
+    async (mismatch, first, second, legacy) => {
+      const { paths, source } = await repositoryFixture("project");
+      await writeFile(
+        paths.input,
+        [
+          "id,repository,revision,scope,mode",
+          `first,${source.path},${source.revision},${first},standard`,
+          `second,${source.path},${source.revision},${second},${mismatch === "coverage mode" ? "deep" : "standard"}`,
+        ].join("\n"),
+      );
+      const run = mock(completeRun);
+      const configured = options(paths, client(run));
+      const { resultsPath } = await runMultiscan(configured);
+      const receipts = await results(resultsPath);
+      if (legacy) {
+        for (const row of receipts) {
+          delete row["scanId"];
+          delete row["resolvedPaths"];
+          delete row["resolvedScope"];
+        }
+        await writeFile(
+          resultsPath,
+          receipts.map((r) => JSON.stringify(r) + "\n").join(""),
+        );
+      }
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 2,
+        skipped: 2,
+      });
+      const destination = receipts[0]!["outputDir"] as string;
+      const donor = receipts[1]!["outputDir"] as string;
+      await rename(destination, join(paths.root, "original"));
+      await cp(donor, destination, { recursive: true });
+      const recoverScan = mock(
+        rejecting("Rejected bundles must not be resumed"),
+      );
+      expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
+        completed: 2,
+        skipped: 1,
+        failed: 0,
+      });
+      expect(run).toHaveBeenCalledTimes(3);
+      expect(recoverScan).not.toHaveBeenCalled();
+      expect(await artifactBytes(destination)).toEqual(
+        await artifactBytes(donor),
+      );
+      expect((await results(resultsPath)).at(-1)).toMatchObject({
+        id: "first",
+        attempt: 2,
+      });
+    },
+  );
+
   test("a swapped sealed scan invalidates only its recipient even without a scan ID in either receipt", async () => {
     const { paths, source } = await repositoryFixture("project", "first");
     await appendFile(paths.input, `second,${source.path},${source.revision}\n`);
@@ -2705,10 +2718,7 @@ describe("multiscan", () => {
     const { resultsPath } = await runMultiscan(configured);
     const receipts = await results(resultsPath);
     for (const row of receipts) delete row["scanId"];
-    await writeFile(
-      resultsPath,
-      receipts.map((row) => JSON.stringify(row) + "\n").join(""),
-    );
+    await writeFile(resultsPath, jsonLines(receipts) + "\n");
     expect(await runMultiscan(configured)).toMatchObject({
       completed: 2,
       skipped: 2,
@@ -2792,7 +2802,7 @@ describe("multiscan", () => {
     const path = join(scanDir, "coverage.json");
     const coverage = JSON.parse(await readFile(path, "utf8"));
     await writeCompactJson(path, { ...coverage, schemaVersion: "custom-test" });
-    await sealRegisteredScan(scanDir);
+    await reseal(scanDir);
   }
 
   test.each(["complete", "running"])(

@@ -1,6 +1,6 @@
-import { setFindingIdentity } from "./support/finding-identity.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { DiffTarget } from "../src/targets.js";
+import type { CoverageDocument } from "../src/models.js";
 import type { ScanResult } from "../src/result.js";
 import { loadContract } from "../src/contract.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -50,9 +50,9 @@ const {
   completedScan,
   completeRun,
   options,
-  sealRegisteredScan,
+  reseal,
   recordFixtureRequest,
-  registerRunning,
+  recordFixtureAuthority,
 } = createMultiscanFixtures();
 
 async function twoModes() {
@@ -886,14 +886,17 @@ second,${source.path},${source.revision}
     receiptCount?: number,
   ) {
     const result = await completedScan(outputDir);
-    const manifest = structuredClone(result.manifest);
+    const path = join(outputDir, "scan-manifest.json");
+    const manifest = JSON.parse(await readFile(path, "utf8"));
     delete manifest.scan.coverageRef;
     manifest.scan.artifacts = manifest.scan.artifacts.filter(
       (artifact: { path: string }) => artifact.path !== "coverage.json",
     );
-    manifest.scan.mode = result.coverage.mode;
+    manifest.scan.mode = JSON.parse(
+      await readFile(join(outputDir, "coverage.json"), "utf8"),
+    ).mode;
     manifest.scan.review = { excludedPaths: [], deferredCount };
-    await sealRegisteredScan(outputDir, manifest);
+    await writeFile(path, JSON.stringify(manifest));
     result.review["deferredCount"] = receiptCount;
     return result;
   }
@@ -1310,7 +1313,6 @@ second,${source.path},${source.revision}
         runs++;
         await mkdir(scan.outputDir!, { recursive: true, mode: 0o700 });
         await writeFile(join(scan.outputDir!, "checkpoint"), "keep");
-        registerRunning(scan.outputDir!);
         throw new Error("Interrupted scan");
       }),
       {
@@ -1496,7 +1498,6 @@ second,${source.path},${source.revision}
       if (scan.outputDir === pending) {
         await mkdir(pending, { recursive: true });
         await writeFile(join(pending, "checkpoint"), "Retained");
-        registerRunning(pending);
         throw new Error("Interrupted");
       }
       return completeRun(checkout, scan);
@@ -1788,9 +1789,9 @@ test.each(["checkouts", "recovery-checkouts"] as const)(
         mode: "standard",
         target: [join(checkout, "src")],
       },
-      git(checkout, "rev-parse", "HEAD"),
+      source.revision,
     );
-    registerRunning(dir);
+    await recordFixtureAuthority(dir);
     const marker = join(checkout, "retained.txt");
     await writeFile(marker, "Preserved interrupted checkout data.\n");
     const identity = await checkoutIdentity(checkout);
@@ -1840,68 +1841,55 @@ test("qualified campaign replays warnings only from accepted saved attempts", as
   expect(attempts).toBe(2);
 });
 
-test("reuses legacy references and catalogs without rewriting the saved evidence", async () => {
-  const { paths } = await repositoryFixture("legacy-reference", "repo");
-  const { runs, campaign } = savedCampaign(paths);
-  const first = await expectScanned(campaign);
-  const dir = (await results(first.resultsPath))[0]!["outputDir"] as string;
-  const path = join(dir, "findings.json");
-  const manifestPath = join(dir, "scan-manifest.json");
-  const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
-  const saved = await readJson<ScanResult["findings"]>(path);
-  const example = saved.findings[0]!;
-  const evidence = { id: "saved-evidence", code: "extract()" };
-  const obsolete = {
-    summary: "Legacy finding",
-    evidenceRefs: [evidence.id, "missing"],
-  };
-  const matched = { summary: "Saved cause", evidenceRefs: [evidence.id] };
-  const legacy = {
-    rootCause: obsolete,
-    validation: obsolete,
-    attackPath: {
-      ...obsolete,
-      dataFlow: obsolete,
-      reachability: {
-        summary: "Saved reachability",
-        evidence_refs: ["missing"],
-      },
-    },
-  };
-  saved.findings = [
-    legacy,
-    { ...legacy, code_evidence: [evidence] },
-    { rootCause: matched, code_evidence: [evidence] },
-    { rootCause: matched, code_evidence: [evidence, evidence] },
-    {
-      root_cause: {
-        summary: "Saved cause",
-        evidence_refs: [evidence.id, "missing"],
-      },
-      code_evidence: [evidence, { ...evidence, code: "other()" }],
-    },
-  ].map((fields, i) => {
-    const finding = Object.assign(structuredClone(example), fields);
-    finding.identity.anchor += "-" + i;
-    setFindingIdentity(manifest.scan, finding);
-    return finding;
-  });
-  manifest.scan.artifacts.push({
-    path: "report.md",
-    mediaType: "text/markdown",
-    sha256: "0".repeat(64),
-  });
-  await writeJson(path, saved);
-  await sealRegisteredScan(dir, manifest);
-  const bytes = await readFile(path);
-  expect(
-    (await loadContract(dir, { pluginRoot: PLUGIN_ROOT })).findings,
-  ).toEqual(saved);
-  await expectReused(campaign);
-  expect(runs).toHaveBeenCalledTimes(1);
-  expect(await readFile(path)).toEqual(bytes);
-});
-
+for (const section of ["rootCause", "validation", "attackPath"] as const) {
+  const catalogs =
+    section === "rootCause"
+      ? ["present", "absent", "matched", "duplicate"]
+      : ["present", "absent"];
+  for (const catalog of catalogs) {
+    test(`reuses legacy ${section} references with ${catalog} evidence catalog`, async () => {
+      const { paths } = await repositoryFixture("legacy-reference", "repo");
+      const { runs, campaign } = savedCampaign(paths);
+      const first = await expectScanned(campaign);
+      const dir = (await results(first.resultsPath))[0]!["outputDir"] as string;
+      const path = join(dir, "findings.json");
+      const saved = await readJson<ScanResult["findings"]>(path);
+      const finding = saved.findings[0]!;
+      if (catalog !== "absent") {
+        const evidence = { id: "saved-evidence", code: "extract()" };
+        finding.code_evidence =
+          catalog === "duplicate" ? [evidence, evidence] : [evidence];
+      }
+      finding[section] = {
+        summary: "Existing saved source evidence",
+        evidenceRefs:
+          catalog === "matched" || catalog === "duplicate"
+            ? ["saved-evidence"]
+            : ["saved-evidence", "obsolete-evidence"],
+      };
+      await writeJson(path, saved);
+      if (catalog === "absent") {
+        const manifestPath = join(dir, "scan-manifest.json");
+        const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
+        manifest.scan.artifacts.push({
+          path: "report.md",
+          mediaType: "text/markdown",
+          sha256: "0".repeat(64),
+        });
+        await writeJson(manifestPath, manifest);
+      }
+      await reseal(dir);
+      const loaded = (await loadContract(dir, { pluginRoot: PLUGIN_ROOT }))
+        .findings.findings[0]!;
+      expect(loaded[section]).toEqual(finding[section]);
+      expect(loaded.code_evidence).toEqual(finding.code_evidence);
+      const bytes = await readFile(path);
+      await expectReused(campaign);
+      expect(runs).toHaveBeenCalledTimes(1);
+      expect(await readFile(path)).toEqual(bytes);
+    });
+  }
+}
 testPosix.each(["initial scan", "ordinary retry", "recovery retry"] as const)(
   "%s retains a tracked scope alias anchored to its checkout basename",
   async (kind) => {
@@ -1965,12 +1953,16 @@ async function completedConfiguredPaths(
   const result = await completedScan(dir);
   // The contract permits any order for distinct scope paths.
   const includePaths = [...result.manifest.scan.scope.includePaths].reverse();
-  result.manifest.scan.scope.includePaths = result.coverage.includePaths =
+  const path = join(dir, "coverage.json");
+  const coverage = await readJson<CoverageDocument>(path);
+  result.manifest.scan.scope.includePaths = coverage.includePaths =
     includePaths;
-  await writeJson(join(dir, "coverage.json"), result.coverage);
-  await sealRegisteredScan(dir, result.manifest);
+  await writeJson(join(dir, "scan-manifest.json"), result.manifest);
+  await writeJson(path, coverage);
+  await reseal(dir);
   return result;
 }
+
 test("optional cost metadata cannot grant or revoke receipt authority", async () => {
   const { paths } = await repositoryFixture("optional-receipt-cost");
   const { runs, campaign } = savedCampaign(paths);

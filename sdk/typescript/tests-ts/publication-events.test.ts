@@ -125,8 +125,8 @@ test("preserves each Linear URL spelling and selects the HTTPS issue link", () =
 });
 
 test.each([
-  "file:///example",
-  "https://example.invalid/issue/SYNTH-501",
+  "file://linear.app/example/issue/SYNTH-501",
+  "https://example.invalid/example/issue/SYNTH-501",
   "https://example@linear.app/example/issue/SYNTH-501",
 ])("an unusable issue link cannot confirm creation: %s", (url) => {
   expect(resolvePublicationClaims({ identifier: id, url }).state).toBe(

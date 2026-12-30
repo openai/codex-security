@@ -1,17 +1,10 @@
-import { gitText } from "./shell.js";
+import { git } from "../git-fixture.js";
 import { readJson, readJsonLines, writeJson } from "./json.js";
 import { reseal as resealArtifacts } from "./sealed-scan.js";
 import { setFindingIdentity, sha256 } from "./finding-identity.js";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import {
-  chmod,
-  cp,
-  mkdir,
-  readFile,
-  realpath,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { zipSync } from "fflate";
 import Papa from "papaparse";
@@ -19,6 +12,7 @@ import type { CoverageDocument } from "../../src/models.js";
 import { ScanResult } from "../../src/result.js";
 import type { runMultiscan } from "../../src/multiscan.js";
 import {
+  gitOutput,
   normalizeExcludedPaths,
   normalizeTarget,
   type NormalizedTarget,
@@ -26,7 +20,6 @@ import {
 import { scanRequestDigest } from "../../src/finding-workflow.js";
 import { expectedCoverageMode, loadContract } from "../../src/contract.js";
 import { workbenchCommand } from "./workbench-command.js";
-import { fakeResult } from "../cli-fixtures.js";
 import { createApiTestFixtures } from "./temporary-directories.js";
 import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 
@@ -34,11 +27,7 @@ export type MultiscanOptions = Parameters<typeof runMultiscan>[0];
 
 export type SecurityClient = ReturnType<MultiscanOptions["createSecurity"]>;
 
-export function git(repository: string, ...args: string[]): string {
-  return gitText(["-C", repository, ...args], {
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
-}
+export { git };
 
 export async function repository(
   root: string,
@@ -57,17 +46,7 @@ export async function repository(
 
 export function commit(path: string) {
   git(path, "add", ".");
-  git(
-    path,
-    "-c",
-    "user.name=Multiscan Test",
-    "-c",
-    "user.email=multiscan@example.test",
-    "commit",
-    "--no-gpg-sign",
-    "-qm",
-    "snapshot",
-  );
+  git(path, "commit", "--no-gpg-sign", "-qm", "snapshot");
   return git(path, "rev-parse", "HEAD");
 }
 
@@ -167,9 +146,7 @@ export async function registeredCampaignResult(
   if (outcome === "interrupted")
     throw new Error("Synthetic interruption after private registration.");
 
-  await cp(join(PLUGIN_ROOT, "examples/completed-scan"), scanDir, {
-    recursive: true,
-  });
+  await copyCompletedScanFixture(scanDir, "completed-scan");
   const manifestPath = join(scanDir, "scan-manifest.json");
   const findingsPath = join(scanDir, "findings.json");
   const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
@@ -239,7 +216,6 @@ export function createMultiscanFixtures() {
       repository: string;
       revision: string;
       digest: string;
-      targetId: string;
       mode: MultiscanOptions["mode"];
       maxCostUsd?: number;
       ownerSuggestions?: boolean;
@@ -305,7 +281,7 @@ export function createMultiscanFixtures() {
     manifest.scan.id = findings.scanId = coverage.scanId = id;
     manifest.scan.target = {
       kind: "git_revision",
-      targetId: request.targetId,
+      targetId: `target_sha256_${sha256(`local-workspace\0${repository}`)}`,
       displayName: basename(repository),
       revision,
     };
@@ -318,29 +294,23 @@ export function createMultiscanFixtures() {
     for (const finding of findings.findings)
       setFindingIdentity(manifest.scan, finding);
     coverage["completeness"] = completeness;
+    await writeJson(manifestPath, manifest);
     await writeJson(findingsPath, findings);
     await writeJson(coveragePath, coverage);
-    await sealRegisteredScan(outputDir, manifest);
-    return {
+    await reseal(outputDir);
+    return new ScanResult({
       manifest,
       findings,
       coverage,
-      mode: coverage.mode,
-      review: fakeResult([], completeness).review,
-    } as ScanResult & { coverage: CoverageDocument };
+      scanDir: outputDir,
+      threadId: "synthetic-thread",
+      turnResult: {},
+    });
   }
 
-  // Simulate a trusted completion. For public-only edits use sealed-scan.reseal.
-  async function sealRegisteredScan(
-    outputDir: string,
-    manifest?: ScanResult["manifest"],
-  ) {
-    const path = join(outputDir, "scan-manifest.json");
-    manifest ??= await readJson<ScanResult["manifest"]>(path);
-    if (manifest.scan.id !== fixtureRequests.get(outputDir)?.id)
-      throw new Error("Cannot register another scan's manifest.");
-    await resealArtifacts(outputDir, manifest);
-    register(outputDir, "sha256:" + sha256(await readFile(path)));
+  async function reseal(outputDir: string) {
+    await resealArtifacts(outputDir);
+    await recordFixtureAuthority(outputDir);
   }
 
   async function recordFixtureRequest(
@@ -354,7 +324,6 @@ export function createMultiscanFixtures() {
       repository,
       revision,
       mode: settings.mode ?? "standard",
-      targetId: `target_sha256_${sha256(`local-workspace\0${repository}`)}`,
       digest: scanRequestDigest(config, settings, repository),
       maxCostUsd: settings.maxCostUsd,
       ownerSuggestions: settings.ownerSuggestions,
@@ -365,30 +334,34 @@ export function createMultiscanFixtures() {
     });
   }
 
-  function registerRunning(outputDir: string) {
-    register(outputDir, null);
-  }
-
-  const interruptedRun: SecurityClient["run"] = async (
-    _repository,
-    scan = {},
-  ) => {
-    registerRunning(scan.outputDir!);
-    throw new Error("Interrupted scan");
-  };
-
-  function register(outputDir: string, seal: string | null) {
+  async function recordFixtureAuthority(outputDir: string): Promise<void> {
     const request = fixtureRequests.get(outputDir);
-    if (!request || !fixtureState) throw new Error("Missing fixture request.");
+    if (!request || !fixtureState) return;
+    const bytes = await readFile(join(outputDir, "scan-manifest.json")).catch(
+      (error) => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      },
+    );
+    let manifest: ScanResult["manifest"] | undefined;
+    try {
+      if (bytes) manifest = JSON.parse(bytes.toString("utf8"));
+    } catch {
+      return;
+    }
+    if (manifest && manifest.scan.id !== request.id) return;
     using database = new Database(join(fixtureState, "workbench.sqlite3"));
     const {
       id,
       repository,
       revision,
-      targetId,
       digest: scanRequestDigest,
       ...settings
     } = request;
+    const prior = database
+      .query("SELECT id FROM scans WHERE scan_dir = ?")
+      .get(outputDir) as { id: string } | null;
+    if (prior && prior.id !== id) return;
     const timestamp = new Date().toISOString();
     database.run(
       "INSERT OR IGNORE INTO workspaces (id, created_at, updated_at) VALUES (?, ?, ?)",
@@ -403,15 +376,15 @@ export function createMultiscanFixtures() {
         id,
         repository,
         revision,
-        targetId,
+        manifest?.scan.target.targetId ?? "fixture-running-target",
         settings.mode,
         outputDir,
-        seal ? "complete" : "running",
+        bytes ? "complete" : "running",
         timestamp,
         timestamp,
         timestamp,
         JSON.stringify({ scanRequestDigest, ...settings }),
-        seal,
+        bytes ? `sha256:${sha256(bytes)}` : null,
       ],
     );
   }
@@ -441,10 +414,17 @@ export function createMultiscanFixtures() {
       return {
         close: () => instance.close(),
         run: async (repository, settings = {}) => {
-          // Dispatched checkouts have detached HEADs. Some tests put a Git shim on PATH.
-          const head = await readFile(join(repository, ".git", "HEAD"), "utf8");
-          await recordFixtureRequest(repository, settings, head.trim(), config);
-          return instance.run(repository, settings);
+          await recordFixtureRequest(
+            repository,
+            settings,
+            await gitOutput(repository, ["rev-parse", "HEAD"]),
+            config,
+          );
+          try {
+            return await instance.run(repository, settings);
+          } finally {
+            await recordFixtureAuthority(settings.outputDir!);
+          }
         },
       };
     };
@@ -458,11 +438,10 @@ export function createMultiscanFixtures() {
     repositoryFixture,
     completedScan,
     completeRun,
-    sealRegisteredScan,
+    reseal,
     options,
     recordFixtureRequest,
-    registerRunning,
-    interruptedRun,
+    recordFixtureAuthority,
     fixtureRequests,
   };
 }

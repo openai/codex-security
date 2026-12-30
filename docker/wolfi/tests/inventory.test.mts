@@ -86,7 +86,7 @@ async function stage(
     writeFileSync(join(app, path), path);
     native.set(INSTALL + "/" + path, hash("sha256", path));
   }
-  await writeAttributions(root, wanted);
+  await writeAttributions(root, wanted, "a".repeat(40));
   const { native_executables_and_addons: records, npm } = JSON.parse(
     readFileSync(join(licenses, "SOURCES.json"), "utf8"),
   ) as {

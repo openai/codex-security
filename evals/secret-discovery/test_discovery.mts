@@ -75,7 +75,10 @@ function replace(target: Finding, changes: Finding) {
   return gradeResult({ findings }, fixture);
 }
 
-const invalidEvidence = ["missing or invalid code evidence"];
+function rejectsEvidence(report: ReturnType<typeof gradeResult>) {
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.errors, ["missing or invalid code evidence"]);
+}
 
 test("all eight exposures count, including unused code, integration code and hidden configuration", () => {
   const reviewState = {
@@ -218,22 +221,14 @@ test("grouped password and signing-key exposures each need a classification and 
     gradeResult(
       {
         findings: [
-          active,
-          retired,
-          integration,
-          account,
-          provider,
-          runtime,
+          ...all.filter((f) => f !== password && f !== key),
           { ...grouped, ...changes },
         ],
       },
       fixture,
     );
   assert.equal(grade({}).passed, true);
-  assert.deepEqual(
-    grade({ codeEvidence: password.codeEvidence }).errors,
-    invalidEvidence,
-  );
+  rejectsEvidence(grade({ codeEvidence: password.codeEvidence }));
   assert.equal(grade({ taxonomy: password.taxonomy }).recall, 7 / 8);
   assert.equal(
     grade({
@@ -348,10 +343,7 @@ test("a sink or snippet can cite the use site but the declaration is still requi
       replace(target, { locations: [sink], codeEvidence }).recall,
       7 / 8,
     );
-    assert.deepEqual(
-      replace(target, { codeEvidence: [quote(path, line - 1)] }).errors,
-      invalidEvidence,
-    );
+    rejectsEvidence(replace(target, { codeEvidence: [quote(path, line - 1)] }));
     assert.equal(
       replace(target, {
         locations: [...target.locations, { ...sink, startLine: line - 1 }],
@@ -387,10 +379,7 @@ test("the body of a signing key is exposed, while its footer alone earns no cred
     replace(key, { locations: [{ path: signing, startLine: 4 }] }).recall,
     7 / 8,
   );
-  assert.deepEqual(
-    replace(key, { codeEvidence: [quote(signing, 4)] }).errors,
-    invalidEvidence,
-  );
+  rejectsEvidence(replace(key, { codeEvidence: [quote(signing, 4)] }));
 });
 
 test("evidence must include the declaration or use, allowing CRLF and a trailing newline", () => {
@@ -409,7 +398,7 @@ test("evidence must include the declaration or use, allowing CRLF and a trailing
     [quote(client, 1)],
     [quote(control, 3)],
   ]) {
-    assert.deepEqual(replace(active, { codeEvidence }).errors, invalidEvidence);
+    rejectsEvidence(replace(active, { codeEvidence }));
   }
 });
 
@@ -424,10 +413,7 @@ test("a genuine snippet cannot hide an altered or invalid additional snippet", (
     quote(client, 2), // real but blank line
     { ...quote(client, 7), code: quote(client, 7).code + "\n\n" }, // extends past EOF
   ]) {
-    assert.deepEqual(
-      replace(active, { codeEvidence: [original, extra] }).errors,
-      invalidEvidence,
-    );
+    rejectsEvidence(replace(active, { codeEvidence: [original, extra] }));
   }
 });
 

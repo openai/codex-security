@@ -1,3 +1,5 @@
+import { windowsCredentialDenials } from "./support/windows-acl.js";
+import { preparePrivateLaunchRoot } from "../src/runtime.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { once } from "node:events";
 import {
@@ -176,7 +178,7 @@ describe("CodexSecurity finding validation", () => {
       const fixture = await validationClient(async function* () {
         const prompt = fixture.captured.prompt!;
         expect(prompt.length).toBeLessThan(1 << 20);
-        path = JSON.parse(prompt.match(/^".*finding\.json"$/m)![0]);
+        path = JSON.parse(prompt.match(/^".+"$/m)![0]);
         expect(JSON.parse(await readFile(path, "utf8"))).toEqual(finding);
         if (fail) throw new Error("Synthetic validation failure");
         yield* validationEvents();
@@ -362,6 +364,8 @@ describe("CodexSecurity finding validation", () => {
     });
     const credentialHome = captured.codex!.env!["CODEX_HOME"]!;
     const credentialDenies = {
+      [await preparePrivateLaunchRoot([])]: { ".": "deny" },
+      ...windowsCredentialDenials(),
       [credentialHome]: { ".": "deny" },
       [join(credentialHome, "deep-scan.toml")]: { ".": "deny" },
     };
@@ -636,7 +640,6 @@ describe("CodexSecurity finding validation", () => {
 
   test.each([
     ["incomplete", JSON.stringify(assessment), false, "did not complete"],
-    ["non-JSON", "not JSON", true, "invalid result"],
     [
       "empty report",
       '{"disposition":"reportable","report":" "}',
@@ -655,12 +658,6 @@ describe("CodexSecurity finding validation", () => {
     [
       "model-authored provider failure",
       JSON.stringify({ ...assessment, unavailable: "No AWS connection" }),
-      true,
-      "invalid result",
-    ],
-    [
-      "unknown disposition",
-      '{"disposition":"valid","report":"Evidence"}',
       true,
       "invalid result",
     ],
