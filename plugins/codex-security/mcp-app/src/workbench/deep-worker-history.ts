@@ -3,11 +3,11 @@ import {
   assignSurfaceIds,
   closesCandidate,
   findingCandidateId,
-  genericDeferred,
   parseCurrentFindings,
 } from "../artifact-scan-draft";
 import { artifactSchemaDocuments } from "../artifact-contracts";
 import { isRecord } from "../record";
+import { genericDeferred } from "../saved-draft-selection";
 import { registeredFindings, type CompletionScan } from "./completion-binding";
 import { retainedFinding } from "./worker-retention";
 

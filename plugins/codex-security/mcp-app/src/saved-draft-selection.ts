@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type {
   ArchivedDraft,
+  CanonicalDraft,
   NamedDraft,
   SavedScanDraft,
 } from "./artifact-scan-draft.js";
@@ -243,8 +244,13 @@ export function containsSavedValue(
   if (Array.isArray(previous)) {
     return (
       Array.isArray(current) &&
-      previous.every((value) =>
-        current.some((entry) => containsSavedValue(entry, value)),
+      // Saved evidence is often unchanged or appended, but may be reordered.
+      previous.every(
+        (value, i) =>
+          (i in current && containsSavedValue(current[i], value)) ||
+          current.some(
+            (entry, j) => j !== i && containsSavedValue(entry, value),
+          ),
       )
     );
   }
@@ -272,3 +278,79 @@ export type FrozenDraft = {
   head?: { checkpoint: string; inputCheckpoint?: string; modifiedMs: number };
   checkpoints: (FrozenDraftFile & { name: string })[];
 };
+
+export function genericDeferred(row: JsonObject): boolean {
+  return (
+    typeof row.candidateId !== "string" &&
+    !("candidate" in row) &&
+    !("finding" in row)
+  );
+}
+
+export function firstByCandidateId<T extends JsonObject>(rows: T[]) {
+  const first = new Map<string, T>();
+  for (const row of rows) {
+    const id = row.candidateId ?? row.id;
+    if (typeof id === "string" && !first.has(id)) first.set(id, row);
+  }
+  return first;
+}
+
+type DraftTask = CanonicalDraft["reviewState"]["deferred"][number];
+
+// Check submissions before recording an observation or closing saved work.
+// Saved sources are newest first. Older generic rows may since have been
+// deliberately promoted, but a candidate must never take another's task ID.
+export function validateTaskOwners(
+  tasks: DraftTask[],
+  explicitIds: ReadonlySet<string>,
+  sources: CanonicalDraft[],
+) {
+  const submitted = new Map(tasks.map((task) => [task.id, task]));
+  const inferred = new Map<string, DraftTask>();
+  const first =
+    tasks.length > explicitIds.size ? firstByCandidateId(tasks) : undefined;
+  const assignments = new Map<string, { first: string; multiple: boolean }>();
+  for (const { reviewState } of sources)
+    for (const previous of reviewState.deferred) {
+      const { id, candidateId } = previous;
+      if (!id) continue;
+      if (typeof candidateId === "string" && first?.has(candidateId)) {
+        const saved = assignments.get(candidateId);
+        if (!saved)
+          assignments.set(candidateId, { first: id, multiple: false });
+        else if (saved.first !== id) saved.multiple = true;
+      }
+      const task = submitted.get(id);
+      if (!task) continue;
+      const owner = task.candidateId;
+      if (candidateId && owner && owner !== candidateId)
+        throw new Error(
+          `scan draft: deferred task ${id} belongs to candidate ${candidateId}. Reuse the saved task ID for ${owner} or give new work an unused explicit ID.`,
+        );
+      if (!explicitIds.has(id) && !inferred.has(id)) inferred.set(id, previous);
+    }
+  for (const [id, previous] of inferred) {
+    const task = submitted.get(id)!;
+    let conflict = genericDeferred(task) !== genericDeferred(previous);
+    const owner = task.candidateId;
+    if (
+      !conflict &&
+      typeof owner === "string" &&
+      assignments.get(owner)?.multiple
+    ) {
+      // A retry may omit evidence the merge attached to the first task.
+      // Other tasks must keep their own evidence to count as an exact retry.
+      const saved = { ...previous };
+      if (assignments.get(owner)?.first === id && first?.get(owner) === task) {
+        if (!("candidate" in task)) delete saved.candidate;
+        if (!("finding" in task)) delete saved.finding;
+      }
+      conflict = !isDeepStrictEqual(task, saved);
+    }
+    if (conflict)
+      throw new Error(
+        `scan draft: generated task ID ${id} would replace different saved work. Reuse the saved task ID explicitly or give new work an unused ID.`,
+      );
+  }
+}
