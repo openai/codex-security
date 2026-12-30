@@ -1188,6 +1188,7 @@ test.each([
   ["< 0.70", "0.70.0-rc.1", "0.70.0"],
   [">= 6.0, < 7", "6.0.0", "7.0.0"],
   [">= 0, < 1.2", "0.0.0-canary.1", "1.2.0"],
+  [">= 1.2 < 2.0", "2.0.0-rc.1", "1.2.0-rc.1"],
   ["= 1.x || >= 3.0", "1.5.0", "2.0.0"],
   ["= 1.x || = 3.0", "3.0.0", "3.0.1"],
 ])("fills in shortened GitHub npm bounds in %s", (range, vulnerable, safe) => {
@@ -1199,12 +1200,16 @@ test.each([
   expect(affected(safe)).toBe(false);
 });
 
-test("invalid GitHub npm bounds stay inconclusive", () => {
+test("invalid or conflicting GitHub npm bounds stay inconclusive", () => {
   const pkg = { ecosystem: "npm", name: "example" };
-  for (const range of ["< 1.02+foo+bar", "< 2024+1", "< 1.2.0+foo+bar"]) {
-    const advisory = githubRange("npm", range);
+  for (const advisory of [
+    githubRange("npm", "< 1.02+foo+bar"),
+    githubRange("npm", "< 2024+1"),
+    githubRange("npm", "< 1.2.0+foo+bar"),
+    githubRange("npm", "< 1.0 ||"),
+    githubRange("npm", "= 1.x", "1.2.0"),
+  ])
     expect(affectedByFrozenVersion(pkg, "1.2.0", [advisory])).toBeUndefined();
-  }
 });
 
 test("ordinary npm constraints keep their partial-version semantics", () => {

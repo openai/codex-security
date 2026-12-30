@@ -908,6 +908,28 @@ export function affectedByOsvEntry(
   return matches.length ? anyAffected(matches) : undefined;
 }
 
+// GitHub's `= 12.0` names one release. Ordinary npm ranges keep their
+// wildcard semantics. Leave `>= 0` alone to include 0.0.0 prereleases.
+function githubNpmIntervals(range: string) {
+  if (range.split("||").some((part) => !part.trim())) return;
+  const spec = range
+    .replaceAll(",", " ")
+    .replace(
+      /([<>]=?|=)\s*([^\s<>=|]+)/gu,
+      (term, op: string, bound: string) =>
+        op === ">=" && bound === "0" ? term : op + semverBoundary(bound),
+    );
+  // node-semver strips even malformed build metadata before parsing a range.
+  for (const bound of spec.split(/[\s<>=|~^]+/u))
+    if (bound.includes("+") && !semverValid(bound)) return;
+  // Expand npm syntax such as `1.x` into plain GitHub intervals.
+  return semverValidRange(spec, { includePrerelease: true })
+    ?.split("||")
+    .map((set) =>
+      set === "*" ? ">= 0" : set.replace(/^(?=\d)/u, "=").replaceAll(" ", ","),
+    );
+}
+
 // GitHub bounds describe one interval. A reversed pair cannot reopen it.
 function githubRange(
   ecosystem: string,
@@ -919,9 +941,6 @@ function githubRange(
   for (const term of range.split(",")) {
     const [, op, value] =
       /^(>=?|<=?|=)\s*([^\s<>=|*]+)$/u.exec(term.trim()) ?? [];
-    // Leave npm-specific syntax such as `= 1.x` to node-semver.
-    if (ecosystem === "npm" && (!value || /^v?(?:\d+\.)*[xX]\b/u.test(value)))
-      return versionInRange("semver", version, range.replaceAll(",", " "));
     if (!op || !value || bounds.has(op)) return;
     bounds.set(op, value);
   }
@@ -993,9 +1012,12 @@ export function affectedByFrozenVersion(
       matches.push(pythonRangeMatches(version, spec, "advisory"));
     } else {
       const patched = entry.first_patched_version ?? entry.patched_versions;
-      const intervals = pkg.ecosystem === "npm" ? range.split("||") : [range];
-      for (const interval of intervals)
-        matches.push(githubRange(pkg.ecosystem, version, interval, patched));
+      const intervals =
+        pkg.ecosystem === "npm" ? githubNpmIntervals(range) : [range];
+      if (!intervals) matches.push(undefined);
+      else
+        for (const interval of intervals)
+          matches.push(githubRange(pkg.ecosystem, version, interval, patched));
     }
   }
   return matches.length ? anyAffected(matches) : undefined;
