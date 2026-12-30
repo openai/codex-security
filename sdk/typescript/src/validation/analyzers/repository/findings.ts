@@ -47,7 +47,7 @@ function findingRows({ contents, json }: FindingInput): unknown[] {
   if (!json) return [{ description: contents }];
   let document: unknown;
   try {
-    document = JSON.parse(contents);
+    document = JSON.parse(contents.replace(/^\uFEFF/u, ""));
   } catch {
     throw new CodexSecurityError("Expected valid JSON in the findings file.");
   }

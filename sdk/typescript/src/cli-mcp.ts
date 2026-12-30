@@ -1,4 +1,5 @@
 import type { AgentType, McpServerConfig } from "add-mcp";
+import { z } from "incur";
 import { isUtf8 } from "node:buffer";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
@@ -30,14 +31,43 @@ const agentAliases: Readonly<Record<string, AgentType>> = {
   "pi-agent": "pi",
 };
 
-type Launcher = {
-  command?: string | undefined;
-  exec?: string | undefined;
-  package?: string | undefined;
-  arg?: string[] | undefined;
-};
+export const mcpRegistrationOptions = z.object({
+  agent: z
+    .array(z.string().min(1))
+    .optional()
+    .describe("Select an agent. Repeat for additional agents."),
+  all: z
+    .boolean()
+    .optional()
+    .describe("Register all compatible clients in the selected scope."),
+  exec: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Executable name or path, passed literally."),
+  package: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Run this npm package with npx."),
+  arg: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Argument passed literally to --exec or --package. Repeat in order; use --arg=VALUE for flags.",
+    ),
+  command: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      "Launcher command line or HTTP(S) URL. For literal arguments use --exec and --arg.",
+    ),
+});
 
-function mcpServerConfig(options: Launcher): McpServerConfig {
+type McpOptions = z.infer<typeof mcpRegistrationOptions>;
+
+function mcpServerConfig(options: McpOptions): McpServerConfig {
   const { command, exec, package: pkg, arg = [] } = options;
   if ([command, exec, pkg].filter((value) => value !== undefined).length > 1)
     throw new Error("Choose one of --exec, --package or --command.");
@@ -53,25 +83,20 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
   const value = command.trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//i.test(value)) return { url: value, type: "http" };
-  // Preserve an existing literal path with spaces. Otherwise a path starts
-  // a command line and can be followed by positional arguments or flags.
+  // An existing path can contain literal quotes or spaces.
   const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
   const windowsRelative =
     process.platform === "win32" && /^\.{1,2}\\/u.test(value);
-  const argsAt = isPath ? value.search(/\s/u) : 0;
-  if (argsAt === -1 || ((isPath || windowsRelative) && existsSync(value)))
+  if ((isPath || windowsRelative) && existsSync(value))
     return { command: value, args: [] };
-  const words = value.slice(argsAt).trim();
-  // Quotes group launcher words. Keep backslashes literal, including in
-  // unquoted Windows paths that occur alongside a quoted argument.
-  const tokens = splitCommand(words, "literal");
-  if (!tokens?.length)
+  // Quotes can group a path segment inside the executable name. Parse
+  // the whole command line and keep Windows backslashes literal.
+  const tokens = splitCommand(value, "literal");
+  if (!tokens?.[0])
     throw new Error(
       "Invalid --command quoting. Use --exec and --arg for literal values.",
     );
-  return isPath
-    ? { command: value.slice(0, argsAt), args: tokens }
-    : { command: tokens[0]!, args: tokens.slice(1) };
+  return { command: tokens[0], args: tokens.slice(1) };
 }
 
 async function realpathUtf8(path: string) {
@@ -112,10 +137,7 @@ async function resolveConfig(file: string, root?: string) {
 
 export async function registerMcp(
   cliName: string,
-  options: Launcher & {
-    agent?: string[] | undefined;
-    all?: boolean | undefined;
-  },
+  options: McpOptions,
   local: boolean,
 ) {
   const requested = options.agent ?? [];
