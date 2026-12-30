@@ -23,10 +23,12 @@
 /src/finding-store.ts
 /src/git-worktree.ts
 /src/models.ts
+/src/record-lines.ts
 /src/repository-origin.ts
 /src/scan-cost-schema.ts
 /src/scan-time-budget.ts
 /src/sqlite.ts
+/src/tool-search-path.ts
 /src/token-usage.ts
 /src/workbench-arguments.ts
 /src/windows-path.ts
@@ -40,6 +42,7 @@
 /src/finding-prompt.ts
 /src/finding-update-schema.ts
 /src/json-keys.ts
+/src/project-config-data.ts
 /src/multi-pass/contracts.ts
 /src/multi-pass/controller.ts
 /src/multi-pass/environment.ts

@@ -14,7 +14,11 @@ import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { ExternalFindingEvidence } from "../src/external-import-models.js";
-import { readWizSelection, normalizeWizJson } from "../src/wiz-findings.js";
+import {
+  readWizSelection,
+  normalizeWizJson,
+  wizRepositoryClaims,
+} from "../src/wiz-findings.js";
 import { capture } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
 import { failingOutput } from "./support/cli-run.js";
@@ -677,11 +681,12 @@ test("CSV and its normalized rows bind to the same explicit Cloud port", async (
   const f = await cloudFixture({}, url.replace(":443", ""));
   const row = { ...csvRow, CloudProviderURL: url + "/tree/main" };
   await writeFile(f.file, csvReport([row]));
-  const { findings: normalized, sourceRepositories } = await readWizSelection(
-    f.file,
-    "cloud",
-  );
-  expect(sourceRepositories).toEqual([{ url, platform: "github" }]);
+  const { findings: normalized } = await readWizSelection(f.file, "cloud");
+  for (const input of ["native", "normalized"] as const) {
+    expect(
+      wizRepositoryClaims(normalized.findings[0]!, "cloud", input).native,
+    ).toEqual({ url, platform: "github" });
+  }
   await expect(f.prepareFile()).rejects.toThrow("does not match");
   await expect(f.prepareNormalized(normalized)).rejects.toThrow(
     "does not match",

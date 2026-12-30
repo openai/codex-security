@@ -11,6 +11,7 @@ import {
   normalizeScannerFindings,
   array,
   scannerJsonReader,
+  sourceUpdatedAt,
   record,
   relativePath,
   requiredText,
@@ -396,11 +397,10 @@ export function normalizeSonarFindings(
       const descriptor = page.rules.get(rule);
       const name = text(descriptor?.["name"]);
       const severity = securitySeverity(issue);
-      const updated = text(issue["updateDate"]);
-      // Date.parse rolls impossible days into the next month. Check the
-      // reported day before applying Sonar's offset, which can cross midnight.
-      if (updated && !z.regexes.date.test(updated.trimStart().slice(0, 10)))
-        throw new Error("Invalid Sonar updateDate.");
+      const updated = sourceUpdatedAt(
+        text(issue["updateDate"]),
+        "Invalid Sonar updateDate.",
+      );
       return {
         title: name ?? rule,
         severity,
@@ -416,9 +416,7 @@ export function normalizeSonarFindings(
           : null,
         locations: path ? [{ path, line: sourceLine.parse(line) }] : [],
         branch: scope.branch ?? null,
-        source_updated_at: updated
-          ? Math.floor(Date.parse(updated) / 1000)
-          : null,
+        source_updated_at: updated,
         details: {
           kind: "sast",
           scanner_origin: "SonarQube",

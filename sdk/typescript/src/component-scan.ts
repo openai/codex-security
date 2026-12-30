@@ -14,6 +14,7 @@ import {
 } from "./api.js";
 import { configuredCodexHome } from "./auth.js";
 import {
+  componentPlanSchema,
   normalizeComponentPlan,
   planComponents,
   type ComponentPlan,
@@ -37,7 +38,7 @@ import {
 } from "./errors.js";
 import { findingIdentity } from "./finding-catalogue.js";
 import type { Finding } from "./models.js";
-import { deferredReviewCount, type ScanResult } from "./result.js";
+import { deferredReviewCount } from "./result.js";
 import type { ScanActivity } from "./scan-activity.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import {
@@ -45,7 +46,12 @@ import {
   formatItemCount,
   type DeepScanProgress,
 } from "./scan-progress.js";
-import { SCAN_SEVERITIES, type ScanSettings } from "./scan-settings.js";
+import {
+  pickScanSettings,
+  SCAN_SEVERITIES,
+  ScanSettingsSchema,
+  type ScanSettings,
+} from "./scan-settings.js";
 import {
   BATCH_COST_EXHAUSTED,
   BatchCostPool,
@@ -85,6 +91,8 @@ export interface ComponentScanOptions {
   matchFindings?: typeof matchScanFindingsInternal;
   onPlan?: (components: ComponentReceipt[]) => void;
   onScanEvent?: (event: ComponentScanEvent) => void;
+  /** @internal The CLI only needs activity and session events for navigable details. */
+  includeSessionDetails?: boolean;
   onWarning?: (message: string) => void;
   onComplete?: (result: ComponentScanResult) => void;
   onDeduplicationStarted?: () => void;
@@ -162,9 +170,68 @@ export interface ComponentScanResult {
   policyFailed?: boolean;
 }
 
+const componentSettings = ScanSettingsSchema.omit({ outputDir: true }).keyof()
+  .options;
+
+// Reused ScanOptions and JavaScript callers can supply mock even though the
+// component API omits it. Neither planning nor matching has a mock runtime.
+function rejectComponentMock(scanOptions: ScanOptions | undefined): void {
+  if (scanOptions?.mock)
+    throw new ConfigurationError(
+      "Component scans and matching do not support mock mode.",
+    );
+}
+
+function captureMatchingOptions(input: MatchingOptions) {
+  const { config, environment } = input;
+  const onWarning = input.onWarning?.bind(input);
+  return {
+    surface: input.surface,
+    repository: input.repository,
+    config: config && {
+      pluginPath: config.pluginPath,
+      codexOverrides: structuredClone(config.codexOverrides),
+      pythonPath: config.pythonPath,
+    },
+    signal: input.signal,
+    environment: environment && { ...environment },
+    matchFindings: input.matchFindings,
+    onWarning: (message: string) => notify(() => onWarning?.(message)),
+    onDeduplicationStarted: input.onDeduplicationStarted?.bind(input),
+  };
+}
+
 export async function runComponentScans(
-  options: ComponentScanOptions,
+  input: ComponentScanOptions,
 ): Promise<ComponentScanResult> {
+  // Read each supported option once before yielding. Object spread skips
+  // inherited getters, including the caller's cost limits and policy.
+  const { scanOptions } = input;
+  rejectComponentMock(scanOptions);
+  const { components } = input;
+  const options: ComponentScanOptions = {
+    ...captureMatchingOptions(input),
+    outputDir: input.outputDir,
+    components:
+      components === undefined
+        ? undefined
+        : componentPlanSchema.shape.components.parse(components),
+    auto: input.auto,
+    planOnly: input.planOnly,
+    workers: input.workers,
+    maxTotalCostUsd: input.maxTotalCostUsd,
+    scanOptions: structuredClone(
+      pickScanSettings(scanOptions ?? {}, componentSettings),
+    ),
+    createSecurity: input.createSecurity,
+    planComponents: input.planComponents,
+    onPlan: input.onPlan?.bind(input),
+    onScanEvent: input.onScanEvent?.bind(input),
+    includeSessionDetails: input.includeSessionDetails,
+    onComplete: input.onComplete?.bind(input),
+    onProgress: input.onProgress?.bind(input),
+  };
+  const onMeasurement = scanOptions?.onMeasurement?.bind(scanOptions);
   const workers = options.workers ?? 4;
   if (!Number.isSafeInteger(workers) || workers < 1)
     throw new Error("Component workers must be a positive integer.");
@@ -204,8 +271,6 @@ export async function runComponentScans(
       throw new OutputDirectoryNotEmptyError(error.directory, "component");
     throw error;
   });
-  const onWarning = (message: string): void =>
-    notify(() => options.onWarning?.(message));
   const plan = await normalizeComponentPlan(
     repository,
     options.auto
@@ -216,7 +281,7 @@ export async function runComponentScans(
           excludePaths: options.scanOptions?.excludePaths,
           config: options.config,
           environment,
-          onWarning,
+          onWarning: options.onWarning,
           signal: options.signal,
         })
       : { components: options.components },
@@ -242,12 +307,16 @@ export async function runComponentScans(
       status: "pending",
       outputDir: join(output, `component-${index + 1}`),
     }));
-  notify(() => options.onPlan?.(receipts.map(copyReceipt)));
-  const results = new Map<string, ScanResult>();
+  notify(() => options.onPlan?.(structuredClone(receipts)));
+  // Retain findings in plan order without keeping every scan's full result.
+  const byComponent: CombinedFinding[][] = [];
+  const failureSeverity = options.scanOptions?.failureSeverity;
+  let policyFailed = false;
   const parentAttemptId = randomUUID();
   let next = 0;
   const settled = await Promise.allSettled(
     Array.from({ length: Math.min(workers, receipts.length) }, async () => {
+      if (options.signal?.aborted) return;
       const security = (
         options.createSecurity ??
         ((config) =>
@@ -262,11 +331,15 @@ export async function runComponentScans(
       )(options.config ?? {});
       try {
         while (!options.signal?.aborted) {
-          const receipt = receipts[next++];
+          const index = next++;
+          const receipt = receipts[index];
           if (receipt === undefined) return;
+          // Cost and usage events may share objects with a later measurement.
           const emit = (event: ComponentScanUpdate): void =>
             notify(() =>
-              options.onScanEvent?.({ ...event, componentId: receipt.id }),
+              options.onScanEvent?.(
+                structuredClone({ ...event, componentId: receipt.id }),
+              ),
             );
           const observers: ScanOptions =
             options.onScanEvent === undefined
@@ -277,8 +350,10 @@ export async function runComponentScans(
                   onProgress: (value) => emit({ type: "progress", value }),
                   onDeepProgress: (value) =>
                     emit({ type: "deep-progress", value }),
-                  onActivity: (value) => emit({ type: "activity", value }),
-                  onSessionEvent: (value) => emit({ type: "session", value }),
+                  ...(options.includeSessionDetails !== false && {
+                    onActivity: (value) => emit({ type: "activity", value }),
+                    onSessionEvent: (value) => emit({ type: "session", value }),
+                  }),
                   onCost: (value) => emit({ type: "cost", value }),
                   onUsage: (value) => emit({ type: "usage", value }),
                   onUsageObservation: (value) =>
@@ -294,7 +369,7 @@ export async function runComponentScans(
             if (reservation !== undefined)
               receipt.maxCostUsd = reservation.maxCostUsd;
             receipt.status = "started";
-            notify(() => options.onProgress?.(copyReceipt(receipt)));
+            notify(() => options.onProgress?.(structuredClone(receipt)));
             const result = await security.run(repository, {
               ...options.scanOptions,
               ...budget,
@@ -324,7 +399,7 @@ export async function runComponentScans(
                 reservation?.record(measurement.cost);
                 receipt.measurement = measurement;
                 cost = measurement.cost;
-                notify(() => options.scanOptions?.onMeasurement?.(measurement));
+                notify(() => onMeasurement?.(structuredClone(measurement)));
                 emit({ type: "measurement", value: measurement });
               },
             });
@@ -333,9 +408,22 @@ export async function runComponentScans(
               throw new Error(`Component scan ${result.manifest.scan.status}.`);
             const deferred = deferredReviewCount(result.review);
             if (deferred !== undefined) receipt.deferredCount = deferred;
-            results.set(receipt.id, result);
+            const scanId = result.manifest.scan.id;
+            if (failureSeverity !== undefined)
+              policyFailed ||= result.hasFindingsAtOrAbove(failureSeverity);
+            byComponent[index] = result.findings.findings.map((finding) => ({
+              finding,
+              sources: [
+                {
+                  componentId: receipt.id,
+                  scanId,
+                  occurrenceId: finding.occurrenceId,
+                  scanDir: receipt.outputDir,
+                },
+              ],
+            }));
             cost = result.cost ?? cost;
-            receipt.scanId = result.manifest.scan.id;
+            receipt.scanId = scanId;
             receipt.findingCount = result.findings.findings.length;
             receipt.status = "completed";
             receipt.outcome = "completed";
@@ -362,7 +450,7 @@ export async function runComponentScans(
           const { measurement } = receipt;
           if (cost && (!measurement || measurement.coverage === "complete"))
             receipt.cost = cost;
-          notify(() => options.onProgress?.(copyReceipt(receipt)));
+          notify(() => options.onProgress?.(structuredClone(receipt)));
         }
       } finally {
         await security.close();
@@ -379,15 +467,15 @@ export async function runComponentScans(
       receipt.error = canceled
         ? "Scan canceled."
         : "Component scan did not finish.";
-      notify(() => options.onProgress?.(copyReceipt(receipt)));
+      notify(() => options.onProgress?.(structuredClone(receipt)));
     }
   }
-  const unmatched = unmatchedFindings(receipts, results);
+  const unmatched = byComponent.flat();
   const { findings, matches, uncertain, related, error, skipped } =
     await matchComponents(
       unmatched,
-      { ...options, repository, environment, onWarning },
-      options.maxTotalCostUsd !== undefined,
+      { ...options, repository, environment },
+      pool !== undefined,
     );
   const deduplication: ComponentDeduplicationSummary = {
     status: skipped ? "skipped" : error === undefined ? "completed" : "failed",
@@ -406,7 +494,6 @@ export async function runComponentScans(
       : join(output, "retry-components.json");
   if (retryPlanPath !== undefined)
     await writeJson(retryPlanPath, { components: retryComponents });
-  const failureSeverity = options.scanOptions?.failureSeverity;
   const summary = {
     ...base,
     completed: receipts.filter(({ status }) => status === "completed").length,
@@ -419,13 +506,7 @@ export async function runComponentScans(
     findingCount: findings.length,
     sourceFindingCount: unmatched.length,
     deduplication,
-    ...(failureSeverity === undefined
-      ? {}
-      : {
-          policyFailed: [...results.values()].some((result) =>
-            result.hasFindingsAtOrAbove(failureSeverity),
-          ),
-        }),
+    ...(failureSeverity === undefined ? {} : { policyFailed }),
   };
   await writeJson(summary.findingsPath, {
     documentType: "codex-security.component-findings",
@@ -444,31 +525,10 @@ export async function runComponentScans(
     renderReport(summary, receipts, findings),
     { flag: "wx", mode: 0o600 },
   );
-  notify(() => options.onComplete?.(summary));
+  notify(() => options.onComplete?.(structuredClone(summary)));
   options.signal?.throwIfAborted();
   if (failed?.status === "rejected") throw failed.reason;
   return summary;
-}
-
-function unmatchedFindings(
-  receipts: ComponentReceipt[],
-  results: Map<string, ScanResult>,
-): CombinedFinding[] {
-  return receipts.flatMap((receipt) => {
-    const result = results.get(receipt.id);
-    if (result === undefined) return [];
-    return result.findings.findings.map((finding) => ({
-      finding,
-      sources: [
-        {
-          componentId: receipt.id,
-          scanId: result.manifest.scan.id,
-          occurrenceId: finding.occurrenceId,
-          scanDir: receipt.outputDir,
-        },
-      ],
-    }));
-  });
 }
 
 type MatchingOptions = Pick<
@@ -497,6 +557,15 @@ export async function resumeComponentMatching(
   },
   options: MatchingOptions,
 ): Promise<ScanComparisonResult & { findings: CombinedFinding[] }> {
+  const { scanOptions } = options;
+  rejectComponentMock(scanOptions);
+  options = {
+    ...captureMatchingOptions(options),
+    scanOptions: {
+      auth: scanOptions?.auth,
+      cyberAccessProgram: scanOptions?.cyberAccessProgram,
+    },
+  };
   options.signal?.throwIfAborted();
   if (
     saved?.documentType !== "codex-security.component-findings" ||
@@ -587,12 +656,13 @@ async function matchComponents(
       ...finding,
       findingId: finding.occurrenceId,
     }));
-  const previous = componentFindings(first);
   const groups = new Map<string, string[]>();
   let error: string | undefined;
   try {
     options.signal?.throwIfAborted();
-    if (remaining.length) notify(() => options.onDeduplicationStarted?.());
+    if (!remaining.length) return { ...matching, findings };
+    const previous = componentFindings(first);
+    notify(() => options.onDeduplicationStarted?.());
     for (const component of remaining) {
       const current = componentFindings(component);
       // Present each confirmed group as one catalogue entry while keeping
@@ -615,21 +685,23 @@ async function matchComponents(
         },
         { surface: options.surface ?? "sdk" },
       );
-      matching.matches.push(...comparison.matches);
-      matching.uncertain.push(...comparison.uncertain);
+      // One comparison between two groups can expand to many occurrence pairs.
+      for (const pair of comparison.uncertain) matching.uncertain.push(pair);
       if (comparison.related !== undefined) {
         matching.related ??= [];
-        matching.related.push(...comparison.related);
+        for (const pair of comparison.related) matching.related.push(pair);
       }
       // Reconciliation expands prior groups, so all members get the same list.
       for (const match of comparison.matches) {
+        matching.matches.push(match);
         const occurrences = [
           ...match.beforeOccurrenceIds,
           ...match.afterOccurrenceIds,
         ];
         for (const id of occurrences) groups.set(id, occurrences);
       }
-      previous.push(...current);
+      if (component !== remaining.at(-1))
+        for (const finding of current) previous.push(finding);
     }
   } catch (failure) {
     error = options.signal?.aborted
@@ -734,8 +806,4 @@ async function writeJson(path: string, value: unknown): Promise<void> {
     flag: "wx",
     mode: 0o600,
   });
-}
-
-function copyReceipt(receipt: ComponentReceipt): ComponentReceipt {
-  return { ...receipt, paths: [...receipt.paths] };
 }

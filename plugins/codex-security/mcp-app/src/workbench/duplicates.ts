@@ -8,7 +8,12 @@ import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
 
-import type { FindingDedupeGroup as DedupeGroup } from "../finding-store";
+import {
+  embeddingNorm,
+  findingSearchScope,
+  type FindingSearchScope,
+  type FindingDedupeGroup as DedupeGroup,
+} from "../finding-store";
 export type { DedupeGroup };
 
 function storedVector(json: unknown): unknown[] {
@@ -19,26 +24,9 @@ function storedVector(json: unknown): unknown[] {
 }
 
 function normalizedVector(components: unknown[], local: boolean): number[] {
-  let maximum = 0;
-  // Local embeddings historically preserve boolean components in SQLite.
-  const vector = components.map((component) => {
-    const value =
-      local && typeof component === "boolean" ? Number(component) : component;
-    if (typeof value !== "number" || !Number.isFinite(value))
-      throw new RangeError("A stored embedding cannot be compared.");
-    maximum = Math.max(maximum, Math.abs(value));
-    return value;
-  });
-  // Binary scaling keeps ratios exact; 1023 is the largest finite Number exponent.
-  const scale = 2 ** Math.min(Math.floor(Math.log2(maximum)), 1023);
-  // Keep the norm scaled. Rounding it back to subnormal units can change the ranking.
-  const norm = Math.sqrt(
-    vector.reduce((sum, value) => sum + (value / scale) ** 2, 0),
-  );
-  if (!scale || !Number.isFinite(scale * norm))
-    throw new RangeError("A stored embedding cannot be compared.");
-  for (let i = 0; i < vector.length; i++) vector[i] = vector[i] / scale / norm;
-  return vector;
+  const parts = embeddingNorm(components, local);
+  if (!parts) throw new RangeError("A stored embedding cannot be compared.");
+  return components.map((value) => Number(value) / parts.scale / parts.norm);
 }
 
 export function findPotentialDuplicates(
@@ -123,13 +111,16 @@ export function findPotentialDuplicates(
       selected.map((id) => [id, []]),
     );
     const sourceSnapshots = new Map<string, unknown>();
-    const findingDocuments = new Map(
-      selected.map((id, index) => [id, documents[index]]),
-    );
-    for (const row of database
-      .prepare(
-        `SELECT json_quote(repositories.finding_id) AS finding_id_json,
-                json_quote(repositories.repository_id) AS repository_id_json,
+    // Collect repository IDs before joining evidence, once per selected finding.
+    const metadata = database.prepare(
+      `WITH repositories AS (
+         SELECT picked.key AS position, r.finding_id,
+                json_group_array(r.repository_id ORDER BY r.repository_id) AS ids
+         FROM json_each(?) AS picked
+         JOIN finding_repositories r ON r.finding_id = picked.value
+         GROUP BY picked.key
+       )
+       SELECT repositories.position, repositories.ids,
                 CASE WHEN scans.id IS NOT NULL THEN json_object(
                   'repositoryId', scans.target_id,
                   'revision', scans.target_revision,
@@ -137,27 +128,22 @@ export function findPotentialDuplicates(
                     THEN scans.diff_content_digest ELSE scans.target_snapshot_digest END
                 ) END AS source_json,
                 occurrence.details_json AS occurrence_json
-         FROM finding_repositories AS repositories
+         FROM repositories
          JOIN findings ON findings.id = repositories.finding_id
          LEFT JOIN finding_occurrences AS occurrence
            ON occurrence.id = json_extract(findings.details_json, '$.occurrenceId')
            AND occurrence.finding_id = findings.id
          LEFT JOIN scans ON scans.id = occurrence.scan_id
-         WHERE repositories.finding_id IN (SELECT value FROM json_each(?))
-         ORDER BY repositories.finding_id, repositories.repository_id`,
-      )
-      .all(JSON.stringify(selected))) {
-      const id = JSON.parse(String(row.finding_id_json)) as string;
-      repositoryIds[id]!.push(
-        JSON.parse(String(row.repository_id_json)) as string,
-      );
+         ORDER BY repositories.finding_id`,
+    );
+    for (const row of iterateRows(metadata, [JSON.stringify(selected)])) {
+      const position = Number(row.position);
+      const id = selected[position]!;
+      repositoryIds[id] = JSON.parse(String(row.ids)) as string[];
       if (
         typeof row.source_json === "string" &&
         typeof row.occurrence_json === "string" &&
-        isDeepStrictEqual(
-          parseJson(row.occurrence_json),
-          findingDocuments.get(id),
-        )
+        isDeepStrictEqual(parseJson(row.occurrence_json), documents[position])
       )
         sourceSnapshots.set(id, JSON.parse(row.source_json));
     }
@@ -175,15 +161,44 @@ export function storeDedupeGroups(
   groups: readonly (readonly string[])[],
   timestamp: string,
   expectedCacheKeys?: Record<string, string>,
+  scope?: FindingSearchScope,
 ):
   | { groups: DedupeGroup[] }
   | { error: "finding_changed" | "finding_conflict" } {
+  const repositoryId = findingSearchScope.optional().parse(scope)?.repositoryId;
+  if (expectedCacheKeys !== undefined && !asRecord(expectedCacheKeys))
+    return { error: "finding_changed" };
+  // Legacy unscoped retries with no keys may acknowledge intact groups only.
+  const replayOnly =
+    scope === undefined &&
+    expectedCacheKeys !== undefined &&
+    Object.keys(expectedCacheKeys).length === 0;
   return writeFindingState(database, () => {
+    if (scope !== undefined && expectedCacheKeys === undefined)
+      return { error: "finding_changed" as const };
     if (
       expectedCacheKeys !== undefined &&
-      !embeddingsMatch(database, expectedCacheKeys)
+      !replayOnly &&
+      (groups.some((group) =>
+        group.some((id) => !Object.hasOwn(expectedCacheKeys, id)),
+      ) ||
+        !embeddingsMatch(database, expectedCacheKeys))
     )
       return { error: "finding_changed" as const };
+    if (repositoryId !== undefined && groups.length) {
+      requireSqliteText([repositoryId]);
+      const missing = database
+        .prepare(
+          `
+        SELECT 1 FROM json_each(?) AS submitted, json_each(submitted.value) AS member
+        WHERE NOT EXISTS (
+          SELECT 1 FROM finding_repositories
+          WHERE finding_id = member.value AND repository_id = ?
+        ) LIMIT 1`,
+        )
+        .get(JSON.stringify(groups), repositoryId);
+      if (missing) return { error: "finding_changed" as const };
+    }
     const insertGroup = database.prepare(
       "INSERT INTO finding_dedupe_groups (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
     );
@@ -200,8 +215,23 @@ export function storeDedupeGroups(
       const findingIds = [...new Set(group)].sort(compareCodePoints);
       const encoded = escapeNonAscii(JSON.stringify(findingIds));
       const groupId = "fdg_" + hash("sha256", encoded);
-      insertGroup.run(groupId, timestamp);
-      for (const findingId of findingIds) insertMember.run(groupId, findingId);
+      if (replayOnly) {
+        const saved = database
+          .prepare(
+            "SELECT json_group_array(finding_id) AS ids FROM finding_dedupe_group_members WHERE group_id = ?",
+          )
+          .get(groupId)!;
+        const members: string[] = JSON.parse(saved.ids as string);
+        if (
+          !members.length ||
+          !isDeepStrictEqual(members.sort(compareCodePoints), findingIds)
+        )
+          return { error: "finding_changed" as const };
+      } else {
+        insertGroup.run(groupId, timestamp);
+        for (const findingId of findingIds)
+          insertMember.run(groupId, findingId);
+      }
       stored.set(groupId, {
         groupId,
         findingIds,

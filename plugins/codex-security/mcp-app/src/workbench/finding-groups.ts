@@ -282,8 +282,12 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   );
 }
 
+export function decisionGroups(database: DatabaseSync, scope: ScanFilter) {
+  return collectGroups(database, scope, (latest) => ({ latest }));
+}
+
 export function openFindingCount(database: DatabaseSync, scope: ScanFilter) {
-  const index = collectGroups(database, scope, (latest) => ({ latest }));
+  const index = decisionGroups(database, scope);
   let count = 0;
   for (const group of index.groups.values())
     if (index.status(group) === "open") count++;

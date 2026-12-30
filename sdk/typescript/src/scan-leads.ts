@@ -49,10 +49,10 @@ export function resolveLeadSources(sources: string[], directory: string) {
 export async function readScanLeadInputs(
   leadSources: string[],
   repository: string | DocumentRootSource,
+  supplied?: Map<string, LeadReport & { content: Buffer }>,
 ) {
   const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
   const inputs: LeadSourcePreview[] = [];
-  const supplied = new Map<string, LeadReport & { content: Buffer }>();
   for (const source of sources) {
     if (source === "dependencies") {
       inputs.push({ source });
@@ -61,11 +61,11 @@ export async function readScanLeadInputs(
       const sha256 = hash("sha256", bytes);
       const { alerts, content, runs } = activeReport(bytes);
       inputs.push({ source, sha256, alerts });
-      if (alerts) supplied.set(sha256, { content, runs, sha256 });
+      if (alerts) supplied?.set(sha256, { content, runs, sha256 });
     }
   }
 
-  return { sources, inputs, supplied, digest: inputDigest(inputs) };
+  return { sources, inputs, digest: inputDigest(inputs) };
 }
 
 export async function prepareScanLeads(
@@ -119,9 +119,11 @@ export async function prepareScanLeads(
     directories,
     repository,
   );
-  const { sources, inputs, supplied, digest } = await readScanLeadInputs(
+  const supplied = new Map<string, LeadReport & { content: Buffer }>();
+  const { sources, inputs, digest } = await readScanLeadInputs(
     leadSources,
     repository,
+    supplied,
   );
   const settings = {
     leadWorkers: leadWorkers ?? DEFAULT_LEAD_WORKERS,

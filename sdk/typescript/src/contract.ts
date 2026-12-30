@@ -6,6 +6,7 @@ import {
   throwIfAborted,
 } from "./errors.js";
 import { isRecord } from "./record.js";
+import { parseUniqueJson } from "./json-keys.js";
 import type { CoverageDocument, ScanManifest } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
 import { contractHelper } from "./bundled-plugin.js";
@@ -59,7 +60,9 @@ export function parseDraftObject(
 ) {
   let value: unknown;
   try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    value = parseUniqueJson(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    );
   } catch (cause) {
     throw new IncompleteScanError(`Invalid JSON in scan draft ${name}.`, {
       cause,

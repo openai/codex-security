@@ -14,7 +14,7 @@ export type FindingSearchScope =
   | { allRepositories: true; repositoryId?: never };
 
 const text = z.string().optional();
-const scope: z.ZodType<FindingSearchScope> = z.union([
+export const findingSearchScope: z.ZodType<FindingSearchScope> = z.union([
   z.strictObject({ repositoryId: z.string().min(1) }),
   z.strictObject({ allRepositories: z.literal(true) }),
 ]);
@@ -25,7 +25,7 @@ export const workflowBinding = z.strictObject({
   scanDir: text,
   artifactDigest: text,
   destination: text,
-  scope: scope.optional(),
+  scope: findingSearchScope.optional(),
 });
 export type WorkflowBinding = z.output<typeof workflowBinding>;
 
@@ -91,6 +91,49 @@ export interface FindingEmbedding {
   vector: number[];
 }
 
+/** Keep the norm scaled so even subnormal embeddings retain their direction. */
+export function embeddingNorm(vector: readonly unknown[], local = false) {
+  let maximum = 0;
+  for (const value of vector) {
+    // Historical local embeddings can include booleans and exact integers.
+    const number =
+      local && (typeof value === "boolean" || typeof value === "bigint")
+        ? Number(value)
+        : value;
+    if (typeof number !== "number") return;
+    if (!Number.isFinite(number)) {
+      if (typeof value === "bigint")
+        throw new RangeError("int too large to convert to float");
+      return;
+    }
+    maximum = Math.max(maximum, Math.abs(number));
+  }
+  if (maximum === 0) return;
+  // Binary scaling preserves the ratios used for similarity threshold decisions.
+  const scale = 2 ** Math.min(Math.floor(Math.log2(maximum)), 1023);
+  let sum = 0;
+  for (const value of vector) sum += (Number(value) / scale) ** 2;
+  const norm = Math.sqrt(sum);
+  if (scale * norm < Number.MAX_VALUE / 2) return { scale, norm };
+  // Near overflow, a rounded sqrt/product can reject a norm that rounds to
+  // MAX_VALUE. Compare exact squares in units of 2^-2148 with the overflow midpoint.
+  const boundary = ((1n << 2098n) - (1n << 2044n)) ** 2n;
+  const bytes = Buffer.allocUnsafe(8);
+  let squares = 0n;
+  for (const value of vector) {
+    bytes.writeDoubleBE(Number(value));
+    const bits = bytes.readBigUInt64BE();
+    const exponent = Number((bits >> 52n) & 0x7ffn);
+    const significand =
+      (bits & ((1n << 52n) - 1n)) | (exponent === 0 ? 0n : 1n << 52n);
+    squares +=
+      (significand * significand) <<
+      BigInt(exponent === 0 ? 0 : 2 * (exponent - 1));
+    if (squares >= boundary) return;
+  }
+  return { scale, norm };
+}
+
 export interface EmbeddedFinding<T = Finding> {
   finding: T;
   embedding: FindingEmbedding;
@@ -125,7 +168,7 @@ export interface FindingStoreCommands {
     FindingNeighborhood
   >;
   "store-dedupe-groups": StoreCommand<
-    { groups: readonly string[][] } & LocalCache,
+    { groups: readonly string[][]; scope?: FindingSearchScope } & LocalCache,
     DedupeGroups
   >;
   "list-dedupe-groups": StoreCommand<{ findingId: string }, DedupeGroups>;

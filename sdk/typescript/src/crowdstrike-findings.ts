@@ -7,16 +7,14 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  type ExternalImportTarget,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import type { ExternalImportTarget } from "./external-import-contract.js";
 import {
   locationLine,
   normalizeScannerFindings,
   array,
   readScannerJson,
   record,
+  repositoryEntryPath,
   repositoryFilePath,
   requiredText,
   scannerSeverity,
@@ -75,7 +73,7 @@ function gitScanDirectory(encoded: string) {
   let end = decoded.length;
   while (end && decoded[end - 1] === "/") end--;
   const path = decoded.slice(0, end);
-  return path === "" || path === "." ? "" : repositoryFilePath(path);
+  return path === "" || path === "." ? "" : repositoryEntryPath(path);
 }
 
 // FCS writes paths relative to its working directory. A git:: scan writes them
@@ -200,7 +198,6 @@ export async function crowdstrikeCheckout(
   let allScansBound = cloudPrefix !== undefined;
   const files = new Map<string, Set<unknown>>();
   for (const { evidence } of input.findings) {
-    validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
     if (data?.["format"] !== crowdstrikeReportFormat)
       throw new CodexSecurityError(

@@ -365,6 +365,7 @@ function register(
       const lifecycle: unknown = JSON.parse(String(scan.lifecycle));
       return {
         ...(archivedScanDir ? { archivedScanDir } : {}),
+        ...(mode === "deep" && { supportsBudgetStopLimit: true }),
         contract: scanContract(scan),
         lifecycle,
         ...(mode === "standard" ? { phase: scan.phase } : {}),

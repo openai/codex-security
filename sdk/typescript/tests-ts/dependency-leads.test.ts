@@ -40,12 +40,14 @@ test("matches active OSV advisories at every severity for affected releases only
     version: "v1.2.0",
     locations: ["vendor/modules.txt"],
   };
+  const severities = ["HIGH", "LOW", "MODERATE", "UNRATED"];
   const advisory = {
     id: "GO-2099-1234",
     aliases: ["CVE-2099-1234"],
     affected: [
       {
         package: pin,
+        database_specific: { severity: "critical" },
         ecosystem_specific: {
           imports: [{ path: pin.name, symbols: ["Server.Decode"] }],
         },
@@ -64,9 +66,9 @@ test("matches active OSV advisories at every severity for affected releases only
     async (_, { headers }) => {
       expect(new Headers(headers).has("range")).toBe(false);
       return osvArchive(
-        advisory,
+        { ...advisory, database_specific: { severity: "LOW" } },
         { ...advisory, id: "withdrawn", withdrawn: "2024-01-01" },
-        ...["MODERATE", "LOW", "UNRATED"].map((severity) => ({
+        ...severities.map((severity) => ({
           id: severity,
           database_specific: severity === "UNRATED" ? {} : { severity },
           affected: [{ package: pin, versions: [pin.version] }],
@@ -77,28 +79,27 @@ test("matches active OSV advisories at every severity for affected releases only
 
   expect(matches).toEqual([pin]);
   expect(advisories.map(({ record }) => record.id).sort()).toEqual([
-    "GO-2099-1234",
-    "LOW",
-    "MODERATE",
-    "UNRATED",
+    advisory.id,
+    ...severities,
   ]);
-  for (const { entries } of advisories) {
+  for (const { record, entries } of advisories) {
     expect(entries.flatMap((entry) => entry.pins)).toEqual([pin]);
+    expect(entries[0]?.severity).toBe(
+      record.id === advisory.id ? "CRITICAL" : record.id,
+    );
   }
   const source = "vendor/example.org/codec/codec.go";
   const results = alerts(new Map([[pin, source]]));
   expect(results.map((r) => r.ruleId).sort()).toEqual([
     "CVE-2099-1234",
-    "LOW",
-    "MODERATE",
-    "UNRATED",
+    ...severities,
   ]);
   expect(results[0]!.properties.advisories).toEqual([
     {
       ...advisory,
       affected: [
         {
-          severity: "UNRATED",
+          severity: "CRITICAL",
           matches: [{ version: pin.version, source, locations: pin.locations }],
           symbols: ["Server.Decode"],
         },
@@ -563,6 +564,51 @@ test("keeps duplicate installations in stable order across directory and metadat
     },
   ]);
 });
+
+test.each([
+  ["{}", true],
+  ["{resolution: {}}", true],
+  ["{resolution: {integrity: valid}}", true],
+  ["{resolution: {directory: ../other}}", false],
+] as const)(
+  "pnpm checks a local peer against %s in either order",
+  async (source, ambiguous) => {
+    await using tmp = await scopedTemporaryDirectory("pnpm-peers-");
+    const options = {
+      repository: tmp.path,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    };
+    const rows = [
+      `codec@1.2.3(peer@1.0.0): ${source}`,
+      "codec@1.2.3(peer@2.0.0): {resolution: {directory: ../local}}",
+    ];
+    for (const peers of [rows, rows.toReversed()]) {
+      await writeFixture(
+        tmp.path,
+        "pnpm-lock.yaml",
+        "packages:\n  unaffected@2.0.0: {}\n  " + peers.join("\n  "),
+      );
+      const warnings: string[] = [];
+      const pins = await installedPackages({
+        ...options,
+        warn: (message) => warnings.push(message),
+      });
+      expect(pins.map((p) => p.name)).toEqual(["unaffected"]);
+      if (!ambiguous) {
+        expect(warnings).toEqual([]);
+        expect(await installedPackages(options)).toEqual(pins);
+        continue;
+      }
+      expect(warnings).toEqual([
+        "pnpm-lock.yaml: Ambiguous pnpm release sources, 1 skipped.",
+      ]);
+      await expect(installedPackages(options)).rejects.toThrow(
+        "Could not parse 1 dependency lockfile: pnpm-lock.yaml",
+      );
+    }
+  },
+);
 
 test("warns once about unsupported lockfiles that belong to the checkout", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");

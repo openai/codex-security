@@ -6,14 +6,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
+import { pipedWorkbench } from "./support/commands.ts";
 import { replaceEnvironment } from "./support/environment.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 
-const { listRepositories, listGlobalFindings } = await importSource(
-  "src/workbench/finding-index.ts",
-);
+const { listRepositories, listGlobalFindings, listRepositoryFindings } =
+  await importSource("src/workbench/finding-index.ts");
 const { listScans } = await importSource("src/workbench/scan-list.ts");
 const { scanFeedback, reviewedFeedback } = await importSource(
   "src/workbench/scan-feedback.ts",
@@ -130,6 +130,24 @@ test("Windows scan root matches the directory and descendants across case and se
   );
 });
 
+test("bulk reads reject ambiguous scope and unsupported filters", async (t) => {
+  const { path, targets } = await history(t);
+  const targetId = "target0";
+  assert.equal(
+    (await listRepositoryFindings(path, { targetId })).findings.length,
+    1,
+  );
+  for (const request of [
+    {},
+    { targetId, repository: targets[1] },
+    { targetId, query: "unrelated" },
+  ])
+    await assert.rejects(
+      listRepositoryFindings(path, request),
+      /one repository or target ID/,
+    );
+});
+
 test("repository search finds secondary locations and displays the preferred path", async (t) => {
   const { db, findings, targets } = await history(t);
   db.exec(`INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
@@ -235,6 +253,7 @@ test("scan history exposes recipe availability without private context or full f
   ]) {
     assert.equal(rows.length, 3);
     for (const row of rows) {
+      assert.equal(row.findingCount, 1n);
       assert.equal(row.recipeAvailable, row.scanId === ids[1]);
       for (const key of ["artifacts", "findings", "userContext", "recipe"])
         assert.ok(!(key in row));
@@ -350,33 +369,34 @@ test("latest completion wins over start time and later activity until an active 
   assert.equal(await latest(), ids[0]);
 });
 
-for (const matched of [false, true])
-  test(
-    "latest confirmation follows " +
-      (matched ? "a verified match" : "a recurring finding ID"),
-    async (t) => {
-      const { db, findings } = await history(t, true);
+test("latest confirmation follows verified matches and recurring finding IDs", async (t) => {
+  const { db, findings, occurrence } = await history(t, true);
+  match(db, 0, 1);
+  occurrence(ids[0], "earlier", "recurring");
+  occurrence(ids[1], "recent", "recurring");
+  db.prepare(
+    "UPDATE finding_occurrences SET created_at='2026-08-01T00:30:00Z' WHERE scan_id=?",
+  ).run(ids[0]);
+  for (const confirmed of [true, false]) {
+    if (!confirmed)
       db.exec(
-        "UPDATE finding_occurrences SET created_at='2026-08-01T00:30:00Z' WHERE id='occurrence-0'",
+        "DELETE FROM scan_comparison_matches; DELETE FROM finding_occurrences WHERE id IN ('recent','occurrence-1')",
       );
-      if (matched) {
-        match(db, 0, 1);
-      } else
-        db.exec(
-          "UPDATE finding_occurrences SET finding_id='finding-0' WHERE id='occurrence-1'",
-        );
-      const selected = async () =>
-        (await findings({ targetId: "target0" })).findings[0];
-      const found = await selected();
-      assert.equal(found.scanId, ids[0]);
-      assert.deepEqual(found.knownScanIds, ids.slice(0, 2));
-      assert.equal(found.confirmedInLatestScan, true);
-      db.exec(
-        "DELETE FROM scan_comparison_matches; DELETE FROM finding_occurrences WHERE id='occurrence-1'",
+    const rows = (await findings({ targetId: "target0" })).findings;
+    assert.deepEqual(
+      rows.map((r: { occurrenceId: string }) => r.occurrenceId).sort(),
+      ["earlier", "occurrence-0"],
+    );
+    for (const row of rows) {
+      assert.equal(row.scanId, ids[0]);
+      assert.deepEqual(
+        row.knownScanIds,
+        confirmed ? ids.slice(0, 2) : [ids[0]],
       );
-      assert.equal((await selected()).confirmedInLatestScan, false);
-    },
-  );
+      assert.equal(row.confirmedInLatestScan, confirmed);
+    }
+  }
+});
 
 for (const swapped of [false, true, "same line"])
   test(
@@ -542,9 +562,18 @@ test("rediscovery after a reviewed fix reopens only the selected target and reta
   INSERT INTO finding_triage(occurrence_id,status,close_reason,updated_at) VALUES
     ('occurrence-0','closed','false_positive','2026-10-08T01:00:01Z'),
     ('occurrence-1','closed','already_fixed','2026-10-08T01:00:01.000001Z')`);
+  const fixed = "2026-10-08T01:00:01.000001Z";
+  const oneNsLater = "2026-10-07T23:00:01.000001001-02:00";
+  // Keep scan starts distinct from the later discoveries. Scan order also differs by 1 ns.
+  const start = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
+  start.run("2026-10-08T00:00:00.000000001Z", ids[1]);
+  start.run("2026-10-07T22:00:00.000000002-02:00", ids[0]);
+  db.prepare(
+    "UPDATE finding_occurrences SET created_at=? WHERE id='occurrence-1'",
+  ).run("2026-10-08T01:00:01.000000999Z");
   for (const [time, status, updated] of [
-    ["2026-10-08T03:00:00+02:00", "closed", "2026-10-08T01:00:01.000001Z"],
-    ["2026-10-07T23:00:02-02:00", "open", "2026-10-07T23:00:02-02:00"],
+    ["2026-10-08T03:00:00+02:00", "closed", fixed],
+    [oneNsLater, "open", oneNsLater],
     [
       "2026-10-08T03:00:01.000001+02:00",
       "closed",
@@ -559,6 +588,10 @@ test("rediscovery after a reviewed fix reopens only the selected target and reta
     assert.equal(result.findings.length, 1);
     assert.equal(result.findings[0].status, status);
     assert.equal(result.findings[0].updatedAt, updated);
+    if (status === "open") {
+      assert.equal(result.findings[0].occurrenceId, "occurrence-0");
+      assert.deepEqual(result.findings[0].knownScanIds, [ids[1], ids[0]]);
+    }
     assert.equal(
       (await repositories({ targetId: "target0" })).repositories[0]
         .openFindingsCount,
@@ -569,22 +602,6 @@ test("rediscovery after a reviewed fix reopens only the selected target and reta
       "open",
     );
   }
-});
-
-test("only explained prior false positives become feedback, with later decisions taking precedence", async (t) => {
-  const { db, path, occurrence } = await history(t, true);
-  const read = () => scanFeedback(path, ids[1]);
-  db.exec(`INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
-    VALUES('occurrence-0','closed','false_positive','Explained','2026-01-01T10:30:00+02:00')`);
-  assert.equal((await read()).falsePositives[0].reason, "Explained");
-  db.exec("UPDATE finding_triage SET note='  '");
-  assert.deepEqual((await read()).falsePositives, []);
-  db.exec("UPDATE finding_triage SET note='Explained'");
-  occurrence(ids[1], "current", "finding-0");
-  db.exec(
-    "INSERT INTO finding_triage(occurrence_id,status,updated_at) VALUES('current','open','2026-01-01T08:30:01Z')",
-  );
-  assert.deepEqual((await read()).falsePositives, []);
 });
 
 test("absolute home-relative repository paths resolve through missing components, while relative paths stay unavailable", async (t) => {
@@ -615,22 +632,18 @@ test("history orders UTC, compact offsets and fractional seconds without floatin
       second: 1782864000,
       fraction: "",
     });
-  assert.equal(
-    scanStartKey("20260101T010000+010000.5"),
-    scanStartKey("2025-12-31T23:59:59.500Z"),
-  );
-  assert.equal(
-    scanStartKey("20260701T010000.123456700+0100"),
-    scanStartKey("2026-07-01T00:00:00.1234567Z"),
-  );
-  assert.equal(
-    scanStartKey("20260701T010000.1234567+010000.1234568"),
-    scanStartKey("2026-06-30T23:59:59.9999999Z"),
-  );
-  assert.equal(
-    scanStartKey("20260701T000000.9999999-000000.0000002"),
-    scanStartKey("2026-07-01T00:00:01.0000001Z"),
-  );
+  let previous = "";
+  for (const [local, utc] of [
+    ["20260101T010000+010000.5", "2025-12-31T23:59:59.500Z"],
+    ["20260701T010000.1234567+010000.1234568", "2026-06-30T23:59:59.9999999Z"],
+    ["20260701T010000.123456700+0100", "2026-07-01T00:00:00.1234567Z"],
+    ["20260701T000000.9999999-000000.0000002", "2026-07-01T00:00:01.0000001Z"],
+  ]) {
+    const key = scanStartKey(local);
+    assert.ok(key && key > previous);
+    assert.equal(key, scanStartKey(utc));
+    previous = key;
+  }
   for (const digits of ["", "123456", "000000000", "0".repeat(4999)]) {
     const earlier = "1970-01-01T00:00:00." + digits + "1z";
     const later = "1970-01-01T01:00:00." + digits + "2+01:00";
@@ -736,7 +749,7 @@ for (const reverse of [false, true])
     },
   );
 
-test("a later completion displaces a dismissal across timezone offsets, including ties", async (t) => {
+test("only an explained dismissal newer than rediscovery survives until reopening", async (t) => {
   const { db, path, occurrence } = await history(t, "all");
   db.prepare(
     "UPDATE scans SET completed_at='2026-01-01t10:00:00z' WHERE id=?",
@@ -749,39 +762,48 @@ test("a later completion displaces a dismissal across timezone offsets, includin
   );
   const read = async () => (await scanFeedback(path, ids[2])).falsePositives;
   assert.equal((await read())[0].reason, "Prior decision");
+  db.exec("UPDATE finding_triage SET note='  '");
+  assert.deepEqual(await read(), []);
+  db.exec("UPDATE finding_triage SET note='Prior decision'");
   occurrence(ids[1], "later", "finding-0");
   assert.deepEqual(await read(), []);
   db.exec("UPDATE finding_triage SET updated_at='2026-01-01T11:00:00Z'");
   assert.deepEqual(await read(), []);
   db.exec("UPDATE finding_triage SET updated_at='2026-01-01T11:00:00.0001Z'");
   assert.equal((await read())[0].sourceScanId, ids[0]);
+  // Another group keeps feedback active after the current occurrence reopens.
+  db.exec(
+    "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) VALUES ('occurrence-2','closed','false_positive','Current only','2026-01-01T11:00:01Z')",
+  );
+  occurrence(ids[2], "current", "finding-0");
+  db.exec(
+    "INSERT INTO finding_triage(occurrence_id,status,updated_at) VALUES('current','open','2026-01-01T13:00:01+02:00')",
+  );
+  assert.deepEqual(await read(), []);
 });
 
-for (const legacy of [false, true])
-  test(
-    "same-target feedback retains only explained issues omitted in the latest completed scan" +
-      (legacy ? " (legacy first)" : ""),
-    async (t) => {
-      const { db, occurrence } = await history(t, "all");
-      db.exec("UPDATE scans SET repository_generation='current'");
-      if (legacy)
-        db.prepare(
-          "UPDATE scans SET repository_generation=NULL WHERE id=?",
-        ).run(ids[0]);
-      occurrence(ids[0], "omitted");
-      occurrence(ids[1], "rediscovered", "finding-0");
-      db.exec(
-        "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) SELECT id,'closed','false_positive','Checked guard','2026-01-01T03:00:00Z' FROM finding_occurrences WHERE id IN ('omitted','occurrence-0')",
-      );
-      db.prepare(
-        "UPDATE scans SET completed_at='2026-01-02T00:00:00Z' WHERE id=?",
-      ).run(ids[1]);
-      const result = reviewedFeedback(db, "current", ids[2], "target0");
-      assert.equal(result.falsePositives.length, 1);
-      assert.equal(result.falsePositives[0].findingId, "omitted");
-      assert.equal(result.falsePositives[0].sourceScanId, ids[0]);
-    },
+test("same-target feedback retains the omitted issue with or without a recorded generation", async (t) => {
+  const { db, occurrence } = await history(t, "all");
+  db.exec("UPDATE scans SET repository_generation='current'");
+  occurrence(ids[0], "omitted");
+  occurrence(ids[1], "rediscovered", "finding-0");
+  db.exec(
+    "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) SELECT id,'closed','false_positive','Checked guard','2026-01-01T03:00:00Z' FROM finding_occurrences WHERE id IN ('omitted','occurrence-0')",
   );
+  db.prepare(
+    "UPDATE scans SET completed_at='2026-01-02T00:00:00Z' WHERE id=?",
+  ).run(ids[1]);
+  for (const generation of ["current", null]) {
+    db.prepare("UPDATE scans SET repository_generation=? WHERE id=?").run(
+      generation,
+      ids[0],
+    );
+    const result = reviewedFeedback(db, "current", ids[2], "target0");
+    assert.equal(result.falsePositives.length, 1);
+    assert.equal(result.falsePositives[0].findingId, "omitted");
+    assert.equal(result.falsePositives[0].sourceScanId, ids[0]);
+  }
+});
 
 test("a linked same-target legacy finding stays unconfirmed when absent from the latest generation", async (t) => {
   const { db, findings } = await history(t, "all");
@@ -998,28 +1020,35 @@ test("scan activity ignores invalid dates and preserves fractional seconds befor
   assert.equal(scan.updatedAt, newest);
 });
 
-test("a later discovery reopens a fixed finding even within one microsecond", async (t) => {
-  const { db, findings } = await history(t, true);
-  const earlier = "2026-01-02T00:00:00.000000001Z";
-  const later = "2026-01-02T01:00:00.000000002+01:00";
-  for (const [index, instant] of [later, earlier].entries()) {
-    db.prepare("UPDATE scans SET started_at=? WHERE id=?").run(
-      instant,
-      ids[index],
-    );
-    db.prepare(
-      "UPDATE finding_occurrences SET created_at=?,finding_id='finding-0' WHERE scan_id=?",
-    ).run(instant, ids[index]);
+test("retrying an old verified fix cannot close a rediscovered finding", async (t) => {
+  const { root, db, findings } = await history(t, true);
+  const proof = { fixedRevision: "a".repeat(40), note: "Reviewed" };
+  function close(fields: object) {
+    return pipedWorkbench(root, "set-finding-triage", {
+      occurrenceId: "occurrence-0",
+      status: "closed",
+      closeReason: "already_fixed",
+      ...fields,
+    }).scan.findings[0].triage;
   }
+  const reviewed = close(proof);
   db.prepare(
-    "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) VALUES ('occurrence-1','closed','already_fixed',?)",
-  ).run(earlier);
-  const {
-    findings: [row],
-  } = await findings({ targetId: "target0" });
-  assert.equal(row.occurrenceId, "occurrence-0");
-  assert.equal(row.status, "open");
-  assert.deepEqual(row.knownScanIds, [ids[1], ids[0]]);
+    "UPDATE finding_occurrences SET finding_id='finding-0',created_at=? WHERE id='occurrence-1'",
+  ).run(new Date(Date.parse(reviewed.updatedAt) + 1).toISOString());
+  const stored = db.prepare(
+    "SELECT fixed_revision AS fixedRevision,note,updated_at AS updatedAt FROM finding_triage WHERE occurrence_id='occurrence-0'",
+  );
+  // Older callers retry without the revision or note.
+  for (const fields of [{}, proof]) {
+    const retry = close(fields);
+    const page = await findings({ targetId: "target0", status: "open" });
+    assert.equal(page.findings[0]?.occurrenceId, "occurrence-1");
+    assert.deepEqual(retry, reviewed);
+    assert.deepEqual(
+      { ...stored.get() },
+      { ...proof, updatedAt: reviewed.updatedAt },
+    );
+  }
 });
 
 test("verified coverage is intersected with the exact frozen selection", async (t) => {

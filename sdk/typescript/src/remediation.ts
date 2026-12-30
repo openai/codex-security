@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "./json-keys.js";
 import { nodeErrorCode } from "./record.js";
 import { readFile } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
@@ -8,10 +9,13 @@ import { CodexSecurityError } from "./errors.js";
 import type { Finding } from "./models.js";
 import { STANDALONE_REMEDIATION_EVIDENCE } from "./multi-pass/finding.js";
 
+// Git and the filesystem encode lone surrogates as a different filename.
+const patchPath = z.string().refine((path) => path.isWellFormed());
+
 export const FindingPatchSchema = z.object({
   occurrenceId: z.string(),
   status: z.enum(["verified", "no_change", "blocked", "failed"]),
-  files: z.array(z.string()),
+  files: z.array(patchPath),
   verification: z.string().optional(),
   reason: z.string().optional(),
 });
@@ -21,7 +25,7 @@ export type FindingPatch = z.infer<typeof FindingPatchSchema>;
 export const FindingVerificationSchema = z.object({
   id: z.string(),
   status: z.enum(["fixed", "still_vulnerable", "inconclusive"]),
-  evidence: z.string().trim().min(1),
+  evidence: z.string().trim().min(1).refine(hasPatchEvidence),
 });
 
 export type FindingVerification = z.infer<typeof FindingVerificationSchema>;
@@ -189,9 +193,11 @@ function parseRemediationResults(
   operation: "Verification" | "Patch",
 ): unknown {
   try {
-    return JSON.parse(response);
-  } catch {
-    throw new CodexSecurityError(`${operation} results were not valid JSON.`);
+    return parseUniqueJson(response);
+  } catch (cause) {
+    throw new CodexSecurityError(`${operation} results were not valid JSON.`, {
+      cause,
+    });
   }
 }
 
@@ -202,14 +208,26 @@ export function parsePatchEntries(response: string): unknown[] {
   return patchEnvelope.validate(body) ? body.patches : [];
 }
 
+// SDK 0.6 checks are optional. A malformed sibling cannot mask a valid failure.
+const checkText = z.string().regex(/\S/u);
+const contradictoryCheck = z.object({
+  status: z.enum(["failed", "not_run"]),
+  name: checkText,
+  evidence: checkText,
+  command: checkText.optional(),
+});
+const verificationEnvelope = z.object({
+  results: z.array(
+    FindingVerificationSchema.extend({ checks: z.unknown().optional() }),
+  ),
+});
+
 export function parseFindingVerifications(
   response: string,
   identifiers: readonly string[],
 ): FindingVerification[] {
   const reported = parseRemediationResults(response, "Verification");
-  const parsed = z
-    .object({ results: z.array(FindingVerificationSchema) })
-    .safeParse(reported);
+  const parsed = verificationEnvelope.safeParse(reported);
   if (
     !parsed.success ||
     parsed.data.results.length !== identifiers.length ||
@@ -219,7 +237,17 @@ export function parseFindingVerifications(
       "Codex did not return an evidence-backed verification result for every finding.",
     );
   }
-  return parsed.data.results;
+  return parsed.data.results.map(({ checks, ...result }) => {
+    if (
+      result.status === "fixed" &&
+      Array.isArray(checks) &&
+      checks.some((check) => contradictoryCheck.validate(check))
+    )
+      throw new CodexSecurityError(
+        "A fixed verification result contradicts a failed or unrun required check.",
+      );
+    return result;
+  });
 }
 
 function isRepositoryRelativePatchPath(value: string): boolean {
@@ -240,7 +268,7 @@ function isRepositoryRelativePatchPath(value: string): boolean {
 }
 
 export const patchChangedFilesSchema = z.array(
-  z.string().min(1).refine(isRepositoryRelativePatchPath),
+  patchPath.min(1).refine(isRepositoryRelativePatchPath),
 );
 
 export function filesMatchPatchStatus(

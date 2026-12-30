@@ -149,7 +149,7 @@ const propertyLimit = 256;
 // is unknown or refers to itself leaves the whole value undefined.
 function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
   const [project] = chain;
-  const values = new Map<string, string>();
+  const values = new Map<string, string | undefined>();
   for (const { properties } of chain)
     for (const [name, value] of properties)
       if (!values.has(name)) values.set(name, value);
@@ -163,8 +163,11 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
     ["parent.artifactId", field(parent, "artifactId")],
     ["parent.version", field(parent, "version")],
   ] as const) {
-    values.set("project." + name, value);
-    values.set("pom." + name, value);
+    // Missing coordinates stay unknown. Declared properties such as
+    // ${changelist} can legitimately expand to an empty string.
+    const coordinate = value || undefined;
+    values.set("project." + name, coordinate);
+    values.set("pom." + name, coordinate);
     // A property from an unread parent or an active profile could override
     // a bare coordinate. Only fall back when the checkout rules that out.
     if (
@@ -172,7 +175,7 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
       !values.has(name) &&
       !chain.some((pom) => pom.profileProperties.has(name))
     )
-      values.set(name, value);
+      values.set(name, coordinate);
   }
 
   const expanded = new Map<string, string>();
@@ -193,24 +196,25 @@ function interpolator(chain: readonly Project[], nestedLimit = propertyLimit) {
       const match = reference.exec(current.value);
       const end = match?.index ?? current.value.length;
       const size = current.result.length + end - current.offset;
-      if (size > limit || (match && size === limit)) return;
+      if (size > limit) return;
       if (!match) {
         const result = current.result + current.value.slice(current.offset);
-        if (!current.name) return result;
+        if (!current.name) return result || undefined;
         expanded.set(current.name, result);
         pending.pop();
         continue;
       }
       const name = match[1]!;
       const raw = values.get(name);
-      if (raw) {
+      if (raw !== undefined) {
         // Pending properties stay absent from both maps until resolved.
         values.delete(name);
         pending.push(frame(name, raw));
         continue;
       }
       const replacement = expanded.get(name);
-      if (!replacement || size + replacement.length > limit) return;
+      if (replacement === undefined || size + replacement.length > limit)
+        return;
       current.result += current.value.slice(current.offset, end) + replacement;
       current.offset = reference.lastIndex;
     }
@@ -304,25 +308,21 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
     }),
   );
   const { local, unresolvedModules } = localArtifacts(projects, contexts);
-  const name = (element: Element, expand: ReturnType<typeof interpolator>) => {
-    const group = expand(field(element, "groupId"));
-    const artifact = expand(field(element, "artifactId"));
-    return group && artifact && group + ":" + artifact;
-  };
   const packages = new Map<string, PackagePin[]>();
   const unresolved = new Set<string>();
   for (const [project, { chain, expand }] of contexts) {
     // Both inheritance and version management distinguish type and classifier.
-    const key = (element: Element, resolve = expand) =>
-      JSON.stringify([
-        name(element, resolve),
+    const coordinates = (element: Element, resolve = expand) =>
+      [
+        resolve(field(element, "groupId")),
+        resolve(field(element, "artifactId")),
         resolve(field(element, "type")) ?? "jar",
         resolve(field(element, "classifier")),
-      ]);
+      ] as const;
     const managed = new Map<string, Element>();
     for (const { managed: entries } of chain)
       for (const entry of entries) {
-        const id = key(entry);
+        const id = JSON.stringify(coordinates(entry));
         if (!managed.has(id)) managed.set(id, entry);
       }
 
@@ -332,26 +332,26 @@ export function projectDependencies(projects: ReadonlyMap<string, Project>) {
     const dependencies = new Map<string, Element>();
     for (const pom of chain.toReversed())
       for (const entry of pom.dependencies)
-        dependencies.set(key(entry, literal), entry);
+        dependencies.set(JSON.stringify(coordinates(entry, literal)), entry);
 
     const pins: PackagePin[] = [];
     for (const dependency of dependencies.values()) {
-      const dependencyName = name(dependency, expand);
-      if (!dependencyName) {
+      const id = coordinates(dependency);
+      const [group, artifact] = id;
+      if (!group || !artifact) {
         unresolved.add(
           field(dependency, "groupId") + ":" + field(dependency, "artifactId"),
         );
         continue;
       }
-      const defaults = managed.get(key(dependency));
+      const defaults = managed.get(JSON.stringify(id));
       const value = (name: string) =>
         field(dependency, name) || field(defaults, name);
       const version = expand(value("version"));
       // "[1.0]" requires exactly 1.0. Other ranges need a repository.
       const exact = version?.replace(pinned, "$1").trim();
-      const [group, artifact] = dependencyName.split(":");
       const [release] = mavenRelease(group, artifact, exact);
-      if (!release) unresolved.add(dependencyName);
+      if (!release) unresolved.add(group + ":" + artifact);
       else {
         const type = extension(expand(field(dependency, "type") || "jar"));
         if (

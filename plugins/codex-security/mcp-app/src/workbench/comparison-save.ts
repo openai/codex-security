@@ -44,10 +44,12 @@ function text(value: unknown): value is string {
   return hasRequiredFindingText(value) && value.isWellFormed();
 }
 
+type OccurrenceIds = Pick<ReadonlySet<string>, "has">;
+
 export function validateComparison(
   payload: unknown,
-  beforeIds: ReadonlyMap<string, unknown>,
-  afterIds: ReadonlyMap<string, unknown>,
+  beforeIds: OccurrenceIds,
+  afterIds: OccurrenceIds,
 ): Comparison {
   if (
     !isRecord(payload) ||
@@ -65,7 +67,7 @@ export function validateComparison(
   const after = new Map<string, number>();
   function consume(
     ids: unknown,
-    allowed: ReadonlyMap<string, unknown>,
+    allowed: OccurrenceIds,
     used: Map<string, number>,
     group: number,
   ) {

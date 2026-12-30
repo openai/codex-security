@@ -134,7 +134,8 @@ function matches(
   }
 }
 
-export const isPythonVersion = (version: string) => !!parse(version);
+export const isPythonVersion = (version: string) =>
+  versionPattern.test(version.trim());
 
 function unrelatedSourceTag(name: string, candidate: Version) {
   if (name === "trunk" || name === "nightly-binary") return true;

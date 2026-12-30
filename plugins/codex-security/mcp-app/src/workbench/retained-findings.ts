@@ -6,7 +6,6 @@ import {
   buildFindings,
   type CanonicalDraft,
   findingsWithinScope,
-  isDuplicateUnidentifiedFinding,
   semanticIdentifier,
   validateFindingSemantics,
 } from "../artifact-scan-draft";
@@ -22,6 +21,7 @@ import { nonblank, snippets } from "../finding-evidence";
 import {
   normalizePersistedFindingDetails,
   recoverChangeConditions,
+  unidentifiedDuplicateCheck,
 } from "../finding-normalization";
 import type { Finding, FindingsDocument, ScanScope } from "../models";
 import { isRecord } from "../record";
@@ -203,7 +203,9 @@ export async function recoverUnsealedFindings(
   const root = openScanReadRoot(dir, true);
   const discarded: string[] = [];
   const candidates: CanonicalDraft["findings"] = [];
-  const seen = new Set<string>();
+  const isDuplicate = beforeReconciliation
+    ? unidentifiedDuplicateCheck(findings.findings)
+    : undefined;
   const kept = new Map<string, Finding>();
   const owners = new Map<string, string>();
   const diff = findingScope && "has" in findingScope ? findingScope : undefined;
@@ -283,9 +285,12 @@ export async function recoverUnsealedFindings(
           "The stopped scan contains findings outside the registered diff.",
         );
       if (beforeReconciliation) {
-        const { identity: _identity, ...unidentified } = value;
-        const candidate = derive ? unidentified : value;
-        if (isDuplicateUnidentifiedFinding(candidate, seen)) {
+        let candidate: CanonicalDraft["findings"][number] = value;
+        if (derive) {
+          const { identity: _identity, ...unidentified } = value;
+          candidate = unidentified;
+        }
+        if (isDuplicate?.(candidate)) {
           warnings.push(
             `Skipped malformed finding ${n}: duplicate logical finding.`,
           );

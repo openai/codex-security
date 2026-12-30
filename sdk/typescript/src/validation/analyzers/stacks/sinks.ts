@@ -13,6 +13,7 @@ import {
   parseDependencyPackage,
   unqualifiedPackageKey,
   type DependencyPackage,
+  type PackageName,
 } from "../../package.js";
 import type { StackPacket } from "./packet.js";
 
@@ -37,12 +38,12 @@ export type ResolvedSink = ReturnType<typeof resolveSink>;
 
 export function matchesSink(
   sink: ResolvedSink,
-  component: string,
+  component: PackageName,
   operation?: string,
 ) {
   return (
     (operation === undefined || sink.definition.function === operation) &&
-    matchesPackage(sink.pkg, { name: component })
+    matchesPackage(sink.pkg, component)
   );
 }
 
@@ -150,7 +151,6 @@ export function affectedSinkVersion(
       version,
       catalog.advisoryDetails ?? [],
     );
-  if (!sink.affectedVersions.length) return;
   const scheme = sink.versionScheme.toLowerCase();
   return anyAffected(
     sink.affectedVersions.map((range) =>

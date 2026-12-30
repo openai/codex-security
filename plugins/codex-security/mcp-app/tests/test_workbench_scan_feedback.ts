@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parseJson } from "../src/helpers/json.ts";
 import { bundledWorkbench } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import {
@@ -9,11 +10,14 @@ import {
   createRepositoryHistory,
 } from "./workbench-repository-fixture.ts";
 
+const { scanFeedback } = (await importSource(
+  "src/workbench/scan-feedback.ts",
+)) as typeof import("../src/workbench/scan-feedback.ts");
 test(
   "feedback follows matched decisions across linked checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { state, compareRead, openDatabase, targetPath, linked, git, start } =
+    const { state, openDatabase, targetPath, linked, git, start } =
       await createLinkedHistory(t);
     const clone = targetPath + "-clone";
     git("clone", "--quiet", targetPath, clone);
@@ -72,28 +76,31 @@ test(
       FROM scan_comparisons, finding_occurrences WHERE id IN ('a','c')`);
 
     const scanId = current.slice(0, 12).toUpperCase();
-    async function compare(ids: string[]) {
-      const result = (await compareRead("get-scan-feedback", { scanId })) as {
-        falsePositives: { findingId: string }[];
-      };
-      assert.deepEqual(
-        result.falsePositives.map((row) => row.findingId),
-        ids,
-      );
-    }
-
+    const read = () => scanFeedback(join(state, "workbench.sqlite3"), scanId);
+    const initial = await read();
+    assert.deepEqual(
+      parseJson(bundledWorkbench(state, "get-scan-feedback", { scanId })),
+      initial,
+    );
     // Exact timestamps pick c over b. Finding IDs break the remaining ties.
-    await compare(["d", "c"]);
+    const [d, c] = initial.falsePositives;
+    assert.deepEqual(
+      initial.falsePositives.map((row) => row.findingId),
+      ["d", "c"],
+    );
+    assert.equal(d.reason, "before\0after");
+    assert.equal(d.locations[0].endLine, 9007199254740993n);
+    assert.equal(c.locations[0].path, wide.slice(0, 682));
     // Only an exact tie lets z's larger occurrence ID reopen a and suppress c.
     add.run("z", "a", current, earlier);
     db.prepare(
       "INSERT INTO finding_triage (occurrence_id,status,updated_at) VALUES ('z','open',?)",
     ).run(earlier);
-    await compare(["d", "c"]);
+    assert.deepEqual(await read(), initial);
     db.prepare(
       "UPDATE finding_triage SET updated_at=? WHERE occurrence_id='z'",
     ).run(later);
-    await compare(["d"]);
+    assert.deepEqual((await read()).falsePositives, [d]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");
     db.prepare("INSERT INTO scan_admissions VALUES (?)").run(first);
@@ -112,11 +119,11 @@ test(
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
       current,
     );
-    await compare([]);
+    assert.deepEqual((await read()).falsePositives, []);
     db.prepare(
       "UPDATE scans SET target_inode=target_inode-1,repository_generation=NULL WHERE id=?",
     ).run(current);
-    await compare([]);
+    assert.deepEqual((await read()).falsePositives, []);
   },
 );
 
@@ -126,9 +133,6 @@ test(
   async (t) => {
     const { state, start, targetPath, command, openDatabase, scanRoot } =
       await createRepositoryHistory(t);
-    const { scanFeedback } = await importSource(
-      "src/workbench/scan-feedback.ts",
-    );
     const local = targetPath + "-unversioned";
     const other = local + "-other";
     await mkdir(local);
@@ -143,7 +147,6 @@ test(
       .get(scanId)!;
     assert.equal(scan.repository_generation, null);
     const read = () => scanFeedback(join(state, "workbench.sqlite3"), scanId);
-    const expected = () => command("get-scan-feedback", { scanId });
     db.prepare(
       "INSERT INTO findings (id,fingerprint,rule_id,identity_anchor,created_at,updated_at) VALUES ('same','fp','rule','anchor',?,?)",
     ).run(at, at);
@@ -161,16 +164,13 @@ test(
       ).run(source, at);
     }
     dismiss(unrelated);
-    const empty = await expected();
-    assert.deepEqual(empty, {
-      scanId,
-      targetId: scan.target_id,
-      falsePositives: [],
-    });
+    const empty = { scanId, targetId: scan.target_id, falsePositives: [] };
+    assert.deepEqual(await command("get-scan-feedback", { scanId }), empty);
     assert.deepEqual(await read(), empty);
     dismiss(previous);
-    assert.equal((await expected()).falsePositives[0].sourceScanId, previous);
-    assert.deepEqual(await read(), await expected());
+    const saved = await command("get-scan-feedback", { scanId });
+    assert.equal(saved.falsePositives[0].sourceScanId, previous);
+    assert.deepEqual(await read(), saved);
 
     const { registerCliScan } = await importSource(
       "src/workbench/scan-registration.ts",
@@ -179,8 +179,9 @@ test(
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
     const marker = join(scanDir, "previous");
     await writeFile(marker, "original");
-    const replace = () =>
-      registerCliScan(join(state, "workbench.sqlite3"), {
+    const { archivedScanDir, scanId: next } = await registerCliScan(
+      join(state, "workbench.sqlite3"),
+      {
         scanDir,
         repository: local,
         archiveExisting: true,
@@ -192,15 +193,15 @@ test(
             target: { kind: "repository", paths: [] },
           },
         }),
-      });
-    const { archivedScanDir, scanId: next } = await replace();
+      },
+    );
     const feedback = await command("get-scan-feedback", { scanId: next });
     assert.equal(feedback.falsePositives[0].sourceScanId, previous);
 
     db.prepare("UPDATE finding_triage SET note=' ' WHERE occurrence_id=?").run(
       previous,
     );
-    assert.deepEqual(await expected(), empty);
+    assert.deepEqual(await command("get-scan-feedback", { scanId }), empty);
     assert.deepEqual(await read(), empty);
     assert.equal(
       await readFile(join(archivedScanDir, "previous"), "utf8"),

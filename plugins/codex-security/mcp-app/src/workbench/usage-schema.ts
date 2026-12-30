@@ -3,6 +3,7 @@ import { costCounts, scanCostEstimate, withinInput } from "../scan-cost-schema";
 import { isRecord } from "../record";
 import type { mergeScanUsageFields } from "./usage-merge";
 import {
+  hasTokenBreakdown,
   parseUsageJson,
   timestamp,
   tokenFields,
@@ -109,9 +110,14 @@ const stored = z
   );
 
 // Limit each incoming receipt. Stored diagnostics can span multiple receipts.
-const incoming = stored.refine(
-  ({ usage }) => (usage.warnings?.length ?? 0) <= 32,
-);
+const incoming = stored.refine(({ usage }) => {
+  if ((usage.warnings?.length ?? 0) > 32) return false;
+  if (usage.coverage === "unavailable") return true;
+  // The measured schema already requires the roles to sum to the subtotal.
+  return usage.byRole
+    ? Object.values(usage.byRole).every(hasTokenBreakdown)
+    : hasTokenBreakdown(usage);
+});
 
 export function parseScanCost(value?: string): {
   cost?: Record<string, unknown>;

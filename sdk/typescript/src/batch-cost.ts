@@ -16,6 +16,7 @@ export function batchScanBudget(
   maxCostUsd?: number;
   skipFindingMatching?: true;
   ownerSuggestions?: false;
+  onBudgetApproaching?: undefined;
 } {
   if (share === undefined) return { maxCostUsd: settings.maxCostUsd };
   if (
@@ -29,6 +30,8 @@ export function batchScanBudget(
     maxCostUsd: Math.min(share, settings.maxCostUsd ?? share),
     skipFindingMatching: true,
     ownerSuggestions: false,
+    // A single-scan approval cannot increase its batch reservation.
+    onBudgetApproaching: undefined,
   };
 }
 

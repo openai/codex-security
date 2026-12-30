@@ -1,5 +1,7 @@
 import type { RateLimit } from "./usage-schema";
 import { historicalTime } from "./completion-time";
+import { needsNumberReviver } from "../contract-json";
+import { parseUniqueJson } from "../json-keys";
 
 const empty = {
   inputTokens: 0,
@@ -45,6 +47,13 @@ export function addTokens(total: Tokens, addition: Tokens) {
 export function uncachedInput(tokens: Tokens) {
   return (
     tokens.inputTokens - tokens.cachedInputTokens - tokens.cacheWriteInputTokens
+  );
+}
+
+export function hasTokenBreakdown(tokens: Tokens) {
+  return (
+    uncachedInput(tokens) >= 0 &&
+    tokens.totalTokens === tokens.inputTokens + tokens.outputTokens
   );
 }
 
@@ -105,7 +114,8 @@ export function parseUsageJson(line: Buffer | string, strict = false): unknown {
   const text = stored
     ? line.toWellFormed().replace(/^\ufeff/u, "")
     : decodeUsage(line);
-  return JSON.parse(
+  if (!needsNumberReviver(text)) return parseUniqueJson(text);
+  return parseUniqueJson(
     text,
     (key, value: unknown, context?: { source?: string }) => {
       // Decimal and exponential spellings are not integer counters. Rollouts

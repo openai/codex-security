@@ -103,44 +103,52 @@ test(
     );
     await rm(extra);
     const stage = "dedupe";
-    for (const action of [
-      { action: "get" },
-      { action: "bind", binding: { scope: { allRepositories: true } } },
-      { action: "begin", stage },
-      {
-        action: "prepare-dedupe",
-        stage,
-        pendingWrite: ["pending"],
-        result: { count: 2 },
+    const scope = { allRepositories: true };
+    const result = { duplicateGroups: [["a", "b"]] };
+    const pendingWrite = { groups: result.duplicateGroups };
+    const error = "retry\0here";
+    await direct({ action: "bind", binding: { scope } });
+    await direct({ action: "begin", stage });
+    await direct({ action: "prepare-dedupe", stage, pendingWrite, result });
+    await direct({ action: "fail", stage, error });
+    assert.partialDeepStrictEqual(await cli({ action: "get" }), {
+      workflow: {
+        scanId,
+        scope,
+        recordedCost: null,
+        stages: { dedupe: { status: "failed", pendingWrite, result, error } },
       },
-      { action: "fail", stage, error: "retry\0here" },
-      { action: "begin", stage },
-      { action: "complete", stage, result: [] },
-      { action: "fail", stage, error: "ignored" },
-    ]) {
-      assert.deepEqual(await direct(action), await cli({ action: "get" }));
-    }
-    const before = await cli({ action: "get" });
+    });
+    const { workflow } = await cli({ action: "begin", stage });
+    assert.deepEqual(workflow.scope, scope);
+    assert.deepEqual(workflow.stages.dedupe, {
+      status: "running",
+      previousError: error,
+      pendingWrite,
+      result,
+    });
+    await cli({ action: "complete", stage, result });
+    const completed = await direct({ action: "get" });
+    assert.ok("workflow" in completed);
+    assert.deepEqual(completed.workflow?.stages.dedupe, {
+      status: "completed",
+      result,
+    });
+    await direct({ action: "fail", stage, error: "ignored" });
     await assert.rejects(
       direct({ action: "bind", binding: { scanId: "other" } }),
       /different scanId/,
     );
-    assert.deepEqual(await direct({ action: "get" }), before);
+    assert.deepEqual(await cli({ action: "get" }), completed);
     const optionalEvidence = {
       action: "source",
       repository: extra,
       evidence: true,
       optional: true,
     };
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await symlink(repository, extra);
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await rm(extra);
     const ignored = join(repository, "private");
     await writeFile(ignored, "private");
@@ -151,7 +159,12 @@ test(
         privateStatePaths: [ignored],
         evidence,
       };
-      assert.deepEqual(await direct(query), await cli(query));
+      const snapshot = await cli(query);
+      if (evidence)
+        assert.partialDeepStrictEqual(snapshot, {
+          source: { revision: "unversioned", privateStatePaths: [ignored] },
+        });
+      assert.deepEqual(await direct(query), snapshot);
     }
   },
 );
@@ -462,3 +475,44 @@ test(
     }
   },
 );
+
+test("a prepared review survives competing cancellation and mismatched completion", async (t) => {
+  const db = open(t);
+  const action = async (options: object) =>
+    findingWorkflow(db, { id: "contested", stage: "dedupe", ...options });
+  const result = { duplicateGroups: [["a", "b"]] };
+  const pendingWrite = { groups: result.duplicateGroups };
+  await action({ action: "begin" });
+  const saved = await action({
+    action: "prepare-dedupe",
+    pendingWrite,
+    result,
+  });
+  await action({
+    action: "fail",
+    error: "Aborted before prepare",
+    expectedDedupe: null,
+  });
+  assert.deepEqual(await action({ action: "get" }), saved);
+  await assert.rejects(
+    action({ action: "complete", result: { duplicateGroups: [] } }),
+    /another review/i,
+  );
+  assert.deepEqual(await action({ action: "get" }), saved);
+  const complete = { action: "complete", result };
+  const committed = await action(complete);
+  await action({
+    action: "fail",
+    error: "Lost completion reply",
+    expectedDedupe: { result, pendingWrite },
+  });
+  await assert.rejects(
+    action({
+      action: "prepare-dedupe",
+      result: { duplicateGroups: [] },
+      pendingWrite: { groups: [] },
+    }),
+    /another review/i,
+  );
+  assert.deepEqual(await action({ action: "begin" }), committed);
+});

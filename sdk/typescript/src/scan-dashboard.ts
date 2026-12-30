@@ -1170,7 +1170,10 @@ export class ScanDashboard {
     if (this.#cost === null) {
       if (limit !== undefined)
         return `${this.#usagePrefix}— / ${formatUsd(limit)}${suffix}`;
-      if (!model || !providerModelPricing(model.model, pricingContext))
+      if (
+        model?.model === undefined ||
+        !providerModelPricing(model.model, pricingContext)
+      )
         return null;
       return this.#usageCoverage === null ? "waiting for usage" : "unavailable";
     }

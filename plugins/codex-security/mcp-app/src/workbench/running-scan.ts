@@ -55,21 +55,6 @@ export function createScanDirectory(
   return mkdtempSync(join(parent, segment(revision) + "_" + date + "_"));
 }
 
-function needsFeedback(db: DatabaseSync, binding: Binding) {
-  const generations = [binding.generation, ...(binding.aliases ?? [])];
-  return !!db
-    .prepare(
-      `
-    SELECT 1 FROM finding_triage t
-    JOIN finding_occurrences o ON o.id=t.occurrence_id
-    JOIN scans s ON s.id=o.scan_id
-    WHERE t.close_reason='false_positive'
-      AND (s.target_id=? OR s.repository_generation IN (${generations.map(() => "?").join(",")}) OR s.repository_generation IS NULL) LIMIT 1
-  `,
-    )
-    .get(binding.id, ...generations);
-}
-
 // Use the same target and setup fields when inserting or rejoining a scan.
 function workspaceValues(args: ScanRequest) {
   const { diff } = args.identity;
@@ -209,7 +194,7 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
   db.prepare(
     "UPDATE workspaces SET active_scan_id=?, updated_at=? WHERE id=?",
   ).run(scanId, now, workspaceId);
-  if (!cli && needsFeedback(db, binding)) {
+  if (!cli) {
     const { falsePositives } = reviewedFeedback(
       db,
       binding.generation ?? null,

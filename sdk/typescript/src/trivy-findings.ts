@@ -217,7 +217,8 @@ export function trivyRepositoryUrl(
 
 function repositoryPath(value: unknown, directory = false): string | null {
   const raw = text(value);
-  if (!raw || !relativePath(raw)) return null;
+  if (!raw || !relativePath(raw) || (!directory && /[\\/]\.$/u.test(raw)))
+    return null;
   // Check the emitted spelling across platforms while retaining literal POSIX backslashes.
   const path = posix.normalize(raw);
   const portable = posix.normalize(path.replaceAll("\\", "/"));
@@ -306,9 +307,11 @@ function packageKeys(row: NativeRecord, inventory: boolean) {
   };
 }
 
+type PackageMatch = { pkg: NativeRecord; keys: ReturnType<typeof packageKeys> };
+const identifiers = ["uid", "id", "purl", "bomRef"] as const;
 type PackageIndex = Map<
   string,
-  { pkg: NativeRecord; keys: ReturnType<typeof packageKeys> } | null
+  { fields: string[]; buckets: Map<string, PackageMatch[]> }
 >;
 
 function indexPackages(packages: unknown): PackageIndex {
@@ -317,32 +320,52 @@ function indexPackages(packages: unknown): PackageIndex {
     const pkg = record(value, "Trivy package");
     const keys = packageKeys(pkg, true);
     const match = { pkg, keys };
-    for (const key of Object.values(keys))
-      if (key) index.set(key, index.has(key) ? null : match);
+    const fields = identifiers.filter((field) => keys[field]);
+    const shape = fields.join();
+    let group = index.get(shape);
+    if (!group) index.set(shape, (group = { fields, buckets: new Map() }));
+    for (const key of Object.values(keys)) {
+      if (!key) continue;
+      const bucket = group.buckets.get(key);
+      if (bucket) bucket.push(match);
+      else group.buckets.set(key, [match]);
+    }
   }
   return index;
 }
 
 function matchingPackage(vulnerability: NativeRecord, index: PackageIndex) {
   const keys = packageKeys(vulnerability, false);
-  const supplied = (["uid", "id", "purl", "bomRef"] as const).filter(
-    (field) => keys[field],
-  );
-  for (const field of supplied.length ? supplied : (["nameVersion"] as const)) {
-    const key = keys[field];
-    const match = key && index.get(key);
-    if (
-      match &&
-      agreesWhenPresent(vulnerability["PkgName"], match.pkg["Name"]) &&
-      agreesWhenPresent(
-        vulnerability["InstalledVersion"],
-        match.pkg["Version"],
-      ) &&
-      supplied.every((id) => !match.keys[id] || keys[id] === match.keys[id])
-    )
-      return match.pkg;
+  const supplied = identifiers.filter((field) => keys[field]);
+  const lookup = supplied.length ? supplied : (["nameVersion"] as const);
+  let selected: NativeRecord | null = null;
+  // Within each group every package reports the same identifiers. Any
+  // compatible package occurs in every matching bucket, so scan the smallest
+  // one even when thousands of distinct UIDs share a PURL.
+  groups: for (const group of index.values()) {
+    let candidates: PackageMatch[] | undefined;
+    for (const field of lookup) {
+      const key = keys[field];
+      const bucket = key && group.buckets.get(key);
+      if (!bucket && group.fields.includes(field)) continue groups;
+      if (bucket && (!candidates || bucket.length < candidates.length))
+        candidates = bucket;
+    }
+    for (const match of candidates ?? []) {
+      if (
+        !agreesWhenPresent(vulnerability["PkgName"], match.pkg["Name"]) ||
+        !agreesWhenPresent(
+          vulnerability["InstalledVersion"],
+          match.pkg["Version"],
+        ) ||
+        supplied.some((id) => match.keys[id] && keys[id] !== match.keys[id])
+      )
+        continue;
+      if (selected) return null;
+      selected = match.pkg;
+    }
   }
-  return null;
+  return selected;
 }
 
 function agreesWhenPresent(detected: unknown, inventoried: unknown): boolean {

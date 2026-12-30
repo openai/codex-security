@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { StringDecoder } from "node:string_decoder";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -211,18 +210,20 @@ function heldFile(descriptor: number) {
     readBytes() {
       return readBytes(this.descriptor);
     },
-    async readText() {
+    async readText(fatal = false) {
       const fd = this.descriptor;
-      const decoder = new StringDecoder("utf8");
+      const decoder = new TextDecoder("utf-8", { fatal, ignoreBOM: true });
       const buffer = Buffer.allocUnsafe(64 * 1024);
       let contents = "";
       for (;;) {
         const { bytesRead } = await readChunk(fd, { buffer });
         if (!bytesRead) break;
-        contents += decoder.write(buffer.subarray(0, bytesRead));
+        contents += decoder.decode(buffer.subarray(0, bytesRead), {
+          stream: true,
+        });
       }
       return {
-        contents: contents + decoder.end(),
+        contents: contents + decoder.decode(),
         modifiedMs: fstatSync(fd).mtimeMs,
       };
     },

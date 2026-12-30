@@ -1,7 +1,8 @@
 import { isSafeNonNegativeInteger } from "./value.js";
+import { DuplicateJsonKey, parseUniqueJson } from "./json-keys.js";
 import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -67,7 +68,6 @@ export type {
   ScanAccountRateLimit,
 } from "./session-usage.js";
 
-export { sessionFiles };
 export {
   addTokenUsage,
   estimateScanCost,
@@ -2105,9 +2105,10 @@ export class ScanCostTracker {
       retainThreadUsage(usages, threadId, receipt);
     if (this.#options.scanDirectory !== undefined) {
       const scanStartedAt =
-        [...this.#sessions.values()].find(
-          (session) => session.threadId === this.#threadId,
-        )?.startedAt ?? null;
+        this.#sessions
+          .values()
+          .find((session) => session.threadId === this.#threadId)?.startedAt ??
+        null;
       for (const session of this.#sessions.values()) {
         if (
           session.threadId !== null &&
@@ -2127,20 +2128,17 @@ export class ScanCostTracker {
         }
       }
     }
-    let previousSize: number;
-    do {
-      previousSize = usages.size;
-      for (const session of this.#sessions.values()) {
-        if (
-          session.threadId !== null &&
-          session.parentThreadId !== null &&
-          usages.has(session.parentThreadId) &&
-          !usages.has(session.threadId)
-        ) {
-          usages.set(session.threadId, null);
-        }
-      }
-    } while (usages.size !== previousSize);
+    const children = Map.groupBy(
+      this.#sessions
+        .values()
+        .filter((session) => session.parentThreadId !== null),
+      (session) => session.parentThreadId,
+    );
+    // Map iteration also visits newly discovered threads, once per ID.
+    for (const id of usages.keys())
+      for (const { threadId } of children.get(id) ?? [])
+        if (threadId !== null && !usages.has(threadId))
+          usages.set(threadId, null);
     for (const [session, error] of unreadable) {
       if (session.threadId !== null && usages.has(session.threadId)) {
         if (isBlockedLogRead(error)) blockingReadError ??= error;
@@ -2152,7 +2150,7 @@ export class ScanCostTracker {
 
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
-    const overflowed = new Set<string>();
+    const incomplete = new Set<string>();
     let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
@@ -2174,7 +2172,7 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
         if (
-          archive.threadId === threadId &&
+          archive.headerDigest === tracked.headerDigest &&
           archive.eventPosition >= tracked.eventPosition
         ) {
           session = archive;
@@ -2192,7 +2190,7 @@ export class ScanCostTracker {
           await readSessionUsage(path, replay, undefined, session.offset);
           if (
             replay.offset === session.offset &&
-            replay.threadId === threadId
+            replay.headerDigest === session.headerDigest
           ) {
             session.events = replay.events;
             if (this.#timer === null)
@@ -2203,8 +2201,9 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
-      // A shorter copy or fallback receipt cannot cover an overflowed thread.
-      if (session.responseUsage === null) overflowed.add(threadId);
+      // Shorter copies and fallback receipts cannot cover a damaged suffix.
+      if (session.unreadable || session.responseUsage === null)
+        incomplete.add(threadId);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
@@ -2357,7 +2356,7 @@ export class ScanCostTracker {
         continue;
       }
       threadCount += 1;
-      if (pendingWorkers.has(threadId) || overflowed.has(threadId))
+      if (pendingWorkers.has(threadId) || incomplete.has(threadId))
         missingThreadCount += 1;
       usage = addTokenUsage(usage, value);
     }
@@ -2820,7 +2819,7 @@ async function readWorkerReceipts(
       if (!session && store.includeWorkers === false) continue;
       let receipt: unknown;
       try {
-        receipt = JSON.parse(
+        receipt = parseUniqueJson(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
@@ -2867,11 +2866,13 @@ async function readSessionUsage(
     try {
       for await (const line of sessionLines(path)) {
         readSessionEvent(line, session, observers);
+        if (session.unreadable) return;
         if (metadataOnly && session.threadId !== null) return;
       }
     } catch (error) {
       if (isMissingFile(error)) return;
-      throw error;
+      if (!(error instanceof DuplicateJsonKey)) throw error;
+      session.unreadable = true;
     }
     session.compressedRead = true;
     return;
@@ -2879,7 +2880,7 @@ async function readSessionUsage(
   let file;
   try {
     const metadata = await stat(path);
-    if (metadata.isFile() && metadata.size === session.offset) return;
+    if (metadata.isFile() && metadata.size <= session.offset) return;
     if (throughOffset === "file-size") throughOffset = metadata.size;
     file = await open(path, "r");
   } catch (error) {
@@ -2888,6 +2889,23 @@ async function readSessionUsage(
   }
   try {
     const buffer = Buffer.alloc(SESSION_READ_SIZE);
+    // A reused path (even the same inode) can belong to another thread.
+    // Check the bytes that established ownership before skipping its header.
+    if (session.ownerHash) {
+      const prefix = createHash("sha256");
+      for (let pos = 0; pos < session.ownerBytes;) {
+        const length = Math.min(buffer.length, session.ownerBytes - pos);
+        const { bytesRead } = await file.read(buffer, 0, length, pos);
+        if (!bytesRead) return;
+        prefix.update(buffer.subarray(0, bytesRead));
+        pos += bytesRead;
+      }
+      if (!prefix.digest().equals(session.ownerHash.copy().digest())) {
+        session.unreadable = true;
+        session.pendingLine = [];
+        return;
+      }
+    }
     while (throughOffset === undefined || session.offset < throughOffset) {
       const { bytesRead } = await file.read(
         buffer,
@@ -2898,19 +2916,27 @@ async function readSessionUsage(
         session.offset,
       );
       if (bytesRead === 0) return;
+      const chunk = buffer.subarray(0, bytesRead);
+      if (session.threadId === null) {
+        (session.ownerHash ??= createHash("sha256")).update(chunk);
+        session.ownerBytes += bytesRead;
+      }
       session.offset += bytesRead;
       try {
-        const lines = session.decoder
-          .write(buffer.subarray(0, bytesRead))
-          .split("\n");
+        const lines = session.decoder.write(chunk).split(/\r\n?|\n/u);
         session.pendingLine.push(lines[0]!);
         for (const line of lines.slice(1)) {
           readSessionEvent(session.pendingLine.join(""), session, observers);
+          if (session.unreadable) {
+            session.pendingLine = [];
+            return;
+          }
           session.pendingLine = [line];
         }
       } catch (error) {
         session.unreadable = true;
         session.pendingLine = [];
+        if (error instanceof DuplicateJsonKey) return;
         throw error;
       }
     }

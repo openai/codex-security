@@ -70,6 +70,11 @@ had readable source. By default, the scan warns once and skips matches without
 source. Use `--on-lead-resolution-failure=fail` to stop before Standard starts
 if any match lacks source.
 
+When pnpm peer variants of a release mix registry and local sources, the
+scan warns and skips that release. An omitted `resolution` and an empty map
+both count as possible registry sources. With
+`--on-lead-resolution-failure=fail`, the ambiguous release stops the scan.
+
 For a relative pnpm tarball path such as `codec/download/codec-1.0.0.tgz`,
 Codex checks the locked name and version against public npm advisories when
 both match the path. To establish the public npm source, `resolution.registry`

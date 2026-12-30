@@ -346,15 +346,18 @@ export async function appendLeadFindings(
     leads = leads.filter((_, i) => included[standard.length + i]);
   }
 
-  const originals = new Map(
-    standardInScope.map((row) => [duplicateKey(row), row]),
-  );
   const groups = Map.groupBy(leads, duplicateKey);
-  const candidates = [...groups].flatMap(([key, rows]) =>
-    originals.has(key) ? [] : [rows[0]!],
-  );
+  const originals = new Map<string, ParsedFinding>();
+  if (groups.size)
+    for (const row of standardInScope) {
+      const key = duplicateKey(row);
+      if (groups.has(key)) originals.set(key, row);
+    }
   let citationTargets = new Map<ParsedFinding, ParsedFinding[]>();
-  if (compare && candidates.length) {
+  if (compare && standardInScope.length && groups.size > originals.size) {
+    const candidates = [...groups].flatMap(([key, rows]) =>
+      originals.has(key) ? [] : [rows[0]!],
+    );
     try {
       citationTargets = await matchLeads(
         standardInScope,
@@ -393,7 +396,7 @@ export async function appendLeadFindings(
     if (corroborate(finding, reviews)) changed = true;
   if (!additions.length && !changed && !options.leadReview) return false;
 
-  draft.findings.findings = [...standard, ...additions];
+  if (additions.length) draft.findings.findings = [...standard, ...additions];
   if (options.leadReview)
     scan["extensions"] = {
       ...asRecord(scan["extensions"]),
@@ -406,7 +409,11 @@ export async function appendLeadFindings(
       surfaces: [...draft.reviewState.surfaces, ...surfaces],
     };
   }
-  helper.parseCanonicalScanDraft({ scanId, ...draft });
+  // Status-only writes change scan.extensions, outside the canonical draft.
+  if (additions.length || changed)
+    helper.parseCanonicalScanDraft({ scanId, ...draft });
   if (!(await writeDraft(options, expectedDraftDigest, draft))) return false;
-  return [...standardInScope, ...additions];
+  return additions.length
+    ? [...standardInScope, ...additions]
+    : standardInScope;
 }

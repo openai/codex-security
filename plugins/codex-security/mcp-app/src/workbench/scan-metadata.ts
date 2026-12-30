@@ -105,6 +105,13 @@ export async function setScanCostLimit(
         limit <= previous
       )
         throw new Error("The new cost limit must exceed the current limit.");
+      // Older request digests can include the original pooled limit. Preserve
+      // it for digest verification before an approval overwrites the limit.
+      if (
+        typeof recipe.scanRequestDigest === "string" &&
+        recipe.scanRequestMaxCostUsd === undefined
+      )
+        recipe.scanRequestMaxCostUsd = previous;
       // Keep private registration fields and exact integers in the stored recipe.
       recipe.maxCostUsd =
         Number.isInteger(limit) && !Number.isSafeInteger(limit)

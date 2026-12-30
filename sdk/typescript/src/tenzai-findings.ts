@@ -8,7 +8,6 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
 import { asRecord, isArray } from "./record.js";
 import {
   normalizeScannerFindings,
@@ -239,7 +238,6 @@ export function tenzaiSourceRepository(
   );
   check(input.report["repositoryUrl"]);
   for (const { source_finding_id, evidence } of input.findings) {
-    validateExternalEvidence(evidence, "local");
     if (evidence.details?.repository?.url !== undefined)
       check(evidence.details.repository.url);
     const data = evidence.source_data;

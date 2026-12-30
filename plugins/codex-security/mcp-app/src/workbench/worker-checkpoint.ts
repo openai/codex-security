@@ -6,7 +6,7 @@ import {
   scanDraftCheckpointName,
   workerReceiptClaim,
 } from "../artifact-scan-draft";
-import { contractJson } from "../contract-json";
+import { contractJsonDigest } from "../contract-json";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
 import {
@@ -109,7 +109,7 @@ function read(
     data: file.data,
     value,
     observedAtNs: String(file.modified),
-    digest: hash("sha256", contractJson(value)),
+    digest: contractJsonDigest(value),
   };
 }
 

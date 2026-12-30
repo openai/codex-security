@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CodexSecurityError } from "../errors.js";
+import { parseUniqueJson } from "../json-keys.js";
 import { unwrapJsonFence } from "../value.js";
 
 export const text = z.string().trim().min(1);
@@ -11,8 +12,14 @@ export function fail(message: string): never {
   throw new CodexSecurityError(message);
 }
 
+export function parseEvidenceJson(bytes: Uint8Array, stdin = false) {
+  const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  // TextDecoder removes one BOM. PowerShell 5.1 can add another on stdin.
+  return parseUniqueJson(stdin ? json.replace(/^\uFEFF+/u, "") : json);
+}
+
 export function parseModelJson<T>(raw: string, schema: z.ZodType<T>) {
-  return schema.parse(JSON.parse(unwrapJsonFence(raw)));
+  return schema.parse(parseUniqueJson(unwrapJsonFence(raw)));
 }
 
 // Charge the serialized value and the separator between array entries.

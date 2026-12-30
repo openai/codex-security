@@ -205,6 +205,13 @@ async function contracts(fixture) {
   const grade = gradeStack(report, fixture, { reviewed: false });
   const tampered = structuredClone(report);
   const { receipts } = tampered.vulnerabilities[0].analyses[0].evidence;
+  receipts[receiptId].originalPayloadSha256 = "0".repeat(64);
+  assert.throws(
+    () => gradeStack(tampered, fixture, { reviewed: false }),
+    /original capture summary/u,
+  );
+  delete receipts[receiptId].originalPayloadSha256;
+  assert.deepEqual(gradeStack(tampered, fixture, { reviewed: false }), grade);
   const sink = Object.values(receipts).find(
     (row) => row.selection?.record.at(-1) === 0,
   );

@@ -62,7 +62,7 @@ const STRING_BYTE_LIMITS: Readonly<Record<string, number>> = {
 
 // GitHub owner and repository names are ASCII. Unicode case folding would
 // equate unrelated paths such as /Kit and /kit. Hosts use normal URL casing.
-function githubCaseKey(value: string): string {
+export function githubCaseKey(value: string): string {
   return value.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
 }
 
@@ -279,7 +279,12 @@ export function validateExternalEvidenceFields(
   input: unknown,
   target: ExternalImportTarget = "cloud",
 ): ExternalFindingEvidence {
-  const result = (target === "local" ? localEvidence : evidence)(input);
+  return checkEvidenceContext(
+    (target === "local" ? localEvidence : evidence)(input),
+  );
+}
+
+function checkEvidenceContext(result: ExternalFindingEvidence) {
   for (const location of result.locations ?? []) {
     const path = location.path.replaceAll("\\", "/");
     if (
@@ -539,7 +544,10 @@ export function validateImportRequest(input: unknown): FindingImportRequest {
     result.items.length
   )
     throw new Error("Import contains duplicate source finding identities.");
-  for (const item of result.items) validateExternalEvidence(item.evidence);
+  // The request schema has already validated and normalized each evidence
+  // record. Context, numeric values and wire size still need checking.
+  for (const item of result.items)
+    validateExternalEvidenceJson(checkEvidenceContext(item.evidence), "cloud");
   if (Buffer.byteLength(JSON.stringify(result)) > 5 * 1024 * 1024)
     throw new Error("Import exceeds the Cloud limit of 5 MiB.");
   return result;

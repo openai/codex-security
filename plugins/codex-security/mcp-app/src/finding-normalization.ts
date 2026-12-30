@@ -1,6 +1,6 @@
 import { stripScanText } from "./workbench/scan-text.js";
-import { isRecord } from "./record.js";
-import { hasRequiredFindingText } from "./contract-values.js";
+import { canonicalJson, isRecord } from "./record.js";
+import { hasRequiredFindingText, sha256Text } from "./contract-values.js";
 
 type Fields = Record<string, unknown>;
 const refs = ["evidenceRefs", "evidence_refs"];
@@ -14,6 +14,27 @@ const attackLists = [
   "steps",
 ];
 const flowFields = ["summary", "source", "sink", "outcome"];
+
+// Only an exact repeat without an authored identity can be removed before
+// assigning sibling instances. Host-generated IDs do not distinguish reports.
+export function unidentifiedDuplicateCheck(rows: readonly unknown[]) {
+  if (!rows.some((row) => isRecord(row) && !row.identity)) return;
+  // In a mixed batch an identified row can precede an anonymous repeat.
+  const seen = new Set<string>();
+  return (row: Fields) => {
+    const {
+      identity,
+      findingId: _id,
+      occurrenceId: _occ,
+      fingerprints: _fp,
+      ...rest
+    } = row;
+    const key = sha256Text(canonicalJson(rest));
+    const duplicate = !identity && seen.has(key);
+    seen.add(key);
+    return duplicate;
+  };
+}
 
 /** Reproduce the Python workbench's stopped finding normalization. */
 export function recoverChangeConditions(finding: Fields) {

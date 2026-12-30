@@ -1,4 +1,5 @@
 import { asRecord } from "./record.js";
+import { validateParsedJson } from "./validate-json.js";
 import type * as z from "zod/v4";
 import {
   artifactDestination,
@@ -31,6 +32,7 @@ export async function recordCodexSecurityCandidateValidations(
       throw new Error(`Validation names unknown candidate ${candidateId}.`);
     if (!pending.delete(candidateId))
       throw new Error(`Validation repeats candidate ${candidateId}.`);
+    validateParsedJson(validation, "candidate validation", "numbers");
     row.validation = validation;
     if (!isAttackPathEligible(validation.disposition)) delete row.attack_path;
   }
@@ -73,6 +75,7 @@ export async function recordCodexSecurityCandidateAttackPaths(
         `Candidate attack-path update repeats candidate ${candidateId}.`,
       );
     seen.add(candidateId);
+    validateParsedJson(attackPath, "candidate attack path", "numbers");
     candidate.attack_path = attackPath;
   }
 
@@ -109,23 +112,29 @@ const rowSchema =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs
     .discoveryCandidate;
 
-export async function readCandidateLedger(
+export async function readCandidateRows(
   context: ArtifactContext,
   label: string,
+  keep?: () => boolean,
 ) {
-  const rows = await readArtifactJsonl(
+  const seen = new Set<string>();
+  return readArtifactJsonl(
     context,
     candidateLedgerPath,
     label,
     rowSchema,
+    (row) => {
+      if (seen.has(row.candidate_id))
+        throw new Error(`${label} repeats candidate ${row.candidate_id}.`);
+      seen.add(row.candidate_id);
+      return !keep || keep();
+    },
   );
-  const candidates = new Map<string, (typeof rows)[number]>();
-  for (const row of rows) {
-    if (candidates.has(row.candidate_id))
-      throw new Error(`${label} repeats candidate ${row.candidate_id}.`);
-    candidates.set(row.candidate_id, row);
-  }
-  return candidates;
+}
+
+async function readCandidateLedger(context: ArtifactContext, label: string) {
+  const rows = await readCandidateRows(context, label);
+  return new Map(rows.values().map((row) => [row.candidate_id, row] as const));
 }
 
 // Rows are private to one read. Publish them in ledger order only after all
@@ -143,6 +152,6 @@ async function replaceCandidateLedger<
     candidateLedgerPath,
     ledgerLabel,
   );
-  await replaceArtifactJsonl(destination, [...rows.values()]);
+  await replaceArtifactJsonl(destination, rows.values());
   return { kind, operation: "replace" as const, rowsWritten };
 }

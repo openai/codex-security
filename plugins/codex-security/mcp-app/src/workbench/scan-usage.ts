@@ -16,9 +16,9 @@ import { compareTokenQuality } from "./usage-merge";
 import {
   addTokens,
   emptyTokens,
+  hasTokenBreakdown,
   isoformat,
   timestamp,
-  uncachedInput,
   UsageError,
   type Tokens,
 } from "./usage-values";
@@ -218,10 +218,7 @@ export async function collectScanUsage(
       scope.add(`thread:${id}`);
     }
     for (const role of Object.values(byRole)) {
-      if (
-        uncachedInput(role) < 0 ||
-        role.totalTokens !== role.inputTokens + role.outputTokens
-      )
+      if (!hasTokenBreakdown(role))
         return unavailable(noBreakdown, warnings, accountRateLimits);
       addTokens(tokens, role);
     }

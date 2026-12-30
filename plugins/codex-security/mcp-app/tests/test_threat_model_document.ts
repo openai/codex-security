@@ -199,21 +199,35 @@ test("a convenience-document failure preserves the worker result and reports a w
   );
 });
 
-test("a renderer failure preserves saved canonical bytes and reports a warning", async (t) => {
+test("a stale caller reports malformed saved content and projects the repaired model", async (t) => {
   const root = await testDirectories(t).create("threatmodel-render-failure-");
   const resultPath = join(root, "result.json");
   const canonical = Buffer.from('{ "threatModel": { "summary": "" } }\n');
   await writeFile(resultPath, canonical);
-  const warning = await saveThreatModelDocument(
-    { root, repoRoot: root, layout: "worker", scanId, pluginRoot },
-    threatModel,
-  );
+  const context = {
+    root,
+    repoRoot: root,
+    layout: "worker",
+    scanId,
+    pluginRoot,
+    targetRevision: "example-revision",
+    targetContract: { target: { requiredSnapshotDigest: "example-snapshot" } },
+  };
+  const warning = await saveThreatModelDocument(context, threatModel);
   assert.match(warning, /threatmodel\.md/);
   assert.match(warning, /threatModel\.summary/);
   assert.deepEqual(await readFile(resultPath), canonical);
   await assert.rejects(readFile(join(root, "threatmodel.md")), {
     code: "ENOENT",
   });
+
+  const latest = { format: "markdown", content: "# Latest model\n" };
+  await writeFile(resultPath, JSON.stringify({ threatModel: latest }));
+  assert.equal(await saveThreatModelDocument(context, threatModel), undefined);
+  const document = await readFile(join(root, "threatmodel.md"), "utf8");
+  assert.ok(document.startsWith(latest.content));
+  assert.match(document, /Revision: example-revision/);
+  assert.match(document, /Snapshot: example-snapshot/);
 });
 
 test(

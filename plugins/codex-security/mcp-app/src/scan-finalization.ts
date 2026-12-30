@@ -405,7 +405,6 @@ export async function prepareScanFinalization(
         scan.coverageRef = coverageFile;
       populateManifest(manifest, binding);
     }
-    let findings = (await document(1, findingsFile)) as FindingsDocument;
     if (
       !draft &&
       !scan.coverageRef &&
@@ -419,7 +418,9 @@ export async function prepareScanFinalization(
         ? await document(2, coverageFile)
         : trackingReviewState(scan)
     ) as CoverageDocument;
+    let findings: FindingsDocument | undefined;
     if (!wasSealed) {
+      findings = (await document(1, findingsFile)) as FindingsDocument;
       populateDocuments(scan, findings, coverage, binding);
       if (options.expectedCoverageMode === "deep_repository")
         coverage.inventoryStrategy = "repository";
@@ -440,7 +441,13 @@ export async function prepareScanFinalization(
       if (options.recoverUnsealed) {
         const { recoverUnsealedCoverage } =
           await import("./workbench/retained-coverage");
-        recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
+        recoverUnsealedCoverage(
+          coverage,
+          scanDir,
+          warnings,
+          discarded,
+          scan.status,
+        );
       }
       populateReview(scan, coverage);
       if (options.recoverUnsealed || !("hardening" in scan)) {
@@ -477,7 +484,7 @@ export async function prepareScanFinalization(
       );
     if (binding) verifyBinding(scan, coverage, binding);
     const contract = finalizationContract();
-    if (wasSealed) {
+    if (findings === undefined) {
       const result = await contract.read(scanDir, {
         schemaDirectory: options.schemaDirectory,
         expectedManifestDigest: "sha256:" + inputDigests.get(manifestFile),
@@ -514,27 +521,20 @@ export async function prepareScanFinalization(
       throw new SealedContractError(
         "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
       );
-    const groups = [selected];
-    if (selected.length !== findings.findings.length) {
-      const retained = new Set(selected);
-      groups.unshift(
-        findings.findings.filter((finding) => !retained.has(finding)),
-      );
-    }
-    // Check excluded writeups first. Only retained findings contribute warnings.
-    for (const group of groups) {
-      for (const [index, finding] of group.entries()) {
-        if (!finding.writeup || available(reader, finding.writeup.reportPath))
-          continue;
-        const message = `findings[${index}].writeup.reportPath: expected a file inside the scan directory`;
-        if (wasSealed || !options.allowMissingWriteups)
-          throw new SealedContractError(message);
-        delete finding.writeup;
-        if (group === selected)
-          warnings.push(
-            `Skipped missing writeup for finding ${index + 1}: ${message}.`,
-          );
-      }
+    // Scope filtering preserves order. Validate every original row, including
+    // excluded writeups, but number warnings in the retained report.
+    const required = wasSealed || !options.allowMissingWriteups;
+    let kept = 0;
+    for (const [index, finding] of findings.findings.entries()) {
+      const retained = selected[kept] === finding;
+      if (retained) kept++;
+      if (!finding.writeup || available(reader, finding.writeup.reportPath))
+        continue;
+      if (!retained && !required) continue;
+      const message = `findings[${required ? index : kept - 1}].writeup.reportPath: expected a file inside the scan directory`;
+      if (required) throw new SealedContractError(message);
+      delete finding.writeup;
+      warnings.push(`Skipped missing writeup for finding ${kept}: ${message}.`);
     }
     findings.findings = selected;
     if (!wasSealed) {

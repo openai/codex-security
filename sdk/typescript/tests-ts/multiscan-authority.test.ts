@@ -88,7 +88,9 @@ test("campaign recovery distinguishes invalid registrations from unavailable his
   }
 });
 
-async function fixture(registerOnly = false) {
+async function fixture(
+  outcome: "empty" | "interrupted" | "findings" = "empty",
+) {
   const root = await temporaryDirectory();
   const { path: source, revision } = await repository(root, "source");
   const state = join(root, "state");
@@ -120,7 +122,7 @@ async function fixture(registerOnly = false) {
           config,
           checkout,
           scan,
-          registerOnly ? "interrupted" : "empty",
+          outcome,
         );
       }),
   };
@@ -148,35 +150,32 @@ async function fixture(registerOnly = false) {
   };
 }
 
-test.each([false, true])(
-  "concurrent campaigns retain independent invocation authority with recovery=%p",
-  async (recovery) => {
-    const ambientState = process.env["CODEX_SECURITY_STATE_DIR"];
-    const campaigns = await Promise.all([fixture(), fixture()]);
-    const runBoth = (skipped: number) =>
-      Promise.all(
-        campaigns.map(({ expectCompleted }) => expectCompleted(skipped)),
-      );
-    await runBoth(0);
-    let recovered = 0;
-    if (recovery) {
-      for (const { ledger, options } of campaigns) {
-        await writeFile(ledger, "");
-        options.recoverScan = async (scanDir) => {
-          recovered++;
-          return {
-            ...(await loadContract(scanDir, { pluginRoot })),
-            cost: null,
-          };
-        };
-      }
-    }
-    await runBoth(recovery ? 0 : 1);
-    expect(recovered).toBe(recovery ? 2 : 0);
+test("concurrent campaigns retain independent invocation authority during reuse and recovery", async () => {
+  const ambientState = process.env["CODEX_SECURITY_STATE_DIR"];
+  const campaigns = await Promise.all([fixture(), fixture()]);
+  const runBoth = async (skipped: number) => {
+    await Promise.all(
+      campaigns.map(({ expectCompleted }) => expectCompleted(skipped)),
+    );
     expect(campaigns.map(({ runs }) => runs())).toEqual([1, 1]);
     expect(process.env["CODEX_SECURITY_STATE_DIR"]).toBe(ambientState);
-  },
-);
+  };
+  await runBoth(0);
+  await runBoth(1);
+  let recovered = 0;
+  for (const { ledger, options, scanDir } of campaigns) {
+    const [receipt] = await results(ledger);
+    await writeFile(ledger, "");
+    options.recoverScan = async (path, { scanId }) => {
+      recovered++;
+      expect(path).toBe(scanDir);
+      expect(receipt?.["scanId"]).toBe(scanId);
+      return { alreadyCompleted: true, cost: null };
+    };
+  }
+  await runBoth(0);
+  expect(recovered).toBe(2);
+});
 
 function registration(databasePath: string, scanDir: string) {
   using database = new Database(databasePath, {
@@ -203,7 +202,7 @@ for (const registerOnly of [false, true]) {
         scanDir,
         manifestPath,
         amendReceipt,
-      } = await fixture(registerOnly);
+      } = await fixture(registerOnly ? "interrupted" : "empty");
       expect(await run()).toMatchObject({
         completed: registerOnly ? 0 : 1,
         failed: registerOnly ? 1 : 0,
@@ -230,16 +229,12 @@ for (const registerOnly of [false, true]) {
         error: "Synthetic interruption after registration or completion.",
       });
       let recovered = 0;
-      options.recoverScan = async (path) => {
+      options.recoverScan = async (path, { scanId }) => {
         recovered++;
-        if (registerOnly) return undefined;
-        return {
-          ...(await loadContract(path, {
-            pluginRoot,
-            expectedScanId: registered.id,
-          })),
-          cost: null,
-        };
+        expect(path).toBe(scanDir);
+        expect(scanId).toBe(registered.id);
+        if (!registerOnly) return { alreadyCompleted: true, cost: null };
+        return undefined;
       };
       const freshRevisions: string[] = [];
       options.createSecurity = () =>
@@ -262,9 +257,12 @@ for (const registerOnly of [false, true]) {
 }
 
 test("a receipt cannot apply another scan mode's failure policy", async () => {
-  const { options, run, amendReceipt } = await fixture();
+  const { options, run, amendReceipt, scanDir } = await fixture("findings");
   options.scanOptionsByMode = { deep: { failureSeverity: "high" } };
   expect(await run()).toMatchObject({ policyFailed: false });
+  expect(await readJson(join(scanDir, "findings.json"))).toMatchObject({
+    findings: [{ severity: { level: "high" } }],
+  });
   await amendReceipt({ policyFailed: true });
   expect(await run()).toMatchObject({
     completed: 1,
@@ -272,21 +270,6 @@ test("a receipt cannot apply another scan mode's failure policy", async () => {
     policyFailed: false,
   });
 });
-
-test.each([false, true])(
-  "a receipt naming another scan cannot authorize reuse (recover=%p)",
-  async (recover) => {
-    const { options, amendReceipt, expectCompleted, runs } = await fixture();
-    await expectCompleted();
-    await amendReceipt({ scanId: "different-scan" });
-    if (recover)
-      options.recoverScan = rejecting(
-        "The contradictory receipt must not authorize recovery.",
-      );
-    await expectCompleted();
-    expect(runs()).toBe(2);
-  },
-);
 
 test("a cleaned checkout preserves normalized campaign exclusions", async () => {
   const { options, expectCompleted, runs } = await fixture();
@@ -326,37 +309,49 @@ function configurationDigest({
   });
 }
 
-for (const kind of ["prompt", "configuration", "legacy", "seal"] as const) {
-  test.each([false, true])(
-    `registered campaign rejects editable ${kind} reuse authority with recovery=%p`,
-    async (recovery) => {
-      const {
-        options,
-        expectCompleted,
-        run,
-        runs,
-        manifestPath,
-        databasePath,
-        scanDir,
-      } = await fixture();
-      await expectCompleted();
-      if (recovery)
-        options.recoverScan = rejecting(
-          "Unverified settings must not reach recovery.",
-        );
-      const campaign = await readJson<Record<string, unknown>>(manifestPath);
+test.each(["prompt", "configuration", "legacy"] as const)(
+  "registered campaign requires explicit recovery to replace unverified %s settings",
+  async (kind) => {
+    const campaign = await fixture();
+    const { options, ledger, manifestPath } = campaign;
+    await campaign.expectCompleted();
+    if (kind === "legacy") {
+      using database = new Database(campaign.databasePath);
+      database.run(
+        "UPDATE scans SET recipe_json = json_remove(recipe_json, '$.scanRequestDigest')",
+      );
+    } else {
+      const manifest = await readJson<Record<string, unknown>>(manifestPath);
       if (kind === "prompt") {
         options.scanPrompt = "Different requested instructions.";
-        campaign["scanPrompt"] = options.scanPrompt;
-      } else if (kind === "configuration") {
-        options.config.codexOverrides = { analytics: { enabled: false } };
-        campaign["configurationDigest"] = configurationDigest(options);
-      } else if (kind === "legacy") {
-        using database = new Database(databasePath);
-        database.run(
-          "UPDATE scans SET recipe_json = json_remove(recipe_json, '$.scanRequestDigest')",
-        );
+        manifest["scanPrompt"] = options.scanPrompt;
       } else {
+        options.config.codexOverrides = { analytics: { enabled: false } };
+        manifest["configurationDigest"] = configurationDigest(options);
+      }
+      await writeJson(manifestPath, manifest);
+    }
+    const receipt = await readFile(ledger);
+    await expect(campaign.run()).rejects.toThrow("--recover");
+    expect(campaign.runs()).toBe(1);
+    expect(await readFile(ledger)).toEqual(receipt);
+    options.recoverScan = rejecting(
+      "Unverified settings must not reach recovery.",
+    );
+    await campaign.expectCompleted();
+    expect(campaign.runs()).toBe(2);
+  },
+);
+
+for (const kind of ["scan ID", "manifest seal"] as const) {
+  test.each([false, true])(
+    `an unregistered ${kind} cannot authorize reuse (recover=%p)`,
+    async (recover) => {
+      const { options, amendReceipt, expectCompleted, runs, scanDir } =
+        await fixture();
+      await expectCompleted();
+      if (kind === "scan ID") await amendReceipt({ scanId: "different-scan" });
+      else {
         const path = join(scanDir, "scan-manifest.json");
         const scan = await readJson<{ scan: Record<string, unknown> }>(path);
         scan.scan["extensions"] = { syntheticChanged: true };
@@ -364,12 +359,10 @@ for (const kind of ["prompt", "configuration", "legacy", "seal"] as const) {
         // The bundle is still internally sealed, but no longer the registered manifest bytes.
         await loadContract(scanDir, { pluginRoot });
       }
-      await writeJson(manifestPath, campaign);
-      if (!recovery && kind !== "seal") {
-        await expect(run()).rejects.toThrow("--recover");
-        expect(runs()).toBe(1);
-        return;
-      }
+      if (recover)
+        options.recoverScan = rejecting(
+          "Unverified results must not reach recovery.",
+        );
       await expectCompleted();
       expect(runs()).toBe(2);
     },
@@ -411,17 +404,16 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test.each([3, undefined])(
-  "a saved batch reservation can be reused with invocation budget %s",
-  async (maxTotalCostUsd) => {
-    const { options, expectCompleted, runs } = await fixture();
-    options.maxTotalCostUsd = 6;
-    await expectCompleted();
-    options.maxTotalCostUsd = maxTotalCostUsd;
-    await expectCompleted(1);
-    expect(runs()).toBe(1);
-  },
-);
+test("a saved batch reservation can be reused with a smaller or absent invocation budget", async () => {
+  const { options, expectCompleted, runs } = await fixture();
+  options.maxTotalCostUsd = 6;
+  await expectCompleted();
+  options.maxTotalCostUsd = 3;
+  await expectCompleted(1);
+  delete options.maxTotalCostUsd;
+  await expectCompleted(1);
+  expect(runs()).toBe(1);
+});
 
 test.each([
   [undefined, false],
@@ -482,23 +474,25 @@ test.each([
       );
       if (alias)
         expect(recipe?.["excludePaths"]).toEqual(["alias/skip", "src/skip"]);
+      const target = alias
+        ? { paths: [join(repository, "alias")] }
+        : "repository";
       expect(recipe?.["scanRequestDigest"]).toBe(
-        alias
-          ? scanRequestDigest(config, options, repository)
-          : workflowDigest({
-              config,
-              options: { ...options, target: "repository" },
-            }),
+        workflowDigest({ config, options: { ...options, target } }),
       );
       expect(recipe?.["maxCostUsd"]).toBe(maxCostUsd);
       if (maxCostUsd === undefined)
         expect(recipe).not.toHaveProperty("scanRequestMaxCostUsd");
       else expect(recipe?.["scanRequestMaxCostUsd"]).toBe(maxCostUsd);
       expect(recipe?.["scanRequestDigest"]).not.toBe(
-        scanRequestDigest(config, {
-          ...options,
-          validationPrompt: "Different verification instructions.",
-        }),
+        scanRequestDigest(
+          config,
+          {
+            ...options,
+            validationPrompt: "Different verification instructions.",
+          },
+          repository,
+        ),
       );
     } finally {
       await client.close();
@@ -585,6 +579,13 @@ test.each([
     kind === "active-candidate"
   ) {
     await expect(loaded).rejects.toThrow(/resolved deferred|still active/);
-  } else await loaded;
+  } else {
+    const { contract } = await loaded;
+    expect(contract.findings).toEqual(findings);
+    if (["partial", "failed", "canceled", "interrupted"].includes(kind)) {
+      expect(contract.manifest.scan.status).toBe(manifest.scan.status);
+      expect(contract.review.deferredCount).toBe(1);
+    }
+  }
   expect(await readFile(join(scanDir, "findings.json"))).toEqual(before);
 });

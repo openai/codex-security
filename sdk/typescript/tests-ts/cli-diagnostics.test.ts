@@ -51,6 +51,13 @@ describe("CLI diagnostics", () => {
     ["--dry-run", ["scan", ".", "--dry-run", "--no-dry-run"]],
     ["--dry-run", ["scan", ".", "--dryRun=false", "--dry-run"]],
     ["--mock", ["scan", ".", "--mock", "--mock=false"]],
+    ["--patch", ["scan", ".", "--patch", "--patch=false"]],
+    [
+      "--archive-existing",
+      ["scan", ".", "--archive-existing", "--no-archive-existing"],
+    ],
+    ["--validate", ["scan", ".", "--validate=continuum", "--validate=false"]],
+    ["--validate", ["scan", ".", "--validate=continuum", "--validate=tenzai"]],
     [
       "--external-sandbox",
       ["patch", "issue", "--no-external-sandbox", "--externalSandbox"],
@@ -68,6 +75,21 @@ describe("CLI diagnostics", () => {
       expect(await runCli([...args], deps)).toBe(2);
       expect(start).not.toHaveBeenCalled();
       expect(stderr.text()).toContain(`Conflicting values for ${flag}`);
+    },
+  );
+
+  test.each(["--patch", "--validate", "--archive-existing"])(
+    "%s accepts an attached false but rejects a separate boolean",
+    async (flag) => {
+      const { runCli, stderr } = createCliTest(main);
+      const deps = dependencies({ onRun: throwing("unexpected scan") });
+      expect(
+        await runCli(["scan", ".", "--dry-run", flag + "=false"], deps),
+      ).toBe(0);
+      expect(
+        await runCli(["scan", ".", "--dry-run", flag, "false"], deps),
+      ).toBe(2);
+      expect(stderr.text()).toContain("A separate boolean");
     },
   );
 

@@ -203,6 +203,19 @@ export function mergeScanUsageFields(
       delete usage.byRole;
   }
 
+  // A terminal turn outcome survives fresh readings, even if no tokens
+  // could be measured when the outcome was reported.
+  const outcomes = measurements.flatMap((value) =>
+    strings(value.warnings ?? []).filter(
+      (warning) =>
+        warning === "scan_turn_interrupted" || warning === "scan_turn_failed",
+    ),
+  );
+  if (outcomes.length) {
+    usage.warnings = union(outcomes, strings(usage.warnings ?? []));
+    if (coverage) usage.coverage = "partial";
+  }
+
   const limits = new Map<string, Fields>();
   for (const value of measurements) {
     const snapshots = value.accountRateLimits ?? [];

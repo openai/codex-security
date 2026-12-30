@@ -34,17 +34,18 @@ export function formatDiagnostic(value: unknown): string {
 }
 
 export function parseJson(source: string): unknown {
-  return parseJsonNumbers(source, (value) =>
-    typeof value === "string" ? BigInt(value) : value,
-  );
+  return parseJsonNumbers(source);
 }
 
 // Deliver unsafe plain integers as their exact decimal string.
 export function parseJsonNumbers(
   source: string,
-  readNumber: (value: number | string, token: string) => unknown,
+  readNumber?: (value: number | string, token: string) => unknown,
 ): unknown {
   try {
+    // Every unsafe plain integer has at least 16 digits. Without a custom
+    // number reader, shorter tokens need no reviver walk.
+    if (!readNumber && !/[0-9]{16}/u.test(source)) return JSON.parse(source);
     // Keep large artifact integers exact when a document is read and rewritten.
     return JSON.parse(
       source,
@@ -52,7 +53,8 @@ export function parseJsonNumbers(
         if (typeof value !== "number") return value;
         const token = context?.source ?? "";
         const exact = !Number.isSafeInteger(value) && /^-?[0-9]+$/u.test(token);
-        return readNumber(exact ? token : value, token);
+        if (readNumber) return readNumber(exact ? token : value, token);
+        return exact ? BigInt(token) : value;
       },
     );
   } catch (error) {
@@ -62,11 +64,10 @@ export function parseJsonNumbers(
   }
 }
 
-export function rawJsonNumber(token: string): unknown {
-  return (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(
-    token,
-  );
-}
+export const { rawJSON: rawJsonNumber, isRawJSON } = JSON as typeof JSON & {
+  rawJSON(text: string): unknown;
+  isRawJSON(value: unknown): boolean;
+};
 
 export function stringifyJson(value: unknown, space = 2): string {
   return JSON.stringify(

@@ -10,8 +10,15 @@ import type * as External from "../src/workbench/external-findings.ts";
 import type * as Publications from "../src/workbench/external-finding-publications.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
-const { storeExternalFindings, listExternalFindings, listExternalImports } =
-  (await importSource("src/workbench/external-findings.ts")) as typeof External;
+const {
+  externalVersions,
+  storeCheckedExternalFindings,
+  storeExternalFindings,
+  listExternalFindings,
+  listExternalImports,
+} = (await importSource(
+  "src/workbench/external-findings.ts",
+)) as typeof External;
 const { applyMigrations } = (await importSource(
   "src/workbench/migrations.ts",
 )) as typeof Migrations;
@@ -88,38 +95,6 @@ test("storing an empty selection validates its envelope without opening a write 
     () => storeExternalFindings(database, batch(), updated),
     /database is locked/u,
   );
-});
-
-test("external imports preserve incomplete evidence without creating assessed findings or scans", (t) => {
-  const database = open(t);
-  const input = batch();
-  const result = storeExternalFindings(database, input, created);
-  assert.deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
-  for (const [index, finding] of result.findings.entries()) {
-    const identity = [
-      repository,
-      input.provider,
-      input.sourceKey,
-      input.findings[index].source_finding_id,
-    ];
-    assert.deepEqual(finding, {
-      id: `ext_${hash("sha256", JSON.stringify(identity))}`,
-      repository,
-      provider: input.provider,
-      sourceKey: input.sourceKey,
-      sourceFindingId: input.findings[index].source_finding_id,
-      evidence: input.findings[index].evidence,
-      assessment: { state: "not_assessed" },
-      version: 1,
-      createdAt: created,
-      updatedAt: created,
-    });
-  }
-  for (const table of ["scans", "findings", "finding_occurrences"])
-    assert.equal(
-      database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
-      0,
-    );
 });
 
 test("Tenzai key lookup stays within a source and rejects ambiguous stored UUIDs", (t) => {
@@ -323,11 +298,37 @@ test("reordering a scope's repository bindings keeps the same revision", (t) => 
   });
 });
 
-test("invalid batches and failed writes preserve all previously stored evidence", (t) => {
+test("external imports preserve unassessed and incomplete evidence even after failed writes", (t) => {
   const database = open(t);
   const input = batch();
-  storeExternalFindings(database, input, created);
+  const { provider, sourceKey } = input;
+  const expected = input.findings.map(
+    ({ source_finding_id: sourceFindingId, evidence }) => {
+      const identity = [repository, provider, sourceKey, sourceFindingId];
+      return {
+        id: `ext_${hash("sha256", JSON.stringify(identity))}`,
+        repository,
+        provider,
+        sourceKey,
+        sourceFindingId,
+        evidence,
+        assessment: { state: "not_assessed" },
+        version: 1,
+        createdAt: created,
+        updatedAt: created,
+      };
+    },
+  );
+  const result = storeExternalFindings(database, input, created);
+  assert.deepEqual(result.counts, { created: 2, updated: 0, unchanged: 0 });
+  assert.deepEqual(result.findings, expected);
+  for (const table of ["scans", "findings", "finding_occurrences"])
+    assert.equal(
+      database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()!.count,
+      0,
+    );
   const before = listExternalFindings(database, { repository });
+  assert.deepEqual(new Set(before.findings), new Set(expected));
   const beforeImports = listExternalImports(database, { repository });
   const duplicate = {
     ...input,
@@ -450,4 +451,149 @@ test("external evidence survives an upgrade from the preceding schema and a fres
       evidence,
     ]),
   );
+});
+
+test("version snapshots do not migrate old evidence and survive the write-side upgrade", async () => {
+  const directory = await temporary.create("external-preview-");
+  const path = join(directory, "workbench.sqlite3");
+  const input = batch();
+  const src = input.findings.map((f) => f.source_finding_id);
+  const id =
+    "ext_" +
+    hash(
+      "sha256",
+      JSON.stringify([repository, input.provider, input.sourceKey, src[0]]),
+    );
+  const query = () =>
+    externalVersions(path, { ...input, sourceIds: src }).versions;
+  const db = new DatabaseSync(path);
+  try {
+    applyMigrations(db, migrationsThrough(52));
+    assert.deepEqual(
+      query().map((v) => v.expected),
+      [null, null],
+    );
+    applyMigrations(db, migrationsThrough(53));
+    db.prepare(
+      "INSERT INTO external_source_reports VALUES (?,?,?,?,?,?,?,?,?)",
+    ).run(
+      id,
+      repository,
+      input.provider,
+      input.sourceKey,
+      src[0]!,
+      '{"title":"old"}',
+      17,
+      created,
+      created,
+    );
+    const versions = query();
+    assert.equal(versions[0]!.expected!.version, 17);
+    assert.equal(versions[1]!.expected, null);
+    assert.equal(
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE name='external_finding_imports'",
+        )
+        .get(),
+      undefined,
+    );
+    applyMigrations(db);
+    assert.deepEqual(query(), versions);
+    const result = storeCheckedExternalFindings(
+      db,
+      { ...input, versions },
+      updated,
+    );
+    assert.deepEqual(
+      result.findings.map((row) => row.version),
+      [18, 1],
+    );
+    const legacy = batch();
+    legacy.findings[0]!.evidence = { title: "Held without a version check" };
+    assert.throws(
+      () => storeExternalFindings(db, legacy, updated),
+      /Update Codex Security and review/u,
+    );
+    assert.equal(listExternalImports(db, { repository }).imports.length, 1);
+    assert.deepEqual(
+      listExternalFindings(db, { repository, importId: result.importId })
+        .findings,
+      result.findings,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("adopted sources reject direct evidence writes across upgrades", async (t) => {
+  const path = join(
+    await temporary.create("external-guard-"),
+    "workbench.sqlite3",
+  );
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  applyMigrations(db, migrationsThrough(97));
+  const input = batch();
+  const { provider, sourceKey } = input;
+  const sourceIds = input.findings.map((f) => f.source_finding_id);
+  const first = sourceIds[0]!;
+  const id =
+    "ext_" +
+    hash("sha256", JSON.stringify([repository, provider, sourceKey, first]));
+
+  // Before import history existed, writers inserted or updated evidence directly.
+  const insert = db.prepare(
+    `INSERT INTO external_source_reports
+      (id, repository, provider, source_key, source_finding_id, evidence_json, version, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)`,
+  );
+  const update = db.prepare(
+    `UPDATE external_source_reports SET evidence_json='{"title":"stale"}',
+      version=version+1, updated_at=? WHERE id=?`,
+  );
+  const add = (id: string, key: string, finding = first) =>
+    insert.run(id, repository, provider, key, finding, created, created);
+  add(id, sourceKey);
+  db.prepare(
+    `INSERT INTO external_finding_imports
+      (id,repository,created_at,provider,source_key,selection_json,checked_writer)
+      VALUES ('reviewed',?,?,?,?,'{"read":1,"excluded":[]}',1)`,
+  ).run(repository, created, provider, sourceKey);
+  db.prepare(
+    "INSERT INTO external_finding_import_members VALUES ('reviewed',0,?,1)",
+  ).run(id);
+  const { versions } = externalVersions(path, { ...input, sourceIds });
+  applyMigrations(db);
+
+  const denied = /Update Codex Security and review/u;
+  assert.throws(() => update.run(updated, id), denied);
+  assert.throws(() => add("new", sourceKey, "new"), denied);
+  assert.equal(
+    listExternalFindings(db, { repository, importId: "reviewed" }).findings[0]!
+      .version,
+    1,
+  );
+
+  const save = () =>
+    storeCheckedExternalFindings(db, { ...input, versions }, updated);
+  const saved = save();
+  assert.deepEqual(saved.counts, { created: 1, updated: 1, unchanged: 0 });
+  assert.equal(save().counts.unchanged, 2);
+  assert.throws(() => update.run(updated, id), denied);
+  assert.throws(
+    () =>
+      db
+        .prepare(
+          "UPDATE external_source_reports SET checked_import_id='reviewed' WHERE id=?",
+        )
+        .run(id),
+    denied,
+  );
+  assert.deepEqual(
+    listExternalFindings(db, { repository, importId: saved.importId }).findings,
+    saved.findings,
+  );
+  add("other", "other");
+  assert.equal(update.run(updated, "other").changes, 1);
 });

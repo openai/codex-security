@@ -87,8 +87,10 @@ type CompletionRow = ReturnType<typeof readCompletion> & {
 export type CompletionScan = ScanRow & Partial<CompletionRow>;
 export { expectedCoverageMode };
 
-export function requestedFindingScope(scan: CompletionScan): FindingScope {
-  const recipe = scanRecipe(scan);
+function diffOrMockScope(
+  scan: CompletionScan,
+  recipe: ReturnType<typeof scanRecipe>,
+) {
   if (recipe?.mock === true) return { includePaths: ["mock"] };
   if (scan.mode === "diff") {
     const paths = registeredDiffPaths(scan.source_scopes_json ?? null);
@@ -96,9 +98,16 @@ export function requestedFindingScope(scan: CompletionScan): FindingScope {
       throw new Error(
         "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
       );
-    if (paths) return paths;
+    return paths;
   }
-  return registeredPathSelection(scanContract(scan, recipe).scope);
+}
+
+export function requestedFindingScope(scan: CompletionScan): FindingScope {
+  const recipe = scanRecipe(scan);
+  return (
+    diffOrMockScope(scan, recipe) ??
+    registeredPathSelection(scanContract(scan, recipe).scope)
+  );
 }
 
 function bindingText(value: unknown, field: string) {
@@ -219,10 +228,13 @@ export function workbenchCompletionBinding(
 export function registeredFindings<
   T extends { locations: readonly { path: string }[] },
 >(scan: CompletionScan, findings: T[]) {
-  const scope = requestedFindingScope(scan);
+  const recipe = scanRecipe(scan);
+  const selection = diffOrMockScope(scan, recipe);
+  const registered = scanContract(scan, recipe).scope;
+  const scope = selection ?? registeredPathSelection(registered);
   return findingsWithinScope(findings, {
     ...("has" in scope ? { includePaths: scope } : scope),
-    excludePaths: scanContract(scan).scope.requiredExcludePaths,
+    excludePaths: registered.requiredExcludePaths,
   });
 }
 

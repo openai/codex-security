@@ -11,11 +11,17 @@ import {
 } from "./workbench-command-fixture.ts";
 
 test(
-  "per-scan finding pages agree across filtering, paging and review state",
+  "finding pages filter before pagination and reflect review state",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, compareRead, scanId, scanDir, db, targetPath } =
-      await createDeepScan(t);
+    const {
+      command,
+      inProcess: list,
+      scanId,
+      scanDir,
+      db,
+      targetPath,
+    } = await createDeepScan(t);
     const reportPath = "findings/demo/demo.md";
     const patch =
       "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n-old\n+new\n";
@@ -33,7 +39,7 @@ test(
       db.prepare(
         `INSERT INTO findings (id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
       VALUES (?,?,'rule','anchor',?,?)`,
-      ).run(id, id, time, time);
+      ).run("finding-" + id, id, time, time);
       const details =
         id === "b"
           ? JSON.stringify({
@@ -47,7 +53,7 @@ test(
       VALUES (?,?,?,?,'summary',?,'medium','fix',?,?)`,
       ).run(
         id,
-        id,
+        "finding-" + id,
         scanId,
         id === "a" ? "Before\0Straße" : "other",
         severity,
@@ -132,15 +138,16 @@ test(
     type Filters = Record<string, string | number>;
     async function compare(filters: Filters, ids: string[]) {
       const fields = { scanId: scanId.slice(0, 12).toUpperCase(), ...filters };
-      const result = (await compareRead("list-findings", fields)) as {
-        findingsPage: { findings: { occurrenceId: string }[] };
-      };
+      const { findingsPage } = await list("list-findings", fields);
       assert.deepEqual(
-        result.findingsPage.findings.map((row) => row.occurrenceId),
+        findingsPage.findings.map(
+          (row: { occurrenceId: string }) => row.occurrenceId,
+        ),
         ids,
       );
     }
-    await compare({}, ["b", "c", "a"]);
+    const occurrenceHash = hash("sha256", "a");
+    await compare({ occurrenceHash }, ["a"]);
     await compare({ query: " STRASSE ", sort: "severity_asc", limit: 1 }, [
       "a",
     ]);
@@ -161,14 +168,14 @@ test(
         await compare({ query: "CAFÉ".normalize(typed) }, ["c"]);
         await compare({ query: "설정".normalize(typed) }, ["c"]);
         await compare({ query: "レポート".normalize(typed) }, ["b"]);
+        if (typed !== stored)
+          await compare({ query: "CAFÉ 설정".normalize(typed) }, ["c"]);
       }
     }
     // A query ending at the base letter must not split a decomposed accent.
     await compare({ query: "cafe" }, []);
     await compare({ severity: "high", status: "open" }, ["c"]);
-    await compare({ occurrenceHash: hash("sha256", "b"), status: "closed" }, [
-      "b",
-    ]);
+    await compare({ occurrenceHash, status: "closed" }, []);
     await compare({ offset: 10 }, []);
     db.exec("CREATE TABLE scan_admissions(scan_id TEXT)");
     const index = () => command("list-global-findings", {});
@@ -189,8 +196,10 @@ test(
       t.after(() => rename(scanDir + "-moved", scanDir));
       const { findingsPage } = await command("list-findings", {
         scanId,
+        occurrenceHash: hash("sha256", "b"),
         status: "closed",
       });
+      assert.equal(findingsPage.findings.length, 1);
       const [finding] = findingsPage.findings;
       assert.equal(finding.occurrenceId, "b");
       assert.deepEqual(finding.artifactPaths, []);

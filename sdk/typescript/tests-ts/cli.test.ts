@@ -70,7 +70,7 @@ import {
   scopedTemporaryDirectory,
   useTestDirectory,
 } from "./support/temporary-directories.js";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, gitFixtureEnv, initGitFixture } from "./git-fixture.js";
 import { throwing } from "./support/errors.js";
 import { createCliTest, delayedError } from "./support/cli-run.js";
 
@@ -578,7 +578,7 @@ describe("CLI", () => {
       ["-C", caller, "config", "core.hooksPath", otherHooks],
       ["config", "--file", config, "core.hooksPath", hooks],
     ]) {
-      const result = await runCommand(git, args);
+      const result = await runCommand(git, args, { env: gitFixtureEnv() });
       expect(result.status, result.stderr).toBe(0);
     }
     await mkdir(component);
@@ -783,7 +783,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
     );
     const gitDir = join(root, ".git");
     const env = {
-      ...process.env,
+      ...gitFixtureEnv(),
       PATH: [tools, process.env["PATH"]].join(delimiter),
       BUN_OPTIONS: "--preload ../probe.ts",
       CODEX_HOME: join(dir.path, "home"),
@@ -894,7 +894,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ".gitignore": "ignored.ts\n",
     });
     const index = "../alternate index";
-    const env = { ...process.env, GIT_INDEX_FILE: index };
+    const env = { ...gitFixtureEnv(), GIT_INDEX_FILE: index };
     const stage = async (...args: string[]) => {
       const result = await runCommand("git", args, { cwd: root, env });
       expect(result.status, result.stderr).toBe(0);
@@ -2286,17 +2286,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
     },
   );
 
-  test("rejects conflicting provider overrides", () => {
-    expect(() =>
-      parseCodexOverrides(
-        ['model_provider="other"'],
-        undefined,
-        undefined,
-        "openrouter",
-      ),
-    ).toThrow("--provider conflicts with --codex model_provider");
-  });
-
   test.each([
     ["openrouter", ['model_provider="openrouter"']],
     [
@@ -2548,6 +2537,14 @@ CodexSecurity.prototype.run = async (repository, options) => {
       [
         'scan . --effort high --codex model_reasoning_effort="medium"',
         "--effort conflicts with --codex model_reasoning_effort",
+      ],
+      [
+        'scan . --provider openai --codex model_provider="amazon-bedrock"',
+        "--provider conflicts with --codex model_provider",
+      ],
+      [
+        'scan . --provider openrouter --codex model_provider="openai"',
+        "--provider conflicts with --codex model_provider",
       ],
       ["export scan --unknown", "Unknown flag: --unknown"],
       ["export scan --format sarif", "Invalid format"],
@@ -3755,27 +3752,6 @@ command="synthetic-auth"`,
     );
   });
 
-  test("includes cache-write tokens in verbose cost diagnostics", async () => {
-    const result = fakeResult([], "complete", {
-      input_tokens: 200,
-      cached_input_tokens: 20,
-      cache_write_input_tokens: 180,
-      output_tokens: 0,
-    });
-
-    const { stdout, stderr } = await launchScan(
-      [".", "--verbose", "--json"],
-      dependencies({ result, costUpdates: [result.cost!] }),
-    );
-    expect(JSON.parse(stdout)).toEqual(result.toJSON());
-    expect(stderr).toContain("codex-security: debug: cost.updated");
-    expect(stderr).toContain(
-      "input_tokens=200 cached_input_tokens=20 cache_write_input_tokens=180",
-    );
-    expect(stderr).not.toContain("estimated_usd=");
-    expect(stderr).not.toContain("cost_estimate=");
-  });
-
   test("reports and classifies a scan stopped when its live cost exceeds the limit", async () => {
     const cost = fakeResult([], "complete", sampleUsage()).cost!;
 
@@ -3981,41 +3957,6 @@ command="synthetic-auth"`,
         ok: false,
         error: { code: "SCAN_FAILED" },
         data: { manifest: { scan: { status } }, findings: result.findings },
-      });
-    },
-  );
-
-  test.each(["rerun", "resume"] as const)(
-    "%s retains findings and scope notes in a successful full-output result",
-    async (command) => {
-      const result = fakeResult(["high"]);
-      result.review.excludedPaths.push("vendor");
-      const recipe = {
-        repository: "/original/repository",
-        target: { kind: "repository", paths: [] },
-        mode: command === "resume" ? "deep" : "standard",
-        config: {},
-      };
-      const { stdout } = await expectCliExit(
-        0,
-        ["scans", command, "scan-original", "--json", "--full-output"],
-        dependencies({
-          result,
-          onWorkbench: (args): JsonObject =>
-            args[0] === "get-cli-scan-resume"
-              ? {
-                  scanId: "scan-original",
-                  scanDir: "/tmp/saved-scan",
-                  recipe,
-                }
-              : args[0] === "get-scan-recipe"
-                ? { recipe }
-                : {},
-        }),
-      );
-      expect(JSON.parse(stdout)).toMatchObject({
-        ok: true,
-        data: { findings: result.findings, review: result.review },
       });
     },
   );

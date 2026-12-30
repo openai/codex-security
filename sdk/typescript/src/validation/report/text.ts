@@ -491,7 +491,12 @@ function summaryScope(finding: model.Finding): string {
 
 /** Keep stdout scannable at the terminal. The Markdown and JSON retain the full evidence. */
 export function renderDependencyReportSummary(value: unknown): string {
-  const report = model.prepareDependencyReport(value);
+  return summarizeDependencyReport(
+    model.prepareDependencyReport(value, "summary"),
+  );
+}
+
+export function summarizeDependencyReport(report: model.Report): string {
   const lines = [
     report.sections.length
       ? report.title

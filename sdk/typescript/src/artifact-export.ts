@@ -26,7 +26,6 @@ export {
   ARTIFACT_EXPORT_FILENAMES,
   type ArtifactExportArguments,
   type ExportFormat,
-  type ExportArtifactKind,
 };
 import { CodexSecurityError } from "./errors.js";
 import {

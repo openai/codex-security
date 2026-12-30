@@ -18,7 +18,10 @@ import {
 import { icacls } from "./support/windows-acl.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
+import {
+  copyRegisteredDraft,
+  workbenchInProcess,
+} from "./support/workbench-fixtures.js";
 import { git } from "./git-fixture.js";
 import { readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -35,6 +38,10 @@ import { ScanCostLimitExceededError } from "../src/errors.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
 import { writeCodexConfig, type JsonObject } from "../src/config.js";
 import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
+import {
+  workbenchArgs,
+  type WorkbenchFields,
+} from "../src/workbench-arguments.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { saveScanKnowledge, scanInputIdentity } from "../src/scan-inputs.js";
 import { scanRequestDigest, workflowDigest } from "../src/finding-workflow.js";
@@ -244,46 +251,31 @@ async function interruptedScan({
   const scanId = registration["scanId"] as string;
   if (knowledgeSnapshot !== undefined)
     await saveScanKnowledge(scanDir, knowledgeSnapshot);
-  const setupCommands = [
-    ["set-scan-thread", "--scan-id", scanId, "--thread-id", threadId],
-  ];
-
+  const savedState = (name: string, fields: WorkbenchFields = {}) =>
+    workbenchInProcess(base, workbenchArgs(name, { scanId, ...fields }));
   await appendRecord(sessionPath, {
     type: "session_meta",
     payload: { id: threadId, cwd: scanDir },
   });
+  await savedState("set-scan-thread", { threadId });
   if (mode === "deep" && !beforeCheckpoint) {
-    setupCommands.push([
-      "begin-deep-scan",
-      "--scan-id",
-      scanId,
-      "--thread-id",
+    await savedState("begin-deep-scan", {
       threadId,
-      "--workflow-version",
-      "deep-scan-mcp/v1",
-    ]);
+      workflowVersion: "deep-scan-mcp/v1",
+    });
     const workerId = randomUUID();
-    const prompt = join(scanDir, "setup-prompt.md");
-    await writeFile(prompt, "Saved setup prompt.\n");
+    const promptPath = join(scanDir, "setup-prompt.md");
+    await writeFile(promptPath, "Saved setup prompt.\n");
     for (const status of ["running", "succeeded"]) {
-      setupCommands.push([
-        "upsert-deep-scan-worker",
-        "--scan-id",
-        scanId,
-        "--worker-id",
+      await savedState("upsert-deep-scan-worker", {
         workerId,
-        "--kind",
-        "setup",
-        "--status",
+        kind: "setup",
         status,
-        "--prompt-path",
-        prompt,
-        "--artifact-dir",
-        scanDir,
-      ]);
+        promptPath,
+        artifactDir: scanDir,
+      });
     }
   }
-  for (const args of setupCommands) await command(args);
 
   const args = bulk
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
@@ -300,6 +292,7 @@ async function interruptedScan({
     scanId,
     args,
     resume,
+    savedState,
     scanCommand: (name: string, ...args: string[]) =>
       command([name, "--scan-id", scanId, ...args]),
   };
@@ -417,7 +410,7 @@ test.skipIf(process.platform !== "win32").each(["deep", "standard"] as const)(
       resumeTurn(f, async () => ({ events: failedEvents(disconnected) })),
     );
     expect(error).toContain(disconnected);
-    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
       continuationThreadId: f.threadId,
       progress: { status: "running" },
     });
@@ -429,11 +422,11 @@ test("Deep resume revalidates contents, directory identity and session ownership
   const source = join(f.repository, "source.py");
   const previous = join(f.root, "previous-checkout");
   async function rejects(reason: string) {
-    const before = await f.scanCommand("get-scan");
+    const before = await f.savedState("get-scan");
     const { code, error } = await f.resume(noLaunch(f));
     expect(code).toBe(2);
     expect(error).toContain(reason);
-    expect(await f.scanCommand("get-scan")).toEqual(before);
+    expect(await f.savedState("get-scan")).toEqual(before);
   }
   const original = await readFile(source);
   await writeFile(source, "changed");
@@ -530,6 +523,9 @@ async function resumeWithPlugin(source: string) {
     f.threadId,
   );
 
+  expect(before).toMatchObject({
+    deepScan: { workers: [{ kind: "setup", status: "succeeded" }] },
+  });
   const deps = resumeDependencies(
     f,
     (options) => ({
@@ -622,7 +618,7 @@ async function resumeWithPlugin(source: string) {
   expect(
     await f.scanCommand("get-deep-scan", "--thread-id", f.threadId),
   ).toEqual(before);
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     progress: { status: "running" },
   });
   expect(await readFile(feedbackPath, "utf8")).toBe(originalFeedback);
@@ -708,7 +704,7 @@ test.each([false, true])(
         path.endsWith(".config.toml"),
       ),
     ).toEqual([`${name}.config.toml`]);
-    const saved = await f.scanCommand("get-scan-recipe");
+    const saved = await f.savedState("get-scan-recipe");
     expect(saved["recipe"]).toEqual(f.recipe);
     expect(JSON.stringify(saved)).not.toContain(savedProvider.base_url);
     expect(JSON.stringify(saved)).not.toContain(
@@ -769,7 +765,7 @@ test("Standard resume preserves checkpoints through another disconnect and compl
     );
   const original = await readDraft();
   let attempts = 0;
-  const initial = await f.scanCommand("get-cli-scan-resume");
+  const initial = await f.savedState("get-cli-scan-resume");
   const deps = resumeDependencies(f, () => ({
     startThread: () => fail("Resume must not start a new session"),
     resumeThread(id, options) {
@@ -804,18 +800,14 @@ test("Standard resume preserves checkpoints through another disconnect and compl
       };
     },
   }));
-  const interrupted = await expectCliExit(
-    2,
-    ["scans", "resume", f.scanId, "--json"],
-    deps,
-  );
+  const interrupted = await expectCliExit(2, f.args, deps);
   expect(interrupted.stderr).toContain(
     `codex-security scans resume ${f.scanId}`,
   );
-  expect(await f.scanCommand("get-cli-scan-resume")).toEqual(initial);
-  await expectCliExit(0, ["scans", "resume", f.scanId, "--json"], deps);
+  expect(await f.savedState("get-cli-scan-resume")).toEqual(initial);
+  await expectCliExit(0, f.args, deps);
   expect(attempts).toBe(2);
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     scanId: f.scanId,
     continuationThreadId: f.threadId,
     progress: { status: "complete" },
@@ -860,7 +852,7 @@ test("Standard scan can resume after an agent writes a noncanonical seal", async
   const rejected = await f.resume(resumeTurn(f, async () => completed(f)));
   expect(rejected.code, rejected.error).toBe(2);
   expect(rejected.error).toContain("canonical manifest");
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     progress: { status: "running" },
     sealManifestDigest: null,
   });
@@ -875,7 +867,7 @@ test("Standard scan can resume after an agent writes a noncanonical seal", async
     }),
   );
   expect(retried.code, retried.error).toBe(0);
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     scanId: f.scanId,
     continuationThreadId: f.threadId,
     progress: { status: "complete" },
@@ -892,7 +884,7 @@ test("a noncanonical seal does not make a changed artifact resumable", async () 
   expect(rejected.error).not.toContain(
     `codex-security scans resume ${f.scanId}`,
   );
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     progress: { status: "failed" },
   });
 });
@@ -987,7 +979,7 @@ test.each(["access", "local"])(
     expect(cli.stderr).toContain(
       kind === "local" ? "Invalid network configuration" : "403 forbidden",
     );
-    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
       progress: { status: "failed" },
     });
     expect(cli.stderr).not.toContain(`codex-security scans resume ${f.scanId}`);
@@ -1084,7 +1076,7 @@ test("canceling Standard resume keeps the scan canceled", async () => {
       signal: abort.signal,
     }),
   ).rejects.toThrow("interrupted");
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     canceledAt: expect.any(String),
     failureMessage: null,
     progress: { status: "canceled" },
@@ -1284,7 +1276,7 @@ test.each(["completed", "failed"] as const)(
     });
     expect(receipts[0]).not.toHaveProperty("cost");
     if (outcome === "completed") {
-      const saved = (await f.scanCommand("get-scan"))["scan"] as JsonObject;
+      const saved = (await f.savedState("get-scan"))["scan"] as JsonObject;
       expect(saved["usage"]).toMatchObject({
         coverage: "complete",
         totalTokens: 12000,
@@ -1321,10 +1313,20 @@ async function clearContext(f: Scan) {
   );
 }
 
-test("an already finished coordinator resumes with terminal progress and cleared instructions", async () => {
+test("an upgraded plugin seals a finished coordinator draft with terminal progress and cleared instructions", async () => {
   const f = await interruptedScan();
   await clearContext(f);
   await finishDiscovery(f);
+  const path = join(f.scanDir, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  manifest.scan.producer.version = f.recipe.pluginVersion;
+  for (const artifacts of [undefined, []]) {
+    manifest.scan.artifacts = artifacts;
+    await writeJson(path, manifest);
+    expect(await f.scanCommand("get-cli-scan-resume")).not.toHaveProperty(
+      "sealedProducerVersion",
+    );
+  }
   await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10000, 2000)));
   const cli = await expectCliExit(
     0,
@@ -1342,6 +1344,12 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(text).not.toContain("Scan phase: discovery");
   const result = JSON.parse(cli.stdout);
   expect(result.manifest.scan.id).toBe(f.scanId);
+  const sealed = JSON.parse(await readFile(path, "utf8"));
+  const plugin = await readJson<{ version: string }>(
+    join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
+  );
+  expect(sealed.scan.producer.version).toBe(plugin.version);
+  expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
   expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
   expect(result.manifest.scan).not.toHaveProperty("sealedAt");
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
@@ -1374,7 +1382,7 @@ test("a cost stop exits 2 even when an older plugin seals a completed report", a
     },
     data: { manifest: { scan: { id: f.scanId, status: "completed" } } },
   });
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     progress: { status: "complete" },
     findingCount: 1,
   });
@@ -1463,11 +1471,143 @@ test("Deep resume finishes a recorded cost stop without another turn even when u
     },
     data: { manifest: { scan: { id: f.scanId, status: "failed" } } },
   });
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     progress: { status: "failed" },
     failureMessage: failure.message,
     cost,
   });
+});
+
+async function interruptedBulkAfterIncrease() {
+  const budget = { maxCostUsd: 0.01, ownerSuggestions: false };
+  const f = await interruptedScan({
+    bulk: true,
+    batchOptions: { ...budget, skipFindingMatching: true },
+    settings: { ...budget, scanRequestMaxCostUsd: 0.01 },
+  });
+  const manifest = join(f.root, "manifest.json");
+  await writeJson(manifest, {
+    ...(await readJson<JsonObject>(manifest)),
+    maxCostUsd: budget.maxCostUsd,
+  });
+  await f.scanCommand("set-scan-cost-limit", "--max-cost-usd", "0.4");
+  await finishDiscovery(f, true);
+  return f;
+}
+
+test.each(["sealed", "changed seal", "older helper"] as const)(
+  "a lower bulk limit preserves discovery on resume (%s)",
+  async (scenario) => {
+    const f = await interruptedBulkAfterIncrease();
+    const sealed = scenario !== "older helper";
+    if (sealed) await f.scanCommand("prepare-scan-completion");
+    const manifest = join(f.scanDir, "scan-manifest.json");
+    const bytes = await readFile(manifest);
+    const turn = mock(() => fail("Unexpected turn"));
+    const deps = resumeDependencies(
+      f,
+      () => resumingCodex(f.threadId, turn),
+      {},
+      {
+        runWorkbench: async (options, args, input) => {
+          if (args[0] === "read-scan-usage")
+            return measuredScanUsage(10000, 0, 2000);
+          const reply = await runWorkbench(options, args, input);
+          if (args[0] === "get-cli-scan-resume") {
+            if (!sealed) delete reply["supportsBudgetStopLimit"];
+            if (scenario === "changed seal")
+              await writeFile(manifest, "\n", { flag: "a" });
+          }
+          return reply;
+        },
+      },
+    );
+    const { code, error } = await f.resume(deps, "--max-cost", "0.01");
+    expect(code, error).toBe(2);
+    expect(error).toContain("$0.01 limit");
+    expect(turn).not.toHaveBeenCalled();
+    const scan = (await f.scanCommand("get-scan"))["scan"];
+    if (scenario === "changed seal") {
+      expect(scan).toMatchObject({
+        progress: { status: "running" },
+        findingCount: 0,
+      });
+      expect(error).toContain("confirm publication");
+    } else {
+      expect(scan).toMatchObject({
+        progress: { status: sealed ? "complete" : "failed" },
+        cost: { estimatedUsd: 0.11 },
+        findingCount: 1,
+      });
+      if (sealed) expect(await readFile(manifest)).toEqual(bytes);
+    }
+    expect(await f.scanCommand("get-scan-recipe")).toMatchObject({
+      recipe: { maxCostUsd: 0.4, scanRequestMaxCostUsd: 0.01 },
+    });
+  },
+);
+
+test("an interrupted bulk stop retains this invocation's lower limit and publishes discovery on resume", async () => {
+  const f = await interruptedBulkAfterIncrease();
+  const saved = await f.scanCommand("get-scan-recipe");
+  await expect(
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--max-cost-usd",
+      "0.41",
+      "--cost-json",
+      JSON.stringify(
+        estimateScanCost("gpt-5.6-sol", basicUsage(100000, 20000)),
+      ),
+    ),
+  ).rejects.toThrow("cannot increase");
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_terminal_write BEFORE UPDATE OF status ON scans
+    WHEN NEW.status = 'failed'
+    BEGIN SELECT RAISE(ABORT, 'synthetic terminal write failure'); END`);
+  const turn = mock(() => fail("Unexpected turn"));
+  const deps = resumeDependencies(
+    f,
+    () => resumingCodex(f.threadId, turn),
+    {},
+    {
+      runWorkbench: async (options, args, input) =>
+        args[0] === "read-scan-usage"
+          ? measuredScanUsage(10000, 0, 2000)
+          : runWorkbench(options, args, input),
+    },
+  );
+  const { code, error } = await f.resume(
+    deps,
+    "--max-cost",
+    "0.01",
+    "--max-attempts",
+    "2",
+  );
+  expect(code, error).toBe(2);
+  expect(error).toContain("synthetic terminal write failure");
+  expect(turn).not.toHaveBeenCalled();
+  db.exec("DROP TRIGGER reject_terminal_write");
+  // The second invocation knows only the saved approval. It must finish
+  // publication under the limit that stopped the first invocation.
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(
+      ["scans", "resume", f.scanId, "--json", "--full-output"],
+      noLaunch(f),
+    ),
+  ).toBe(2);
+  expect(JSON.parse(cli.stdout.text()).error.message).toContain("$0.01 limit");
+  expect(await readdir(dirname(f.scanDir))).toEqual(["attempt-1"]);
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    failureMessage: expect.stringContaining("$0.01 limit"),
+    cost: { estimatedUsd: 0.11 },
+    findingCount: 1,
+  });
+  expect(await f.scanCommand("get-scan-recipe")).toEqual(saved);
 });
 
 test("bulk recovery registers a completed scan after exhausting the budget", async () => {
@@ -1586,7 +1726,7 @@ test("an upgraded plugin validates historical sealed artifacts before either res
   const artifacts = () =>
     Promise.all(names.map((name) => readFile(join(f.scanDir, name), "utf8")));
   const original = await artifacts();
-  const before = await f.scanCommand("get-scan");
+  const before = await f.savedState("get-scan");
   const wrong = structuredClone(manifest);
   wrong.scan.producer.name = "different";
   for (const [index, invalid] of [
@@ -1604,7 +1744,7 @@ test("an upgraded plugin validates historical sealed artifacts before either res
     );
     expect(cli.stderr).toContain("Cannot resume sealed scan");
     expect(await artifacts()).toEqual(fixture);
-    expect(await f.scanCommand("get-scan")).toEqual(before);
+    expect(await f.savedState("get-scan")).toEqual(before);
     await writeFile(path, original[index]!);
   }
   const { code, error, output } = await f.resume(
@@ -1618,7 +1758,7 @@ test("an upgraded plugin validates historical sealed artifacts before either res
     attempt: 1,
   });
   expect(await artifacts()).toEqual(original);
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     progress: { status: "complete" },
     continuationThreadId: f.threadId,
   });
@@ -1806,7 +1946,7 @@ test.each([
     expect(prompts, error).toHaveLength(2);
     expect(prompts[1]).toBe(settings.postScanPrompt);
     expect(f.environment["OPENAI_API_KEY"]).toBe("synthetic-resume-key");
-    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
       progress: { status: "complete" },
       continuationThreadId: f.threadId,
     });
@@ -1904,7 +2044,7 @@ test("bulk Deep resume stages campaign knowledge after its source is removed", a
   );
   expect(result.code, result.error).toBe(0);
   expect(await Bun.file(doc).exists()).toBe(false);
-  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+  expect((await f.savedState("get-scan"))["scan"]).toMatchObject({
     progress: { status: "complete" },
   });
 });
@@ -1949,7 +2089,7 @@ test.each([
     if (scenario === "missing-checkout")
       await rm(f.repository, { recursive: true });
     if (scenario === "missing-session") await rm(f.sessionPath);
-    const before = await f.scanCommand("get-scan");
+    const before = await f.savedState("get-scan");
 
     const attempts: { repo: string; options: ScanOptions }[] = [];
     const deps = dependencies({
@@ -1998,34 +2138,9 @@ test.each([
     expect(attempts[0]!.options.resumeScanId).toBeUndefined();
     expect(await Bun.file(join(checkout, "source.py")).exists()).toBe(false);
     expect(JSON.parse(output)).toMatchObject({ completed: 1, failed: 0 });
-    expect(await f.scanCommand("get-scan")).toEqual(before);
+    expect(await f.savedState("get-scan")).toEqual(before);
   },
 );
-
-test("unsealed drafts use the current plugin after an upgrade", async () => {
-  const f = await interruptedScan();
-  await finishDiscovery(f);
-  const path = join(f.scanDir, "scan-manifest.json");
-  const manifest = JSON.parse(await readFile(path, "utf8"));
-  manifest.scan.producer.version = f.recipe.pluginVersion;
-  for (const artifacts of [undefined, []]) {
-    manifest.scan.artifacts = artifacts;
-    await writeJson(path, manifest);
-    expect(await f.scanCommand("get-cli-scan-resume")).not.toHaveProperty(
-      "sealedProducerVersion",
-    );
-  }
-  const { code, error } = await f.resume(
-    resumeTurn(f, async () => completed(f)),
-  );
-  expect(code, error).toBe(0);
-  const sealed = JSON.parse(await readFile(path, "utf8"));
-  const plugin = await readJson<{ version: string }>(
-    join(PLUGIN_ROOT, ".codex-plugin", "plugin.json"),
-  );
-  expect(sealed.scan.producer.version).toBe(plugin.version);
-  expect(sealed.scan.artifacts.length).toBeGreaterThan(0);
-});
 
 test.each([false, true])(
   "bulk recovery resumes a saved budgeted Deep session without an invocation cap (approved increases: %s)",
@@ -2034,10 +2149,8 @@ test.each([false, true])(
     const f = await interruptedScan({
       bulk: true,
       batchOptions: { ...budget, skipFindingMatching: true },
-      settings: {
-        ...budget,
-        ...(increaseLimit && { scanRequestMaxCostUsd: 6 }),
-      },
+      // Older registrations saved the digest but only one copy of the limit.
+      settings: budget,
     });
     {
       using sessions = new Database(join(f.codexHome, "state_5.sqlite"));
@@ -2055,13 +2168,9 @@ test.each([false, true])(
       ]);
     }
     if (increaseLimit) {
-      for (const limit of [12, 18])
-        await f.scanCommand(
-          "set-scan-cost-limit",
-          "--max-cost-usd",
-          String(limit),
-        );
-      expect(await f.scanCommand("get-scan-recipe")).toMatchObject({
+      await f.savedState("set-scan-cost-limit", { maxCostUsd: 12 });
+      await f.scanCommand("set-scan-cost-limit", "--max-cost-usd", "18");
+      expect(await f.savedState("get-scan-recipe")).toMatchObject({
         recipe: {
           maxCostUsd: 18,
           scanRequestMaxCostUsd: 6,
@@ -2112,5 +2221,37 @@ test.each([false, true])(
       failed: 0,
     });
     expect(await readJsonLines(result.resultsPath)).toEqual(receipts);
+  },
+);
+test.each([false, true])(
+  "bulk recovery with original per-attempt cap (pool=%p)",
+  async (pool) => {
+    const original = { maxCostUsd: 6, ownerSuggestions: false };
+    const f = await interruptedScan({
+      bulk: true,
+      batchOptions: { ...original, skipFindingMatching: true },
+      settings: { ...original, scanRequestMaxCostUsd: 6 },
+    });
+    const manifestPath = join(f.root, "manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    // Recreate the manifest originally written by --max-cost 6 --max-total-cost 6.
+    await writeJson(manifestPath, { ...manifest, maxCostUsd: 6 });
+    await f.scanCommand("set-scan-cost-limit", "--max-cost-usd", "18");
+    const seen: ScanOptions[] = [];
+    const { error } = await f.resume(
+      {
+        ...dependencies({
+          environment: f.environment,
+          currentDirectory: f.root,
+          onTurn: (_repo, o) => seen.push(o),
+        }),
+        runWorkbench: f.command,
+      },
+      "--max-cost",
+      "6",
+      ...(pool ? ["--max-total-cost", "10"] : []),
+    );
+    expect(seen[0]?.resumeScanId, error).toBe(f.scanId);
+    expect(seen[0]?.maxCostUsd).toBe(6);
   },
 );

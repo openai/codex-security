@@ -53,7 +53,7 @@ import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
 import { asRecord, isRecord } from "./record.js";
-import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
+import { readWizSelection } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
 export interface LocalReaderContext {
@@ -151,6 +151,7 @@ export interface ExternalFindingsReaderOptions {
 export interface ReadExternalFindings {
   findings: ExternalFindings;
   sourceRepositories?: ExternalSourceRepository[];
+  githubInventoryIds?: ReadonlySet<string>;
 }
 
 /** These readers leave the caller's whole-selection mapping to the importer. */
@@ -170,6 +171,7 @@ export function fileSourceDeclaration(
 export function localFindingRepositories(
   provider: Provider,
   finding: ExternalFinding,
+  input: "native" | "normalized" = "native",
 ): ExternalSourceRepository[] {
   const { evidence } = finding;
   if (provider === "snyk")
@@ -177,11 +179,10 @@ export function localFindingRepositories(
       normalizeGitRemote: false,
     }).map((url) => ({ url }));
   if (provider === "endor")
-    return endorRepositoryUrls(evidence.source_data).map((url) => ({ url }));
-  if (provider === "wiz") {
-    const repository = wizFindingRepository(evidence, "local");
-    return repository ? [repository] : [];
-  }
+    return endorRepositoryUrls(
+      evidence.source_data,
+      input === "normalized",
+    ).map((url) => ({ url }));
   if (provider === "github") {
     const url = dependabotRepository(finding);
     if (url) return [{ url, platform: "github" }];

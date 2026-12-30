@@ -10,6 +10,16 @@ export function findingIdentity(finding: ComparisonFinding) {
   return typeof id === "string" && id.trim().length > 0 ? id : undefined;
 }
 
+export function leadProvenance(finding: ComparisonFinding) {
+  const provenance = asRecord(finding["provenance"]);
+  const corroborating = provenance?.["corroboratingLeads"];
+  if (
+    isRecord(provenance?.["lead"]) ||
+    (Array.isArray(corroborating) && corroborating.length)
+  )
+    return provenance;
+}
+
 export function findingHistory(
   before: readonly ComparisonFinding[],
   after: readonly ComparisonFinding[] = [],
@@ -41,13 +51,11 @@ export function findingHistory(
       if (id === undefined) continue;
       const issue = root(id);
       byId.set(finding.occurrenceId, { issue, id, finding });
-      const provenance = asRecord(finding["provenance"]);
-      const corroborating = provenance?.["corroboratingLeads"];
-      if (Array.isArray(corroborating) && corroborating.length)
-        leads.add(issue);
-      if (isRecord(provenance?.["lead"])) {
-        leads.add(issue);
-        const key = identityKey(finding, provenance?.["preservedIdentity"]);
+      const provenance = leadProvenance(finding);
+      if (!provenance) continue;
+      leads.add(issue);
+      if (isRecord(provenance["lead"])) {
+        const key = identityKey(finding, provenance["preservedIdentity"]);
         if (key) originalIds.add(key);
       }
     }

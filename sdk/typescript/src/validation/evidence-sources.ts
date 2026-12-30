@@ -27,6 +27,11 @@ export type DependencyEvidenceRecord = z.infer<
   typeof dependencyEvidenceRecordSchema
 >;
 
+export type ReceiptLookup = Pick<
+  ReadonlyMap<string, DependencyEvidenceRecord>,
+  "get"
+>;
+
 const commandEvidenceSchema = dependencyEvidenceRecordSchema.extend({
   server: z.literal(investigationServer),
   tool: z.literal(commandEvidenceTool),

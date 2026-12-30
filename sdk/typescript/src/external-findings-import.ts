@@ -93,7 +93,7 @@ export async function prepareLocalExternalImport(
     normalizedOptions,
     { environment, runWorkbench, signal },
     readerSources,
-    sourceRepositories,
+    { sourceRepositories, githubInventoryIds: parsed.githubInventoryIds },
   );
   const destination = await abortable(
     () => stat(prepared.preview.repository, { bigint: true }),

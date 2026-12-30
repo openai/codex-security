@@ -74,7 +74,7 @@ export function groupingReviewPrompt(
 export function savedSourceContext(
   approvedRepositoryId: string,
   findings: readonly StoredFinding[],
-  sources: ReadonlyMap<StoredFinding, FindingSourceContext>,
+  sources: Pick<ReadonlyMap<StoredFinding, FindingSourceContext>, "get">,
 ): string {
   return `Host-provided saved repository associations:\n${JSON.stringify({
     approvedRepositoryId,

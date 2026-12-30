@@ -4,7 +4,8 @@ import { requestMetadata } from "./support/request-metadata.js";
 import { codexWithRun, recordingCodex } from "./support/codex.js";
 import { createCliTest } from "./support/cli-run.js";
 import { nodeCommand } from "./support/shell.js";
-import { commit, git } from "./support/multiscan.js";
+import { git } from "./git-fixture.js";
+import { commit } from "./support/multiscan.js";
 import { resolving } from "./support/promises.js";
 import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -569,12 +570,54 @@ test("resumes skipped matching from saved findings without repeating scans", asy
   expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
 
-test("resumed matches keep input order and severity ties without changing the saved groups", async () => {
+test("resumed component matching rejects mock settings and keeps class observers", async () => {
+  const paths = await fixture();
+  const summary = await scan(paths, { components: pair, maxTotalCostUsd: 1 });
+  const saved = await readFindings(summary.findingsPath!);
+  const calls: string[] = [];
+  class Matching {
+    #calls = calls;
+    repository = paths.repository;
+    scanOptions: ScanOptions = { mock: true };
+    onDeduplicationStarted() {
+      this.#calls.push("matching");
+      this.scanOptions.auth = "api-key";
+    }
+    onWarning(message: string) {
+      this.#calls.push(message);
+      throw new Error("optional warning");
+    }
+  }
+  const matchFindings = mock(
+    async (_input: ScanComparisonInput, options?: ScanComparisonOptions) => {
+      options?.onWarning?.("matcher warning");
+      expect(options?.auth).toBeUndefined();
+      return noMatches;
+    },
+  );
+  const options = Object.assign(new Matching(), { matchFindings });
+  await expect(resumeComponentMatching(saved, options)).rejects.toThrow(
+    /mock/i,
+  );
+  expect(matchFindings).not.toHaveBeenCalled();
+  options.scanOptions.mock = false;
+  await resumeComponentMatching(saved, options);
+  expect(calls).toEqual(["matching", "matcher warning"]);
+  expect(matchFindings).toHaveBeenCalledTimes(1);
+});
+
+test("resumed transitive matches preserve input order and favor the earliest severity tie", async () => {
   const paths = await fixture();
   const batches = {
-    "apps/api": [finding("a"), finding("unmatched"), finding("b")],
-    "apps/web": [finding("c", "critical"), finding("d")],
-    shared: [finding("e", "critical"), finding("f")],
+    "apps/api": [
+      finding("a"),
+      finding("unmatched"),
+      finding("early", "critical"),
+      finding("b"),
+      finding("z"),
+    ],
+    "apps/web": [finding("c", "critical"), finding("d", "critical")],
+    shared: [finding("e", "critical"), finding("f"), finding("h")],
   };
   const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
   const saved = await readFindings(summary.findingsPath!);
@@ -584,19 +627,25 @@ test("resumed matches keep input order and severity ties without changing the sa
       matches:
         after[0]!.occurrenceId === "c"
           ? [match(["b"], ["c"]), match(["a"], ["d"])]
-          : [match(["c"], ["e"]), match(["d"], ["f"])],
+          : [
+              match(["c"], ["e"]),
+              match(["early", "d"], ["f"]),
+              match(["z"], ["h"]),
+            ],
       uncertain: [],
     })),
   });
   expect(groups(result)).toEqual([
-    ["a", "d", "f"],
+    ["a", "early", "d", "f"],
     ["unmatched"],
     ["b", "c", "e"],
+    ["z", "h"],
   ]);
   expect(result.findings.map(({ finding }) => finding.occurrenceId)).toEqual([
-    "a",
+    "early",
     "unmatched",
     "c",
+    "z",
   ]);
   expect(saved).toEqual(await readFindings(summary.findingsPath!));
 });
@@ -617,30 +666,6 @@ test("resumed component and finding IDs cannot alias across separators", async (
     matchFindings: matcher(() => noMatches),
   });
   expect(groups(result)).toEqual([["apps/api"], ["apps/web"]]);
-});
-
-test("a transitive join keeps the earliest finding tied for highest severity", async () => {
-  const paths = await fixture();
-  const batches = {
-    "apps/api": [finding("a"), finding("b", "critical")],
-    "apps/web": [finding("c", "critical")],
-    shared: [finding("d")],
-  };
-  const summary = await scanBatches(paths, batches, { maxTotalCostUsd: 9 });
-  const saved = await readFindings(summary.findingsPath!);
-  const result = await resumeComponentMatching(saved, {
-    repository: paths.repository,
-    matchFindings: matcher(({ after }) => ({
-      matches: [
-        after[0]!.occurrenceId === "c"
-          ? match(["a"], ["c"])
-          : match(["b", "c"], ["d"]),
-      ],
-      uncertain: [],
-    })),
-  });
-  expect(groups(result)).toEqual([["a", "b", "c", "d"]]);
-  expect(result.findings[0]!.finding.occurrenceId).toBe("b");
 });
 
 test("rejects already matched or inconsistent component results before matching", async () => {
@@ -688,6 +713,69 @@ test("rejects already matched or inconsistent component results before matching"
   }
   expect(matchFindings).not.toHaveBeenCalled();
 });
+
+test.each([false, true])(
+  "rejects mock component scans before planning or runtime preparation (auto: %p)",
+  async (auto) => {
+    const paths = await fixture();
+    const single = pair.slice(0, 1);
+    const planComponents = mock(async () => ({ components: single }));
+    const matchFindings = mock(rejecting("unexpected matching call"));
+    const prepareRuntime = mock(rejecting("stop before running Codex"));
+    const createCodex = mock(throwing("unexpected Codex client"));
+    const createOperationTelemetry = mock(() => null);
+    const createSecurity = mock(() =>
+      TestClient.withDependencies({
+        environment: {
+          CODEX_HOME: join(paths.root, "codex"),
+          CODEX_SECURITY_STATE_DIR: join(paths.root, "state"),
+          OPENAI_API_KEY: "synthetic",
+        },
+        prepareRuntime,
+        createCodex,
+        createOperationTelemetry,
+      }),
+    );
+    const batch = {
+      ...paths,
+      ...(auto ? { auto } : { components: single }),
+      planComponents,
+      matchFindings,
+      createSecurity,
+    };
+    // A reused ScanOptions is structurally assignable to component settings.
+    const scanOptions: ScanOptions = { mode: "standard", mock: true };
+    await expect(
+      runComponentScans({ ...batch, scanOptions }),
+    ).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringMatching(/mock/i),
+    });
+    await expect(
+      runComponentScans({
+        ...batch,
+        planOnly: true,
+        scanOptions: JSON.parse('{"mock":true}'),
+      }),
+    ).rejects.toThrow(/mock/i);
+    await expect(stat(paths.outputDir)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(planComponents).not.toHaveBeenCalled();
+    expect(createSecurity).not.toHaveBeenCalled();
+    expect(createOperationTelemetry).not.toHaveBeenCalled();
+    expect(prepareRuntime).not.toHaveBeenCalled();
+    expect(createCodex).not.toHaveBeenCalled();
+    expect(matchFindings).not.toHaveBeenCalled();
+
+    scanOptions.mock = false;
+    const result = await runComponentScans({ ...batch, scanOptions });
+    expect(result.failed).toBe(1);
+    expect(planComponents).toHaveBeenCalledTimes(auto ? 1 : 0);
+    expect(prepareRuntime).toHaveBeenCalledTimes(1);
+    expect(createCodex).not.toHaveBeenCalled();
+  },
+);
 
 test("rejects unmetered planning and post-scan prompts under a total limit", async () => {
   const paths = await fixture();
@@ -936,6 +1024,32 @@ test("records the same scan ID before and after the registered client aborts", a
   );
 });
 
+test("a class plan observer can cancel before creating component workers", async () => {
+  const paths = await fixture();
+  const createSecurity = mock(client());
+  class Batch {
+    #controller = new AbortController();
+    signal = this.#controller.signal;
+    onPlan() {
+      this.#controller.abort();
+    }
+  }
+  const batch = Object.assign(new Batch(), paths, {
+    components: pair,
+    createSecurity,
+    matchFindings: rejecting("unexpected matching call"),
+  });
+  await expect(runComponentScans(batch)).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  expect(createSecurity).not.toHaveBeenCalled();
+  const summary = await readSummary(join(paths.outputDir, "summary.json"));
+  expect(summary.components).toMatchObject([
+    { outcome: "canceled", notStarted: true },
+    { outcome: "canceled", notStarted: true },
+  ]);
+});
+
 test("a deadline fails both running and pending components", async () => {
   const paths = await fixture();
   const controller = new AbortController();
@@ -954,6 +1068,69 @@ test("a deadline fails both running and pending components", async () => {
   expect(summary.components).toMatchObject([
     { outcome: "failed" },
     { outcome: "failed" },
+  ]);
+});
+
+test("component observers keep their original receivers through planning, scans and matching", async () => {
+  const calls: string[] = [];
+  class Settings {
+    #calls = calls;
+    async onMeasurement() {
+      this.#calls.push("measured");
+      throw new Error("optional measurement observer");
+    }
+  }
+  class Batch {
+    #calls = calls;
+    scanOptions = new Settings();
+    onWarning(message: string) {
+      this.#calls.push(message);
+      throw new Error("optional warning observer");
+    }
+    onPlan() {
+      this.#calls.push("planned");
+    }
+    onProgress(receipt: ComponentReceipt) {
+      this.#calls.push(receipt.status);
+    }
+    onScanEvent(event: ComponentScanEvent) {
+      this.#calls.push(event.type);
+    }
+    onDeduplicationStarted() {
+      this.#calls.push("matching");
+    }
+    onComplete() {
+      this.#calls.push("done");
+    }
+  }
+  const batch = Object.assign(new Batch(), await fixture(), {
+    auto: true,
+    workers: 1,
+    planComponents: async (_repo, options) => {
+      options.onWarning?.("planner warning");
+      return { components: pair };
+    },
+    createSecurity: client(async (repo, options) => {
+      options.onMeasurement?.(measurement);
+      return completed(repo, options);
+    }),
+    matchFindings: async (_input, options) => {
+      options?.onWarning?.("matcher warning");
+      return noMatches;
+    },
+  } satisfies Partial<ComponentScanOptions>);
+  const summary = await runComponentScans(batch);
+  expect(summary.completed).toBe(2);
+  expect(summary.deduplication?.status).toBe("completed");
+  const perScan = ["started", "measured", "measurement", "completed"];
+  expect(calls).toEqual([
+    "planner warning",
+    "planned",
+    ...perScan,
+    ...perScan,
+    "matching",
+    "matcher warning",
+    "done",
   ]);
 });
 
@@ -1924,7 +2101,7 @@ test.each(["Git", "plain directory"])(
   async (kind) => {
     const repository = join(await temporaryDirectory(), "repository");
     await mkdir(repository);
-    if (kind === "Git") execFileSync("git", ["-C", repository, "init", "-q"]);
+    if (kind === "Git") git(repository, "init", "-q");
     const paths = ["name-\uFFFD.ts", "\uFEFF来源.ts", "résumé.ts", "🙂.ts"];
     for (const path of paths)
       await writeFile(join(repository, path), "export {};\n");
@@ -2243,28 +2420,12 @@ test("keeps scoped inventories and plans aligned after a case-only Git rename", 
   const source = "src";
   const uppercase = source.toUpperCase();
   const runGit = (...args: string[]) =>
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "-c",
-        "core.hooksPath=" + join(paths.root, "hooks"),
-        ...args,
-      ],
-      {
-        cwd: paths.repository,
-        encoding: "utf8",
-        stdio: "pipe",
-        env: {
-          ...process.env,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: join(paths.root, "gitconfig"),
-        },
-      },
-    ).trim();
+    git(
+      paths.repository,
+      "-c",
+      "core.hooksPath=" + join(paths.root, "hooks"),
+      ...args,
+    );
   await writeIgnoredBuildTree(paths.repository, source);
   runGit("init", "-q", "-b", "main");
   runGit("add", "--force", ".");
@@ -2837,5 +2998,284 @@ test("requires exactly one component source before opening files or planning", a
       if (previous === undefined) delete process.env["PATH"];
       else process.env["PATH"] = previous;
     }
+  },
+);
+test("a component cannot raise its own invocation limit", async () => {
+  const { TestClient, measuredScanUsage, mockWorkbench } =
+    await import("./support/api-client.js");
+  const { codexFactory, scanRuntimeDependencies } =
+    await import("./support/api-events.js");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const paths = await fixture();
+  const codexHome = join(paths.root, "home"),
+    dir = join(paths.outputDir, "component-1");
+  await mkdir(codexHome);
+  let measured = 900,
+    observed = false,
+    raised = 0,
+    continued = false;
+  // Structurally assignable even though the component type does not expose the callback.
+  const common: ScanOptions = {
+    maxCostUsd: 0.005,
+    onBudgetApproaching: () => 0.02,
+  };
+  const result = await scan(paths, {
+    components: pair.slice(0, 1),
+    maxTotalCostUsd: 0.005,
+    scanOptions: common,
+    createSecurity: () =>
+      TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, dir),
+        prepareOutputDir: async () => {
+          await mkdir(dir, { recursive: true });
+          return dir;
+        },
+        runWorkbench: async (_opts, args, input) => {
+          if (args[0] === "set-scan-cost-limit")
+            raised = Number(args[args.indexOf("--max-cost-usd") + 1]);
+          if (args[0] === "read-scan-usage") {
+            observed = true;
+            return measuredScanUsage(measured, 0, 0);
+          }
+          return mockWorkbench(args, input);
+        },
+        createCodex: codexFactory(async (_input, { signal }) => ({
+          events: (async function* () {
+            yield { type: "thread.started" as const, thread_id: "scan-thread" };
+            while (!observed) await delay(100, undefined, { signal });
+            await delay(100, undefined, { signal });
+            observed = false;
+            measured = 3_000;
+            while (!observed) await delay(100, undefined, { signal });
+            await delay(100, undefined, { signal });
+            continued = true;
+            throw new Error(
+              "Synthetic stream deliberately stopped after second budget poll",
+            );
+          })(),
+        })),
+      }),
+  });
+  const receipt = (await readSummary(result.summaryPath!)).components[0]!;
+  expect(receipt.measurement?.cost?.estimatedUsd).toBe(0.015);
+  expect(raised).toBe(0);
+  expect(continued).toBe(false);
+});
+test("an inherited total budget caps the component worker", async () => {
+  const paths = await fixture();
+  const limits: (number | undefined)[] = [];
+  class Batch {
+    get maxTotalCostUsd() {
+      return 1;
+    }
+  }
+  await runComponentScans(
+    Object.assign(new Batch(), paths, {
+      components: pair.slice(0, 1),
+      createSecurity: client(async (repo, options) => {
+        limits.push(options.maxCostUsd);
+        return completed(repo, options);
+      }),
+    }),
+  );
+  expect(limits).toEqual([1]);
+});
+
+test("component scans read per-scan limits and policy once, including inherited getters", async () => {
+  const paths = await fixture();
+  const seen: ScanOptions[] = [];
+  const reads = { options: 0, mock: 0, limit: 0, severity: 0 };
+  class Settings {
+    get mock() {
+      reads.mock++;
+      return false;
+    }
+    get maxCostUsd() {
+      reads.limit++;
+      return 0.125;
+    }
+    get failureSeverity() {
+      reads.severity++;
+      return "high" as const;
+    }
+  }
+  const result = await runComponentScans({
+    ...paths,
+    components: pair.slice(0, 1),
+    maxTotalCostUsd: 1,
+    get scanOptions() {
+      reads.options++;
+      return new Settings();
+    },
+    createSecurity: client(async (repo, options) => {
+      seen.push(options);
+      return completed(repo, options);
+    }),
+  });
+  expect(seen).toMatchObject([{ maxCostUsd: 0.125, failureSeverity: "high" }]);
+  expect(result.policyFailed).toBe(true);
+  expect(reads).toEqual({ options: 1, mock: 1, limit: 1, severity: 1 });
+});
+
+test("plan and completion observers cannot rewrite the caller's policy or result", async () => {
+  const paths = await fixture();
+  const settings = {
+    maxCostUsd: 0.125,
+    failureSeverity: "high" as "high" | "critical",
+    excludePaths: ["examples"],
+  };
+  const seen: ScanOptions[] = [];
+  const result = await scan(paths, {
+    components: pair.slice(0, 1),
+    maxTotalCostUsd: 1,
+    scanOptions: settings,
+    onPlan([receipt]) {
+      receipt!.maxCostUsd = 1;
+      this.scanOptions!.failureSeverity = "critical";
+      this.scanOptions!.postScanPrompt = "Extra unpriced work";
+      this.scanOptions!.postScanPromptFile = "extra.md";
+      settings.maxCostUsd = 1;
+      settings.excludePaths.length = 0;
+    },
+    createSecurity: client(async (repo, options) => {
+      seen.push(options);
+      return completed(repo, options);
+    }),
+    onComplete(summary) {
+      summary.policyFailed = false;
+      summary.deduplication!.confirmedGroups = 9;
+    },
+  });
+  expect(seen).toMatchObject([
+    { maxCostUsd: 0.125, failureSeverity: "high", excludePaths: ["examples"] },
+  ]);
+  expect(seen[0]?.postScanPrompt).toBeUndefined();
+  expect(seen[0]?.postScanPromptFile).toBeUndefined();
+  expect(settings).toMatchObject({ postScanPrompt: "Extra unpriced work" });
+  expect(result.policyFailed).toBe(true);
+  expect(result.deduplication?.confirmedGroups).toBe(0);
+});
+
+test("post-scan work uses the policy selected before dispatch", async () => {
+  const paths = await fixture();
+  let matched = false;
+  const attached: (string | undefined)[] = [];
+  const opts: ComponentScanOptions = {
+    ...paths,
+    components: pair,
+    workers: 1,
+    maxTotalCostUsd: 1,
+    scanOptions: {},
+    createSecurity: client(async (repo, o) => {
+      attached.push(o.postScanPrompt);
+      return completed(repo, o);
+    }),
+    matchFindings: async () => {
+      matched = true;
+      return noMatches;
+    },
+  };
+  const pending = runComponentScans(opts);
+  // Caller reuses the object to prepare settings for a subsequent invocation.
+  delete opts.maxTotalCostUsd;
+  opts.scanOptions!.postScanPrompt = "Do unpriced work";
+  await pending;
+  expect(attached).toEqual([undefined, undefined]);
+  expect(matched).toBe(false);
+});
+
+test.each(["measurement", "event", "progress", "cost", "usage"] as const)(
+  "%s observer cannot change saved partial evidence",
+  async (source) => {
+    const paths = await fixture();
+    const priced = measurementFromUsage(
+      { input_tokens: 3_000, output_tokens: 0, cache_write_input_tokens: 0 },
+      "gpt-5.6-sol",
+    );
+    const partial = {
+      ...priced,
+      coverage: "partial" as const,
+      missingThreadCount: 1,
+    };
+    const mutate = (value: unknown) => {
+      const m = value as any;
+      m.coverage = "complete";
+      m.missingThreadCount = 0;
+      m.cost.estimatedUsd = 0;
+    };
+    let second = false;
+    const result = await scan(paths, {
+      components: pair,
+      workers: 1,
+      maxTotalCostUsd: 0.01,
+      createSecurity: client(async (repo, o) => {
+        if (scope(repo, o) === "apps/web") second = true;
+        const reading = structuredClone(partial);
+        o.onCost?.(reading.cost!);
+        o.onUsage?.(reading.usage!);
+        o.onMeasurement?.(reading);
+        throw Error("Synthetic disconnect");
+      }),
+      scanOptions: source === "measurement" ? { onMeasurement: mutate } : {},
+      onScanEvent: (e) => {
+        if (source === "event" && e.type === "measurement") mutate(e.value);
+        if (source === "cost" && e.type === "cost")
+          Object.assign(e.value, { estimatedUsd: 0 });
+        if (source === "usage" && e.type === "usage")
+          Object.assign(e.value, { total_tokens: 0 });
+      },
+      onProgress: (r) => {
+        if (source === "progress" && r.measurement) mutate(r.measurement);
+      },
+    });
+    const saved = (await readSummary(result.summaryPath!)).components;
+    expect(second).toBe(false);
+    expect(saved[0]?.measurement).toEqual(partial);
+    expect(saved[0]?.cost).toBeUndefined();
+  },
+);
+test.each([1, 1.5, 2])(
+  "interim measurements immediately charge excess %p",
+  async (estimate) => {
+    const paths = await fixture();
+    const seen: number[] = [];
+    const third = Promise.withResolvers<void>();
+    const priced = measurementFromUsage(
+      {
+        input_tokens: 200_000 * estimate,
+        output_tokens: 0,
+        cache_write_input_tokens: 0,
+      },
+      "gpt-5.6-sol",
+    );
+    const partial = {
+      ...priced,
+      coverage: "partial" as const,
+      missingThreadCount: 1,
+    };
+    const result = await scan(paths, {
+      workers: 2,
+      maxTotalCostUsd: 3,
+      createSecurity: client(async (repo, o) => {
+        seen.push(o.maxCostUsd!);
+        if (scope(repo, o) === "apps/api") {
+          await Promise.resolve();
+          o.onMeasurement?.(partial);
+          o.onMeasurement?.(partial);
+          await third.promise;
+          o.onMeasurement?.(measurement); // missing price later must not refund the excess
+          throw Error("synthetic disconnect");
+        }
+        return completed(repo, o, []);
+      }),
+      onProgress(r) {
+        if (r.paths.includes("shared")) third.resolve();
+      },
+    });
+    const saved = (await readSummary(result.summaryPath!)).components;
+    const expected = estimate === 2 ? [1, 1] : [1, 1, 2 - estimate];
+    expect(seen).toEqual(expected);
+    expect(saved[0]?.cost).toBeUndefined();
+    expect(saved[2]?.notStarted).toBe(estimate === 2 ? true : undefined);
   },
 );

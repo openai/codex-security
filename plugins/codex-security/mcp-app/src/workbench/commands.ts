@@ -30,6 +30,8 @@ import {
   listExternalFindings,
   listExternalImports,
   storeExternalFindings,
+  storeCheckedExternalFindings,
+  externalVersions,
 } from "./external-findings";
 import {
   listExternalFindingPublications,
@@ -37,7 +39,11 @@ import {
 } from "./external-finding-publications";
 
 import { readSeverityClassification, severityCheckpoint } from "./severity";
-import { listGlobalFindings, listRepositories } from "./finding-index";
+import {
+  listGlobalFindings,
+  listRepositoryFindings,
+  listRepositories,
+} from "./finding-index";
 import { getFinding, listFindings } from "./finding-page";
 import { getScan, scanContextRequest } from "./scan-context";
 import {
@@ -175,6 +181,7 @@ export async function dispatchWorkbench(
     "compare-scans": () => withPath(compareScans),
     "export-findings": () => withPath(savedExport),
     "list-global-findings": () => withPath(listGlobalFindings),
+    "list-repository-findings": () => withPath(listRepositoryFindings),
     "get-finding": () => withPath(getFinding),
     "list-repositories": () => withPath(listRepositories),
     "list-scans": () => withPath(listScans),
@@ -187,6 +194,9 @@ export async function dispatchWorkbench(
       run(listExternalFindingPublications, historyLookup),
     "restore-cli-scan-archive": () => run(restoreArchive, deferred),
     "local-dedupe": () => runTimestamped(localDedupe),
+    "read-external-versions": () => withPath(externalVersions),
+    "store-checked-external-findings": () =>
+      runTimestamped(storeCheckedExternalFindings),
     "store-external-findings": () => runTimestamped(storeExternalFindings),
     "record-external-finding-publications": () =>
       runTimestamped(recordExternalFindingPublications),
@@ -264,10 +274,16 @@ export async function dispatchWorkbench(
       );
     }
     case "store-dedupe-groups": {
-      const { groups, cacheKeys } =
+      const { groups, cacheKeys, scope } =
         payload as FindingStoreCommands[typeof command]["input"];
       return run((db) =>
-        storeDedupeGroups(db, groups, new Date().toISOString(), cacheKeys),
+        storeDedupeGroups(
+          db,
+          groups,
+          new Date().toISOString(),
+          cacheKeys,
+          scope,
+        ),
       );
     }
     case "list-dedupe-groups":

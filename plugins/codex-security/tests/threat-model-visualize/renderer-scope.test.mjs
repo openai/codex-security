@@ -23,7 +23,8 @@ function renderer() {
     const viewport={...element('viewport'),attributes:new Map(element('viewport').attributes)};
     return {...this,attributes:new Map(this.attributes),querySelector:selector=>selector==='#viewport' ? viewport : null,
      querySelectorAll:()=>[],
-     insertAdjacentHTML(_,html){this.innerHTML+=html;}};
+     footer:'',
+     insertAdjacentHTML(_,html){this.innerHTML+=html;this.footer+=html;}};
    }
   });
   return elements.get(id);
@@ -44,6 +45,7 @@ function renderer() {
   get map() { return element('map').innerHTML; },
   get trace() { return element('trace').innerHTML; },
   get exported() { return exported; },
+  change:(id,value)=>handlers.change({target:{id,value}}),
   click:(attrs={})=>handlers.click({target:{id:attrs.id || '',dataset:attrs.dataset || {},hasAttribute:key=>key in attrs,closest(){return this;}}})};
 }
 function twoStepRenderer() {
@@ -56,10 +58,12 @@ test('source and route changes clear stale controls from the view, hash and expo
   const r=renderer();
   assert.match(r.map,/data-barrier="true"/);
   r.select({...selection, tab:'controls'});
-  for(const output of [r.map,r.svg(),r.trace])
+  const svg=r.svg();
+  for(const output of [r.map,svg,r.trace])
    assert.doesNotMatch(output,/Role denied|Scoped barrier|data-barrier="true"/);
   assert.doesNotMatch(r.location.hash,/control=|preview=/);
-  assert.match(r.svg(),caption);
+  assert.match(r.exported.footer,caption);
+  assert.doesNotMatch(r.exported.footer,/Identity established|Scoped barrier/);
   r.select({source:'one', route:'r'});
   assert.match(r.map,/data-barrier="true"/);
  }
@@ -100,13 +104,13 @@ test('branch evidence remains inspectable with route context, control reach and 
  r.scenario.controls[0].effect.arrival=false;
  r.render();
  assert.match(r.trace,/data-route-branch="0" data-path-state="unreached"/);
- r.select({source:'two'});
+ r.change('source-select','two');
  trace=r.trace;
  assert.match(trace,/data-route-branch="0" data-path-state="active"/);
  assert.match(trace,/Active[^<]*Before step 1: Call/);
  assert.match(trace,/data-evidence="branch-proof"/);
  assert.match(r.map,/data-edge="auth" data-path-state="active"/);
- r.select({route:'other'});
+ r.change('route-select','other');
  trace=r.trace;
  assert.doesNotMatch(trace,/data-evidence="branch-proof"/);
  assert.match(trace,/data-evidence="other-proof"/);
@@ -125,11 +129,10 @@ test('branch evidence reports occurrence reach independently of shared edge high
   {edges:['decision-auth','shared'],beforeStep:1,evidence:['decision']}];
  r.render();
  assert.match(r.map,/data-edge="shared" data-path-state="active"/);
- const trace=r.trace;
- assert.match(trace,/data-route-branch="0" data-path-state="active"/);
- assert.match(trace,/data-route-branch="1" data-path-state="unreached"/);
- assert.match(trace,/data-evidence="early"/);
- assert.match(trace,/data-evidence="decision"/);
+ const branches=[...r.trace.matchAll(/data-route-branch="(\d+)" data-path-state="(\w+)"(.*?)<\/section>/gs)];
+ assert.deepEqual(branches.map(([,id,state,html])=>[
+  id,state,...Array.from(html.matchAll(/data-evidence="([^"]+)"/g),m=>m[1]),
+ ]), [['0','active','early'],['1','unreached','decision']]);
  r.scenario.controls[0].effect.arrival=true;
  r.model.edges.push({id:'reply',from:'c',to:'b',points:[[400,65],[300,65]],label:'Policy reply',labelX:350,labelY:80},
   {id:'write',from:'b',to:'d',points:[[300,75],[600,75]],label:'Write',labelX:450,labelY:95});
@@ -228,12 +231,13 @@ test('data-only block leaves ordinary navigation and SVG flow active and shows t
  assert.match(r.map,/data-barrier="false"/);
  assert.match(r.map,/this effect leaves traffic open/);
  r.select({tab:'path'});
- for(const output of [r.trace,r.svg()]) {
+ const svg=r.svg();
+ for(const output of [r.trace,svg]) {
   assert.match(output,/Assessment context/);
   assert.match(output,/existing gateway strips the credential/);
   assert.doesNotMatch(output,/before control effects/);
  }
- assert.match(r.svg(),/Ordinary request still proceeds/);
+ assert.match(svg,/Ordinary request still proceeds/);
 });
 test('revisiting the same destination keeps only work from successful deliveries', () => {
  const r = renderer();
@@ -269,14 +273,13 @@ test('revisiting the same destination keeps only work from successful deliveries
 });
 test('SVG explains both continuing prevention and a separate active barrier',()=>{
  const r=renderer();
- r.scenario.controls.push({id:'redact',kind:'existing',title:'Remove credential',description:'Remove credential',effect:{outcome:'blocks',basis:'declared',traffic:'continues',label:'Credential withheld',reason:'No disclosure',conditions:'Redaction enforced',residual:'Ordinary processing continues'}});
+ r.scenario.controls.push({id:'redact',kind:'existing',title:'Remove credential',description:'Remove credential',evidence:['ev'],effect:{outcome:'blocks',basis:'declared',traffic:'continues',label:'Credential withheld',reason:'No disclosure',conditions:'Redaction enforced',residual:'Ordinary processing continues'}});
  r.render();
  const svg=r.svg();
  const text=svg.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ');
  assert.match(svg,/Role denied/);
- assert.match(svg,/Credential withheld/);
- assert.match(svg,/Ordinary processing continues/);
- assert.match(text,/Redaction enforced/);
+ assert.match(text,/Denied\. Identity established Other callers/);
+ assert.match(text,/Credential withheld\. Redaction enforced Ordinary processing continues/);
  assert.match(text,/A separate barrier may stop the flow before this effect occurs/);
 });
 test('actual renderer respects unordered empty edge overrides and exports relationship scope',()=>{
@@ -488,21 +491,20 @@ test('markerless controls retain their evidence qualifications in the export foo
   assert.match(r.svg(),caption);
  }
 });
-test('the inspector shows full subtitles shortened in the diagram',()=>{
+test('switching inspected nodes shows full subtitles, then both authorized roles and their evidence',()=>{
  const r=renderer();
- r.model.nodes[1].subtitle='Workspace.Record.'.repeat(8)+'<3>';
- r.select({node:'b'});
+ r.model.nodes[2].subtitle='Workspace.Record.'.repeat(8)+'<3>';
+ r.select({node:'c'});
  assert.ok(r.elements.get('inspector').innerHTML.includes('Workspace.Record.'.repeat(8)+'&lt;3&gt;'));
-});
-
-test('actor inspection retains every authorized role and its evidence',()=>{
- const r=renderer();
- r.model.evidence.push({id:'approver',label:'Policy A'},{id:'requester',label:'Policy B'});
- r.model.participants=[{id:'approve',node:'b',kind:'authorized-user',label:'Approver',evidence:['approver']},
-  {id:'request',node:'b',kind:'authorized-user',label:'Requester',evidence:['requester']}];
+ r.model.nodes[1].kind='actor';
+ r.model.evidence.push({id:'approver',label:'Policy A',quote:'Source'},{id:'requester',label:'Policy B',quote:'evidence'});
+ r.model.participants=[{id:'approve',node:'b',kind:'authorized-user',label:'Approver',description:'Approves requests',evidence:['approver']},
+  {id:'request',node:'b',kind:'authorized-user',label:'Requester',description:'Submits requests',evidence:['requester']}];
  r.select({node:'b'});
  const inspector=r.elements.get('inspector').innerHTML;
- for (const label of ['Approver','Requester','Policy A','Policy B']) assert.ok(inspector.includes(label),label);
+ assert.doesNotMatch(inspector,/Workspace\.Record/);
+ for (const label of ['Approver','Requester','data-evidence="approver">Policy A','data-evidence="requester">Policy B'])
+  assert.ok(inspector.includes(label),label);
 });
 
 test('review priority does not hide a supplied severity',()=>{

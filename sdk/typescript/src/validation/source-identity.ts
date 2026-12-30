@@ -166,12 +166,21 @@ export async function readDependencySourceCitation(
   range: SourceRange,
   signal?: AbortSignal,
 ) {
-  const { bytes, path, blob } = await readDependencyGitSource(
-    repository,
-    commit,
-    range.path,
-    signal,
+  return citeDependencySource(
+    await readDependencyGitSource(repository, commit, range.path, signal),
+    range,
   );
+}
+
+export function citeDependencySource(
+  {
+    bytes,
+    path,
+    blob,
+    commit,
+  }: Awaited<ReturnType<typeof readDependencyGitSource>>,
+  range: SourceRange,
+) {
   return {
     path,
     commit,

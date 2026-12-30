@@ -1039,15 +1039,24 @@ Use `listLocalExternalFindings({ repository })` to read saved scanner evidence.
 It starts unassessed. Reimporting the same repository, provider, source key
 and finding ID updates that record. Records omitted from the export remain stored.
 
+Local import previews record the current version or absence of each selected
+finding. If another import changes a record that your import would overwrite,
+`import()` rejects the batch. Prepare and review a new preview. Replaying
+identical evidence and provenance leaves the version unchanged. Once you save
+a checked import, older clients may need an upgrade to write findings for
+that repository, provider and source key.
+
 A local SDK import with only excluded records returns the exclusions and zero
 writes. The CLI exits 2 in that case. When Cloud preparation throws
 `NoPublishableFindingsError`, inspect its `selection` for the read count,
 exclusions and scanner diagnostics. A clean empty report needs no upload.
 
-File imports forward repository references from the reader automatically. With
-`prepareNormalizedLocalImport()`, supply additional known references in the
-third argument's `sourceRepositories` when they are absent from
-`evidence.details.repository.url`. For a known GitHub custom host, include
+File imports forward repository references from the reader automatically.
+When replaying normalized findings, `prepareNormalizedLocalImport()` also
+checks repository claims preserved in native Wiz package and CSV records,
+Endor SARIF, and Snyk exports against the checkout's fetch remotes. Supply
+additional known references in the third argument's `sourceRepositories`
+when the findings do not retain them. For a known GitHub custom host, include
 `platform: "github"`, for example `{ sourceRepositories: [{ url:
 "https://git.example.test/example/project", platform: "github" }] }`. Named Wiz
 reports carry this platform in their repository inventory. If you export only the
@@ -1271,6 +1280,11 @@ without that declaration, the SDK runs `workbench-cli --help` before
 registration. This command must succeed and print `workbench-cli` to stdout.
 A matching plugin version alone does not establish compatibility.
 Upgrade incompatible plugins or omit `pluginPath` to use the bundled plugin.
+
+The bundled plugin declares `codexSecurity.repositoryFindingsSnapshot` version 1.
+Each complete repository finding list uses one database snapshot. Older plugins
+still return independent pages. Concurrent scans or triage changes can cause
+findings to be omitted or repeated across those pages.
 
 New and resumed Deep Scans require a plugin with `directDeepScanEngine: 1`,
 `workerProviderSnapshot: 4`, and isolated worker configuration support. Older

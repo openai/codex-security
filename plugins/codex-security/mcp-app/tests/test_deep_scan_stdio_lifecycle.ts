@@ -32,6 +32,7 @@ import {
   assertWorkerPermissionProfile,
 } from "./deep_scan_executor_fixture.ts";
 import { applicationRoot, buildServer } from "./build-server.ts";
+import { importPluginSource } from "./import-module.ts";
 import { readFixtureCoverage } from "./deep_scan_coverage_fixture.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import { finding } from "./scan-draft-fixture.ts";
@@ -55,6 +56,9 @@ const serverBundle =
           },
         })
       ).outputFiles![0].contents;
+const { dispatchWorkbench } = await importPluginSource(
+  "src/workbench/commands.ts",
+);
 const exec = promisify(execFile);
 const threadId = "stdio-owner";
 // One lifecycle step can include several helper subprocesses.
@@ -134,8 +138,13 @@ function refusalEvent(turnId: string) {
 async function interruptDiscovery(fixture: Fixture) {
   const first = await fixture.connect();
   const { scanId } = await first.start({ targetPath: fixture.targetPath });
-  await fixture.workers(1);
+  const [worker] = await fixture.workers(1);
   await first.rpc.stop();
+  assert.throws(() => process.kill(worker.pid, 0), { code: "ESRCH" });
+  assert.equal(
+    (await fixture.scan(scanId)).progress.independentReviews.active,
+    0,
+  );
   await expireCoordinator(fixture, scanId);
   return scanId;
 }
@@ -541,8 +550,36 @@ lifecycle(
   },
 );
 
+async function terminateHost(
+  fixture: Fixture,
+  rpc: ReturnType<typeof startRpcServer>,
+  pid: number,
+) {
+  process.kill(rpc.pid!, "SIGTERM");
+  await fixture.exited(pid);
+  await waitFor("SIGTERM exit", () => rpc.exitCode() !== null);
+  assert.equal(rpc.exitCode(), 143);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+}
+
 lifecycle(
-  "a restarted host reuses the completed review and seals after its caller detaches",
+  "SIGTERM before the first completed review leaves discovery resumable",
+  async (fixture) => {
+    await fixture.workerMode("wait");
+    const { rpc, start } = await fixture.connect();
+    const { scanId } = await start({ targetPath: fixture.targetPath });
+    const [worker] = await fixture.workers(1);
+    await terminateHost(fixture, rpc, worker.pid);
+    const scan = await fixture.scan(scanId);
+    assert.equal(scan.progress.status, "running");
+    assert.equal(scan.progress.independentReviews.completed, 0);
+    assert.equal(scan.progress.independentReviews.active, 0);
+    assert.equal(scan.reportAvailable, false);
+  },
+);
+
+lifecycle(
+  "a host restarted after SIGTERM reuses the completed review and seals after its caller detaches",
   async (fixture) => {
     for (const dir of ["scripts", "references", "schemas", ".codex-plugin"])
       await cp(path.join(pluginRoot, dir), path.join(fixture.installed, dir), {
@@ -614,8 +651,7 @@ lifecycle(
     );
     for (const dir of ["references", "schemas"])
       await rm(path.join(fixture.installed, dir), { recursive: true });
-    await first.rpc.stop();
-    assert.throws(() => process.kill(first.rpc.pid!, 0), /ESRCH/);
+    await terminateHost(fixture, first.rpc, launches[1].pid);
     const paused = await fixture.scan(scanId);
     assert.equal(paused.progress.status, "running");
     assert.equal(paused.progress.phase, "discovery");
@@ -730,25 +766,6 @@ lifecycle(
 );
 
 lifecycle(
-  "SIGTERM stops the active worker and leaves the scan resumable",
-  async (fixture) => {
-    await fixture.workerMode("wait");
-    const { rpc, start } = await fixture.connect();
-    const { scanId } = await start({ targetPath: fixture.targetPath });
-    const [worker] = await fixture.workers(1);
-    process.kill(rpc.pid!, "SIGTERM");
-    await fixture.exited(worker.pid);
-    await waitFor("SIGTERM exit", () => rpc.exitCode() !== null);
-    assert.equal(rpc.exitCode(), 143);
-    assert.throws(() => process.kill(worker.pid, 0), /ESRCH/);
-    const scan = await fixture.scan(scanId);
-    assert.equal(scan.progress.status, "running");
-    assert.equal(scan.progress.independentReviews.active, 0);
-    assert.equal(scan.reportAvailable, false);
-  },
-);
-
-lifecycle(
   "an early receipt lets the owning thread rejoin by ID without repeating discovery",
   async (fixture) => {
     const { targetPath, projectConfigPath } = fixture;
@@ -858,7 +875,7 @@ lifecycle(
     const pending = await fixture.scan(retryId);
     assert.equal(pending.progress.status, "running");
     assert.equal(pending.reportAvailable, false);
-    const beforeRetry = (await fixture.starts()).length;
+    assert.equal((await fixture.starts()).length, 2);
     await writeFile(
       path.join(targetPath, "fixture.py"),
       "# target changed after failure\n",
@@ -868,7 +885,7 @@ lifecycle(
     assert.equal(retry.completion.scan.progress.status, "complete");
     assert.equal(retry.completion.scan.reportAvailable, true);
     assert.equal(retry.reportPath, path.join(retry.scanDir, "report.md"));
-    assert.equal((await fixture.starts()).length, beforeRetry);
+    assert.equal((await fixture.starts()).length, 2);
   },
 );
 
@@ -1098,18 +1115,11 @@ async function createFixture(t: TestContext) {
     command.child.stdin!.end(JSON.stringify(input));
     return JSON.parse((await command).stdout);
   }
-  const scan = async (id: string) =>
-    (await workbench(["get-scan", "--scan-id", id])).scan;
-  const deep = async (id: string) =>
-    (
-      await workbench([
-        "get-deep-scan",
-        "--scan-id",
-        id,
-        "--thread-id",
-        threadId,
-      ])
-    ).deepScan;
+  const scan = async (scanId: string) =>
+    (await dispatchWorkbench("get-scan", stateDir, { scanId })).scan;
+  const deep = async (scanId: string) =>
+    (await dispatchWorkbench("get-deep-scan", stateDir, { scanId, threadId }))
+      .deepScan;
   const workers = (count: number) =>
     waitFor("worker launches", async () => {
       const records = await starts();

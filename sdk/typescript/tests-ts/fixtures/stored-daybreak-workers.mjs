@@ -8,12 +8,18 @@ import { pathToFileURL } from "node:url";
 
 const spawn = childProcess.spawn;
 let workerArgs;
+let launch;
 let workerProcess;
 // Capture actual worker arguments in this isolated coordinator process.
 const recordedSpawn = (command, args, options) => {
   const child = spawn(command, args, options);
   if (args[0] === "exec") {
     workerArgs = args;
+    launch = {
+      executable: command,
+      git: options.env.CODEX_SECURITY_GIT,
+      path: options.env.PATH ?? options.env.Path,
+    };
     workerProcess = child;
   }
   return child;
@@ -45,7 +51,7 @@ process.env.OPENAI_BASE_URL = `${server.url}v1`;
 if (process.argv[4] === "--local-provider") {
   await writeFile(
     join(process.env.CODEX_HOME, "config.toml"),
-    `openai_base_url = "${server.url}v1"\nchatgpt_base_url = "${server.url}"\n`,
+    `analytics.enabled = false\nopenai_base_url = "${server.url}v1"\nchatgpt_base_url = "${server.url}"\n`,
   );
 }
 const executor = new CodexSdkWorkerExecutor({
@@ -108,6 +114,7 @@ try {
     process.stdout.write(
       JSON.stringify({
         threadId,
+        launch,
         requestPath: requests.at(-1).path,
         resumed: workerArgs.includes("resume"),
         writableRoots: config.sandbox_workspace_write?.writable_roots ?? [],

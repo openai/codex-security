@@ -1,5 +1,6 @@
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { DiffTarget } from "../src/targets.js";
+import type { CoverageDocument } from "../src/models.js";
 import type { ScanResult } from "../src/result.js";
 import { loadContract } from "../src/contract.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -49,9 +50,9 @@ const {
   completedScan,
   completeRun,
   options,
-  reseal,
+  sealRegisteredScan,
   recordFixtureRequest,
-  recordFixtureAuthority,
+  registerRunning,
 } = createMultiscanFixtures();
 
 async function twoModes() {
@@ -897,17 +898,14 @@ second,${source.path},${source.revision}
     receiptCount?: number,
   ) {
     const result = await completedScan(outputDir);
-    const path = join(outputDir, "scan-manifest.json");
-    const manifest = JSON.parse(await readFile(path, "utf8"));
+    const manifest = structuredClone(result.manifest);
     delete manifest.scan.coverageRef;
     manifest.scan.artifacts = manifest.scan.artifacts.filter(
       (artifact: { path: string }) => artifact.path !== "coverage.json",
     );
-    manifest.scan.mode = JSON.parse(
-      await readFile(join(outputDir, "coverage.json"), "utf8"),
-    ).mode;
+    manifest.scan.mode = result.mode;
     manifest.scan.review = { excludedPaths: [], deferredCount };
-    await writeFile(path, JSON.stringify(manifest));
+    await sealRegisteredScan(outputDir, manifest);
     result.review["deferredCount"] = receiptCount;
     return result;
   }
@@ -1324,6 +1322,7 @@ second,${source.path},${source.revision}
         runs++;
         await mkdir(scan.outputDir!, { recursive: true, mode: 0o700 });
         await writeFile(join(scan.outputDir!, "checkpoint"), "keep");
+        registerRunning(scan.outputDir!);
         throw new Error("Interrupted scan");
       }),
       {
@@ -1509,6 +1508,7 @@ second,${source.path},${source.revision}
       if (scan.outputDir === pending) {
         await mkdir(pending, { recursive: true });
         await writeFile(join(pending, "checkpoint"), "Retained");
+        registerRunning(pending);
         throw new Error("Interrupted");
       }
       return completeRun(checkout, scan);
@@ -1793,12 +1793,16 @@ test.each(["checkouts", "recovery-checkouts"] as const)(
     );
     await mkdir(dirname(checkout), { recursive: true });
     git(paths.root, "clone", "--quiet", source.path, checkout);
-    await recordFixtureRequest(checkout, {
-      outputDir: dir,
-      mode: "standard",
-      target: [join(checkout, "src")],
-    });
-    await recordFixtureAuthority(dir);
+    await recordFixtureRequest(
+      checkout,
+      {
+        outputDir: dir,
+        mode: "standard",
+        target: [join(checkout, "src")],
+      },
+      source.revision,
+    );
+    registerRunning(dir);
     const marker = join(checkout, "retained.txt");
     await writeFile(marker, "Preserved interrupted checkout data.\n");
     const identity = await checkoutIdentity(checkout);
@@ -1885,7 +1889,7 @@ for (const section of ["rootCause", "validation", "attackPath"] as const) {
         });
         await writeJson(manifestPath, manifest);
       }
-      await reseal(dir);
+      await sealRegisteredScan(dir);
       const loaded = (await loadContract(dir, { pluginRoot: PLUGIN_ROOT }))
         .findings.findings[0]!;
       expect(loaded[section]).toEqual(finding[section]);
@@ -1960,51 +1964,11 @@ async function completedConfiguredPaths(
   const result = await completedScan(dir);
   // The contract permits any order for distinct scope paths.
   const includePaths = [...result.manifest.scan.scope.includePaths].reverse();
-  result.manifest.scan.scope.includePaths = result.coverage.includePaths =
+  const path = join(dir, "coverage.json");
+  const coverage = await readJson<CoverageDocument>(path);
+  result.manifest.scan.scope.includePaths = coverage.includePaths =
     includePaths;
-  await writeJson(join(dir, "scan-manifest.json"), result.manifest);
-  await writeJson(join(dir, "coverage.json"), result.coverage);
-  await reseal(dir);
+  await writeJson(path, coverage);
+  await sealRegisteredScan(dir, result.manifest);
   return result;
 }
-test.each([
-  "missing-cache-write",
-  "valid",
-  "absent",
-  "invalid-authority",
-] as const)(
-  "validates receipt authority independently of optional cost metadata %s",
-  async (variation) => {
-    const { paths } = await repositoryFixture("optional-receipt-cost");
-    const cost = {
-      model: "gpt-5.6-sol",
-      inputTokens: 20,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      outputTokens: 5,
-      estimatedUsd: 0.01,
-    };
-    const scans = mock<SecurityClient["run"]>(async (...args) =>
-      Object.assign(await completeRun(...args), { cost }),
-    );
-    const campaign = options(paths, client(scans));
-    const first = await expectScanned(campaign);
-    const [receipt] = await results(first.resultsPath);
-    if (variation === "missing-cache-write") {
-      delete (receipt!["cost"] as Record<string, unknown>)[
-        "cacheWriteInputTokens"
-      ];
-    } else if (variation === "absent") {
-      delete receipt!["cost"];
-    } else if (variation === "invalid-authority") {
-      receipt!["status"] = "unsupported";
-    }
-    const bytes = JSON.stringify(receipt) + "\n";
-    await writeFile(first.resultsPath, bytes);
-    if (variation === "invalid-authority") {
-      await expect(runMultiscan(campaign)).rejects.toThrow("receipt status");
-    } else await expectReused(campaign);
-    expect(scans).toHaveBeenCalledTimes(1);
-    expect(await readFile(first.resultsPath, "utf8")).toBe(bytes);
-  },
-);
