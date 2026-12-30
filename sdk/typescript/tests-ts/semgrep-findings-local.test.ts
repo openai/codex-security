@@ -231,21 +231,23 @@ test.each([
   "checks the declaration and retained SARIF provenance for Azure SSH repository %s",
   async (name, other) => {
     const base = "https://dev.azure.com/example/project/_git/";
+    const ssh = "git@ssh.dev.azure.com:v3/example/project/";
     await using fixture = await localReportFixture(
       "report.sarif",
       { provider: "semgrep", sourceKey: "project" },
-      { remote: "git@ssh.dev.azure.com:v3/example/project/" + name },
+      { remote: ssh + name },
     );
     const options = { sourceRepositoryUrl: base + name };
+    const wrong = { sourceRepositoryUrl: base + other };
     const normalize = (repo: string) =>
       normalizeSemgrepSarif(sarifWithRepositories([base + repo]), options);
     const exact = normalize(name);
     expect(
       (await fixture.prepareNormalized(exact, options)).matchesRepositoryRemote,
     ).toBe(true);
-    await expect(
-      fixture.prepareNormalized(exact, { sourceRepositoryUrl: base + other }),
-    ).rejects.toThrow("does not match");
+    await expect(fixture.prepareNormalized(exact, wrong)).rejects.toThrow(
+      "does not match",
+    );
     const conflict = normalize(other);
     await expect(fixture.prepareNormalized(conflict, options)).rejects.toThrow(
       "does not match",
@@ -253,6 +255,22 @@ test.each([
     await expect(fixture.prepareNormalized(conflict)).rejects.toThrow(
       "does not match",
     );
+    const input = sarifWithRepositories([base + name]);
+    await fixture.writeJson({
+      ...input,
+      runs: [{ ...input.runs[0], results: [] }],
+    });
+    await expect(fixture.prepare(wrong)).rejects.toThrow("does not match");
+
+    // A second remote cannot make two different declarations consistent.
+    fixture.git("remote", "add", "second", ssh + other);
+    await fixture.writeJson(input);
+    await expect(fixture.prepare(wrong)).rejects.toThrow("does not match");
+    await expect(
+      fixture.prepareNormalized(conflict, {
+        sourceRepositories: [{ url: base + other }],
+      }),
+    ).rejects.toThrow("does not match");
   },
 );
 
