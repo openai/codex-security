@@ -57,7 +57,7 @@ export function reviewRows(
     for (const [key, rows] of Object.entries(projected)) {
       const output = (coverage[key] ??= []);
       if (!Array.isArray(output) || !Array.isArray(rows)) return false;
-      output.push(...rows);
+      for (const row of rows) output.push(row);
     }
     return true;
   }

@@ -563,7 +563,8 @@ export async function prepareRetention(
     warnings.push(
       "Saved parent manifest has no scan object. Recovered available worker evidence.",
     );
-  warnings.push(...(parent?.warnings ?? []), ...prepared.warnings);
+  for (const warning of parent?.warnings ?? []) warnings.push(warning);
+  for (const warning of prepared.warnings) warnings.push(warning);
 
   return async () => {
     await publishStoppedOutputs(

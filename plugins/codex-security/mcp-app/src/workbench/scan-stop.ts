@@ -56,7 +56,10 @@ function authorize(db: DatabaseSync, request: Stop) {
       "Scan failure is owned by another continuation.",
     );
   } else {
-    if (request.threadId && scan.deliveryThread !== request.threadId)
+    if (
+      request.threadId !== undefined &&
+      scan.deliveryThread !== request.threadId
+    )
       throw new Error(
         "A scan can only be canceled from its owning Codex thread.",
       );
@@ -265,7 +268,7 @@ export async function recordStopLocked(
 
   // App requests return the currently selected workspace scan. An owning
   // conversation may only receive the scan it canceled.
-  if (!failure && !request.threadId) {
+  if (!failure && request.threadId === undefined) {
     const active = scanOwner(db, scanId).active;
     if (!active)
       return {
