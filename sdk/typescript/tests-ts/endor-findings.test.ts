@@ -295,6 +295,25 @@ test("the source UUID survives reorder, changed diagnosis and commit without mut
   ]);
 });
 
+test("Endor checks the reported day before applying the UTC offset", () => {
+  const rows = [
+    { name: "invalid", update_time: "2026-02-29T00:30:00+02:00" },
+    { name: "leap", update_time: "2024-02-29T23:30:00.123456789-02:00" },
+    { name: "undated" },
+  ].map((meta) => ({ ...endorFinding(), uuid: meta.name, meta }));
+
+  for (const mode of ["local", "cloud", "native-upload"] as const) {
+    const { findings, excluded } = normalizeEndorObjects(rows, mode);
+    expect(excluded).toMatchObject([
+      { position: 1, source_finding_id: "invalid" },
+    ]);
+    expect(findings.map(({ evidence }) => evidence.source_updated_at)).toEqual([
+      Date.UTC(2024, 2, 1, 1, 30) / 1000,
+      null,
+    ]);
+  }
+});
+
 test("returns a valid row among duplicates, masked fields and malformed timestamps", () => {
   const item = endorFinding();
   const report = normalizeEndorFindings([

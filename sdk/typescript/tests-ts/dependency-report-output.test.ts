@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -455,6 +456,22 @@ test("canceling a report save before publication leaves the name available", asy
   expect(await readdir(dir.path)).toEqual([]);
   await writeDependencyReportFile(path, data, signal);
   expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
+});
+
+test("saving without hard links still preserves the first report", async () => {
+  await using dir = await scopedTemporaryDirectory("report-links-");
+  const path = join(dir.path, "output.json");
+  const data = repositoryReport(report([]));
+  using link = spyOn(fs, "link").mockRejectedValue({ code: "ENOTSUP" });
+  await writeDependencyReportFile(path, data, signal);
+  expect(link).toHaveBeenCalled();
+  await expect(
+    writeDependencyReportFile(path, "other", signal),
+  ).rejects.toMatchObject({ code: "EEXIST" });
+  expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
+  if (process.platform !== "win32")
+    expect((await stat(path)).mode & 0o077).toBe(0);
+  expect(await readdir(dir.path)).toEqual(["output.json"]);
 });
 
 test("failed rendering and concurrent saves do not replace another report", async () => {
