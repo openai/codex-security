@@ -813,64 +813,67 @@ test(
   },
 );
 
-for (const [field, row, key, value] of [
-  [
-    "surfaces",
-    rejection("duplicate"),
-    "groupedFinding",
-    { candidateId: "saved", summaryExcerpt: "Same check." },
-  ],
-  ["surfaces", apiSurface("no_issue_found", []), "candidateId", null],
-  [
-    "deferred",
-    { id: "gap", reason: "Check the caller." },
-    "receiptRefs",
-    ["artifacts/duplicate.md"],
-  ],
-  ["openQuestions", { question: "Who calls it?" }, "candidateId", "saved"],
-  [
-    "explicitExclusions",
-    { pattern: "test", reason: "Fixtures" },
-    "relatedFindings",
-    ["saved"],
-  ],
-] as const)
-  test(
-    `A deadline keeps findings of a worker that adds ${key} to ${field}`,
-    linux,
-    async (t) => {
-      const f = await fixture(t);
-      const w = await f.worker("linked");
-      await writeDecisions(w.output, ["duplicate"]);
-      await w.record(false, [candidate("saved")], {
-        [field]: [{ ...row, [key]: value }],
-      });
-      const { anchors, review } = await f.finish();
-      assert.deepEqual(anchors, ["parent", "saved"]);
-      assert.ok(!(key in review[field][0]));
-    },
-  );
-
 test(
-  "A deadline keeps the shared receipt of a surface with its own provenance",
+  "Deadline recovery retains findings and shared receipts without worker-only links",
   linux,
   async (t) => {
     const f = await fixture(t);
     const w = await f.worker("linked");
     const receipt = "artifacts/review.md";
     await writePrivateFile(f.file(receipt), "Shared");
+    await writeDecisions(w.output, ["duplicate"]);
+    const groupedFinding = {
+      candidateId: "saved",
+      summaryExcerpt: "Same check.",
+    };
     await w.record(false, [candidate("saved")], {
       surfaces: [
+        { ...rejection("duplicate"), groupedFinding },
         {
           ...apiSurface("no_issue_found", [receipt]),
+          candidateId: null,
           provenance: { source: "worker" },
         },
+      ],
+      deferred: [{ id: "gap", reason: "Caller?", receiptRefs: [receipt] }],
+      openQuestions: [{ question: "Who calls it?", candidateId: "saved" }],
+      explicitExclusions: [
+        { pattern: "test", reason: "Fixtures", relatedFindings: ["saved"] },
       ],
     });
     await writePrivateFile(join(w.output, receipt), "Local");
     const { anchors, review } = await f.finish();
     assert.deepEqual(anchors, ["parent", "saved"]);
-    assert.deepEqual(review.surfaces[0].receiptRefs, [receipt]);
+    const [duplicate, shared] = review.surfaces;
+    assert.ok(!("groupedFinding" in duplicate));
+    assert.ok(!("candidateId" in shared));
+    assert.deepEqual(shared.receiptRefs, [receipt]);
+    assert.equal(review.deferred[0].reason, "Caller?");
+    assert.ok(!("receiptRefs" in review.deferred[0]));
+    assert.ok(!("candidateId" in review.openQuestions[0]));
+    assert.ok(!("relatedFindings" in review.explicitExclusions[0]));
+  },
+);
+
+test(
+  "Malformed receipt ownership cannot retire a worker finding",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const w = await f.worker("ambiguous");
+    const ids = ["malformed", "stale"];
+    await writeDecisions(w.output, ids);
+    await w.checkpoint(ids.map(candidate));
+    await w.checkpoint([], {
+      surfaces: ids.map((id, i) => ({
+        ...rejection(id),
+        provenance: { scanReceiptRefs: i ? ["artifacts/other.md"] : "bad" },
+      })),
+    });
+    const { anchors, review } = await f.finish();
+    assert.deepEqual(anchors, ["malformed", "parent", "stale"]);
+    for (const row of review.surfaces)
+      assert.equal(row.disposition, "needs_follow_up");
   },
 );
 
