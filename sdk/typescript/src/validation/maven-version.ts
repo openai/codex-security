@@ -1,8 +1,9 @@
 import { comparePythonVersions } from "./python-version.js";
 
-// At most one qualifier after the dotted numeric core, such as Final, jre8 or M1,
-// then at most one build number, as in 4.7.0-3 or 7.2.10.fp1-1.
-const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?(?:-(\d+))?$/u;
+// One optional qualifier such as Final, jre8 or Q1.13, then an optional
+// build number as in 4.7.0-3 or 7.2.10.fp1-1.
+const suffix =
+  /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+(?:\.\d+)*))?)?(?:-(\d+))?$/u;
 // Stop only at a qualifier or the end. Empty dotted components and non-ASCII
 // digits can extend Maven's numeric core beyond what we can parse.
 const leadingNumbers = /^\d+(?:\.\d+)*(?=$|-|\.?[A-Za-z])/u;
@@ -20,7 +21,7 @@ const aliases = new Map([
 function parseQualifier(text: string) {
   const parts = suffix.exec(text);
   if (!parts) return;
-  const [, prefix, label, separator, digits, buildDigits] = parts;
+  const [, prefix, label, separator, serial = "", buildDigits] = parts;
   let qualifier = label?.toLowerCase() ?? "";
   if (
     separator &&
@@ -28,25 +29,27 @@ function parseQualifier(text: string) {
   )
     return;
   // Maven expands the single letters a, b and m only when a digit follows.
-  if (qualifier.length > 1 || digits !== undefined)
+  if (qualifier.length > 1 || serial)
     qualifier = aliases.get(qualifier) ?? qualifier;
-  const serial = BigInt(digits ?? 0);
-  const build = BigInt(buildDigits ?? 0);
-  // Final1-1 and rc.0-1 stay unsupported. Maven drops the alias or the zero,
-  // and the build number then sorts differently.
-  if (label && buildDigits && (!qualifier || (separator === "." && !serial)))
+  // Only attached numbers form a dotted list. Final1.2 loses the qualifier.
+  if (serial.includes(".") && (separator || !qualifier)) return;
+  const nonzero = /[1-9]/u.test(serial);
+  // In Final1-1 and rc.0-1 Maven drops the alias or the zero, changing
+  // where the build number sorts.
+  if (label && buildDigits && (!qualifier || (separator === "." && !nonzero)))
     return;
+  const build = BigInt(buildDigits ?? 0);
   let rank = qualifiers.indexOf(qualifier);
   if (rank < 0) rank = qualifiers.length;
   // In Final1 the alias disappears, leaving a number. Maven sorts that
   // after all named qualifiers. A trailing zero disappears as well.
-  if (!qualifier && serial !== 0n) rank = qualifiers.length + 1;
+  if (!qualifier && nonzero) rank = qualifiers.length + 1;
   // Keep numeric builds separate from numbered release aliases. Published
   // ranges can place 7.4.2-1 before 7.4.2-ga3 despite Maven's ordering.
   if (!label && build !== 0n) rank = qualifiers.length + 2;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
-  const dotted = separator === "." && serial !== 0n;
-  return { qualifier, serial, build, rank, dotted };
+  const dotted = separator === "." && nonzero;
+  return { qualifier, serial: serial || "0", build, rank, dotted };
 }
 
 function numbers(version: string) {
@@ -84,6 +87,8 @@ export function compareMavenVersions(left: string, right: string) {
   if (a.qualifier !== b.qualifier) return a.qualifier < b.qualifier ? -1 : 1;
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
   if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
-  if (a.serial !== b.serial) return a.serial < b.serial ? -1 : 1;
+  // Zero-padded like the numeric core, so Q1.0 is Q1 and Q3 precedes Q3.5.
+  const serial = comparePythonVersions(a.serial, b.serial);
+  if (serial !== 0) return serial;
   return a.build < b.build ? -1 : a.build > b.build ? 1 : 0;
 }
