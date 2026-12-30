@@ -198,6 +198,19 @@ test("validate saves an HTML validation report for first-party findings", async 
   expect(next.status, next.stderr).toBe(0);
 });
 
+test("an untracked template with a default report name is still source", async () => {
+  const { repo, input, validate } = await fixture();
+  await writeJson(input, [finding]);
+  await mkdir(join(repo, "views"));
+  await writeFile(
+    join(repo, "views", "validation_report_20261220T133744123Z.html"),
+    "<p>{{ user.name }}</p>",
+  );
+  const result = await validate(input, respondWithAssessment);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toContain("source search scope differs");
+});
+
 test("input files in the checkout do not count as source changes", async () => {
   const { repo, validate } = await fixture();
   const linked = join(await temporaryDirectory(), "checkout");

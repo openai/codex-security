@@ -4,10 +4,13 @@ import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
-import { DEFAULT_HTML_REPORT } from "./options.js";
 import { parseGitRemote } from "../git-remote.js";
-import { readRegularInputFileBytes } from "../prompt-files.js";
+import {
+  readRegularInputFileBytes,
+  withRegularInputFile,
+} from "../prompt-files.js";
 import { gitOutput } from "../targets.js";
+import { DEFAULT_HTML_REPORT } from "./options.js";
 
 export const dependencyGitCommitSchema = z
   .string()
@@ -182,6 +185,17 @@ export async function readDependencySourceCitation(
   };
 }
 
+// A template can share a default report name. Check the renderer's header
+// without following links or reading the entire file.
+async function isSavedReport(file: string, sourceRoot: string) {
+  const { htmlReportHeader } = await import("./report/renderer.js");
+  return withRegularInputFile(file, sourceRoot, async (handle) => {
+    const header = Buffer.alloc(Buffer.byteLength(htmlReportHeader));
+    await handle.read(header);
+    return header.toString() === htmlReportHeader;
+  }).catch(() => false);
+}
+
 /** Bind agent paths to its working directory and verify each cited file once per batch. */
 export function createFindingSourceCheck(
   repository: string,
@@ -211,14 +225,17 @@ export function createFindingSourceCheck(
         signal,
         { overrides: localObjects },
       );
-      return untracked
-        .split("\0")
-        .some(
-          (path) =>
-            path &&
-            !DEFAULT_HTML_REPORT.test(path) &&
-            !nonSourcePaths.has(join(repository, path)),
-        );
+      for (const path of untracked.split("\0")) {
+        if (!path) continue;
+        const file = join(repository, path);
+        if (nonSourcePaths.has(file)) continue;
+        if (
+          !DEFAULT_HTML_REPORT.test(path) ||
+          !(await isSavedReport(file, sourceRoot))
+        )
+          return true;
+      }
+      return false;
     },
     async verify(ranges: SourceRange[]) {
       const files = Map.groupBy(ranges, (range) => gitPath(range.path));
