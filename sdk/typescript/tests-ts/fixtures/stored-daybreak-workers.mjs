@@ -18,7 +18,7 @@ const recordedSpawn = (command, args, options) => {
     launch = {
       executable: command,
       git: options.env.CODEX_SECURITY_GIT,
-      path: options.env.PATH,
+      path: options.env.PATH ?? options.env.Path,
     };
     workerProcess = child;
   }

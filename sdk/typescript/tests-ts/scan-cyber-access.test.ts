@@ -1,6 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
-import { basename, delimiter, dirname, join } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  join,
+  toNamespacedPath,
+} from "node:path";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { DEFAULT_DEPENDENCIES, scanPreflightCodexConfig } from "../src/api.js";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
@@ -693,10 +699,15 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
           daybreakFeatures: { api_key_model_discovery: false },
         };
         for (const { launch } of [fresh, resumed]) {
-          expect(launch.executable).toBe(preflightCommand.command);
-          expect(launch.path.split(delimiter)).not.toContain(repository);
+          expect(toNamespacedPath(launch.executable)).toBe(
+            toNamespacedPath(preflightCommand.command),
+          );
+          const directories = launch.path
+            .split(delimiter)
+            .map(toNamespacedPath);
+          expect(directories).not.toContain(toNamespacedPath(repository));
           if (process.platform !== "win32") {
-            expect(launch.path.split(delimiter)).not.toContain(mixed);
+            expect(directories).not.toContain(mixed);
             expect(launch.git).toBe(join(mixed, "git"));
           }
         }
