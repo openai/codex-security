@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import apiiro from "../../../examples/apiiro/findings.json";
 import modelscan from "../../../examples/modelscan/report.json";
 import tenzai from "../../../examples/tenzai/findings.json";
 import type { ExternalFindingsReader } from "../src/external-findings-read.js";
@@ -39,6 +40,7 @@ const repository = "https://github.com/example/project";
 const emptyBomPage = blackDuckBomReport([]);
 emptyBomPage._meta.href += "?offset=0&limit=250";
 const reports = {
+  apiiro: [apiiro, apiiro[0], apiiro[0]!.items],
   armorcode: [
     { data: { findings: [{ id: 1, title: "Example", scanType: ["SAST"] }] } },
     { findings: [{ findingId: "AC-42", name: "Example", scanType: ["SAST"] }] },

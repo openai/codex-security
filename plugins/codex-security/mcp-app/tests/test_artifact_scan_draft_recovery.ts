@@ -2503,3 +2503,14 @@ test("canonical drafts preserve legacy evidence and extensions before assigning 
   assert.equal(typeof normalized.deferred[0].id, "string");
   assert.equal(normalized.deferred[0].extra, true);
 });
+
+test("saved draft digest preserves bytes and distinguishes missing from empty", () => {
+  assert.equal(
+    draftApi.draftDigest([
+      ["scan-manifest.json", Buffer.from("café\r\n")],
+      ["findings.json", ""],
+      ["coverage.json", undefined],
+    ]),
+    "0075981e05999905cfe931f981ddfacd27773de20d6f569e3ab951af0e5d5eb2",
+  );
+});

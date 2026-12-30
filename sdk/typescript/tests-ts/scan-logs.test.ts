@@ -13,7 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, toNamespacedPath } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
@@ -388,7 +388,9 @@ describe("saved scan logs", () => {
     const artifacts = join(original, "artifacts");
     const deep = join(artifacts, "deep_discovery");
     const casing = (path: string) =>
-      process.platform === "win32" ? path.toUpperCase() : path;
+      process.platform === "win32"
+        ? toNamespacedPath(path.toUpperCase())
+        : path;
     const completedAt = "2026-08-11T12:03:00.124Z";
     await writeSession(home, "parent", [], { cwd: original, timestamp: start });
     await writeSession(home, "worker", [], {
@@ -457,6 +459,7 @@ describe("saved scan logs", () => {
   test("omits messages outside the scan when turn starts are missing", async () => {
     const home = await temporaryHome();
     const scan = [
+      commandEvent("orphan", "first", start),
       taskEvent("task_started", "scan", during),
       commandEvent("scan", "in-scope", during),
       { ...legacyMessage("final report"), timestamp: later },
@@ -465,6 +468,9 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent", [
       commandEvent("earlier", "previous", before),
       taskEvent("task_complete", "previous", before),
+      taskEvent("task_started", "aborted", before),
+      taskEvent("turn_aborted", "aborted", before),
+      commandEvent("earlier", "after-abort", before),
       ...scan,
       { ...legacyMessage("follow-up"), timestamp: later },
       taskEvent("task_complete", "next", later),

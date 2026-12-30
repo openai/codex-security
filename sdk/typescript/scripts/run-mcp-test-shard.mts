@@ -2,7 +2,7 @@ import { globSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { run } from "node:test";
 import report from "../../../plugins/codex-security/mcp-app/scripts/test_reporter.mts";
-import { partitionTests } from "./test-shards.mts";
+import { partitionSlowestFirst } from "./test-shards.mts";
 
 // Rounded Linux JUnit seconds from main run 40152086428. The remaining
 // files had a median under one second; discovery also picks up new files.
@@ -39,17 +39,13 @@ if (
   throw new Error("Expected a shard number and count");
 }
 const files = globSync("tests/test_*.ts");
-const timings = Object.fromEntries(
-  files.map((file) => [
-    file,
-    { linux: slowFiles[file.slice("tests/".length)] ?? 1 },
-  ]),
-);
-const selected = partitionTests(files, count, timings, "linux")[shard - 1]!;
+// Start long files while both workers are available.
+const selected = partitionSlowestFirst(
+  files,
+  count,
+  (file) => slowFiles[file.slice("tests/".length)] ?? 1,
+)[shard - 1]!;
 if (!selected.length) throw new Error(`Empty MCP test shard ${shard}/${count}`);
-// Start long files while both workers are available. Equal estimates keep
-// the lexical order returned by the partitioner.
-selected.sort((left, right) => timings[right]!.linux - timings[left]!.linux);
 console.error(`MCP test shard ${shard}/${count}: ${selected.join(" ")}`);
 // Pass literal files: the Node CLI interprets explicit arguments as globs again.
 const controller = new AbortController();

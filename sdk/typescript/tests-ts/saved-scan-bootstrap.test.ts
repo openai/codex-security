@@ -1274,6 +1274,28 @@ test("latest keeps literal SCP paths separate from escaped SSH paths", async () 
   expect(await latest()).toBe(other!.scanId);
 });
 
+test.each([true, false])(
+  "latest separates custom origins differing by .git (caller scanned: %s)",
+  async (scanned) => {
+    const f = await workspace(true);
+    const other = join(f.root, "other");
+    await mkdir(other);
+    git(other, "init", "-q");
+    await commitComponents(other, other);
+    const remote = "https://example.test/team/repo";
+    git(f.repository, "remote", "add", "origin", remote);
+    git(other, "remote", "add", "origin", remote + ".git");
+    const scans = await f.complete(scanned ? [f.repository, other] : [other]);
+    const state = join(f.root, "history-before-upgrade");
+    await createLegacyWorkbench(state, 87, f.databasePath);
+    for (const env of [{}, { CODEX_SECURITY_STATE_DIR: state }]) {
+      const latest = f.select("latest", f.repository, env);
+      if (scanned) expect(await latest).toBe(scans[0]!.scanId);
+      else await expect(latest).rejects.toThrow("No completed saved scan");
+    }
+  },
+);
+
 test("latest matches an unscanned clone with an equivalent SCP-style IPv6 origin", async () => {
   const f = await workspace(true);
   const clone = cloneLocally(

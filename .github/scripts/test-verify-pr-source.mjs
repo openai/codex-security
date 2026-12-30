@@ -33,7 +33,7 @@ before(() => {
     number: 42,
     state: "open",
     base: { ref: "main", sha: base, repo: { id: 1 } },
-    head: { ref: "feature", sha: head, repo: { id: 2 } },
+    head: { ref: "feature", sha: head, repo: { id: 1 } },
   };
   target = { ...pr, merge_commit_sha: sha };
 });
@@ -72,7 +72,12 @@ function edit(id, conclusion = "success") {
 function routes(history, options = {}) {
   const { id = 2, jobs, targets = [target], comparisons = [] } = options;
   const selectedJobs = [ci, classify].map((job) => ({ ...job, run_id: id }));
-  const current = { ...edit(99), run_attempt: options.reportedAttempt ?? 1 };
+  const current = {
+    ...edit(99),
+    pull_requests: [options.pull ?? pr],
+    run_attempt: options.reportedAttempt ?? 1,
+    ...options.current,
+  };
   const runs = `actions/workflows/node-ci.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`;
   const compare = `compare/refs%2Fheads%2Fmain...${options.pull?.base.sha ?? pr.base.sha}?per_page=1`;
   return {
@@ -152,7 +157,117 @@ test("a unique source, its edits and the current attempt must come from a comple
     assert.equal(await run(rows), "full", JSON.stringify(rows));
 });
 
-test("both gate and classifier jobs must succeed in the first source attempt with genuine selection", async () => {
+function approvedFork() {
+  const pull = { ...pr, head: { ...pr.head, repo: { id: 2 } } };
+  const fork = {
+    pull_requests: [],
+    repository: pull.base.repo,
+    head_repository: pull.head.repo,
+    head_branch: pull.head.ref,
+    run_attempt: 2,
+  };
+  const initial = source(fork);
+  const previous = { ...edit(8), ...fork };
+  const jobs = [ci, classify].map((job) => ({ ...job, run_attempt: 2 }));
+  const approval = {
+    head_sha: pr.head.sha,
+    run_attempt: 1,
+    status: "completed",
+    conclusion: "action_required",
+  };
+  const pages = {};
+  for (const id of [2, 8, 99]) {
+    const path = `actions/runs/${id}/attempts/1`;
+    pages[path] = [{ ...approval, id }];
+    pages[`${path}/jobs?per_page=1`] = [page([])];
+  }
+  const options = {
+    pull,
+    targets: [{ ...pull, merge_commit_sha: sha }],
+    current: fork,
+    attempt: 2,
+    jobs: page(jobs),
+    pages,
+  };
+  return { initial, green: [initial, previous], approval, options };
+}
+
+test("a fork edit waits for the first execution after approval and propagates its result", async () => {
+  const { initial, green, options } = approvedFork();
+  const pending = { ...initial, status: "in_progress", conclusion: null };
+  const waiting = fixture([[pending], green], { ...options, wait: true });
+  assert.equal(await waiting.check(), initial.id);
+  await waiting.finish(initial.id);
+  await assert.rejects(waiting.finish(initial.id, 1), /Re-run all jobs/);
+  const red = { ...initial, conclusion: "failure" };
+  assert.equal(await fixture([[red]], options).check(), "failed");
+  await assert.rejects(
+    fixture([[red]], options).finish(initial.id),
+    /source qualification changed/,
+  );
+});
+
+test("a fork without PR associations still has to match both repositories, branch and merge", async () => {
+  const { initial, options } = approvedFork();
+  const { pull } = options;
+  for (const change of [
+    { repository: pull.head.repo },
+    { head_repository: pull.base.repo },
+    { head_branch: "other" },
+    { display_title: "Source CI · PR #43 → main" },
+    { pull_requests: [{ ...pull, base: { ...pull.base, ref: "other" } }] },
+    { referenced_workflows: [] },
+    { referenced_workflows: [{ ref: "refs/pull/43/merge", sha }] },
+    { referenced_workflows: [{ ref: "refs/pull/42/merge", sha: "other" }] },
+    { run_attempt: 3 },
+  ]) {
+    const run = { ...initial, ...change };
+    assert.equal(await fixture([[run]], options).check(), "full");
+    await assert.rejects(
+      fixture([[run]], options).finish(initial.id),
+      /source qualification changed/,
+    );
+  }
+});
+
+test("attempt 2 requires proof that no jobs ran before approval on the source and every edit", async () => {
+  const { initial, green, approval, options } = approvedFork();
+  for (const id of [2, 8, 99]) {
+    const path = `actions/runs/${id}/attempts/1`;
+    for (const evidence of [
+      { [path]: [new Error("missing approval")] },
+      { [path]: [{ ...approval, id, conclusion: "failure" }] },
+      { [path]: [{ ...approval, id, head_sha: "different" }] },
+      { [path]: [{ ...approval, id: 20 }] },
+      { [`${path}/jobs?per_page=1`]: [page([ci])] },
+      { [`${path}/jobs?per_page=1`]: [{ jobs: [], total_count: 1 }] },
+    ]) {
+      const retry = fixture([green], {
+        ...options,
+        pages: { ...options.pages, ...evidence },
+      });
+      assert.equal(await retry.check(), "full");
+      await assert.rejects(
+        retry.finish(initial.id),
+        /source qualification changed|missing approval/,
+      );
+    }
+  }
+  const { jobs } = options.jobs;
+  for (const mixed of [
+    [ci, jobs[1]],
+    [jobs[0], classify],
+  ]) {
+    const retry = fixture([green], { ...options, jobs: page(mixed) });
+    assert.equal(await retry.check(), "full");
+    await assert.rejects(
+      retry.finish(initial.id),
+      /source qualification changed/,
+    );
+  }
+});
+
+test("both gate and classifier jobs must succeed in the first source execution with genuine selection", async () => {
   for (const jobs of [
     { ...page([ci, classify]), total_count: 3 },
     page([ci]),
@@ -441,13 +556,20 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
     const exec = childProcess.execFileSync;
     const pages = JSON.parse(process.env.PAGES);
     const repository = "repos/test/app/";
+    // Simulate a busy queue without sleeping on the runner.
+    let elapsed = 0;
+    Date.now = () => elapsed;
+    require("node:timers/promises").setTimeout = async (_, value) => {
+      elapsed = 36 * 60_000;
+      return value;
+    };
     childProcess.execFileSync = (cmd, args, ...options) => {
       if (cmd !== "gh") return exec(cmd, args, ...options);
       const [action, endpoint] = args;
       if (action !== "api" || !endpoint.startsWith(repository))
         throw new Error("Unexpected gh request: " + args.join(" "));
       const replies = pages[endpoint.slice(repository.length)];
-      const json = JSON.stringify(endpoint.includes("/jobs?") ? replies.shift() : replies[0]);
+      const json = JSON.stringify(replies.length > 1 || endpoint.includes("/jobs?") ? replies.shift() : replies[0]);
       if (!endpoint.includes("/runs?")) return json;
       // Send a history page larger than the default 1 MiB through a real child process.
       return exec(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], {
@@ -461,6 +583,7 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
   const good = [edit(5), edit(1), other, source({ id: 7 })];
   function run({
     history = good,
+    polls = [],
     pull = pr,
     merge = sha,
     confirm,
@@ -487,7 +610,7 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
           CLASSIFIER_ATTEMPT: "1",
           VERIFIED_SOURCE_RUN: confirm,
           PAGES: JSON.stringify(
-            routes([history], {
+            routes([...polls, history], {
               id: 7,
               pull,
               comparisons: [
@@ -506,6 +629,10 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
   const success = run({ pull: lagging });
   assert.equal(success.status, 0, success.stderr);
   assert.equal(success.output, "edit-attempt=1\nsource-run=7\n");
+  const pending = source({ id: 7, status: "in_progress", conclusion: null });
+  const queued = run({ polls: [[pending], [pending]] });
+  assert.equal(queued.status, 0, queued.stderr);
+  assert.equal(queued.output, success.output);
   const outputs = Object.fromEntries(
     success.output
       .trim()

@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
@@ -224,8 +224,7 @@ export function draftFixture(root: string, layout: Layout) {
 }
 
 export async function fixture(t: TestContext, layout: Layout) {
-  const directory = await temporaryDirectory("draft-recovery-", true);
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await testDirectories(t).create("draft-recovery-");
   const root = path.join(directory, "output");
   await mkdir(root);
   return draftFixture(root, layout);

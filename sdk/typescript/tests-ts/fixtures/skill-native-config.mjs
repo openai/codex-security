@@ -65,6 +65,8 @@ await Promise.all([
         send({ id: request.id, result: { exitCode: 0 } });
       } else if (request.method === "turn/start") {
         turnRequest = request;
+        observations.turnPermissions = request.params.permissions;
+        observations.turnSandbox = request.params.sandboxPolicy;
         child.stdin.write(
           JSON.stringify({
             id: "inspect-config",
