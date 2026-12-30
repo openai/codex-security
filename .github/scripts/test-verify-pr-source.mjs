@@ -1,25 +1,24 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, before, after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { checkoutBase, confirmEdit, verifyEdit } from "./verify-pr-source.mjs";
+import { failedChecks } from "./check-ci-results.mjs";
+import { confirmEdit, verifyEdit } from "./verify-pr-source.mjs";
+import {
+  fixtureGit,
+  gitFixtureEnv,
+} from "../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 
+const env = gitFixtureEnv();
 let root, checkout, pr, target, sha;
 before(() => {
   root = mkdtempSync(join(tmpdir(), "ci-source-"));
   checkout = join(root, "shallow");
-  const git = (...args) =>
-    execFileSync("git", args, {
-      cwd: root,
-      encoding: "utf8",
-      input: "",
-    }).trim();
+  const git = (...args) => fixtureGit(root, args);
   git("init", "--quiet", "-b", "main");
-  git("config", "user.name", "CI Fixture");
-  git("config", "user.email", "ci@example.test");
   const tree = git("mktree");
   const base = git("commit-tree", tree, "-m", "base");
   const head = git("commit-tree", tree, "-m", "head");
@@ -80,7 +79,7 @@ function routes(history, options = {}) {
     ...options.current,
   };
   const runs = `actions/workflows/node-ci.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`;
-  const compare = `compare/refs%2Fheads%2Fmain...${pr.base.sha}?per_page=1`;
+  const compare = `compare/refs%2Fheads%2Fmain...${options.pull?.base.sha ?? pr.base.sha}?per_page=1`;
   return {
     "pulls/42": targets,
     [`actions/runs/${id}/jobs?filter=latest&per_page=100`]: [
@@ -600,7 +599,7 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
         cwd: checkout,
         encoding: "utf8",
         env: {
-          ...process.env,
+          ...env,
           GITHUB_REPOSITORY: "test/app",
           GITHUB_BASE_REF: "main",
           GITHUB_SHA: merge,
@@ -613,6 +612,10 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
           PAGES: JSON.stringify(
             routes([...polls, history], {
               id: 7,
+              pull,
+              comparisons: [
+                { base_commit: { sha: pr.base.sha }, status: "behind" },
+              ],
               targets: [{ ...pull, merge_commit_sha: sha }],
             }),
           ),
@@ -622,18 +625,26 @@ test("the classifier and gate qualify a depth-one merge, publish only verified I
     assert.ifError(result.error);
     return { ...result, output: readFileSync(out, "utf8") };
   }
-  assert.equal(
-    checkoutBase({ ...pr, base: { sha: "lagging" } }, sha, checkout),
-    pr.base.sha,
-  );
-  const success = run();
+  const lagging = { ...pr, base: { ...pr.base, sha: "lagging" } };
+  const success = run({ pull: lagging });
   assert.equal(success.status, 0, success.stderr);
   assert.equal(success.output, "edit-attempt=1\nsource-run=7\n");
   const pending = source({ id: 7, status: "in_progress", conclusion: null });
   const queued = run({ polls: [[pending], [pending]] });
   assert.equal(queued.status, 0, queued.stderr);
   assert.equal(queued.output, success.output);
-  const confirmed = run({ confirm: 7 });
+  const outputs = Object.fromEntries(
+    success.output
+      .trim()
+      .split("\n")
+      .map((line) => line.split("=")),
+  );
+  const gate = (result) =>
+    failedChecks({ "classify-changes": { result, outputs } });
+  assert.deepEqual(gate("success"), []);
+  for (const result of ["failure", "cancelled", "skipped"])
+    assert.deepEqual(gate(result), ["classify-changes"]);
+  const confirmed = run({ confirm: outputs["source-run"] });
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.equal(confirmed.output, "");
   const changed = run({ confirm: 3 });

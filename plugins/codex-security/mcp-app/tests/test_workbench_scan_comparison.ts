@@ -423,7 +423,7 @@ test(
       "remote",
       "set-url",
       "origin",
-      "git@git.bücher.example:owner/other",
+      "git@git.bücher.example:owner/project",
     );
     await rejectCompare(explicit, /same repository target/);
     await assert.rejects(save(record), /same repository target/);
@@ -433,7 +433,7 @@ test(
       "remote",
       "set-url",
       "origin",
-      "git@GIT.BÜCHER.EXAMPLE:owner/project",
+      "git@GIT.BÜCHER.EXAMPLE:owner/project.git",
     );
     const comparison = await compare({
       ...explicit,
@@ -454,7 +454,7 @@ test(
       "remote",
       "set-url",
       "origin",
-      "ssh://git@[2001:0db8::1]:22/owner/project",
+      "ssh://git@[2001:0db8::1]:22/owner/project.git",
     );
     assert.deepEqual((await compare(explicit)).summary, comparison.summary);
     git(
@@ -521,15 +521,42 @@ test("SSH URLs decode repository paths once and SCP paths stay literal", () => {
   );
 });
 
+test("only known providers treat .git as a repository alias", () => {
+  for (const host of [
+    "GITHUB.COM",
+    "tenant.ghe.com",
+    "gitlab.com.",
+    "bitbucket.org",
+  ]) {
+    const project = repositoryOrigin(`https://${host}/team/repo`);
+    assert.ok(project);
+    assert.equal(repositoryOrigin(`git@${host}:team/repo.git`), project);
+    assert.notEqual(
+      repositoryOrigin(`https://${host}:8443/team/repo.git`),
+      project,
+    );
+  }
+  for (const host of ["example.test", "github.com.example.test"]) {
+    const project = repositoryOrigin(`https://${host}/team/repo.git`);
+    assert.ok(project);
+    assert.notEqual(repositoryOrigin(`https://${host}/team/repo`), project);
+    assert.equal(
+      repositoryOrigin(`ssh://git@${host}/team/repo%2Egit`),
+      project,
+    );
+  }
+});
+
 test("HTTPS origin matching keeps escaped dot segments distinct", () => {
   const origin = (path: string) =>
-    repositoryOrigin("https://example.test/" + path);
+    repositoryOrigin("https://github.com/" + path);
   for (const segment of ["%2e%2e", "%2E.", ".%2e"]) {
     assert.notEqual(origin(`team/${segment}/repo`), origin("team/../repo"));
     assert.notEqual(origin(`team/${segment}/repo`), origin("repo"));
   }
   assert.notEqual(origin("team/%2e/repo"), origin("team/./repo"));
   assert.notEqual(origin("team/%2e/repo"), origin("team/repo"));
+  assert.ok(origin(".git"));
   assert.notEqual(origin("team/%2e.git"), origin("team/."));
   assert.notEqual(origin("team/%2e%2E.git"), origin("team/.."));
   assert.equal(origin("team/repo%2Ename"), origin("team/repo.name"));
@@ -539,21 +566,21 @@ test("remote matching folds only host names and ignores credentials and default 
   const project = repositoryOrigin("git@example.invalid:Org/project");
   assert.ok(project);
   for (const remote of [
-    "https://user:secret@EXAMPLE.invalid:443/Org/project.git",
+    "https://user:secret@EXAMPLE.invalid:443/Org/project",
     "ssh://git@example.invalid:22/Org/project/",
     "ssh://user@realm@example.invalid/Org/project",
     "user@realm@example.invalid:Org/project",
   ])
     assert.equal(repositoryOrigin(remote), project);
   for (const remote of [
-    "https://example.invalid/org/project.git",
-    "ssh://example.invalid:2022/Org/project.git",
+    "https://example.invalid/org/project",
+    "ssh://example.invalid:2022/Org/project",
   ])
     assert.notEqual(repositoryOrigin(remote), project);
   const interior = "/".repeat(80000);
   assert.equal(
     repositoryOrigin(`https://example.invalid///Org${interior}project.git///`),
-    JSON.stringify(["example.invalid", `Org${interior}project`]),
+    JSON.stringify(["example.invalid", `Org${interior}project.git`]),
   );
   assert.equal(
     repositoryOrigin("[::1]:Org/project"),
@@ -572,10 +599,10 @@ test("remote matching folds only host names and ignores credentials and default 
   );
   assert.equal(
     repositoryOrigin("ssh://git@[::1]:22/Org/project"),
-    repositoryOrigin("https://[::1]/Org/project.git"),
+    repositoryOrigin("https://[::1]/Org/project"),
   );
   for (const remote of [
-    "https://user:secret@GIT.BÜCHER.EXAMPLE:443/Org/project.git",
+    "https://user:secret@GIT.BÜCHER.EXAMPLE:443/Org/project",
     "ssh://git@git.bücher.example:22/Org/project/",
   ])
     assert.equal(repositoryOrigin(remote), unicode);
