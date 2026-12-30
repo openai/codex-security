@@ -5,12 +5,9 @@ import Papa from "papaparse";
 import { z } from "zod";
 import {
   matchDependencies,
-  packagePin,
-  releaseKey,
   sarifAlternative,
   type DependencyAlert,
   type LeadRequest,
-  type InstalledPackage,
 } from "./dependency-leads.js";
 import {
   sourcePrefix,
@@ -18,7 +15,12 @@ import {
   isExternalSource,
 } from "./dependency-sources.js";
 import { ConfigurationError } from "./errors.js";
-import { pythonName } from "./validation/package.js";
+import {
+  type InstalledPackage,
+  packagePin,
+  pythonName,
+  releaseKey,
+} from "./validation/package.js";
 import { sourceFilePath } from "./validation/source-identity.js";
 import { findJavaSource } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
