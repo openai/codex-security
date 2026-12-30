@@ -13,7 +13,6 @@ import {
   symlink,
   unlink,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -625,8 +624,10 @@ test("the protocol rejects the entire selection with a typed reason before execu
   const syntax = ["C:part.ts", "tab\tname.ts", "line\nname.ts"];
   const posix = process.platform !== "win32";
   const input = await fixture(posix ? syntax : []);
+  const external = await temporaryDirectory();
+  await appendFile(join(external, "index.ts"), "external");
   for (const [name, target] of [
-    ["escape", tmpdir()],
+    ["service-a/escape", external],
     ["alias", join(input.repository, "service-a")],
     ["root-alias", input.repository],
   ] as const)
@@ -642,20 +643,32 @@ test("the protocol rejects the entire selection with a typed reason before execu
       scope: { paths: ["missing"] },
     }),
   ).toMatchObject({ code: -32602, data: { reason: "revision_mismatch" } });
+  const selectionError = (path: string) =>
+    protocolError({ ...input, scope: { paths: ["service-b", path] } });
+  const links = ["service-a/escape", "service-a/escape/index.ts"];
+  const linkErrors = () => Promise.all(links.map(selectionError));
+  const existing = await linkErrors();
+  await removeTemporaryDirectory(external);
+  expect(await linkErrors()).toEqual(existing);
+  for (const [index, error] of existing.entries()) {
+    expect(error).toMatchObject({
+      code: -32602,
+      data: { reason: "scope_alias" },
+    });
+    expect(error.message).toContain(links[index]!);
+    expect(error.message).not.toContain(external);
+  }
   for (const [reason, paths] of [
     ["scope_syntax", [...syntax, "../escape"]],
-    ["scope_outside_repository", ["escape"]],
     ["scope_alias", ["alias", "root-alias"]],
     ["scope_missing", ["service-a/index.ts/child"]],
     ["scope_missing", posix ? ["missing", " ", " service-a "] : ["missing"]],
   ] as const) {
     for (const path of paths)
-      expect(
-        await protocolError({
-          ...input,
-          scope: { paths: ["service-b", path] },
-        }),
-      ).toMatchObject({ code: -32602, data: { reason } });
+      expect(await selectionError(path)).toMatchObject({
+        code: -32602,
+        data: { reason },
+      });
   }
   // Naming the parent must not admit a child outside the frozen revision.
   const local = "service-a/local.ts";
@@ -1227,6 +1240,7 @@ test.each([
   { args: ["scan", "--host", "--exclude-path", "generated"] },
   { args: ["scan", ".", "--host"] },
   { args: ["scan", "--host", "--diff"] },
+  { args: ["scan", "--host", "--diff=main", "--diff=other"] },
   { args: ["scan", "--host", "--diff", "main", "--head", "other"] },
   { args: ["patch", "--host", "--create-pr"] },
   { args: ["verify-fix", "finding.md", "--host"] },

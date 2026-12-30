@@ -1,4 +1,4 @@
-import { isRecord } from "./record.js";
+import { isRecord, isStringList } from "./record.js";
 import { nonblank, pathText, text } from "./threat-model-format.js";
 import { threatModelSchemas } from "./threat-model-schema.js";
 import * as z from "zod/v4";
@@ -114,24 +114,18 @@ function validateMarkdownMetadata(model: Record<string, unknown>): void {
   }
 }
 
-function isPathList(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((path) => typeof path === "string")
-  );
-}
-
 function scopeLines(
   scope: unknown,
   label: string,
   field: (value: unknown) => string,
 ): string[] {
-  if (!isRecord(scope) || !isPathList(scope.includePaths))
+  if (!isRecord(scope) || !isStringList(scope.includePaths))
     return [`- ${label}: not recorded`];
   const { includePaths, excludePaths } = scope;
   const paths = (items: string[]) =>
     items.map((value) => pathText(value)).join(", ") || "none";
   const lines = [`- ${label}: ${paths(includePaths)}`];
-  if (isPathList(excludePaths) && excludePaths.length)
+  if (isStringList(excludePaths) && excludePaths.length)
     lines.push(`- ${label} exclusions: ${paths(excludePaths)}`);
   if (typeof scope.summary === "string" && scope.summary)
     lines.push(`- ${label} description: ${field(scope.summary)}`);

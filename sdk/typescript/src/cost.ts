@@ -17,7 +17,7 @@ import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
-import { sessionLines } from "./session-lines.js";
+import { sessionFiles, sessionLines } from "./session-lines.js";
 import {
   addTokenUsage,
   estimateScanCost,
@@ -67,6 +67,7 @@ export type {
   ScanAccountRateLimit,
 } from "./session-usage.js";
 
+export { sessionFiles };
 export {
   addTokenUsage,
   estimateScanCost,
@@ -2863,27 +2864,6 @@ async function readWorkerReceipts(
     }
   } catch (error) {
     if (!isMissingFile(error)) errors.push(error);
-  }
-}
-
-export async function* sessionFiles(directory: string): AsyncGenerator<string> {
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFile(error)) return;
-    throw error;
-  }
-  for (const entry of entries) {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      yield* sessionFiles(path);
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))
-    ) {
-      yield path;
-    }
   }
 }
 
