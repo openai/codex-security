@@ -72,13 +72,6 @@ const APP_FIELDS = {
   "Assigned to": 151,
   "Assignment group": 151,
 };
-const FINDING_FIELDS = [
-  "Risk rating",
-  "CWE category",
-  "Vulnerability ID",
-  "Steps to reproduce",
-  "Technical details",
-];
 
 // AVIT limits count Unicode code points.
 function tooLong(value: string, limit: number): boolean {
@@ -139,26 +132,34 @@ function readTemplate(template: Buffer, path: string) {
   const defaults = rows.next().value ?? [];
   if (headers.length !== defaults.length || !rows.next().done)
     throw new Error("AVIT template must have a header and one application row");
-  const values = new Map(
-    headers.map((header, index) => [
-      header.trim().toUpperCase(),
-      defaults[index]!,
-    ]),
+  const indices = new Map(
+    headers.map((name, index) => [name.trim().toUpperCase(), index]),
   );
-  if (values.size !== headers.length)
+  if (indices.size !== headers.length)
     throw new Error("AVIT template has duplicate column names");
-  for (const field of [...Object.keys(APP_FIELDS), ...FINDING_FIELDS]) {
-    if (!values.has(field.toUpperCase()))
+  function column(field: string) {
+    const index = indices.get(field.toUpperCase());
+    if (index === undefined)
       throw new Error(`AVIT template is missing column '${field}'`);
+    return index;
   }
+  // Check all required columns before validating application values.
+  for (const field of Object.keys(APP_FIELDS)) column(field);
+  const columns = {
+    risk: column("Risk rating"),
+    cwe: column("CWE category"),
+    id: column("Vulnerability ID"),
+    steps: column("Steps to reproduce"),
+    details: column("Technical details"),
+  };
   for (const [field, limit] of Object.entries(APP_FIELDS)) {
-    const value = values.get(field.toUpperCase())!;
+    const value = defaults[column(field)]!;
     if (!hasText(value) || tooLong(value, limit))
       throw new Error(
         `AVIT template '${field}' requires a value of at most ${limit} characters`,
       );
   }
-  return { headers, values };
+  return { headers, defaults, columns };
 }
 
 function narrative(text: string): string {
@@ -173,7 +174,7 @@ export function renderServiceNowAvit(
   template: Buffer,
   path: string,
 ): { contents: Buffer; stderr: string } {
-  const { headers, values } = readTemplate(template, path);
+  const { headers, defaults, columns } = readTemplate(template, path);
   const lines = [row(headers)];
   let missing = 0;
   let warning = "";
@@ -197,23 +198,22 @@ export function renderServiceNowAvit(
       (item) => item.length <= 255 && /^CWE-[0-9]+$/i.test(item),
     );
     const { level } = finding.severity;
-    values.set(
-      "RISK RATING",
+    const values = defaults.slice();
+    values[columns.risk] =
       level === "informational"
         ? "None"
-        : level[0]!.toUpperCase() + level.slice(1),
-    );
-    values.set("CWE CATEGORY", cwe?.toUpperCase() ?? "");
-    values.set("VULNERABILITY ID", cwe ? "" : finding.findingId);
-    values.set("STEPS TO REPRODUCE", narrative(csvCell(steps)));
+        : level[0]!.toUpperCase() + level.slice(1);
+    values[columns.cwe] = cwe?.toUpperCase() ?? "";
+    values[columns.id] = cwe ? "" : finding.findingId;
+    values[columns.steps] = narrative(csvCell(steps));
     const capped = narrative(details);
-    values.set("TECHNICAL DETAILS", capped);
+    values[columns.details] = capped;
     if (capped !== details && chains.length) {
       warning =
         "ServiceNow’s 1,000-character limit shortened Technical details for a finding with an attack chain. See the full scan report for the complete finding." +
         EOL;
     }
-    lines.push(row([...values.values()]));
+    lines.push(row(values));
   }
   return {
     contents: Buffer.from(lines.join("")),

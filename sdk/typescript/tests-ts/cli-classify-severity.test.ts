@@ -141,5 +141,10 @@ test("rejects invalid review counts before lookup or protocol startup", async ()
     );
     expect(err).toContain("an integer from 1 to 10");
   }
+  await expectCliExit(
+    2,
+    ["classify-severity", "--records", "--runs=1", "--runs=10"],
+    deps,
+  );
   expect(classify).not.toHaveBeenCalled();
 });

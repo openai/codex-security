@@ -326,6 +326,7 @@ test("diff selection and normalization use the same inventory snapshot", async (
     ...candidate,
     get locations() {
       // Simulate a refresh after diff selection has read the inventory.
+      assert.equal(fs.readFileSync(inventory, "utf8").trim(), "selected.ts");
       fs.writeFileSync(inventory, "other.ts\n");
       return [{ path: "selected.ts", start_line: 1, role: "sink" }];
     },

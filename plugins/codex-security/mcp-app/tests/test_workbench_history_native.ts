@@ -2,7 +2,7 @@ import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import {
+import fs, {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
@@ -21,7 +21,11 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { filesystemId } from "../src/workbench/git-generation.ts";
 import { macVolumes } from "../src/workbench/mac-volume.ts";
-import { importModule, importPluginSource } from "./import-module.ts";
+import {
+  importModule,
+  importPluginSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { installedPlugin } from "./support/commands.ts";
 import { replaceEnvironment, setEnv } from "./support/environment.ts";
 import { open } from "./workbench-database-fixture.ts";
@@ -339,6 +343,19 @@ for (const missing of ["Git", "the main repository"])
 
       // A new directory can reuse the inode of a deleted checkout.
       const unverified = /Could not verify the checkout/;
+      await t.test("missing birth time blocks checkout history", async (t) => {
+        const stat = fs.statSync;
+        t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+          const info = stat(...args);
+          if (args[0] === linked && info && "birthtimeNs" in info)
+            info.birthtimeNs = 0n;
+          return info;
+        });
+        syncBuiltinMocks(t);
+        const feedback = await scanFeedback(path, second.scanId);
+        assert.deepEqual(feedback.falsePositives, []);
+        await assert.rejects(count(), unverified);
+      });
       db.exec("UPDATE scans SET started_at='2000-01-01T00:00:00Z'");
       await assert.rejects(count(), unverified);
       db.exec("UPDATE scans SET started_at='unknown'");

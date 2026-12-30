@@ -5,7 +5,7 @@ import {
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
 } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
 import { symlinkSync } from "node:fs";
@@ -226,7 +226,7 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
     ],
   });
   const { report } = await run(["draft"]);
-  expect(summarizeDependencyReport(prepareDependencyReport(report))).toContain(
+  expect(renderDependencyReportSummary(report)).toContain(
     "The traced worktree differs from the pinned revision.",
   );
   expect(report.vulnerabilities[0].analyses[0].coverage.searches).toMatchObject(

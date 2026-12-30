@@ -1143,6 +1143,7 @@ describe("GitHub release workflow safeguards", () => {
   test("uses the supported minimum Node runtime for verification and the release runtime for cutting", () => {
     for (const [job, expected] of [
       [protectedReleaseWorkflow.jobs["verify"], "22.22.2"],
+      [protectedReleaseWorkflow.jobs["smoke"], "22.22.2"],
       [releaseCutWorkflow.jobs["cut"], "24.15.0"],
     ] as const) {
       const setup = job!.steps!.find((step) =>
@@ -1546,8 +1547,9 @@ ${script}`,
       "Verify recovered npm release provenance",
     );
     expect(archive.if).toBe("needs.eligibility.outputs.mode == 'recover'");
+    expect(archive["continue-on-error"]).toBeFalsy();
     expect(recover).toMatchObject({
-      needs: ["verify", "test"],
+      needs: ["verify", "smoke", "test"],
       name: recoveryPublisher,
       environment: "npm",
     });
@@ -1567,6 +1569,8 @@ ${script}`,
     const outputs = { "artifact-id": "", "daybreak-artifact-id": "" };
     const run = releaseRunner(root, { needs: { verify: { outputs } } });
     for (const [job, label, key] of [
+      ["smoke", "package", "artifact-id"],
+      ["smoke", "Daybreak package", "daybreak-artifact-id"],
       ["macos-review-items", "package", "artifact-id"],
       ["publish", "package", "artifact-id"],
       ["recover", "package", "artifact-id"],
@@ -1579,6 +1583,8 @@ ${script}`,
       expect(guard.name).toBe(check);
       expect(guard.if).toBe(download.if);
       expect(guard["continue-on-error"]).toBeFalsy();
+      expect(download.uses).toStartWith("actions/download-artifact@");
+      expect(download["continue-on-error"]).toBeFalsy();
       expect(download.with).toMatchObject({
         "artifact-ids": "${{ needs.verify.outputs." + key + " }}",
         "digest-mismatch": "error",
@@ -1594,8 +1600,8 @@ ${script}`,
   test("only prepares the Daybreak artifact for opted-in new releases", () => {
     const verify = protectedReleaseWorkflow.jobs["verify"]!;
     const steps = verify.steps!;
-    const pack = namedStep(
-      steps,
+    const pairedSmoke = namedStep(
+      protectedReleaseWorkflow.jobs["smoke"]!.steps!,
       "Verify Daybreak and side-by-side installation",
     );
     const upload = namedStep(steps, "Upload verified Daybreak package");
@@ -1609,12 +1615,16 @@ ${script}`,
         vars: { PUBLISH_DAYBREAK: flag },
         needs: { eligibility: { outputs: { mode } } },
       };
-      expect(expression(pack.if!, context)).toBe(enabled);
       expect(expression(upload.if!, context)).toBe(enabled);
+      expect(
+        expression(pairedSmoke.if!, {
+          needs: { verify: { outputs: { paired: String(enabled) } } },
+        }),
+      ).toBe(enabled);
     }
     const inspect = namedStep(steps, "Inspect package");
-    expect(inspect.env?.["PACK_DAYBREAK"]).toBe(pack.if);
-    expect(pack.run).toContain("smoke-daybreak.mjs --audit");
+    expect(inspect.env?.["PACK_DAYBREAK"]).toBe(upload.if);
+    expect(pairedSmoke.run).toContain("smoke-daybreak.mjs --audit");
     expect(upload.with).toMatchObject({
       path: "dist/daybreak/*.tgz",
       "if-no-files-found": "error",
@@ -1626,6 +1636,156 @@ ${script}`,
       `\${{ steps.${upload.id}.outputs.artifact-id }}`,
     );
   });
+
+  test("uses the inspected archives throughout the release workflow", () => {
+    const { verify, smoke, publish, recover } = protectedReleaseWorkflow.jobs;
+    const build = verify!.steps!;
+    const inspect = namedStep(build, "Inspect package");
+    const checksums = namedStep(build, "Record inspected archive checksums");
+    const restore = namedStep(
+      build,
+      "Recover the published npm release archive",
+    );
+    expect(build.indexOf(inspect)).toBeLessThan(build.indexOf(restore));
+    expect(build.indexOf(restore)).toBeLessThan(build.indexOf(checksums));
+    for (const label of ["package", "Daybreak package"]) {
+      expect(
+        build.indexOf(namedStep(build, "Upload verified " + label)),
+      ).toBeGreaterThan(build.indexOf(checksums));
+    }
+    expect(smoke!.needs).toBe("verify");
+    expect(smoke!.permissions).toEqual({ contents: "read" });
+    expect(smoke!.environment).toBeUndefined();
+    expect(smoke!.if).toBeUndefined();
+    expect(smoke!.outputs).toBeUndefined();
+    expect(smoke!["continue-on-error"]).toBeFalsy();
+    const installed = smoke!.steps!;
+    expect(
+      installed.some((step) =>
+        step.uses?.startsWith("actions/upload-artifact@"),
+      ),
+    ).toBe(false);
+    const steps = publish!.steps!;
+    const compare = namedStep(steps, "Check inspected archive checksums");
+    const isGuard = (step: WorkflowStep) => step.name === compare.name;
+    expect(installed.filter(isGuard)).toEqual([compare, compare]);
+    const before = installed.findIndex(isGuard);
+    const after = installed.findLastIndex(isGuard);
+    const paired = "Verify Daybreak and side-by-side installation";
+    const daybreak = namedStep(installed, "Download verified Daybreak package");
+    for (const name of [
+      "Check installed SDK",
+      "Smoke test package",
+      "Check Action against the release candidate",
+      paired,
+    ]) {
+      const check = namedStep(installed, name);
+      expect(check.if).toBe(name === paired ? daybreak.if : undefined);
+      expect(check["continue-on-error"]).toBeFalsy();
+      expect(installed.indexOf(check)).toBeGreaterThan(before);
+      expect(installed.indexOf(check)).toBeLessThan(after);
+      for (const job of [verify!, publish!, recover!]) {
+        expect(job.steps!.some((step) => step.name === name)).toBe(false);
+      }
+    }
+    const recovery = recover!.steps!;
+    const audit = namedStep(
+      recovery,
+      "Verify recovered npm release provenance",
+    );
+    expect(recovery.filter(isGuard)).toEqual([compare]);
+    expect(recovery.findIndex(isGuard)).toBeLessThan(recovery.indexOf(audit));
+    const macos = protectedReleaseWorkflow.jobs["macos-review-items"]!.steps!;
+    const exercise = namedStep(
+      macos,
+      "Exercise packaged review items on macOS arm64",
+    );
+    const macGuard = namedStep(macos, "Check inspected SDK checksum");
+    expect(macGuard.run).toBe(compare.run);
+    expect(macGuard.if).toBeUndefined();
+    expect(macGuard["continue-on-error"]).toBeFalsy();
+    expect(
+      macos.slice(macos.indexOf(exercise) - 1, macos.indexOf(exercise) + 2),
+    ).toEqual([macGuard, exercise, macGuard]);
+    for (const jobSteps of [installed, steps, recovery]) {
+      const lastDownload = jobSteps.findLastIndex((step) =>
+        step.uses?.startsWith("actions/download-artifact@"),
+      );
+      expect(lastDownload).toBeLessThan(jobSteps.findIndex(isGuard));
+    }
+    const reinspect = namedStep(
+      steps,
+      "Reinspect release archives without executing them",
+    );
+    expect(steps.indexOf(compare)).toBeLessThan(steps.indexOf(reinspect));
+    expect(steps.indexOf(reinspect)).toBeLessThan(
+      steps.findIndex((step) => step.run?.startsWith("npm publish ")),
+    );
+    for (const guard of [inspect, checksums, compare, reinspect]) {
+      expect(guard.if).toBeUndefined();
+      expect(guard["continue-on-error"]).toBeFalsy();
+    }
+    expect(reinspect.run).toBe(inspect.run);
+    expect(reinspect.env?.["PACK_DAYBREAK"]).toBe("false");
+    const commands = inspect
+      .run!.split("\n")
+      .filter((line) => line.includes("check-package.mjs"));
+    expect(commands).toHaveLength(2);
+    expect(commands.every((line) => line.endsWith('"$contract"'))).toBe(true);
+  });
+
+  test.each([false, true])(
+    "checks release archive checksums (paired=%s)",
+    (paired) => {
+      const root = directories.create("release copies ");
+      const paths = ["dist/sdk.tgz"];
+      if (paired) paths.push("dist/daybreak/paired.tgz");
+      for (const path of paths) writeSource(root, path, "original");
+      const run = releaseRunner(root, {
+        vars: { PUBLISH_DAYBREAK: String(paired) },
+        needs: { eligibility: { outputs: { mode: "publish" } } },
+      });
+      const record = () => run(protectedReleaseWorkflow, "verify", "checksums");
+      const recorded = record();
+      expect(recorded.status, recorded.stderr).toBe(0);
+      const verify = protectedReleaseWorkflow.jobs["verify"]!;
+      const outputs = bindValues(
+        {
+          checksum: verify.outputs!["checksum"],
+          "daybreak-checksum": verify.outputs!["daybreak-checksum"],
+        },
+        { steps: { checksums: { outputs: recorded.outputs } } },
+      );
+      const downloaded = releaseRunner(root, {
+        needs: { verify: { outputs: { ...outputs, paired: String(paired) } } },
+      }).bind(null, protectedReleaseWorkflow);
+      const check = (overrides = {}, hash = "") =>
+        downloaded(
+          "publish",
+          "Check inspected archive checksums",
+          overrides,
+          hash,
+        );
+      const checkMac = () =>
+        downloaded("macos-review-items", "Check inspected SDK checksum");
+      expect(check().status).toBe(0);
+      const failed = 'sha256sum() { echo "$CHECKSUM"; return 1; }';
+      expect(check({}, failed).status).not.toBe(0);
+      expect(checkMac().status).toBe(0);
+      expect(check({ CHECKSUM: "" }).status).not.toBe(0);
+      if (paired) expect(check({ DAYBREAK_CHECKSUM: "" }).status).not.toBe(0);
+      for (const path of paths) {
+        writeSource(root, path, "replaced");
+        expect(check().status).not.toBe(0);
+        // macOS only downloads and exercises the SDK, including in paired releases.
+        expect(checkMac().status === 0).toBe(path !== "dist/sdk.tgz");
+        writeSource(root, path, "original");
+      }
+      writeSource(root, "dist/extra.tgz", "original");
+      expect(record().status).not.toBe(0);
+      expect(check().status).not.toBe(0);
+    },
+  );
 
   test("revalidates the protected tag before each npm publish and verifies Daybreak first when paired", () => {
     const steps = protectedReleaseWorkflow.jobs["publish"]!.steps!;
@@ -1735,6 +1895,7 @@ npm() {
     expect(jobs["test"]?.env).toEqual(jobs["verify"]?.env);
     expect(jobs["publish"]?.needs).toEqual([
       "verify",
+      "smoke",
       "test",
       "macos-review-items",
     ]);

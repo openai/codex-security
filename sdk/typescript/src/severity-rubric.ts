@@ -55,7 +55,7 @@ export async function readSeverityRubricFile(
 }
 
 export const bundledSeverityRubric = Object.freeze(
-  rubricSnapshot({ markdown: defaultSeverityRubric, revision: 1 }),
+  rubricSnapshot({ markdown: defaultSeverityRubric, revision: 2 }),
 );
 
 /** Resolve once per operation; callers retain this snapshot for retries and workers. */

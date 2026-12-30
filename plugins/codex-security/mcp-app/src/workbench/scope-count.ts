@@ -1,3 +1,5 @@
+import { isDecimalField, parseContractJson } from "../contract-json";
+import { asRecord, isArray, stringValues } from "../record";
 import type { DatabaseSync } from "node:sqlite";
 import { asciiJson } from "../helpers/json";
 import { readCompletionFile } from "./completion-binding";
@@ -17,12 +19,12 @@ export function scopeCount(db: DatabaseSync, id: string, dir: string) {
     .get(id);
   if (!row) return null;
   try {
-    const [target, json] = JSON.parse(String(row.data));
-    const recipe = JSON.parse(json);
-    if (recipe?.target?.kind !== "paths") return null;
-    const repositories = [target, recipe.repository].filter(
-      (value): value is string => typeof value === "string",
-    );
+    const data: unknown = JSON.parse(String(row.data));
+    if (!isArray(data) || typeof data[1] !== "string") return null;
+    const recipe = asRecord(JSON.parse(data[1]));
+    if (asRecord(recipe?.target)?.kind !== "paths") return null;
+    const repositories = stringValues([data[0], recipe?.repository]);
+    if (!repositories.length) return null;
     const max = Math.max(
       ...repositories.map((repo) => maximumLength(id, repo)),
     );
@@ -32,18 +34,15 @@ export function scopeCount(db: DatabaseSync, id: string, dir: string) {
       max,
     );
     if (!bytes) return null;
-    const report = JSON.parse(
-      new TextDecoder("utf8", { fatal: true }).decode(bytes),
-      (key, item: unknown, context?: { source?: string }) =>
-        key === "count" && !/^-?\d+$/u.test(context?.source ?? "")
-          ? null
-          : item,
-    );
+    const report = asRecord(parseContractJson(bytes));
     return report?.scanId === id &&
+      typeof report.repository === "string" &&
+      typeof report.count === "number" &&
       repositories.includes(report.repository) &&
+      !isDecimalField(report, "count") &&
       Number.isSafeInteger(report.count) &&
       report.count >= 0
-      ? Number(report.count)
+      ? report.count
       : null;
   } catch {
     // Keep the previous estimate when the receipt is unusable.

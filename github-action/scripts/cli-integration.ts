@@ -13,9 +13,8 @@ import { parseInputs, scanArguments } from '../src/inputs.ts';
 import { asRecord, isRecord } from '../src/json.ts';
 import { parseSarif } from '../src/sarif.ts';
 import { analyzeResults } from '../src/results.ts';
-import { captureRunnerPath, checkSandbox, prepareLegacyCli, runtimeEnvironment, scanCredentials, SandboxUnavailableError, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, runtimeEnvironment, scanCredentials, SandboxUnavailableError, SUPPORTED_CLI_VERSION, writeNodeLauncher } from '../src/runtime.ts';
 import { initGitFixture } from '../tests/fixtures.ts';
-import runtimeManifest from '../runtime/package.json' with { type: 'json' };
 
 const [candidatePackage, candidateVersion] = process.argv.slice(2);
 assert.ok(process.argv.length === 2 || process.argv.length === 4,
@@ -25,7 +24,7 @@ const cliPackage = candidatePackage === undefined
   : resolve(candidatePackage);
 const installed = JSON.parse(await readFile(join(cliPackage, 'package.json'), 'utf8'));
 assert.equal(installed.name, '@openai/codex-security');
-assert.equal(installed.version, candidateVersion ?? runtimeManifest.dependencies['@openai/codex-security']);
+assert.equal(installed.version, candidateVersion ?? SUPPORTED_CLI_VERSION);
 const cli = join(cliPackage, 'bin/codex-security.mjs');
 const root = await mkdtemp(join(await realpath(tmpdir()), 'codex-action-cli-test-'));
 try {
@@ -41,10 +40,7 @@ try {
     return {root, home, codexHome: join(home, '.codex'), stateDirectory: join(home, 'state'),
       runnerPath, runnerTrackingId: 'synthetic-cli-job', runnerLibraryPath: libraryPath};
   }
-  const pathsForInstall = runtimePaths(home);
-  const legacyPython = await prepareLegacyCli(cliPackage, repository, pathsForInstall, runtimeEnvironment(pathsForInstall));
-  if (candidatePackage !== undefined) assert.equal(legacyPython, false);
-  const runtime = {...pathsForInstall, legacyPython};
+  const runtime = runtimePaths(home);
   const env = runtimeEnvironment(runtime);
   const stripped = {...env, LD_LIBRARY_PATH: undefined};
   await mkdir(runtime.codexHome, {recursive: true, mode: 0o700});
@@ -182,7 +178,7 @@ try {
     const endpoint = `http://127.0.0.1:${address.port}`;
     for (const provider of ['openai', 'amazon-bedrock'] as const) {
       requests.length = 0;
-      const paths = {...runtimePaths(join(root, 'home-' + provider)), legacyPython};
+      const paths = runtimePaths(join(root, 'home-' + provider));
       await mkdir(paths.codexHome, {recursive: true, mode: 0o700});
       const credentials = scanCredentials(provider, {
         OPENAI_API_KEY: 'synthetic-openai', CODEX_API_KEY: 'synthetic-fallback',
@@ -302,6 +298,7 @@ try {
       '--', 'node', '--input-type=module', '-e', `
         import assert from 'node:assert/strict';
         import { readFileSync, writeFileSync } from 'node:fs';
+        assert.equal(process.env.PYTHON, undefined);
         const [source, outside, workspace, mode] = process.argv.slice(1);
         assert.equal(readFileSync(source, 'utf8'), 'export const example = 1;\\n');
         const denied = error => ['EACCES', 'EPERM', 'EROFS'].includes(error.code);
@@ -327,11 +324,8 @@ try {
   const scopesFile = join(root, 'scopes.json');
   const inventory = join(root, 'source.jsonl');
   await writeFile(scopesFile, JSON.stringify(deep.target.paths));
-  const legacy = join(cliPackage, '_bundled_plugin/scripts/generate_rank_input.py');
-  const [cmd, script] = existsSync(legacy)
-    ? [join(root, 'bin', 'python3'), legacy]
-    : [nodeLauncher, join(cliPackage, '_bundled_plugin/mcp/helpers.mjs')];
-  execFileSync(cmd, [script, 'make-repo-scope-input', '--repo', repository, '--scopes-file', scopesFile, '--out', inventory],
+  const script = join(cliPackage, '_bundled_plugin/mcp/helpers.mjs');
+  execFileSync(nodeLauncher, [script, 'make-repo-scope-input', '--repo', repository, '--scopes-file', scopesFile, '--out', inventory],
     {cwd: repository, env: stripped});
   const files = (await readFile(inventory, 'utf8')).trim().split('\n').map(row => JSON.parse(row).path);
   assert.deepEqual(files.sort(), literalFiles.sort());
