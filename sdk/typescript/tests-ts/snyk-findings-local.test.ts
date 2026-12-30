@@ -247,6 +247,15 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
   expect((await prepare(url, url + "-second")).matchesRepositoryRemote).toBe(
     true,
   );
+  fixture.git("remote", "set-url", "second", remote + ".git");
+  expect((await prepare(url, url + ".git")).matchesRepositoryRemote).toBe(true);
+  const reader = {
+    ...normalizeSnykSarif(report(url + ".git")),
+    sourceRepositoryUrl: url,
+  };
+  await expect(fixture.prepareNormalized(reader)).rejects.toThrow(
+    "does not match the normalized finding source",
+  );
   fixture.git("remote", "set-url", "second", project);
   expect(
     (await prepare(url, "git@github.com:example/project.git"))

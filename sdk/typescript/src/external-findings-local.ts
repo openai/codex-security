@@ -1241,10 +1241,12 @@ export async function prepareLocalImport(
       checkmarx.projections.has(finding),
   );
   const mixed = projected.length > 0 && readerSources.length > 0;
+  const snykSource =
+    provider === "snyk" ? current.sourceRepositoryUrl : undefined;
   const collectNative =
     mixed ||
     normalizedSource ||
-    (provider === "snyk" && current.sourceRepositoryUrl) ||
+    snykSource ||
     (!parsedInput &&
       (readerSources.some(({ url }) => azureSourcePath(url)) ||
         current.findings.some(({ evidence }) =>
@@ -1672,8 +1674,8 @@ export async function prepareLocalImport(
     // Preserve reader display fields while validating their complete native evidence.
     for (const { evidence } of current.findings)
       validateExternalEvidence(structuredClone(evidence), "local");
-  } else if (provider === "snyk" && current.sourceRepositoryUrl) {
-    for (const url of [current.sourceRepositoryUrl, ...known])
+  } else if (snykSource) {
+    for (const url of [snykSource, ...known])
       if (!sources.has(url)) sources.set(url, { url });
     if (!sameRepositories(sources.keys()))
       throw new CodexSecurityError(
@@ -1693,7 +1695,7 @@ export async function prepareLocalImport(
   }
   const ordinarySources = [...sources.values()];
   if (ordinarySources.some(({ url }) => azureSourcePath(url))) {
-    const declared = azureSourcePath(sourceRepositoryUrl);
+    const declared = azureSourcePath(sourceRepositoryUrl ?? snykSource);
     if (provider === "snyk" && !parsedInput && !current.findings.length) {
       const collection = asRecord(current.report?.["collection"]);
       const url = snykTargetRepository(asRecord(collection?.["target"]));
