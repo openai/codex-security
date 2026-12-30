@@ -954,10 +954,17 @@ private to you by default.
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
 the archive uses a short sibling name starting with `.previous-` and a hash of the
-original filename. Use the same option to scan into a directory whose earlier results
-you deleted or moved. Both the configured output directory and `--output-dir` support this option. Use `--dry-run` to preview the move. The summary shows the saved directory. Use `scans` to list saved runs and `findings` to list their findings.
+original filename. Both the configured output directory and `--output-dir` support
+this option. Use `--dry-run` to preview the move. The summary shows the saved
+directory. Use `scans` to list saved runs and `findings` to list their findings.
+You can export the archived results by the original scan ID.
 
-After `--archive-existing`, you can export the previous scan by its original ID.
+If you deleted the results, use `--archive-existing` to reuse the empty directory.
+The previous scan stays in history, but its files are unavailable for export.
+If you moved the results yourself, restore them to the original directory before
+archiving to keep them available by scan ID. The CLI refuses to reuse an empty
+directory if a sibling with an archive name contains the previous scan's
+manifest or the manifest cannot be read.
 
 Scans also attempt to write SARIF to `<scan-dir>/exports/results.sarif`. If that
 optional export fails, the scan can still complete. Use the

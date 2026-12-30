@@ -1,5 +1,11 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
@@ -8,6 +14,7 @@ import {
   workbenchCommand,
 } from "./support/workbench-command.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
+import { copyCompletedScanFixture } from "./plugin-root.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, writeJson } from "./support/json.js";
 import { main } from "../src/cli.js";
@@ -103,19 +110,14 @@ test("--archive-existing reuses an output directory after its results were delet
   const fixture = await startDraftScan();
   await fixture.run("complete-scan");
   const { repository, scanDir, scanId } = fixture;
-  // Neither another scan's results nor an unrelated folder hold this scan.
-  const other = scanDir + ".previous-other";
-  await rename(scanDir, other);
-  const manifest = join(other, "scan-manifest.json");
-  const saved = await readFile(manifest, "utf8");
-  await writeFile(manifest, saved.replaceAll(scanId, randomUUID()));
+  await rm(scanDir, { recursive: true });
+  await copyCompletedScanFixture(scanDir + ".previous-other", "completed-scan");
   await mkdir(scanDir + ".previous-notes", { mode: 0o700 });
   await mkdir(scanDir, { mode: 0o700 });
 
-  const next = await fixture.workbench([
-    ...scanRegistrationArguments(repository, scanDir),
-    "--archive-existing",
-  ]);
+  const args = scanRegistrationArguments(repository, scanDir);
+  await expect(fixture.workbench(args)).rejects.toThrow("--archive-existing");
+  const next = await fixture.workbench([...args, "--archive-existing"]);
 
   const archived = next["archivedScanDir"] as string;
   expect(await readdir(archived)).toEqual([]);
