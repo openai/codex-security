@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import {
   tenableReportFormat,
@@ -808,7 +809,7 @@ export async function selectLocalImportRepository(
     return { dev, ino, birthtimeNs, pointer };
   }
   const git = await gitIdentity(requested);
-  return async (repository: string) => {
+  const verifyRepository = async (repository: string) => {
     const destination = await inspect(repository);
     // Filesystems can immediately recycle a deleted directory's inode.
     if (
@@ -821,6 +822,16 @@ export async function selectLocalImportRepository(
         `Repository path changed while reading external findings: ${requested}`,
       );
   };
+  // A saved review must identify the same physical checkout across processes.
+  verifyRepository.identity = hash(
+    "sha256",
+    JSON.stringify(
+      [requested, selected.dev, selected.ino, selected.birthtimeNs, git],
+      (_, value: unknown) =>
+        typeof value === "bigint" ? String(value) : value,
+    ),
+  );
+  return verifyRepository;
 }
 
 /** @internal Resolve and protect the local checkout and workbench state directory. */
@@ -829,7 +840,7 @@ async function localContext<Mode extends "read" | "import">(
   dependencies: LocalExternalImportDependencies,
   mode: Mode,
 ) {
-  const { signal } = dependencies;
+  const { signal, runWorkbench: execute = runWorkbench } = dependencies;
   signal?.throwIfAborted();
   const environment = workbenchEnvironment(
     dependencies.environment ?? process.env,
@@ -915,7 +926,6 @@ async function localContext<Mode extends "read" | "import">(
       return roots;
     }
     return async () => {
-      const execute = dependencies.runWorkbench ?? runWorkbench;
       if (!verify)
         return abortable(() => execute(options, [command], payload), signal);
       const roots = await verifyDestination();
@@ -1824,43 +1834,52 @@ function preparedLocalStorage(
   matches: (options: CheckoutOptions) => Promise<boolean>,
 ): PreparedLocalExternalImport {
   signal?.throwIfAborted();
+  // prepare captures the evidence as JSON. Give the preview the owned rows
+  // and keep only their keys and the summary inputs for later acknowledgments.
+  const disposition = externalImportDisposition(current);
+  const keys = current.findings.map(({ source_finding_id }) =>
+    findingKey(provider, source_finding_id),
+  );
+  const metadata = { ...current, findings: [] };
   const preview = {
-    ...cloneImportPreview(current),
+    ...cloneImportPreview(metadata),
+    findings: current.findings,
     repository,
     source: { provider, source_key: sourceKey },
   };
-  const store = prepare(
-    "store-external-findings",
-    {
-      provider,
-      sourceKey,
-      read: current.read,
-      excluded: current.excluded,
-      report: reportForJson(current.report),
-      provenance,
-      findings: current.findings.map(({ source_finding_id, evidence }) => ({
-        source_finding_id,
-        evidence,
-      })),
-    },
-    async (options) => {
-      if ((await matches(options)) !== matchesRepositoryRemote)
-        throw new InvalidTargetError(
-          "The checkout's Git remotes changed after preview. Review the import again.",
-        );
-    },
-  );
+  const store =
+    disposition === "ready" &&
+    prepare(
+      "store-external-findings",
+      {
+        provider,
+        sourceKey,
+        read: current.read,
+        excluded: current.excluded,
+        report: reportForJson(current.report),
+        provenance,
+        findings: current.findings.map(({ source_finding_id, evidence }) => ({
+          source_finding_id,
+          evidence,
+        })),
+      },
+      async (options) => {
+        if ((await matches(options)) !== matchesRepositoryRemote)
+          throw new InvalidTargetError(
+            "The checkout's Git remotes changed after preview. Review the import again.",
+          );
+      },
+    );
   return {
     matchesRepositoryRemote,
     preview,
     async import() {
       signal?.throwIfAborted();
-      const disposition = externalImportDisposition(current);
       if (disposition === "failed")
-        throw new NoPublishableFindingsError(cloneImportPreview(current));
-      const { excluded, ...metadata } = importSummary(current);
-      const summary = { repository, ...metadata, excluded };
-      if (disposition !== "ready") {
+        throw new NoPublishableFindingsError(cloneImportPreview(metadata));
+      const { excluded, ...details } = importSummary(metadata);
+      const summary = { repository, ...details, ready: keys.length, excluded };
+      if (!store) {
         return {
           ...summary,
           findings: [],
@@ -1870,19 +1889,15 @@ function preparedLocalStorage(
       const { importId, findings, counts } = storeReply.parse(await store());
       checkRows(findings, repository);
       if (
-        findings.length !== current.findings.length ||
+        findings.length !== keys.length ||
         counts.created + counts.updated + counts.unchanged !==
           findings.length ||
-        findings.some((row, index) => {
-          const id = current.findings[index]?.source_finding_id;
-          return (
-            id === undefined ||
+        findings.some(
+          (row, index) =>
             row.provider !== provider ||
             row.sourceKey !== sourceKey ||
-            findingKey(provider, row.sourceFindingId) !==
-              findingKey(provider, id)
-          );
-        })
+            findingKey(provider, row.sourceFindingId) !== keys[index],
+        )
       )
         throw new CodexSecurityError(
           "Workbench did not acknowledge the imported findings.",

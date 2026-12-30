@@ -64,14 +64,18 @@ function parseEvidence(json: string): ExternalFindingInput["evidence"] {
   return parseJson(json) as ExternalFindingInput["evidence"];
 }
 
-function fromRow(repository: string, row: Record<string, unknown>) {
+function fromRow(
+  repository: string,
+  row: Record<string, unknown>,
+  evidence = parseEvidence(String(row.evidence_json)),
+) {
   return {
     id: String(row.id),
     repository,
     provider: String(row.provider),
     sourceKey: String(row.source_key),
     sourceFindingId: String(row.source_finding_id),
-    evidence: parseEvidence(String(row.evidence_json)),
+    evidence,
     assessment: { state: "not_assessed" as const },
     version: Number(row.version),
     createdAt: String(row.created_at),
@@ -219,22 +223,20 @@ export function storeExternalFindings(
        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
        ON CONFLICT(id) DO UPDATE SET evidence_json = excluded.evidence_json,
          version = external_source_reports.version + 1, updated_at = excluded.updated_at
-       RETURNING *`,
+       RETURNING id, repository, provider, source_key, source_finding_id, version, created_at, updated_at`,
       );
       const findings = entries.map((entry) => {
         const id = storedIds.get(entry.key) ?? entry.id(repository);
         const previous = stored.get(id);
+        const evidence = parseEvidence(entry.evidenceJson);
         if (previous && previous.provenance_json === provenanceJson) {
-          const finding = fromRow(input.repository, previous);
-          if (
-            previous.evidence_json === entry.evidenceJson ||
-            isDeepStrictEqual(
-              finding.evidence,
-              parseEvidence(entry.evidenceJson),
-            )
-          ) {
+          const old =
+            previous.evidence_json === entry.evidenceJson
+              ? evidence
+              : parseEvidence(String(previous.evidence_json));
+          if (isDeepStrictEqual(old, evidence)) {
             counts.unchanged++;
-            return finding;
+            return fromRow(input.repository, previous, old);
           }
         }
         const row = write.get(
@@ -248,7 +250,7 @@ export function storeExternalFindings(
           timestamp,
         )!;
         counts[previous ? "updated" : "created"]++;
-        return fromRow(input.repository, row);
+        return fromRow(input.repository, row, evidence);
       });
       const member = database.prepare(
         "INSERT INTO external_finding_import_members (import_id, position, finding_id, version) VALUES (?, ?, ?, ?)",
