@@ -769,6 +769,9 @@ test.each([
   ["RubyGems", "1.16.1-java", "1.16.2", true],
   ["RubyGems", "1.16.2-rc1-java", "1.16.2", true],
   ["RubyGems", "1.16.2-javascript", "1.16.2", true],
+  ["RubyGems", "1.16.2-arm64-javascript", "1.16.2", true],
+  ["RubyGems", "1.16.2-arm64", "1.16.2", true],
+  ["RubyGems", "1.16.2-arm64-java-1..8", "1.16.2", undefined],
   ["RubyGems", "1.16.2-universal-java-1.8", "1.16.2", false],
   ["RubyGems", "1.0_1", "2.0", undefined],
   ["RubyGems", "1.0" + "-java".repeat(1000) + "!", "1.0", undefined],
@@ -793,6 +796,11 @@ test.each([
   ["NuGet", "4.7.0.0", "4.7"],
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
   ["RubyGems", "1.16.2-rc1-wasm32-wasi", "1.16.2-rc1"],
+  ["RubyGems", "1.16.2-rc1-linux", "1.16.2.pre.rc1"],
+  ["RubyGems", "1.16.2-Beta2-darwin", "1.16.2.pre.Beta2"],
+  ["RubyGems", "1.16.2-alpha1-linux", "1.16.2.pre.alpha1"],
+  ["RubyGems", "1.16.2-preview7-linux", "1.16.2.pre.preview7"],
+  ["RubyGems", "1.16.2.pre.rc1-loongarch64-linux-gnu", "1.16.2-rc1"],
   // Bundler lockfile entries for libv8, sys-proctable and aws_assume_role.
   ["RubyGems", "3.16.14.15-universal.x86_64-darwin-15", "3.16.14.15"],
   ["RubyGems", "1.1.5-universal-solaris", "1.1.5"],
@@ -844,12 +852,42 @@ test.each([
   "aix",
   "cygwin",
   "netbsdelf",
+  "linux",
+  "linux-musl",
+  "darwin",
+  "darwin-21",
+  "freebsd",
+  "mingw32",
+  "mswin32",
+  "mswin64-100",
+  "x64-mingw-ucrt",
+  "universal-darwin",
+  "universal.x86_64-darwin-15",
+  "x86_64h-darwin",
+  "powerpc64le-linux",
+  "ppc64le-linux",
+  "s390x-linux-gnu",
+  "alpha-linux-gnu",
+  "hppa-linux-gnu",
+  "loongarch64-linux-gnu",
+  "m68k-linux-gnu",
+  "mipsel-linux-gnu",
+  "sh4-linux",
+  "armhf-linux",
+  "armel-linux",
+  "armv7hl-linux",
+  "aarch64_be-linux",
+  "arm64_32-darwin",
+  "arm64-java",
+  "x86-java1.6",
+  "x86_64-java-1.8",
 ])(
   "a RubyGems %s platform suffix preserves advisory boundaries and prereleases",
   (platform) => {
     const entry = ecosystemRange([{ introduced: "1.2.3" }, { fixed: "1.2.4" }]);
     const affected = (v: string) =>
       affectedByOsvEntry("RubyGems", v + "-" + platform, entry);
+    expect(affected("1.2.3-rc1")).toBe(false);
     expect(affected("1.2.3")).toBe(true);
     expect(affected("1.2.4-rc1")).toBe(true);
     expect(affected("1.2.4")).toBe(false);
@@ -956,6 +994,7 @@ test.each([
   ["nuget", "NuGet", "< 13.0.1", "12.0.3", "13.0.1"],
   ["nuget", "NuGet", "> 2.0, <= 3.0", "3.0", "2.0"],
   ["rubygems", "RubyGems", ">= 7.0.0.0, <= 7.0.2.1", "7.0.2.1", "7.0.2.2"],
+  ["rubygems", "RubyGems", "< 1.2.4", "1.2.4-rc1-linux", "1.2.4-arm64-java"],
   ["composer", "Packagist", "< 1.9.1", "1.9.1-RC1", "v1.9.1"],
   ["go", "Go", "< 0.17.0", "v0.16.0", "v0.17.0"],
   ["go", "Go", "< 17.06.0-ce", "v17.5.0", "v28.5.2+incompatible"],
