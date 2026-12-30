@@ -4,7 +4,7 @@ import { workerDigests } from "./instruction-digest";
 import { loadedPluginVersion } from "./running-scan";
 import { join, resolve } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { asRecord, isRecord } from "../record";
+import { asRecord, isRecord, isStringList } from "../record";
 import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
@@ -18,6 +18,7 @@ import type {
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
 import {
+  expectedCoverageMode,
   registeredDiffPaths,
   registeredPathSelection,
   scanContract,
@@ -84,27 +85,7 @@ type CompletionRow = ReturnType<typeof readCompletion> & {
   worker_digests?: SQLOutputValue;
 };
 export type CompletionScan = ScanRow & Partial<CompletionRow>;
-
-export function expectedCoverageMode(scan: CompletionScan) {
-  if (scan.mode === "diff") {
-    switch (scan.diff_target_kind) {
-      case "commit":
-        return "commit";
-      case "range":
-        return "branch_diff";
-      case "working_tree":
-        return "working_tree";
-      default:
-        throw new Error(
-          "This migrated diff scan does not have a validated change set.",
-        );
-    }
-  }
-  const target = scanRecipe(scan)?.target;
-  if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
-    return "scoped_path";
-  return scan.mode === "deep" ? "deep_repository" : "repository";
-}
+export { expectedCoverageMode };
 
 export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = scanRecipe(scan);
@@ -176,14 +157,15 @@ export function workbenchCompletionBinding(
   completedAt: string,
   manifest?: unknown,
 ): CompletionBinding {
-  const contract = scanContract(scan);
+  const recipe = scanRecipe(scan);
+  const contract = scanContract(scan, recipe);
   const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
   const saved = asRecord(asRecord(manifest)?.scan);
   const sealed =
     Array.isArray(saved?.artifacts) && saved.artifacts.length > 0
       ? saved
       : undefined;
-  const coverageMode = expectedCoverageMode(scan);
+  const coverageMode = expectedCoverageMode(scan, recipe);
   const target = completionTarget(scan, contract.target, sealed);
   const version = loadedPluginVersion();
   // A pre-existing seal without measurements must remain byte-for-byte intact.
@@ -196,10 +178,7 @@ export function workbenchCompletionBinding(
     (!sealed || (producer && "instructionDigests" in producer))
   ) {
     const workers: unknown = JSON.parse(String(scan.worker_digests ?? "[]"));
-    if (
-      !Array.isArray(workers) ||
-      !workers.every((value) => typeof value === "string")
-    )
+    if (!isStringList(workers))
       throw new SealedContractError(
         "Expected an array of worker instruction digests.",
       );

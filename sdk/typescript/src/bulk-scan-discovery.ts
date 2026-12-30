@@ -41,7 +41,6 @@ const GITHUB_REPOSITORIES_QUERY = `
 
 interface GitHubRepository {
   fullName: string;
-  url: string;
   revision: string;
 }
 
@@ -149,7 +148,6 @@ export async function runBulkScanWizard(
   prompt.write("\nFinding active repositories...\n");
   const discovered = await discoverGitHubRepositories(
     github,
-    githubHost,
     owner,
     dependencies.now() - 90 * 86_400_000,
     signal,
@@ -236,9 +234,9 @@ export async function runBulkScanWizard(
       }
     }
     const inventory = `${Papa.unparse(
-      repositories.map(({ fullName, url, revision }) => ({
+      repositories.map(({ fullName, revision }) => ({
         id: repositoryId(fullName),
-        repository: url,
+        repository: `https://${githubHost}/${fullName}.git`,
         revision,
       })),
     )}\n`;
@@ -292,7 +290,7 @@ async function selectGitHubRepositories(
   repositories: GitHubRepository[],
   prompt: BulkScanPrompt,
   signal?: AbortSignal,
-): Promise<GitHubRepository[]> {
+) {
   const allLabel =
     repositories.length === 1
       ? "All repositories"
@@ -323,13 +321,11 @@ async function selectGitHubRepositories(
 
 async function discoverGitHubRepositories(
   github: Octokit,
-  host: string,
   owner: string,
   cutoff: number,
   signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
-  const repositories: GitHubRepository[] = [];
-  const seen = new Set<string>();
+  const repositories = new Map<string, GitHubRepository>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
 
@@ -346,18 +342,17 @@ async function discoverGitHubRepositories(
 
     for (const repository of connection.nodes) {
       if (!repository?.pushedAt) continue;
-      if (Date.parse(repository.pushedAt) < cutoff) return repositories;
+      if (Date.parse(repository.pushedAt) < cutoff)
+        return [...repositories.values()];
       if (!repository.defaultBranchRef?.target) continue;
       const key = repository.nameWithOwner.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      repositories.push({
+      if (repositories.has(key)) continue;
+      repositories.set(key, {
         fullName: repository.nameWithOwner,
-        url: `https://${host}/${repository.nameWithOwner}.git`,
         revision: repository.defaultBranchRef.target.oid.toLowerCase(),
       });
     }
-    if (!connection.pageInfo.hasNextPage) return repositories;
+    if (!connection.pageInfo.hasNextPage) return [...repositories.values()];
     cursor = connection.pageInfo.endCursor;
     if (!cursor || cursors.has(cursor))
       throw new Error("GitHub returned invalid repository pagination.");

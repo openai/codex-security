@@ -181,13 +181,14 @@ describe("bulk scan repository discovery", () => {
       /orderBy:\s*\{\s*field:\s*PUSHED_AT,?\s*direction:\s*DESC/,
     );
     const outputDir = join(root, "security-scans");
+    const inputPath = join(outputDir, "repositories.csv");
+    const csv = await readFile(inputPath, "utf8");
     expect(result).toEqual({
-      inventory: await readFile(join(outputDir, "repositories.csv"), "utf8"),
-      inputPath: join(outputDir, "repositories.csv"),
+      inventory: csv,
+      inputPath,
       outputDir,
       githubHost: "github.acme.example",
     });
-    const csv = await readFile(result!.inputPath, "utf8");
     if (process.platform === "win32") {
       const acl = spawnSync(
         "powershell.exe",
@@ -198,14 +199,14 @@ describe("bulk scan repository discovery", () => {
           "[IO.File]::GetAccessControl($env:INVENTORY).AreAccessRulesProtected",
         ],
         {
-          env: { ...process.env, INVENTORY: result!.inputPath },
+          env: { ...process.env, INVENTORY: inputPath },
           encoding: "utf8",
         },
       );
       expect(acl.status, acl.stderr).toBe(0);
       expect(acl.stdout.trim()).toBe("True");
     } else {
-      expect((await lstat(result!.inputPath)).mode & 0o077).toBe(0);
+      expect((await lstat(inputPath)).mode & 0o077).toBe(0);
     }
     expect(csv.trim().split(/\r?\n/u).slice(1)).toEqual([
       `team--one,https://github.acme.example/team/one.git,${REVISION}`,
@@ -237,14 +238,14 @@ describe("bulk scan repository discovery", () => {
     expect(messages.join("")).toContain("Ready to scan 1 repository?");
   });
 
-  test("selects the personal account alongside organizations and writes only its chosen repositories", async () => {
+  test("writes the selected personal repositories in discovery order", async () => {
     const root = await temporaryDirectory();
     const { dependencies, choices, labels, signals, messages, repositories } =
       wizard(
         root,
         page(["personal/owl", "personal/openai", "personal/unrelated"]),
       );
-    choices.push("personal", "personal/owl", "personal/openai", "");
+    choices.push("personal", "personal/openai", "personal/owl", "");
     const signal = new AbortController().signal;
     const result = await runBulkScanWizard(
       dependencies,
@@ -262,15 +263,17 @@ describe("bulk scan repository discovery", () => {
         "personal/openai",
         "personal/unrelated",
       ],
-      ["Done (1 selected)", "personal/openai", "personal/unrelated"],
+      ["Done (1 selected)", "personal/owl", "personal/unrelated"],
       ["Done (2 selected)", "personal/unrelated"],
     ]);
     expect(signals).toHaveLength(6);
     for (const received of signals) expect(received).toBe(signal);
     const csv = await readFile(result!.inputPath, "utf8");
-    expect(csv).toContain("personal--owl");
-    expect(csv).toContain("personal--openai");
-    expect(csv).not.toContain("unrelated");
+    expect(result!.inventory).toBe(csv);
+    expect(csv.trim().split(/\r?\n/u).slice(1)).toEqual([
+      `personal--owl,https://github.com/personal/owl.git,${REVISION}`,
+      `personal--openai,https://github.com/personal/openai.git,${REVISION}`,
+    ]);
   });
 
   test.skipIf(process.platform !== "win32")(
