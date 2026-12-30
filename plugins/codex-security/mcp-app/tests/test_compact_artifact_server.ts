@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Finding } from "../src/models.ts";
-import { gitText } from "../scripts/git.mjs";
+import { fixtureGit } from "./support/git-fixture.mjs";
 import {
   artifactFixture,
   owner,
@@ -621,17 +621,7 @@ test("worker notes identify each author and remain visible only within their boa
 test("a diff retains the selected changes and reads sealed artifacts after the checkout moves", async (t) => {
   const { repo: repoRoot, connect } = await artifactFixture(t);
   const tools = await connect();
-  const git = (...arguments_: string[]) =>
-    gitText(
-      [
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        ...arguments_,
-      ],
-      { cwd: repoRoot },
-    ).trim();
+  const git = (...args: string[]) => fixtureGit(repoRoot, args);
   git("init", "-q");
   await writeFile(
     path.join(repoRoot, "src", "guard.py"),
