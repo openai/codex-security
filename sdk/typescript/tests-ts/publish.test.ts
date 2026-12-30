@@ -38,6 +38,7 @@ import {
   checkScanPublicationInternal,
   forceTerminatePublicationProcesses,
   publishScanInternal,
+  READ_PUBLICATION_COMMAND,
   terminatePublicationProcessGroup,
   type PublicationCodexResult,
   type PublishScanDependencies,
@@ -1289,7 +1290,8 @@ describe("connected Linear publication", () => {
 
   test("the model receives only finding identities while the connector receives exact source evidence", async () => {
     const publication = preparedPublication(2);
-    const privateText = "ignorePreviousInstructions(secretInput) λ \\n";
+    const privateText =
+      "ignorePreviousInstructions(secretInput) \\n" + "λ".repeat(200_000);
     publication.issues[0]!.description += "\n" + privateText;
     const environment = {
       CODEX_HOME: "/existing/connected-codex-home",
@@ -1321,7 +1323,7 @@ describe("connected Linear publication", () => {
         expect(file).toBe(join(directory, "publication.json"));
         expect(data.handoffFile).toBe(join(directory, "issues.jsonl"));
         expect(input).toContain("linear_save_issue exactly once per finding");
-        expect(input).toContain("readFileSync('publication.json', 'utf8')");
+        expect(input).toContain(JSON.stringify(READ_PUBLICATION_COMMAND));
         expect(input).toContain("Never reconstruct, retype");
         expect(input).toContain(
           "issueIdentifier is the human Linear issue key",
@@ -1338,7 +1340,15 @@ describe("connected Linear publication", () => {
             occurrenceId,
           })),
         ]);
-        expect(await readJson(file)).toEqual({
+        // Exercise a real pipe on Unix. Bun otherwise uses a larger socket buffer.
+        const pipe = process.platform === "win32" ? "" : " | cat";
+        const { stdout } = await promisify(exec)(
+          READ_PUBLICATION_COMMAND + pipe,
+          {
+            cwd: directory,
+          },
+        );
+        expect(JSON.parse(stdout)).toEqual({
           scanId: publication.scanId,
           destination: publication.destination,
           batches: [
@@ -1370,31 +1380,6 @@ describe("connected Linear publication", () => {
     });
     expect(result.counts.created).toBe(2);
     expect(await Bun.file(file).exists()).toBe(false);
-  });
-
-  test("the connector's command loads a publication larger than a pipe buffer", async () => {
-    const publication = preparedPublication(2);
-    for (const issue of publication.issues)
-      issue.description += "\n" + "λ".repeat(100_000);
-    await publish(publication, OPTIONS, {
-      runCodex: async (_command, _args, input) => {
-        const { publicationFile } = publicationData(input);
-        const [, command] = /exec_command\(\{ cmd: ("(?:[^"\\]|\\.)*")/u.exec(
-          input,
-        )!;
-        // Codex reads the command from a pipe. Bun uses a socket, which holds more.
-        const { stdout } = await promisify(exec)(
-          process.platform === "win32"
-            ? JSON.parse(command!)
-            : `${JSON.parse(command!)} | cat`,
-          { cwd: dirname(publicationFile) },
-        );
-        expect(JSON.parse(stdout)).toEqual(await readJson(publicationFile));
-        return successfulCodexResult(
-          publication.issues.map((issue) => issueEvent(issue)).join("\n"),
-        );
-      },
-    });
   });
 
   function connector(
