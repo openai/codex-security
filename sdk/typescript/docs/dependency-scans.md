@@ -51,8 +51,8 @@ to external directories.
 
 For Packagist, Codex Security checks numeric releases such as `v1.2.3` and
 `2.4.6-p1` in `packages` and `packages-dev` when `composer.lock` records the
-Packagist download notification URL. It skips development branches and
-packages without that URL. Use `cs dependency alerts`
+Packagist download notification URL. It skips development branches, local
+path packages and packages without that URL. Use `cs dependency alerts`
 to export matches. The scan cannot resolve Composer source, even with
 `--dependency-source`, so it warns and skips these matches by default.
 With `--on-lead-resolution-failure=fail`, a match stops the scan.

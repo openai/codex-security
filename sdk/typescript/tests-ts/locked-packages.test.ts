@@ -184,7 +184,13 @@ test("composer.lock reads Packagist releases, not branches or other repositories
         version: "1.0.0",
         "notification-url": "https://repo.example.org/team/downloads/",
       },
-      { name: "lib/local", version: "1.0.0", dist: { type: "path", url: "." } },
+      { name: "lib/unmarked", version: "1.0.0" },
+      {
+        name: "lib/local",
+        version: "1.0.0",
+        "notification-url": notify,
+        dist: { type: "path", url: "../lib" },
+      },
     ],
     "packages-dev": [
       { name: "lib/runner", version: "10.0.0-RC1", "notification-url": notify },

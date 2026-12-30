@@ -109,6 +109,8 @@ function composerPackages(text: string) {
       typeof pkg["version"] !== "string"
     )
       throw new Error("Expected a Composer package with a name and version.");
+    // Composer's path repository replaces dist but can retain a notification URL.
+    if (asRecord(pkg["dist"])?.["type"] === "path") continue;
     const notify = pkg["notification-url"];
     // Older lockfiles record the plain HTTP address.
     if (
