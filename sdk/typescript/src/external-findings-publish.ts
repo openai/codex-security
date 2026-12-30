@@ -850,6 +850,7 @@ export async function prepareExternalPublication(
     input = normalizedPublicationInput(parsed.findings, provider);
     if (
       provider === "endor" ||
+      provider === "wiz" ||
       (provider === "continuum" && parsed.findings.report)
     )
       fileRepositories = () => parsed.sourceRepositories ?? [];
