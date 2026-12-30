@@ -16,6 +16,7 @@ export const stagedModules = [
   "finding-update-schema",
   "git-worktree",
   "json-keys",
+  "launch-profile-files",
   "models",
   "multi-pass/contracts",
   "multi-pass/controller",
@@ -345,6 +346,8 @@ const distModules = [
   "utf8",
   "value",
   "version",
+  "windows-executor",
+  "windows-sandbox",
   "worker-progress",
 ];
 

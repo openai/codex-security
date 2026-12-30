@@ -22,6 +22,7 @@
 /src/finding-csv-rows.ts
 /src/finding-store.ts
 /src/git-worktree.ts
+/src/launch-profile-files.ts
 /src/models.ts
 /src/repository-origin.ts
 /src/scan-cost-schema.ts

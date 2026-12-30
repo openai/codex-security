@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import {
   chmod,
   copyFile,
   mkdir,
   readFile,
   readdir,
+  realpath,
   stat,
   symlink,
   writeFile,
@@ -51,6 +53,30 @@ const config = {
   model_provider: "synthetic.gateway",
   model_providers: { "synthetic.gateway": provider },
 };
+
+test("Bun and Node protect the same launch directory with a different HOME", async () => {
+  const home = await temporaryDirectory();
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const options = { cwd: home, env, encoding: "utf8" as const };
+  const accountHome = JSON.parse(
+    execFileSync(
+      "node",
+      ["-p", 'JSON.stringify(require("node:os").userInfo().homedir)'],
+      options,
+    ),
+  );
+  const module = new URL("../src/launch-profile-files.ts", import.meta.url)
+    .href;
+  const root = execFileSync(
+    process.execPath,
+    [
+      "-e",
+      `import { privateLaunchRoot } from ${JSON.stringify(module)}; process.stdout.write(privateLaunchRoot());`,
+    ],
+    options,
+  );
+  expect(root).toBe(join(accountHome, ".codex-security-launches"));
+});
 
 test("private replay retains omitted nested settings and explicit resets", () => {
   const omitted = ["lookup"];
@@ -206,6 +232,30 @@ test.each([false, true])(
     ).rejects.toThrow("invalid provider profile");
   },
 );
+
+test("literal and dotted replay overrides stay inside the denied root", async () => {
+  const root = await temporaryDirectory();
+  const home = join(root, "managed");
+  const launchRoot = join(root, "private");
+  await mkdir(launchRoot, { mode: 0o700 });
+  const profile = await createProviderProfile(
+    home,
+    {
+      "model_providers.synthetic.http_headers.X-Test": "synthetic-header",
+    },
+    { replay: true, launchRoot },
+  );
+  try {
+    expect(await realpath(profile.path)).toBe(
+      join(await realpath(launchRoot), profile.name + ".config.json"),
+    );
+    expect(await readFile(profile.path, "utf8")).toContain("synthetic-header");
+  } finally {
+    await profile.cleanup();
+  }
+  expect(await readdir(launchRoot)).toEqual([]);
+  expect(await readdir(home)).toEqual([]);
+});
 
 test("saved provider reads preserve JSON parse and permission failures", async () => {
   const root = await temporaryDirectory();
