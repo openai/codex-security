@@ -56,7 +56,7 @@ export interface Runtime {
 }
 
 /** Deliberately construct a new environment: never copy process.env. */
-export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codexHome' | 'stateDirectory' | 'runnerPath' | 'runnerTrackingId' | 'runnerLibraryPath'>, credentials?: ScanCredentials): NodeJS.ProcessEnv {
+export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codexHome' | 'stateDirectory' | 'runnerPath' | 'runnerTrackingId' | 'runnerLibraryPath'>, credentials?: ScanCredentials, repository?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: `${join(paths.root, 'bin')}:${paths.runnerPath ?? '/usr/bin:/bin'}`,
     HOME: paths.home, CODEX_HOME: paths.codexHome,
@@ -72,6 +72,12 @@ export function runtimeEnvironment(paths: Pick<Runtime, 'root' | 'home' | 'codex
     GIT_CONFIG_KEY_2: 'core.fsmonitor', GIT_CONFIG_VALUE_2: 'false',
     GIT_CONFIG_KEY_3: 'core.askPass', GIT_CONFIG_VALUE_3: '/bin/false',
   };
+  if (repository !== undefined) {
+    // The CLI and its Git children need the same checkout trust as targets.ts.
+    env.GIT_CONFIG_COUNT = '5';
+    env.GIT_CONFIG_KEY_4 = 'safe.directory';
+    env.GIT_CONFIG_VALUE_4 = repository;
+  }
   if (paths.runnerTrackingId !== undefined) {
     env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
     env.CODEX_MCP_NODE_PATH = join(paths.root, 'bin', 'node');

@@ -99825,6 +99825,9 @@ async function gitResult(repository, args, acceptedExitCodes = [0]) {
     "credential.helper=",
     "-c",
     "core.askPass=/bin/false",
+    // Another user can own the checkout in a job container. Without global config, trust only this path.
+    "-c",
+    `safe.directory=${repository}`,
     ...args
   ], { cwd: repository, env: gitEnvironment(), timeoutMs: 3e4 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
@@ -99997,7 +100000,7 @@ function scanCredentials(provider, source) {
   for (const name of AWS_ENVIRONMENT_VARIABLES) if (source[name] !== void 0) environment[name] = source[name];
   return { provider, environment };
 }
-function runtimeEnvironment(paths, credentials) {
+function runtimeEnvironment(paths, credentials, repository) {
   const env = {
     PATH: `${(0, import_node_path4.join)(paths.root, "bin")}:${paths.runnerPath ?? "/usr/bin:/bin"}`,
     HOME: paths.home,
@@ -100028,6 +100031,11 @@ function runtimeEnvironment(paths, credentials) {
     GIT_CONFIG_KEY_3: "core.askPass",
     GIT_CONFIG_VALUE_3: "/bin/false"
   };
+  if (repository !== void 0) {
+    env.GIT_CONFIG_COUNT = "5";
+    env.GIT_CONFIG_KEY_4 = "safe.directory";
+    env.GIT_CONFIG_VALUE_4 = repository;
+  }
   if (paths.runnerTrackingId !== void 0) {
     env.RUNNER_TRACKING_ID = paths.runnerTrackingId;
     env.CODEX_MCP_NODE_PATH = (0, import_node_path4.join)(paths.root, "bin", "node");
@@ -100788,7 +100796,7 @@ async function runAction(actionRoot, overrides = {}) {
       try {
         execution = await deps.runProcess(runtime.nodePath, [runtime.cliPath, ...args], {
           cwd: target.repository,
-          env: runtimeEnvironment(runtime, inputs.dryRun ? void 0 : credentials),
+          env: runtimeEnvironment(runtime, inputs.dryRun ? void 0 : credentials, target.repository),
           // Stream stderr with terminal controls escaped; structured stdout is consumed below.
           ...diagnostics
         });

@@ -53,7 +53,9 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
 async function gitResult(repository: string, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
   const result = await runProcess('/usr/bin/git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true',
-    '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false', ...args,
+    '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false',
+    // Another user can own the checkout in a job container. Without global config, trust only this path.
+    '-c', `safe.directory=${repository}`, ...args,
   ], { cwd: repository, env: gitEnvironment(), timeoutMs: 30_000 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
     throw new Error(`Git ${args[0]} failed. Check the checkout and fetch-depth: 0 for PR/diff scans. ${safeLogLines(result.stderr || result.stdout).join("\n")}`);
