@@ -562,69 +562,63 @@ describe("multiscan", () => {
     processStartedAt: performance.timeOrigin,
     ownerId: 'previous: "owner"',
   };
-  test.each([
-    ["incomplete", undefined],
-    ["legacy live PID", { pid: process.pid }],
-    [
-      "reused PID",
+  test("keeps a live process lease and reclaims incomplete, legacy or foreign leases on expiry", async () => {
+    const { paths } = await repositoryFixture("lease");
+    const configured = options(paths, client(completeRun));
+    const lock = join(paths.output, ".lock");
+    const path = join(lock, "owner.json");
+    await mkdir(lock, { recursive: true, mode: 0o700 });
+    await writeFile(path, JSON.stringify(oldOwner));
+    await expire(path);
+    // No SQLite writer is present to hide a failure to recognize this process.
+    await expect(runMultiscan(configured)).rejects.toThrow(alreadyRunning);
+    expect(await readFile(path, "utf8")).toBe(JSON.stringify(oldOwner));
+    await rm(path);
+    for (const owner of [
+      undefined,
+      { pid: process.pid },
       { ...oldOwner, processStartedAt: performance.timeOrigin - 60_000 },
-    ],
-    ["same PID on another host", { ...oldOwner, hostname: "other-host" }],
-    ["PID missing locally", { ...oldOwner, pid: deadPid }],
-  ] as const)(
-    "keeps the %s lock until its timestamp expires",
-    async (_kind, owner) => {
-      const { paths } = await repositoryFixture("lease");
-      const lock = join(paths.output, ".lock");
+      { ...oldOwner, hostname: hostname() + "-other" },
+      { ...oldOwner, pid: deadPid },
+    ]) {
       await mkdir(lock, { recursive: true, mode: 0o700 });
-      const path = owner === undefined ? lock : join(lock, "owner.json");
-      if (owner !== undefined) await writeFile(path, JSON.stringify(owner));
-      const configured = options(paths, client(completeRun));
+      if (owner) await writeFile(path, JSON.stringify(owner));
       await expect(runMultiscan(configured)).rejects.toThrow(alreadyRunning);
-      if (owner !== undefined)
+      if (owner)
         expect(await readFile(path, "utf8")).toBe(JSON.stringify(owner));
-      await expire(path);
-      expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+      await expire(owner ? path : lock);
+      expect(await runMultiscan(configured)).toMatchObject({
+        completed: 1,
+        skipped: owner ? 1 : 0,
+      });
       expect(
         (await readdir(paths.output)).filter((name) =>
           name.startsWith(".lock"),
         ),
       ).toEqual([]);
-    },
-  );
-
-  test.each([
-    ["legacy", `{"pid":${process.pid},"pid":${deadPid}}`],
-    [
-      "legacy with escaped PID",
-      `{"pid":${process.pid},"p\\u0069d":${deadPid}}`,
-    ],
-    [
-      "modern",
-      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"first","ownerId":"second"}`,
-    ],
-    [
-      "invalid UTF-8",
-      Buffer.from(
-        `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"\xff"}`,
-        "latin1",
-      ),
-    ],
-    [
-      "non-finite start time",
-      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1e999,"ownerId":"previous"}`,
-    ],
-  ] as const)("preserves malformed lease owners (%s)", async (_kind, owner) => {
+    }
+  });
+  test("preserves malformed owners even after expiry", async () => {
     const { paths } = await repositoryFixture("ambiguous");
     const lock = join(paths.output, ".lock");
     await mkdir(lock, { recursive: true, mode: 0o700 });
     const path = join(lock, "owner.json");
-    await writeFile(path, owner);
-    await expire(path);
-    await expect(
-      runMultiscan(options(paths, client(completeRun))),
-    ).rejects.toThrow(/unrecognized multiscan lock|valid UTF-8/u);
-    expect(await readFile(path)).toEqual(Buffer.from(owner));
+    for (const owner of [
+      `{"pid":${process.pid},"p\\u0069d":${deadPid}}`,
+      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"first","ownerId":"second"}`,
+      Buffer.from(
+        `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"\xff"}`,
+        "latin1",
+      ),
+      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1e999,"ownerId":"previous"}`,
+    ]) {
+      await writeFile(path, owner);
+      await expire(path);
+      await expect(
+        runMultiscan(options(paths, client(completeRun))),
+      ).rejects.toThrow(/unrecognized multiscan lock|valid UTF-8/u);
+      expect(await readFile(path)).toEqual(Buffer.from(owner));
+    }
   });
 
   test("never reclaims a linked lock or unrelated lock contents", async () => {

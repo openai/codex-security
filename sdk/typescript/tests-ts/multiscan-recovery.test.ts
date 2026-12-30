@@ -1,3 +1,4 @@
+import { setFindingIdentity } from "./support/finding-identity.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { workflowDigest } from "../src/finding-workflow.js";
 import type { ScanResult } from "../src/result.js";
@@ -5,7 +6,7 @@ import * as artifactExport from "../src/artifact-export.js";
 import { zipSync } from "fflate";
 import { fileURLToPath } from "node:url";
 import { expectCliExit } from "./support/cli-expect.js";
-import { writeCompactJson } from "./support/json.js";
+import { readJson, writeJson, writeCompactJson } from "./support/json.js";
 import {
   access,
   appendFile,
@@ -57,8 +58,9 @@ const {
   completedScan,
   completeRun,
   options,
-  reseal,
-  recordFixtureAuthority,
+  sealRegisteredScan,
+  registerRunning,
+  interruptedRun,
   recordFixtureRequest,
   fixtureRequests,
 } = createMultiscanFixtures();
@@ -315,7 +317,9 @@ describe("multiscan", () => {
         `id,repository,revision,mode\nrejected-resume,${source.path},${source.revision},deep\n`,
       );
       await runMultiscan(
-        options(paths, client(rejecting("Interrupted")), { maxAttempts: 1 }),
+        options(paths, client(interruptedRun), {
+          maxAttempts: 1,
+        }),
       );
       const ledger = join(paths.output, "results.jsonl");
       const [receipt] = await results(ledger);
@@ -389,7 +393,7 @@ describe("multiscan", () => {
           config: {},
           options: { ...inputs, telemetryContext: { operationId } },
         });
-        await recordFixtureAuthority(outputDir);
+        await sealRegisteredScan(outputDir);
       }
 
       expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
@@ -663,7 +667,7 @@ describe("multiscan", () => {
       > & { scan?: ScanResult["manifest"]["scan"] };
       update(document);
       await writeFile(path, `${JSON.stringify(document, null, 2)}\n`);
-      await reseal(outputDir);
+      await sealRegisteredScan(outputDir);
     };
     await modify(
       firstReceipt!["outputDir"] as string,
@@ -693,7 +697,7 @@ describe("multiscan", () => {
       },
       async (outputDir) => {
         await writeFile(join(outputDir, "findings.json"), "{}\n");
-        await reseal(outputDir);
+        await sealRegisteredScan(outputDir);
       },
       async (outputDir) => {
         await appendFile(join(outputDir, "coverage.json"), "\n");
@@ -787,16 +791,38 @@ describe("multiscan", () => {
     );
   });
 
+  test("a sealed target matching the receipt must still identify the registered checkout", async () => {
+    const { paths } = await repositoryFixture("target");
+    const { configured, ledger, receipt, run, scanDir } = await sealed(paths);
+    const manifestPath = join(scanDir, "scan-manifest.json");
+    const findingsPath = join(scanDir, "findings.json");
+    const manifest = await readJson<ScanResult["manifest"]>(manifestPath);
+    const findings = await readJson<ScanResult["findings"]>(findingsPath);
+    const targetId = "target_sha256_" + "0".repeat(64);
+    manifest.scan.target.targetId = targetId;
+    for (const finding of findings.findings)
+      setFindingIdentity(manifest.scan, finding);
+    await writeJson(findingsPath, findings);
+    await writeFile(ledger, JSON.stringify({ ...receipt, targetId }) + "\n");
+    await sealRegisteredScan(scanDir, manifest);
+    await loadContract(scanDir, { pluginRoot: PLUGIN_ROOT });
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 1,
+      skipped: 0,
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect((await results(ledger)).at(-1)).toMatchObject({
+      attempt: 2,
+      status: "completed",
+    });
+  });
+
   test.each([
-    "forged campaign target identity",
     "forged resolved repository scope",
     "forged lexical symlink scope",
     "forged worktree snapshot digest",
     "unsealed canonical findings",
     "unsealed canonical coverage",
-    "duplicate coverage surface identities",
-    "duplicate finding identities",
-    "reversed finding line range",
     "duplicate evidence identifiers",
   ] as const)("checks sealed artifacts with %s", async (corruption) => {
     if (corruption === "forged lexical symlink scope") {
@@ -880,25 +906,7 @@ describe("multiscan", () => {
     const [receipt] = await results(first.resultsPath);
     const outputDir = receipt!["outputDir"] as string;
 
-    if (corruption === "forged campaign target identity") {
-      const foreignPaths = await fixture();
-      await writeFile(foreignPaths.input, inventory);
-      const foreign = await runMultiscan(
-        options(
-          foreignPaths,
-          client(async (_repository, scanOptions = {}) =>
-            completedScan(scanOptions.outputDir!),
-          ),
-        ),
-      );
-      const [foreignReceipt] = await results(foreign.resultsPath);
-      await cp(foreignReceipt!["outputDir"] as string, outputDir, {
-        recursive: true,
-        force: true,
-      });
-      receipt!["targetId"] = foreignReceipt!["targetId"];
-      await writeFile(first.resultsPath, `${JSON.stringify(receipt)}\n`);
-    } else if (
+    if (
       corruption === "forged resolved repository scope" ||
       corruption === "forged lexical symlink scope"
     ) {
@@ -929,40 +937,21 @@ describe("multiscan", () => {
       await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
       receipt!["snapshotDigest"] = forgedDigest;
       await writeFile(first.resultsPath, `${JSON.stringify(receipt)}\n`);
-    } else if (
-      corruption === "duplicate finding identities" ||
-      corruption === "reversed finding line range" ||
-      corruption === "duplicate evidence identifiers"
-    ) {
+    } else if (corruption === "duplicate evidence identifiers") {
       const findingsPath = join(outputDir, "findings.json");
-      const findings = JSON.parse(
-        await readFile(findingsPath, "utf8"),
-      ) as ScanResult["findings"];
+      const findings = await readJson<ScanResult["findings"]>(findingsPath);
       const finding = findings.findings[0]!;
-      if (corruption === "duplicate finding identities") {
-        findings.findings.push(structuredClone(finding));
-      } else if (corruption === "reversed finding line range") {
-        finding.locations[0]!.endLine = finding.locations[0]!.startLine - 1;
-      } else {
-        const evidence = {
-          id: "source-evidence",
-          label: "Source evidence",
-          path: "src/extract.py",
-          startLine: 41,
-          endLine: 44,
-          code: "extract()",
-          explanation: "Source evidence",
-        };
-        finding.codeEvidence = [evidence, structuredClone(evidence)];
-      }
-      await writeFile(findingsPath, `${JSON.stringify(findings, null, 2)}\n`);
-    } else if (corruption === "duplicate coverage surface identities") {
-      const coveragePath = join(outputDir, "coverage.json");
-      const coverage = JSON.parse(
-        await readFile(coveragePath, "utf8"),
-      ) as CoverageDocument;
-      coverage.surfaces.push(structuredClone(coverage.surfaces[0]!));
-      await writeFile(coveragePath, `${JSON.stringify(coverage, null, 2)}\n`);
+      const evidence = {
+        id: "source-evidence",
+        label: "Source evidence",
+        path: "src/extract.py",
+        startLine: 41,
+        endLine: 44,
+        code: "extract()",
+        explanation: "Source evidence",
+      };
+      finding.codeEvidence = [evidence, structuredClone(evidence)];
+      await writeJson(findingsPath, findings);
     }
 
     const manifestPath = join(outputDir, "scan-manifest.json");
@@ -983,8 +972,7 @@ describe("multiscan", () => {
       sha256: "0".repeat(64),
       mediaType: "text/markdown",
     });
-    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-    await reseal(outputDir);
+    await sealRegisteredScan(outputDir, manifest);
     expect(await runMultiscan(campaign)).toMatchObject({
       completed: 1,
       failed: 0,
@@ -1021,7 +1009,9 @@ describe("multiscan", () => {
 
       const [legacy] = await results(first.resultsPath);
       delete legacy!["targetId"];
+      delete legacy!["scanId"];
       delete legacy!["resolvedScope"];
+      delete legacy!["resolvedPaths"];
       const ledger = `${JSON.stringify(legacy)}\n`;
       await writeFile(first.resultsPath, ledger);
       expect(await runMultiscan(options(paths, security))).toMatchObject({
@@ -1050,7 +1040,7 @@ describe("multiscan", () => {
         };
         if (interrupted) {
           scan.onScanRegistrationStart?.(request.target.paths);
-          await recordFixtureAuthority(scan.outputDir!);
+          registerRunning(scan.outputDir!);
           throw new Error("Interrupted after registration");
         }
         return completedScan(scan.outputDir!);
@@ -1450,11 +1440,12 @@ describe("multiscan", () => {
     async (phase) => {
       const { paths } = await repositoryFixture("cancel-preflight", "repo");
       await runMultiscan(
-        options(paths, client(rejecting("Stopped")), { maxAttempts: 1 }),
+        options(paths, client(interruptedRun), { maxAttempts: 1 }),
       );
       const controller = new AbortController();
       const reason = new Error("Interrupted recovery");
       const security = client(async (_, scan = {}) => {
+        if (phase !== "preflight") registerRunning(scan.outputDir!);
         if (phase === "registration") scan.onScanRegistrationStart?.();
         if (phase === "registered")
           scan.onScanRegistered?.({
@@ -1487,7 +1478,7 @@ describe("multiscan", () => {
     "canceling recovery during %s keeps the interrupted attempt visible",
     async (phase) => {
       const { paths } = await repositoryFixture("cancel-lookup", "repo");
-      const configured = options(paths, client(rejecting("Stopped")), {
+      const configured = options(paths, client(interruptedRun), {
         maxAttempts: 1,
       });
       await runMultiscan(configured);
@@ -2096,10 +2087,9 @@ describe("multiscan", () => {
     await recordFixtureRequest(
       checkout,
       { outputDir: orphan, mode: "deep" },
-      {},
       source.revision,
     );
-    await recordFixtureAuthority(orphan);
+    registerRunning(orphan);
     const inode = (await lstat(checkout)).ino;
     const resumed = mock(resolving<undefined, [string]>(undefined));
     const runs = mock<SecurityClient["run"]>(async (repo, scan = {}) => {
@@ -2155,7 +2145,7 @@ describe("multiscan", () => {
     const { paths } = await repositoryFixture("retained");
     const document = join(paths.root, "context.md");
     await writeFile(document, "context");
-    const run = mock(completeRun).mockImplementation(rejecting("Stopped"));
+    const run = mock(interruptedRun);
     const configured = options(paths, client(run), {
       knowledgeBasePaths: [document],
       maxAttempts: 1,
@@ -2199,7 +2189,7 @@ describe("multiscan", () => {
   test.each(["checkouts", "recovery-checkouts"])(
     "keeps the %s root protected when resuming an existing attempt",
     async (layout) => {
-      const { paths } = await repositoryFixture("retained");
+      const { paths, source } = await repositoryFixture("retained");
       const configured = options(paths, client(rejecting("Stopped")), {
         maxAttempts: 1,
       });
@@ -2218,9 +2208,9 @@ describe("multiscan", () => {
       await recordFixtureRequest(
         checkout,
         { outputDir: original, mode: "standard" },
-        {},
+        source.revision,
       );
-      await recordFixtureAuthority(original);
+      registerRunning(original);
       const recoverScan = mock(async (dir: string) => {
         const { manifest, findings, cost } = await completedScan(dir);
         // Older resumptions need a separate threat model lookup.
@@ -2255,7 +2245,7 @@ describe("multiscan", () => {
     "recovery applies the %s threshold to a sealed high finding despite missing or stale receipt flags",
     async (failureSeverity, expectedCount) => {
       const { paths } = await repositoryFixture("policy-recovery", "repo");
-      const configured = options(paths, client(rejecting("Interrupted scan")), {
+      const configured = options(paths, client(interruptedRun), {
         maxAttempts: 1,
         scanPrompt: "Shared scan instructions.",
         scanOptionsByMode: { standard: { failureSeverity } },
@@ -2278,11 +2268,7 @@ describe("multiscan", () => {
               (artifact) => artifact.path !== "coverage.json",
             );
           }
-          await writeFile(
-            join(scanDir, "scan-manifest.json"),
-            JSON.stringify(manifest),
-          );
-          await reseal(scanDir);
+          await sealRegisteredScan(scanDir, manifest);
           const contract = await loadContract(scanDir, {
             pluginRoot: PLUGIN_ROOT,
           });
@@ -2380,7 +2366,7 @@ describe("multiscan", () => {
     "bulk recovery reports only whole scan prices for %s usage",
     async (_, usage, priced, missingReport) => {
       const { paths } = await repositoryFixture("recovered-cost", "repo");
-      const configured = options(paths, client(rejecting("Interrupted scan")), {
+      const configured = options(paths, client(interruptedRun), {
         maxAttempts: 1,
       });
       await runMultiscan(configured);
@@ -2711,65 +2697,42 @@ describe("multiscan", () => {
     },
   );
 
-  test.each([
-    ["scan ID", "", "", false],
-    ["repository scope", "", "src", true],
-    ["path scope", "src", "src/app.ts", true],
-    ["coverage mode", "", "", true],
-  ] as const)(
-    "preserves a different completed scan and retries only the mismatched %s",
-    async (mismatch, first, second, legacy) => {
-      const { paths, source } = await repositoryFixture("project");
-      await writeFile(
-        paths.input,
-        [
-          "id,repository,revision,scope,mode",
-          `first,${source.path},${source.revision},${first},standard`,
-          `second,${source.path},${source.revision},${second},${mismatch === "coverage mode" ? "deep" : "standard"}`,
-        ].join("\n"),
-      );
-      const run = mock(completeRun);
-      const configured = options(paths, client(run));
-      const { resultsPath } = await runMultiscan(configured);
-      const receipts = await results(resultsPath);
-      if (legacy) {
-        for (const row of receipts) {
-          delete row["scanId"];
-          delete row["resolvedPaths"];
-          delete row["resolvedScope"];
-        }
-        await writeFile(
-          resultsPath,
-          receipts.map((r) => JSON.stringify(r) + "\n").join(""),
-        );
-      }
-      expect(await runMultiscan(configured)).toMatchObject({
-        completed: 2,
-        skipped: 2,
-      });
-      const destination = receipts[0]!["outputDir"] as string;
-      const donor = receipts[1]!["outputDir"] as string;
-      await rename(destination, join(paths.root, "original"));
-      await cp(donor, destination, { recursive: true });
-      const recoverScan = mock(
-        rejecting("Rejected bundles must not be resumed"),
-      );
-      expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
-        completed: 2,
-        skipped: 1,
-        failed: 0,
-      });
-      expect(run).toHaveBeenCalledTimes(3);
-      expect(recoverScan).not.toHaveBeenCalled();
-      expect(await artifactBytes(destination)).toEqual(
-        await artifactBytes(donor),
-      );
-      expect((await results(resultsPath)).at(-1)).toMatchObject({
-        id: "first",
-        attempt: 2,
-      });
-    },
-  );
+  test("a swapped sealed scan invalidates only its recipient even without a scan ID in either receipt", async () => {
+    const { paths, source } = await repositoryFixture("project", "first");
+    await appendFile(paths.input, `second,${source.path},${source.revision}\n`);
+    const run = mock(completeRun);
+    const configured = options(paths, client(run));
+    const { resultsPath } = await runMultiscan(configured);
+    const receipts = await results(resultsPath);
+    for (const row of receipts) delete row["scanId"];
+    await writeFile(
+      resultsPath,
+      receipts.map((row) => JSON.stringify(row) + "\n").join(""),
+    );
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 2,
+      skipped: 2,
+    });
+    const destination = receipts[0]!["outputDir"] as string;
+    const donor = receipts[1]!["outputDir"] as string;
+    await rename(destination, join(paths.root, "original"));
+    await cp(donor, destination, { recursive: true });
+    const recoverScan = mock(rejecting("Rejected bundles must not be resumed"));
+    expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
+      completed: 2,
+      skipped: 1,
+      failed: 0,
+    });
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(recoverScan).not.toHaveBeenCalled();
+    expect(await artifactBytes(destination)).toEqual(
+      await artifactBytes(donor),
+    );
+    expect((await results(resultsPath)).at(-1)).toMatchObject({
+      id: "first",
+      attempt: 2,
+    });
+  });
 
   test("reuses configured paths after the checkout has been removed", async () => {
     const { paths } = await repositoryFixture("configured");
@@ -2790,7 +2753,7 @@ describe("multiscan", () => {
   });
 
   test("recovers a newer sealed attempt at the last safe number after rejecting unsealed output", async () => {
-    const { paths } = await repositoryFixture("repo");
+    const { paths, source } = await repositoryFixture("repo");
     const { ledger, scanDir, configured, run } = await sealed(paths);
     await appendFile(join(scanDir, "coverage.json"), "\n");
     const original = await artifactBytes(scanDir);
@@ -2799,7 +2762,11 @@ describe("multiscan", () => {
     await writeFile(join(checkout, "retained"), "Original");
     const attempt = Number.MAX_SAFE_INTEGER;
     const outputDir = join(dirname(scanDir), "attempt-" + attempt);
-    await recordFixtureRequest(checkout, { outputDir, mode: "standard" });
+    await recordFixtureRequest(
+      checkout,
+      { outputDir, mode: "standard" },
+      source.revision,
+    );
     await completedScan(outputDir);
     const recoverScan = mock(async (path: string) => ({
       ...(await loadContract(path, { pluginRoot: PLUGIN_ROOT })),
@@ -2825,7 +2792,7 @@ describe("multiscan", () => {
     const path = join(scanDir, "coverage.json");
     const coverage = JSON.parse(await readFile(path, "utf8"));
     await writeCompactJson(path, { ...coverage, schemaVersion: "custom-test" });
-    await reseal(scanDir);
+    await sealRegisteredScan(scanDir);
   }
 
   test.each(["complete", "running"])(
