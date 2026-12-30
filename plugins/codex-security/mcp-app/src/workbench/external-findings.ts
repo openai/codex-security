@@ -11,7 +11,8 @@ import {
 } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
 import { requireSqliteText } from "./database";
-import { transaction } from "./transaction";
+import { findingRepository, importTransaction } from "./external-checkout";
+import { transaction, type SyncValue } from "./transaction";
 
 export interface ExternalFindingInput {
   source_finding_id: string;
@@ -64,12 +65,13 @@ function parseEvidence(json: string): ExternalFindingInput["evidence"] {
 }
 
 function fromRow(
+  repository: string,
   row: Record<string, unknown>,
   evidence = parseEvidence(String(row.evidence_json)),
 ) {
   return {
     id: String(row.id),
-    repository: String(row.repository),
+    repository,
     provider: String(row.provider),
     sourceKey: String(row.source_key),
     sourceFindingId: String(row.source_finding_id),
@@ -114,6 +116,7 @@ export function storeExternalFindings(
   database: DatabaseSync,
   input: ExternalFindingsImport,
   timestamp: string,
+  beforeCommit?: () => SyncValue,
 ): {
   importId?: string;
   findings: StoredExternalFinding[];
@@ -153,101 +156,112 @@ export function storeExternalFindings(
       throw new TypeError("evidence must be an object.");
     requireFiniteNumbers(finding.evidence);
     const evidenceJson = stringifyJson(finding.evidence, 0);
-    const identity = [
-      input.repository,
-      input.provider,
-      input.sourceKey,
-      finding.source_finding_id,
-    ];
     return {
-      id: `ext_${hash("sha256", JSON.stringify(identity))}`,
+      id(repository: string) {
+        const identity = [
+          repository,
+          input.provider,
+          input.sourceKey,
+          finding.source_finding_id,
+        ];
+        return `ext_${hash("sha256", JSON.stringify(identity))}`;
+      },
       key,
       sourceFindingId: finding.source_finding_id,
       evidenceJson,
     };
   });
 
-  return transaction(database, "BEGIN IMMEDIATE", () => {
-    // Older Tenzai previews keyed records by the original UUID spelling.
-    // Resolve the whole batch under the write lock before creating new keys.
-    const storedIds = new Map<string, string>();
-    if (input.provider === "tenzai") {
-      const existing = database.prepare(
-        `SELECT id, source_finding_id FROM external_source_reports
+  return importTransaction(
+    database,
+    input.repository,
+    (repository) => {
+      // Older Tenzai previews keyed records by the original UUID spelling.
+      // Resolve the whole batch under the write lock before creating new keys.
+      const storedIds = new Map<string, string>();
+      if (input.provider === "tenzai") {
+        const existing = database.prepare(
+          `SELECT id, source_finding_id FROM external_source_reports
          WHERE repository = ? AND provider = ? AND source_key = ?`,
-      );
-      for (const row of iterateRows(existing, [
-        input.repository,
-        input.provider,
-        input.sourceKey,
-      ])) {
-        const key = String(row.source_finding_id).toLowerCase();
-        if (!sourceIds.has(key)) continue;
-        if (storedIds.has(key))
-          throw new Error(`Multiple stored Tenzai findings match UUID ${key}.`);
-        storedIds.set(key, String(row.id));
+        );
+        for (const row of iterateRows(existing, [
+          repository,
+          input.provider,
+          input.sourceKey,
+        ])) {
+          const key = String(row.source_finding_id).toLowerCase();
+          if (!sourceIds.has(key)) continue;
+          if (storedIds.has(key))
+            throw new Error(
+              `Multiple stored Tenzai findings match UUID ${key}.`,
+            );
+          storedIds.set(key, String(row.id));
+        }
       }
-    }
-    const importId = randomUUID();
-    database
-      .prepare(
-        `INSERT INTO external_finding_imports
+      const importId = randomUUID();
+      database
+        .prepare(
+          `INSERT INTO external_finding_imports
        (id, repository, created_at, provider, source_key, provenance_json, selection_json)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        importId,
-        input.repository,
-        timestamp,
-        input.provider,
-        input.sourceKey,
-        provenanceJson,
-        selectionJson,
+        )
+        .run(
+          importId,
+          repository,
+          timestamp,
+          input.provider,
+          input.sourceKey,
+          provenanceJson,
+          selectionJson,
+        );
+      const stored = database.prepare(
+        `${findingWithProvenance} WHERE f.id = ?`,
       );
-    const stored = database.prepare(`${findingWithProvenance} WHERE f.id = ?`);
-    const write = database.prepare(
-      `INSERT INTO external_source_reports
+      const write = database.prepare(
+        `INSERT INTO external_source_reports
        (id, repository, provider, source_key, source_finding_id, evidence_json, version, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
        ON CONFLICT(id) DO UPDATE SET evidence_json = excluded.evidence_json,
          version = external_source_reports.version + 1, updated_at = excluded.updated_at
        RETURNING id, repository, provider, source_key, source_finding_id, version, created_at, updated_at`,
-    );
-    const findings = entries.map((entry) => {
-      const id = storedIds.get(entry.key) ?? entry.id;
-      const previous = stored.get(id);
-      const evidence = parseEvidence(entry.evidenceJson);
-      if (previous && previous.provenance_json === provenanceJson) {
-        const old =
-          previous.evidence_json === entry.evidenceJson
-            ? evidence
-            : parseEvidence(String(previous.evidence_json));
-        if (isDeepStrictEqual(old, evidence)) {
-          counts.unchanged++;
-          return fromRow(previous, old);
+      );
+      const findings = entries.map((entry) => {
+        const id = storedIds.get(entry.key) ?? entry.id(repository);
+        const previous = stored.get(id);
+        const evidence = parseEvidence(entry.evidenceJson);
+        if (previous && previous.provenance_json === provenanceJson) {
+          const old =
+            previous.evidence_json === entry.evidenceJson
+              ? evidence
+              : parseEvidence(String(previous.evidence_json));
+          if (isDeepStrictEqual(old, evidence)) {
+            counts.unchanged++;
+            return fromRow(input.repository, previous, old);
+          }
         }
-      }
-      const row = write.get(
-        id,
-        input.repository,
-        input.provider,
-        input.sourceKey,
-        entry.sourceFindingId,
-        entry.evidenceJson,
-        timestamp,
-        timestamp,
-      )!;
-      counts[previous ? "updated" : "created"]++;
-      return fromRow(row, evidence);
-    });
-    const member = database.prepare(
-      "INSERT INTO external_finding_import_members (import_id, position, finding_id, version) VALUES (?, ?, ?, ?)",
-    );
-    findings.forEach(({ id, version }, position) =>
-      member.run(importId, position, id, version),
-    );
-    return { importId, findings, counts };
-  });
+        const row = write.get(
+          id,
+          repository,
+          input.provider,
+          input.sourceKey,
+          entry.sourceFindingId,
+          entry.evidenceJson,
+          timestamp,
+          timestamp,
+        )!;
+        counts[previous ? "updated" : "created"]++;
+        return fromRow(input.repository, row, evidence);
+      });
+      const member = database.prepare(
+        "INSERT INTO external_finding_import_members (import_id, position, finding_id, version) VALUES (?, ?, ?, ?)",
+      );
+      findings.forEach(({ id, version }, position) =>
+        member.run(importId, position, id, version),
+      );
+      return { importId, findings, counts };
+    },
+    beforeCommit,
+  );
 }
 
 export function listExternalImports(
@@ -263,7 +277,7 @@ export function listExternalImports(
      FROM external_finding_imports i WHERE i.repository = ?
      ORDER BY i.created_at DESC, i.rowid DESC`,
       )
-      .all(selection.repository),
+      .all(findingRepository(database, selection.repository, "history")),
   };
 }
 
@@ -272,21 +286,23 @@ export function listExternalFindings(
   selection: ExternalFindingSelection,
 ) {
   requireRepository(selection?.repository);
-  const { repository, id, importId, findings: versions } = selection;
+  const { repository: path, id, importId, findings: versions } = selection;
   if (importId === undefined && versions === undefined) {
     if (id !== undefined) requireText(id, "id");
+    const repository = findingRepository(database, path, "history");
     const lookup = "SELECT * FROM external_source_reports WHERE repository = ?";
     const rows =
       id === undefined
         ? database.prepare(`${lookup} ORDER BY created_at, id`).all(repository)
         : database.prepare(`${lookup} AND id = ?`).all(repository, id);
-    return { findings: rows.map((row) => fromRow(row)) };
+    return { findings: rows.map((row) => fromRow(path, row)) };
   }
   if (id !== undefined || (importId !== undefined && versions !== undefined))
     throw new TypeError(
       "Select either an import or a list of finding versions.",
     );
   return transaction(database, "BEGIN", () => {
+    const repository = findingRepository(database, path, "publication");
     let summary: Record<string, unknown> = {};
     let pins: string, input: string;
     if (importId !== undefined) {
@@ -342,7 +358,7 @@ export function listExternalFindings(
     }
     const findings = rows.map((row) => {
       return {
-        ...fromRow(row),
+        ...fromRow(path, row),
         ...(row.provenance_json != null && {
           provenance: parseJson(String(row.provenance_json)),
         }),
