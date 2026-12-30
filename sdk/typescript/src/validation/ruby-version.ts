@@ -1,16 +1,16 @@
 const release =
   /^\d+(?:\.[0-9A-Za-z]+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
-// Gemfile.lock appends the platform of a native gem, as in 1.16.2-x86_64-linux.
-// On a bare platform such as rc1-solaris2.8, rc1 belongs to the version.
+// Strip only known CPUs to preserve the prerelease in inputs like 1.2.3-rc1-linux.
 const unixCpu =
-  /(?:x86(?:_64h?)?|i\d86|i86pc|ia64|x64|amd64|arm(?:64(?:e|_32)?|v\d+[a-z]*|hf|el)?|aarch64|sparc(?:64|v9)?|(?:powerpc|ppc)(?:64(?:le)?)?|rs6000|riscv(?:32|64)|s390x?|loongarch64|mips(?:64)?(?:el)?)/;
+  /(?:x86(?:_64h?)?|i\d86|i86pc|x64|amd64|arm(?:64|v\d+l?|hf|el)?|aarch64|sparc(?:64|v9)?|(?:powerpc|ppc)(?:64(?:le)?)?|rs6000|riscv64|s390x)/;
 const unixOs =
   /(?:(?:aix|openbsd|solaris)(?:-?\d+(?:\.\d+)?)?|cygwin|netbsdelf)/;
 const platform = new RegExp(
   [
     /-(?:universal-)?java(?:-[\d.]+)?$/.source,
     /-(?:wasm(?:32|64)-)?wasi$/.source,
-    `-(?:(?:universal|${unixCpu.source})-)?${/(?:linux|darwin|mingw|mswin|freebsd)(?:[-\d.][\w.-]*)?$/.source}`,
+    `-(?:(?:universal|${unixCpu.source})-)?` +
+      /(?:linux|darwin|mingw|mswin|freebsd)(?:[-\d.][\w.-]*)?$/.source,
     `-(?:${unixCpu.source}-)?${unixOs.source}$`,
   ].join("|"),
   "u",
