@@ -1,3 +1,4 @@
+import * as activities from "../src/observed-activities.js";
 import {
   observedEventKey,
   saveLiveActivityPaths,
@@ -261,6 +262,29 @@ describe("saved scan logs", () => {
       join(archive, relative(sessions, path + ".zst")),
     ]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
+  });
+
+  test("does not export a later turn from a replaced worker log", async () => {
+    const home = await temporaryHome();
+    const worker = "019f9e4d-b3ba-7000-8000-000000000002";
+    const later = "019f9e4d-b3ba-7000-8000-000000000009";
+    await writeSession(home, "parent");
+    const path = await writeSession(home, worker, [], { parent: "parent" });
+    const other = await writeSession(home, "foreign", [
+      taskEvent("task_started", later),
+      legacyMessage("Foreign message"),
+    ]);
+    // Replace the selected file after indexing, before replay reopens it.
+    const read = activities.readActivityPaths;
+    using _swap = spyOn(activities, "readActivityPaths").mockImplementationOnce(
+      async (...args) => {
+        await rename(other, path);
+        return read(...args);
+      },
+    );
+    await expect(readParentLogs(home)).rejects.toThrow(
+      "Saved log ownership changed",
+    );
   });
 
   test("a prefix, equal copy or longer divergence cannot displace the first complete rollout", async () => {
