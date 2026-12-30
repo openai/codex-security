@@ -34,19 +34,21 @@ const fullPage = Array.from({ length: 3000 }, (_, index) => ({
 }));
 
 /** Serve a project lookup followed by consecutive findings responses. */
-function responses(...pages: Response[]) {
+function responses(...pages: (Response | readonly unknown[])[]) {
   const pending = [Response.json({ project }), ...pages];
   return {
     environment,
     fetch: async () => {
       const next = pending.shift();
       if (!next) throw new Error("Unexpected additional request");
-      return next;
+      return next instanceof Response
+        ? next
+        : Response.json({ findings: next });
     },
   };
 }
 
-function collectPages(...pages: Response[]) {
+function collectPages(...pages: Parameters<typeof responses>) {
   return collectSemgrepPlatformFindings(options, responses(...pages));
 }
 
@@ -405,11 +407,7 @@ test("retries the throttled page in scope, then rechecks page zero for offset dr
   expect(report.repositoryAliases).toEqual([name]);
 
   await expect(
-    collectPages(
-      Response.json({ findings: fullPage }),
-      Response.json({ findings: [] }),
-      Response.json({ findings: [...fullPage.slice(1), { id: 3001 }] }),
-    ),
+    collectPages(fullPage, [], [...fullPage.slice(1), { id: 3001 }]),
   ).rejects.toThrow(/changed across pages/);
 });
 
@@ -420,9 +418,9 @@ test("rejects a substituted project and unreadable API rows before returning an 
       fetch: projectFetch({ ...project, name: "another-project" }, [native]),
     }),
   ).rejects.toThrow("different project");
-  await expect(
-    collectPages(Response.json({ findings: [{ id: 7 }, 42] })),
-  ).rejects.toThrow("Semgrep finding must be an object");
+  await expect(collectPages([{ id: 7 }, 42])).rejects.toThrow(
+    "Semgrep finding must be an object",
+  );
 });
 
 test("an explicit SDK token respects the configured Semgrep origin", async () => {
@@ -448,23 +446,14 @@ test("an explicit SDK token respects the configured Semgrep origin", async () =>
 test("rejects failed, overlapping or wrong-scope pages without returning a partial report", async () => {
   for (const [second, error] of [
     [new Response("rate limited", { status: 429 }), /HTTP 429/],
-    [Response.json({ findings: [{ id: 3000 }] }), /repeated/],
+    [[{ id: 3000 }], /repeated/],
+    [[{ id: 3001, ref: "refs/heads/main" }], /ref/],
     [
-      Response.json({ findings: [{ id: 3001, ref: "refs/heads/main" }] }),
-      /ref/,
-    ],
-    [
-      Response.json({
-        findings: [
-          { id: 3001, repository: { url: "https://github.com/other/service" } },
-        ],
-      }),
+      [{ id: 3001, repository: { url: "https://github.com/other/service" } }],
       /repository/i,
     ],
   ] as const) {
-    await expect(
-      collectPages(Response.json({ findings: fullPage }), second),
-    ).rejects.toThrow(error);
+    await expect(collectPages(fullPage, second)).rejects.toThrow(error);
   }
 });
 
@@ -652,11 +641,11 @@ test("cross-page ID-less findings compare original numeric values and member ord
   ];
   const collect = (score: string) =>
     collectPages(
-      Response.json({ findings: first }),
+      first,
       new Response(
         `{"findings":[{"rule_name":"example.rule","vendor":{"score":${score}}},{"id":3001}]}`,
       ),
-      Response.json({ findings: first }),
+      first,
     );
   await expect(collect("1.0")).rejects.toThrow(
     /repeated findings across pages/,
@@ -669,7 +658,7 @@ test("keeps unrelated valid findings on a page with missing or duplicate source 
     id,
     rule_name: "example.rule",
   }));
-  const saved = await collectPages(Response.json({ findings }));
+  const saved = await collectPages(findings);
   expect(saved.findingCount).toBe(4);
   const result = normalizeSemgrepFindings(saved, {}, "local");
   expect(result.findings).toHaveLength(1);
@@ -934,7 +923,7 @@ test("CLI escapes human-readable output while retaining native JSON and YAML", a
       format === undefined ? cliArgs.slice(0, -2) : cliArgs.with(-1, format);
     const code = await cli.runCli(args, {
       ...dependencies({ environment }),
-      hostedScannerFetch: responses(Response.json({ findings: [row] })).fetch,
+      hostedScannerFetch: responses([row]).fetch,
     });
     expect(code).toBe(0);
     const output = cli.stdout.text();

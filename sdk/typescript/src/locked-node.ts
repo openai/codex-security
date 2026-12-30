@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
-import type { PackagePin } from "./dependency-leads.js";
+import type { PackagePin } from "./validation/package.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
