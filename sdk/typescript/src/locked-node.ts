@@ -5,8 +5,7 @@ import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
 // Private tarball servers can use the same generic packages/ layout.
-function matchesNpmmirror(url: string, { name, version }: PackagePin) {
-  const cdn = URL.parse(url);
+function matchesNpmmirror(cdn: URL | null, { name, version }: PackagePin) {
   return (
     cdn?.host === "cdn.npmmirror.com" &&
     cdn.pathname.replace("%40", "@") ===
@@ -20,21 +19,21 @@ function registryTarball(url: unknown, pin: PackagePin) {
   if (url === undefined) return true;
   if (typeof url !== "string" || !/^https?:\/\//u.test(url)) return false;
   // URL parsing resolves dot segments (including %2e) before checking the scope.
-  let path = URL.parse(url)?.pathname.replaceAll("%40", "@");
-  if (!path) return false;
-  if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
+  const parsed = URL.parse(url);
+  if (!parsed) return false;
+  if (matchesNpmmirror(parsed, pin)) return true;
   const { name, version } = pin;
-  // Decode only the locked scope separator. Splitting a mirror prefix
-  // can hide a conflicting scope in front of an unscoped package.
-  if (name.startsWith("@"))
-    path = path
-      .replaceAll(name.replace("/", "%2f"), name)
-      .replaceAll(name.replace("/", "%2F"), name);
+  let path = parsed.pathname.replaceAll("%40", "@");
+  // Only decode the locked name. Splitting a mirror prefix can hide a scope.
+  const scoped = name.startsWith("@");
+  if (scoped) {
+    for (const slash of ["%2f", "%2F"])
+      path = path.replaceAll(name.replace("/", slash), name);
+  }
   const start = path.lastIndexOf(`/${name}/-/`);
   if (start < 0) return matchesCnpmTarball(path.slice(1), pin);
-  // Strip mirror prefixes, but never strip a scope from a package name.
-  const prefix = posix.basename(path.slice(0, start));
-  if (prefix.startsWith("@") && !name.startsWith("@")) return false;
+  if (!scoped && posix.basename(path.slice(0, start)).startsWith("@"))
+    return false;
   const tarball = path.slice(start + 1);
   return [version, version.split("+", 1)[0]!].some((release) =>
     matchesNpmTarball(tarball, name, release),
@@ -101,7 +100,7 @@ function pnpmCdnPin(id: string, records: unknown[]) {
   const url = id.slice(at + 1);
   const version = asRecord(records[0])?.["version"];
   const [pin] = packageRelease("npm", { name, version });
-  if (!pin || !matchesNpmmirror(url, pin)) return;
+  if (!pin || !matchesNpmmirror(URL.parse(url), pin)) return;
   for (const record of records) {
     if (
       !isRecord(record) ||
@@ -303,8 +302,8 @@ function registryResolution(source: unknown, pin: PackagePin) {
   );
 }
 
-// Registries may repeat the scope in the tarball filename. Gitea, Forgejo and
-// Font Awesome put the file in a directory named after the release.
+// Registries may repeat the scope in the filename. Older Gitea URLs
+// put the tarball in a directory named after the release.
 function matchesNpmTarball(path: string, name: string, release: string) {
   const file = `${posix.basename(name)}-${release}.tgz`;
   return (
