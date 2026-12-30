@@ -507,7 +507,7 @@ test.each([
     '<w:p><w:r><w:t>Passwords </w:t><w:sym w:font="Symbol" w:char="F0B3"/><w:t> 12, retries </w:t><w:sym w:font="Symbol" w:char="00A3"/><w:t> 5</w:t></w:r></w:p>' +
       '<w:p><w:r><w:t>Browser </w:t><w:sym w:font="Wingdings" w:char="F0E0"/><w:t> API </w:t><w:sym w:font="Wingdings" w:char="f0df"/><w:t> worker</w:t></w:r></w:p>' +
       '<w:p><w:r><w:t>Admin </w:t><w:sym w:font="Wingdings" w:char="F0FC"/><w:t>, guest </w:t><w:sym w:font="Wingdings" w:char="F0FB"/></w:r></w:p>' +
-      '<w:p><w:r><w:t>Limit </w:t><w:sym w:font="Arial" w:char="20AC"/><w:t>500</w:t></w:r></w:p>',
+      '<w:p><w:r><w:t>Limit</w:t><w:sym w:font="Symbol" w:char="F020"/><w:sym w:font="Arial" w:char="20AC"/><w:t>500</w:t></w:r></w:p>',
     "Passwords ≥ 12, retries ≤ 5\nBrowser → API ← worker\nAdmin ✓, guest ✗\nLimit €500\n",
   ],
   [
@@ -516,6 +516,14 @@ test.each([
       '<w:sym w:font="Symbol" w:char="D83D"/><w:sym w:font="Symbol" w:char="x"/><w:sym w:font="Symbol"/><w:sym/><w:t> MFA.</w:t></w:r>' +
       '<w:r><w:rPr><w:vanish/></w:rPr><w:sym w:font="Symbol" w:char="F0B9"/></w:r></w:p>',
     "Require MFA.\n",
+  ],
+  [
+    "malformed symbol codes and attributes outside the Word namespace",
+    '<w:p xmlns:x="urn:example"><w:r><w:t>Access</w:t>' +
+      '<w:sym w:font="Symbol" w:char="B3ZZ"/><w:sym w:font="Wingdings" w:char="0F0FC"/>' +
+      '<w:sym x:font="Symbol" w:char="F0B3"/><w:sym w:font="Wingdings" x:char="F0FC"/>' +
+      "<w:t> denied</w:t></w:r></w:p>",
+    "Access denied\n",
   ],
   [
     "drawing placement and relative dimensions around visible text",

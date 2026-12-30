@@ -42,7 +42,7 @@ const DOCUMENT_EXTENSIONS = new Set([
   ".docx",
 ]);
 
-// Unicode for the Symbol font from 0x20 on. A space means no single character.
+// Symbol starts with a space at 0x20. Later spaces mark unmapped codes.
 const SYMBOL_FONT =
   " !∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_ αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼" +
   " ".repeat(33) +
@@ -574,8 +574,8 @@ async function extractDocx(
       else if (wordName === "sym")
         append(
           docxSymbol(
-            wordAttribute(attributes, "font"),
-            wordAttribute(attributes, "char"),
+            wordAttribute(attributes, "font", true),
+            wordAttribute(attributes, "char", true),
           ),
         );
     });
@@ -634,11 +634,13 @@ async function extractDocx(
 }
 
 function docxSymbol(font: string, char: string): string {
+  if (!/^[\da-f]{4}$/iu.test(char)) return "";
   const code = Number.parseInt(char, 16);
   if (code >= 0x100 && code < 0xd800) return String.fromCharCode(code);
   // Word can move symbol font characters to the private range F000-F0FF.
   const index = code >= 0xf000 && code <= 0xf0ff ? code - 0xf000 : code;
-  if (font === "Symbol") return SYMBOL_FONT[index - 0x20]?.trim() ?? "";
+  if (font === "Symbol")
+    return index === 0x20 ? " " : (SYMBOL_FONT[index - 0x20]?.trim() ?? "");
   return (font === "Wingdings" && WINGDINGS[index]) || "";
 }
 
