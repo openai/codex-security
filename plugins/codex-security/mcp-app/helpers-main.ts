@@ -26,7 +26,6 @@ export { preserveProfilePaths } from "./src/helpers/helper-files.js";
 export { rolloutLines } from "./src/workbench/rollout-files.js";
 export { timestamp as usageTimestamp } from "./src/workbench/usage-values.js";
 export { chainMarkdown } from "./src/report-leads.js";
-export { pathText } from "./src/report-format.js";
 export {
   digestSealedScanFiles,
   loadSealedContract,

@@ -1,3 +1,4 @@
+import { parser, Table } from "@lezer/markdown";
 import { findingEntry } from "./value.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import { isRecord } from "./record.js";
@@ -14,7 +15,6 @@ import type {
 } from "./models.js";
 import { bundledPluginRoot } from "./runtime.js";
 import { contractHelper } from "./bundled-plugin.js";
-import { literalUnderscores } from "./markdown-text.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   severityClassificationSchema,
@@ -114,7 +114,7 @@ export async function prepareScanPublication(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       expectedScanId: options.expectedScanId,
     });
-  const { chainMarkdown, pathText } = await contractHelper();
+  const { chainMarkdown } = await contractHelper();
   const uploadedAt = options.uploadedAt ?? new Date().toISOString();
   const scanId = contract.manifest.scan.id;
   let classification: SeverityClassification | undefined;
@@ -180,7 +180,6 @@ export async function prepareScanPublication(
           finding,
           uploadedAt,
           chainMarkdown(finding),
-          pathText,
           assessment,
         ),
         ...(priority === undefined ? {} : { priority }),
@@ -194,11 +193,10 @@ function renderFindingDescription(
   finding: Finding,
   uploadedAt: string,
   chains: string,
-  pathText: (path: string) => string,
   assessment?: SeverityAssessment,
 ): string {
   const { scan } = contract.manifest;
-  const lines = ["## Summary", "", literalUnderscores(finding.summary)];
+  const lines = ["## Summary", "", finding.summary];
   if (chains) lines.push("", "## Attack chains", "", chains);
   if (assessment?.source === "rubric") {
     lines.push(
@@ -209,42 +207,33 @@ function renderFindingDescription(
       `**Assessed severity:** ${assessment.level}`,
       `**Rubric label:** ${assessment.rubricLabel}`,
       "",
-      literalUnderscores(assessment.rationale),
+      assessment.rationale,
     );
     if (assessment.confidence !== null)
       lines.push("", `**Classification confidence:** ${assessment.confidence}`);
     if (assessment.reviewTrigger !== null)
-      lines.push(
-        "",
-        `**Review trigger:** ${literalUnderscores(assessment.reviewTrigger)}`,
-      );
+      lines.push("", `**Review trigger:** ${assessment.reviewTrigger}`);
   }
 
   if (finding.attackPath?.summary !== undefined) {
-    lines.push(
-      "",
-      "## Reproduction summary",
-      "",
-      literalUnderscores(finding.attackPath.summary),
-    );
+    lines.push("", "## Reproduction summary", "", finding.attackPath.summary);
   }
 
   const rootCause = publicationRootCause(finding);
   if (typeof rootCause === "string") {
-    lines.push("", "## Root cause", "", literalUnderscores(rootCause));
+    lines.push("", "## Root cause", "", rootCause);
   } else if (
     rootCause !== undefined &&
     (rootCause.summary !== undefined || rootCause.code !== undefined)
   ) {
     lines.push("", "## Root cause");
-    if (rootCause.summary !== undefined)
-      lines.push("", literalUnderscores(rootCause.summary));
+    if (rootCause.summary !== undefined) lines.push("", rootCause.summary);
     if (rootCause.code !== undefined) {
       lines.push("", fencedCode(rootCause.code, rootCause.language));
     }
   }
 
-  lines.push("", "## Remediation", "", literalUnderscores(finding.remediation));
+  lines.push("", "## Remediation", "", finding.remediation);
 
   const validation = finding.validation;
   const limits = [
@@ -256,11 +245,9 @@ function renderFindingDescription(
   ];
   if (validation?.summary || validation?.method || limits.length > 0) {
     lines.push("", "## Validation", "");
-    if (validation?.summary)
-      lines.push(literalUnderscores(validation.summary), "");
-    if (validation?.method)
-      lines.push(`**Method:** ${literalUnderscores(validation.method)}`, "");
-    lines.push(...limits.map((limit) => `- ${literalUnderscores(limit)}`));
+    if (validation?.summary) lines.push(validation.summary, "");
+    if (validation?.method) lines.push(`**Method:** ${validation.method}`, "");
+    lines.push(...limits.map((limit) => `- ${limit}`));
   }
 
   const codeEvidence = publicationCodeEvidence(finding);
@@ -287,7 +274,7 @@ function renderFindingDescription(
     "",
     "## Scanned code",
     "",
-    `**Repository:** ${literalUnderscores(scan.target.displayName)}`,
+    `**Repository:** ${scan.target.displayName}`,
     ...field("Remote", scan.target.remote),
     ...field(
       scan.target.kind === "git_revision" ? "Revision" : "Base revision",
@@ -296,8 +283,8 @@ function renderFindingDescription(
     ...field("Diff base revision", scan.target.baseRevision),
     ...field("Diff head revision", scan.target.headRevision),
     ...field("Snapshot digest", scan.target.snapshotDigest),
-    `**Scanned scope:** ${scan.scope.includePaths.map(pathText).join(", ") || "entire repository"}`,
-    ...field("Excluded scope", scan.scope.excludePaths.map(pathText)),
+    `**Scanned scope:** ${scan.scope.includePaths.join(", ") || "entire repository"}`,
+    ...field("Excluded scope", scan.scope.excludePaths),
     `**Scan mode:** ${scanMode(contract.mode)}`,
     `**Started:** ${scan.startedAt}`,
     `**Completed:** ${scan.completedAt}`,
@@ -309,7 +296,35 @@ function renderFindingDescription(
       renderLocation(scan.target, location),
     ),
   );
-  return `${lines.join("\n")}\n`;
+  return preserveIdentifiers(`${lines.join("\n")}\n`);
+}
+
+const markdown = parser.configure(Table);
+
+// Parse the complete issue so code blocks and references can span fields.
+// Escape only identifier-shaped emphasis, keeping all other Markdown verbatim.
+function preserveIdentifiers(description: string): string {
+  // Renderers disagree on bare URLs (e.g. a query without a leading slash).
+  // Hide their underscores from the parser without moving source offsets.
+  const source = description.replace(
+    /(?::\/\/|www\.)\S*|(?<=^|[\s`])[^\s`]+@\S*/giu,
+    (address) => address.replaceAll("_", "x"),
+  );
+  let result = "";
+  let offset = 0;
+  markdown.parse(source).iterate({
+    enter({ name, from, to }) {
+      // Even the visible text can be the lookup key for a shortcut reference.
+      if (name === "Link" || name === "Image") return false;
+      if (name !== "Emphasis" && name !== "StrongEmphasis") return;
+      const text = description.slice(from, to);
+      if (!/^(_{1,2})[\p{L}\p{N}][\p{L}\p{N}_]*\1$/u.test(text)) return;
+      result += description.slice(offset, from) + text.replaceAll("_", "\\_");
+      offset = to;
+      return false;
+    },
+  });
+  return result + description.slice(offset);
 }
 
 function field(label: string, value: string | readonly string[] | undefined) {
@@ -356,8 +371,7 @@ function renderCodeEvidence(
   evidence: PublicationCodeEvidence,
   index: number,
 ): string[] {
-  const label = evidence.label ?? `Code evidence ${index + 1}`;
-  const lines = [`### ${literalUnderscores(label)}`, ""];
+  const lines = [`### ${evidence.label ?? `Code evidence ${index + 1}`}`, ""];
   const { path, startLine, role } = evidence;
   const location = evidence["location"];
   if (typeof location === "string")
@@ -371,8 +385,7 @@ function renderCodeEvidence(
     );
   }
   lines.push(fencedCode(evidence.code, evidence.language));
-  if (evidence.explanation !== undefined)
-    lines.push("", literalUnderscores(evidence.explanation));
+  if (evidence.explanation !== undefined) lines.push("", evidence.explanation);
   return lines;
 }
 

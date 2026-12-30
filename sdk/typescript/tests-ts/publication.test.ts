@@ -517,100 +517,6 @@ test("treats string locations as literal labels in both catalogs", async () => {
   }
 });
 
-test("shows names with underscores as written in a Linear issue", async () => {
-  const { directory, prepare } = await example();
-  const findings = join(directory, "findings.json");
-  const document = await readJson<FindingsDocument>(findings);
-  Object.assign(document.findings[0]!, {
-    summary:
-      "summary __proto__, https://example.test/_next_/page\n\n<pre>\n__b__\n</pre>",
-    rootCause: {
-      summary:
-        "root cause __proto__\n\na | b\n--- | ---\n1 ` | `__c__` and 2 `",
-      code: "x.__proto__",
-    },
-    remediation:
-      '1. remediation __proto__\n2. test `merge_deep` and _only_\n   ```py\n   ticks = "```" + __doc__\n   ```\n\n```py\n```~\nprint(__name__)\n````\n\nafter __slots__\n\n```js\ntick = "`";\nmodule.__esModule\n```\n\n> quoted\n>\n>     __main__()\n\na ` tick',
-    validation: {
-      summary: "validation __proto__\n\nin `code\n2. __all__`",
-      method: "run __main__.py",
-    },
-    attackPath: {
-      summary:
-        "reproduction __proto__ ``a`__b__``\n\n```js\n`${__dirname}`\n```\n\n~~~\n__file__\n~~~\n\n    __dict__",
-      limitations: [
-        "limit __proto__",
-        "a [link](https://example.test/`) to `__a__`",
-        'a [title](https://example.test/ "a ` tick") to `__d__`',
-        "__before__\n\nover `__b__\n    ~~~\n` lines",
-        'open <a href="/__admin__">the page</a>',
-        "see [__main__]\n\n[__main__]: https://example.test/main",
-      ],
-    },
-    codeEvidence: [
-      {
-        ...canonical("a()"),
-        label: "__init__",
-        explanation: "why __proto__\n\n- run\n\n    ```py\n  __all__\n  ```",
-      },
-    ],
-  } satisfies Partial<Finding>);
-  await writeJson(findings, document);
-  const manifest = await readJson<ScanManifest>(
-    join(directory, "scan-manifest.json"),
-  );
-  const scope = {
-    includePaths: ["src", "pkg/__init__.py"],
-    excludePaths: ["src/__tests__", "app/[id]/page.tsx"],
-  };
-  Object.assign(manifest.scan.scope, scope);
-  const coverage = join(directory, "coverage.json");
-  await writeJson(coverage, {
-    ...(await readJson<CoverageDocument>(coverage)),
-    ...scope,
-  });
-  await reseal(directory, manifest);
-
-  const { issues } = await prepare();
-  const html = Bun.markdown.html(issues[0]!.description, { autolinks: true });
-  for (const text of [
-    "summary __proto__",
-    'href="https://example.test/_next_/page"',
-    "<pre>\n__b__\n</pre>",
-    "root cause __proto__",
-    "<code>__c__</code> and 2 `",
-    "x.__proto__",
-    "<li>remediation __proto__</li>",
-    "<li>test <code>merge_deep</code> and _only_",
-    " + __doc__\n",
-    "print(__name__)\n",
-    "after __slots__",
-    "module.__esModule\n",
-    "__main__()",
-    "a ` tick",
-    "validation __proto__",
-    "in <code>code 2. __all__</code>",
-    "run __main__.py",
-    "reproduction __proto__ <code>a`__b__</code>",
-    "`${__dirname}`\n",
-    "__file__\n",
-    "__dict__\n",
-    "limit __proto__",
-    "to <code>__a__</code>",
-    "to <code>__d__</code>",
-    "__before__",
-    "over <code>__b__ ~~~ </code> lines",
-    '<a href="/__admin__">the page</a>',
-    'see <a href="https://example.test/main">',
-    "<h3>__init__</h3>",
-    "why __proto__",
-    "__all__\n",
-    "src, pkg/__init__.py",
-    "src/__tests__, app/[id]/page.tsx",
-  ])
-    expect(html).toContain(text);
-});
-
 test("keeps SSH remotes as text", async () => {
   const remote = "ssh://github.com/example/repo";
   const description = await describeFinding({}, remote);
@@ -653,4 +559,75 @@ test("preserves unsafe-to-link snippets from both catalogs as text", async () =>
     expect(description).toContain("current_" + index + "()");
     expect(description).toContain("old_" + index + "()");
   }
+});
+
+test("Linear keeps identifiers and scan paths readable in rendered Markdown", async () => {
+  const { directory, prepare } = await example();
+  const findings = join(directory, "findings.json");
+  const document = await readJson<FindingsDocument>(findings);
+  Object.assign(document.findings[0]!, {
+    summary: "Check __proto__ in pkg/__init__.py and merge_deep.",
+    rootCause: { summary: "Uses __dict__", code: "print(__name__)" },
+    remediation: "1. Run `__main__`.\n2. Check __slots__ and _only_.",
+    validation: { method: "Inspect __all__" },
+    codeEvidence: [{ ...canonical("x()"), label: "__init__" }],
+  } satisfies Partial<Finding>);
+  await writeJson(findings, document);
+  const manifest = await readJson<ScanManifest>(
+    join(directory, "scan-manifest.json"),
+  );
+  const scope = {
+    includePaths: ["src", "pkg/__init__.py"],
+    excludePaths: ["src/__tests__"],
+  };
+  Object.assign(manifest.scan.scope, scope);
+  const coverage = join(directory, "coverage.json");
+  await writeJson(coverage, {
+    ...(await readJson<CoverageDocument>(coverage)),
+    ...scope,
+  });
+  await reseal(directory, manifest);
+
+  const { issues } = await prepare();
+  const html = Bun.markdown.html(issues[0]!.description);
+  for (const text of [
+    "Check __proto__ in pkg/__init__.py and merge_deep.",
+    "Uses __dict__",
+    "print(__name__)",
+    "<li>Run <code>__main__</code>.",
+    "Check __slots__ and _only_.",
+    "Inspect __all__",
+    "<h3>__init__</h3>",
+    "src, pkg/__init__.py",
+    "src/__tests__",
+  ])
+    expect(html).toContain(text);
+});
+
+test("Linear resolves Markdown references defined in another finding field", async () => {
+  const description = await describeFinding({
+    summary: "See [__init__], [__init__][] and [docs][__init__].",
+    remediation: "[__init__]: https://example.test/__guide__/page",
+  });
+  expect(
+    Bun.markdown
+      .html(description)
+      .match(/<a href="https:\/\/example\.test\/__guide__\/page">/g),
+  ).toHaveLength(3);
+});
+
+test("Linear preserves Markdown links, code and emphasized phrases", async () => {
+  const summary = [
+    '[docs](/__guide__ "__title__") and https://example.test/__guide__/page',
+    "Try HTTPS://example.test/__path__/page or https://example.test?q=__init__&v=1",
+    'Open <a href="/__admin__">the page</a>.',
+    ">     print(__name__)",
+    "```py\nprint(__name__)\n````",
+    "Use `code\n2. __all__` with _extra care_.",
+    "a | b\n--- | ---\n1 ` | `__name__` and 2 `",
+  ].join("\n\n");
+  const description = await describeFinding({ summary });
+  const render = (value: string) =>
+    Bun.markdown.html(value, { autolinks: true });
+  expect(render(description)).toContain(render(summary).trim());
 });

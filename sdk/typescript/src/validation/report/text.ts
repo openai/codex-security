@@ -1,6 +1,5 @@
 import { parseJson } from "../../value.js";
 import { isRecord } from "../../record.js";
-import { literalUnderscores } from "../../markdown-text.js";
 import * as model from "./model.js";
 import { searchCoverage } from "../analyzers/stacks/packet.js";
 import { inspectPath, sourceFrames } from "./path.js";
@@ -13,14 +12,19 @@ import { formatSecurityPolicyText } from "../../security-policy.js";
 // Saved report text can contain Markdown or HTML. Keep it in the paragraph
 // where it was cited, without turning a source string into a link or block.
 const prose = (value: string) =>
-  literalUnderscores(
-    value
-      .replace(/\s+/gu, " ")
-      .trim()
-      .replace(/`[^`]+`|[\\\[\]<>*`~]/gu, (part) =>
-        part.length === 1 ? "\\" + part : code(part.slice(1, -1)),
-      ),
-  ).replace(/^([#>+-]+)(?=\s)/u, "\\$1");
+  value
+    .replace(/\s+/gu, " ")
+    .trim()
+    .replace(/`[^`]+`|[\\\[\]<>*`~]/gu, (part) =>
+      part.length === 1 ? "\\" + part : code(part.slice(1, -1)),
+    )
+    // Do not alter autolink targets. A mailbox can start just after inline code,
+    // and a URL can contain escapes or whole code spans.
+    .replace(
+      /`[^`]+`|(?::\/\/|www\.|(?<=^|[\s`])[^\s`]+@)(?:\\.|[^\s`]|`[^\s`]+`)*|\\.|[\p{L}\p{N}]_+(?=[\p{L}\p{N}])|_/giu,
+      (token) => (token === "_" ? "\\_" : token),
+    )
+    .replace(/^([#>+-]+)(?=\s)/u, "\\$1");
 function code(value: string) {
   if (!value) return '`""`';
   const line = value.replace(/[\r\n]+/gu, " ");
