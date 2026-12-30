@@ -369,6 +369,12 @@ jobs:
         run: |
           node .github/scripts/check_plugin_source_compatibility.mjs
           node --test .github/scripts/test_check_plugin_source_compatibility.mjs
+      - name: Test plugin checkout and symlinks on Windows
+        if: runner.os == 'Windows'
+        run: >-
+          node --test --test-reporter=./.github/scripts/require_native_report.mjs
+          --test-name-pattern="^(checkout preserves|does not follow tracked symlinks)"
+          .github/scripts/test_check_plugin_source_compatibility.mjs
       - name: Build bundled plugin for native tests
         working-directory: sdk/typescript
         run: node --run build:plugin
@@ -560,10 +566,16 @@ jobs:
         working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
         run: node --experimental-strip-types --test --test-reporter=tap tests/test_helper_files.ts tests/test_normalize_candidates.ts
-      - name: Test MCP app with long saved patch paths on Windows
+      - name: Check source extraction and Black Duck credentials on Windows
         if: matrix.shard == 4
-        working-directory: plugins/codex-security/mcp-app
         env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          .github/scripts/invoice-desk-source.test.mjs
+          examples/blackduck/export.test.mts
+      - name: Install ripgrep for Windows MCP tests
+        if: matrix.shard == 4
         shell: pwsh
         run: |
           $version = '16.0.0'
@@ -574,7 +586,25 @@ jobs:
             throw 'Unexpected ripgrep archive checksum'
           }
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
-          $env:PATH = (Join-Path $env:RUNNER_TEMP $ripgrep) + ";" + $env:PATH
+          Join-Path $env:RUNNER_TEMP $ripgrep >> $env:GITHUB_PATH
+      - name: Test Windows checkout, inventory and directory swaps
+        if: matrix.shard == 4
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(a diff retains the selected|Git discovery includes|a directory swapped|history repair requires|inventory excludes directories|joining caller rechecks)"
+          plugins/codex-security/mcp-app/tests/test_compact_artifact_server.ts
+          plugins/codex-security/mcp-app/tests/test_dependency_trace_provider.ts
+          plugins/codex-security/mcp-app/tests/test_repository_migrations.ts
+          plugins/codex-security/mcp-app/tests/test_scan_exclusions.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_store_integration.ts
+      - name: Test MCP app with long saved patch paths on Windows
+        if: matrix.shard == 4
+        working-directory: plugins/codex-security/mcp-app
+        env: *windows-shard-env
+        shell: pwsh
+        run: |
           $deepTemp = Join-Path $env:TEMP 'remediation-smoke\local-app-workspace\temporary-files'
           New-Item -ItemType Directory -Path $deepTemp -Force | Out-Null
           $env:TEMP = $env:TMP = $env:TMPDIR = $deepTemp

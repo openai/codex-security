@@ -133,18 +133,15 @@ test("checkout preserves LF source and launcher bytes with autocrlf", (t) => {
   assert.equal(result.status, 0, result.stderr);
 });
 
-test(
-  "does not follow tracked symlinks outside the plugin",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const outside = fixture(t, { "outside.md": "Wrapped\ntext." });
-    const root = fixture(t);
-    symlinkSync(join(outside, "outside.md"), join(root, "linked.md"));
-    fixtureGit(root, ["add", "--", "linked.md"]);
-    const result = runChecker("--plugin-root", root);
-    assert.equal(result.status, 0, result.stderr);
-  },
-);
+test("does not follow tracked symlinks outside the plugin", (t) => {
+  const outside = fixture(t, { "outside.md": "Wrapped\ntext." });
+  const root = fixture(t);
+  fixtureGit(root, ["config", "--local", "core.symlinks", "true"]);
+  symlinkSync(join(outside, "outside.md"), join(root, "linked.md"), "file");
+  fixtureGit(root, ["add", "--", "linked.md"]);
+  const result = runChecker("--plugin-root", root);
+  assert.equal(result.status, 0, result.stderr);
+});
 
 test("reports Git, missing tracked files, and invalid UTF-8 as check failures", (t) => {
   const root = fixture(t, { "README.md": Buffer.from([0xff]) });
