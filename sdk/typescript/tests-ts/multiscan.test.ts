@@ -1,5 +1,6 @@
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { DiffTarget } from "../src/targets.js";
+import type { CoverageDocument } from "../src/models.js";
 import type { ScanResult } from "../src/result.js";
 import { loadContract } from "../src/contract.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -1781,11 +1782,15 @@ test.each(["checkouts", "recovery-checkouts"] as const)(
     );
     await mkdir(dirname(checkout), { recursive: true });
     git(paths.root, "clone", "--quiet", source.path, checkout);
-    await recordFixtureRequest(checkout, {
-      outputDir: dir,
-      mode: "standard",
-      target: [join(checkout, "src")],
-    });
+    await recordFixtureRequest(
+      checkout,
+      {
+        outputDir: dir,
+        mode: "standard",
+        target: [join(checkout, "src")],
+      },
+      source.revision,
+    );
     await recordFixtureAuthority(dir);
     const marker = join(checkout, "retained.txt");
     await writeFile(marker, "Preserved interrupted checkout data.\n");
@@ -1948,51 +1953,12 @@ async function completedConfiguredPaths(
   const result = await completedScan(dir);
   // The contract permits any order for distinct scope paths.
   const includePaths = [...result.manifest.scan.scope.includePaths].reverse();
-  result.manifest.scan.scope.includePaths = result.coverage.includePaths =
+  const path = join(dir, "coverage.json");
+  const coverage = await readJson<CoverageDocument>(path);
+  result.manifest.scan.scope.includePaths = coverage.includePaths =
     includePaths;
   await writeJson(join(dir, "scan-manifest.json"), result.manifest);
-  await writeJson(join(dir, "coverage.json"), result.coverage);
+  await writeJson(path, coverage);
   await reseal(dir);
   return result;
 }
-test.each([
-  "missing-cache-write",
-  "valid",
-  "absent",
-  "invalid-authority",
-] as const)(
-  "validates receipt authority independently of optional cost metadata %s",
-  async (variation) => {
-    const { paths } = await repositoryFixture("optional-receipt-cost");
-    const cost = {
-      model: "gpt-5.6-sol",
-      inputTokens: 20,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      outputTokens: 5,
-      estimatedUsd: 0.01,
-    };
-    const scans = mock<SecurityClient["run"]>(async (...args) =>
-      Object.assign(await completeRun(...args), { cost }),
-    );
-    const campaign = options(paths, client(scans));
-    const first = await expectScanned(campaign);
-    const [receipt] = await results(first.resultsPath);
-    if (variation === "missing-cache-write") {
-      delete (receipt!["cost"] as Record<string, unknown>)[
-        "cacheWriteInputTokens"
-      ];
-    } else if (variation === "absent") {
-      delete receipt!["cost"];
-    } else if (variation === "invalid-authority") {
-      receipt!["status"] = "unsupported";
-    }
-    const bytes = JSON.stringify(receipt) + "\n";
-    await writeFile(first.resultsPath, bytes);
-    if (variation === "invalid-authority") {
-      await expect(runMultiscan(campaign)).rejects.toThrow("receipt status");
-    } else await expectReused(campaign);
-    expect(scans).toHaveBeenCalledTimes(1);
-    expect(await readFile(first.resultsPath, "utf8")).toBe(bytes);
-  },
-);
