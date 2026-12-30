@@ -487,7 +487,7 @@ export function PatchTui({
     exit(error);
   }
 
-  function handleKey(input: string, key: Key) {
+  function handleKey(input: string, key: Partial<Key> = {}) {
     const {
       draft,
       instructions,
@@ -572,8 +572,7 @@ export function PatchTui({
   }
 
   usePaste((text) => {
-    if (!finished.current && latest.current.draft !== null)
-      update({ draft: latest.current.draft + text });
+    if (!finished.current && latest.current.draft !== null) handleKey(text);
   });
 
   useInput((input, key) => {
@@ -587,25 +586,17 @@ export function PatchTui({
     if (key.shift && !key.tab && latest.current.draft === null) return;
     if (input.length <= 1) return handleKey(input, key);
 
-    // Ink can deliver shortcuts, editor text and Enter in one read.
-    // Bracketed paste reaches usePaste only. Keep "p" a standalone shortcut.
-    for (let i = 0; i < input.length && !finished.current;) {
+    // Once editing starts, the rest of this event may be unbracketed paste.
+    // Only a separate Enter can save the draft.
+    for (let i = 0; i < input.length && !finished.current; i++) {
+      if (latest.current.draft !== null) return handleKey(input.slice(i));
       const shortcut = input[i]!;
-      if (shortcut === "\r") {
-        handleKey("", { ...key, return: true });
-      } else if (latest.current.draft !== null) {
-        const enter = input.indexOf("\r", i);
-        const end = enter === -1 ? input.length : enter;
-        handleKey(input.slice(i, end), key);
-        i = end;
-        continue;
-      } else if (shortcut === "\t") {
-        handleKey("", { ...key, tab: true });
-      } else {
-        if (!" andijkrq".includes(shortcut) && !presetFor(shortcut)) break;
-        handleKey(shortcut, key);
-      }
-      i++;
+      // Keep "p" a standalone shortcut.
+      if (!" andijkrq\r\t".includes(shortcut) && !presetFor(shortcut)) break;
+      handleKey(shortcut, {
+        return: shortcut === "\r",
+        tab: shortcut === "\t",
+      });
     }
   });
 

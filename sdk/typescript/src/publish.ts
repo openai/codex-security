@@ -20,6 +20,7 @@ import {
 } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type FileHandle,
   appendFile,
   lstat,
   mkdir,
@@ -342,17 +343,19 @@ async function publishScanAttempt(
     scanId: prepared.scanId,
     total: prepared.issues.length,
   });
+  const beginSubmission = () =>
+    telemetry.beginSubmission(prepared.issues.length);
   let invocation: PublicationCodexResult | undefined;
-  telemetry.beginSubmission(prepared.issues.length);
-  // Keep the inode allocated through reconciliation. On Windows an open
-  // reader can block the child from renaming the handoff.
-  const original =
-    !linearClient && process.platform !== "win32"
-      ? await open(handoff.file, "r")
-      : undefined;
+  let original: FileHandle | undefined;
   let handoffEvidence: PublicationHandoffEvidence[];
   try {
+    // Keep the inode allocated through reconciliation. On Windows an open
+    // reader can block the child from renaming the handoff.
+    if (!linearClient && process.platform !== "win32")
+      original = await open(handoff.file, "r");
+    options.signal?.throwIfAborted();
     if (linearClient !== undefined) {
+      beginSubmission();
       await publishLinearApiIssues(
         handoff,
         pending,
@@ -365,11 +368,27 @@ async function publishScanAttempt(
       invocation = await invokeCodex();
     }
     handoffEvidence = await collectPublicationHandoffEvidence(handoff);
-  } finally {
-    await original?.close();
+  } catch (error) {
+    const cause = error instanceof CodexSecurityError ? error.cause : undefined;
+    if (
+      !telemetry.attempted &&
+      isRecord(cause) &&
+      typeof cause["syscall"] === "string" &&
+      cause["syscall"].startsWith("spawn ")
+    )
+      telemetry.counts.failed = prepared.issues.length;
+    // Free the descriptor before cleanup (especially on EMFILE). Neither
+    // cleanup failure should replace the original publication error.
+    await original?.close().catch(() => {});
+    if (!telemetry.attempted)
+      await rm(handoff.directory, { recursive: true, force: true }).catch(
+        () => {},
+      );
+    throw error;
   }
+  await original?.close();
 
-  async function invokeCodex() {
+  function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
       {},
       {
@@ -380,7 +399,7 @@ async function publishScanAttempt(
         providerResolved: false,
       },
     );
-    return (dependencies.runCodex ?? runPublicationCodex)(
+    const args = [
       command!,
       [
         "exec",
@@ -403,33 +422,19 @@ async function publishScanAttempt(
       definedEnvironment(environment),
       progressObserver === undefined
         ? undefined
-        : (event) => {
+        : (event: unknown) => {
             reportPublicationProgress(progressObserver, {
               type: "codex_event",
               event,
             });
           },
       options.signal,
-    ).catch(async (error: unknown) => {
-      const cause =
-        error instanceof CodexSecurityError ? error.cause : undefined;
-      if (
-        dependencies.runCodex === undefined &&
-        error instanceof CodexSecurityError &&
-        isRecord(cause) &&
-        typeof cause["syscall"] === "string" &&
-        cause["syscall"].startsWith("spawn ")
-      ) {
-        telemetry.outcome = "failed";
-        telemetry.counts.created = 0;
-        telemetry.counts.acknowledged = 0;
-        telemetry.counts.failed = prepared.issues.length;
-        await rm(handoff.directory, { recursive: true, force: true }).catch(
-          () => undefined,
-        );
-      }
-      throw error;
-    });
+    ] as const;
+    if (dependencies.runCodex) {
+      beginSubmission();
+      return dependencies.runCodex(...args);
+    }
+    return runPublicationCodex(...args, beginSubmission);
   }
   const failureMessage =
     linearClient !== undefined
@@ -1485,6 +1490,7 @@ async function runPublicationCodex(
   environment: NodeJS.ProcessEnv,
   onEvent?: (event: unknown) => void,
   signal?: AbortSignal,
+  beginSubmission?: () => void,
 ): Promise<PublicationCodexResult> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -1564,6 +1570,7 @@ async function runPublicationCodex(
         });
       });
     });
+    if (child.pid !== undefined) beginSubmission?.();
     child.stdin.end(input);
   });
 }

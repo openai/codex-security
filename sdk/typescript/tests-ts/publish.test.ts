@@ -2166,9 +2166,43 @@ describe("connected Linear publication", () => {
       expect(await readdir(handoffRoot)).toEqual([]);
       expect(persisted).not.toHaveBeenCalled();
       expect(options.onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        attempted: false,
         outcome: "failed",
-        counts: { created: 0, acknowledged: 0, failed: 1 },
+        counts: { submitted: 0, created: 0, acknowledged: 0, failed: 1 },
       });
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "preserves the launch error and removes the handoff even if closing it fails",
+    async () => {
+      const publication = preparedPublication();
+      const executable = join(await temporaryDirectory(), "missing-codex");
+      const injected = dependencies(publication, {
+        resolveCodex: () => ({ command: executable }),
+        runCodex: undefined,
+      });
+      const open = filesystem.open;
+      let closed = false;
+      using _open = spyOn(filesystem, "open").mockImplementation(
+        async (...args) => {
+          const file = await open(...args);
+          if (basename(String(args[0])) === "issues.jsonl") {
+            const close = file.close.bind(file);
+            file.close = async () => {
+              await close();
+              closed = true;
+              throw new Error("Synthetic close failure");
+            };
+          }
+          return file;
+        },
+      );
+      await expect(
+        publishScanInternal(publication.scanDirectory, OPTIONS, injected),
+      ).rejects.toMatchObject({ cause: { code: "ENOENT" } });
+      expect(closed).toBe(true);
+      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
     },
   );
 
@@ -2325,7 +2359,11 @@ describe("connected Linear publication", () => {
       publishScanInternal(publication.scanDirectory, options, injected),
     ).rejects.toThrow("The publisher failed after a possible mutation.");
     const event = options.onTelemetry.mock.lastCall?.[0];
-    expect(event.outcome).toBe("indeterminate");
+    expect(event).toMatchObject({
+      attempted: true,
+      outcome: "indeterminate",
+      counts: { submitted: 1 },
+    });
 
     expect(await readFile(handoffFile!, "utf8")).toContain("SEC-101");
     expect(
@@ -2447,7 +2485,11 @@ describe("connected Linear publication", () => {
           publication.scanId,
         );
         expect(persisted).toMatchObject({
-          telemetry: { outcome: "canceled" },
+          telemetry: {
+            attempted: true,
+            outcome: "canceled",
+            counts: { submitted: 2 },
+          },
         });
         expect(persisted.created.map((issue) => issue.issueIdentifier)).toEqual(
           ["SEC-1"],
