@@ -541,6 +541,70 @@ test("matches only installed copies and preserves every location for source revi
   await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
 });
 
+test("a Git fork cannot supply source for a locked crate, even when the selected directory is vendor", async () => {
+  await using tmp = await scopedTemporaryDirectory("cargo-source-");
+  const dir = "app/vendor/fork";
+  await writeFixture(
+    tmp.path,
+    dir + "/Cargo.toml",
+    '[package]\nname = "codec"\nversion = "1.2.0"',
+  );
+  await writeFixture(
+    tmp.path,
+    dir + "/.cargo-checksum.json",
+    '\uFEFF{"package":null}',
+  );
+  for (const root of ["app", "app/vendor", dir]) {
+    const packages = await installedPackages({
+      repository: join(tmp.path, root),
+      external: true,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    });
+    expect(packages).toEqual([]);
+  }
+});
+
+test("only an explicit null checksum excludes a vendored copy of the same release", async () => {
+  await using tmp = await scopedTemporaryDirectory("cargo-checksum-");
+  const git = '{"package":null}';
+  const keep = [
+    ["vendor/codec", JSON.stringify({ package: "a".repeat(64) })],
+    ["vendor/missing", undefined],
+    ["vendor/trimmed", '{"files":{}}'],
+    ["vendor/malformed", '{"package":null'],
+    [
+      "vendor/invalid",
+      Buffer.from('{"files":{"\xff":""},"package":null}', "latin1"),
+    ],
+    ["vendor/wrong-type", '{"package":false}'],
+    ["vendor/excluded", git],
+    ["registry/src/index/codec", git],
+  ] as const;
+  const fork = "app/vendor/fork";
+  for (const [dir, checksum] of [...keep, [fork, git] as const]) {
+    await writeFixture(
+      tmp.path,
+      dir + "/Cargo.toml",
+      '[package]\nname = "codec"\nversion = "1.2.0"',
+    );
+    if (checksum)
+      await writeFile(join(tmp.path, dir, ".cargo-checksum.json"), checksum);
+  }
+  const warnings: string[] = [];
+  const packages = await installedPackages({
+    repository: tmp.path,
+    excludePaths: ["vendor/excluded/.cargo-checksum.json"],
+    signal: new AbortController().signal,
+    warn: (message) => warnings.push(message),
+  });
+  expect(packages).toHaveLength(1);
+  expect(packages[0]?.locations.sort()).toEqual(
+    keep.map(([dir]) => dir + "/Cargo.toml").sort(),
+  );
+  expect(warnings).toEqual([expect.stringContaining(fork + "/Cargo.toml")]);
+});
+
 test("keeps duplicate installations in stable order across directory and metadata reads", async () => {
   await using tmp = await scopedTemporaryDirectory("inventory-");
   const manifest = "node_modules/codec/package.json";
@@ -1083,94 +1147,3 @@ test.each(["PyPI", "npm"])(
     );
   },
 );
-
-test("vendored git crates are not crates.io releases", async () => {
-  await using tmp = await scopedTemporaryDirectory("cargo-vendor-");
-  const manifest = (name: string) =>
-    `[package]\nname = "${name}"\nversion = "1.2.0"\n`;
-  const hash = `{"files":{},"package":"${"a".repeat(64)}"}`;
-  const git = '{"files":{},"package":null}';
-  async function vendored(dir: string, name: string, checksum?: string) {
-    await writeFixture(tmp.path, `${dir}/Cargo.toml`, manifest(name));
-    if (checksum !== undefined)
-      await writeFixture(tmp.path, `${dir}/.cargo-checksum.json`, checksum);
-  }
-  // A git fork kept the upstream name and version; every unrecognized or
-  // absent origin record keeps counting.
-  await vendored("vendor/codec", "codec", git);
-  await vendored("a/vendor/nested", "nested", git);
-  await vendored("vendor/renamed-dir", "renamed", git);
-  await vendored("vendor/decoder", "decoder", hash);
-  await vendored("vendor/encoder", "encoder", '{"files":{}}');
-  await vendored("vendor/parser", "parser", "{nope");
-  await vendored("vendor/lexer", "lexer");
-  await vendored("vendor/number", "number", '{"package":42}');
-  await vendored("vendor/flag", "flag", '{"package":true}');
-  await vendored("vendor/empty", "empty", '{"package":""}');
-  await vendored("vendor/list", "list", '{"package":[]}');
-  await vendored("vendor/record", "record", '{"package":{}}');
-  await mkdir(join(tmp.path, "vendor/folder/.cargo-checksum.json"), {
-    recursive: true,
-  });
-  await writeFixture(tmp.path, "vendor/folder/Cargo.toml", manifest("folder"));
-  // Per-location skip: a registry copy or public lockfile pin still counts,
-  // while a git lockfile entry plus a git vendored copy stays absent.
-  await vendored("vendor/twin", "twin", git);
-  await vendored("other/vendor/twin", "twin", hash);
-  await vendored("vendor/mirrored", "mirrored", git);
-  await writeFixture(
-    tmp.path,
-    "registry/src/index/mirrored-1.2.0/Cargo.toml",
-    manifest("mirrored"),
-  );
-  await vendored("vendor/locked", "locked", git);
-  await vendored("vendor/ghost", "ghost", git);
-  await writeFixture(
-    tmp.path,
-    "Cargo.lock",
-    '[[package]]\nname = "locked"\nversion = "1.2.0"\n' +
-      'source = "registry+https://github.com/rust-lang/crates.io-index"\n' +
-      '[[package]]\nname = "ghost"\nversion = "1.2.0"\n' +
-      'source = "git+https://example.org/ghost#0123abcd"\n',
-  );
-  // Untouched paths: custom vendor directory and workspace members.
-  await vendored("third-party/custom", "custom", git);
-  await vendored("crates/member", "member", git);
-
-  const warnings: string[] = [];
-  const packages = await installedPackages({
-    repository: tmp.path,
-    excludePaths: [],
-    signal: new AbortController().signal,
-    warn: (message) => warnings.push(message),
-  });
-  const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
-  expect([...byName.keys()].sort()).toEqual([
-    "decoder",
-    "empty",
-    "encoder",
-    "flag",
-    "folder",
-    "lexer",
-    "list",
-    "locked",
-    "mirrored",
-    "number",
-    "parser",
-    "record",
-    "twin",
-  ]);
-  expect(byName.get("twin")?.locations).toEqual([
-    "other/vendor/twin/Cargo.toml",
-  ]);
-  expect(byName.get("mirrored")?.locations).toEqual([
-    "registry/src/index/mirrored-1.2.0/Cargo.toml",
-  ]);
-  expect(byName.get("locked")?.locations).toEqual([]);
-  expect(byName.get("locked")?.lockfiles).toEqual(["Cargo.lock"]);
-  const warned = warnings.join("\n");
-  for (const name of ["codec", "nested", "renamed", "twin", "ghost"])
-    expect(warned).toContain(`${name}@1.2.0`);
-  expect(warned).toContain("not checked against crates.io advisories");
-  expect(warned).not.toContain("decoder@1.2.0");
-});

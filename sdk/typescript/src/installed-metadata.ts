@@ -40,23 +40,6 @@ function distribution(text: string): PackagePin[] {
   return packageRelease("PyPI", { name, version });
 }
 
-// `cargo vendor` records each crate's origin in .cargo-checksum.json:
-// registry crates carry the .crate sha256, git sources carry null. A missing
-// key, malformed file or any other value proves nothing, so only a present
-// null marks a git source.
-export function cargoChecksumGitSource(text: string): boolean {
-  try {
-    const checksum = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
-    return (
-      checksum !== undefined &&
-      "package" in checksum &&
-      checksum["package"] === null
-    );
-  } catch {
-    return false;
-  }
-}
-
 export function goModule(pair: string): PackagePin | undefined {
   const match = /^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[\w.~-]+)*)\s+(v\S+)$/u.exec(
     pair,
@@ -109,16 +92,26 @@ function goModules(text: string, vendor: string): Metadata[] {
   return pins;
 }
 
+// A dependency source can start inside a vendor tree or package cache.
+function metadataPath(relative: string, externalRoot?: string) {
+  return externalRoot
+    ? join(externalRoot, relative).split(sep).join("/")
+    : relative;
+}
+
+export function isVendoredCrate(relative: string, externalRoot?: string) {
+  return /(?:^|\/)vendor\/[^/]+\/Cargo\.toml$/u.test(
+    metadataPath(relative, externalRoot),
+  );
+}
+
 export function installedMetadata(
   relative: string,
   externalRoot?: string,
 ): ((text: string) => Metadata[]) | undefined {
   if (/(?:^|\/)vendor\/modules\.txt$/u.test(relative))
     return (text) => goModules(text, posix.dirname(relative));
-  // The selected directory may itself be node_modules or a cache root.
-  const path = externalRoot
-    ? join(externalRoot, relative).split(sep).join("/")
-    : relative;
+  const path = metadataPath(relative, externalRoot);
   if (externalRoot && path.endsWith("/go.mod")) return cachedGoModule(path);
   if (
     /(?:^|\/)(?:node_modules|vendor)\/(?:@[^/]+\/)?[^@./][^/]*\/package\.json$/u.test(
@@ -134,7 +127,8 @@ export function installedMetadata(
   )
     return distribution;
   if (
-    /(?:^|\/)(?:vendor|registry\/src\/[^/]+)\/[^/]+\/Cargo\.toml$/u.test(path)
+    isVendoredCrate(path) ||
+    /(?:^|\/)registry\/src\/[^/]+\/[^/]+\/Cargo\.toml$/u.test(path)
   )
     return (text) => packageRelease("crates.io", parseToml(text)["package"]);
 }

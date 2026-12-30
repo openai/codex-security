@@ -88,12 +88,13 @@ run `uv sync` inside the project. An installed copy counts toward the nearest
 `uv.lock` above it. Matching names and versions in other projects do not
 show which release this project installed.
 
-A git fork can declare the same name and version as a crates.io release.
-When a vendored crate's `.cargo-checksum.json` records a git source
-(`"package": null`), the scan skips that copy and warns that it was not
-checked against crates.io advisories. Registry-vendored copies, copies
-without a readable checksum record, and public `Cargo.lock` entries still
-count.
+A Git fork can keep the name and version of a crates.io release. For Git
+dependencies, `cargo vendor` writes `"package": null` in `.cargo-checksum.json`.
+Codex skips that copy, even as a source for a matching `Cargo.lock` entry.
+For copies in the checkout, Codex warns by default and stops with
+`--on-lead-resolution-failure=fail`. Check the Git revision separately.
+Other copies and crates.io lockfile entries still count. If the checksum file
+is missing, malformed or lacks the `package` field, Codex uses `Cargo.toml`.
 
 To supply your own advisories, [pass a SARIF report with `--leads`](lead-scans.md#use-a-sarif-report).
 

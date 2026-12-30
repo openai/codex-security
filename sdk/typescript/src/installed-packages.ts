@@ -9,10 +9,7 @@ import {
 } from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import {
-  cargoChecksumGitSource,
-  installedMetadata,
-} from "./installed-metadata.js";
+import { installedMetadata, isVendoredCrate } from "./installed-metadata.js";
 import {
   lockfileNames,
   lockfileParser,
@@ -20,6 +17,7 @@ import {
 } from "./locked-packages.js";
 import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
+import { asRecord } from "./record.js";
 import { isWithin } from "./trusted-executable.js";
 import { pythonVersionKey } from "./validation/python-version.js";
 
@@ -54,13 +52,23 @@ function isMetadataName(name: string) {
   );
 }
 
+// Cargo writes a null package checksum for Git sources. Missing or damaged
+// checksum files in trimmed vendor trees leave the manifest eligible.
+function hasNullPackageChecksum(bytes: Buffer) {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return asRecord(JSON.parse(text))?.["package"] === null;
+  } catch {
+    return false;
+  }
+}
+
 interface MetadataFile {
   path: string;
+  cargoChecksum?: string;
   parse: ReturnType<typeof installedMetadata>;
   locked: boolean;
   project: boolean;
-  // Sibling .cargo-checksum.json of a vendored crate, when present.
-  cargoChecksum?: string;
   parts: string[];
 }
 
@@ -122,6 +130,7 @@ export async function installedPackages({
   const pruned =
     process.platform === "win32" ? excluded : (path: string) => roots.has(path);
 
+  const externalRoot = external ? repository : undefined;
   const directories = [""];
   const files: MetadataFile[] = [];
   const unsupported: string[] = [];
@@ -132,6 +141,14 @@ export async function installedPackages({
       encoding: process.platform === "win32" ? "utf8" : "latin1",
     }).catch(unreadable);
     signal.throwIfAborted();
+    function sibling(name: string) {
+      const path = posix.join(directory, name);
+      if (
+        !pruned(path) &&
+        entries.some((entry) => entry.name === name && entry.isFile())
+      )
+        return path;
+    }
     for (const entry of entries) {
       let name = entry.name;
       if (!entry.isDirectory() && !(entry.isFile() && isMetadataName(name)))
@@ -165,44 +182,26 @@ export async function installedPackages({
         unsupported.push(path);
         continue;
       }
-      const parse =
-        lock ?? installedMetadata(path, external ? repository : undefined);
+      const parse = lock ?? installedMetadata(path, externalRoot);
       if (!parse && !project && (external || !isMavenArtifact(path))) continue;
       // A cached POM alone is not an installed artifact.
-      if (path.endsWith(".pom")) {
-        const jar = name.slice(0, -4) + ".jar";
-        if (
-          excluded(path.slice(0, -4) + ".jar") ||
-          !entries.some((entry) => entry.name === jar && entry.isFile())
-        )
-          continue;
-      }
+      if (path.endsWith(".pom") && !sibling(name.slice(0, -4) + ".jar"))
+        continue;
 
       // POSIX directory entries were ordered by their original bytes.
       const raw =
         process.platform === "win32"
           ? path
           : Buffer.from(path).toString("latin1");
-      // A vendored crate's origin sits beside its manifest, not in it.
-      let cargoChecksum: string | undefined;
-      if (
-        name === "Cargo.toml" &&
-        /(?:^|\/)vendor\/[^/]+\/Cargo\.toml$/u.test(path)
-      ) {
-        const sidecar = entries.find(
-          (entry) => entry.name === ".cargo-checksum.json",
-        );
-        if (sidecar?.isFile()) {
-          const relative = posix.join(directory, sidecar.name);
-          if (!pruned(relative)) cargoChecksum = relative;
-        }
-      }
       files.push({
         path,
+        cargoChecksum:
+          name === "Cargo.toml" && isVendoredCrate(path, externalRoot)
+            ? sibling(".cargo-checksum.json")
+            : undefined,
         parse,
         locked: Boolean(lock) || project,
         project,
-        cargoChecksum,
         parts: raw.split("/"),
       });
     }
@@ -227,13 +226,8 @@ export async function installedPackages({
   const skipped: SkippedUvRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
-  async function read({
-    path,
-    parse,
-    locked,
-    project,
-    cargoChecksum,
-  }: MetadataFile) {
+  async function read(metadata: MetadataFile) {
+    const { path, parse, locked, project, cargoChecksum } = metadata;
     const packages = await withRegularInputFile(
       join(repository, path),
       repository,
@@ -261,21 +255,16 @@ export async function installedPackages({
       },
     ).catch(unreadable);
 
-    if (!cargoChecksum || !packages.length) return { path, packages, locked };
-    // An unreadable or unrecognized origin keeps counting: only cargo's
-    // positive git marker suppresses this copy.
-    const gitSource = await withRegularInputFile(
-      join(repository, cargoChecksum),
-      repository,
-      async (file) =>
-        cargoChecksumGitSource(
-          await file.readFile({ encoding: "utf8", signal }),
-        ),
-    ).catch((error: NodeJS.ErrnoException) => {
-      unreadable(error);
-      return false;
-    });
-    return { path, packages, locked, gitSource };
+    if (cargoChecksum && packages.length) {
+      const bytes = await withRegularInputFile(
+        join(repository, cargoChecksum),
+        repository,
+        (file) => file.readFile({ signal }),
+      ).catch(unreadable);
+      if (Buffer.isBuffer(bytes) && hasNullPackageChecksum(bytes))
+        return { path, packages: [], locked, skippedCrate: packages[0] };
+    }
+    return { path, packages, locked };
   }
 
   const releases = new Map<string, InstalledPackage>();
@@ -283,15 +272,13 @@ export async function installedPackages({
     path,
     packages,
     locked,
-    gitSource,
+    skippedCrate,
   }: Awaited<ReturnType<typeof read>>) {
+    if (skippedCrate && !external)
+      incomplete(
+        `Vendored crate ${skippedCrate.name}@${skippedCrate.version} at ${path} has a null Cargo package checksum. This copy was not checked against crates.io advisories.`,
+      );
     for (const pin of packages) {
-      if (gitSource) {
-        warn?.(
-          `Skipped vendored crate ${pin.name}@${pin.version} at ${path} because .cargo-checksum.json records a git source; it was not checked against crates.io advisories.`,
-        );
-        continue;
-      }
       if (pin.roots) {
         pin.roots = pin.roots.filter((root) => !excluded(root));
         if (!pin.roots.length) continue;

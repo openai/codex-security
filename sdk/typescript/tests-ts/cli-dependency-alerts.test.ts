@@ -148,6 +148,54 @@ test("pnpm alerts identify relative tarballs without a public npm source, even a
   ).toEqual(["app/pnpm-lock.yaml", "pnpm-lock.yaml"]);
 });
 
+test("dependency alerts skips only the Git copy of a vendored crate", async () => {
+  await using tmp = await scopedTemporaryDirectory("cargo-alerts-");
+  const dir = join(tmp.path, "vendor", "codec");
+  await mkdir(dir, { recursive: true });
+  const release = 'name = "codec"\nversion = "1.2.0"\n';
+  await writeFile(join(dir, "Cargo.toml"), "[package]\n" + release);
+  await writeJson(join(dir, ".cargo-checksum.json"), {
+    files: {},
+    package: null,
+  });
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request for a Git crate");
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(await runCli(["dependency", "alerts"], deps)).toBe(0);
+  expect(JSON.parse(stdout.text()).runs[0].results).toEqual([]);
+  expect(stderr.text()).toContain("codec@1.2.0");
+  expect(stderr.text()).toContain("vendor/codec/Cargo.toml");
+  expect(stderr.text()).toContain("not checked against crates.io advisories");
+  await expect(
+    installedPackages({
+      repository: tmp.path,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    }),
+  ).rejects.toThrow("codec@1.2.0");
+
+  await writeFile(
+    join(tmp.path, "Cargo.lock"),
+    "[[package]]\n" + release + 'source = "sparse+https://index.crates.io/"\n',
+  );
+  deps.requestLeadData = async () =>
+    osvArchive({
+      id: "GHSA-example",
+      affected: [
+        {
+          package: { name: "codec", ecosystem: "crates.io" },
+          versions: ["1.2.0"],
+        },
+      ],
+    });
+  const mixed = createCliTest(main);
+  expect(await mixed.runCli(["dependency", "alerts"], deps)).toBe(0);
+  const [alert] = JSON.parse(mixed.stdout.text()).runs[0].results;
+  expect(alert.properties.advisories[0].affected[0].matches).toEqual([
+    { version: "1.2.0", locations: [], lockfiles: ["Cargo.lock"] },
+  ]);
+});
+
 test("dependency alerts names uv releases it skipped until they are installed", async () => {
   await using tmp = await scopedTemporaryDirectory("uv-mirror-");
   const pin = (name: string, source: string, version = "1.0") =>
