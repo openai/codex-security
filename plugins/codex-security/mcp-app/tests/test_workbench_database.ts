@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { replaceEnvironment } from "./support/environment.ts";
@@ -1328,34 +1329,31 @@ test("repairs completion sequences without losing recorded order or fractional p
   assert.equal(next.get()!.completion_sequence, 9007199254741000n);
 });
 
-test("partial target schemas are repaired even when a checkout is missing", (t) => {
+test("history repairs a lost workspace column and a dangling target without the checkout", (t) => {
   const database = memory(t, 72);
   database.exec(`
     INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at)
       VALUES ('unscanned','/synthetic/repository','repository','created','updated');
+    INSERT INTO workspaces (id, target_path, created_at, updated_at)
+      VALUES ('workspace','/synthetic/repository','created','updated');
     ALTER TABLE workspaces DROP COLUMN target_id;
     DROP INDEX scans_by_target;
     DELETE FROM schema_migrations WHERE version=16;
   `);
-  function applyAndCheck() {
-    applyMigrations(database);
-    assertMigrationNames(database, 16, 67);
-    assert.ok(
-      database
-        .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
-        .get(),
-    );
-    assert.ok(
-      database
-        .prepare(
-          "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
-        )
-        .get(),
-    );
-  }
-  applyAndCheck();
-  database.exec("DELETE FROM security_targets");
-  applyAndCheck();
+  applyMigrations(database);
+  assertMigrationNames(database, 16, 67);
+  const binding =
+    "workspaces JOIN security_targets ON target_id=security_targets.id";
+  assertRow(database, binding, { target_id: "unscanned" });
+  assertRow(database, "pragma_index_info('scans_by_target') WHERE seqno=0", {
+    name: "target_id",
+  });
+
+  database.exec(
+    "PRAGMA foreign_keys=OFF; DELETE FROM security_targets; PRAGMA foreign_keys=ON",
+  );
+  applyMigrations(database);
+  assertRow(database, binding, { current_path: "/synthetic/repository" });
 });
 
 test("Node installs additive evidence columns without overwriting partially recorded values", (t) => {
@@ -1412,7 +1410,13 @@ test("Python session previews free slots 83 and 84 and retain only explicit link
   applyMigrations(db);
   assertMigrationNames(db, 83, 84, 87, 94, 95);
   assert.equal(storedValue(db, "legacy_scan_session_links", "validator"), 1);
-  assert.equal(rowCount(db, "scan_session_links"), 2);
+  const links = db.prepare(
+    "SELECT scan_id, thread_id, parent_thread_id FROM scan_session_links ORDER BY thread_id",
+  );
+  assert.deepEqual(links.all().map(Object.values), [
+    ["scan", "child", "owner"],
+    ["scan", "next", "owner"],
+  ]);
 });
 
 for (const preview of [86, 92, 94]) {
@@ -1625,29 +1629,9 @@ test("database-info upgrades a linked repository's stored43 history without losi
   database.exec(
     "INSERT INTO scan_progress (scan_id,updated_at) VALUES ('scan','updated')",
   );
-  execFileSync("git", ["init", "-q", repository]);
-  execFileSync("git", [
-    "-C",
-    repository,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.invalid",
-    "commit",
-    "-q",
-    "--allow-empty",
-    "-m",
-    "fixture",
-  ]);
-  execFileSync("git", [
-    "-C",
-    repository,
-    "worktree",
-    "add",
-    "-q",
-    "--detach",
-    linked,
-  ]);
+  fixtureGit(directory, ["init", "-q", repository]);
+  fixtureGit(repository, ["commit", "--allow-empty", "-qm", "fixture"]);
+  fixtureGit(repository, ["worktree", "add", "-q", "--detach", linked]);
   const timestamp = new Date().toISOString();
   const metadata = await stat(repository, { bigint: true });
   database
