@@ -26,9 +26,8 @@ import {
 import { checkReportSchema } from "./report/schema.js";
 import { synthesizeVulnerabilityResult } from "./report/synthesis.js";
 import { formatSecurityPolicyText } from "../security-policy.js";
-import { prepareDependencyReport } from "./report/model.js";
 import {
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
   renderDependencyReportMarkdown,
 } from "./report/text.js";
 import { CodexSecurityError } from "../errors.js";
@@ -175,7 +174,7 @@ function presentDependencyResult<T>(
     context.htmlReportRequested?.() ||
     (format === "md" && options.savedPath)
   ) {
-    const summary = summarizeDependencyReport(prepareDependencyReport(result));
+    const summary = renderDependencyReportSummary(result);
     // A blocked investigation has no completed artifact to link.
     return options.savedPath
       ? summary + "\n\n" + formatSecurityPolicyText(options.savedPath)
@@ -183,7 +182,7 @@ function presentDependencyResult<T>(
   }
   if (format === "md") return renderDependencyReportMarkdown(result).trimEnd();
   if (options.summary && format === "toon")
-    return summarizeDependencyReport(prepareDependencyReport(result));
+    return renderDependencyReportSummary(result);
   return result;
 }
 

@@ -44,7 +44,7 @@ import {
   nullIfMissingFile,
 } from "./targets.js";
 import { errorMessage } from "./errors.js";
-import { canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import {
   repositoryUrlKey,
   validateExternalReport,
@@ -232,10 +232,11 @@ export async function prepareSonarImport(
       environment: workbenchEnvironment(environment),
       signal,
     }).catch(recoverLiveSelection);
-    const mapped = hash(
-      "sha256",
-      canonicalJson([repository, repositoryUrlKey(mappedUrl), fetchRemotes]),
-    );
+    const mapped = canonicalDigest([
+      repository,
+      repositoryUrlKey(mappedUrl),
+      fetchRemotes,
+    ]);
     if (sourceRepositoryUrl || mapped === retained?.[2]) {
       sourceRepositoryUrl = mappedUrl;
       checkout = mapped;

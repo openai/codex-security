@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate";
 import { fromBufferPromise } from "yauzl";
-import { z } from "zod";
+import type { z } from "zod";
 import { isExternalSource } from "./dependency-sources.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import {
@@ -11,28 +11,23 @@ import {
 } from "./validation/advisory.js";
 import {
   advisoryKey,
-  type DependencyPackage,
-  pythonName,
+  type InstalledPackage,
+  packageKey,
 } from "./validation/package.js";
 
-export const packagePin = z.object({
-  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
-  name: z.string().trim().min(1),
-  version: z.string().trim().min(1),
-});
-export type PackagePin = z.infer<typeof packagePin>;
-export type InstalledPackage = PackagePin & {
-  locations: string[];
-  roots?: string[];
-  lockfiles?: string[];
-};
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 export const sarifAlternative =
   "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.";
 
-// MAL records describe malicious packages, outside the CVE review.
+// After GHSA-cxm3-wv7p-598c was withdrawn, only these Nx records
+// covered CVE-2025-10894. The ZIP directory doesn't include aliases.
+const nxAdvisories = new Set(
+  [41436, 41437, 41438, 41439, 41441, 41442, 41443].map(
+    (id) => `MAL-2025-${id}.json`,
+  ),
+);
 const isAdvisory = (name: string) =>
-  name.endsWith(".json") && !name.startsWith("MAL-");
+  name.startsWith("MAL-") ? nxAdvisories.has(name) : name.endsWith(".json");
 
 // Read the directory before the advisory runs. Adjacent runs separated
 // by less than 1 MB are cheaper to fetch together.
@@ -145,6 +140,10 @@ async function* fetchAdvisories(
       const record = osvLeadRecord.parse(
         JSON.parse(decoder.decode(files[name]!)),
       );
+      if (nxAdvisories.has(name)) {
+        if (record.id + ".json" !== name) continue;
+        if (!record.aliases?.includes("CVE-2025-10894")) continue;
+      }
       if (!record.withdrawn) yield record;
     }
   } catch (error) {
@@ -155,16 +154,6 @@ async function* fetchAdvisories(
       { cause: error },
     );
   }
-}
-
-export function packageKey({ ecosystem, name }: DependencyPackage) {
-  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
-}
-
-export function releaseKey(pin: PackagePin) {
-  const version =
-    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
-  return JSON.stringify([packageKey(pin), version]);
 }
 
 type ResolvedPackage = InstalledPackage & { source: string };
@@ -326,6 +315,10 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   for (const group of releases.values()) {
     const { key, versions, copies } = group[0]!;
     const records = group.map((entry) => entry.advisory);
+    const uncertain = copies.filter((pin) => pin.unverifiedPnpmRegistry);
+    const registryNote = uncertain.length
+      ? `\nFor ${uncertain.map((pin) => pin.version).join(", ")}, at least one relative pnpm tarball may come from outside the public npm registry. Verify the configured registry and confirm the installed package matches the public npm release.`
+      : "";
     for (const { ids, advisories } of groupOsvAliases(records)) {
       const ruleId =
         ids.find((id) => id.startsWith("CVE-")) ??
@@ -336,7 +329,11 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         ids,
         versions,
         copies,
-        message: { text: advisories[0]!.summary || `${ruleId} affects ${key}` },
+        message: {
+          text:
+            (advisories[0]!.summary || `${ruleId} affects ${key}`) +
+            registryNote,
+        },
         properties: { package: key, advisories },
       });
     }

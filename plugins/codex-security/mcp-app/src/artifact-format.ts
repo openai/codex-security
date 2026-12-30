@@ -9,7 +9,6 @@ export const ARTIFACT_EXPORT_FILENAMES = {
 export type ExportFormat = keyof typeof ARTIFACT_EXPORT_FILENAMES;
 export type ExportArtifactKind = "findings" | "threat-model";
 
-// The plugin typechecks the SDK copy with only plugin dependencies installed.
 type JsonValue =
   string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
