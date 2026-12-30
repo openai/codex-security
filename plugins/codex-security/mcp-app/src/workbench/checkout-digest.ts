@@ -33,7 +33,7 @@ import {
 } from "../helpers/inventory-git";
 import { fsPath } from "../helpers/helper-files";
 import { gitPathResolver, inside, sameFile } from "../helpers/inventory-paths";
-import { compareCodePoints } from "../helpers/json";
+import { compareCodePoints, escapeControls } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
@@ -564,7 +564,7 @@ export function checkoutGit(
         stdio: [
           data ? "pipe" : "ignore",
           stdout ?? "pipe",
-          data ? "pipe" : "ignore",
+          data || stdout !== undefined ? "pipe" : "ignore",
           ...(fd === undefined ? [] : [fd]),
         ],
         input: data,
@@ -757,27 +757,28 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
   }
 }
 
+export class SnapshotDiffError extends Error {}
+
 /** Git must already have been selected outside every protected checkout. */
 export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
   expected?: ExpectedDigest,
-  copy?: CheckoutReplay,
-  order?: "component",
+  {
+    copy,
+    order,
+    reportDiffError,
+  }: {
+    copy?: CheckoutReplay;
+    order?: "component";
+    reportDiffError?: boolean;
+  } = {},
 ) {
   const replay = copy?.repositories.get(root);
   if (copy && !replay) return;
-  // Pass empty input to capture stderr.
   const run = (args: string[], env?: NodeJS.ProcessEnv, output?: number) =>
-    checkoutGit(
-      git,
-      root,
-      args,
-      { ...replay, ...env },
-      Buffer.alloc(0),
-      output,
-    );
+    checkoutGit(git, root, args, { ...replay, ...env }, undefined, output);
   // A replay contains only files already checked in the original worktree.
   if (!replay) checkSubmodules(git, root, pathspec);
   const drivers = run(
@@ -866,10 +867,12 @@ export async function worktreeContentDigest(
         output,
       );
       if (diff.status !== 0) {
+        // Remediation comparisons return no digest when Git cannot compare.
+        if (!reportDiffError) return;
         const reason = diff.stderr?.toString().trim().replace(/\r?\n/gu, "; ");
-        throw new Error(
+        throw new SnapshotDiffError(
           "Could not snapshot the selected working-tree changes" +
-            (reason ? ": " + reason : "."),
+            (reason ? ": " + escapeControls(reason) : "."),
         );
       }
       return trackedHash(output, stable, hash);
@@ -885,6 +888,7 @@ export async function worktreeContentDigest(
     const hash = createHash("sha256");
     field(hash, "format", format);
     const diff = trackedDiff(stable, hash);
+    if (!diff) return;
     const names = untrackedNames(git, root, paths, replay);
     if (!names) return;
     if (!(await appendUntracked(hash, root, names, git, copy, order))) return;

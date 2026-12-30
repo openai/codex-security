@@ -27,6 +27,7 @@ import { inspectTarget } from "./setup-inspection";
 import { setupTools, scanCheckoutScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 import { checkoutSnapshot } from "./registration-target";
+import { SnapshotDiffError } from "./checkout-digest";
 import { validateRecipe } from "./scan-registration";
 import { verifyResumeIdentity } from "./scan-resume-identity";
 import { requireScanDirectory } from "./scan-archive";
@@ -220,7 +221,7 @@ export async function resumeCliScan(
   try {
     digest = await checkout.digest(String(scan.target_snapshot_digest));
   } catch (error) {
-    if (!(error instanceof Error) || "code" in error) throw error;
+    if (!(error instanceof SnapshotDiffError)) throw error;
     return unavailable(error.message);
   } finally {
     checkSavedScan();

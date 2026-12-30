@@ -18,7 +18,10 @@ import { replaceEnvironment } from "./support/environment.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-import { gitPath } from "./workbench-repository-fixture.ts";
+import {
+  createRepositoryHistory,
+  gitPath,
+} from "./workbench-repository-fixture.ts";
 
 const { diffPaths } = await importSource(
   "src/workbench/registration-target.ts",
@@ -95,17 +98,25 @@ test("large patches keep their v1 digest without a patch-sized string", async (t
   );
 });
 
-test("snapshots say why Git could not read a tracked file", async (t) => {
-  const { root, git } = await checkout(t);
-  writeFileSync(join(root, ".git/info/attributes"), "* filter=broken\n");
-  git("config", "filter.broken.clean", "false");
-  git("config", "filter.broken.required", "true");
-  writeFileSync(join(root, "README.md"), "changed\n");
-  await assert.rejects(worktreeContentDigest(gitPath, root, "."), {
-    message:
-      /^Could not snapshot the selected working-tree changes: .*README\.md.*'broken'/u,
-  });
-});
+test(
+  "scan registration says why Git could not read a tracked file",
+  linux,
+  async (t) => {
+    const { targetPath, git, registerStandard } =
+      await createRepositoryHistory(t);
+    writeFileSync(
+      join(targetPath, ".git/info/attributes"),
+      "* filter=broken\n",
+    );
+    git("config", "filter.broken.clean", "false");
+    git("config", "filter.broken.required", "true");
+    writeFileSync(join(targetPath, "fixture.py"), "changed\n");
+    await assert.rejects(
+      registerStandard("output"),
+      /Could not snapshot the selected working-tree changes: .*fixture\.py.*'broken'/u,
+    );
+  },
+);
 
 test("local diffs keep a file replacing a staged directory", async (t) => {
   const { root, git } = await checkout(t);

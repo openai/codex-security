@@ -155,13 +155,15 @@ test(
     await unlink(extra);
     await writeFile(join(repository, "fixture.py"), "edited");
     assert.match((await compare()).unavailable, /contents changed/);
+    // Bulk recovery prints the decoded JSON message on the terminal.
+    git("mv", "fixture.py", "fixture\u202e.py");
     git("config", "filter.broken.clean", "false");
     git("config", "filter.broken.required", "true");
     await writeFile(
       join(repository, ".git/info/attributes"),
       "* filter=broken\n",
     );
-    assert.match((await compare()).unavailable, /fixture\.py.*'broken'/);
+    assert.match((await compare()).unavailable, /fixture\\u202e\.py.*'broken'/);
     await rename(repository, repository + "-moved");
     await symlink(repository + "-moved", repository);
     assert.match((await compare()).unavailable, /replaced/);
@@ -169,6 +171,21 @@ test(
     await assert.rejects(resumeCliScan(db, scanId), /requires a running scan/);
   },
 );
+
+test("bulk recovery still rejects dirty submodules", linux, async (t) => {
+  const { targetPath, git, commit, command, registerStandard } =
+    await createRepositoryHistory(t);
+  git("clone", "-q", targetPath, "lib");
+  git("add", "--no-warn-embedded-repo", "lib");
+  commit("-qm", "track submodule");
+  const { scanId } = await registerStandard("output");
+  await command("set-scan-thread", { scanId, threadId: "owner" });
+  await writeFile(join(targetPath, "lib/fixture.py"), "changed");
+  await assert.rejects(
+    command("get-cli-scan-resume", { scanId, allowUnavailable: true }),
+    /Dirty Git submodules/,
+  );
+});
 
 test(
   "registration and resume preserve undecodable POSIX filename bytes",
