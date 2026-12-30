@@ -37,29 +37,25 @@ function registryTarball(url: unknown, pin: PackagePin) {
 
 // Old npm lockfiles can hold a registry tarball URL where the version
 // belongs. npm reads the release from the file name.
-function tarballRelease(name: string, url: unknown) {
-  if (typeof url !== "string") return;
-  const path = /^https?:\/\/[^/?#]+\/([^?#]+\.tgz)$/u.exec(url)?.[1];
-  if (!path) return;
-  // A registry alias uses the published name immediately before /-/.
-  const published = /(?:^|\/)((?:@[^/]+\/)?[^/]+)\/-\/[^/]+$/u
-    .exec(path.replaceAll("%40", "@"))?.[1]
-    ?.replace(/%2f/iu, "/");
-  const prefix = posix.basename(published ?? name) + "-";
-  const file = posix.basename(path, ".tgz");
+function tarballRelease(key: string, url: unknown) {
+  if (typeof url !== "string" || !/^https?:\/\/[^?#]+\.tgz$/u.test(url)) return;
+  const parsed = URL.parse(url);
+  if (!parsed) return;
+  // An alias uses the published name before /-/, including an encoded scope.
+  parsed.pathname = parsed.pathname
+    .replaceAll("%40", "@")
+    .replace(/(\/@[^/%]+)%2f(?=[^/]+\/-\/)/iu, "$1/");
+  const name =
+    /\/((?:@[^/]+\/)?[^/]+)\/-\/[^/]+$/u.exec(parsed.pathname)?.[1] ?? key;
+  const prefix = posix.basename(name) + "-";
+  const file = posix.basename(parsed.pathname, ".tgz");
   if (!file.startsWith(prefix)) return;
-  const version = file.slice(prefix.length);
   const release = {
     ecosystem: "npm" as const,
-    name: published ?? name,
-    version,
+    name,
+    version: file.slice(prefix.length),
   };
-  if (
-    published ||
-    matchesCnpmTarball(path, release) ||
-    matchesNpmmirror(url, release)
-  )
-    return release;
+  if (registryTarball(parsed.href, release)) return release;
 }
 
 export function npmPackages(text: string) {

@@ -82,6 +82,13 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
         version:
           "https://example.org/@lib/mirror/download/@lib/mirror-1.2.3.tgz",
       },
+      scoped: {
+        version: "https://example.org/@lib/%2e/parser/-/parser-1.0.0.tgz",
+      },
+      ambiguous: {
+        version: "https://example.org/@fork//codec/-/codec-1.0.0.tgz",
+      },
+      invalid: { version: "https://bad host/invalid/-/invalid-1.0.0.tgz" },
       remote: { version: "https://example.org/remote-1.0.0.tgz" },
       other: { version: "https://example.org/build/-/other-1.0.0.tgz" },
       archive: {
@@ -94,6 +101,7 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-rc.1" },
     { ecosystem: "npm", name: "@lib/fetch", version: "2.6.7" },
     { ecosystem: "npm", name: "@lib/mirror", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/parser", version: "1.0.0" },
   ]);
 });
 
