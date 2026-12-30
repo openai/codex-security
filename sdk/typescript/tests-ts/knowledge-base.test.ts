@@ -317,6 +317,22 @@ test("preserves PDF line breaks and separates words in a form", async () => {
 });
 
 test.each([
+  ["1 0 0 1 72 720", "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
+  ["0 1 -1 0 72 72", "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
+  ["1 0 0 1 72 720", "(Always ) Tj /F2 12 Tf (call) Tj", "Always call"],
+  ["1 0 0 1 72 720", "[(Always) -150] TJ /F2 12 Tf (call) Tj", "Always call"],
+])(
+  "separates PDF words but not a word that changes font at %s: %s",
+  async (matrix, text, expected) => {
+    const font =
+      "/F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>";
+    const stream = `BT /F1 12 Tf ${matrix} Tm ${text} ET`;
+    const path = await document("guide.pdf", pdfContent(stream, "", font));
+    expect(await documents(path)).toEqual([expected]);
+  },
+);
+
+test.each([
   ["90ms-RKSJ-H", "Japan1", "8ac7979d8ed2", "管理者"],
   ["UniJIS-UTF16-H", "Japan1", "7ba174068005", "管理者"],
   ["GBK-EUC-H", "GB1", "b9dcc0edd4b1", "管理员"],
