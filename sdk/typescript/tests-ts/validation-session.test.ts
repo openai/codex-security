@@ -774,6 +774,60 @@ test.each([
   },
 );
 
+test("a catalog exclusion needs a verified version or a disproved requirement for each occurrence", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-version-");
+  const { repo, run } = await fixture(dir.path);
+  const required = "Affected mode";
+  await run(["init", ...hypothesis, "--repo", repo], {
+    sinks: [{ ...decodeSink, preconditions: [required] }],
+  });
+  const frame = { name: "decode" };
+  const pin = { name: "sample-codec", version: "2.0.0" };
+  const stacks = [
+    { frames: [frame] },
+    { frames: [frame, frame] },
+    { frames: [{ ...frame, package: pin }] },
+  ];
+  await run(["record-observations"], {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks }],
+  });
+  const { observations } = await run(["next"]);
+  function submit(index: number, version: string | null, label?: string) {
+    const { id, receiptId } = observations[index];
+    const disproved = {
+      label,
+      status: "ruled_out",
+      explanation: "The caller disables this mode.",
+      citations: [handler.proof.sink.callSite],
+    };
+    const use = {
+      ...handler,
+      verdict: "ruled_out",
+      version,
+      proof: { ...handler.proof, conditions: label ? [disproved] : [] },
+      evidence: [{ path, startLine: 2, endLine: 2, supports: ["exclusion"] }],
+      receiptSelections: selectFrames(
+        receiptId,
+        stacks[index]!.frames.map((_, i) => i),
+      ),
+    };
+    return run(["record-assessments"], {
+      items: [{ id: "request-" + index, observationId: id, use }],
+    });
+  }
+  for (const version of [null, "1.0.0", "2.0.0"]) {
+    await expect(submit(1, version, required)).rejects.toThrow(
+      "multiple sink occurrences",
+    );
+    await expect(submit(0, version, "Other mode")).rejects.toThrow(
+      "no required condition",
+    );
+  }
+  await submit(0, "2.0.0", required);
+  await submit(2, "2.0.0");
+});
+
 test("captured uses stay within the selected labels, query window and workload", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-scope-");
   const { repo, run } = await fixture(dir.path);

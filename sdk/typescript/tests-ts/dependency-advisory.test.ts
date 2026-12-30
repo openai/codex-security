@@ -432,6 +432,9 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
 });
 
 test("npm version lists and ranges agree with or without a leading v", () => {
+  expect(
+    affectedByOsvEntry("npm", "^1.2.3", { versions: ["1.2.3"] }),
+  ).toBeUndefined();
   const range = {
     type: "SEMVER",
     events: [{ introduced: "1.2.3" }, { last_affected: "1.2.3" }],

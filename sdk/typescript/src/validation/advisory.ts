@@ -870,6 +870,8 @@ export function affectedByOsvEntry(
 ) {
   const { versions = [], ranges = [] } = entry;
   if (versions.includes(version)) return true;
+  // A requested npm range can contain a listed release without equaling it.
+  if (ecosystem === "npm" && !semverValid(version)) return;
   if (ecosystem === "GitHub Actions")
     return affectedActionVersion(version, entry);
   if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {

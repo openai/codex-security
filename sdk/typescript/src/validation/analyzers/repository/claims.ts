@@ -659,35 +659,44 @@ export async function validateDraftFinding(
     name: component,
     ecosystem: embedded ? undefined : scope.ecosystem,
   };
-  if (capture)
+  const selected = use.version;
+  let versionVerified = false;
+  if (selected && (running.length || use.verdict === "ruled_out")) {
+    const versions = packageVersions(pkg);
+    const deployed = running.flatMap((quote) => versions(quote));
+    // An exclusion can cite the pin itself, but cannot override a selected build.
+    const refs = [...evidence, ...observations];
+    const support =
+      running.length ||
+      refs.some((ref) => ref.supports.includes("affected_copy"))
+        ? "affected_copy"
+        : "exclusion";
+    const copies = deployed.length
+      ? deployed
+      : refs.flatMap((ref) => {
+          if (!ref.supports.includes(support)) return [];
+          return "quote" in ref
+            ? versions(ref.quote)
+            : versions(ref.excerpt, ref.path);
+        });
+    const matches = (v: string) =>
+      v === selected || v.replace(/^(?:v|==)(?=\d)/u, "") === selected;
+    if (running.length && !copies.some(matches))
+      fail(
+        "Cite the package and selected version in the running build or its affected_copy evidence. Use an exact package@version pin or the complete resolved lockfile entry.",
+      );
+    // Ruling out this use by version requires an unambiguous selection.
+    versionVerified = copies.length > 0 && copies.every(matches);
+  }
+  const observed =
+    capture &&
     verifyAttribution(capture, boundReceipts, {
       ...use,
       pkg,
       revision,
       evidence,
+      versionVerified,
     });
-  if (running.length && use.version) {
-    const versions = packageVersions(pkg);
-    const deployed = running.flatMap((quote) => versions(quote));
-    // Build pins can fill an omitted version, but cannot override a running copy.
-    const copies = deployed.length
-      ? deployed
-      : [...evidence, ...observations].flatMap((ref) => {
-          if (!ref.supports.includes("affected_copy")) return [];
-          return "quote" in ref
-            ? versions(ref.quote)
-            : versions(ref.excerpt, ref.path);
-        });
-    const selected = use.version;
-    if (
-      !copies.some(
-        (v) => v === selected || v.replace(/^(?:v|==)(?=\d)/u, "") === selected,
-      )
-    )
-      fail(
-        "Cite the package and selected version in the running build or its affected_copy evidence. Use an exact package@version pin or the complete resolved lockfile entry.",
-      );
-  }
   const facts = new Set(evidence.flatMap((ref) => ref.supports));
   if (
     use.verdict !== "ruled_out" &&
@@ -750,10 +759,11 @@ export async function validateDraftFinding(
         ),
       ),
     );
-    if (
-      !facts.has("exclusion") ||
-      (!(affectedVersion === false && !embedded) && !supported)
-    )
+    const fixed =
+      !embedded &&
+      affectedVersion === false &&
+      (versionVerified || (!running.length && observed));
+    if (!facts.has("exclusion") || !(supported || fixed))
       fail(
         "Ruling out a use needs a verified fixed dependency selection or an exclusion citation for a disproved advisory condition.",
       );
