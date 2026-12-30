@@ -543,20 +543,16 @@ under `pull_request_target`.
 ## Runtime
 
 The Action installs a pinned CLI release from npm using a committed dependency
-lock. It runs on Linux x64 with the GitHub Actions Node 24 runtime. Codex uses
-the system Bubblewrap from `PATH`. See [Ubuntu sandbox setup](#ubuntu-sandbox-setup)
-for VM setup and requirements for self-hosted runners and job containers.
+lock. The release workflow updates the lock after verifying the published CLI.
+The Action runs on Linux x64 with the runner’s built-in Node 24 runtime.
+The pinned CLI requires Node 24.15.0 or later in the 24.x series. Its
+helpers run without Python. Codex uses the system Bubblewrap from `PATH`.
+See [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM setup and requirements
+for self-hosted runners and job containers.
 
 Install npm and Node.js outside the checkout. The Action searches the runner’s
 `PATH` and skips checkout directories and links back into them. Use
 `actions/setup-node` to select an installation.
-
-Releases with the legacy database helper also need Python 3.11 or later
-outside the checkout. GitHub-hosted Ubuntu 24.04 includes Python. Use
-`actions/setup-python` to select another installation.
-Python helpers preserve the selected virtual environment and library settings.
-The release workflow updates the lock after verifying the published CLI.
-Node-only releases skip interpreter discovery.
 
 The scan coordinator and Deep Scan workers retain the runner's process tracking
 marker. Pass the environment variables listed under [Inference providers](#inference-providers)
@@ -628,8 +624,8 @@ containers supply their own sandbox.
 
 ## Development
 
-From the repository root, use Node.js 24 to check the committed files and audit
-both dependency locks.
+From the repository root, use Node.js 24.15.0 or later in the 24.x series to
+check the committed files and audit both dependency locks.
 
 ```bash
 npm --prefix github-action ci --ignore-scripts --no-audit --no-fund
