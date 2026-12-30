@@ -15,6 +15,7 @@ import {
   configuredFetchRemotes,
   type ConfiguredFetchRemote,
   prepareLocalImport,
+  selectLocalImportRepository,
 } from "./external-findings-local.js";
 import { prepareStoredFindingsPublication } from "./stored-findings-publication.js";
 import { commandGitProtectionRoots } from "./local-git-metadata.js";
@@ -134,6 +135,10 @@ export async function prepareSonarImport(
   const repository =
     (await gitMarkerRoot(options.cwd, signal, "nearest")) ??
     (await normalizeRepository(options.cwd, signal));
+  const verifyRepository = await selectLocalImportRepository(
+    repository,
+    signal,
+  );
   const selectedPath =
     options.capture && resolveConfigPath(options.cwd, options.capture);
   // Resolve directory aliases while keeping the evidence and approval digests
@@ -216,7 +221,8 @@ export async function prepareSonarImport(
     }
     throw error;
   }
-  let checkout = hash("sha256", repository);
+  await verifyRepository(repository).catch(recoverLiveSelection);
+  let checkout = verifyRepository.identity;
   let sourceRepositoryUrl = options.sourceRepositoryUrl;
   let fetchRemotes: ConfiguredFetchRemote[] | undefined;
   // A portable report can name a repository. Only a reviewed capture can
@@ -234,7 +240,7 @@ export async function prepareSonarImport(
     }).catch(recoverLiveSelection);
     const mapped = hash(
       "sha256",
-      canonicalJson([repository, repositoryUrlKey(mappedUrl), fetchRemotes]),
+      canonicalJson([checkout, repositoryUrlKey(mappedUrl), fetchRemotes]),
     );
     if (sourceRepositoryUrl || mapped === retained?.[2]) {
       sourceRepositoryUrl = mappedUrl;
@@ -242,22 +248,17 @@ export async function prepareSonarImport(
     }
   }
   const localCapture = join(root, `${evidenceDigest}.${checkout}.json`);
-  if (
-    options.to === "local" &&
-    options.yes &&
-    !options.dryRun &&
-    input &&
-    (retained?.[1] !== evidenceDigest || retained[2] !== checkout)
-  ) {
+  const reviewed = retained?.[1] === evidenceDigest && retained[2] === checkout;
+  const confirming = options.yes && !options.dryRun;
+  if (options.to === "local" && confirming && input && !reviewed)
     throw new Error(
       "This Sonar capture has not been reviewed for this checkout. Run import sonar with this capture and --dry-run here, then confirm the returned capture.",
     );
-  }
+  // Cloud confirmation must never write a locally approved copy for a
+  // replacement checkout. Keep the supplied file until the review check
+  // below, which also handles empty projects without requesting credentials.
   let capture =
-    options.to === "cloud" &&
-    input &&
-    retained?.[1] === evidenceDigest &&
-    retained?.[2] === checkout
+    options.to === "cloud" && input && (reviewed || confirming)
       ? input
       : localCapture;
   if (capture !== input)
@@ -286,11 +287,12 @@ export async function prepareSonarImport(
     const local = await prepareLocalImport(
       findings,
       { repository, ...source, sourceRepositoryUrl },
-      { environment, signal },
+      { environment, signal, verifyRepository },
       [{ url: repositoryUrl }],
       [],
       fetchRemotes,
     );
+    await verifyRepository(local.preview.repository);
     // Record the selection before submitting so a lost response can be replayed
     // with the workbench checkpoint for these exact finding versions.
     const selectionPath = `${localCapture}.import`;
@@ -299,7 +301,7 @@ export async function prepareSonarImport(
         await prepareStoredFindingsPublication(
           { repository, importId, ifCurrent },
           { repository: repositoryUrl },
-          dependencies,
+          { ...dependencies, unattended: confirming },
         )
       ).groups[0];
     let cloud: ExternalPublicationPreview | undefined;
@@ -310,12 +312,10 @@ export async function prepareSonarImport(
         `${evidenceDigest}.${checkout}.${cloudReviewDigest(preview, repository)}.json`,
       );
     if (options.to === "cloud" && local.preview.read > 0) {
-      const reviewedCheckout =
-        retained?.[2] === checkout && Boolean(retained?.[3]);
+      const reviewedCheckout = reviewed && Boolean(retained?.[3]);
       const reviewError =
         "Cloud publication requires the reviewed capture for this checkout, account, repository and environment. Run import sonar with this capture and --to cloud --dry-run, then pass the returned capture path with --to cloud --yes.";
-      if (options.yes && !options.dryRun && !reviewedCheckout)
-        throw new Error(reviewError);
+      if (confirming && !reviewedCheckout) throw new Error(reviewError);
       try {
         requireOutputOutsideRepositories(
           protectedRoots,
@@ -352,7 +352,7 @@ export async function prepareSonarImport(
         const reviewedCapture = reviewedCapturePath(prepared.preview);
         if (input !== reviewedCapture) {
           if (!confirmedRepository) throw new Error(bindingError);
-          if (options.yes && !options.dryRun) throw new Error(reviewError);
+          if (confirming) throw new Error(reviewError);
           await writeAtomicJson(reviewedCapture, report);
         }
         capture = reviewedCapture;

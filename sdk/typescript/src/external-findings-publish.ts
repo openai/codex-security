@@ -12,9 +12,10 @@ import {
   writeAtomicJson,
 } from "./publication-state.js";
 export { writeAtomicJson } from "./publication-state.js";
-import { readFile, rm } from "node:fs/promises";
+import { constants, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { nullIfMissingFile } from "./targets.js";
+import { abortable, nullIfMissingFile } from "./targets.js";
+import { isDeepStrictEqual } from "node:util";
 import { isProxy } from "node:util/types";
 import {
   continuumRowErrors,
@@ -46,6 +47,7 @@ import { cloudBaseUrl, cloudFindingsUrl } from "./cloud-endpoint.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   codexSecurityStateDirectory,
+  resolveWorkbenchStateDirectory,
   validatePreparedOutputDir,
 } from "./runtime.js";
 import {
@@ -169,6 +171,8 @@ export interface ExternalPublicationOptions extends LocalExternalImportOptions {
 
 /** Optional transport, account, cancellation, and progress hooks. */
 export interface ExternalPublicationDependencies {
+  /** @internal The CLI's --yes cannot approve a different selection for a pending upload. */
+  unattended?: boolean;
   /** Directory FCS scanned. Defaults to the working directory for file and SDK imports. */
   sourceCheckout?: string;
   /** Independently verified source repositories supplied by the reader. */
@@ -220,7 +224,9 @@ export class ExternalPublicationError extends CodexSecurityError {
 }
 
 const savedMetadata = z.object({
+  apiBaseUrl: z.string().optional(),
   accountId: z.string(),
+  destinationUrl: z.string().optional(),
   trivyRepositoryUrl: z.string().min(1).optional(),
   // Match each receipt to its request under the publication lock.
   receipts: z.array(z.unknown()).optional(),
@@ -331,6 +337,7 @@ type RecordPublicationReceipts = (
 /** @internal Keep a stored submission scoped to the finding versions that were approved. */
 export interface WorkbenchPublication {
   checkout: string;
+  verifyState: () => Promise<void>;
   findings: readonly StoredFindingVersion[];
   /** Original IDs by projected Cloud ID, for local exclusions and receipts. */
   localSourceIds: Map<string, string>;
@@ -500,6 +507,13 @@ function wireFinding({ source_finding_id, evidence }: ExternalFinding) {
   return { source_finding_id, evidence };
 }
 
+// A pending batch owns each occurrence independently of its position,
+// request boundaries and checkout-local IDs. Keep private evidence out of
+// checkpoints by retaining only the digest of each normalized finding.
+function findingDigest(finding: ExternalFinding) {
+  return hash("sha256", canonicalJson(wireFinding(finding)));
+}
+
 function submissionFindings(
   requests: readonly FindingImportRequest[],
 ): ExternalFinding[] {
@@ -508,6 +522,53 @@ function submissionFindings(
 
 async function readOptionalFile(path: string): Promise<string | undefined> {
   return (await readFile(path, "utf8").catch(nullIfMissingFile)) ?? undefined;
+}
+
+// A different checkpoint may veto an unattended duplicate. It can never
+// supply request IDs, receipts or approval for the current selection.
+function pendingUpload(bytes: string, privateJob: boolean) {
+  try {
+    if (privateJob) {
+      const saved = parsePrivateCheckpoint(bytes);
+      if (!saved || saved.receipt) return;
+      return {
+        ...saved,
+        destinationUrl: saved.approvedRepositoryUrl,
+      };
+    }
+    const input = asRecord(JSON.parse(bytes));
+    const batches = input?.["requests"];
+    if (!Array.isArray(batches) || !savedMetadata.validate(input)) return;
+    const requests = batches.map(validateImportRequest);
+    const first = requests[0];
+    if (!first) return;
+    return {
+      accountId: input.accountId,
+      apiBaseUrl: input.apiBaseUrl,
+      repository: first.repository,
+      source: first.source,
+      destinationUrl:
+        input.destinationUrl ??
+        input.approvedRepositoryUrl ??
+        input.trivyRepositoryUrl,
+      // Include acknowledged batches until verification retires the file.
+      findingDigests: submissionFindings(requests).map(findingDigest),
+    };
+  } catch {
+    // Unrelated malformed checkpoints are not approvals. The exact checkpoint
+    // is always read and checked separately before replay.
+    return;
+  }
+}
+
+class PendingUploadError extends CodexSecurityError {
+  constructor(otherAccount: boolean) {
+    super(
+      otherAccount
+        ? "This upload is pending under another Cloud account. Switch back to resume it, or run without --yes to review and confirm a new upload."
+        : "This upload is pending for a different selection. Resume it with the original checkout and input, or run without --yes to review and confirm a new upload.",
+    );
+  }
 }
 
 export function externalPublicationStateDirectory(
@@ -669,21 +730,42 @@ function checkFindingProvider(
   }
 }
 
-// Capture the deployment and login settings with the credential callback
-// before reading the report. Callers can reuse their environment for another host.
-function publicationContext(dependencies: ExternalPublicationDependencies) {
+/** @internal Capture the destination and login settings before file or workbench reads. */
+export function publicationContext(
+  dependencies: ExternalPublicationDependencies,
+) {
   let onProgress: ExternalPublicationDependencies["onProgress"];
   notify(() => {
     onProgress = dependencies.onProgress?.bind(dependencies);
   });
   return {
     onProgress,
-    readerSources: snapshotSourceRepositories(dependencies.sourceRepositories),
+    unattended: dependencies.unattended,
+    sourceRepositories: snapshotSourceRepositories(
+      dependencies.sourceRepositories,
+    ),
     sourceCheckout: dependencies.sourceCheckout,
     environment: { ...(dependencies.environment ?? process.env) },
     credentials: dependencies.credentials,
-    request: dependencies.fetch ?? globalThis.fetch,
+    fetch: dependencies.fetch ?? globalThis.fetch,
     signal: dependencies.signal,
+  };
+}
+
+/** @internal Pin the private environment copy used for checkpoints and receipts. */
+export async function bindPublicationState({
+  environment,
+  signal,
+}: ReturnType<typeof publicationContext>) {
+  const configured = codexSecurityStateDirectory(environment);
+  const resolveState = () => resolveWorkbenchStateDirectory(configured);
+  const selected = await abortable(resolveState, signal);
+  environment["CODEX_SECURITY_STATE_DIR"] = selected.stateDirectory;
+  return async () => {
+    if (!isDeepStrictEqual(selected, await resolveState()))
+      throw new CodexSecurityError(
+        "The publication state directory changed after preview. Review the destination again.",
+      );
   };
 }
 
@@ -695,7 +777,7 @@ export async function prepareExternalPublication(
   const settings = snapshotImportOptions(options);
   requireCloudReader(settings);
   const context = publicationContext(dependencies);
-  const { readerSources } = context;
+  const { sourceRepositories: readerSources } = context;
   const provider = EXTERNAL_FINDINGS_PROVIDERS[settings.provider];
   let input: PreparePublicationInput;
   let fileRepositories: (() => readonly ExternalSourceRepository[]) | undefined;
@@ -1162,11 +1244,11 @@ async function preparePublicationInput(
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
   const {
-    readerSources,
+    sourceRepositories: readerSources,
     environment,
     credentials: getCredentials,
     signal,
-    request,
+    fetch: request,
   } = context;
   const fileSource = fileSourceDeclaration(provider, declaredUrl, "cloud");
   const stored = workbench === "preview" ? undefined : workbench;
@@ -1198,7 +1280,6 @@ async function preparePublicationInput(
   const catalogKey = trivyReportUrls
     ? (url: string) => cloudSourceKey(url, "github")
     : cloudRepositoryUrlKey;
-  const state = externalPublicationStateDirectory(environment);
   function requireFindings({ current }: PublicationSelection) {
     if (!current.findings.length) throw new NoPublishableFindingsError(current);
   }
@@ -1229,6 +1310,9 @@ async function preparePublicationInput(
   const cloudApiUrl = `${apiBaseUrl}/external`;
   // Validate the configured return destination before authentication or uploads.
   cloudFindingsUrl(environment, repository);
+  const verifyState =
+    stored?.verifyState ?? (await bindPublicationState(context));
+  const state = externalPublicationStateDirectory(environment);
   const credentials =
     getCredentials == null
       ? await readCloudCredentials(environment, signal)
@@ -1417,9 +1501,73 @@ async function preparePublicationInput(
           : []),
     ]),
   );
+  let selectedDigests: Set<string> | undefined;
+  async function checkPendingUpload() {
+    if (!context.unattended) return;
+    const entries = await readdir(state, { withFileTypes: true }).catch(
+      nullIfMissingFile,
+    );
+    for (const entry of entries ?? []) {
+      const match = /^([a-f0-9]{64})\.(pending|private-import)\.json$/u.exec(
+        entry.name,
+      );
+      if (!match || !entry.isFile() || match[1] === key) continue;
+      const bytes = await readFile(join(state, entry.name), {
+        encoding: "utf8",
+        flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+        signal,
+      }).catch(nullIfMissingFile);
+      if (bytes == null) continue;
+      const saved = pendingUpload(bytes, match[2] === "private-import");
+      if (
+        !saved ||
+        (saved.apiBaseUrl !== undefined && saved.apiBaseUrl !== apiBaseUrl) ||
+        saved.source.provider !== source.provider ||
+        saved.source.source_key !== source.source_key
+      )
+        continue;
+      // Across accounts, one repository can have multiple catalog IDs. Old
+      // repository checkpoints can lack both a catalog URL and an API root.
+      const { repository: target, destinationUrl: url } = saved;
+      if (
+        target.id !== destination.id &&
+        (url
+          ? catalogKey(url) !== catalogKey(destination.url)
+          : repository === destination.id)
+      )
+        continue;
+      // Exact replay uses the original key and pins. Reject the entire new
+      // selection on any overlap. Older private files contain only a single
+      // report digest, so they cannot establish that a subset is disjoint.
+      const selected = (selectedDigests ??= new Set(
+        parsed.findings.map(findingDigest),
+      ));
+      if (
+        !saved.findingDigests ||
+        saved.findingDigests.some((digest) => selected.has(digest))
+      )
+        throw new PendingUploadError(
+          saved.accountId !== credentials.account_id,
+        );
+    }
+  }
+  // Serialize discovery of competing submissions and the first durable
+  // checkpoint. The exact selection lock still protects network retries.
+  async function beginSubmission(path: string, value: unknown) {
+    const lock = hash(
+      "sha256",
+      canonicalJson(["pending-accounts", apiBaseUrl, source]),
+    );
+    await withImportLock(state, lock, signal, async () => {
+      await checkPendingUpload();
+      await writeAtomicJson(path, value);
+    });
+  }
   const pendingPath = join(state, key + ".pending.json");
-  const underPublishLock = <T>(operation: () => Promise<T>) =>
-    withImportLock(state, key, signal, operation);
+  const underPublishLock = async <T>(operation: () => Promise<T>) => {
+    await verifyState();
+    return withImportLock(state, key, signal, operation);
+  };
   const removePending = () => rm(pendingPath, { force: true });
   const privateClient = privateImportClient(
     apiBaseUrl,
@@ -1473,6 +1621,8 @@ async function preparePublicationInput(
     if (
       !isRecord(input) ||
       input["accountId"] !== credentials.account_id ||
+      (input["apiBaseUrl"] !== undefined &&
+        input["apiBaseUrl"] !== apiBaseUrl) ||
       !Array.isArray(input["requests"]) ||
       input["requests"].length === 0
     )
@@ -1580,6 +1730,7 @@ async function preparePublicationInput(
   const readPrivate = async () =>
     parsePrivateCheckpoint(await readOptionalFile(privatePath));
   const privateSaved = await readPrivate();
+  if (!saved && !privateSaved) await checkPendingUpload();
   if (
     (importScope === "workspace" && saved) ||
     (importScope === "personal" && privateSaved)
@@ -1987,6 +2138,7 @@ async function preparePublicationInput(
               : settings;
           const checkpoint = active ?? {
             ...binding,
+            findingDigests: parsed.findings.map(findingDigest),
             sourceCheckpoint,
             approvedRepositoryUrl: destination.url,
             approvedRepositoryPlatform:
@@ -2038,7 +2190,7 @@ async function preparePublicationInput(
             const savedReceipt =
               checkpoint.receipt ?? checkpoint.previousReceipt;
             if (savedReceipt) acknowledge(savedReceipt);
-            if (!active) await writeAtomicJson(privatePath, checkpoint);
+            if (!active) await beginSubmission(privatePath, checkpoint);
             if (!checkpoint.fileId) {
               progress("uploading");
               checkpoint.fileId = await privateClient.upload({
@@ -2073,6 +2225,7 @@ async function preparePublicationInput(
             await writeAtomicJson(privatePath, checkpoint);
             return result;
           } catch (error) {
+            if (error instanceof PendingUploadError) throw error;
             result.status = "interrupted";
             result.error = errorMessage(error);
             if (
@@ -2209,7 +2362,9 @@ async function preparePublicationInput(
             hasRetainedSemgrepScope(finding.evidence.source_data?.["finding"])),
       );
     const submission: SavedSubmission = {
+      apiBaseUrl,
       accountId: credentials.account_id,
+      destinationUrl: destination.url,
       ...(trivyReportUrls && { trivyRepositoryUrl: trivyTarget }),
       requests,
       receipts: saved?.receipts,
@@ -2338,7 +2493,8 @@ async function preparePublicationInput(
         let verified = 0;
         try {
           if (!pending || adoptProjectMap || adoptStrictRepository) {
-            await writeAtomicJson(pendingPath, current);
+            if (!pending) await beginSubmission(pendingPath, current);
+            else await writeAtomicJson(pendingPath, current);
             pending = current;
           }
           progress("uploading", 0, ready);
@@ -2405,6 +2561,7 @@ async function preparePublicationInput(
           await removePending();
           return completed;
         } catch (error) {
+          if (error instanceof PendingUploadError) throw error;
           if (error instanceof CloudImportError && error.status === 409) {
             try {
               await beforeRetire?.(

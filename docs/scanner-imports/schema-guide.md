@@ -138,6 +138,11 @@ request before the response was lost.
    retired the submission, run another dry run to review the new repository
    and environment.
 
+After an account switch, `--yes` refuses to start a new submission when the
+same upload is pending under another account. Switch back to resume it.
+To approve a separate submission to the current account, run without `--yes`
+and confirm the destination interactively.
+
 For a failed or cancelled private job, a fresh preview identifies the previous
 job and confirmation starts a new attempt. A lost response from an active job
 reuses its original request IDs. After an inbox reset, review the new format,

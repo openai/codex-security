@@ -10,14 +10,18 @@ import {
   distinctSourceRepositories,
   recordExternalFindingPublications,
   selectLocalExternalFindings,
+  selectLocalImportRepository,
+  snapshotLocalFindingSelection,
   type LocalExternalFindingSelection,
   type LocalFindingReceipt,
   type LocalExternalImportDependencies,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import {
+  bindPublicationState,
   cloudReviewDigest,
   prepareNormalizedPublication,
+  publicationContext,
   type WorkbenchPublication,
   type ExternalPublicationDependencies,
   type ExternalPublicationPreview,
@@ -32,6 +36,7 @@ import {
   type ExternalSourceRepository,
 } from "./external-findings.js";
 import { projectStoredFinding } from "./stored-finding-projection.js";
+import { resolveInputPath } from "./runtime.js";
 
 type Dependencies = ExternalPublicationDependencies &
   LocalExternalImportDependencies;
@@ -118,6 +123,7 @@ function receiptRecorder(
   rows: StoredExternalFinding[],
   dependencies: Dependencies,
   localId: (cloudId: string) => string,
+  verifyRepository: (repository: string) => Promise<void>,
 ): WorkbenchPublication["record"] {
   const repository = rows[0]!.repository;
   const pins = new Map(
@@ -160,7 +166,8 @@ function receiptRecorder(
           outcome: item.outcome,
           cloudFindingId: item.canonical_finding_id,
         });
-    if (entries.length)
+    if (entries.length) {
+      await verifyRepository(repository);
       await recordExternalFindingPublications(
         {
           repository,
@@ -171,6 +178,7 @@ function receiptRecorder(
         },
         dependencies,
       );
+    }
   };
 }
 
@@ -248,12 +256,29 @@ export async function prepareStoredImportPublication(
 
 async function prepareGroups(
   selection: LocalExternalFindingSelection,
-  options: { repository: string },
-  dependencies: Dependencies,
+  { repository: destination }: { repository: string },
+  supplied: Dependencies,
   requirePublishable = false,
 ) {
-  const { importId } = selection;
-  const stored = await selectLocalExternalFindings(selection, dependencies);
+  const selected = snapshotLocalFindingSelection(selection);
+  // Use the same state for selection and receipts even if the caller reuses
+  // its settings for another publication while the workbench is reading.
+  const dependencies = {
+    ...publicationContext(supplied),
+    runWorkbench: supplied.runWorkbench,
+  };
+  // A prepared group can outlive the checkout that supplied its cached rows.
+  selected.repository = resolveInputPath(
+    selected.repository,
+    process.cwd(),
+    dependencies.environment,
+  );
+  const [verifyRepository, verifyStateDirectory] = await Promise.all([
+    selectLocalImportRepository(selected.repository, dependencies.signal),
+    bindPublicationState(dependencies),
+  ]);
+  const stored = await selectLocalExternalFindings(selected, dependencies);
+  const { importId } = selected;
   const groups: StoredFindingsPublicationGroup[] = [];
   const excluded: StoredFindingsPublication["excluded"] = [];
   const bySource = Map.groupBy(stored.findings, ({ provider, sourceKey }) =>
@@ -272,20 +297,30 @@ async function prepareGroups(
       continue;
     }
     const findings = rows.map(({ id, version }) => ({ id, version }));
+    await verifyRepository(repository);
     const localSourceIds = new Map<string, string>();
     const localId = (id: string) => localSourceIds.get(id) ?? id;
     let prepared: PreparedExternalPublication;
     try {
       prepared = await prepareSource(
         rows,
-        { ...options, provider, sourceKey },
+        { repository: destination, provider, sourceKey },
         dependencies,
         {
           checkout: repository,
+          async verifyState() {
+            await verifyStateDirectory();
+            await verifyRepository(repository);
+          },
           findings,
           localSourceIds,
           retainedTraceCounts: new Map(),
-          record: receiptRecorder(rows, dependencies, localId),
+          record: receiptRecorder(
+            rows,
+            dependencies,
+            localId,
+            verifyRepository,
+          ),
         },
         importId === undefined ? undefined : stored,
       );

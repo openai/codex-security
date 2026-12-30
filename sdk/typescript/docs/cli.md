@@ -2710,6 +2710,13 @@ Review the account, destination, evidence and exclusions before removing
 original finding versions. The workbench records Cloud receipts for acknowledged
 versions. If any version has changed, review a current import instead.
 
+An older import ID recorded only against a directory path cannot prove
+checkout ownership, even if the current Git remote matches. The workbench
+keeps those records in SQLite and excludes them from reads and publication.
+Review the original export with `--to local --dry-run` from the intended
+checkout, then import it again and use the new import ID. Check Cloud for
+earlier submissions before approving a new upload.
+
 When you pass `--source-repository-url` to `publish findings`, the command warns
 on stderr to verify that every finding belongs to the repository you specify.
 
@@ -2796,8 +2803,11 @@ Region overrides and writes the finding-based JSON format for `publish findings`
 ## Import SonarQube Cloud issues
 
 `import sonar --dry-run` writes a private evidence copy for both live and saved inputs and returns its path. Preview
-that capture for the intended destination before confirming. A Cloud confirmation
-saves the issues locally and publishes them. Use `--full-output` with
+that capture for the intended destination before confirming. A saved review
+applies only to the checkout that produced it. For an older capture or a
+replacement checkout, run `import sonar --dry-run` with the capture and
+review the returned copy before using `--yes`. A Cloud confirmation saves the
+issues locally and publishes them. Use `--full-output` with
 `--format json` or `--format jsonl` for a structured result.
 [Collect and replay a Sonar capture](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/sonar.md#import-and-verify).
 
@@ -2904,9 +2914,28 @@ instructions.
 
 If the result includes `savedSubmission`, keep that checkpoint. Rerun the
 original command with `--dry-run --format json` using the same build, input, account,
-destination, API endpoint and state directory. Check `cloudApiUrl`. If
-`resumed` is true, confirm to continue the saved submission. If it's false,
-review the new submission before confirming. Finish older-format pending submissions with the client that created them. If a response was lost, check the inbox job or repository records before starting a fresh upload.
+destination, API endpoint and state directory. Check `accountId`, `cloudApiUrl` and
+`destination` before confirming. If `resumed` is true, confirmation continues
+that account's saved submission.
+
+For the same source and destination, `--yes` refuses a separate upload if
+any finding has the same source finding ID and evidence as a pending one.
+It checks the whole selection before uploading anything, even if you
+reorder the report, split it into files or mix new findings with pending
+ones. Reimporting in another checkout, switching accounts or switching
+between a file and a stored import cannot transfer the original approval.
+
+New private inbox checkpoints store a digest for each finding. An older
+pending checkpoint with only a whole-file digest cannot rule out overlap.
+Resume the original upload or review the separate selection without `--yes`.
+
+Restore the original checkout and use the original input and account to
+resume. A repository upload can still be pending after Cloud acknowledges it
+if verification was interrupted. Check the inbox job or repository records
+before approving a separate upload. To approve one, run without `--yes` and
+review the destination at the prompt. Older checkpoints can lack the API
+endpoint and may require this review even on another deployment. Finish
+older-format pending submissions with the client that created them.
 
 - **Private inbox.** The CLI checks the report digest and reuses its saved
   request IDs. It can read an accepted job even if the deployment has since

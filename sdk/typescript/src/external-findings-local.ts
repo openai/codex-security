@@ -1954,21 +1954,29 @@ export async function readLocalExternalFindings(
   return { repository: selectedPath, findings };
 }
 
+/** @internal Own the caller's version pins before resolving any paths. */
+export function snapshotLocalFindingSelection(
+  selection: LocalExternalFindingSelection,
+): LocalExternalFindingSelection {
+  const { repository, importId, findings } = selection;
+  if (importId !== undefined && findings === undefined)
+    return { repository, importId, ifCurrent: selection.ifCurrent };
+  if (findings !== undefined && importId === undefined)
+    return {
+      repository,
+      findings: findings.map(({ id, version }) => ({ id, version })),
+    };
+  throw new CodexSecurityError(
+    "Select one import ID or a list of versioned findings.",
+  );
+}
+
 /** Read the precise versions selected by the caller or captured by an earlier import. */
 export async function selectLocalExternalFindings(
   selection: LocalExternalFindingSelection,
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<SelectedLocalExternalFindings> {
-  const { repository, importId, findings } = selection;
-  let pins: LocalFindingPins;
-  if (importId !== undefined && findings === undefined)
-    pins = { importId, ifCurrent: selection.ifCurrent };
-  else if (findings !== undefined && importId === undefined)
-    pins = { findings: findings.map(({ id, version }) => ({ id, version })) };
-  else
-    throw new CodexSecurityError(
-      "Select one import ID or a list of versioned findings.",
-    );
+  const { repository, ...pins } = snapshotLocalFindingSelection(selection);
   const context = await localContext(repository, dependencies, "read");
   const read = context.prepare("read-external-findings", pins);
   const selected = selectionReply.parse(await read());

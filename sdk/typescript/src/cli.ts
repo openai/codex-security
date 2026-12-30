@@ -5717,10 +5717,13 @@ export async function main(
           let selectedProvider = options.provider;
           try {
             const directory = dependencies.currentDirectory();
+            // Detection can read the report before either publisher is prepared.
+            const environment = { ...dependencies.environment };
             const cloudDependencies = {
               sourceCheckout: directory,
-              environment: dependencies.environment,
-              fetch: dependencies.cloudFetch,
+              environment,
+              fetch: dependencies.cloudFetch ?? globalThis.fetch,
+              unattended: options.yes && !options.dryRun,
               signal,
               onProgress,
             };
@@ -5762,7 +5765,7 @@ export async function main(
                   dependencies.prepareLocalExternalImport ??
                   prepareLocalExternalImport
                 )(report, publicationOptions, {
-                  environment: dependencies.environment,
+                  environment,
                   signal,
                   verifyRepository,
                 });
@@ -5924,7 +5927,7 @@ export async function main(
               await reviewContinuumPublication(
                 preview,
                 selected.reviewKey,
-                dependencies.environment,
+                environment,
                 options.dryRun,
                 signal,
               );

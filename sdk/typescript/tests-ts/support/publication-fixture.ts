@@ -77,20 +77,13 @@ async function fixture(
     join(environment.CODEX_HOME, "config.toml"),
     'cli_auth_credentials_store = "file"\n',
   );
-  await writeFile(
-    join(environment.CODEX_HOME, "auth.json"),
-    JSON.stringify({
-      tokens: {
-        access_token: "synthetic-token",
-        account_id: "synthetic-account",
-      },
-    }),
-  );
   const reports = new Map<string, SourceReport>();
   const receipts = new Map<string, FindingImportReceipt>();
   const posts: string[] = [];
   const state = {
     accountId: "synthetic-account",
+    accessToken: "synthetic-token",
+    repositoryId: options.repository,
     repositoryUrl,
     marker: "generation-1",
     environmentId: "environment-example" as string | null,
@@ -106,8 +99,19 @@ async function fixture(
     conflictingFindingId: undefined as string | undefined,
     finalError: false,
   };
+  async function signIn(accountId: string, accessToken: string) {
+    state.accountId = accountId;
+    state.accessToken = accessToken;
+    await writeFile(
+      join(environment.CODEX_HOME, "auth.json"),
+      JSON.stringify({
+        tokens: { access_token: accessToken, account_id: accountId },
+      }),
+    );
+  }
+  await signIn(state.accountId, state.accessToken);
   const destination = () => ({
-    id: options.repository,
+    id: state.repositoryId,
     object: "security.repository",
     repo_connector_id: repoConnectorId,
     url: state.repositoryUrl,
@@ -122,7 +126,7 @@ async function fixture(
   const server = createServer(async (incoming, response) => {
     try {
       if (
-        incoming.headers.authorization !== "Bearer synthetic-token" ||
+        incoming.headers.authorization !== `Bearer ${state.accessToken}` ||
         incoming.headers["chatgpt-account-id"] !== state.accountId
       )
         return json(
@@ -365,6 +369,7 @@ async function fixture(
     receipts,
     posts,
     state,
+    signIn,
     destination,
     environment,
     port,

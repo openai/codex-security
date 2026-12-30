@@ -1,5 +1,6 @@
 import { createPublicationFixture } from "./support/publication-fixture.js";
 import { expect, spyOn, test } from "bun:test";
+import { hash } from "node:crypto";
 import {
   chmod,
   copyFile,
@@ -251,6 +252,103 @@ test("live selection passes the expected source to the collector and saves only 
 
 const cloudFixture = createPublicationFixture();
 const cloudReview = "--to cloud --dry-run";
+
+test("a checkout swap during Sonar collection leaves only an unreviewed capture", async () => {
+  await using f = await fixture();
+  await using other = await fixture();
+  const captures: string[] = [];
+  await expect(
+    f.prepare(
+      { capture: undefined, project: f.report.project },
+      {
+        collect: async () => {
+          await rename(f.repository, join(f.root, "original"));
+          await rename(other.repository, f.repository);
+          return parseSonarCapture(f.report);
+        },
+        onCapture: (path) => captures.push(path),
+      },
+    ),
+  ).rejects.toThrow("Repository path changed");
+  expect(captures).toHaveLength(1);
+  await expect(f.confirm(captures[0]!)).rejects.toThrow(unreviewed);
+});
+
+test("a legacy path-only Sonar capture still imports locally after a fresh review", async () => {
+  await using f = await fixture();
+  const { info } = await f.prepare();
+  const legacy = join(
+    dirname(info.capture),
+    `${basename(info.capture).split(".")[0]}.${hash("sha256", f.repository)}.json`,
+  );
+  await rename(info.capture, legacy);
+  await expect(f.confirm(legacy)).rejects.toThrow(unreviewed);
+  const reviewed = await f.prepare({ capture: legacy });
+  expect(reviewed.info.capture).not.toBe(legacy);
+  const ready = await f.confirm(reviewed.info.capture);
+  expect((await ready.import()).local.counts.created).toBe(1);
+});
+
+test("an explicit Sonar mapping cannot transfer to a replaced Git directory with the same remote", async () => {
+  await using f = await fixture();
+  await using other = await fixture();
+  const { info } = await f.prepare({ sourceRepositoryUrl: repositoryUrl });
+  const marker = join(f.repository, ".git");
+  await rename(marker, join(f.root, "original-git"));
+  await rename(join(other.repository, ".git"), marker);
+  await expect(f.confirm(info.capture)).rejects.toThrow(unreviewed);
+});
+
+test("a same-remote replacement cannot resume a reviewed Sonar upload", async () => {
+  await using f = await fixture();
+  await using other = await fixture();
+  const cloud = await cloudFixture(f.report);
+  const deps = {
+    ...cloud.deps,
+    environment: {
+      ...cloud.deps.environment,
+      CODEX_SECURITY_STATE_DIR: f.stateDirectory,
+    },
+  };
+  const { info } = await f.prepare({ to: "cloud" }, deps);
+  const publish = async () =>
+    (await f.confirm(info.capture, { to: "cloud" }, deps)).import();
+  cloud.state.postBudget = 0;
+  const interrupted = await publish();
+  expect(interrupted.cloudError).toBeDefined();
+  expect(cloud.posts).toHaveLength(1);
+  cloud.state.postBudget = 1;
+  const original = join(f.root, "original");
+  await rename(f.repository, original);
+  await rename(other.repository, f.repository);
+  const reads = cloud.state.catalogReads;
+  const captures = () =>
+    readdir(dirname(info.capture)).then((names) => names.sort());
+  const originalCaptures = await captures();
+  await expect(publish()).rejects.toThrow(cloudReview);
+  // Rejecting a stale Cloud confirmation must not grant local approval.
+  expect(await captures()).toEqual(originalCaptures);
+  expect(cloud.state.catalogReads).toBe(reads);
+  expect(cloud.posts).toHaveLength(1);
+  // Even a new dry run and a new import ID cannot reuse a pending upload.
+  const reviewed = await f.prepare(
+    { capture: info.capture, to: "cloud" },
+    deps,
+  );
+  const replacement = await f.confirm(
+    reviewed.info.capture,
+    { to: "cloud" },
+    deps,
+  );
+  const blocked = await replacement.import();
+  expect(blocked.local.counts.created).toBe(1);
+  expect(blocked.cloudError).toContain("checkout");
+  expect(cloud.posts).toHaveLength(1);
+  await rename(f.repository, other.repository);
+  await rename(original, f.repository);
+  expect((await publish()).cloud?.counts.created).toBe(1);
+  expect(cloud.posts).toEqual([cloud.posts[0]!, cloud.posts[0]!]);
+});
 
 test("a competing Cloud submission invalidates review but still saves the selected local finding", async () => {
   await using f = await fixture();
