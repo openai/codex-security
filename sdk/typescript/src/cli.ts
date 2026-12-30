@@ -8096,33 +8096,25 @@ export async function main(
             overrides,
             currentDirectory,
           );
-          let inputPath: string;
-          let outputDir: string;
-          let githubHost: string | undefined;
-          if (args.input === undefined) {
-            const wizard = await runBulkScanWizard(
-              dependencies.bulkScan ??
-                createBulkScanDiscoveryDependencies({
-                  output: errorOutput,
-                  now: dependencies.now,
-                  currentDirectory: dependencies.currentDirectory,
-                }),
-              signal,
-              settings.outputDir,
-            );
-            if (wizard === null) return;
-            inputPath = wizard.inputPath;
-            outputDir = wizard.outputDir;
-            githubHost = wizard.githubHost;
-          } else {
-            if (settings.outputDir === undefined) {
-              throw new Error(
-                "--output-dir is required with a repository CSV.",
-              );
-            }
-            inputPath = resolveInputPath(args.input, currentDirectory);
-            outputDir = settings.outputDir;
-          }
+          if (args.input !== undefined && settings.outputDir === undefined)
+            throw new Error("--output-dir is required with a repository CSV.");
+          const selection =
+            args.input !== undefined
+              ? {
+                  inputPath: resolveInputPath(args.input, currentDirectory),
+                  outputDir: settings.outputDir!,
+                }
+              : await runBulkScanWizard(
+                  dependencies.bulkScan ??
+                    createBulkScanDiscoveryDependencies({
+                      output: errorOutput,
+                      now: dependencies.now,
+                      currentDirectory: dependencies.currentDirectory,
+                    }),
+                  signal,
+                  settings.outputDir,
+                );
+          if (!selection) return;
           const scanOptionsByMode =
             project === undefined && settings.chaining === undefined
               ? undefined
@@ -8140,10 +8132,8 @@ export async function main(
                 );
           let matchingNoticePending = options.maxTotalCost !== undefined;
           const result = await runMultiscan({
-            inputPath,
-            outputDir,
+            ...selection,
             environment: dependencies.environment,
-            ...(githubHost === undefined ? {} : { githubHost }),
             workers: options.workers,
             mode: settings.mode,
             maxAttempts: options.maxAttempts,
