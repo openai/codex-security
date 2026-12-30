@@ -1,4 +1,6 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
+import { readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { assessPluginFindings } from "../src/plugin-validation.js";
 import {
   continuumProviderFromConfig,
@@ -24,6 +26,76 @@ const source = recorded.environmentId;
 const receipt = creation(finding.findingId, source);
 
 describe("Continuum validation provider", () => {
+  test("checks both new and saved finding IDs before polling", async () => {
+    const invalid = creation("invalid-id", source);
+    const aws = mock<ContinuumAwsLauncher>(async (op, args) =>
+      op === "create-code-finding" ? invalid : launch(op, args),
+    );
+    const state = join(
+      process.env["CODEX_SECURITY_STATE_DIR"]!,
+      "continuum-submissions",
+    );
+    const receipts = async () =>
+      (await readdir(state)).filter((name) => name.endsWith(".receipt.json"));
+    const check = async () => {
+      const result = await provider(aws).validate(finding, context);
+      expect(result.record?.verdict).toBe("UNAVAILABLE");
+      expect(result.record?.findingId).toBeUndefined();
+      expect(aws.mock.calls.map(([op]) => op)).not.toContain(
+        "get-code-finding",
+      );
+    };
+    await check();
+    expect(await receipts()).toHaveLength(0);
+
+    const valid = await provider().validate(finding, context);
+    expect(valid.record?.verdict).toBe("EXPLOITABLE");
+    const [saved] = await receipts();
+    await writeFile(
+      join(state, saved!),
+      JSON.stringify({ ...invalid, time: Date.parse(submissionTime) }),
+    );
+    aws.mockClear();
+    await check();
+    expect(aws.mock.calls.map(([op]) => op)).not.toContain(
+      "create-code-finding",
+    );
+  });
+
+  test.each(["createdIssueId", "mergedIntoIssueId", "duplicateOfIssueId"])(
+    "requires a short ID for %s before recording or reading the issue",
+    async (field) => {
+      const aws = mock<ContinuumAwsLauncher>(async (op, args) => {
+        const result = await launch(op, args);
+        if (op === "get-code-finding")
+          result[field] = field === "mergedIntoIssueId" ? 42 : "invalid-id";
+        return result;
+      });
+      const result = await provider(aws).validate(finding, context);
+      expect(result.record).toMatchObject({
+        verdict: "UNAVAILABLE",
+        issueUnlinked: true,
+      });
+      expect(result.record?.issueId).toBeUndefined();
+      expect(aws.mock.calls.map(([op]) => op)).not.toContain("get-code-issue");
+    },
+  );
+
+  test.each(["VALIDATION_EVIDENCE", "EVIDENCE"])(
+    "checks the %s artifact ID before reading it",
+    async (kind) => {
+      const aws = mock<ContinuumAwsLauncher>(async (op, args) => {
+        if (op === "list-code-issue-artifacts" && args.at(-1) === kind)
+          return { items: [{ artifactId: " padded ", artifactType: kind }] };
+        return launch(op, args);
+      });
+      const result = await provider(aws).validate(finding, context);
+      expect(result.record?.verdict).toBe("UNAVAILABLE");
+      const sent = aws.mock.calls.flatMap(([, args]) => args);
+      expect(sent.some((arg) => arg.trim() === "padded")).toBe(false);
+    },
+  );
+
   test("a configured batch shares one deadline and rejects invalid inputs before AWS setup", async () => {
     const resolveHostPaths = mock(() => {
       throw new Error("Unexpected AWS setup");
