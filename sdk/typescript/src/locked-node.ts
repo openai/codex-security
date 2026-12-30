@@ -228,16 +228,20 @@ export function pnpmVersions(
   shard?: string,
   file?: Buffer,
   startLine = 1,
+  packageShard?: Buffer,
 ) {
-  function releases(text: string) {
+  function releases(text: string, complete: boolean) {
     const packages = new Map<string, PnpmGroup>();
     const direct = new Map<string, unknown[]>();
+    const snapshots = new Set<string>();
+    const confirmed = new Set<string>();
     visit(parsePnpm(text), {
       Pair(_, { key, value }, path) {
         if (!isScalar(key) || typeof key.value !== "string") return;
         const parent = path.at(-2);
-        const section = isPair(parent) ? String(parent.key) : undefined;
         const fragment = path.length === 1;
+        if (shard && !fragment) return;
+        const section = isPair(parent) ? String(parent.key) : shard;
         const specifier =
           fragment && isMap(value) ? value.get("specifier") : undefined;
         let release;
@@ -288,7 +292,6 @@ export function pnpmVersions(
             return;
           if (
             section !== "snapshots" &&
-            shard !== "snapshots" &&
             key.value.startsWith(name + "@https://")
           ) {
             let rows = direct.get(key.value);
@@ -299,7 +302,16 @@ export function pnpmVersions(
           release = pnpmRelease(key.value);
         }
         if (release?.pin.name !== name) return;
-        const group = pnpmGroup(packages, releaseId(release), release.pin);
+        const id = releaseId(release);
+        const top = path[1];
+        if (
+          complete &&
+          (shard === "snapshots" ||
+            (isPair(top) && String(top.key) === "snapshots"))
+        )
+          snapshots.add(id);
+        if (section === "packages" && isMap(value)) confirmed.add(id);
+        const group = pnpmGroup(packages, id, release.pin);
         if (isMap(value)) group.sources.push(resolution(value));
         // An excerpt can end with a bare ID, but a scalar is not a package row.
         if (
@@ -310,14 +322,31 @@ export function pnpmVersions(
           group.sources.push(null);
       },
     });
+    // Merge the sibling's resolutions into the cited snapshot groups only.
+    // Keep all peer variants until their sources have been checked together.
+    if (shard === "snapshots" && snapshots.size && packageShard) {
+      const rows = parsePnpm(packageShard.toString("utf8"));
+      for (const { key, value } of rows.items) {
+        if (!isScalar(key) || typeof key.value !== "string") continue;
+        const release = pnpmRelease(key.value);
+        if (release?.pin.name !== name) continue;
+        const id = releaseId(release);
+        if (!snapshots.has(id)) continue;
+        if (isMap(value)) confirmed.add(id);
+        packages.get(id)!.sources.push(isMap(value) ? resolution(value) : null);
+      }
+    }
     for (const [id, rows] of direct) {
       const pin = pnpmCdnPin(id, rows);
       if (pin)
         packages.set(id, { pin, sources: rows.map(resolution), repeated: 0 });
     }
     const valid = new Map<string, string>();
-    for (const [id, { pin, sources }] of packages)
+    for (const [id, { pin, sources }] of packages) {
+      // Each snapshot must refer to an eligible package in this lock.
+      if (snapshots.has(id) && !confirmed.has(id)) continue;
       if (mergedRegistrySource(sources, pin)) valid.set(id, pin.version);
+    }
     return valid;
   }
 
@@ -329,12 +358,12 @@ export function pnpmVersions(
       ? 1
       : 0;
   for (const text of pnpmDocuments(excerpt, !!shard)) {
-    const cited = releases(text);
     const document = documents[index++];
+    const cited = releases(text, text === document);
     if (!cited.size || document === undefined) continue;
     // Check uncited resolutions before discarding registry and peer identity.
     // A different registry's copy of the same version cannot prove this pin.
-    const locked = text === document ? cited : releases(document);
+    const locked = text === document ? cited : releases(document, true);
     for (const [id, version] of cited)
       if (locked.get(id) === version) versions.add(version);
   }
@@ -404,7 +433,8 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
       !identifiesPublicNpm(id, source?.["registry"])
     )
       group.pin.unverifiedPnpmRegistry = true;
-    for (const row of sources) if (row !== undefined) group.sources.push(row);
+    // A peer with no resolution is as eligible as one with an empty map.
+    for (const row of sources) group.sources.push(row);
   }
   const pins: PackagePin[] = [];
   for (const { pin, sources, repeated } of groups.values()) {

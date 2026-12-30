@@ -502,6 +502,51 @@ test("keeps duplicate installations in stable order across directory and metadat
   ]);
 });
 
+test.each([
+  ["{}", true],
+  ["{resolution: {}}", true],
+  ["{resolution: {integrity: valid}}", true],
+  ["{resolution: {directory: ../other}}", false],
+] as const)(
+  "pnpm checks a local peer against %s in either order",
+  async (source, ambiguous) => {
+    await using tmp = await scopedTemporaryDirectory("pnpm-peers-");
+    const options = {
+      repository: tmp.path,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    };
+    const rows = [
+      `codec@1.2.3(peer@1.0.0): ${source}`,
+      "codec@1.2.3(peer@2.0.0): {resolution: {directory: ../local}}",
+    ];
+    for (const peers of [rows, rows.toReversed()]) {
+      await writeFixture(
+        tmp.path,
+        "pnpm-lock.yaml",
+        "packages:\n  unaffected@2.0.0: {}\n  " + peers.join("\n  "),
+      );
+      const warnings: string[] = [];
+      const pins = await installedPackages({
+        ...options,
+        warn: (message) => warnings.push(message),
+      });
+      expect(pins.map((p) => p.name)).toEqual(["unaffected"]);
+      if (!ambiguous) {
+        expect(warnings).toEqual([]);
+        expect(await installedPackages(options)).toEqual(pins);
+        continue;
+      }
+      expect(warnings).toEqual([
+        "pnpm-lock.yaml: Ambiguous pnpm release sources, 1 skipped.",
+      ]);
+      await expect(installedPackages(options)).rejects.toThrow(
+        "Could not parse 1 dependency lockfile: pnpm-lock.yaml",
+      );
+    }
+  },
+);
+
 test("warns once about unsupported lockfiles that belong to the checkout", async () => {
   await using tmp = await scopedTemporaryDirectory("unsupported-lockfiles-");
   for (const path of [

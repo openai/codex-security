@@ -231,12 +231,47 @@ test.each(["packages", "snapshots"])(
     const row = "codec@1.0.0(peer@1): {resolution: {integrity: first}}";
     const lock =
       row + "\ncodec@1.0.0(peer@2): {resolution: {integrity: second}}";
+    const packages =
+      section === "snapshots" ? Buffer.from("codec@1.0.0: {}") : undefined;
     const cite = (text: string) =>
-      nodeLockVersions(path, "codec", row, Buffer.from(text));
+      nodeLockVersions(path, "codec", row, Buffer.from(text), 1, packages);
     expect(cite(lock)).toEqual([]);
     expect(cite(lock.replace("second", "first"))).toEqual(["1.0.0"]);
   },
 );
+
+test("a narrow pnpm snapshot needs its own package and consistent peer sources", () => {
+  const row = "  codec@1.0.0(peer@1): {}";
+  const snapshots = `snapshots:\n${row}\n`;
+  const cite = (packages: string) =>
+    nodeLockVersions(
+      "pnpm-lock.yaml",
+      "codec",
+      row,
+      Buffer.from(snapshots + packages),
+      2,
+    );
+  expect(cite("packages:\n  codec@1.0.0: {}")).toEqual(["1.0.0"]);
+  expect(cite("")).toEqual([]);
+  expect(cite("dependencies:\n  codec: 1.0.0")).toEqual([]);
+  expect(cite("packages:\n  codec@1.0.0: invalid")).toEqual([]);
+  const nested =
+    "snapshots:\n  app@1.0.0:\n    dependencies:\n      codec: 1.0.0\n";
+  expect(pnpmVersions("codec", nested)).toEqual([]);
+  expect(
+    pnpmVersions("codec", nested + "packages:\n  codec@1.0.0: {}"),
+  ).toEqual(["1.0.0"]);
+  const path = "pnpm-lock/shards/snapshots/c.yaml";
+  const shard = Buffer.from(row);
+  expect(nodeLockVersions(path, "codec", row, shard)).toEqual([]);
+  const peers = `codec@1.0.0(peer@1): {resolution: {integrity: first}}
+codec@1.0.0(peer@2): {resolution: {integrity: second}}`;
+  const fromShard = (text: string) =>
+    nodeLockVersions(path, "codec", row, shard, 1, Buffer.from(text));
+  expect(fromShard(peers)).toEqual([]);
+  expect(fromShard(peers.replace("second", "first"))).toEqual(["1.0.0"]);
+  expect(fromShard("codec@1.0.0: *alias")).toEqual([]);
+});
 
 test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
   const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}

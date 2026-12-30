@@ -58,7 +58,7 @@ export function pythonName(name: string) {
   return canonicalName(name, "PyPI");
 }
 
-type PackageName = { name: string; ecosystem?: string };
+export type PackageName = { name: string; ecosystem?: string };
 
 export function matchesPackage(
   expected: PackageName,
