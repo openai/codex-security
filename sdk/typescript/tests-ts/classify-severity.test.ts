@@ -1,5 +1,6 @@
 import { hash } from "node:crypto";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { recordingCodex } from "./support/codex.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -78,7 +79,7 @@ test.each([undefined, "true", " 1"])(
     ]);
     expect(result).toMatchObject({
       classificationRuns: 1,
-      rubricRevision: 1,
+      rubricRevision: bundledSeverityRubric.revision,
       rubricSha256: hash("sha256", defaultSeverityRubric),
       assessments: [{ occurrenceId: null, level: "medium" }],
     });
@@ -137,7 +138,7 @@ test.each([
       defaultSeverityRubric,
     ]);
     expect(result.rubricSha256).toBe(hash("sha256", defaultSeverityRubric));
-    expect(result.rubricRevision).toBe(1);
+    expect(result.rubricRevision).toBe(bundledSeverityRubric.revision);
   },
 );
 
