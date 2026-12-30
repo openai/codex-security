@@ -257,7 +257,7 @@ function identifier(value: string, separator?: RegExp) {
 function packageVersions(pkg: { name: string; ecosystem?: string }) {
   const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
   const nuget = pkg.ecosystem === "NuGet";
-  const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
+  const exact = new RegExp(`^${name.source}$`, name.flags);
   const inline = new RegExp(
     name.source +
       (pkg.ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
@@ -588,12 +588,9 @@ export function verifyProposedUse(
         use.proof.sink?.function,
       ),
     );
-    if (ranges.length)
-      affected = anyAffected(
-        ranges.map((s) =>
-          affectedSinkVersion(s, version, indexed.packet.sinks),
-        ),
-      );
+    affected = anyAffected(
+      ranges.map((s) => affectedSinkVersion(s, version, indexed.packet.sinks)),
+    );
   }
   if (
     indexed &&
