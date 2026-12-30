@@ -60,6 +60,31 @@ const search = { package: "example", time_budget_ms: 5000, max_hops: 1 };
 const hits = (r: Trace) =>
   r.trace.flatMap(({ evidence }) => evidence.map((item) => item.source)).sort();
 
+test("catalog evidence follows edits to the nearest pnpm workspace", async (t) => {
+  const path = "apps/ui/package.json";
+  const { checkout, session } = await fixture(t, {
+    [path]: '{"dependencies":{"example":"catalog:"}}',
+    "pnpm-workspace.yaml": "catalog: {example: ^1.0.0}",
+  });
+  const instance = await session(false);
+  async function lookup() {
+    const result = await run(instance, { ...search, files: [path] });
+    assert.equal(result.coverage.complete, true);
+    return hits(result);
+  }
+  assert.deepEqual(await lookup(), [path]);
+  const nested = join(checkout, "apps", "pnpm-workspace.yaml");
+  await writeFile(nested, "catalog: {example: 'npm:other@1'}");
+  assert.deepEqual(await lookup(), []);
+  await writeFile(nested, "catalogs: {legacy: {example: ^2.0.0}}");
+  assert.deepEqual(await lookup(), []);
+  await writeFile(
+    join(checkout, path),
+    '{"dependencies":{"example":"catalog:legacy"}}',
+  );
+  assert.deepEqual(await lookup(), [path]);
+});
+
 test(
   "scoped and production discovery preserve nested policy and explicit follow-ups",
   native,

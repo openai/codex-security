@@ -125,10 +125,21 @@ export async function findJavaSource(
   }
 }
 
+function entryKind(name: string, ear: boolean) {
+  if (/^META-INF\/maven\/[^/]+\/[^/]+\/pom\.properties$/.test(name))
+    return "metadata";
+  if (/^(BOOT|WEB)-INF\/lib\/[^/]+\.jar$/i.test(name)) return "archive";
+  if (!ear) return;
+  if (/^APP-INF\/lib\/[^/]+\.jar$/i.test(name)) return "webLogic";
+  if (/^(?:lib\/[^/]+\.jar|[^/]+\.(?:war|jar))$/i.test(name)) return "archive";
+}
+
 export async function mavenPackages(
   path: string,
   bytesOrFd: Buffer | number,
   signal: AbortSignal,
+  onLimit?: (message: string) => void,
+  expansionBudget = MAX_ZIP_EXPANDED_SIZE,
 ): Promise<PackagePin[]> {
   signal.throwIfAborted();
   if (Buffer.isBuffer(bytesOrFd)) {
@@ -137,12 +148,20 @@ export async function mavenPackages(
   }
 
   const pins: PackagePin[] = [];
-  const archives = [bytesOrFd];
+  const archives: Buffer[] = [];
   // Share one expansion budget across all embedded libraries in the archive.
-  let remaining = MAX_ZIP_EXPANDED_SIZE;
-  while (archives.length) {
+  let remaining = Math.min(expansionBudget, MAX_ZIP_EXPANDED_SIZE);
+  let limited = false;
+  let hasWebLogicLibraries = false;
+
+  async function scanTree(root: Buffer | number) {
+    await scanArchive(root);
+    while (archives.length) await scanArchive(archives.pop()!);
+  }
+
+  async function scanArchive(archive: Buffer | number, webLogicOnly = false) {
+    signal.throwIfAborted();
     try {
-      const archive = archives.pop()!;
       const ear = archive === bytesOrFd && /\.ear$/i.test(path);
       // zip.close() would close the caller's validated file descriptor.
       const zip =
@@ -151,31 +170,27 @@ export async function mavenPackages(
           : await fromBufferPromise(archive);
       for await (const entry of zip.eachEntry()) {
         signal.throwIfAborted();
-        const metadata =
-          /^META-INF\/maven\/[^/]+\/[^/]+\/pom\.properties$/.test(
-            entry.fileName,
-          );
-        if (
-          !metadata &&
-          !/^(BOOT|WEB)-INF\/lib\/[^/]+\.jar$/i.test(entry.fileName) &&
-          !(
-            ear &&
-            /^(?:lib\/[^/]+\.jar|[^/]+\.(?:war|jar))$/i.test(entry.fileName)
-          )
-        )
+        const kind = entryKind(entry.fileName, ear);
+        if (!kind || !entry.canDecodeFileData()) continue;
+        if (kind === "webLogic" && !webLogicOnly) {
+          hasWebLogicLibraries = true;
           continue;
+        }
+        if (webLogicOnly && kind !== "webLogic") continue;
         if (
-          !entry.canDecodeFileData() ||
           entry.uncompressedSize > MAX_ZIP_ENTRY_SIZE ||
           entry.uncompressedSize > remaining
-        )
+        ) {
+          limited = true;
           continue;
+        }
         remaining -= entry.uncompressedSize;
         try {
           const stream = await zip.openReadStreamPromise(entry);
           const content = await buffer(addAbortSignal(signal, stream));
           if (crc32(content) !== entry.crc32) continue;
-          if (metadata) pins.push(...properties(content));
+          if (kind === "metadata") pins.push(...properties(content));
+          else if (kind === "webLogic") await scanTree(content);
           else archives.push(content);
         } catch {
           // A damaged entry does not invalidate its siblings.
@@ -187,5 +202,13 @@ export async function mavenPackages(
       signal.throwIfAborted();
     }
   }
+  // Finish existing modules and their metadata before spending the remaining
+  // budget on WebLogic. Revisit the outer directory without buffering its JARs.
+  await scanTree(bytesOrFd);
+  if (hasWebLogicLibraries) await scanArchive(bytesOrFd, true);
+  if (limited)
+    onLimit?.(
+      `Incomplete Maven inventory for ${path}. Some entries exceeded the ZIP size limits.`,
+    );
   return pins;
 }
