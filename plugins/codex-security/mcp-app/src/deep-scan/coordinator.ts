@@ -170,10 +170,7 @@ export class DeepScanCoordinator {
     this.log({ event: "coordinator_started", scanId: this.state.scanId });
     this.scheduleDiscoveryDeadline();
     this.scheduleHeartbeat();
-    void this.run().catch((error: unknown) => {
-      this.logFailure("coordinator_unhandled_error", error);
-      if (this.stopLocally()) this.terminalResult.reject(error);
-    });
+    void this.run().catch((error: unknown) => this.rejectTerminal(error));
   }
 
   settled(): Promise<DeepScanRunState> {
@@ -522,13 +519,19 @@ export class DeepScanCoordinator {
       if (this.cancellationPersistence)
         await this.cancellationPersistence.promise.catch(() => {});
       if (this.cancellationPersistence?.failure && !this.failurePersisted) {
-        throw this.cancellationPersistence.failure.error;
+        this.rejectTerminal(this.cancellationPersistence.failure.error);
+      } else {
+        if (this.canceled && !this.failurePersisted)
+          this.state = { ...this.state, status: "canceled" };
+        if (this.stopLocally())
+          this.terminalResult.resolve(cloneState(this.state));
       }
-      if (this.canceled && !this.failurePersisted)
-        this.state = { ...this.state, status: "canceled" };
-      if (this.stopLocally())
-        this.terminalResult.resolve(cloneState(this.state));
     }
+  }
+
+  private rejectTerminal(error: unknown): void {
+    this.logFailure("coordinator_unhandled_error", error);
+    if (this.stopLocally()) this.terminalResult.reject(error);
   }
 
   private stopLocally(): boolean {

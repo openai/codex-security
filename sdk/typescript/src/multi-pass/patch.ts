@@ -114,10 +114,7 @@ async function pinTree(git: PatchGit, before: string, parent: string) {
 
 // Check the actual parent directories, including Windows junctions. Git's
 // --numstat -z lists raw destination names even for binary or quoted paths.
-export async function checkPatchDirectories(
-  repository: string,
-  numstat: string,
-) {
+async function checkPatchDirectories(repository: string, numstat: string) {
   const paths = new Set<string>();
   for (const row of numstat.split("\0")) {
     if (!row) continue;

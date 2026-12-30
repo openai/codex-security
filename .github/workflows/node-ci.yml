@@ -102,6 +102,12 @@ jobs:
         run: node --test .github/scripts/test-ci-selection.mjs .github/scripts/test-verify-pr-source.mjs .github/scripts/test-release-guide.mjs
       - name: Typecheck
         run: pnpm --dir sdk/typescript run types
+      - name: Lint SDK and MCP sources
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run lint
+      - name: Check unused files and exports with Knip
+        run: pnpm run knip
       - name: Check formatting
         run: pnpm --dir sdk/typescript run format
       - name: Check MCP formatting
@@ -642,6 +648,14 @@ jobs:
         with:
           node-version: "26"
           package-manager-cache: false
+      - name: Test worker failure ordering on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(worker_finished follows|Deep Scan lifecycle$)"
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
       - name: Run the PowerShell scope helper over UNC on Node 26
         if: matrix.shard == 3
         working-directory: sdk/typescript

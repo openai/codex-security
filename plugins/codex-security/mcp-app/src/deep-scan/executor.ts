@@ -734,13 +734,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         deepConfigFile && finishWorkerDrafts(deepConfigFile),
         includePathsFile && fs.rm(includePathsFile, { force: true }),
       ]);
-      for (const result of cleanup) {
-        if (result.status === "rejected")
-          throw new DeepScanNonRetryableError(
-            `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
-            { cause: result.reason },
-          );
-      }
+      checkWorkerCleanup(cleanup);
     }
   }
 
@@ -790,6 +784,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         tool_timeout_sec: 86_400,
       },
     };
+  }
+}
+
+// A cleanup failure must prevent a retry with unsafe state.
+function checkWorkerCleanup(cleanup: PromiseSettledResult<unknown>[]) {
+  for (const result of cleanup) {
+    if (result.status === "rejected")
+      throw new DeepScanNonRetryableError(
+        `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
+        { cause: result.reason },
+      );
   }
 }
 
