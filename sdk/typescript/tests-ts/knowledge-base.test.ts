@@ -415,6 +415,14 @@ test.each([
     "Main-before Text-box guidance.\nMain-after\n",
   ],
   [
+    "stray text-box field markers and a repeated outer separator",
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:t>Hidden</w:t>' +
+      '<w:txbxContent><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:txbxContent>' +
+      '<w:t>Also hidden</w:t><w:fldChar w:fldCharType="separate"/><w:t>Keep </w:t>' +
+      '<w:fldChar w:fldCharType="separate"/><w:t>both</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>',
+    "Keep both\n",
+  ],
+  [
     "independent fields in sibling text boxes",
     "<w:p><w:r><w:t>Main-before </w:t></w:r>" +
       '<w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:rect id="TextBox1" style="width:180pt;height:72pt"><v:textbox><w:txbxContent>' +
