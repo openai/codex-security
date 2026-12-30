@@ -160,12 +160,13 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
     step.action === "submit"
       ? submission.parse(await json(step.result))
       : undefined;
-  if (
-    result &&
-    !Object.values(run.pending).some(
-      ({ request }) => request.requestId === result.requestId,
-    )
-  )
+  const [submittedKey, pending] =
+    (result &&
+      Object.entries(run.pending).find(
+        ([, { request }]) => request.requestId === result.requestId,
+      )) ??
+    [];
+  if (result && !pending)
     throw new Error("No pending role for this request ID.");
   const finding =
     STANDALONE_REMEDIATION_EVIDENCE +
@@ -179,18 +180,11 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
         JSON.stringify(input.validationInstructions),
   ].filter(Boolean);
   const work = stepWorkspaces(source, run.slots, !!result);
-  let consumed = false;
 
-  // The controller skips finished turns on replay. Only next dispatches new
-  // work. A submit can issue one correction in the same solver checkout.
+  // Only "next" dispatches vacant slots. A submission targets one pending
+  // entry. Deleting it consumes the answer, even if a correction reuses its key.
   function task(key: string) {
-    const pending = run.pending[key];
-    if (
-      step.action === "finalize" ||
-      (result
-        ? consumed || pending?.request.requestId !== result.requestId
-        : !!pending)
-    )
+    if (step.action === "finalize" || run.pending[key] !== pending)
       throw new PendingPatchTurn();
     const dispatch = {
       ...work,
@@ -201,8 +195,8 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
       const { role, directory, outputSchema } = turn;
       const prompt = [...instructions, turn.prompt].join("\n\n");
       const workspace = role === "judge" ? directory : dirname(directory);
-      if (result && !consumed) {
-        const request = pending!.request;
+      if (result && pending && run.pending[key] === pending) {
+        const { request } = pending;
         if (
           request.role !== role ||
           request.directory !== directory ||
@@ -210,7 +204,6 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
           request.prompt !== prompt
         )
           throw new Error("The pending role, prompt or workspace changed.");
-        consumed = true;
         const { requestId, sessionId, finalResponse } = result;
         run.executions.push({ role, requestId, sessionId });
         delete run.pending[key];
@@ -296,7 +289,8 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
     if (!(error instanceof PendingPatchTurn)) throw error;
     if (step.action === "finalize")
       throw new Error("This patch run is still awaiting role submissions.");
-    if (result && !consumed) throw new Error("This role has already finished.");
+    if (submittedKey && run.pending[submittedKey] === pending)
+      throw new Error("This role has already finished.");
   } finally {
     await work.cleanup();
   }
