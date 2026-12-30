@@ -1464,6 +1464,9 @@ From TypeScript, use `runComponentScans({ repository, outputDir, components })`.
 Use `auto: true`, `planOnly: true`, and `scanOptions.auth` for the corresponding
 planning and authentication choices. Custom `createSecurity` clients receive
 absolute targets; saved plans and component receipts retain relative paths.
+Component scans and resumed matching reject `mock: true` in `scanOptions` before
+starting work. For a synthetic Standard scan, use
+`security.run(repository, { mock: true })`.
 
 #### Resume skipped component matching
 
