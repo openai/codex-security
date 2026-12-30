@@ -61,6 +61,20 @@ test("scanner readers detect gzip by content and preserve BOM handling", async (
   expect(await readScannerJson(path)).toBe("λ");
 });
 
+test("scanner readers accept UTF-16 reports with a byte order mark", async () => {
+  await using root = await scopedTemporaryDirectory("scanner-report-");
+  const path = join(root.path, "report.json");
+  const little = Buffer.from('\uFEFF{"title":"λ"}\r\n', "utf16le");
+  const big = Buffer.from(little).swap16();
+  for (const bytes of [little, big, gzipSync(little)]) {
+    await writeFile(path, bytes);
+    expect(await readScannerJson(path)).toEqual({ title: "λ" });
+    expect(await readScannerText(path)).toBe('{"title":"λ"}\r\n');
+  }
+  await writeFile(path, little.subarray(0, -1));
+  await expect(readScannerJson(path)).rejects.toThrow("not valid UTF-16LE");
+});
+
 test("distinguishes unreadable bytes from decoding and JSON errors", async () => {
   await using root = await scopedTemporaryDirectory("scanner-report-");
   const path = join(root.path, "report");
