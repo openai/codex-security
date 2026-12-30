@@ -117,10 +117,11 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     if (process.env.INPUT_MODE === 'deep') coverage.mode = 'deep_repository';
     sarif.runs[0].versionControlProvenance[0].revisionId = scanSha;
     sarif.runs[0].versionControlProvenance[0].repositoryUri = `${serverUrl}/example/repo`;
-    await writeFile(sarifPath, JSON.stringify(sarif));
-    if (configuration.missingSarif) await rm(sarifPath);
     const value = {...fixture, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
+    if (!value.findings.findings.length) sarif.runs[0].results = [];
+    if (configuration.missingSarif) await rm(sarifPath);
+    else await writeFile(sarifPath, JSON.stringify(sarif));
     await writeFile(join(runtime.resultsDirectory, 'findings.json'), JSON.stringify(value.findings));
     await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
@@ -685,7 +686,7 @@ test('scope conflict fails without runtime setup', async (t) => {
   assert.equal(result.exitCode, 1); assert.equal(result.setups, 0); assert.match(result.logs, /paths cannot be combined/u);
 });
 
-test('missing optional CLI SARIF preserves a successful scan and uploads the remaining reports', async (t) => {
+for (const kind of ['missing', 'stale']) test(`${kind} SARIF preserves a successful scan and uploads the remaining reports`, async t => {
   const app = await harness(t);
   app.setInput('annotations', 'true'); app.setInput('upload-artifacts', 'true');
   let uploadedFiles: string[] = [];
@@ -694,7 +695,12 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
     for (const file of files) assert.ok((await readFile(file)).length);
     return {id: 1, size: 1};
   });
-  const result = await app.run({missingSarif: true});
+  const result = await app.run({missingSarif: kind === 'missing', scanResult: value => {
+    const [finding] = value.findings.findings;
+    assert.ok(finding);
+    if (kind === 'stale') finding.occurrenceId = 'new-occurrence';
+  }});
+  if (kind === 'stale') assert.match(result.summary, /SARIF upload withheld.*identities/);
   assert.equal(result.exitCode, 0); assert.equal(result.processes, 1); assert.equal(result.cleanups, 1);
   assert.equal(result.outputs['scan-status'], 'completed'); assert.equal(result.outputs['policy-status'], 'passed');
   assert.equal(result.outputs['report-status'], 'partial'); assert.equal(result.outputs['sarif-upload-ready'], 'false');

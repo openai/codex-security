@@ -27263,13 +27263,13 @@ var init_AbortError = __esm({
 
 // node_modules/@typespec/ts-http-runtime/dist/esm/logger/log.js
 function log(message, ...args) {
-  import_node_process.default.stderr.write(`${import_node_util.default.format(message, ...args)}${import_node_os.EOL}`);
+  import_node_process.default.stderr.write(`${import_node_util2.default.format(message, ...args)}${import_node_os.EOL}`);
 }
-var import_node_os, import_node_util, import_node_process;
+var import_node_os, import_node_util2, import_node_process;
 var init_log = __esm({
   "node_modules/@typespec/ts-http-runtime/dist/esm/logger/log.js"() {
     import_node_os = require("node:os");
-    import_node_util = __toESM(require("node:util"), 1);
+    import_node_util2 = __toESM(require("node:util"), 1);
     import_node_process = __toESM(require("node:process"), 1);
   }
 });
@@ -27912,11 +27912,11 @@ var init_error = __esm({
 });
 
 // node_modules/@typespec/ts-http-runtime/dist/esm/util/inspect.js
-var import_node_util2, custom;
+var import_node_util3, custom;
 var init_inspect = __esm({
   "node_modules/@typespec/ts-http-runtime/dist/esm/util/inspect.js"() {
-    import_node_util2 = require("node:util");
-    custom = import_node_util2.inspect.custom;
+    import_node_util3 = require("node:util");
+    custom = import_node_util3.inspect.custom;
   }
 });
 
@@ -63156,13 +63156,13 @@ async function readStreamToLocalFile(rs, file) {
     rs.pipe(ws);
   });
 }
-var import_node_fs3, import_node_util3, fsStat, fsCreateReadStream;
+var import_node_fs3, import_node_util4, fsStat, fsCreateReadStream;
 var init_utils3 = __esm({
   "node_modules/@azure/storage-blob/dist/esm/utils/utils.js"() {
     import_node_fs3 = __toESM(require("node:fs"), 1);
-    import_node_util3 = __toESM(require("node:util"), 1);
+    import_node_util4 = __toESM(require("node:util"), 1);
     init_constants4();
-    fsStat = import_node_util3.default.promisify(import_node_fs3.default.stat);
+    fsStat = import_node_util4.default.promisify(import_node_fs3.default.stat);
     fsCreateReadStream = import_node_fs3.default.createReadStream;
   }
 });
@@ -100263,6 +100263,7 @@ ${details}`);
 var import_node_fs2 = require("node:fs");
 var import_promises4 = require("node:fs/promises");
 var import_node_path5 = require("node:path");
+var import_node_util = require("node:util");
 
 // src/sarif.ts
 function safeSourcePath(value) {
@@ -100314,6 +100315,7 @@ function parseSarif(bytes) {
 
 // src/results.ts
 var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
+var identityFields = ["occurrenceId", "ruleId", "findingId", "fingerprint"];
 function reportPaths(resultsDirectory = "", coverage = false) {
   return {
     resultsDirectory,
@@ -100372,24 +100374,46 @@ async function processReportFile(root, name, adapt) {
 function readReportFile(root, name) {
   return processReportFile(root, name);
 }
-function prepareSarif(root, scanId) {
-  return processReportFile(root, "exports/results.sarif", (bytes) => {
+var SarifMismatch = class extends Error {
+};
+function prepareSarif({ resultsDirectory, scannedSha }, scanId, findings) {
+  return processReportFile(resultsDirectory, "exports/results.sarif", (bytes) => {
     const sarif = parseSarif(bytes);
+    const results = [];
     let changed = false;
+    let schemaV1 = false;
     for (const run of sarif.runs) {
       const properties = asRecord(run.properties) ?? {};
+      const current = properties.codexSecurityScanId;
+      const legacy = asRecord(run.automationDetails)?.id;
+      if (properties.codexSecuritySchemaVersion === "1.0") {
+        schemaV1 = true;
+        if (current === void 0 && legacy === void 0) throw new SarifMismatch("Missing scan ID.");
+      }
+      const category = current === scanId && typeof legacy === "string" && legacy.endsWith("/");
+      if (current !== void 0 && current !== scanId || legacy !== void 0 && legacy !== scanId && !category)
+        throw new SarifMismatch("Scan ID does not match the manifest.");
+      const provenance = run.versionControlProvenance;
+      if (provenance !== void 0 && (!Array.isArray(provenance) || provenance.some((entry) => !isRecord(entry) || entry.revisionId !== void 0 && entry.revisionId !== scannedSha)))
+        throw new SarifMismatch("Revision does not match the scanned commit.");
+      for (const result of run.results ?? []) {
+        const { occurrenceId, findingId } = asRecord(result.properties) ?? {};
+        const fingerprint = asRecord(result.partialFingerprints)?.["codexSecurity/v1"];
+        results.push({ occurrenceId, findingId, ruleId: result.ruleId, fingerprint });
+      }
       if (run.automationDetails !== void 0) {
-        const legacy = asRecord(run.automationDetails)?.id;
-        if (typeof legacy === "string") {
-          properties.codexSecurityScanId ??= legacy;
-          run.properties = properties;
-        }
+        if (legacy === scanId) run.properties = { ...properties, codexSecurityScanId: scanId };
         delete run.automationDetails;
         changed = true;
       }
-      const id = properties.codexSecurityScanId;
-      if (id !== void 0 && id !== scanId) throw new Error("SARIF scan ID does not match the manifest.");
     }
+    if (results.length !== findings.length) throw new SarifMismatch("Result count does not match JSON findings.");
+    const expected = findings.map((finding) => finding.identity ?? {});
+    if (schemaV1 && expected.some((row) => identityFields.some((key) => typeof row[key] !== "string" || !row[key])))
+      throw new SarifMismatch("Incomplete JSON finding identity.");
+    const fields = schemaV1 ? identityFields : identityFields.filter((key) => expected.some((row) => row[key] !== void 0) && results.some((row) => row[key] !== void 0));
+    const keys = (rows) => rows.map((row) => JSON.stringify(fields.map((key) => row[key]))).sort();
+    if (!(0, import_node_util.isDeepStrictEqual)(keys(results), keys(expected))) throw new SarifMismatch("Result identities do not match JSON findings.");
     return changed ? Buffer.from(JSON.stringify(sarif)) : void 0;
   });
 }
@@ -100405,7 +100429,9 @@ function isAmount(value) {
 function readFinding(value) {
   if (!isRecord(value) || typeof value.title !== "string" || typeof value.summary !== "string" || !isRecord(value.severity) || !isSeverity(value.severity.level) || !Array.isArray(value.locations))
     throw new Error("CLI returned an invalid finding.");
-  const finding = { title: value.title, summary: value.summary, severity: value.severity.level };
+  const { occurrenceId, ruleId, findingId } = value;
+  const identity = { occurrenceId, ruleId, findingId, fingerprint: asRecord(value.fingerprints)?.primary };
+  const finding = { title: value.title, summary: value.summary, severity: value.severity.level, identity };
   const locations = value.locations;
   if (!locations.length) return finding;
   const location = locations.find((item) => isRecord(item) && item.role === "root_control") ?? locations[0];
@@ -100474,10 +100500,11 @@ async function analyzeResults(options) {
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error("SARIF path is outside the expected report location.");
-      result.sarifBytes = await prepareSarif(options.resultsDirectory, id);
+      result.sarifBytes = await prepareSarif(options, id, result.findings);
       result.paths.sarifPath = sarifPath;
-    } catch {
-      result.errors.push("SARIF report is missing, unsafe, unreadable, or from a different scan.");
+    } catch (error2) {
+      const reason = error2 instanceof SarifMismatch ? error2.message : "Report is missing, unsafe, unreadable or invalid.";
+      result.errors.push(`SARIF upload withheld. ${reason}`);
     }
   }
   result.reportStatus = result.paths.sarifPath ? "ready" : "partial";
@@ -100488,8 +100515,8 @@ async function analyzeResults(options) {
 // src/artifacts.ts
 var import_promises9 = require("node:fs/promises");
 var import_node_path6 = require("node:path");
-var import_node_util4 = require("node:util");
-var annotation = ({ severity, path: path6, startLine, endLine }) => [severity, path6, startLine, endLine];
+var import_node_util5 = require("node:util");
+var annotation = ({ identity, severity, path: path6, startLine, endLine }) => [identity, severity, path6, startLine, endLine];
 async function collectReports(result) {
   const reports = /* @__PURE__ */ new Map();
   const expected = result.reportIdentity;
@@ -100511,7 +100538,7 @@ async function collectReports(result) {
     }
     const { scanId, documentType } = document2 ?? {};
     const scan = asRecord(document2?.scan);
-    const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? (0, import_node_util4.isDeepStrictEqual)(annotations, result.findings.map(annotation)) : documentType === "codex-security.coverage");
+    const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util5.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? (0, import_node_util5.isDeepStrictEqual)(annotations, result.findings.map(annotation)) : documentType === "codex-security.coverage");
     if (!expected || !valid)
       throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
     reports.set(name, data);

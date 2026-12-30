@@ -5,8 +5,8 @@ import { asRecord } from './json.ts';
 import { type Finding, type ReportName, readFinding, readReportFile, type ScanResults } from './results.ts';
 import type { Inputs } from './inputs.ts';
 
-// Compare the locations and severities shown by the Action without rewriting report text.
-const annotation = ({severity, path, startLine, endLine}: Finding) => [severity, path, startLine, endLine];
+// Match the identities used for SARIF and the annotation fields, allowing diagnostic text to differ.
+const annotation = ({identity, severity, path, startLine, endLine}: Finding) => [identity, severity, path, startLine, endLine];
 
 export async function collectReports(result: ScanResults): Promise<Map<ReportName, Buffer>> {
   const reports = new Map<ReportName, Buffer>();

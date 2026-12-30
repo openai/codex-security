@@ -482,8 +482,21 @@ and JSON reports remain available, and the scan outcome is preserved. This repor
 availability status does not describe scan coverage. A requested
 artifact upload that fails still fails the Action.
 
-The Action also withholds SARIF if a run's scan ID differs from the scan
-manifest. This check applies to both current and legacy CLI exports.
+The Action compares current and legacy SARIF exports with the completed JSON scan.
+
+- Codex Security schema `1.0` requires a scan ID in `properties.codexSecurityScanId`
+  or legacy `automationDetails.id`. Each supplied ID must match the manifest before
+  migration. With a matching current ID, an automation ID ending in `/` is a GitHub category.
+- Each supplied `versionControlProvenance[].revisionId` must match the scanned
+  commit or diff head. Older diff exports and scans without a remote can omit it.
+- The total result count across runs must match the JSON finding count. Empty
+  or omitted results contribute zero. Schema `1.0` requires matching occurrence IDs,
+  rule IDs, finding IDs and primary fingerprints in both reports, regardless
+  of result order. For exports without this schema
+  marker, it compares the identity fields present in both reports.
+
+A mismatch withholds the SARIF path and artifact and reports the reason in
+the job diagnostics. The JSON reports and severity policy outcome remain available.
 
 ### GitHub code scanning
 
