@@ -1,6 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import fs, { chmod, readFile, writeFile, rm, symlink, link, rename } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { analyzeResults, readReportFile, type ResultOptions } from '../src/results.ts';
@@ -359,6 +360,36 @@ test('SARIF preparation stages migrated bytes and preserves current exports', as
   await chmod(value.sarifPath, 0o400);
   assert.equal((await analyze()).sarifUploadReady, true);
   assert.equal(await readFile(value.sarifPath, 'utf8'), current);
+});
+
+test('read-only fallback accepts only write permission errors and cannot migrate SARIF', async t => {
+  const {root, value, analyze} = await fixture(t);
+  const legacy = await readFile(value.sarifPath);
+  const {sarifBytes} = await analyze();
+  assert.ok(sarifBytes);
+
+  const {mock} = t.mock.method(fs, 'open');
+  syncBuiltinESMExports();
+  t.after(() => { mock.restore(); syncBuiltinESMExports(); });
+  const deny = (error: unknown) => mock.mockImplementationOnce(async () => { throw error; });
+
+  const errno = (code: string) => Object.assign(new Error(), {code});
+  for (const error of [null, {code: 'EACCES'}, errno('EIO')]) {
+    deny(error);
+    assert.equal((await analyze()).sarifUploadReady, false);
+  }
+  for (const code of ['EACCES', 'EPERM', 'EROFS']) {
+    const error = errno(code);
+    deny(error);
+    await assert.rejects(readReportFile(root, 'exports/results.sarif'), reason => reason === error);
+    deny(error);
+    assert.deepEqual((await analyze()).sarifBytes, sarifBytes);
+    assert.equal(mock.calls.at(-1)?.arguments[1], fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK | fs.constants.O_RDONLY);
+  }
+  await writeFile(value.sarifPath, legacy);
+  deny(errno('EROFS'));
+  assert.equal((await analyze()).sarifUploadReady, false);
+  assert.deepEqual(await readFile(value.sarifPath), legacy);
 });
 
 test('SARIF preparation never rewrites linked report files', async t => {

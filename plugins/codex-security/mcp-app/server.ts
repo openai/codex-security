@@ -118,24 +118,7 @@ const verifiedAccessSnapshotSchema = z
     stale: z.boolean(),
     enrollmentUrl: z.url().optional(),
   })
-  .superRefine((snapshot, context) => {
-    if (snapshot.status === "granted" && snapshot.grants.length === 0) {
-      context.addIssue({
-        code: "custom",
-        message: "Granted Daybreak access requires a grant.",
-      });
-    }
-    if (snapshot.status !== "granted" && snapshot.grants.length !== 0) {
-      context.addIssue({
-        code: "custom",
-        message: "Only granted Daybreak access may include grants.",
-      });
-    }
-  })
-  .transform((snapshot) => ({
-    ...snapshot,
-    checkedAt: snapshot.checkedAt ?? new Date().toISOString(),
-  }));
+  .refine(({ status, grants }) => (status === "granted") === grants.length > 0);
 const daybreakEntitlementContextSchema = z.object({
   schemaVersion: z.literal(1),
   entitlements: z.object({
@@ -519,6 +502,7 @@ export function createCodexSecurityServer(): McpServer {
   };
   const appTools = toolsFor(server, "app");
   const modelTools = toolsFor(server, "model");
+  const sharedTools = toolsFor(server, "app", "model");
 
   modelTools.read(
     "get_codex_security_skill_instructions",
@@ -658,16 +642,11 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  server.registerTool(
+  modelTools.nonIdempotentRead(
     "request_codex_security_user_input",
-    {
-      title: "Request Codex Security User Input",
-      description:
-        "Fallback for interactive Codex Security workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
-      inputSchema: requestUserInputSchema,
-      annotations: { ...readingAnnotations, idempotentHint: false },
-      _meta: modelTools.meta(),
-    },
+    requestUserInputSchema,
+    "Request Codex Security User Input",
+    "Fallback for interactive Codex Security workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
     async ({ questions }, extra) => {
       const answer = await elicitUserInput(server, questions, extra.signal);
       return userInputToolResult(answer.status, answer.answers);
@@ -745,16 +724,11 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  server.registerTool(
+  sharedTools.read(
     "inspect_codex_security_setup",
-    {
-      title: "Validate Codex Security Setup",
-      description:
-        "Resolve and validate the local target, scope, mode, and exact Git change set without saving setup. Deep Scan returns effective limits and their sources before model work; projectConfigPath must be explicitly selected by the user.",
-      inputSchema: setupInspectionSchema,
-      annotations: readingAnnotations,
-      _meta: { ui: { visibility: ["app", "model"] } },
-    },
+    setupInspectionSchema,
+    "Validate Codex Security Setup",
+    "Resolve and validate the local target, scope, mode, and exact Git change set without saving setup. Deep Scan returns effective limits and their sources before model work; projectConfigPath must be explicitly selected by the user.",
     async ({ targetPath, scope, mode, diffTarget, projectConfigPath }) => {
       const selected = await projectSetup(
         targetPath,
@@ -1729,20 +1703,15 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  server.registerTool(
+  sharedTools.read(
     "list_codex_security_finding_updates",
     {
-      title: "List Codex Security Finding Updates",
-      description:
-        "Follow reviewed findings through the sealed result. Local Standard and Diff scans publish accepted review checkpoints. Deep publishes merged passes. Start without afterCursor, then poll with the returned nextCursor, including after an empty page.",
-      inputSchema: {
-        ...scanSchema,
-        afterCursor: nonnegativeInteger.optional(),
-        limit: positiveInteger.max(20).optional(),
-      },
-      annotations: readingAnnotations,
-      _meta: { ui: { visibility: ["app", "model"] } },
+      ...scanSchema,
+      afterCursor: nonnegativeInteger.optional(),
+      limit: positiveInteger.max(20).optional(),
     },
+    "List Codex Security Finding Updates",
+    "Follow reviewed findings through the sealed result. Local Standard and Diff scans publish accepted review checkpoints. Deep publishes merged passes. Start without afterCursor, then poll with the returned nextCursor, including after an empty page.",
     async (input) => {
       const page = await workbench("list-finding-updates", input);
       return scanActionResult(page, JSON.stringify(page), input.scanId);
@@ -2310,37 +2279,30 @@ function daybreakAccess(extra: unknown) {
         metadata?.["openai/entitlementContext"],
       )
     : undefined;
-  const snapshot = parsed?.success
-    ? parsed.data.entitlements.cyber_trusted_access
-    : {
-        schemaVersion: 1 as const,
-        status: "unknown" as const,
-        grants: [],
-        checkedAt: new Date().toISOString(),
-        stale: false,
-      };
-  const status = snapshot.stale ? "unknown" : snapshot.status;
-  const programs =
-    status === "granted"
-      ? [
-          ...new Set(
-            snapshot.grants.map(({ level }) =>
-              level === "tac3" || level === "government"
-                ? "Daybreak Red"
-                : "Daybreak Blue",
-            ),
-          ),
-        ]
-      : [];
+  const {
+    status: reportedStatus = "unknown",
+    grants = [],
+    checkedAt = new Date().toISOString(),
+    stale = false,
+    enrollmentUrl,
+  } = parsed?.data?.entitlements.cyber_trusted_access ?? {};
+  const status = stale ? "unknown" : reportedStatus;
+  const programs = new Set<string>();
+  if (status === "granted") {
+    for (const { level } of grants)
+      programs.add(
+        level === "tac3" || level === "government"
+          ? "Daybreak Red"
+          : "Daybreak Blue",
+      );
+  }
   return {
-    schemaVersion: snapshot.schemaVersion,
+    schemaVersion: 1,
     status,
-    programs,
-    checkedAt: snapshot.checkedAt,
-    stale: snapshot.stale,
-    ...(snapshot.enrollmentUrl
-      ? { enrollmentUrl: snapshot.enrollmentUrl }
-      : {}),
+    programs: [...programs],
+    checkedAt,
+    stale,
+    ...(enrollmentUrl && { enrollmentUrl }),
   };
 }
 

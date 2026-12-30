@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import {
-  renderPreparedDependencyReportMarkdown,
-  summarizeDependencyReport,
+  renderDependencyReportMarkdown,
+  renderDependencyReportSummary,
 } from "../src/validation/report/text.js";
-import { prepareDependencyReport } from "../src/validation/report/model.js";
 import {
   partialSearch,
+  reviewed,
   variantReport,
   repositoryReport,
   report,
@@ -19,8 +19,9 @@ const traceResponseUrl = new URL(
 const { traceSearch } = await import(traceResponseUrl);
 
 test("Markdown attaches the missing check and scoped exclusion to their respective uses", () => {
-  const report = prepareDependencyReport(repositoryReport(variantReport()));
-  const output = renderPreparedDependencyReportMarkdown(report);
+  const output = renderDependencyReportMarkdown(
+    repositoryReport(variantReport()),
+  );
   const [overview, ...parts] = output.split(/^## /mu);
   expect(overview).toContain("linux/amd64");
   expect(overview).toContain("linux/arm64");
@@ -38,6 +39,20 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
   expect(output).toContain("enabled implementation has not been linked");
 });
 
+test("the results index distinguishes repeated callers at the same site in input order", () => {
+  const uses = [
+    reviewed(1, { location: "Upload" }),
+    reviewed(2),
+    reviewed(1, { location: "Download" }),
+  ];
+  const [overview] = renderDependencyReportMarkdown(
+    repositoryReport(report(uses)),
+  ).split(/^## /mu);
+  expect(overview).toMatch(
+    /handler-1\.ts:2.*Upload\n.*handler-2\.ts:3.*\n.*handler-1\.ts:2.*Download/u,
+  );
+});
+
 test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
   const locations = [
     { path: "src/upload.ts", line: 3 },
@@ -48,12 +63,11 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
   expect(
     json.vulnerabilities[0].analyses[0].coverage.dispositions[0].locations,
   ).toEqual(locations);
-  const model = prepareDependencyReport(output);
   for (const render of [
-    renderPreparedDependencyReportMarkdown,
-    summarizeDependencyReport,
+    renderDependencyReportMarkdown,
+    renderDependencyReportSummary,
   ])
-    expect(render(model)).toContain("1 unresolved coverage item");
+    expect(render(output)).toContain("1 unresolved coverage item");
 });
 
 function searchSummary(
@@ -68,7 +82,7 @@ function searchSummary(
     raw.reason = "Synthesis unavailable";
     issue.result = null;
   }
-  return summarizeDependencyReport(prepareDependencyReport(raw));
+  return renderDependencyReportSummary(raw);
 }
 
 test.each(["complete", "blocked"] as const)(
@@ -203,10 +217,9 @@ test("Markdown renders saved identifiers literally and keeps links and code span
   const addresses =
     "www.module.merge(__proto__) www._role@example.org `contact`_role@example.org team.__role@éxample.org www.example.org/`with __len__ here`";
   const reason = `${names}=\`team@example.org __len__ here\` [www.module.__proto__](${url}) ${addresses} ${quoted} __proto__=${url} https://example.org/\`_next_`;
-  const model = prepareDependencyReport(
+  const markdown = renderDependencyReportMarkdown(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
-  const markdown = renderPreparedDependencyReportMarkdown(model);
   const html = Bun.markdown.html(markdown, { autolinks: true });
   expect(html).toContain(`${names}=<code>team@example.org __len__ here</code>`);
   expect(html).toContain(`<a href="${url}"`);
