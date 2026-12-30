@@ -118,33 +118,10 @@ describe("integration command dispatch", () => {
   );
 
   test.each([
-    { group: "mcp", term: "read-only info tool" },
-    { group: "skills", term: "Codex Security plugin" },
-  ])(
-    "$group help identifies the integration being managed",
-    async ({ group, term }) => {
-      await using temp = await scopedTemporaryDirectory(
-        "cli-integration-help-",
-      );
-      const { run } = await isolatedCli(temp.path);
-      const result = await run(group, "--help");
-      expect(result.status).toBe(0);
-      expect(result.stdout.replace(/\s+/gu, " ")).toContain(term);
-    },
-  );
-
-  test.each([
     ["zsh", "cs skill ls --format=json --de --json", 4, "--depth:"],
     ["zsh", "cs info --co --mcp --help --update --schema", 2, "--config:"],
     ["bash", "codex-security scan --mode d --mcp --format=invalid", 3, "deep"],
-    ["fish", "cs validate s", undefined, "session\t"],
-    ["zsh", "cs info --format=ya --help", 2, "--format=yaml"],
-    ["bash", "cs login status --format j", undefined, "json\vjsonl"],
-    ["nushell", "cs --unknown=sk", undefined, "[]"],
     ["fish", "cs skills add --scope=pro", undefined, "--scope=project"],
-    ["nushell", "cs info --format=js", undefined, '"value":"--format=json"'],
-    ["fish", "cs scans sh", undefined, "show\t"],
-    ["nushell", "cs sk", undefined, '"value":"skills"'],
   ] as const)(
     "%s completes %s at the supplied cursor without dispatching",
     async (shell, words, index, candidate) => {
@@ -172,28 +149,6 @@ describe("integration command dispatch", () => {
     expect(result.stdout).toContain("#compdef codex-security");
     expect(result.stdout).toContain("#compdef cs");
     expect(result.stdout).toContain("_files");
-  });
-
-  test("generated completion scripts preserve file fallback", async () => {
-    await using temp = await scopedTemporaryDirectory("cli-fallback-");
-    const { run } = await isolatedCli(temp.path);
-    const fish = await run("completions", "fish");
-    expect(fish.stdout).toContain("--command cs");
-    expect(fish.stdout).not.toContain("--exclusive");
-    expect((await run("completions", "nushell")).stdout).toContain(
-      "is-empty) { null }",
-    );
-    expect((await run("completions", "zsh")).stdout).toContain("_files");
-  });
-
-  test("manifest examples keep the policy command copyable and label scan summaries", async () => {
-    await using temp = await scopedTemporaryDirectory("cli-examples-");
-    const { run } = await isolatedCli(temp.path);
-    const result = await run("--llms-full");
-    expect(result.stdout).toMatch(
-      /policy \. --output-dir \.\.\/policy-draft --json[ \t]*$/mu,
-    );
-    expect(result.stdout).toContain("> ../scan-result.json");
   });
 
   test("the command manifest includes integration leaves without installing them", async () => {

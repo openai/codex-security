@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { main, runCodexSkillCommand } from "../src/cli.js";
+import { preferredPatchModel } from "../src/cli-daybreak.js";
 import {
   DEFAULT_CODEX_CONFIG,
   inlineToml,
@@ -333,6 +334,7 @@ describe("patch model selection", () => {
   });
 
   test.each([
+    ["eligible", candidate],
     ["hidden", { ...candidate, hidden: true }],
     [
       "unsupported effort",
@@ -343,8 +345,21 @@ describe("patch model selection", () => {
     ],
     ["missing effort", { ...candidate, supportedReasoningEfforts: undefined }],
     ["missing programs", { ...candidate, availableAccessPrograms: undefined }],
-    ["enrollment required", advertised("enrollmentRequired")],
     ["unavailable for model", advertised("unavailableForModel")],
+  ] as const)("preferred model compatibility for %s", async (label, model) => {
+    const choice = await preferredPatchModel(
+      { model_reasoning_effort: "low" },
+      "daybreakBlue",
+      // Absent catalog fields disappear on the wire.
+      async () => ({ data: [JSON.parse(JSON.stringify(model))] }),
+    );
+    if (label === "eligible")
+      expect(choice.entry?.["model"]).toBe(candidate.model);
+    else expect(choice.entry).toBeUndefined();
+  });
+
+  test.each([
+    ["enrollment required", advertised("enrollmentRequired")],
     ["missing model", undefined],
     ["catalog failure", "error"],
   ] as const)("retains the scan default for %s", async (_, entry) => {
@@ -443,17 +458,13 @@ test("inline patches use each scan's inference endpoint and retain workspace rou
   expect(deep.config).toMatchObject({ ...home, openai_base_url: selected });
 });
 
-test("inline patch keeps the selected ChatGPT endpoint for account authentication", async () => {
+test("inline patch keeps the selected ChatGPT endpoint and describes worker-only temporary storage", async () => {
   const endpoint = "http://127.0.0.1:9/account";
   const child = await patchSettings(
     { chatgpt_base_url: endpoint },
     { auth: "chatgpt" },
   );
   expect(child.config.chatgpt_base_url).toBe(endpoint);
-});
-
-test("stored inline patches describe worker-only temporary storage", async () => {
-  const child = await patchSettings({}, { auth: "chatgpt" });
   expect(child.prompt).toContain(
     process.platform === "win32" ? "TEMP and TMP" : "TMPDIR",
   );

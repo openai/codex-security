@@ -111,18 +111,28 @@ test("solvers and judges can read the history of a shallow clone", async () => {
     pathToFileURL(source.repository).href,
     clone,
   );
-  source.repository = clone;
   source.commit = git(clone, "rev-parse", "HEAD");
-  await withCheckout(source, undefined, async (repo) => {
-    expect(git(repo, "log", "--format=%s")).toBe("latest");
-  });
+  const cached = { ...source, repository: clone, cache: {} };
+  await withCheckout(
+    cached,
+    undefined,
+    async (repo, capture) => {
+      expect(git(repo, "log", "--format=%s")).toBe("latest");
+      expect(await capture()).toBe("");
+    },
+    "solver",
+    1,
+  );
   const linked = join(dirname(clone), "linked");
   git(clone, "worktree", "add", "--quiet", "--detach", linked);
-  source.repository = linked;
-  await withJudge(source, {}, async (directory, _patches, base) => {
-    const [, ...command] = base.inspection_command.split(" ");
-    expect(git(directory, ...command)).toContain(base.tree);
-  });
+  // An already_fixed judgment can reuse the solver's checkout or start fresh.
+  for (const workspace of [cached, { ...source, repository: linked }])
+    await withJudge(workspace, {}, async (directory, _patches, base) => {
+      const [, ...command] = base.inspection_command.split(" ");
+      expect(git(directory, ...command)).toBe(
+        `MULTI_PASS_PATCH_TREE base ${base.tree}`,
+      );
+    });
 });
 
 test("LF and CRLF edits give cached and fresh reviewers the configured CRLF files", async () => {

@@ -33,7 +33,10 @@ async function help(args: readonly string[], columns?: number) {
   return stdout.text();
 }
 
-type HelpSection = { properties?: Record<string, { description?: string }> };
+type HelpSection = {
+  properties?: Record<string, { description?: string }>;
+  required?: string[];
+};
 
 async function manifestCommands(...args: string[]) {
   const commands: {
@@ -52,7 +55,9 @@ function option(helpText: string, flag: string): string {
 describe("CLI help", () => {
   test("documents public arguments and options in both the manifest and command help", async () => {
     const commands = await manifestCommands("--llms-full", "--json");
-    expect(commands.map((c) => c.name)).toContain("scan");
+    const scan = commands.find((c) => c.name === "scan")?.schema?.options;
+    expect(scan?.properties).toHaveProperty("maxCost");
+    expect(scan?.required ?? []).toEqual([]);
     const label = (name: string) =>
       name.replace(/[A-Z]/gu, (letter) => "-" + letter.toLowerCase());
     for (const { name, schema = {} } of commands) {
@@ -533,6 +538,15 @@ describe("CLI help", () => {
     },
   );
 
+  test("generated completion scripts preserve file fallback", async () => {
+    const fish = await commandOutput(["completions", "fish"]);
+    expect(fish).toContain("--command cs");
+    expect(fish).not.toContain("--exclusive");
+    expect(await commandOutput(["completions", "nushell"])).toContain(
+      "is-empty) { null }",
+    );
+  });
+
   test("applies token controls to completion scripts in full JSONL envelopes", async () => {
     const command = ["completions", "zsh"];
     const args = [...command, "--format=jsonl", "--full-output"];
@@ -637,6 +651,11 @@ describe("CLI help", () => {
   });
 
   test("publishes runnable examples with the same flags in help and the full manifest", async () => {
+    const text = await help(["--llms-full"]);
+    expect(text).toMatch(
+      /policy \. --output-dir \.\.\/policy-draft --json[ \t]*$/mu,
+    );
+    expect(text).toContain("> ../scan-result.json");
     const commands = await manifestCommands("--llms-full", "--format", "json");
     for (const [name, flags] of [
       ["scan", ["--path src --path tests"]],
@@ -662,12 +681,23 @@ describe("CLI help", () => {
     }
   });
 
-  test("Bash completes commands and formats at the cursor without running them", async () => {
+  test("shells complete commands and formats at the cursor without running them", async () => {
     const previousShell = process.env["COMPLETE"];
     const previousIndex = process.env["_COMPLETE_INDEX"];
     try {
-      process.env["COMPLETE"] = "bash";
-      for (const [words, candidate, index] of [
+      for (const [words, candidate, index, shell = "bash"] of [
+        ["cs validate s", "session\t", undefined, "fish"],
+        ["cs info --format=ya --help", "--format=yaml", 2, "zsh"],
+        ["cs login status --format j", "json\vjsonl"],
+        ["cs --unknown=sk", "[]", undefined, "nushell"],
+        [
+          "cs info --format=js",
+          '"value":"--format=json"',
+          undefined,
+          "nushell",
+        ],
+        ["cs scans sh", "show\t", undefined, "fish"],
+        ["cs sk", '"value":"skills"', undefined, "nushell"],
         ["cs expl", ""],
         ["cs --unknown = sk", "", 3],
         ["cs info --format=ya", "--format=yaml"],
@@ -700,9 +730,12 @@ describe("CLI help", () => {
         ["cs validate --filter-output check session init --format h", ""],
         ["cs validate session finalize --format=h", "--format=html"],
       ] as const) {
+        process.env["COMPLETE"] = shell;
         if (index === undefined) delete process.env["_COMPLETE_INDEX"];
         else process.env["_COMPLETE_INDEX"] = String(index);
-        expect(await help(["--", ...words.split(" ")]), words).toBe(candidate);
+        const output = await help(["--", ...words.split(" ")]);
+        if (shell === "bash") expect(output, words).toBe(candidate);
+        else expect(output, words).toContain(candidate);
       }
     } finally {
       if (previousShell === undefined) delete process.env["COMPLETE"];
@@ -713,25 +746,30 @@ describe("CLI help", () => {
   });
 
   test.each([
-    { command: ["mcp"] },
+    { command: ["mcp"], description: "read-only info tool" },
     { command: ["mcp", "add"] },
-    { command: ["skills"] },
+    { command: ["skills"], description: "Codex Security plugin" },
     { command: ["skills", "list"] },
     { command: ["completions"] },
-  ])("retains framework help for $command", async ({ command }) => {
-    const text = await help([...command, "--help"]);
-    expect(text).toContain(`Usage: codex-security ${command.join(" ")}`);
-    if (command[0] === "skills") {
-      expect(text).toMatch(
-        command.length === 1 ? /^Aliases: skill$/mu : /^Aliases: ls$/mu,
-      );
-    }
-    if (command[0] === "completions") {
-      for (const shell of ["bash", "fish", "nushell", "zsh"]) {
-        expect(text).toContain(shell);
+  ])(
+    "retains framework help for $command",
+    async ({ command, description }) => {
+      const text = await help([...command, "--help"]);
+      if (description)
+        expect(text.replace(/\s+/gu, " ")).toContain(description);
+      expect(text).toContain(`Usage: codex-security ${command.join(" ")}`);
+      if (command[0] === "skills") {
+        expect(text).toMatch(
+          command.length === 1 ? /^Aliases: skill$/mu : /^Aliases: ls$/mu,
+        );
       }
-    }
-  });
+      if (command[0] === "completions") {
+        for (const shell of ["bash", "fish", "nushell", "zsh"]) {
+          expect(text).toContain(shell);
+        }
+      }
+    },
+  );
 
   test("uses terminal width for descriptions and keeps command examples intact", async () => {
     const formats: string[] = [];

@@ -1004,26 +1004,33 @@ describe("scan and patch workflow", () => {
   test.each([
     [
       "duplicate patch",
-      receipt(riskReceipt().patch).replace('"patch":', '"patch":{},"patch":'),
+      (patch: unknown) =>
+        receipt(patch).replace('"patch":', '"patch":{},"patch":'),
       'Duplicate JSON key "patch"',
     ],
-    ["missing", "", invalidRisk],
+    ["missing", () => "", invalidRisk],
     [
       "unclosed fence",
-      "\n```json" + "\n".repeat(32_768) + JSON.stringify(riskReceipt()),
+      (patch: unknown) =>
+        "\n```json" +
+        "\n".repeat(32_768) +
+        JSON.stringify({ ...riskReceipt(), patch }),
       invalidRisk,
     ],
     [
       "schema version",
-      "\n" + JSON.stringify({ ...riskReceipt(), schemaVersion: 999 }),
-      invalidRisk,
+      (patch: unknown) =>
+        "\n" + JSON.stringify({ ...riskReceipt(), patch, schemaVersion: 999 }),
+      "schemaVersion",
     ],
     [
       "recommendation",
-      "\n" + JSON.stringify({ ...riskReceipt(), recommendation: "block" }),
-      invalidRisk,
+      (patch: unknown) =>
+        "\n" +
+        JSON.stringify({ ...riskReceipt(), patch, recommendation: "block" }),
+      "must match the recommendation",
     ],
-  ])(
+  ] as const)(
     "rejects invalid patch-risk data (%s) before publication",
     async (_name, suffix, error) => {
       const fixtures = await publicationFixtures(initialPatchFiles);
@@ -1032,8 +1039,8 @@ describe("scan and patch workflow", () => {
         {
           ...fixtures,
           onRepositoryCommand: runGitRepositoryCommand,
-          onCodex: withAssessment(fixtures.onCodex, () =>
-            patchRiskAssessment(summary, suffix),
+          onCodex: withAssessment(fixtures.onCodex, (patch) =>
+            patchRiskAssessment(summary, suffix(patch)),
           ),
         },
       );
@@ -1043,7 +1050,10 @@ describe("scan and patch workflow", () => {
       expect(JSON.parse(outcome.stdout)).toMatchObject({
         ok: false,
         applied: true,
-        error: { code: "PATCH_FAILED" },
+        error: {
+          code: "PATCH_FAILED",
+          message: expect.stringContaining(error),
+        },
       });
       expect(fixtures.git("ls-remote", "origin")).toBe("");
       expect(fixtures.git("branch", "--show-current")).toBe("main");
@@ -3273,12 +3283,6 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
       ],
     });
   });
-  test("rejects a severity threshold without an explicit patch request", async () => {
-    const outcome = await runWorkflow(["scan", "--patch-severity", "high"]);
-    expect(outcome.exitCode).toBe(2);
-    expect(outcome.stderr).toContain("--patch-severity requires --patch");
-  });
-
   test("requires patching to create a pull request during a scan", async () => {
     const scan = await runWorkflow(["scan", "--create-pr"]);
     expect(scan.exitCode).toBe(2);

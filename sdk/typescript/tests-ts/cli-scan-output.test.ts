@@ -343,7 +343,7 @@ describe("scan argument errors", () => {
     { args: ["--format", "jsonl", "--workers", "0"], message: "--workers" },
     {
       args: ["--json", "--patch-severity", "high"],
-      message: "requires --patch",
+      message: "--patch-severity requires --patch",
     },
     { args: ["--json", "--path"], message: "Missing value" },
     { args: ["--json", "one", "two"], message: "Unexpected positional" },

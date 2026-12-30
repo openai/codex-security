@@ -1912,11 +1912,10 @@ test("imported issues show distinct identifiers without exposing Linear credenti
   }
 });
 
-test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
-  "judge markers must match every successful inspection (%s)",
-  async (mode) => {
-    const f = await fixture();
-    const run = f.script.run.bind(f.script);
+test("judge markers must match every inspection, even when retrying a judgment", async () => {
+  const f = await fixture();
+  const run = f.script.run.bind(f.script);
+  for (const mode of ["wrong tree", "failed", "duplicate", "valid"]) {
     let first: string | undefined;
     f.script.run = async (input, emit) =>
       run(input, (event) => {
@@ -1928,25 +1927,29 @@ test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
         first ??= item.aggregatedOutput;
         if (mode === "wrong tree")
           item.aggregatedOutput = item.aggregatedOutput.replace(
-            / [0-9a-f]{40,64}/u,
-            " 0000",
+            /[0-9a-f]{40,64}/u,
+            (tree) => "f".repeat(tree.length),
           );
         if (mode === "failed") item.exitCode = 1;
         if (mode === "duplicate") item.aggregatedOutput = first;
         if (mode === "valid")
-          item.aggregatedOutput =
-            "build log\r\n" + item.aggregatedOutput + "\r\nmore output";
+          item.aggregatedOutput = (
+            "build log\n" +
+            item.aggregatedOutput +
+            "\nmore output"
+          ).replace(/\r?\n/gu, "\r\n");
         emit(event);
       });
+    f.turns.length = 0;
     const { result, exitCode, stderr } = await f.cli(parallel);
-    if (mode === "valid") expect(exitCode, stderr).toBe(0);
-    else {
-      expect(exitCode).toBe(2);
+    // A rejected judgment must not repeat the paid solvers and reviews.
+    expect(f.turns.length, mode).toBe(mode === "wrong tree" ? 9 : 1);
+    expect(exitCode, mode + "\n" + stderr).toBe(mode === "valid" ? 0 : 2);
+    expect(result.applied).toBe(mode === "valid");
+    if (mode !== "valid")
       expect(result.error.message).toContain("verify the applied trees");
-      expect(result.applied).toBe(false);
-    }
-  },
-);
+  }
+});
 
 test("an accepted parallel checkpoint stores its winning diff once", async () => {
   const f = await fixture();
