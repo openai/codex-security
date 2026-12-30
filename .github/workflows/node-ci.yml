@@ -647,6 +647,15 @@ jobs:
           plugins/codex-security/mcp-app/tests/test_workbench_scan_completion.ts
           plugins/codex-security/mcp-app/tests/test_workbench_scan_start.ts
           plugins/codex-security/mcp-app/tests/test_workbench_handoff.ts
+      - name: Test draft checkpoints and grouped findings on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(a final draft can resolve|standard checkpoints assign|grouped findings link)"
+          plugins/codex-security/mcp-app/tests/test_compact_artifact_server.ts
+          plugins/codex-security/mcp-app/tests/test_report_findings.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app
