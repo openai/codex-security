@@ -87,10 +87,12 @@ function outcome(section: model.Section) {
   const links = resultFindingIds?.map(
     (id) => `<a href="#${id}">${findingNumber(id)}</a>`,
   );
-  return `<h3>Overall result — ${labels[result.verdict]}</h3>${para(result.reason)}
+  return `<section class="aggregate-result">
+    <h3>Overall result — ${labels[result.verdict]}</h3>${para(result.reason)}
     ${result.questions.length ? "<h4>Open questions</h4>" + list(result.questions.map(prose)) : ""}
     <p>${result.review.status === "approved" ? "Independently reviewed" : "Not independently reviewed"}${result.review.reason ? " · " + prose(result.review.reason) : ""}</p>
-    ${links?.length ? "<p>Supporting findings: " + links.join(", ") + "</p>" : ""}`;
+    ${links?.length ? "<p>Supporting findings: " + links.join(", ") + "</p>" : ""}
+  </section>`;
 }
 
 function findingNumber(id: string) {

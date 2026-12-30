@@ -236,15 +236,10 @@ describe("call site report", () => {
     expect(elements(html, '[data-entry="use-1-3"]')).toHaveLength(1);
     const canary = panel(html, "use-1-2");
     expect(text(canary)).toContain("linux/arm64");
+    expect(text(source)).toContain("sha256:" + "2".repeat(64));
+    expect(text(canary)).toContain("sha256:" + "3".repeat(64));
     expect(canary).not.toContain("2".repeat(64));
     expect(source).not.toContain("3".repeat(64));
-  });
-  test("does not promote uncited associations into service facts", () => {
-    const u = reviewed(1, {
-      services: [service("wrong", "Wrong service", sourceRef("other.ts", 9))],
-    });
-    const html = renderRepository(report([u]));
-    expect(html).not.toContain("Wrong service");
   });
   test("preserves links, dismissed coverage and source bindings after priority sorting", () => {
     const a = reviewed(1, {
@@ -256,7 +251,7 @@ describe("call site report", () => {
     // Both use the same range; only the first use has an approved source claim.
     b.evidence = a.evidence;
     b.decidingEvidence = a.decidingEvidence;
-    b.services = [service("svc:b", "Beta", b.decidingEvidence[0]!)];
+    b.services = [service("wrong", "Wrong service", sourceRef("other.ts", 9))];
     const dismissed = unresolved(2, {
       kind: "dismissed",
       evidence: [
@@ -278,7 +273,18 @@ describe("call site report", () => {
       endLine: 3,
       excerpt: "uncitedMode();",
     };
-    const html = renderRepository(input);
+    const raw = repositoryReport(input);
+    Object.assign(raw.vulnerabilities[0]!.result!, {
+      verdict: b.verdict,
+      reason: b.reason,
+      findingRefs: [1],
+    });
+    const html = renderDependencyReport(raw);
+    expect(panel(html, "use-1-1")).toContain("Alpha");
+    expect(html).not.toContain("Wrong service");
+    expect(attributes(html, ".aggregate-result a", "href")).toEqual([
+      "#use-1-2",
+    ]);
     expect(attributes(html, "a[data-entry]", "href")).toEqual([
       "#use-1-2",
       "#use-1-1",

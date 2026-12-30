@@ -19,7 +19,6 @@ import {
   matchesPackage,
   parseDependencyPackage,
 } from "../src/validation/package.js";
-import { dependencyRecordHash } from "../src/validation/attempt-store.js";
 import { versionTools } from "../src/validation/version-tools.js";
 
 const cve = "CVE-2099-0001";
@@ -94,19 +93,30 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
       cve,
       advisoryDetails: [detail],
     });
-  const current = advisories[0]!;
-  expect(effectiveSinks(catalog(current))).toEqual([]);
+  expect(effectiveSinks(catalog(advisories[0]))).toEqual([]);
 
-  // Earlier v2 catalogs hashed the advisory including any function hints.
-  const legacy = { ...current, vulnerableFunctions: ["decode"] };
-  for (const detail of [current, legacy]) {
-    const sha256 = dependencyRecordHash(detail);
-    expect(catalog({ ...detail, sha256 }).advisoryDetails).toEqual(advisories);
-  }
+  // Frozen v2 digests from freezeAdvisory at 702ec834, before #2927.
+  const { details: body, ...metadata } = record;
+  const detail = {
+    ...metadata,
+    body,
+    url: "https://osv.dev/vulnerability/SAMPLE-1",
+  };
+  const legacy = { ...detail, vulnerableFunctions: ["decode"] };
+  const plainHash =
+    "95785dc65e1b529f215fe84aa5cfe13f74fdf25376693c7161214e450d19c760";
+  const hintHash =
+    "3f2d2a820cbe3d61a8deacae2e90a7c8439b7d7c68fb984ab3e5ec933e0e30db";
+  expect(catalog({ ...detail, sha256: plainHash }).advisoryDetails).toEqual([
+    detail,
+  ]);
+  expect(catalog({ ...legacy, sha256: hintHash }).advisoryDetails).toEqual([
+    detail,
+  ]);
   expect(() => catalog(legacy)).toThrow();
-  expect(() =>
-    catalog({ ...legacy, sha256: dependencyRecordHash(current) }),
-  ).toThrow(/SHA-256 mismatch/);
+  expect(() => catalog({ ...legacy, sha256: plainHash })).toThrow(
+    /SHA-256 mismatch/,
+  );
 });
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
@@ -1184,10 +1194,7 @@ test.each([
     expect(affected(vulnerable, range)).toBe(true);
     expect(affected(safe, range)).toBe(false);
     expect(affected("unknown", range)).toBeUndefined();
-    for (const unclear of ["> 0, >= 1", "< 99 || > 100", "< 99,", "< unknown"])
-      expect(affected(vulnerable, unclear)).toBeUndefined();
-    for (const unclear of [">= 0, >= 1", "< 99, <= 99", "= 1, < 99"])
-      expect(affected(vulnerable, unclear)).toBeUndefined();
+    expect(affected(vulnerable, "< unknown")).toBeUndefined();
   },
 );
 
@@ -1225,12 +1232,15 @@ test("a GitHub Pub range leaves the gap before the first patched build inconclus
   expect(check("0.3.5+1")).toBe(false);
 });
 
-test("GitHub bounds must describe a nonempty interval in either order", () => {
+test("GitHub bounds must describe one nonempty interval in either order", () => {
   const matches = (range: string) =>
     affectedByFrozenVersion({ ecosystem: "Maven", name: "example" }, "4", [
       githubRange("maven", range),
     ]);
-  for (const range of [">= 3, < 2", "<= 2, >= 3", ">= 4, < 4", "> 4, <= 4"])
+  const malformed = ["< 99,", "< 99 || > 100", ">= 0, >= 1"];
+  const conflicting = ["> 0, >= 1", "< 99, <= 99", "= 1, < 99"];
+  const empty = [">= 3, < 2", "<= 2, >= 3", ">= 4, < 4", "> 4, <= 4"];
+  for (const range of [...malformed, ...conflicting, ...empty])
     expect(matches(range)).toBeUndefined();
   expect(matches("<= 4, >= 4")).toBe(true);
 });
