@@ -147,6 +147,17 @@ test("repository search finds secondary locations and displays the preferred pat
   );
 });
 
+test("repository search ignores checkout-only matches before pagination", async (t) => {
+  const { db, findings, targets } = await history(t, true);
+  db.exec(
+    "UPDATE finding_occurrences SET title='Needle' WHERE id='occurrence-1'",
+  );
+  const repository = targets[0];
+  const page = await findings({ repository, query: "needle", limit: 1 });
+  assert.equal(page.findings[0]?.occurrenceId, "occurrence-1");
+  assert.equal(page.nextOffset, null);
+});
+
 test("scan, repository and finding search, status and target filters precede pagination", async (t) => {
   const { scans, findings, repositories, db } = await history(t);
   db.exec(

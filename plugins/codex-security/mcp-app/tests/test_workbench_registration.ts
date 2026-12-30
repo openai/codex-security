@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { bundledMcpDefine, importSource } from "./import-module.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import {
+  bundledMcpDefine,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
+import {
+  createWorkbenchFixture,
+  holdWriterUntilLaunch,
+} from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 // Both registration paths must measure the same installed instructions.
@@ -30,26 +35,13 @@ test(
   "overlapping CLI registrations share a target without losing either scan",
   linux,
   async (t) => {
-    const {
-      targetPath: repository,
-      scanRoot,
-      state,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const outputs = ["first", "second"].map((name) => join(scanRoot, name));
-    for (const dir of outputs)
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-    const registration = JSON.stringify({
-      recipe: standardRecipe(repository),
-    });
+    const { prepareRegistration, dbPath, openDatabase } =
+      await createWorkbenchFixture(t);
+    const outputs = await Promise.all(
+      ["first", "second"].map((name) => prepareRegistration(name)),
+    );
     const [first, second] = await Promise.all(
-      outputs.map((scanDir) =>
-        registerCliScan(join(state, "workbench.sqlite3"), {
-          repository,
-          scanDir,
-          registration,
-        }),
-      ),
+      outputs.map((args) => registerCliScan(dbPath, args)),
     );
     assert.equal(first.targetId, second.targetId);
     assert.equal(first.canSaveTimeBudgetStart, undefined);
@@ -65,43 +57,17 @@ test(
   "SDK registration rejects a changed HEAD after waiting for a writer",
   linux,
   async (t) => {
-    const {
-      targetPath: repository,
-      scanRoot,
-      state,
-      command,
-      openDatabase,
-      commit,
-    } = await createRepositoryHistory(t);
+    const { prepareRegistration, dbPath, command, openDatabase, commit } =
+      await createRepositoryHistory(t);
     await command("database-info", {});
-    const scanDir = join(scanRoot, "fresh");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const args = await prepareRegistration("fresh", { surface: "sdk" });
     const writer = openDatabase();
-    writer.exec("BEGIN IMMEDIATE");
-    let locked = true;
-    const { exec } = DatabaseSync.prototype;
-    t.mock.method(
-      DatabaseSync.prototype,
-      "exec",
-      function (this: DatabaseSync, sql: string) {
-        if (sql === "BEGIN IMMEDIATE" && locked) {
-          // Change HEAD without changing any files or database rows.
-          commit("--allow-empty", "-qm", "new revision");
-          exec.call(writer, "COMMIT");
-          locked = false;
-        }
-        return exec.call(this, sql);
-      },
+    // Change HEAD without changing any files or database rows.
+    holdWriterUntilLaunch(t, writer, () =>
+      commit("--allow-empty", "-qm", "new revision"),
     );
     await assert.rejects(
-      registerCliScan(join(state, "workbench.sqlite3"), {
-        repository,
-        scanDir,
-        registration: JSON.stringify({
-          surface: "sdk",
-          recipe: standardRecipe(repository),
-        }),
-      }),
+      registerCliScan(dbPath, args),
       /changed while the scan was starting/,
     );
     assert.equal(writer.prepare("SELECT 1 FROM scans").get(), undefined);
@@ -119,7 +85,7 @@ test(
       openDatabase,
       git,
       commit,
-      state,
+      dbPath,
     } = await createRepositoryHistory(t);
     const { inspectTarget } = await importSource(
       "src/workbench/setup-inspection.ts",
@@ -192,7 +158,7 @@ test(
             { repository, scanDir, registrationJsonStdin: true },
             payload,
           )
-        : await registerCliScan(join(state, "workbench.sqlite3"), {
+        : await registerCliScan(dbPath, {
             repository,
             scanDir,
             registration: payload,
@@ -269,13 +235,13 @@ test(
       targetPath: repository,
       scanRoot,
       openDatabase,
-      state,
+      dbPath,
     } = await createWorkbenchFixture(t);
     const scanDir = join(scanRoot, "fresh");
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
     const recipe = standardRecipe(repository);
     const register = (value: unknown, output = scanDir) =>
-      registerCliScan(join(state, "workbench.sqlite3"), {
+      registerCliScan(dbPath, {
         repository,
         scanDir: output,
         registration: JSON.stringify(value),
@@ -303,7 +269,7 @@ test(
     const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
     assert.equal(count(), 0);
     await assert.rejects(
-      registerCliScan(join(state, "workbench.sqlite3"), {
+      registerCliScan(dbPath, {
         repository,
         scanDir,
         registration: JSON.stringify({ recipe }),
@@ -405,14 +371,13 @@ for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
     async (t) => {
       const {
         targetPath: repository,
-        scanRoot,
-        state,
+        prepareRegistration,
+        dbPath,
         command,
         openDatabase,
       } = await createRepositoryHistory(t);
       await command("database-info", {});
-      const scanDir = join(scanRoot, "fresh");
-      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      const args = await prepareRegistration("fresh", { surface: "sdk" });
       const untracked = join(repository, "log.txt");
       await writeFile(join(repository, "a.txt"), "original");
       await writeFile(untracked, "log");
@@ -440,20 +405,9 @@ for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
           return count;
         },
       );
-      syncBuiltinESMExports();
-      t.after(() => {
-        t.mock.restoreAll();
-        syncBuiltinESMExports();
-      });
+      syncBuiltinMocks(t);
       await assert.rejects(
-        registerCliScan(join(state, "workbench.sqlite3"), {
-          repository,
-          scanDir,
-          registration: JSON.stringify({
-            surface: "sdk",
-            recipe: standardRecipe(repository),
-          }),
-        }),
+        registerCliScan(dbPath, args),
         /changed while the scan was starting|Could not snapshot/,
       );
       assert.equal(reads, 2);

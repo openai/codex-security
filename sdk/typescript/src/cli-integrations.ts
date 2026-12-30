@@ -2,8 +2,8 @@ import { Cli, Completions, Help, SyncSkills, z } from "incur";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
-import { registerMcp } from "./cli-mcp.js";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { mcpRegistrationOptions, registerMcp } from "./cli-mcp.js";
 import { CLI_NAME } from "./version.js";
 
 export const MCP_SERVER_NAME = "codex-security";
@@ -66,10 +66,12 @@ const scope = z
   .optional()
   .describe("Apply to the current user or project (default: user).");
 const noGlobal = z.boolean().optional().describe("Alias for --scope project.");
-function projectScope(options: {
-  scope?: "project" | "user" | undefined;
-  noGlobal?: boolean | undefined;
-}) {
+const scopeOptions = z.object({ scope, noGlobal });
+const skillsAddOptions = z.object({ depth, ...scopeOptions.shape });
+const mcpAddOptions = mcpRegistrationOptions.extend(scopeOptions.shape);
+const mcpAlias = { command: "c" };
+
+function projectScope(options: z.infer<typeof scopeOptions>) {
   if (options.noGlobal && options.scope === "user")
     throw new Error("--scope user conflicts with --no-global.");
   return options.noGlobal === true || options.scope === "project";
@@ -123,19 +125,30 @@ export const INSPECTION_FLAGS = Object.entries(inspectionOptions).flatMap(
     return "short" in option ? ["-" + option.short, flag] : [flag];
   },
 );
+export function optionSpelling(name: string) {
+  return name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+}
+
+export function unwrapOption(field: unknown): unknown {
+  while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
+    field = field.unwrap();
+  }
+  return field;
+}
+
 const outputOptions = { ...formatOptions, ...inspectionOptions };
-const options = {
-  ...outputOptions,
-  depth: string,
-  scope: string,
-  all: boolean,
-  exec: string,
-  package: string,
-  arg: { ...string, multiple: true },
-  "no-global": boolean,
-  command: { ...string, short: "c" },
-  agent: { ...string, multiple: true },
-} as const;
+const options: ParseArgsOptionsConfig = { ...outputOptions };
+// Node only needs token boundaries. Incur parses the original arguments,
+// including repeated --agent and --arg values.
+for (const [name, field] of Object.entries({
+  ...skillsAddOptions.shape,
+  ...mcpAddOptions.shape,
+})) {
+  options[optionSpelling(name)] = {
+    type: unwrapOption(field) instanceof z.ZodBoolean ? "boolean" : "string",
+    ...(name === "command" ? { short: mcpAlias.command } : {}),
+  };
+}
 
 export function isJsonFormat(
   format: string | undefined,
@@ -154,12 +167,9 @@ export function firstNonGlobal(
     const value = argv[index]!;
     const [flag] = value.split("=", 1);
     if (FRAMEWORK_VALUE_OPTIONS.has(flag!)) {
-      if (
-        !value.includes("=") &&
-        (argv[index + 1] === undefined || argv[index + 1]!.startsWith("-"))
-      )
-        break;
-      index += value.includes("=") ? 1 : 2;
+      if (value.includes("=")) index++;
+      else if (argv[index + 1]?.startsWith("-") === false) index += 2;
+      else break;
     } else if (
       INSPECTION_FLAGS.includes(value) ||
       OUTPUT_SWITCHES.includes(scan ? value.replace(/^--no-/u, "--") : value)
@@ -259,7 +269,7 @@ function integrationGroups(
     .command("add", {
       description:
         "Install generated CLI guidance for the current user or project.",
-      options: z.object({ depth, scope, noGlobal }),
+      options: skillsAddOptions,
       async run({ options }) {
         const { depth } = options;
         const local = projectScope(options);
@@ -334,42 +344,8 @@ function integrationGroups(
     .command("add", {
       description:
         "Register the read-only info tool with detected clients. Defaults to absolute paths for the current runtime and CLI. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
-      options: z.object({
-        agent: z
-          .array(z.string().min(1))
-          .optional()
-          .describe("Select an agent. Repeat for additional agents."),
-        all: z
-          .boolean()
-          .optional()
-          .describe("Register all compatible clients in the selected scope."),
-        exec: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Executable name or path, passed literally."),
-        package: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Run this npm package with npx."),
-        arg: z
-          .array(z.string())
-          .optional()
-          .describe(
-            "Argument passed literally to --exec or --package. Repeat in order; use --arg=VALUE for flags.",
-          ),
-        command: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            "Launcher command line or HTTP(S) URL. For literal arguments use --exec and --arg.",
-          ),
-        scope,
-        noGlobal,
-      }),
-      alias: { command: "c" },
+      options: mcpAddOptions,
+      alias: mcpAlias,
       async run({ options }) {
         const result = await registerMcp(
           MCP_SERVER_NAME,
@@ -408,7 +384,7 @@ export function completeCli(
   shell: z.infer<typeof completionShell>,
   argv: readonly string[],
 ) {
-  const words = argv[0] === "--" ? argv.slice(1) : [...argv];
+  const words = argv[0] === "--" ? argv.slice(1) : argv;
   if (words.length === 0)
     return [CLI_NAME, ...(cliOptions.aliases ?? [])]
       .map((name) => registerShell(shell, name))
@@ -416,21 +392,27 @@ export function completeCli(
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
-  // Bash splits --name=value in COMP_WORDS. Rejoin complete options on
-  // either side of the cursor, leaving the word being replaced alone.
+  // Join completed options on each side of the cursor so Incur cannot
+  // mistake a value like "findings" for a command.
   function context(start: number, end: number) {
-    const args = words.slice(start, end);
-    if (shell === "bash") {
-      for (let i = 0; i + 2 < args.length; i++) {
-        if (args[i] === "--") break;
-        if (args[i]!.startsWith("--") && args[i + 1] === "=")
-          args.splice(i, 3, `${args[i]}=${args[i + 2]}`);
-      }
+    const args: string[] = [];
+    for (let i = start; i < end; i++) {
+      const flag = words[i]!;
+      if (flag === "--" || i + 1 === end) return args.concat(flag);
+      const next = words[i + 1]!;
+      if (shell === "bash" && flag.startsWith("--") && next === "=") {
+        if (i + 2 === end) return args.concat(flag, "=");
+        args.push(`${flag}=${words[i + 2]}`);
+        i += 2;
+      } else if (FRAMEWORK_VALUE_OPTIONS.has(flag) && !next.startsWith("-")) {
+        args.push(`${flag}=${next}`);
+        i++;
+      } else args.push(flag);
     }
     return args;
   }
   const before = context(0, index);
-  if (before.includes("--")) return Completions.format(shell, []);
+  if (before.at(-1) === "--") return Completions.format(shell, []);
   let current = words[index] ?? "";
   // Replace the entire word unless Bash split off the equals sign.
   let prefix = current.match(/^--[\w-]+=/u)?.[0];
@@ -453,8 +435,6 @@ export function completeCli(
     // The command or its options can follow the cursor. Leave out the
     // format being edited and any literal arguments after the terminator.
     const args = [...before.slice(1, -1), ...context(index + 1, words.length)];
-    const end = args.indexOf("--");
-    if (end !== -1) args.length = end;
     const commandIndex = firstNonGlobal(args, 0, true);
     const command = args[commandIndex];
     const { commandPath, dependencyReport } = selectCommand(
@@ -565,10 +545,10 @@ export async function serveIntegration(
     cliOptions,
     manifest ? undefined : { output, plain, full },
   );
+  const section = group === "mcp" ? mcp : skills;
+  const [, verb] = positionals;
   if (integration) {
-    const section = group === "mcp" ? mcp : skills;
-    const [, verb, ...extra] = positionals;
-    if (literalArgs.length || extra.length)
+    if (literalArgs.length || positionals.length > 2)
       throw new Error(
         `Unexpected positional argument for ${group}${verb ? " " + verb : ""}.`,
       );
@@ -594,9 +574,7 @@ export async function serveIntegration(
     return true;
   }
   if (!integration) return false;
-  const section = group === "mcp" ? mcp : skills;
-  const [, verb] = positionals;
-  if (!verb && !values.version) {
+  if (!verb && !values["version"]) {
     const invalid = tokens.find(
       (token) =>
         token.kind === "option" && !Object.hasOwn(outputOptions, token.name),

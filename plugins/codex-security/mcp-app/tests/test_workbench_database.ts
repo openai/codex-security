@@ -5,6 +5,7 @@ import { replaceEnvironment } from "./support/environment.ts";
 import { workbenchPath } from "./support/commands.ts";
 import { backfillTargets } from "../src/workbench/repository-migrations.ts";
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
 import { join, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -295,6 +296,30 @@ test("opens a private WAL database at the configured state path", async () => {
   if (process.platform !== "win32")
     assert.equal((await stat(override)).mode & 0o777, 0o755);
 });
+
+test(
+  "a new workbench database is private when SQLite first opens it",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const state = await temporary.create("workbench-creation-");
+    await chmod(state, 0o755);
+    const mask = process.umask(0o022);
+    t.after(() => process.umask(mask));
+    t.mock.method(
+      process.getBuiltinModule("node:sqlite"),
+      "DatabaseSync",
+      function (path: string) {
+        assert.equal(statSync(path).mode & 0o777, 0o600);
+        throw new Error("connection failed");
+      },
+    );
+    await assert.rejects(databaseInfo(state), /connection failed/);
+    assert.equal(
+      statSync(join(state, "workbench.sqlite3")).mode & 0o777,
+      0o600,
+    );
+  },
+);
 
 test("log completion migration leaves legacy terminal boundaries unknown", (t) => {
   const database = memory(t, 49);

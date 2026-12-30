@@ -58,7 +58,7 @@ export function nativeSkillEnvironment(root: string) {
 }
 
 export async function runNativeSkill(
-  command: "patch" | "verify-fix",
+  command: "patch" | "verify-fix" | "assess-patch-risk",
   directory: string,
   environment: NodeJS.ProcessEnv,
   overrides: JsonObject = {},
@@ -80,7 +80,8 @@ export async function runNativeSkill(
       ]),
     ],
     {
-      command,
+      command: command === "assess-patch-risk" ? "patch" : command,
+      ...(command === "assess-patch-risk" && { telemetryCommand: command }),
       auth: options.auth ?? "auto",
       modelProvider: options.modelProvider,
       codexOverrides: overrides,
@@ -92,7 +93,7 @@ export async function runNativeSkill(
         prompt: "Synthetic finding",
         threadSource:
           command === "patch" ? "security_remediation" : "security_validation",
-        ...(command === "verify-fix" ? { sandbox: "read-only" as const } : {}),
+        ...(command !== "patch" && { sandbox: "read-only" as const }),
       },
     },
     { command: process.execPath },

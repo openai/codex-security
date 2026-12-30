@@ -1,5 +1,6 @@
 import { hash } from "node:crypto";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
+import { bundledSeverityRubric } from "../src/severity-rubric.js";
 import { recordingCodex } from "./support/codex.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   classifySeverity,
   classifySeverityInternal,
-  type SeverityClassificationCheckpoint,
+  type BeginSeverityClassification,
   type SeverityAssessment,
   validateSeverityClassification,
   type SeverityClassificationFinding,
@@ -78,7 +79,7 @@ test.each([undefined, "true", " 1"])(
     ]);
     expect(result).toMatchObject({
       classificationRuns: 1,
-      rubricRevision: 1,
+      rubricRevision: bundledSeverityRubric.revision,
       rubricSha256: hash("sha256", defaultSeverityRubric),
       assessments: [{ occurrenceId: null, level: "medium" }],
     });
@@ -137,7 +138,7 @@ test.each([
       defaultSeverityRubric,
     ]);
     expect(result.rubricSha256).toBe(hash("sha256", defaultSeverityRubric));
-    expect(result.rubricRevision).toBe(1);
+    expect(result.rubricRevision).toBe(bundledSeverityRubric.revision);
   },
 );
 
@@ -236,15 +237,13 @@ test("a review and its checkpoint use the original finding even if its caller mu
   const original = { ...finding, evidence: { source: "original" } };
   const mutable = structuredClone(original);
   const saved: SeverityAssessment[] = [];
-  const checkpoint: SeverityClassificationCheckpoint = {
-    async load() {
-      return saved;
-    },
+  const checkpoint: BeginSeverityClassification = async () => ({
+    assessments: saved,
     async save(input, assessment) {
       expect(input).toEqual(original);
       saved.push(assessment);
     },
-  };
+  });
   const { codex, calls } = recordingCodex(() => {
     mutable.occurrenceId = "changed";
     mutable.evidence.source = "changed";

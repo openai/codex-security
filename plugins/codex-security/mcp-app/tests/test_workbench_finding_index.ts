@@ -171,7 +171,12 @@ test(
     assert.equal(lastOpen.nextOffset, null);
     assert.deepEqual(await ids({ targetId, offset: 1 }), ["d", "e"]);
     assert.deepEqual(await ids({ severity: "medium" }), ["clone"]);
-    assert.deepEqual(await ids({ query: "%" }), ["c"]);
+    // The literal percent sign is beyond the title preview.
+    const matches = await list("list-global-findings", {
+      repository: targetPath,
+      query: "%",
+    });
+    assert.deepEqual(matches.findings, [findings[0]]);
 
     const pending = await list("list-repositories", {
       status: "not_scanned",

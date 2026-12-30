@@ -101,6 +101,10 @@ test(
     assert.equal(version(), 1);
     assert.equal(existsSync(alias), false);
 
+    const extra = join(targetPath, "extra");
+    writeFileSync(extra, "untracked");
+    assert.throws(() => run(update, generate, patch), /contents changed/);
+    unlinkSync(extra);
     const generated = run(update, generate, patch).scan.findings[0]
       .remediationState;
     assert.equal(generated.patchDigest, "sha256:" + hash("sha256", patch));
@@ -112,7 +116,11 @@ test(
     assert.match(generated.patchPath, /\.patch$/);
     assert.deepEqual(readFileSync(patchPath), patch);
     assert.equal(statSync(patchPath).mode & 0o777, 0o600);
-    run(action, { ...grant, action: "apply", expectedVersion: 2 });
+    const requestApply = { ...grant, action: "apply", expectedVersion: 2 };
+    writeFileSync(extra, "untracked");
+    assert.throws(() => run(action, requestApply), /contents changed/);
+    unlinkSync(extra);
+    run(action, requestApply);
     const apply = {
       ...grant,
       assignedFinding: true,
@@ -125,12 +133,12 @@ test(
     writeFileSync(file, "console.log('different');\n");
     assert.throws(() => run(update, apply), /does not contain the reviewed/);
     writeFileSync(file, "console.log('fixed');\n");
-    writeFileSync(join(targetPath, "extra"), "untracked");
+    writeFileSync(extra, "untracked");
     assert.throws(
       () => run(update, apply),
       /changes outside the reviewed patch/,
     );
-    unlinkSync(join(targetPath, "extra"));
+    unlinkSync(extra);
     writeFileSync(patchPath, "tampered");
     assert.throws(() => run(update, apply), /Patch digest/);
     writeFileSync(patchPath, patch);
@@ -165,6 +173,11 @@ test(
     assert.equal(result.version, 8);
     assert.equal(result.verificationSummary, "Checked");
     assert.equal(result.summary, null);
+    assert.equal(
+      cliDb.prepare("SELECT summary FROM finding_remediation_attempts").get()!
+        .summary,
+      null,
+    );
     assert.equal(result.pendingAction, null);
   },
 );

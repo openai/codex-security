@@ -532,6 +532,25 @@ test(
 );
 
 test(
+  "a deleted checkout behind a moved parent does not hide another checkout's scans",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { dir, root, init } = await checkout(t);
+    const { record, list } = registration(t);
+    const parent = join(dir, "projects");
+    const peer = init("projects/peer").root;
+    record(root, "first");
+    record(peer, "second");
+
+    rmSync(peer, { recursive: true });
+    renameSync(parent, parent + "-moved");
+    symlinkSync(parent + "-moved", parent);
+    delete process.env.CODEX_SECURITY_GIT;
+    assert.deepEqual(list(root), ["first"]);
+  },
+);
+
+test(
   "configured Git cannot be borrowed from another recorded checkout",
   linux,
   async (t) => {

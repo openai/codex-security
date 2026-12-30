@@ -10,6 +10,7 @@ import { importPluginSource, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
+  holdWriterUntilLaunch,
 } from "./workbench-command-fixture.ts";
 import {
   createRepositoryHistory,
@@ -29,7 +30,7 @@ test(
   "progress from another scan cannot starve prompt or Deep Scan launches",
   linux,
   async (t) => {
-    const { state, request, registerStandard, openDatabase } =
+    const { state, dbPath, request, registerStandard, openDatabase } =
       await createWorkbenchFixture(t);
     const { scanId } = await registerStandard("other");
     const writer = openDatabase();
@@ -45,11 +46,10 @@ test(
         return exec.call(this, sql);
       },
     );
-    await startScan(
-      join(state, "workbench.sqlite3"),
-      "start-prompt-only-scan",
-      { ...request, mode: "standard" },
-    );
+    await startScan(dbPath, "start-prompt-only-scan", {
+      ...request,
+      mode: "standard",
+    });
     const launch = () =>
       deepScanCommand("begin-deep-scan", state, {
         ...request,
@@ -72,9 +72,8 @@ test(
   "prompt and headless launches only join an existing scan for the same thread and selection",
   linux,
   async (t) => {
-    const { state, command, targetPath, scanRoot, openDatabase } =
+    const { dbPath, command, targetPath, scanRoot, openDatabase } =
       await createRepositoryHistory(t);
-    const dbPath = join(state, "workbench.sqlite3");
     const prompt = "start-prompt-only-scan",
       headless = "start-headless-standard-scan";
     const fields = {
@@ -141,11 +140,11 @@ for (const nested of [false, true])
     `rejoin an earlier Node scan with a ${nested ? "nested" : "new"} Git checkout`,
     linux,
     async (t) => {
-      const { state, request, openDatabase, legacy, file } =
+      const { dbPath, request, openDatabase, legacy, file } =
         await legacyCheckout(t, nested);
       const start = (joinOnly: boolean) =>
         startScan(
-          join(state, "workbench.sqlite3"),
+          dbPath,
           nested ? "start-prompt-only-scan" : "start-headless-standard-scan",
           {
             ...request,
@@ -356,7 +355,7 @@ async function saveSetup(
   fixture: Awaited<ReturnType<typeof createWorkbenchFixture>>,
   options: Record<string, string> = {},
 ) {
-  const { state, targetPath, scanRoot } = fixture;
+  const { state, targetPath, scanRoot, dbPath: path } = fixture;
   const { threadId, userContext, validationProjectJson, ...selection } =
     options;
   const fields = {
@@ -366,7 +365,6 @@ async function saveSetup(
     mode: "standard",
     ...selection,
   };
-  const path = join(state, "workbench.sqlite3");
   const home = join(state, "../codex-home");
   const restore = replaceEnvironment({ CODEX_HOME: home });
   try {
@@ -416,40 +414,43 @@ test(
   },
 );
 
-test(
-  "saved working-tree launch rechecks edits made by the previous writer",
-  linux,
-  async (t) => {
-    const fixture = await createRepositoryHistory(t);
-    const { targetPath, scanRoot, openDatabase } = fixture;
-    const file = join(targetPath, "fixture.py");
-    await writeFile(file, "selected");
-    const { start } = await saveSetup(fixture, {
-      mode: "diff",
-      diffTargetKind: "working_tree",
-      threadId: "thread",
-    });
-    const db = openDatabase();
-    const { exec } = DatabaseSync.prototype;
-    db.exec("BEGIN IMMEDIATE");
-    let locked = true;
-    // Hand off the writer lock exactly when launch first asks for it.
-    t.mock.method(
-      DatabaseSync.prototype,
-      "exec",
-      function (this: DatabaseSync, sql: string) {
-        if (sql === "BEGIN IMMEDIATE" && locked) {
-          writeFileSync(file, "changed");
-          exec.call(db, "COMMIT");
-          locked = false;
-        }
-        return exec.call(this, sql);
-      },
-    );
-    await assert.rejects(start(), /changed/);
-    await assertNoLaunch(db, scanRoot, targetPath);
-  },
-);
+for (const kind of ["saved", "prompt"]) {
+  test(
+    `${kind} working-tree launch rechecks edits made by the previous writer`,
+    linux,
+    async (t) => {
+      const fixture = await createRepositoryHistory(t);
+      const { dbPath, targetPath, scanRoot } = fixture;
+      const file = join(targetPath, "fixture.py");
+      await writeFile(file, "selected");
+      const diff = {
+        mode: "diff",
+        diffTargetKind: "working_tree",
+        threadId: "thread",
+      };
+      const workspace =
+        kind === "saved" ? await fixture.createSavedWorkspace(diff) : undefined;
+      if (!workspace) await fixture.command("database-info", {});
+      const db = fixture.openDatabase();
+      holdWriterUntilLaunch(t, db, () => writeFileSync(file, "changed"));
+      await assert.rejects(
+        workspace
+          ? startScan(dbPath, "start-scan", {
+              workspaceId: workspace.workspaceId,
+              scanRoot,
+            })
+          : startScan(dbPath, "start-prompt-only-scan", {
+              ...fixture.request,
+              ...diff,
+            }),
+        workspace
+          ? /Working-tree contents changed after they were selected/
+          : /target changed while the scan was starting/,
+      );
+      await assertNoLaunch(db, scanRoot, targetPath);
+    },
+  );
+}
 
 test(
   "invalid saved Deep Scan counts leave setup editable without launching",

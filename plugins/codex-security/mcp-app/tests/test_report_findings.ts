@@ -67,6 +67,19 @@ test("shared chains keep each finding's CVE labels without rendering the details
   assert.equal(fixReads, 0);
 });
 
+test("a finding shows its reproduction and reachability summaries once each", () => {
+  const reproduction = "Rename an item of another tenant.";
+  const reachability = "Any signed-in caller.";
+  const summaries = (summary?: string) =>
+    findingSection(1, {
+      ...base,
+      attackPath: { summary: reproduction, reachability: { summary } },
+    }).filter((line: string) => line === reproduction || line === reachability);
+  assert.deepEqual(summaries(reachability), [reproduction, reachability]);
+  assert.deepEqual(summaries(), [reproduction]);
+  assert.deepEqual(summaries(` ${reproduction} `), [reproduction]);
+});
+
 test("grouped findings link each instance and preserve evidence and source remedies", () => {
   const provenance = {
     sourceFindings: [

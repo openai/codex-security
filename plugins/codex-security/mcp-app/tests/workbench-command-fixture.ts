@@ -68,6 +68,7 @@ export async function createWorkbenchFixture(t: TestContext) {
   const config = join(root, "codex-home/codex-security/config.toml");
   const runWorkbench = createWorkbenchRunner(root);
   const state = join(root, "state");
+  const dbPath = join(state, "workbench.sqlite3");
   const command = (
     name: string,
     fields: WorkbenchFields,
@@ -83,29 +84,45 @@ export async function createWorkbenchFixture(t: TestContext) {
     return (await cli).workbenchCli({ args, stateDirectory: state });
   }
 
-  async function registerStandard(
+  type Launch = { recipe?: object; [field: string]: unknown };
+
+  async function prepareRegistration(
     name: string,
-    target: object = {
-      kind: "paths",
-      paths: ["fixture.py"],
-    },
+    { recipe, ...fields }: Launch = {},
   ) {
     const scanDir = join(scanRoot, name);
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const registration = JSON.stringify({
+      recipe: {
+        repository: targetPath,
+        mode: "standard",
+        config: {},
+        target: { kind: "repository", paths: [] },
+        ...recipe,
+      },
+      ...fields,
+    });
+    return { repository: targetPath, scanDir, registration };
+  }
+
+  async function registerScan(name: string, launch: Launch) {
+    const { repository, scanDir, registration } = await prepareRegistration(
+      name,
+      launch,
+    );
     const { scanId, contract } = await command(
       "register-cli-scan",
-      { repository: targetPath, scanDir, registrationJsonStdin: true },
-      JSON.stringify({
-        recipe: {
-          repository: targetPath,
-          config: {},
-          mode: "standard",
-          target,
-        },
-        surface: "sdk",
-      }),
+      { repository, scanDir, registrationJsonStdin: true },
+      registration,
     );
     return { scanDir, scanId, contract };
+  }
+
+  function registerStandard(
+    name: string,
+    target: object = { kind: "paths", paths: ["fixture.py"] },
+  ) {
+    return registerScan(name, { recipe: { target }, surface: "sdk" });
   }
 
   return {
@@ -114,7 +131,7 @@ export async function createWorkbenchFixture(t: TestContext) {
     scanRoot,
     request: { targetPath, scanRoot, scope: ".", threadId: "owner" },
     openDatabase() {
-      return (database ??= new DatabaseSync(join(state, "workbench.sqlite3")));
+      return (database ??= new DatabaseSync(dbPath));
     },
     runWorkbench,
     command,
@@ -127,6 +144,24 @@ export async function createWorkbenchFixture(t: TestContext) {
       );
       return scans;
     },
+    async createSavedWorkspace(
+      { threadId, ...selection }: WorkbenchFields = {},
+      setup: WorkbenchFields = {},
+    ) {
+      const fields = {
+        workspaceId: randomUUID(),
+        targetPath,
+        scope: ".",
+        mode: "standard",
+        ...selection,
+      };
+      await command("create-workspace", { ...fields, threadId });
+      await command("save-workspace", { ...fields, ...setup });
+      return fields;
+    },
+    dbPath,
+    prepareRegistration,
+    registerScan,
     registerStandard,
     async registerTypedDraft(
       name: string,
@@ -207,6 +242,29 @@ export async function createWorkbenchFixture(t: TestContext) {
       return { run, claim };
     },
   };
+}
+
+// Hand off the writer lock exactly when launch first asks for it.
+export function holdWriterUntilLaunch(
+  t: TestContext,
+  db: DatabaseSync,
+  edit: () => void,
+) {
+  db.exec("BEGIN IMMEDIATE");
+  let locked = true;
+  const { exec } = DatabaseSync.prototype;
+  t.mock.method(
+    DatabaseSync.prototype,
+    "exec",
+    function (this: DatabaseSync, sql: string) {
+      if (sql === "BEGIN IMMEDIATE" && locked) {
+        edit();
+        exec.call(db, "COMMIT");
+        locked = false;
+      }
+      return exec.call(this, sql);
+    },
+  );
 }
 
 type ScanLocation = { scanId: string; scanDir: string };

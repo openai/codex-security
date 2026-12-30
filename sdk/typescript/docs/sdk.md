@@ -437,8 +437,11 @@ Scans use an isolated Codex configuration. See
 for supported overrides and defaults.
 
 Windows defaults to `windows.sandbox = "elevated"` to enforce credential read
-denials. Explicit `windows.sandbox` settings remain unchanged; Codex reports
-policies unsupported by the selected backend.
+denials. The bundled elevated executor needs permission to create file symlinks
+to protect [credentials and provider profiles](cli.md#authentication), including
+profiles that reference environment variables. The SDK preserves explicit
+`windows.sandbox` settings. Codex reports policies unsupported by the selected
+backend.
 
 ### Load a project file
 
@@ -1102,6 +1105,23 @@ To prepare a local import, pass `provider: "checkmarx"` and the verified
 Checkmarx findings scoped to one scan and its repository.
 [Checkmarx SAST import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/checkmarx.md)
 
+For a saved Apiiro risks export, use
+`readApiiroFindings(path, sourceRepositoryUrl)` to inspect its evidence. The
+file can hold one response page, an array of pages or an array of risks, all
+from one monitored repository. To prepare a local import, pass
+`provider: "apiiro"` and the verified `sourceRepositoryUrl` to
+`prepareLocalExternalImport`. Cloud publication is not supported.
+[Apiiro import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md)
+
+If your custom parser already uses `provider: "apiiro"`, keep that name and
+the original source key and finding IDs with `prepareNormalizedLocalImport`.
+Keep custom findings separate from native previews. An `apiiro-risks/` format
+on the report or any finding, a report with both `repositoryKey` and
+`repositoryUrl`, or a retained `evidence.source_data.risk` requires native
+validation of the entire batch. If your custom parser uses those fields for
+unrelated metadata, nest them under `report.custom` or
+`evidence.source_data.custom`. Replay native previews unchanged.
+
 Semgrep has separate APIs for each source:
 
 - `collectSelectedSemgrepGuardianFindings` [captures selected Code or Supply Chain findings](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#import-selected-guardian-findings) through a connected Guardian MCP client using the user's Guardian sign-in.
@@ -1163,7 +1183,11 @@ for individual CLI stages in containers.
 
 Codex Security runs with your operating-system permissions. Scan subprocesses
 can inherit your environment, so start them with only the credentials they need.
-Local tools running under the same account are trusted.
+Local tools running under the same account are trusted. Scan and validation
+tool shells clear provider variables declared in `env_key` and
+`env_http_headers`. Supply current values when resuming a scan. See
+[credential isolation and filesystem access](cli.md#authentication) for the
+limits of these protections.
 
 If the installed security plugin is inside the protected Codex credential home,
 scans disable its cached skills and load the workflows from a readable copy.

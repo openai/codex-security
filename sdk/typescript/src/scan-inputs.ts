@@ -5,13 +5,12 @@ import { join } from "node:path";
 import { z } from "zod";
 import { MODEL_FILE_SETTINGS, type JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
-import { workflowDigest } from "./finding-workflow.js";
 import {
   checkKnowledgeDocumentName,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
 import { readRegularInputFile } from "./prompt-files.js";
-import { isRecord } from "./record.js";
+import { canonicalDigest, isRecord } from "./record.js";
 
 const KNOWLEDGE_SNAPSHOT_FILE = ".scan-knowledge.json";
 
@@ -35,7 +34,7 @@ export function scanInputIdentity(
       knowledge === undefined
         ? null
         : {
-            sha256: workflowDigest(knowledge),
+            sha256: canonicalDigest(knowledge),
             documents: Object.entries(knowledge.documents).map(
               ([name, text]) => ({
                 name,
@@ -185,7 +184,7 @@ export async function restoreScanKnowledge(
       { cause: error },
     );
   }
-  if (workflowDigest(snapshot) !== parsedIdentity.data.knowledgeBase.sha256) {
+  if (canonicalDigest(snapshot) !== parsedIdentity.data.knowledgeBase.sha256) {
     throw new CodexSecurityError(
       "The saved knowledge-base snapshot changed. Restore the original snapshot or start a new scan.",
     );
