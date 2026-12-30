@@ -103,24 +103,28 @@ test(
     );
     await rm(extra);
     const stage = "dedupe";
-    for (const action of [
-      { action: "get" },
-      { action: "bind", binding: { scope: { allRepositories: true } } },
-      { action: "begin", stage },
-      {
-        action: "prepare-dedupe",
-        stage,
-        pendingWrite: ["pending"],
-        result: { count: 2 },
-      },
-      { action: "fail", stage, error: "retry\0here" },
-      { action: "begin", stage },
-      { action: "complete", stage, result: [] },
-      { action: "fail", stage, error: "ignored" },
-    ]) {
-      assert.deepEqual(await direct(action), await cli({ action: "get" }));
-    }
+    const scope = { allRepositories: true };
+    const pendingWrite = ["pending"];
+    const result = { count: 2 };
+    await direct({ action: "bind", binding: { scope } });
+    await direct({ action: "begin", stage });
+    await direct({ action: "prepare-dedupe", stage, pendingWrite, result });
+    await direct({ action: "fail", stage, error: "retry\0here" });
+    const { workflow } = await cli({ action: "begin", stage });
+    assert.deepEqual(workflow.scope, scope);
+    assert.deepEqual(workflow.stages.dedupe, {
+      status: "running",
+      previousError: "retry\0here",
+      pendingWrite,
+      result,
+    });
+    await direct({ action: "complete", stage, result: [] });
+    await direct({ action: "fail", stage, error: "ignored" });
     const before = await cli({ action: "get" });
+    assert.deepEqual(before.workflow.stages.dedupe, {
+      status: "completed",
+      result: [],
+    });
     await assert.rejects(
       direct({ action: "bind", binding: { scanId: "other" } }),
       /different scanId/,
@@ -132,15 +136,9 @@ test(
       evidence: true,
       optional: true,
     };
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await symlink(repository, extra);
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await rm(extra);
     const ignored = join(repository, "private");
     await writeFile(ignored, "private");
