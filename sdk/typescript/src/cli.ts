@@ -239,6 +239,7 @@ import { validateInspectorProjectMapping } from "./inspector-findings.js";
 import {
   readLocalExternalFindings,
   selectLocalImportRepository,
+  type LocalExternalImportDependencies,
   type StoredExternalFinding,
 } from "./external-findings-local.js";
 import type { collectSonarIssues } from "./sonar-collector.js";
@@ -5727,12 +5728,11 @@ export async function main(
               options.to === "local"
                 ? resolveInputPath(options.repository, directory)
                 : options.repository;
-            // Auto-detection reads the report before the local reader selects its checkout.
-            const verifyRepository =
-              options.to === "local" && options.provider === undefined
-                ? await selectLocalImportRepository(repository, signal)
-                : undefined;
-            const prepareFile = async (report: string, sourceKey: string) => {
+            const prepareFile = async (
+              report: string,
+              sourceKey: string,
+              verifyRepository?: LocalExternalImportDependencies["verifyRepository"],
+            ) => {
               const provider =
                 options.provider ??
                 (await detectScannerProvider(report, signal));
@@ -5790,10 +5790,18 @@ export async function main(
                     "Provide a report file with --source-key or use --import-id.",
                   );
                 const report = resolveInputPath(args.file, directory);
-                const prepare = () => prepareFile(report, sourceKey);
-                return provider === undefined
-                  ? withScannerInput(report, prepare, signal)
-                  : prepare();
+                if (provider !== undefined)
+                  return prepareFile(report, sourceKey);
+                // Auto-detection reads the report before the local reader selects its checkout.
+                const verifyRepository =
+                  options.to === "local"
+                    ? await selectLocalImportRepository(repository, signal)
+                    : undefined;
+                return withScannerInput(
+                  report,
+                  () => prepareFile(report, sourceKey, verifyRepository),
+                  signal,
+                );
               }
               if (options.to !== "cloud")
                 throw new CodexSecurityError(
