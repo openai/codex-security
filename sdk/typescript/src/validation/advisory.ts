@@ -815,6 +815,9 @@ export function affectedByOsvEntry(
     ecosystem === "PyPI" &&
     !version.includes("+") &&
     ranges.some((range) => range.type === "ECOSYSTEM");
+  // A Maven name like r09 cannot match a nonzero numeric core. Let the range decide.
+  const skipMavenNames =
+    ecosystem === "Maven" && ranges.length > 0 && /^[0.]*[1-9]/u.test(version);
   const matches =
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
@@ -823,6 +826,7 @@ export function affectedByOsvEntry(
             return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);
+          if (skipMavenNames && /^[A-Za-z]/u.test(listed)) return false;
           const compare = releaseOrder.get(ecosystem);
           if (!compare) return false;
           const order = compare(version, listed);
