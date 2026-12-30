@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parseProject, projectDependencies } from "../src/maven-project.js";
 import { installedPackages } from "../src/installed-packages.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -475,6 +476,114 @@ test("a malformed pom.xml does not hide its siblings", async () => {
   expect(warnings).toEqual([
     "Could not parse 1 dependency lockfile: broken/pom.xml.",
   ]);
+});
+
+test("bounds Maven substitutions without losing sibling dependencies", () => {
+  const half = "1".repeat(128);
+  const root = pom(
+    "root",
+    `<properties><p>${half}</p><pair>\${p}\${p}</pair><long>\${pair}\${p}</long></properties>` +
+      dependencies(
+        dependency("prefix", half + half + "${p}"),
+        dependency("amplified", "${pair}".repeat(8)),
+        dependency("nested", "${long}"),
+        dependency("exact", "${pair}"),
+        dependency("middle", "${p}.${p}"),
+        dependency("suffix", "${pair}0"),
+      ),
+  );
+  const { packages, unresolved } = projectDependencies(
+    new Map([["pom.xml", parseProject("pom.xml", root)]]),
+  );
+  expect(unresolved).toEqual(
+    ["amplified", "middle", "nested", "prefix", "suffix"].map(
+      (name) => "org.example:" + name,
+    ),
+  );
+  expect(packages.get("pom.xml")).toEqual([
+    { ecosystem: "Maven", name: "org.example:exact", version: half + half },
+  ]);
+});
+
+test("long literal and interpolated module paths keep reactor dependencies local", () => {
+  const segment = "nested/".repeat(24);
+  const prefix = segment + segment;
+  const deepRoot = "sub/".repeat(16) + "pom.xml";
+  const up = "../".repeat(16);
+  const lib = parseProject(
+    prefix + "lib/pom.xml",
+    "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>1.0</version></project>",
+  );
+  for (const [rootPath, path] of [
+    ["pom.xml", prefix + "lib"],
+    ["pom.xml", prefix + "${module}"],
+    ["pom.xml", "${segment}${segment}${module}"],
+    ["pom.xml", "${fullPath}"],
+    ["pom.xml", "${file}"],
+    ["a/b/c/d/pom.xml", "${relative}"],
+    [deepRoot, up + prefix + "lib"],
+    [deepRoot, up + prefix + "${module}"],
+    [deepRoot, "${first}${segment}${module}"],
+    [deepRoot, "${deepPath}"],
+    [deepRoot, "${deepFile}"],
+    [deepRoot, "./${deepFile}"],
+  ] as const) {
+    const root = pom(
+      "root",
+      modules(path) +
+        `<properties><segment>${segment}</segment><module>lib</module>` +
+        `<first>${up}${segment}</first><deepPath>${up}${prefix}lib</deepPath>` +
+        "<fullPath>${segment}${segment}${module}</fullPath>" +
+        "<file>./${fullPath}/pom.xml</file>" +
+        "<deepFile>./${deepPath}/pom.xml</deepFile>" +
+        "<relative>../../../../${fullPath}</relative></properties>" +
+        dependencies(dependency("lib", "1.0")),
+    );
+    const { packages, unresolved, unresolvedModules } = projectDependencies(
+      new Map([
+        [rootPath, parseProject(rootPath, root)],
+        [lib.path, lib],
+      ]),
+    );
+    expect(unresolved).toEqual([]);
+    expect(unresolvedModules).toEqual([]);
+    expect(packages.get(rootPath)).toEqual([]);
+  }
+});
+
+test("warns about oversized, cyclic and unknown module paths and keeps valid siblings", async () => {
+  const doubling = Array.from(
+    { length: 40 },
+    (_, i) => `<p${i + 1}>\${p${i}}\${p${i}}</p${i + 1}>`,
+  ).join("");
+  const { pins, warnings } = await inventory({
+    "pom.xml": pom(
+      "root",
+      `<properties><p0>x</p0>${doubling}<a>\${b}</a><b>\${a}</b><library>lib</library></properties>` +
+        modules("${p40}", "${a}", "${missing}", "${library}", "app"),
+    ),
+    "lib/pom.xml": pom("lib", "").replace("com.acme", "org.example"),
+    "app/pom.xml": pom(
+      "app",
+      dependencies(dependency("lib", "1.0"), dependency("external", "2.0")),
+    ),
+  });
+  expect(pins).toEqual(["org.example:external@2.0"]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("3 Maven module paths");
+  for (const path of ["${p40}", "${a}", "${missing}"])
+    expect(warnings[0]).toContain("pom.xml: " + path);
+});
+
+test("reports a missing module POM without guessing from matching coordinates elsewhere", async () => {
+  const { pins, warnings } = await inventory({
+    "build/pom.xml": pom("root", modules("lib", "app")),
+    "build/app/pom.xml": pom("app", dependencies(dependency("lib", "1.0"))),
+    "other/lib/pom.xml": pom("lib", "").replace("com.acme", "org.example"),
+  });
+  expect(pins).toEqual(["org.example:lib@1.0"]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("build/pom.xml: lib");
 });
 
 test("reads POMs whose names contain HTML entities", async () => {

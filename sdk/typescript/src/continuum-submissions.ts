@@ -3,6 +3,7 @@ import { readFile, rm } from "node:fs/promises";
 import { z } from "zod";
 import {
   continuumClient,
+  continuumFindingId,
   singleRepositorySource,
   type ContinuumRequest,
 } from "./continuum-collector.js";
@@ -14,7 +15,7 @@ import { writeAtomicJson } from "./publication-state.js";
 import { gitMarkerRoot, nullIfMissingFile } from "./targets.js";
 
 const receipt = z.object({
-  findingId: z.string().min(1),
+  findingId: continuumFindingId,
   findingArn: z.string(),
 });
 const accepted = receipt.extend({ time: z.int() });

@@ -34,7 +34,7 @@ export const exploitabilityResultSchema = z.strictObject({
   }),
 });
 
-export const exploitabilityFindingSchema =
+const exploitabilityFindingSchema =
   reachability.reviewedDependencyUseSchema.safeExtend({ analyzer });
 
 export const exploitabilityAnalysisSchema = z.strictObject({
@@ -88,7 +88,7 @@ const incomplete = {
   status: z.enum(["blocked", "pending"]),
   result: z.null(),
 };
-export const exploitabilityVulnerabilitySchema = z.union([
+const exploitabilityVulnerabilitySchema = z.union([
   advisory.extend(complete),
   advisory.extend(incomplete),
   hypothesis.extend(complete),

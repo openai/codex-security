@@ -181,6 +181,19 @@ test("partial Supply Chain findings retain exact numbers and caller annotations 
   ).toEqual({ group: "demo" });
 });
 
+test("a missing backlog row cannot satisfy the SDK finding count", () => {
+  const findings = new Array<string>(2);
+  findings[1] = JSON.stringify({ ...code, id: 12 });
+  const report = {
+    ...scope,
+    format: "semgrep-platform-findings/v2",
+    repositoryAliases: [],
+    findingCount: 2,
+    findings,
+  };
+  expect(() => normalizeSemgrepFindings(report, {})).toThrow();
+});
+
 test("v2 files require exact counts and string project IDs", async () => {
   await using dir = await scopedTemporaryDirectory("semgrep-v2-controls-");
   const path = join(dir.path, "report.json");

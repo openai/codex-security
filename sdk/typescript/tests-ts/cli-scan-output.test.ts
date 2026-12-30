@@ -323,6 +323,7 @@ test("escapes controls only in terminal TOON scan output after pagination", asyn
   expect(Number(await scan(true, toon, "--token-count"))).toBe(count);
 
   const window = ["--token-offset=1", `--token-limit=${count - 2}`];
+  expect(await scan(false, toon, ...window, "--full-output")).toContain(title);
   for (const flags of [[], window, [...window, "--full-output"]]) {
     const displayed = await scan(true, toon, ...flags);
     expect(displayed).not.toContain("\u009b");

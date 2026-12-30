@@ -2,15 +2,14 @@ import { posix } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { findingPathMatcher, type FindingPathScope } from "./finding-scope.js";
-import { isSourceMetadata } from "./helpers/inventory-paths.js";
 import { bomEncoding } from "./helpers/source-preview.js";
 import type { FindingLocation } from "./models.js";
 import {
   openScanReadRoot,
   sameVersion,
+  unsafeSourceLocation,
   type ScanFile,
 } from "./scan-read-root.js";
-import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 // Stop as soon as the last cited line exists. A trailing newline ends the
 // preceding line, including when a CRLF pair straddles two reads.
@@ -65,13 +64,7 @@ export async function sourceReferenceWarnings(
     for (const key of ["locations", "codeEvidence"] as const) {
       for (const [i, location] of (finding[key] ?? []).entries()) {
         const path = normalizedScanRelativePath(location.path);
-        if (
-          !path ||
-          isSourceMetadata(path.toLowerCase()) ||
-          (process.platform === "win32" &&
-            path.split("/").some(isWindowsUnsafePathComponent)) ||
-          (selected && !selected(path))
-        )
+        if (!path || unsafeSourceLocation(path) || selected?.(path) === false)
           continue;
         const group = citations.get(path) ?? [];
         group.push({

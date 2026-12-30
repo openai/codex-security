@@ -33,7 +33,7 @@ CODEX_SECURITY_EMBEDDINGS_API_KEY='synthetic-embedding-key' \
 mkdir -p results state
 chmod 700 results state
 printf 'id,repository,revision\n' > repositories.csv
-CODEX_SECURITY_USER="$(id -u):$(id -g)"
+CODEX_SECURITY_USER="$EUID:$(id -g)"
 export CODEX_SECURITY_USER
 docker compose config --quiet
 docker compose run --rm codex-security --version
