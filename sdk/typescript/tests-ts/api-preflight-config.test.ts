@@ -15,6 +15,7 @@ import {
 } from "../src/config.js";
 import { EXTERNAL_PROVIDER_CASES, TestClient } from "./support/api-client.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
+import { windowsCredentialDenials } from "./support/windows-acl.js";
 
 const temporaryDirectory = useTestDirectory(
   afterEach,
@@ -259,6 +260,7 @@ excluded_tool_namespaces = ["synthetic_tools"]
         codex_security_scan: {
           filesystem: {
             [credentialHome]: { ".": "deny" },
+            ...windowsCredentialDenials(),
             ":root": "read",
             ":workspace_roots": "write",
           },
@@ -266,6 +268,7 @@ excluded_tool_namespaces = ["synthetic_tools"]
         codex_security_policy: {
           filesystem: {
             [credentialHome]: { ".": "deny" },
+            ...windowsCredentialDenials(),
             [process.platform === "win32" ? ":root" : ":minimal"]: "read",
             ":workspace_roots": "read",
           },
