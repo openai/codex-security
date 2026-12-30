@@ -109,12 +109,14 @@ try {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
     await check(t, testDraftSubmissionLimit);
-    for (const mode of ["completed", "capped", "profiled cap"] as const) {
-      await check(
-        t,
-        () => testWorkerShutdown(mode),
-        `worker shutdown (${mode})`,
-      );
+    for (const mode of ["completed", "capped"] as const) {
+      for (const profiled of [false, true]) {
+        await check(
+          t,
+          () => testWorkerShutdown(mode, profiled),
+          `worker shutdown (${mode}, ${profiled ? "profile" : "no profile"})`,
+        );
+      }
     }
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
@@ -2714,10 +2716,10 @@ async function testStreamTerminationWithoutTerminalEventFails() {
 }
 
 async function testWorkerShutdown(
-  mode: "completed" | "capped" | "profiled cap",
+  mode: "completed" | "capped",
+  profiled: boolean,
 ) {
-  const profiled = mode !== "capped";
-  const capped = mode !== "completed";
+  const capped = mode === "capped";
   const fixture = await fakeCodexFixture();
   const deep = path.join(fixture.root, "worker.toml");
   await writeFile(
@@ -2766,11 +2768,11 @@ async function testWorkerShutdown(
       });
   try {
     const result = await Promise.race([execution, deadline.promise]);
-    controller.abort("canceled siblings");
     assert.ok(worker);
     assert.notEqual(worker.exitCode ?? worker.signalCode, null);
     if (process.platform !== "win32")
       assert.equal(worker.signalCode, "SIGKILL");
+    controller.abort("canceled siblings");
     const { argv } = await readJson(fixture.markerPath);
     if (profiled) assertFlagPair(argv, "--profile", "completion_fixture");
     else assert.ok(!argv.includes("--profile"));

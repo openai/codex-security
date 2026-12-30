@@ -100,9 +100,23 @@ async function fixture(t: TestContext, mode = "success") {
   await writeFile(
     script,
     String.raw`
+    import { spawn } from "node:child_process";
     import { readFile, writeFile } from "node:fs/promises";
     let input = "";
     for await (const chunk of process.stdin) input += chunk;
+    if (process.env.PROFILE_TEST_MODE === "inherited_stderr") {
+      const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], {
+        env: { ...process.env, NODE_OPTIONS: "" },
+        detached: true,
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      holder.unref();
+      await writeFile(process.env.PROFILE_TEST_MARKER, JSON.stringify({
+        pid: process.pid, holderPid: holder.pid,
+      }));
+      process.stderr.write("worker diagnostic\n", () => process.exit(7));
+      await new Promise(() => {});
+    }
     const args = process.argv.slice(1);
     const schemaPath = args[args.indexOf("--output-schema") + 1];
     await writeFile(process.env.PROFILE_TEST_MARKER, JSON.stringify({
@@ -341,6 +355,29 @@ for (const [mode, expected] of [
     await assert.rejects(readFile(record.schemaPath), { code: "ENOENT" });
   });
 }
+
+test("a worker exit reports its diagnostic while a descendant holds stderr", async (t) => {
+  const f = await fixture(t, "inherited_stderr");
+  const thread = createCodexProfileClient(f.options).startThread();
+  const deadline = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => deadline.reject(new Error("waited for inherited stderr")),
+    5_000,
+  );
+  try {
+    await assert.rejects(
+      Promise.race([thread.run("prompt"), deadline.promise]),
+      /Codex Exec exited with code 7: worker diagnostic/,
+    );
+    const { pid, holderPid } = await f.record();
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    process.kill(holderPid, 0);
+  } finally {
+    clearTimeout(timer);
+    const { holderPid } = await f.record();
+    if (holderPid) process.kill(holderPid, "SIGKILL");
+  }
+});
 
 function captureChildClose(t: TestContext) {
   let closed: Promise<void> | undefined;
