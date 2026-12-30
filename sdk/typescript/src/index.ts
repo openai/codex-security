@@ -405,6 +405,7 @@ export {
   readTenzaiFindings,
   type TenzaiCollectionOptions,
 } from "./tenzai-findings.js";
+export { readApiiroFindings } from "./apiiro-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,

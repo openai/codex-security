@@ -1015,6 +1015,9 @@ function reportPublicationProgress(
   notify(() => observer(event));
 }
 
+// Node 22 prints `node -p` results during exit, before a large pipe write can drain.
+export const READ_PUBLICATION_COMMAND = `node -e "process.stdout.write(require('node:fs').readFileSync('publication.json'))"`;
+
 function publicationPrompt({
   file: handoffFile,
   publicationFile,
@@ -1038,7 +1041,7 @@ function publicationPrompt({
         ]),
     "The only permitted remote mutation is linear_save_issue with the exact argument object loaded from publicationFile for each finding.",
     "Process the supplied batches in order. For every batch, call linear_save_issue exactly once per finding concurrently with Promise.allSettled; wait for the entire batch to settle before starting the next batch.",
-    "Use one code-mode tool invocation per batch. Within that invocation, load publicationFile by calling tools.exec_command({ cmd: \"node -p \\\"require('node:fs').readFileSync('publication.json', 'utf8')\\\"\" }), parse its output as JSON, select the corresponding stored batch, and run await Promise.allSettled(batch.map((finding) => tools.mcp__codex_apps__linear_save_issue(finding.arguments))).",
+    `Use one code-mode tool invocation per batch. Within that invocation, load publicationFile by calling tools.exec_command({ cmd: ${JSON.stringify(READ_PUBLICATION_COMMAND)} }), parse its output as JSON, select the corresponding stored batch, and run await Promise.allSettled(batch.map((finding) => tools.mcp__codex_apps__linear_save_issue(finding.arguments))).`,
     "Pass the parsed finding.arguments object directly from publicationFile to linear_save_issue in the same code-mode invocation. Never reconstruct, retype, summarize, truncate, omit, or generate any argument or description.",
     "Start every issue-creation request in that invocation before awaiting any individual result; never make one issue-creation tool call per model turn or wait between issues in the same batch.",
     "If code-mode execution is unavailable or publicationFile cannot be loaded, stop without creating any Linear issues.",

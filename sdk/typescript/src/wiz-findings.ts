@@ -1,5 +1,6 @@
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
+  cloudRepositoryUrlKey,
   repositoryUrlKey,
   validateExternalEvidence,
   type ExternalImportTarget,
@@ -14,8 +15,8 @@ import {
   scannerPrimaryUrl,
   text,
 } from "./scanner-import.js";
-import { isGitHubCloudHost } from "./git-remote.js";
-import { readWizCsv, wizCsvFinding, wizCsvRepositoryUrl } from "./wiz-csv.js";
+import { wizFindingRepository } from "./wiz-repository.js";
+import { readWizCsv, wizCsvFinding } from "./wiz-csv.js";
 import type {
   ExternalFinding as VendorFinding,
   ExternalFindings as VendorFindings,
@@ -151,8 +152,9 @@ function inventoryRepositoryUrlKey(
   value: string,
   platform: string | null | undefined,
 ): string {
-  const key = repositoryUrlKey(value);
-  return platform === "GITHUB" ? key.toLowerCase() : key;
+  return platform === "GITHUB"
+    ? cloudRepositoryUrlKey(value)
+    : repositoryUrlKey(value);
 }
 
 function sourceRepository(
@@ -428,44 +430,11 @@ function records(payload: unknown): FindingInput {
   );
 }
 
-/** The source repository retained by a Wiz package finding or CSV row. */
-export function wizFindingRepository(
-  evidence: VendorFinding["evidence"],
-  target: ExternalImportTarget = "local",
-): ExternalSourceRepository | undefined {
-  const csvUrl = wizCsvRepositoryUrl(evidence);
-  if (csvUrl) return { url: csvUrl, platform: "github" };
-  const asset = asRecord(evidence.source_data?.["vulnerableAsset"]);
-  if (!asset || typeof asset["cloudProviderURL"] !== "string") return;
-  const url = URL.parse(asset["cloudProviderURL"]);
-  if (!url) return;
-  const github =
-    asset["nativeType"] === "github#repositoryBranch" ||
-    (asset["type"] === "REPOSITORY_BRANCH" &&
-      (text(asset["cloudPlatform"])?.toLowerCase() === "github" ||
-        isGitHubCloudHost(url.hostname)));
-  if (!github)
-    return asset["type"] === "REPOSITORY_BRANCH"
-      ? { url: asset["cloudProviderURL"] }
-      : undefined;
-  const [, owner, repository] = url.pathname.split("/");
-  if (!owner || !repository) return;
-  // URL.origin drops explicit default ports, which the Cloud catalog retains.
-  const port =
-    target === "cloud"
-      ? /^https?:\/\/[^/?#\\]*:(\d+)(?:[/?#]|$)/iu.exec(
-          asset["cloudProviderURL"],
-        )?.[1]
-      : undefined;
-  const origin = port ? `${url.protocol}//${url.hostname}:${port}` : url.origin;
-  return { url: `${origin}/${owner}/${repository}`, platform: "github" };
-}
-
 export async function readVendorFindings(
   path: string,
   target: ExternalImportTarget = "cloud",
 ): Promise<VendorFindings> {
-  return normalizeFindings(await readFindingInput(path), target);
+  return (await readWizSelection(path, target)).findings;
 }
 
 /** @internal Reopen a native JSON selection with the same rules as a Wiz file. */
@@ -473,31 +442,30 @@ export function normalizeWizJson(
   payload: unknown,
   target: ExternalImportTarget,
 ) {
-  return normalizeFindings(records(payload), target);
+  return normalizeSelection(records(payload), target).findings;
 }
 
-function inventorySources(input: FindingInput, current: VendorFindings) {
-  return current.findings.flatMap(({ evidence }) => {
-    const repository = evidence.details?.repository;
-    const inventory = input.repositories.get(repository?.id ?? "");
-    // Forward provenance only for selected findings that match the inventory.
-    // Use the emitted spelling so typed evidence and reader hints share it.
-    return repository &&
-      inventory?.platform === "GITHUB" &&
-      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
-        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-      ? [{ url: repository.url, platform: "github" as const }]
-      : [];
-  });
+function inventorySource(
+  input: FindingInput,
+  evidence: VendorFinding["evidence"],
+): ExternalSourceRepository | undefined {
+  const repository = evidence.details?.repository;
+  if (!repository?.id) return;
+  const inventory = input.repositories.get(repository.id);
+  // Use the emitted spelling so typed evidence and reader hints share it.
+  if (
+    inventory?.platform === "GITHUB" &&
+    cloudRepositoryUrlKey(repository.url) ===
+      cloudRepositoryUrlKey(inventory.url)
+  )
+    return { url: repository.url, platform: "github" };
 }
 
 export async function readWizSelection(
   path: string,
   target: ExternalImportTarget,
 ) {
-  const input = await readFindingInput(path);
-  const findings = normalizeFindings(input, target);
-  return { findings, sourceRepositories: inventorySources(input, findings) };
+  return normalizeSelection(await readFindingInput(path), target);
 }
 
 async function readFindingInput(path: string): Promise<FindingInput> {
@@ -516,7 +484,7 @@ async function readFindingInput(path: string): Promise<FindingInput> {
     }
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read vendor findings as UTF-8 JSON, JSONL, or Wiz CSV: ${errorMessage(cause)}`,
+      `Could not read vendor findings as JSON, JSONL, or Wiz CSV (UTF-8 or BOM-marked UTF-16): ${errorMessage(cause)}`,
       { cause },
     );
   }
@@ -554,17 +522,16 @@ export function isWizOccurrence(
     ...validateExternalEvidence(finding.evidence, target),
     source_data: undefined,
   });
-  const [row] = normalizeFindings(input, target).findings;
+  const { findings } = normalizeSelection(input, target);
+  const [row] = findings.findings;
   return (
     row !== undefined &&
     canonicalJson({ ...row.evidence, source_data: undefined }) === selected
   );
 }
 
-function normalizeFindings(
-  input: FindingInput,
-  target: ExternalImportTarget,
-): VendorFindings {
+function normalizeSelection(input: FindingInput, target: ExternalImportTarget) {
+  const sourceRepositories: ExternalSourceRepository[] = [];
   const result: VendorFindings = {
     read: input.records.length,
     findings: [],
@@ -622,6 +589,9 @@ function normalizeFindings(
           );
         finding = wizFinding(record, target);
       }
+      // Reject malformed claims before reserving the ID, including on JSONL replay.
+      const source = wizFindingRepository(finding.evidence);
+      const inventory = inventorySource(input, finding.evidence);
       if (identities.has(finding.source_finding_id)) {
         throw new CodexSecurityError(
           `Duplicate source finding id ${JSON.stringify(finding.source_finding_id)}. Select each vendor occurrence once.`,
@@ -629,6 +599,8 @@ function normalizeFindings(
       }
       identities.add(finding.source_finding_id);
       result.findings.push(finding);
+      if (inventory) sourceRepositories.push(inventory);
+      if (source) sourceRepositories.push(source);
     } catch (error) {
       if (error instanceof CodexSecurityError) throw error;
       result.excluded.push({
@@ -641,5 +613,5 @@ function normalizeFindings(
       });
     }
   }
-  return result;
+  return { findings: result, sourceRepositories };
 }

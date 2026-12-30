@@ -129,6 +129,8 @@ export async function bindValidationProviderConfiguration(
   await replaceArtifactText(path, JSON.stringify(configuration));
 }
 
+const providerConfiguration = z.looseObject({ provider: z.string() });
+
 // Older entries may omit fields. The SDK owns the opaque retry and poll shapes.
 const savedValidation = z.object({
   schemaVersion: z.number().optional(),
@@ -216,7 +218,10 @@ async function completedScanValidation(
         provider: "continuum",
         message: sharingConflict,
       };
-    configuration = JSON.parse(await readFile(path, "utf8"));
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (!providerConfiguration.validate(value))
+      throw new Error("Invalid saved validation provider configuration.");
+    configuration = value;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     return { status: "failed", message: String(error) };

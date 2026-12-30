@@ -111,6 +111,7 @@ import {
   mergedCodexConfig,
   removeReplayApprovalPolicy,
   resolveCodexProfile,
+  selectedScanProfile,
   resolveCommandAuthConfig,
   MODEL_FILE_SETTINGS,
   resolveNestedConfigPaths,
@@ -352,6 +353,12 @@ import {
   expandHome,
   expandHomeForLookup,
   importManagedAmbientAuth,
+  hasSharedLogin,
+  credentialDenials,
+  literalPathRules,
+  refreshChangedLogin,
+  refreshSharedLogin,
+  shareAmbientLogin,
   prepareCodexSecurityCredentialHome,
   preserveCredentialHomeSettings,
   pluginExecutionEnvironment,
@@ -454,6 +461,7 @@ interface PreparedSession {
   effectiveConfig: JsonObject;
   preflightConfig: JsonObject;
   sessionConfig: JsonObject;
+  credentialPaths: string[];
   modelProvider: unknown;
   providerEnvKey?: string;
   nativeProviderEnvironment?: Record<string, string>;
@@ -2094,7 +2102,7 @@ export class CodexSecurity {
         await writeCodexConfig(runtime.configPath, session.preflightConfig);
       const policyFilesystem = policyFilesystemPermissions(
         [
-          session.runtimeHome,
+          ...session.credentialPaths,
           ...ambientCredentials.filter((path) => path !== null),
           ...(runtime.configPath === undefined ? [] : [runtime.configPath]),
           ...(runtime.deepScanConfigPath === undefined ||
@@ -4765,6 +4773,13 @@ export class CodexSecurity {
           ...scopeFiles.map(removeScopeFile),
           clean(stagedPluginDirectory),
           scanSession?.parentProfile?.cleanup(),
+          // Save a renewed login in case the Codex file goes away. Another sign-in can
+          // hold the lock for minutes.
+          scanSession &&
+            refreshChangedLogin(
+              scanSession.runtimeHome,
+              AbortSignal.timeout(10_000),
+            ),
           savedProviderProfile?.cleanup(),
         ])) {
           if (cleanup.status === "rejected") {
@@ -4974,6 +4989,7 @@ export class CodexSecurity {
       await prepareLoginConfig(
         authentication.codexHome,
         resolveCodexProfile(config),
+        configuredCodexHome(this.#dependencies.environment),
       );
       return { ...authentication, command, release };
     } catch (error) {
@@ -5359,20 +5375,12 @@ export class CodexSecurity {
       pluginReadRoot,
     ].filter((root) => root !== undefined);
     // This snapshot outlives a Deep Scan when the client reuses its runtime.
-    if (runtime.deepScanConfigPath !== undefined || readRoots.length) {
+    const denied = [...session.credentialPaths];
+    if (runtime.deepScanConfigPath && !runtime.deepScanConfigDirectory)
+      denied.push(runtime.deepScanConfigPath);
+    if (runtime.deepScanConfigPath || readRoots.length || denied.length > 1) {
       configOverrides = [
-        `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml({
-          ":root": "read",
-          ":workspace_roots": "write",
-          ...Object.fromEntries(
-            readRoots.map((root) => [root, { ".": "read" }]),
-          ),
-          [runtimeHome]: { ".": "deny" },
-          ...(runtime.deepScanConfigPath !== undefined &&
-          runtime.deepScanConfigDirectory === undefined
-            ? { [runtime.deepScanConfigPath]: { ".": "deny" } }
-            : {}),
-        })}`,
+        `permissions.${SCAN_PERMISSION_PROFILE}.filesystem=${inlineToml(scanFilesystemPermissions(denied, readRoots))}`,
         ...configOverrides,
       ];
     }
@@ -5507,6 +5515,7 @@ export class CodexSecurity {
         effectiveConfig,
         preflightConfig,
         sessionConfig: preflightConfig,
+        credentialPaths: [runtimeHome],
         modelProvider: "host",
         apiKey: null,
         scanEnvironment: environment,
@@ -5570,6 +5579,14 @@ export class CodexSecurity {
           signal,
         );
         this.#requireOpen();
+        // Native plugin setup may renew a saved login. Migrate matching copies
+        // only for stored auth. Project keys keep the dedicated workspace login.
+        if (
+          authentication.method === "stored_credentials" &&
+          (await codexSecurityCredentialAllowsAmbientImport(credentialHome))
+        )
+          await shareAmbientLogin(ambientHome, credentialHome);
+        else await refreshSharedLogin(credentialHome);
         if (this.#runtime === null)
           this.#runtime = await this.#prepareRuntime(
             credentialHome,
@@ -5578,7 +5595,6 @@ export class CodexSecurity {
             validateLocation,
             scanEnvironment,
             requestedConfig,
-            authentication,
           );
         else
           await this.#refreshPersistentRuntime(
@@ -5591,11 +5607,22 @@ export class CodexSecurity {
       this.#requireOpen();
       const runtime = this.#runtime;
       if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
+      if (
+        authentication.method === "stored_credentials" &&
+        runtime.credentialsAvailable === null
+      ) {
+        runtime.credentialsAvailable = await initialCredentialsAvailable(
+          scanEnvironment,
+          ambientHome,
+          runtime.codexHome,
+        );
+      }
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
         runtime.codexHome,
       );
+      await useSharedLoginStore(runtime.codexHome, effectiveConfig);
       const approvalPolicy = scanApprovalPolicy(
         effectiveConfig,
         scanMode && notifyObserver(options, "onWarning"),
@@ -5622,9 +5649,11 @@ export class CodexSecurity {
       } else {
         delete runtime.providerProfile;
       }
+      // Freeze the active link target while this session holds the credential lock.
+      const credentialPaths = await credentialDenials([runtimeHome]);
       const sessionConfig = scanRuntimeCodexConfig(
         effectiveConfig,
-        runtimeHome,
+        ...credentialPaths,
       );
       if (
         options.expectedPluginVersion !== undefined &&
@@ -5635,16 +5664,6 @@ export class CodexSecurity {
         );
       }
       checkOpen();
-      if (
-        authentication.method === "stored_credentials" &&
-        runtime.credentialsAvailable === null
-      ) {
-        runtime.credentialsAvailable = await initialCredentialsAvailable(
-          scanEnvironment,
-          ambientHome,
-          runtime.codexHome,
-        );
-      }
       await releaseCredentialHome?.();
       releaseCredentialHome = null;
       if (providerEnvKey === undefined && apiKey !== null) {
@@ -5696,6 +5715,7 @@ export class CodexSecurity {
         effectiveConfig,
         preflightConfig,
         sessionConfig,
+        credentialPaths,
         modelProvider,
         pricingContext: scanPricingContext(
           effectiveConfig,
@@ -6212,7 +6232,6 @@ export class CodexSecurity {
     validateLocation: (path: string) => void,
     processEnvironment: ProcessEnvironment,
     requestedConfig: JsonObject,
-    authentication: ScanAuthentication,
   ): Promise<PreparedRuntime> {
     const paths: RuntimePaths = { codexHome };
     try {
@@ -6231,7 +6250,6 @@ export class CodexSecurity {
           signal,
           process.platform === "win32",
         );
-      const ambientHome = configuredCodexHome(processEnvironment);
       await writeSharedCredentialConfig(codexHome, requestedConfig);
       const configPath = join(bootstrapWorkspace, "config-preflight.toml");
       throwIfAborted(signal);
@@ -6248,14 +6266,6 @@ export class CodexSecurity {
         signal,
       });
       await configureDeepScanWorker(paths, plugin.pluginRoot);
-      const credentialsAvailable =
-        authentication.method === "stored_credentials"
-          ? await initialCredentialsAvailable(
-              processEnvironment,
-              ambientHome,
-              codexHome,
-            )
-          : null;
       return {
         ...paths,
         pluginZipSource,
@@ -6267,7 +6277,7 @@ export class CodexSecurity {
           CODEX_SECURITY_STATE_DIR:
             codexSecurityStateDirectory(processEnvironment),
         },
-        credentialsAvailable,
+        credentialsAvailable: null,
       };
     } catch (error) {
       const cleanupErrors: unknown[] = [];
@@ -6405,6 +6415,7 @@ export async function initialCredentialsAvailable(
     }))
   )
     return false;
+  await shareAmbientLogin(ambientHome, isolatedHome);
   if (await codexSecurityHasStoredFileCredentials(isolatedHome)) return true;
   if (!(await credentialHomeUsesFileStorage(ambientHome))) return false;
   return await importManagedAmbientAuth(ambientHome, isolatedHome);
@@ -7649,7 +7660,7 @@ export function classifyConnectionFailure(
 
 export function scanRuntimeCodexConfig(
   config: JsonObject,
-  protectedCredentialHome?: string,
+  ...denials: string[]
 ): JsonObject {
   const approvalPolicy = scanApprovalPolicy(config);
   const hardened = structuredClone(config);
@@ -7676,23 +7687,22 @@ export function scanRuntimeCodexConfig(
     permissions: {
       ...(isRecord(hardened["permissions"]) ? hardened["permissions"] : {}),
       [SCAN_PERMISSION_PROFILE]: {
-        filesystem: {
-          ":root": "read",
-          ":workspace_roots": "write",
-          ...(protectedCredentialHome === undefined
-            ? {}
-            : { [protectedCredentialHome]: { ".": "deny" } }),
-        },
+        filesystem: scanFilesystemPermissions(denials),
       },
       [POLICY_PERMISSION_PROFILE]: {
-        filesystem: policyFilesystemPermissions(
-          protectedCredentialHome === undefined
-            ? []
-            : [protectedCredentialHome],
-        ),
+        filesystem: policyFilesystemPermissions(denials),
         network: { enabled: false },
       },
     },
+  };
+}
+
+function scanFilesystemPermissions(denied: string[], reads: string[] = []) {
+  return {
+    ":root": "read",
+    ":workspace_roots": "write",
+    ...literalPathRules(reads, "read"),
+    ...literalPathRules(denied, "deny"),
   };
 }
 
@@ -7706,9 +7716,8 @@ function policyFilesystemPermissions(
     [process.platform === "win32" ? ":root" : ":minimal"]: "read",
     ":workspace_roots": "read",
     // Linux's sandbox re-executes Codex, including installations outside /usr.
-    ...Object.fromEntries(readPaths.map((path) => [path, { ".": "read" }])),
-    // A scoped "." keeps native permission paths literal, including glob characters.
-    ...Object.fromEntries(deniedPaths.map((path) => [path, { ".": "deny" }])),
+    ...literalPathRules(readPaths, "read"),
+    ...literalPathRules(deniedPaths, "deny"),
   };
   if (process.platform === "win32" && ambientHome !== undefined) {
     // A glob avoids materializing absent credentials as directories on Windows.
@@ -7773,10 +7782,19 @@ function policyCodexConfig(config: JsonObject): JsonObject {
   };
 }
 
+/** The default "auto" store would move a renewed login from the shared file to the keyring. */
+async function useSharedLoginStore(home: string, config: JsonObject) {
+  if (!(await hasSharedLogin(home))) return;
+  for (const settings of [config, selectedScanProfile(config)])
+    if (settings?.["cli_auth_credentials_store"] === "auto")
+      settings["cli_auth_credentials_store"] = "file";
+}
+
 async function writeSharedCredentialConfig(
   credentialHome: string,
   config: JsonObject,
 ): Promise<void> {
+  await useSharedLoginStore(credentialHome, config);
   // Providers stay in private session profiles. Codex merges provider tables, so
   // persisting them here would mix credentials from concurrent scans.
   const shared: JsonObject = {

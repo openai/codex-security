@@ -192,22 +192,13 @@ export function normalizeExcludedPaths(
       );
     const path =
       process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-    if (
-      isAbsolute(value) ||
-      path.startsWith("/") ||
-      /^[a-z]:/iu.test(path) ||
-      path.includes("\\") ||
-      path.split("/").includes("..")
-    )
+    const normalized = normalizedScanRelativePath(path, true);
+    // Exclusions also reject Unicode case variants of drive letters.
+    if (!normalized || /^[a-z]:/iu.test(normalized))
       throw new InvalidTargetError(
         `Excluded path must be relative to the repository: ${value}`,
       );
-    paths.add(
-      path
-        .split("/")
-        .filter((part) => part && part !== ".")
-        .join("/") || ".",
-    );
+    paths.add(normalized);
   }
   return [...paths];
 }

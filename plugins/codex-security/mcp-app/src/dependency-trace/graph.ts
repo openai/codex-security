@@ -218,7 +218,10 @@ function retainedValueBytes(value: unknown): number {
   if (Array.isArray(value))
     return (
       32 +
-      value.reduce((bytes, item) => bytes + 8 + retainedValueBytes(item), 0)
+      value.reduce<number>(
+        (bytes, item) => bytes + 8 + retainedValueBytes(item),
+        0,
+      )
     );
   return Object.entries(value).reduce(
     (bytes, [key, item]) =>

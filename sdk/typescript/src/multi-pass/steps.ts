@@ -3,11 +3,10 @@ import { lstat, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { workflowDigest } from "../finding-workflow.js";
 import { HostedRemediationInputSchema } from "../hosted-remediation.js";
 import { readRegularInputFile } from "../prompt-files.js";
 import { writeAtomicJson } from "../publication-state.js";
-import { asRecord, isRecord } from "../record.js";
+import { asRecord, canonicalDigest, isRecord } from "../record.js";
 import {
   acquireSqliteExecutionLock,
   prepareOutputDir,
@@ -386,7 +385,7 @@ export async function runPatchStep(
   try {
     const path = join(state, "run.json");
     const root = join(state, "work");
-    const fingerprint = workflowDigest({
+    const fingerprint = canonicalDigest({
       version: VERSION,
       flow,
       input,
