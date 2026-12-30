@@ -48,6 +48,7 @@ async function csvFixture(
 }
 
 const loginRequired = "ChatGPT login already available to Codex Security";
+const loginWithKey = { ...login, OPENAI_API_KEY: "synthetic-saved-key" };
 
 async function credentialFixture(homeName = "home") {
   const root = await temporaryDirectory("codex-security-cloud-");
@@ -385,7 +386,7 @@ describe("Cloud publication", () => {
   );
 
   test("posts validated findings and scan provenance with only ChatGPT access credentials", async () => {
-    const { scan, environment } = await fixture(
+    const { scan, home, environment } = await fixture(
       process.platform === "win32" ? "home" : " home ",
     );
     const manifest = JSON.parse(
@@ -411,8 +412,10 @@ describe("Cloud publication", () => {
         scan: { ...manifest.scan, sealedAt: manifest.scan.completedAt },
         findings: findings.findings,
       });
-      expect(JSON.stringify(options)).not.toContain("synthetic-refresh-token");
-      expect(JSON.stringify(options)).not.toContain("synthetic-id-token");
+      const request = JSON.stringify([url, options]);
+      expect(request).not.toContain(login.tokens.refresh_token);
+      expect(request).not.toContain(login.tokens.id_token);
+      expect(request).not.toContain(loginWithKey.OPENAI_API_KEY);
       expect(options!.signal).toBeInstanceOf(AbortSignal);
       return Response.json(
         { ...receipt, finding_ids: ["opaque-cloud-id"] },
@@ -430,6 +433,7 @@ describe("Cloud publication", () => {
     });
     delete manifest.scan.sealedAt;
     await writeFile(join(scan, "scan-manifest.json"), JSON.stringify(manifest));
+    await writeFile(join(home, "auth.json"), JSON.stringify(loginWithKey));
     await publishScanToCloud(scan, { environment, fetch: fetchMock });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(
@@ -601,7 +605,8 @@ describe("Cloud publication", () => {
     expect((missing as Error).message).toContain(loginRequired);
     for (const data of [
       "malformed-synthetic-secret",
-      JSON.stringify({ ...login, OPENAI_API_KEY: "synthetic-secret" }),
+      JSON.stringify({ ...loginWithKey, auth_mode: "apikey" }),
+      JSON.stringify({ ...loginWithKey, auth_mode: undefined }),
       JSON.stringify({ ...login, auth_mode: "personal_access_token" }),
       JSON.stringify({
         ...login,

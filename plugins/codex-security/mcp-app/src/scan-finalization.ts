@@ -35,7 +35,7 @@ import {
   restoreScanArtifact,
   type FileVersions,
 } from "./scan-read-root";
-import { scanReport } from "./scan-report";
+import { isReportable, scanReport } from "./scan-report";
 import {
   digestSealedScanFiles,
   finalizationContract,
@@ -522,19 +522,29 @@ export async function prepareScanFinalization(
         findings.findings.filter((finding) => !retained.has(finding)),
       );
     }
-    // Check excluded writeups first. Only retained findings contribute warnings.
+    const canOmit = !wasSealed && options.allowMissingWriteups;
+    const linked = new Set<string>();
+    // Check every path. Only retained findings can claim a link or produce a warning.
     for (const group of groups) {
       for (const [index, finding] of group.entries()) {
-        if (!finding.writeup || available(reader, finding.writeup.reportPath))
-          continue;
-        const message = `findings[${index}].writeup.reportPath: expected a file inside the scan directory`;
-        if (wasSealed || !options.allowMissingWriteups)
-          throw new SealedContractError(message);
-        delete finding.writeup;
-        if (group === selected)
-          warnings.push(
-            `Skipped missing writeup for finding ${index + 1}: ${message}.`,
-          );
+        if (!finding.writeup) continue;
+        const { reportPath } = finding.writeup;
+        if (!available(reader, reportPath)) {
+          const message = `findings[${index}].writeup.reportPath: expected a file inside the scan directory`;
+          if (!canOmit) throw new SealedContractError(message);
+          delete finding.writeup;
+          if (group === selected)
+            warnings.push(
+              `Skipped missing writeup for finding ${index + 1}: ${message}.`,
+            );
+        } else if (canOmit && group === selected && isReportable(finding)) {
+          if (linked.has(reportPath)) {
+            delete finding.writeup;
+            warnings.push(
+              `Skipped repeated writeup for findings[${index}] in ${findingsFile}: ${reportPath}.`,
+            );
+          } else linked.add(reportPath);
+        }
       }
     }
     findings.findings = selected;

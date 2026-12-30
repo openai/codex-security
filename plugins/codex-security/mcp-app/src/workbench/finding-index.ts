@@ -144,9 +144,14 @@ export async function listGlobalFindings(
     // Match full text before pagination, but load descriptions only for the page.
     const from = `FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
       JOIN security_targets t ON t.id=s.target_id WHERE o.id=?`;
+    // Only global and targetId searches include the checkout path.
+    const pathMatch =
+      request.repository === undefined
+        ? " OR finding_matches(CAST(t.current_path AS BLOB))"
+        : "";
     const filter = query
       ? database.prepare(`SELECT 1 ${from} AND
-        (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`)
+        (${findingSearch(database, decoder, query)}${pathMatch})`)
       : undefined;
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
