@@ -454,6 +454,12 @@ describe("patch outcomes", () => {
       const second = "sandbox_workspace_write.writable_roots.1";
       if (origin === "project") configuration.origins[second] = projectOrigin;
       if (!origin) delete configuration.origins[second];
+      // Windows monitors every hard link on PATH. System DLLs can change
+      // independently of the workspace grants this fixture exercises.
+      using _tools =
+        process.platform === "win32"
+          ? gitEnvironment({ PATH: dirname(Bun.which("git")!) })
+          : undefined;
       const result = await sandboxPatch(
         [],
         undefined,
@@ -555,6 +561,7 @@ describe("patch outcomes", () => {
       if (!unix || change === "chmod") {
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain("Hard-linked host tool changed");
+        if (!unix) expect(result.stderr).toContain(basename(file));
         expect(result.threads).toBe(1);
       } else {
         expect(result.status, result.stderr).toBe(0);
@@ -806,6 +813,7 @@ describe("patch outcomes", () => {
         expect(await readFile(child, "utf8")).toContain("exit 99");
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain("Hard-linked host tool changed");
+        if (!unix) expect(result.stderr).toContain(basename(helper));
         await expect(readFile(f.path("shim-ran"))).rejects.toMatchObject({
           code: "ENOENT",
         });
