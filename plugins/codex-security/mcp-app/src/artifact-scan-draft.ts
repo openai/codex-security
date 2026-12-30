@@ -3077,10 +3077,7 @@ function reconcileStandardCandidates(
               findingIdentityCandidate(other) === wrong &&
               isDeepStrictEqual(candidateOrigin(row), candidateOrigin(other)) &&
               matchesAnchor(candidateAnchor(wrong, other)) &&
-              [row, ...asArray(row.provenance.previousFindings)].some(
-                (revision) =>
-                  isObject(revision) && containsSavedFinding(revision, other),
-              ),
+              retainsFinding(row, other),
           ));
       if (
         !unanchored ||
@@ -3363,20 +3360,30 @@ export function preserveFindingDetails(
     provenance[field] = values;
   }
   if (!containsSavedFinding(current, previous)) {
-    const original = withoutPreviousFindings(previous);
-    if (
-      isObject(original.provenance) &&
-      containsSavedValue(
-        provenance.sourceFindings,
-        original.provenance.sourceFindings,
-      )
-    )
-      delete original.provenance.sourceFindings;
     provenance.previousFindings = exactUnion(
       asArray(provenance.previousFindings),
-      [original],
+      [savedRevision(provenance, previous)],
     );
   }
+}
+
+function savedRevision(active: JsonObject, previous: JsonObject) {
+  const revision = withoutPreviousFindings(previous);
+  const source = asRecord(revision.provenance);
+  if (
+    source &&
+    containsSavedValue(active.sourceFindings, source.sourceFindings)
+  )
+    delete source.sourceFindings;
+  return revision;
+}
+
+function retainsFinding(row: CanonicalFinding, original: CanonicalFinding) {
+  if (containsSavedFinding(row, original)) return true;
+  const saved = savedRevision(row.provenance, original);
+  return asArray(row.provenance.previousFindings).some(
+    (revision) => isObject(revision) && containsSavedFinding(revision, saved),
+  );
 }
 
 function deferredEntryPresent(
