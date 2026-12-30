@@ -641,13 +641,16 @@ const releaseOrder = new Map([
   ["RubyGems", compareRubyVersions],
 ]);
 
-// GitHub advisories can shorten or zero-pad a boundary, such as 0.62 or 19.03.9.
-// Like OSV, fill missing parts with zero and drop the padding.
+// GitHub advisories can shorten or zero-pad a boundary, such as 0.62, 19.03.9
+// or 2.10-rc2. Like OSV, fill missing parts with zero and drop the padding.
 function semverBoundary(boundary: string) {
-  const parts = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/u.exec(boundary);
+  // Require at least major.minor before a prerelease to avoid coercing dates.
+  const parts = /^v?(\d+)(?:\.(\d+)(?:\.(\d+))?(-.+)?)?$/u.exec(boundary);
   if (!parts) return boundary;
-  const [, major, minor = "0", patch = "0"] = parts;
-  return `${major}.${minor}.${patch}`.replace(/\b0+(?=\d)/gu, "");
+  const [, major, minor = "0", patch = "0", suffix = ""] = parts;
+  // Strip zero padding from release numbers only. A suffix like rc.01 stays invalid.
+  const release = `${major}.${minor}.${patch}`.replace(/\b0+(?=\d)/gu, "");
+  return release + suffix;
 }
 
 function releaseComparator(ecosystem: string, semver: boolean) {
@@ -801,13 +804,20 @@ export function affectedByOsvEntry(
   entry: Pick<Affected, "ranges" | "versions">,
   query: "release" | "source" = "source",
 ) {
-  if (entry.versions?.includes(version)) return true;
   const versions = entry.versions ?? [];
+  if (versions.includes(version)) return true;
+  if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
+    const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
+    if (versions.includes(tag)) return true;
+  }
   const ranges = entry.ranges ?? [];
   const publicRange =
     ecosystem === "PyPI" &&
     !version.includes("+") &&
     ranges.some((range) => range.type === "ECOSYSTEM");
+  // A Maven name like r09 cannot match a nonzero numeric core. Let the range decide.
+  const skipMavenNames =
+    ecosystem === "Maven" && ranges.length > 0 && /^[0.]*[1-9]/u.test(version);
   const matches =
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
@@ -816,6 +826,7 @@ export function affectedByOsvEntry(
             return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);
+          if (skipMavenNames && /^[A-Za-z]/u.test(listed)) return false;
           const compare = releaseOrder.get(ecosystem);
           if (!compare) return false;
           const order = compare(version, listed);
@@ -830,6 +841,18 @@ export function affectedByOsvEntry(
     matches.push(inRange(version, range, ecosystem));
   }
   return matches.length ? anyAffected(matches) : undefined;
+}
+
+// GitHub's `= 12.0` names one release. Ordinary npm ranges keep their
+// wildcard semantics. Leave `>= 0` alone to include 0.0.0 prereleases.
+function githubNpmRange(range: string) {
+  return range
+    .replaceAll(",", " ")
+    .replace(
+      /([<>]=?|=)\s*([^\s<>=|]+)/gu,
+      (term, op: string, bound: string) =>
+        op === ">=" && bound === "0" ? term : op + semverBoundary(bound),
+    );
 }
 
 // GitHub bounds describe one interval. A reversed pair cannot reopen it.
@@ -908,9 +931,7 @@ export function affectedByFrozenVersion(
       const spec = range.replace(/(^|,\s*)=(?!=)/gu, "$1==");
       matches.push(pythonRangeMatches(version, spec, "advisory"));
     } else if (pkg.ecosystem === "npm")
-      matches.push(
-        versionInRange("semver", version, range.replaceAll(",", " ")),
-      );
+      matches.push(versionInRange("semver", version, githubNpmRange(range)));
     else
       matches.push(
         githubRange(
