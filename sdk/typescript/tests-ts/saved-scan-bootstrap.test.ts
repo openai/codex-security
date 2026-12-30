@@ -789,9 +789,21 @@ for (const history of ["scan", "workspace"] as const) {
   );
 }
 
+const windows = process.platform === "win32";
+async function untrustedTool(
+  directory: string,
+  tool: string,
+  forward?: string,
+) {
+  if (!windows) return probe(join(directory, tool), forward);
+  // Selecting a malformed executable makes the real workbench call fail.
+  await writeFile(join(directory, tool + ".exe"), "invalid executable");
+  return undefined;
+}
+
 const nodeCaller =
   "Node discovery protects nested and aliased binaries in the caller's PATH";
-posix(nodeCaller, async () => {
+test(nodeCaller, async () => {
   const input = process.env["CODEX_SECURITY_NODE_CALLER_FIXTURE"];
   if (input !== undefined) {
     const { environment, repository, finding } = JSON.parse(input);
@@ -824,12 +836,13 @@ posix(nodeCaller, async () => {
   await mkdir(linked);
   await mkdir(trusted);
   const node = nodeCommand().command;
-  await symlink(node, join(trusted, "node"));
+  const name = windows ? "node.exe" : "node";
+  await symlink(node, join(trusted, name), "file");
   const markers = [
-    await probe(join(caller, "node"), node),
-    await probe(join(nested, "node"), node),
+    await untrustedTool(caller, "node", node),
+    await untrustedTool(nested, "node", node),
   ];
-  await symlink(join(nested, "node"), join(linked, "node"));
+  await symlink(join(nested, name), join(linked, name), "file");
   const environment = {
     ...f.environment,
     XDG_CACHE_HOME: join(f.root, "empty-cache"),
@@ -849,7 +862,8 @@ posix(nodeCaller, async () => {
   runTestInSubprocess(import.meta.path, nodeCaller, fixture, caller);
   await mkdir(join(caller, ".git"));
   runTestInSubprocess(import.meta.path, nodeCaller, fixture, nested);
-  for (const marker of markers) expect(existsSync(marker)).toBe(false);
+  for (const marker of markers)
+    if (marker) expect(existsSync(marker)).toBe(false);
 });
 
 test("latest and workflow isolate tools inside unrelated saved history", async () => {
@@ -881,11 +895,11 @@ test("latest and workflow isolate tools inside unrelated saved history", async (
   }
   expect(await f.select("latest")).toBe(latest);
   expect(await workflow()).toMatchObject({ scanId });
-  if (process.platform === "win32") return;
   await rm(target, { recursive: true });
-  const marker = await probe(join(unrelated, "node"));
+  const marker = await untrustedTool(unrelated, "node");
   const discover = { PATH: unrelated + delimiter + f.environment.PATH };
   expect(await f.select("latest", f.repository, discover)).toBe(latest);
+  if (!marker) return; // The remaining case needs POSIX directory permissions.
   expect(existsSync(marker)).toBe(false);
   const blocked = join(f.root, "private");
   await mkdir(blocked);
@@ -1288,14 +1302,15 @@ test("latest enforces component scope across linked worktrees and same-origin cl
     join(clone, "a"),
     ...[f.repository, linked, clone].map((root) => join(root, "b")),
   ]);
-  const marker =
-    process.platform === "win32" ? null : await probe(join(clone, "git"));
+  const marker = await untrustedTool(clone, "git");
   expect(
     await f.select("latest", a, {
       PATH: clone + delimiter + f.environment.PATH,
     }),
   ).toBe(remote!.scanId);
   if (marker) expect(existsSync(marker)).toBe(false);
+  // Windows also searches the working directory for the fixture's git init.
+  if (windows) await rm(join(clone, "git.exe"));
   await rename(join(clone, ".git"), join(f.root, "old-metadata"));
   git(clone, "init", "-q");
   git(clone, "remote", "add", "origin", origin);
