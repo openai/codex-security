@@ -70,7 +70,7 @@ function sourceWorker({ provenance }: Finding) {
   const ids = provenance?.sourceFindingIds;
   const sources =
     Array.isArray(ids) && ids.length ? ids : provenance?.sourceFindings;
-  const first = Array.isArray(sources) ? sources[0] : undefined;
+  const first: unknown = Array.isArray(sources) ? sources[0] : undefined;
   const source = isRecord(first) ? first.id : first;
   const worker =
     typeof source === "string"

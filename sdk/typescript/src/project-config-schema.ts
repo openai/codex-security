@@ -9,7 +9,7 @@ import {
 
 const nonempty = z.string().min(1);
 
-export const ProjectScopeSchema = z.union([
+const ProjectScopeSchema = z.union([
   z.strictObject({
     paths: z
       .array(nonempty)

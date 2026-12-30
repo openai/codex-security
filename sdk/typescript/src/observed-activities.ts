@@ -1,10 +1,10 @@
-import { hash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
 import { join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import {
   scanActivitiesFromEvent,
@@ -108,7 +108,7 @@ export function observedEventKey(
   event: Readonly<Record<string, unknown>>,
 ): string | undefined {
   try {
-    return hash("sha256", canonicalJson([threadId, event]));
+    return canonicalDigest([threadId, event]);
   } catch {
     // Parsed rollout JSON can nest more deeply than JSON.stringify accepts.
     return undefined;

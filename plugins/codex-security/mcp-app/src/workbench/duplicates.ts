@@ -82,7 +82,7 @@ export function findPotentialDuplicates(
     try {
       const vector = normalizedVector(storedVector(anchor.vector_json), local);
       for (const row of iterateRows(rows, [...scope, findingId, findingId])) {
-        const id: string = JSON.parse(row.finding_id_json as string);
+        const id = JSON.parse(String(row.finding_id_json)) as string;
         if (
           expectedCacheKeys !== undefined &&
           !Object.hasOwn(expectedCacheKeys, id)
@@ -147,8 +147,10 @@ export function findPotentialDuplicates(
          ORDER BY repositories.finding_id, repositories.repository_id`,
       )
       .all(JSON.stringify(selected))) {
-      const id: string = JSON.parse(row.finding_id_json as string);
-      repositoryIds[id]!.push(JSON.parse(row.repository_id_json as string));
+      const id = JSON.parse(String(row.finding_id_json)) as string;
+      repositoryIds[id]!.push(
+        JSON.parse(String(row.repository_id_json)) as string,
+      );
       if (
         typeof row.source_json === "string" &&
         typeof row.occurrence_json === "string" &&
