@@ -330,6 +330,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       startPromptOnly,
       startStandard,
       updateContext,
+      getContext,
       startDeep,
       cancelScan,
       updateProgress,
@@ -350,6 +351,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       "inspect_codex_security_target",
       startScan,
       "cancel_codex_security_scan_from_app",
+      "mark_codex_security_scan_handoff_delivered",
       claimDelivery,
       "release_codex_security_scan_handoff_delivery",
       attachThread,
@@ -359,6 +361,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
       "request_codex_security_finding_remediation_action",
       "claim_codex_security_finding_remediation_resend",
       "release_codex_security_finding_remediation_claim",
+      "cancel_codex_security_finding_remediation_request",
       "mark_codex_security_finding_remediation_delivered",
       "export_codex_security_findings",
       listFindings,
@@ -372,7 +375,6 @@ test("the stdio catalog grants only the intended model and app capabilities", as
     "app",
     "model",
   ]);
-  assert.ok(tool(getContext)._meta.ui.visibility.includes("model"));
   const retiredTools = [
     "await_codex_security_scan_start",
     "get_codex_security_setup_preference",
@@ -1821,34 +1823,6 @@ async function completedScan(t: TestContext) {
   );
   return { ...data, scan };
 }
-test("findings exports report deferred review even with no findings", async (t) => {
-  const { server, target } = await workspaceServer(t);
-  const { scanId, handoffClaimToken } = await server.read(
-    startStandard,
-    { targetPath: target },
-    owner,
-  );
-  await server.call("record_codex_security_scan_draft", {
-    ...workerDraft([], {
-      reviewState: {
-        surfaces: [],
-        explicitExclusions: [],
-        deferred: [{ id: "pending", reason: "Check a background task." }],
-      },
-    }),
-    scanId,
-    handoffClaimToken,
-  });
-  await server.read(completeScan, { scanId, handoffClaimToken }, owner);
-  for (const format of ["csv", "json", "sarif"]) {
-    const result = await server.call("export_codex_security_findings", {
-      scanId,
-      format,
-    });
-    assert.equal(result.structuredContent.export.deferredCount, 1);
-    assert.match(result.content[0].text, /Deferred review items: 1/);
-  }
-});
 test("native indexes filter before paging and exports point to the selected scan", async (t) => {
   const { target, server, scan, repository } = await completedScan(t);
   const { scanId, scanDir } = scan;

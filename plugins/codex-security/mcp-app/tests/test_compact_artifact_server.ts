@@ -916,13 +916,8 @@ test("dismissing a finding titled in another script does not hide the next one",
 });
 
 test("a final draft can resolve a task from an overlapping progress save", async (t) => {
-  const { repo, connect } = await artifactFixture(t);
-  const tools = await connect();
-  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-    "start_codex_security_standard_scan",
-    { targetPath: repo },
-  );
-  const draft = { scanId, handoffClaimToken, findings: [] };
+  const { tools, scanDir, claim } = await standardDraft(t);
+  const draft = { ...claim, findings: [] };
   const review = { surfaces: [], explicitExclusions: [] };
   const id = "check-caller";
   const [progress, final] = await Promise.all([
@@ -1199,7 +1194,7 @@ test("a grouped preview candidate keeps its distinct trigger through sealing", a
   );
 });
 
-test("the final scope can explain a deferred parser lead without publishing its raw evidence", async (t) => {
+test("an empty report explains deferred review without publishing raw evidence and exports retain the count", async (t) => {
   const { tools, scanDir, claim, draft } = await standardDraft(t, {
     "src/fixture.py":
       'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
@@ -1232,20 +1227,25 @@ test("the final scope can explain a deferred parser lead without publishing its 
   const report = await readFile(path.join(scanDir, "report.md"), "utf8");
   assert.ok(report.includes(limitation));
   assert.ok(!report.includes(candidate.evidence));
+  for (const format of ["csv", "json", "sarif"]) {
+    const { value, text } = await tools.reply<{
+      export: { deferredCount: number };
+    }>(
+      "export_codex_security_findings",
+      { scanId: claim.scanId, format },
+      null,
+    );
+    assert.equal(value.export.deferredCount, 1);
+    assert.match(text!, /Deferred review items: 1/);
+  }
 });
 
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
-  const { repo, connect } = await artifactFixture(t);
-  const tools = await connect();
-  await writeFile(
-    path.join(repo, fixtureFile),
-    "export const execute = (query: string) =>\n  connection.execute(query);\n",
-  );
-  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-    "start_codex_security_standard_scan",
-    { targetPath: repo },
-  );
-  const claim = { scanId, handoffClaimToken };
+  const { tools, scanDir, claim } = await standardDraft(t, {
+    [fixtureFile]:
+      "export const execute = (query: string) =>\n  connection.execute(query);\n",
+  });
+  const { scanId } = claim;
   for (const [name, args] of standardDenied) {
     await tools.reject(
       name,
