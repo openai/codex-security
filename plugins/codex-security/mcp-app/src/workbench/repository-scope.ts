@@ -113,27 +113,27 @@ function historyTools(
       if (target.root === null) savedRoots.add(target.path);
     }
   }
-  const paths = new Set([requested]);
+  // Resolve saved roots before checking missing paths beneath them.
+  const paths = new Set(configured === undefined ? savedRoots : []);
   const roots = new Set(savedRoots);
   // Explicit Git may still be used when historical boundaries are missing.
   // Never trust a tool inside a known checkout, even on a cached lookup
   // originally prepared for a different target.
-  if (configured === undefined) {
-    // A parent of a saved checkout can since have become a link.
-    for (const root of [...savedRoots])
-      savedRoots.add(canonicalScanRoot(root, true));
-    for (const root of savedRoots) paths.add(root);
-    for (const target of targets) paths.add(target.path);
-  } else {
-    for (const target of targets) {
+  for (const target of targets) {
+    if (configured === undefined) paths.add(target.path);
+    else {
       roots.add(target.path);
       if (target.root) roots.add(target.root);
     }
   }
+  paths.add(requested);
   for (const path of paths) {
     if (resolve(path) !== path) return;
     // A file may now block a saved path below a checkout root.
-    for (const spelling of new Set([path, canonicalScanRoot(path, true)])) {
+    const canonical = canonicalScanRoot(path, true);
+    if (configured === undefined && savedRoots.has(path))
+      savedRoots.add(canonical);
+    for (const spelling of new Set([path, canonical])) {
       if (!spelling.isWellFormed()) return;
       if (
         !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&
