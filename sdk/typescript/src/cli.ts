@@ -577,10 +577,12 @@ import {
   type ScanTarget,
 } from "./targets.js";
 import {
+  bindPatchToolPath,
   inspectTrustedExecutable,
   isWithin,
   relativeWithin,
   resolveTrustedExecutable,
+  withPatchToolPath,
 } from "./trusted-executable.js";
 import {
   BUNDLED_PLUGIN_VERSION,
@@ -2619,10 +2621,48 @@ async function checkPatchConfigPaths(
   }
 }
 
+async function checkPatchGit(
+  roots: readonly string[],
+  directory: string,
+  needsGit: boolean,
+) {
+  const tools = await bindPatchToolPath(roots, needsGit);
+  if (!tools || !needsGit) return;
+  const { git } = tools;
+  if (!git)
+    throw new ConfigurationError("git is not available on a trusted PATH.");
+
+  // Git prepends its own helper directory. Verification drops GIT_*
+  // overrides, so check the installation and any explicit override.
+  const env = localToolEnvironment(git.environment);
+  const override = environmentEntry(env, "GIT_EXEC_PATH");
+  for (const name of Object.keys(env))
+    if (name.toUpperCase() === "GIT_EXEC_PATH") delete env[name];
+  const { stdout } = await execFile(git.executable, ["--exec-path"], {
+    cwd: directory,
+    env,
+    encoding: "buffer",
+    windowsHide: true,
+  });
+  const installed = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+    .decode(stdout)
+    .replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
+  for (const path of new Set(override ? [installed, override] : [installed])) {
+    if (
+      !isAbsolute(path) ||
+      path.includes(delimiter) ||
+      !(await tools.safeHelpers(path))
+    )
+      throw new ConfigurationError(
+        "Keep Git's helper directory and GIT_EXEC_PATH outside patch write grants.",
+      );
+  }
+}
+
 async function patchInstallCheck(
   command: NonNullable<SkillInvocation["patch"]>,
   directory: string,
-  checkout: string,
+  worktrees: string[],
   invocation: SkillInvocation,
   homes: ReadonlySet<string>,
 ) {
@@ -2635,6 +2675,7 @@ async function patchInstallCheck(
     command.distribution,
   ];
   const installed = (await Promise.all(paths.map(patchToolPaths))).flat();
+  const checkout = worktrees.at(-1) ?? directory;
   checkPatchRoot(checkout, installed);
   return async (
     policy: JsonObject,
@@ -2730,6 +2771,12 @@ async function patchInstallCheck(
       );
     if (slashTmp && useSlashTmp) effective.push(slashTmp);
     await checkPatchConfigPaths(effective, homes, layers, origins);
+    if (!first)
+      await checkPatchGit(
+        [...effective, checkout],
+        directory,
+        worktrees.length > 0,
+      );
     // Keep the original ceiling, but send only this turn's checked grants.
     invocation.patchGrants ??= { roots: new Set(keys), slashTmp: useSlashTmp };
     // Keep /tmp implicit. Promoting environment paths to workspace roots
@@ -2779,7 +2826,7 @@ async function runCodexSkillProcess(
       checkPatchInstall = await patchInstallCheck(
         invocation.patch,
         directory,
-        checkout,
+        patchWorktrees,
         invocation,
         patchHomes,
       );
@@ -10433,7 +10480,7 @@ export async function main(
         literalArgs,
       ))
     ) {
-      await cli.serve(frameworkArgv, serveOptions);
+      await withPatchToolPath(() => cli.serve(frameworkArgv, serveOptions));
     }
     if (pendingUpdate !== undefined) {
       notice = await Promise.race([pendingUpdate, undefined]);

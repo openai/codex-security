@@ -440,12 +440,16 @@ function versionKey(info?: BigIntStats) {
   return info ? versionFields.map((key) => info[key]).join(":") : "";
 }
 
-function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
+export function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
   return metadataFields.every((key) => a?.[key] === b?.[key]);
 }
 
 export function sameVersion(a?: BigIntStats, b?: BigIntStats) {
   return versionFields.every((key) => a?.[key] === b?.[key]);
+}
+
+export function changedVersionFields(before: BigIntStats, after: BigIntStats) {
+  return versionFields.filter((key) => before[key] !== after[key]);
 }
 
 export function openScanReadRoot(
