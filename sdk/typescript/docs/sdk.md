@@ -1039,6 +1039,13 @@ Use `listLocalExternalFindings({ repository })` to read saved scanner evidence.
 It starts unassessed. Reimporting the same repository, provider, source key
 and finding ID updates that record. Records omitted from the export remain stored.
 
+Local import previews record the current version or absence of each selected
+finding. If another import changes a record that your import would overwrite,
+`import()` rejects the batch. Prepare and review a new preview. Replaying
+identical evidence and provenance leaves the version unchanged. Once you save
+a checked import, older clients may need an upgrade to write findings for
+that repository, provider and source key.
+
 A local SDK import with only excluded records returns the exclusions and zero
 writes. The CLI exits 2 in that case. When Cloud preparation throws
 `NoPublishableFindingsError`, inspect its `selection` for the read count,

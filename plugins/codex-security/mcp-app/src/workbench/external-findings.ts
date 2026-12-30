@@ -303,9 +303,10 @@ export function storeExternalFindings(
     const stored = database.prepare(`${findingWithProvenance} WHERE f.id = ?`);
     const write = database.prepare(
       `INSERT INTO external_source_reports
-       (id, repository, provider, source_key, source_finding_id, evidence_json, version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+       (id, repository, provider, source_key, source_finding_id, evidence_json, version, created_at, updated_at, checked_import_id)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET evidence_json = excluded.evidence_json,
+         checked_import_id = excluded.checked_import_id,
          version = external_source_reports.version + 1, updated_at = excluded.updated_at
        RETURNING *`,
     );
@@ -338,10 +339,13 @@ export function storeExternalFindings(
         entry.evidenceJson,
         timestamp,
         timestamp,
+        versions ? importId : null,
       )!;
       counts[previous ? "updated" : "created"]++;
       return fromRow(row);
     });
+    // The evidence guards accept this checked import ID only until its first
+    // member is recorded. Finish every evidence write before adding members.
     const member = database.prepare(
       "INSERT INTO external_finding_import_members (import_id, position, finding_id, version) VALUES (?, ?, ?, ?)",
     );

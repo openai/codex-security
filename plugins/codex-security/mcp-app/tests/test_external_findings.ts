@@ -10,8 +10,15 @@ import type * as External from "../src/workbench/external-findings.ts";
 import type * as Publications from "../src/workbench/external-finding-publications.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
-const { storeExternalFindings, listExternalFindings, listExternalImports } =
-  (await importSource("src/workbench/external-findings.ts")) as typeof External;
+const {
+  externalVersions,
+  storeCheckedExternalFindings,
+  storeExternalFindings,
+  listExternalFindings,
+  listExternalImports,
+} = (await importSource(
+  "src/workbench/external-findings.ts",
+)) as typeof External;
 const { applyMigrations } = (await importSource(
   "src/workbench/migrations.ts",
 )) as typeof Migrations;
@@ -453,10 +460,6 @@ test("external evidence survives an upgrade from the preceding schema and a fres
 });
 
 test("version snapshots do not migrate old evidence and survive the write-side upgrade", async () => {
-  const { externalVersions, storeCheckedExternalFindings } =
-    (await importSource(
-      "src/workbench/external-findings.ts",
-    )) as typeof External;
   const directory = await temporary.create("external-preview-");
   const path = join(directory, "workbench.sqlite3");
   const input = batch();
@@ -527,4 +530,76 @@ test("version snapshots do not migrate old evidence and survive the write-side u
   } finally {
     db.close();
   }
+});
+
+test("adopted sources reject direct evidence writes across upgrades", async (t) => {
+  const path = join(
+    await temporary.create("external-guard-"),
+    "workbench.sqlite3",
+  );
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  applyMigrations(db, migrationsThrough(97));
+  const input = batch();
+  const { provider, sourceKey } = input;
+  const sourceIds = input.findings.map((f) => f.source_finding_id);
+  const first = sourceIds[0]!;
+  const id =
+    "ext_" +
+    hash("sha256", JSON.stringify([repository, provider, sourceKey, first]));
+
+  // Before import history existed, writers inserted or updated evidence directly.
+  const insert = db.prepare(
+    `INSERT INTO external_source_reports
+      (id, repository, provider, source_key, source_finding_id, evidence_json, version, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)`,
+  );
+  const update = db.prepare(
+    `UPDATE external_source_reports SET evidence_json='{"title":"stale"}',
+      version=version+1, updated_at=? WHERE id=?`,
+  );
+  const add = (id: string, key: string, finding = first) =>
+    insert.run(id, repository, provider, key, finding, created, created);
+  add(id, sourceKey);
+  db.prepare(
+    `INSERT INTO external_finding_imports
+      (id,repository,created_at,provider,source_key,selection_json,checked_writer)
+      VALUES ('reviewed',?,?,?,?,'{"read":1,"excluded":[]}',1)`,
+  ).run(repository, created, provider, sourceKey);
+  db.prepare(
+    "INSERT INTO external_finding_import_members VALUES ('reviewed',0,?,1)",
+  ).run(id);
+  const { versions } = externalVersions(path, { ...input, sourceIds });
+  applyMigrations(db);
+
+  const denied = /Update Codex Security and review/u;
+  assert.throws(() => update.run(updated, id), denied);
+  assert.throws(() => add("new", sourceKey, "new"), denied);
+  assert.equal(
+    listExternalFindings(db, { repository, importId: "reviewed" }).findings[0]!
+      .version,
+    1,
+  );
+
+  const save = () =>
+    storeCheckedExternalFindings(db, { ...input, versions }, updated);
+  const saved = save();
+  assert.deepEqual(saved.counts, { created: 1, updated: 1, unchanged: 0 });
+  assert.equal(save().counts.unchanged, 2);
+  assert.throws(() => update.run(updated, id), denied);
+  assert.throws(
+    () =>
+      db
+        .prepare(
+          "UPDATE external_source_reports SET checked_import_id='reviewed' WHERE id=?",
+        )
+        .run(id),
+    denied,
+  );
+  assert.deepEqual(
+    listExternalFindings(db, { repository, importId: saved.importId }).findings,
+    saved.findings,
+  );
+  add("other", "other");
+  assert.equal(update.run(updated, "other").changes, 1);
 });

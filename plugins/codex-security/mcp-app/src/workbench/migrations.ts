@@ -31,7 +31,7 @@ export const migrations: readonly Migration[] = history.filter(
     version <= 72 ||
     version === 78 ||
     (version >= 81 && version <= 87) ||
-    (version >= 89 && version <= 97),
+    (version >= 89 && version <= 98),
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -288,9 +288,9 @@ export function applyMigrations(
         if (!applied.has(91) && process.platform === "darwin")
           upgradeMacVolumes(database);
       } else if (
-        [69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93, 94, 95, 96, 97].includes(
-          item.version,
-        )
+        [
+          69, 70, 71, 81, 82, 83, 85, 86, 87, 92, 93, 94, 95, 96, 97, 98,
+        ].includes(item.version)
       ) {
         // These migrations are additive. Keep partially recorded previews.
         repairSchema(database, item.version);
