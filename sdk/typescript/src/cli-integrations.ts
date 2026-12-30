@@ -416,15 +416,20 @@ export function completeCli(
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
-  // Bash splits --name=value in COMP_WORDS. Rejoin complete options on
-  // either side of the cursor, leaving the word being replaced alone.
+  // Keep completed option values out of Incur's command walk. A field
+  // like "findings" can also name a command. Leave the cursor word alone.
   function context(start: number, end: number) {
     const args = words.slice(start, end);
-    if (shell === "bash") {
-      for (let i = 0; i + 2 < args.length; i++) {
-        if (args[i] === "--") break;
-        if (args[i]!.startsWith("--") && args[i + 1] === "=")
-          args.splice(i, 3, `${args[i]}=${args[i + 2]}`);
+    for (let i = 0; i + 1 < args.length; i++) {
+      const flag = args[i]!;
+      const value = args[i + 1]!;
+      if (flag === "--") break;
+      if (shell === "bash" && flag.startsWith("--") && value === "=") {
+        // Bash splits --name=value in COMP_WORDS.
+        if (i + 2 === args.length) break;
+        args.splice(i, 3, `${flag}=${args[i + 2]}`);
+      } else if (FRAMEWORK_VALUE_OPTIONS.has(flag) && !value.startsWith("-")) {
+        args.splice(i, 2, `${flag}=${value}`);
       }
     }
     return args;
