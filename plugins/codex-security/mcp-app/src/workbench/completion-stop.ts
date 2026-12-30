@@ -1,5 +1,9 @@
 import { hash } from "node:crypto";
-import { canonicalManifestBytes, contractJson } from "../contract-json";
+import {
+  canonicalManifestBytes,
+  canonicalManifestDigest,
+  contractJsonDigest,
+} from "../contract-json";
 import type { FindingsDocument } from "../models";
 import { isRecord } from "../record";
 import { draftReviewState } from "../sealed-contract";
@@ -37,6 +41,7 @@ export function budgetStopRecord(
   findings: FindingsDocument,
   cost: string,
   warning: string,
+  maxCostUsd?: number,
 ) {
   const { findings: _, ...envelope } = findings;
   return {
@@ -48,6 +53,7 @@ export function budgetStopRecord(
     envelope,
     cost,
     warning,
+    maxCostUsd,
   };
 }
 
@@ -83,12 +89,11 @@ export function pendingBudgetStop(scan: CompletionScan) {
   const findings = { ...stop.envelope, findings: saved.findings };
   const expected: Record<string, string | null> = {
     "scan-manifest.json": hash("sha256", seal),
-    "findings.json": hash("sha256", canonicalManifestBytes(findings)),
+    "findings.json": canonicalManifestDigest(findings),
     "coverage.json": null,
-    "checkpoint-head.json": hash(
-      "sha256",
-      canonicalManifestBytes({ checkpoint: stop.checkpoint }),
-    ),
+    "checkpoint-head.json": canonicalManifestDigest({
+      checkpoint: stop.checkpoint,
+    }),
   };
   const sealed = digest(dir, outputs[0]) === expected[outputs[0]];
   for (const name of outputs) {
@@ -146,7 +151,7 @@ export function budgetStopSources(
     const reference = files.recordHead("", { checkpoint }, head.modified);
     const observedAtNs = String(selected.modified);
     files.sources[path] = {
-      digest: hash("sha256", contractJson(completionDocument(selected.data))),
+      digest: contractJsonDigest(completionDocument(selected.data)),
       observedAtNs,
     };
     const order = sourceOrder(id, files.sources, {

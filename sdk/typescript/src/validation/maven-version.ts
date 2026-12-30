@@ -1,4 +1,4 @@
-import { comparePythonVersions } from "./python-version.js";
+import { compareDotted } from "./python-version.js";
 
 // At most one qualifier after the dotted numeric core, such as Final, jre8 or M1.
 const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+))?)?$/u;
@@ -63,7 +63,7 @@ export function compareMavenVersions(left: string, right: string) {
   // Both ecosystems zero-pad dotted numeric release components. A different
   // number settles the order before Maven reads the rest of either version,
   // as in the Jenkins releases 1183.v774b_0b_0a_a_451 and 1184.v85d16b_d851b_3.
-  const numeric = comparePythonVersions(x, y);
+  const numeric = compareDotted(x, y);
   if (numeric !== 0 || left === right) return numeric;
   const a = parseQualifier(left.slice(x.length));
   const b = parseQualifier(right.slice(y.length));

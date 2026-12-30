@@ -96,8 +96,6 @@ export function tenableSourceRepository(
   );
   if (input.report) check(input.report["repositoryUrl"]);
   for (const { source_finding_id, evidence } of input.findings) {
-    // Cloud publication already validated each normalized finding.
-    if (target === "local") validateExternalEvidence(evidence, target);
     const claim = evidence.details?.repository?.url;
     if (claim !== undefined) check(claim);
     const data = evidence.source_data;

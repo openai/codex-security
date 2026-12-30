@@ -11,16 +11,17 @@ export function isNonEmptyString(value: unknown): value is string {
 }
 
 /** Preserve array order while comparing JSON objects independently of field order. */
-export function canonicalJson(input: unknown): string {
+export function canonicalJson(
+  input: unknown,
+  rootOrder?: readonly string[],
+): string {
   return JSON.stringify(input, (_key, value: unknown) => {
     const object = asRecord(value);
-    return object
-      ? Object.fromEntries(
-          Object.keys(object)
-            .sort()
-            .map((key) => [key, object[key]]),
-        )
-      : value;
+    if (!object) return value;
+    const keys = Object.keys(object).sort();
+    // Historical coverage IDs put schema fields before arbitrary extensions.
+    if (object === input && rootOrder) keys.unshift(...rootOrder);
+    return Object.fromEntries(keys.map((key) => [key, object[key]]));
   });
 }
 

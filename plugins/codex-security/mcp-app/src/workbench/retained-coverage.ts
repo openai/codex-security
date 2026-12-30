@@ -9,14 +9,15 @@ import {
   buildFindings,
   closesCandidate,
   findingCandidateId,
-  normalizeDeferred,
   preserveFindingDetails,
   findingsWithinScope,
   recoverSavedDraft,
   recoverThreatModel,
 } from "../artifact-scan-draft";
-import { contractJson, parseContractJson } from "../contract-json";
+import { normalizeDeferred } from "../review-ids";
+import { contractJsonDigest, parseContractJson } from "../contract-json";
 import {
+  hasRequiredFindingText,
   normalizedScanRelativePath,
   portableRelativePath,
 } from "../contract-values";
@@ -53,31 +54,83 @@ type RecoveryOptions = Partial<CheckpointSelection> & {
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
 
+function deferredIds(coverage: Fields) {
+  const ids = new Set<unknown>();
+  for (const rows of [coverage.deferred, coverage.resolvedDeferred])
+    if (Array.isArray(rows))
+      for (const row of rows) ids.add(row?.id).add(row?.candidateId);
+  return ids;
+}
+
+export function deferScanStop(review: Fields, reason: string, reduced = false) {
+  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const ids = deferredIds(review);
+  let id = reduced ? "scan-deadline" : "scan-stopped";
+  if (reduced) {
+    // A completed reduction can already have resolved the deadline marker.
+    if (ids.has(id)) return;
+  } else {
+    if (
+      deferred.some(
+        (row) =>
+          typeof row?.id === "string" &&
+          /^scan-stopped(?:-[1-9]\d*)?$/u.test(row.id) &&
+          isDeepStrictEqual(row, { id: row.id, reason }),
+      )
+    )
+      return;
+    for (let i = 1; ids.has(id); i++) id = `scan-stopped-${i}`;
+  }
+  review.deferred = [...deferred, { id, reason }];
+}
+
 export function addStoppedReview(
   review: Fields,
   outcome: string,
   message: unknown,
 ) {
-  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
   const reason = stripScanText(
     `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
   );
-  const item = { id: "scan-stopped", reason };
-  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
-    review.deferred = [...deferred, item];
+  deferScanStop(review, reason);
 }
 
-function deferDiscardedFindings(coverage: Fields, discarded: string[]) {
+export function discardedOwner(row: unknown) {
+  if (!isRecord(row)) return;
+  const id = isRecord(row.provenance) ? row.provenance.workerId : row.workerId;
+  return typeof id === "string" ? id : undefined;
+}
+
+export function deferDiscardedFindings(
+  coverage: Fields,
+  discarded: string[],
+  owners?: (string | undefined)[],
+) {
   if (!discarded.length) return;
-  for (const row of coverage.surfaces as Fields[])
-    row.disposition = "needs_follow_up";
-  const deferred = coverage.deferred as Fields[];
-  const ids = new Set(deferred.map((row) => row.id));
+  const affected = new Set(owners);
+  if (Array.isArray(coverage.surfaces))
+    for (const row of coverage.surfaces) {
+      const owner = discardedOwner(row);
+      if (
+        !owners ||
+        (owner && affected.has(owner) && row.disposition === "reported")
+      )
+        row.disposition = "needs_follow_up";
+    }
+  const deferred = Array.isArray(coverage.deferred) ? coverage.deferred : [];
+  const ids = deferredIds(coverage);
   let index = 1;
-  for (const reason of discarded) {
-    while (ids.has("discarded-finding-" + index)) index++;
-    deferred.push({ id: "discarded-finding-" + index++, reason });
+  for (const [i, reason] of discarded.entries()) {
+    const workerId = owners?.[i];
+    const prefix = (workerId ? workerId + "/" : "") + "discarded-finding-";
+    while (ids.has(prefix + index)) index++;
+    deferred.push({
+      id: prefix + index++,
+      ...(workerId ? { workerId } : {}),
+      reason,
+    });
   }
+  coverage.deferred = deferred;
 }
 
 // Salvage individual rows independently. A missing receipt can never support
@@ -87,6 +140,7 @@ export function recoverUnsealedCoverage(
   dir: string,
   warnings: string[],
   discardedFindings: string[],
+  status = "completed",
 ) {
   if (
     coverage.mode === "deep_repository" &&
@@ -114,6 +168,9 @@ export function recoverUnsealedCoverage(
       for (const [index, row] of rows.entries()) {
         if (
           !isRecord(row) ||
+          (status !== "completed" &&
+            key === "explicitExclusions" &&
+            !hasRequiredFindingText(row.pattern)) ||
           (key === "surfaces" &&
             (typeof row.id !== "string" || !row.id.trim() || ids.has(row.id)))
         ) {
@@ -134,6 +191,19 @@ export function recoverUnsealedCoverage(
             `Skipped malformed deferred coverage item ${index + 1}: expected safe repository-relative paths.`,
           );
           continue;
+        }
+        if (status !== "completed") {
+          if (key === "surfaces" && !hasRequiredFindingText(row.label)) {
+            row.label = row.id;
+            row.disposition = "needs_follow_up";
+            warnings.push(`Recovered ${label} ${index + 1} without a label.`);
+          } else if (
+            key !== "surfaces" &&
+            !hasRequiredFindingText(row.reason)
+          ) {
+            row.reason = "The scan stopped without recording a reason.";
+            warnings.push(`Recovered ${label} ${index + 1} without a reason.`);
+          }
         }
         if (key === "surfaces") {
           ids.add(String(row.id));
@@ -211,14 +281,17 @@ export function frozenSelection(
       (pending && { data: pending, modified: 0n });
     if (!file) throw new Error("Missing saved scan source: " + path);
     const value = parseContractJson(file.data);
-    if (!isRecord(value) || hash("sha256", contractJson(value)) !== digest)
+    if (!isRecord(value) || contractJsonDigest(value) !== digest)
       throw new Error("Saved checkpoint changed after the scan stopped.");
     if (value.scanId !== undefined && value.scanId !== scanId)
       throw new Error("Saved checkpoint belongs to another scan.");
     if (path.startsWith("source-order/")) orders.push(value);
     else
       files.set(path, {
-        contents: file.data.toString("utf8"),
+        // Only a worker checkpoint can attest to the exact bytes of a receipt claim.
+        bytesDigest: path.includes("/checkpoints/")
+          ? hash("sha256", file.data)
+          : undefined,
         value,
         modifiedMs: observedMillis(file.modified),
       });
@@ -433,7 +506,7 @@ export function observeDrafts(
           if (name === "checkpoints/" + proof) committed = value;
           if (name === "result.json") published = value;
         }
-        const digest = hash("sha256", contractJson(value));
+        const digest = contractJsonDigest(value);
         // Earlier writers hashed compact JSON, pretty-printed bytes or the
         // original input. Bind parsed content and observation order separately.
         files.sources[path] = { digest, observedAtNs: String(file.modified) };
@@ -697,7 +770,9 @@ function reconcileSurfaces(
   newer: boolean,
 ) {
   const surfaces = parent.surfaces as Fields[];
-  const occupied = new Set(surfaces.map((row) => row.id));
+  const occupied = Map.groupBy(surfaces, (row) => row.id);
+  // New spellings are reserved. Only original parent rows can match a replay.
+  const reserved: Fields[] = [];
   const remaining = new Map<unknown, Fields[]>();
   for (const surface of surfaces) {
     const p = provenance(surface);
@@ -708,7 +783,7 @@ function reconcileSurfaces(
   }
   const links = new Map<unknown, unknown>();
   const settled = new Set<unknown>();
-  worker.surfaces = (worker.surfaces as Fields[]).filter((row) => {
+  for (const row of worker.surfaces as Fields[]) {
     const origin = provenance(row);
     const source = origin.sourceId ?? String(row.id).slice(id.length + 1);
     const saved = remaining.get(source)?.shift();
@@ -727,19 +802,19 @@ function reconcileSurfaces(
         settled.add(row.id);
       else if (row.disposition === "needs_follow_up")
         saved.disposition = row.disposition;
-      return false;
+      continue;
     }
-    if (
-      occupied.has(row.id) &&
-      !surfaces.some((other) => isDeepStrictEqual(other, row))
-    ) {
+    const previous = occupied.get(row.id);
+    if (previous) {
+      if (previous.some((other) => isDeepStrictEqual(other, row))) continue;
       const original = row.id;
       for (let i = 2; occupied.has(row.id); i++) row.id = original + "-" + i;
       links.set(original, row.id);
     }
-    occupied.add(row.id);
-    return true;
-  });
+    occupied.set(row.id, reserved);
+    surfaces.push(row);
+  }
+  delete worker.surfaces;
   worker.deferred = (worker.deferred as Fields[]).filter((task) => {
     if (!Array.isArray(task.surfaceIds) || !task.surfaceIds.length) return true;
     if (task.surfaceIds.every((key) => settled.has(key))) return false;
@@ -780,10 +855,10 @@ export async function captureSavedResults(
   // Check each stopped candidate before reconciliation can hide a malformed
   // or out-of-diff duplicate. Keep the raw selection for deterministic retries.
   const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
-  const discarded: string[] = [];
+  let discarded: string[] = [];
   async function recoverParentFindings(document: Fields) {
     const draft = { scanId, findings: document.findings };
-    const skipped = await recoverUnsealedFindings(
+    discarded = await recoverUnsealedFindings(
       { id: scanId, target: binding.target, scope },
       { draft },
       dir,
@@ -791,7 +866,6 @@ export async function captureSavedResults(
       { findingScope: stoppedDiff },
     );
     document.findings = draft.findings;
-    discarded.push(...skipped);
   }
   function prepareSavedDraft(draft: CanonicalDraft, pending: boolean) {
     if (pending && stopped && scanMode !== "diff") {
@@ -1090,9 +1164,19 @@ export async function captureSavedResults(
         for (const [key, values] of Object.entries(projected)) {
           if (!Array.isArray(values)) continue;
           const rows = (coverage[key] ??= []) as Fields[];
-          for (const row of values)
-            if (!rows.some((saved) => isDeepStrictEqual(saved, row)))
-              rows.push(row);
+          if (!values.length) continue;
+          const rowId = (row: Fields) =>
+            typeof row?.id === "string" ? row.id : undefined;
+          const byId = Map.groupBy(rows, rowId);
+          for (const row of values) {
+            const id = rowId(row);
+            const matches = byId.get(id);
+            if (matches?.some((saved) => isDeepStrictEqual(saved, row)))
+              continue;
+            if (matches) matches.push(row);
+            else byId.set(id, [row]);
+            rows.push(row);
+          }
         }
         continue;
       }

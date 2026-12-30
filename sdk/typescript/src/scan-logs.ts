@@ -1,5 +1,6 @@
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { DuplicateJsonKey } from "./json-keys.js";
 import {
   firstNativeSessionLine,
   type HeaderDamage,
@@ -17,6 +18,7 @@ import {
   sessionOwnsTurn,
   sessionParentThreadId,
   sessionStartedAt,
+  sessionWorkingDirectory,
 } from "./scan-sessions.js";
 import { compareTimestamps } from "./timestamps.js";
 import { shortArchivePrefix } from "./scan-archive-path.js";
@@ -130,26 +132,29 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
+function sessionHeader(
+  first: Record<string, unknown> | undefined,
+  path: string,
+) {
+  if (first?.["type"] !== "session_meta" || !isRecord(first["payload"])) return;
+  const metadata = first["payload"];
+  const threadId = metadata["id"];
+  if (typeof threadId !== "string") return;
+  const timestamp = metadata["timestamp"];
+  return {
+    threadId,
+    parentThreadId: sessionParentThreadId(metadata),
+    startedAt: sessionStartedAt(timestamp),
+    timestamp: typeof timestamp === "string" ? timestamp : null,
+    workingDirectory: sessionWorkingDirectory(metadata["cwd"]),
+    path,
+  };
+}
+
 async function* scanSessions(directory: string, damage: HeaderDamage) {
   for await (const path of sessionFiles(directory)) {
-    const first = await firstSessionEvent(path, damage);
-    if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
-      continue;
-    const metadata = first["payload"];
-    const threadId = metadata["id"];
-    if (typeof threadId !== "string") continue;
-    yield {
-      threadId,
-      parentThreadId: sessionParentThreadId(metadata),
-      startedAt: sessionStartedAt(metadata["timestamp"]),
-      timestamp:
-        typeof metadata["timestamp"] === "string"
-          ? metadata["timestamp"]
-          : null,
-      workingDirectory:
-        typeof metadata["cwd"] === "string" ? metadata["cwd"] : null,
-      path,
-    };
+    const session = sessionHeader(await firstSessionEvent(path, damage), path);
+    if (session) yield session;
   }
 }
 
@@ -312,7 +317,9 @@ export async function readScanLogs(options: ScanLogOptions) {
     if (copies === undefined) continue;
     let session = copies[0];
     for (const copy of copies.slice(1)) {
-      if (await extendsSessionLog(session.path, copy.path)) session = copy;
+      // Keep the identity used to select this thread even if a copy takes over.
+      if (await extendsSessionLog(session.path, copy.path))
+        session = { ...session, path: copy.path };
     }
     sessions.push(session);
   }
@@ -337,15 +344,26 @@ export async function readScanLogs(options: ScanLogOptions) {
       { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
     let inTurn = false;
+    let first = true;
     for await (const event of sessionEvents(session.path)) {
+      // Reopening the path can reach another rollout. Only later headers
+      // on this stream can represent copied history from a different owner.
+      if (first) {
+        if (!isDeepStrictEqual(sessionHeader(event, session.path), session))
+          throw new CodexSecurityError(
+            "Saved session changed during log export. Retry the export.",
+          );
+        first = false;
+      }
       const payload = asRecord(event["payload"]);
-      if (event["type"] === "session_meta" && payload)
-        replaying = payload["id"] !== threadId;
+      if (event["type"] === "session_meta")
+        replaying = payload?.["id"] !== threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
       const timestamp = event["timestamp"];
       if (taskStarted) {
-        if (replaying && !sessionOwnsTurn(session, message)) continue;
+        if (replaying && !sessionOwnsTurn(session, message, timestamp))
+          continue;
         if (startsAfterCompletion(timestamp, end)) break;
         replaying = false;
         // Another start ends an interrupted turn. Keep the preamble.
@@ -445,10 +463,15 @@ async function extendsSessionLog(
 }
 
 async function firstSessionEvent(path: string, damage: HeaderDamage) {
-  const event = parseSessionLine(await firstNativeSessionLine(path));
-  if (event) return event;
-  // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path, damage)) return event;
+  try {
+    const event = parseSessionLine(await firstNativeSessionLine(path));
+    if (event) return event;
+    // Also handles metadata split across frames and malformed prefix lines.
+    for await (const event of sessionEvents(path, damage)) return event;
+  } catch (error) {
+    if (!(error instanceof DuplicateJsonKey)) throw error;
+    damage.error ??= error;
+  }
 }
 
 async function* sessionEvents(path: string, damage?: HeaderDamage) {

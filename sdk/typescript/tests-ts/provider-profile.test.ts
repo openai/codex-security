@@ -619,6 +619,14 @@ test("private profiles retain providers for native required and inherited select
     model_provider: "synthetic.selected",
     model_providers: definitions,
   });
+  const shared =
+    '[mcp_servers."synthetic.tools"]\ncommand = "synthetic-never-launched"\nenabled = true\n';
+  await writeFile(join(home, "config.toml"), shared);
+  const { profileConfigOverrides } = await nativeProfileClient();
+  const overrides = profileConfigOverrides({
+    features: { plugins: false },
+    mcp_servers: { "synthetic.tools": { enabled: false } },
+  });
   try {
     for (const selection of ["synthetic.required", "amazon-bedrock"]) {
       // Managed requirements can override the initial selection. Exercise the
@@ -630,6 +638,7 @@ test("private profiles retain providers for native required and inherited select
           profile.name,
           "-c",
           `model_provider=${JSON.stringify(selection)}`,
+          ...overrides.flatMap((flag: string) => ["-c", flag]),
           "mcp",
           "list",
           "--json",
@@ -641,8 +650,15 @@ test("private profiles retain providers for native required and inherited select
         },
       );
       expect(result.success, result.stderr).toBe(true);
-      expect(JSON.parse(result.stdout)).toEqual([]);
+      expect(JSON.parse(result.stdout)).toMatchObject([
+        {
+          name: "synthetic.tools",
+          enabled: false,
+          transport: { command: "synthetic-never-launched" },
+        },
+      ]);
     }
+    expect(await readFile(join(home, "config.toml"), "utf8")).toBe(shared);
     expect(parse(await readFile(profile.path, "utf8"))).toEqual({
       model_providers: definitions,
     });
@@ -703,58 +719,6 @@ test.skipIf(process.platform !== "win32").each(["existing", "new"])(
       });
     } finally {
       await profile.cleanup();
-    }
-  },
-);
-
-test.each([
-  ["synthetic-tools", false],
-  ["synthetic.tools", true],
-] as const)(
-  "native overrides disable inherited MCP server %s (private profile: %j)",
-  async (name, privateProfile) => {
-    const home = await temporaryDirectory();
-    const sharedConfig = `[mcp_servers.${JSON.stringify(name)}]\ncommand = "synthetic-never-launched"\nenabled = true\n`;
-    await writeFile(join(home, "config.toml"), sharedConfig);
-    const profile = privateProfile
-      ? await createProviderProfile(home, config)
-      : undefined;
-    const { profileConfigOverrides } = await nativeProfileClient();
-    const command = resolveCodexCommand({});
-    const environment = {
-      PATH: process.env["PATH"],
-      SystemRoot: process.env["SystemRoot"],
-      CODEX_HOME: home,
-    };
-    try {
-      const overrides = profileConfigOverrides({
-        features: { plugins: false },
-        mcp_servers: { [name]: { enabled: false } },
-      });
-      const result = await runCodexCommand(
-        command,
-        [
-          ...(profile ? ["--profile", profile.name] : []),
-          ...overrides.flatMap((value: string) => ["-c", value]),
-          "mcp",
-          "list",
-          "--json",
-        ],
-        environment,
-      );
-      expect(result.success, result.stderr).toBe(true);
-      expect(JSON.parse(result.stdout)).toMatchObject([
-        {
-          name,
-          enabled: false,
-          transport: { command: "synthetic-never-launched" },
-        },
-      ]);
-      expect(await readFile(join(home, "config.toml"), "utf8")).toBe(
-        sharedConfig,
-      );
-    } finally {
-      await profile?.cleanup();
     }
   },
 );

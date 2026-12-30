@@ -53,9 +53,21 @@ function order(a: bigint | number, b: bigint | number) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compareRelease(a: Version, b: Version) {
-  for (let i = 0; i < Math.max(a.release.length, b.release.length); i++) {
-    const diff = order(a.release[i] ?? 0n, b.release[i] ?? 0n);
+// Both inputs are numeric cores already parsed by their ecosystem.
+export function compareDotted(a: string, b: string) {
+  return a === b
+    ? 0
+    : compareRelease(a.split(".").map(BigInt), b.split(".").map(BigInt));
+}
+
+// Missing release components count as zero, so 4.7 matches 4.7.0.0.
+export function compareRelease(
+  a: readonly (number | bigint)[],
+  b: readonly (number | bigint)[],
+  missing = 0n,
+) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const diff = order(a[i] ?? missing, b[i] ?? missing);
     if (diff) return diff;
   }
   return 0;
@@ -65,7 +77,7 @@ function compare(a: Version, b: Version) {
   // A post-release follows its base. A dev build precedes its release.
   return (
     order(a.epoch, b.epoch) ||
-    compareRelease(a, b) ||
+    compareRelease(a.release, b.release) ||
     phase(a) - phase(b) ||
     order(a.serial, b.serial) ||
     order(a.post ?? -1n, b.post ?? -1n) ||
@@ -144,14 +156,15 @@ function matches(
   }
 }
 
-export const isPythonVersion = (version: string) => !!parse(version);
+export const isPythonVersion = (version: string) =>
+  versionPattern.test(version.trim());
 
 function unrelatedSourceTag(name: string, candidate: Version) {
   if (name === "trunk" || name === "nightly-binary") return true;
   const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
   if (core === name) return false;
   const tag = parse(core);
-  return !!tag && compareRelease(tag, candidate) !== 0;
+  return !!tag && compareRelease(tag.release, candidate.release) !== 0;
 }
 
 export function pythonListMatches(

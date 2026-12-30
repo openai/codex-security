@@ -109,6 +109,35 @@ test("budget recovery requires a running Deep scan, excess cost, and finished di
   assert.throws(() => prepare(), /ledger is missing/);
 });
 
+test("lowering the limit cannot suppress a candidate via a duplicate disposition", async (t) => {
+  const { scan, run, ledger } = await fixture(t);
+  const recover = () =>
+    budgetDraft(scan, run, { estimatedUsd: 0.55 }, undefined, undefined, 0.5);
+  const row = JSON.stringify({
+    candidate_id: "open",
+    summary: "Unverified input",
+    evidence: "Source line.",
+    locations: [{ path: "fixture.py" }],
+    validation: { disposition: "reportable" },
+  });
+  await writePrivateFile(ledger, row);
+  const [, , coverage] = recover().documents;
+  assert.ok(
+    Array.isArray(coverage.surfaces) && Array.isArray(coverage.deferred),
+  );
+  assert.equal(coverage.surfaces[0].disposition, "needs_follow_up");
+  assert.equal(coverage.deferred[0].candidateId, "open");
+
+  await writePrivateFile(
+    ledger,
+    row.replace('"reportable"', '"reportable","disposition":"suppressed"'),
+  );
+  assert.throws(
+    recover,
+    /candidate_ledger.jsonl line 1: Duplicate JSON key "disposition"/,
+  );
+});
+
 test("budget recovery respects current validation and preserves supporting paths", async (t) => {
   const { ledger, draft } = await fixture(t);
   const cases = [

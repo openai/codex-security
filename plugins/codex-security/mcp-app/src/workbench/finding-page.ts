@@ -77,12 +77,14 @@ function pageRows(
   offset: number,
   sort?: string,
 ) {
+  const order = `ORDER BY CASE o.severity ${rank} ELSE 5 END ${sort === "severity_asc" ? "DESC" : "ASC"}, o.created_at, o.id`;
+  // Limit the sort to row keys before serializing potentially large evidence.
   return database
     .prepare(
       `
-    SELECT json_object(${occurrenceColumns}) AS occurrence ${from}
-    ORDER BY CASE o.severity ${rank} ELSE 5 END ${sort === "severity_asc" ? "DESC" : "ASC"}, o.created_at, o.id
-    LIMIT ? OFFSET ?
+    SELECT json_object(${occurrenceColumns}) AS occurrence
+    FROM (SELECT o.rowid AS key ${from} ${order} LIMIT ? OFFSET ?) page
+    JOIN finding_occurrences o ON o.rowid=page.key ${order}
   `,
     )
     .all(...values, limit, offset)

@@ -118,6 +118,7 @@ function projectOpenGrepResults(
   type Trace = {
     position: number;
     parsed: ReturnType<typeof parseNativeJsonResult>;
+    rawBytes: number;
   };
   function exclude(position: number, id: string | null, error: unknown) {
     output.excluded.push({
@@ -128,13 +129,14 @@ function projectOpenGrepResults(
   }
   const measureSource = (source: unknown, extraBytes = 0) =>
     validateExternalEvidenceJson({ source_data: source }, target, extraBytes);
+  const empty = measureSource({ results: [] });
   function orderTraces(observations: Trace[], id: string): Trace[] {
     if (observations.length === 1) return observations;
     const rows = [];
     for (const trace of observations) {
       try {
         const { result } = trace.parsed;
-        measureSource({ results: [result] });
+        trace.rawBytes = measureSource({ results: [result] }) - empty;
         rows.push({ trace, key: canonicalJson(result) });
       } catch (error) {
         exclude(trace.position, id, error);
@@ -158,9 +160,13 @@ function projectOpenGrepResults(
   function projectGroup(traces: Trace[]) {
     if (traces.length === 1) return projectTrace(traces[0]!).evidence;
     const sourceData = sourceDataFor(traces.map(({ parsed }) => parsed.result));
-    // Replacing [] adds the same raw bytes to each projected representative.
-    const rawBytes =
-      measureSource(sourceData) - measureSource(sourceDataFor([]));
+    // Each private result was validated at this depth when ordering the
+    // group. Only the commas add bytes to their combined wire size.
+    const rawBytes = traces.reduce(
+      (sum, trace) => sum + trace.rawBytes,
+      traces.length - 1,
+    );
+    measureSource(sourceDataFor([]), rawBytes);
     let firstError: unknown;
     for (const trace of traces) {
       try {
@@ -175,9 +181,8 @@ function projectOpenGrepResults(
   }
   function retainPublishableTraces(traces: Trace[], id: string) {
     const failures = new Map<Trace, string>();
-    const empty = measureSource({ results: [] });
     const withTrace = (trace: Trace, bytes: number) =>
-      measureSource({ results: [trace.parsed.result] }, bytes - empty);
+      measureSource({ results: [] }, bytes + trace.rawBytes - empty);
     let smallestProjectionBytes = Infinity;
     let retainedBytes = -1;
     for (const trace of traces) {
@@ -230,7 +235,7 @@ function projectOpenGrepResults(
       ]);
       messageText(parsed.extra["message"], "OpenGrep");
       const group = groups.get(id) ?? [];
-      group.push({ position: index + 1, parsed });
+      group.push({ position: index + 1, parsed, rawBytes: 0 });
       groups.set(id, group);
     } catch (error) {
       exclude(index + 1, id, error);

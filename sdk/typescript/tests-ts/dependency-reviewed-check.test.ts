@@ -13,6 +13,7 @@ import {
   reviewedBatch,
   terminalSummary,
 } from "./support/dependency-report-fixtures";
+import { defaultDependencyCallerScope } from "../src/validation/caller-scope";
 import { scopedTemporaryDirectory } from "./support/temporary-directories";
 import {
   DependencyAttemptStore,
@@ -771,6 +772,9 @@ test("package checks freeze each advisory independently and verify exact source 
       runAgent: async (req) => {
         expect(req.readOnly).toBe(true);
         const input = agentInput(req.prompt);
+        expect(input.sources).toBeUndefined();
+        expect(input.sinks).toBeUndefined();
+        expect(input.excludedSourcePaths).toBeUndefined();
         if (!input.claims) return proposalJson(f.use);
         expect(input.claims[0].payload.use.evidence[0].excerpt).toContain(
           "parse(request.body)",
@@ -783,6 +787,9 @@ test("package checks freeze each advisory independently and verify exact source 
   expect(
     result.vulnerabilities.map((v) => v.kind === "advisory" && v.id),
   ).toEqual(["CVE-2099-0001", "CVE-2099-0002"]);
+  expect(firstIssue(result).assumptions).toEqual([
+    defaultDependencyCallerScope,
+  ]);
   const [use] = firstIssue(result).findings;
   expect(use?.location).toBe("example");
   expect(use?.verdict).toBe("potentially_exploitable");
@@ -853,6 +860,77 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
     status: "blocked",
     reason: expect.stringContaining("explicitly empty source boundary"),
   });
+});
+
+test("caller scope narrows discovery and reaches both agents and the empty report", async () => {
+  await using repo = await scopedTemporaryDirectory("scope-check-");
+  initGitFixture(repo.path, {
+    "tests/package.json": '{"dependencies":{"fixture-parser":"1.0.0"}}',
+  });
+  const limitation = "No matching call site was identified.";
+  for (const scope of [undefined, "Include independent test utilities."]) {
+    const expected = scope ?? defaultDependencyCallerScope;
+    if (!scope)
+      expect(expected).toMatch(
+        /production.*independent test.*outside.*unless.*production runtime/iu,
+      );
+    const roles: string[] = [];
+    const result = await runReviewedDependencyCheck(
+      {
+        directory: repo.path,
+        subject: "npm:fixture-parser",
+        signal,
+        vulnDescription: "Unsafe parse.",
+        scope,
+        endpointScope: { sources: [], sinks: ["parse"] },
+        excludePaths: ["examples"],
+      },
+      {
+        runAgent: async ({ prompt, coordinator, investigationTools }) => {
+          const input = agentInput(prompt);
+          const { claims } = input;
+          roles.push(coordinator ? "investigator" : "reviewer");
+          expect(input.callerScope).toBe(expected);
+          expect(input.scopes).toMatchObject([{ component: "fixture-parser" }]);
+          expect(input.sources).toEqual([]);
+          expect(input.sinks).toEqual([{ function: "parse" }]);
+          expect(input.excludedSourcePaths).toEqual(["examples"]);
+          if (claims) return approvedReview(claims);
+          const { call } = await investigationTools!();
+          await call("trace-code", {
+            package: "fixture-parser",
+            paths: ["."],
+            source_only: true,
+            max_hops: 1,
+            time_budget_ms: 10000,
+          });
+          return JSON.stringify({ uses: [], limitations: [limitation] });
+        },
+      },
+    );
+    expect(roles).toEqual(["investigator", "reviewer"]);
+    const report = firstIssue(result);
+    expect(result.vulnerabilities[0]!.findings).toEqual([]);
+    expect(report.limitations).toContain(limitation);
+    expect(report.searches).toHaveLength(1);
+    const search = report.searches[0]!;
+    expect(search.tool).toBe("trace-code");
+    if (Bun.which("rg")) {
+      expect(search.completeness).toBe("complete");
+      expect(search.result).toBe(scope ? "matches" : "no_match");
+      if (!scope)
+        expect(search.details.join("\n")).toContain("tests/package.json");
+    } else {
+      expect(search.completeness).toBe("partial");
+      expect(search.result).toBe("unknown");
+      expect(search.details.join("\n")).toContain("ripgrep is unavailable");
+    }
+    const [boundaries] = report.assumptions;
+    expect(boundaries).toContain(expected);
+    expect(boundaries).toContain("source boundary: []");
+    expect(boundaries).toContain('sink boundary: [{"function":"parse"}]');
+    expect(boundaries).toContain('broad source searches: ["examples"]');
+  }
 });
 
 test("review gets the requested endpoints, resolved alias and opposing verdicts together", async () => {
@@ -1392,6 +1470,15 @@ test("deployment and caller access must cover this workload and selected build",
         "node_modules/fixture-parser": { version: "1.0.0" },
       },
     }),
+    "workspace/package-lock.json": `{"lockfileVersion":3,"packages":{
+  "node_modules/fixture-parser":{"link":true,"resolved":"local"},
+  "local":{"name":"fixture-parser","version":"1.0.0"},
+  "fixture-parser":{"version":"1.0.0"},
+  "node_modules/alias":{"name":"fixture-parser","version":"4.0.0"}
+}}`,
+    "legacy/npm-shrinkwrap.json": `{"lockfileVersion":1,"dependencies":{
+  "fixture-parser":{"version":"1.0.0"}
+}}`,
     // Peers, workspace paths and linked directories cannot prove a version.
     "pnpm-lock.yaml": `packages:
   fixture-parser@4.0.0:
@@ -1424,6 +1511,26 @@ importers:
   example.org/fixture-parser/1.1.0: {resolution: {directory: ../local}}
 dependencies:
   fixture-parser: example.org/fixture-parser/1.0.0
+`,
+    "local/pnpm-lock.yaml": `importers:
+  .:
+    dependencies:
+      alias: {specifier: npm:fixture-parser@1.0.0, version: fixture-parser@1.0.0}
+packages:
+  fixture-parser@1.0.0: {resolution: {directory: ../local}}
+`,
+    "peers/pnpm-lock.yaml": `importers:
+  .:
+    dependencies:
+      alias: {specifier: npm:fixture-parser@1.0.0, version: fixture-parser@1.0.0(peer@1.0.0)}
+packages:
+  fixture-parser@1.0.0(peer@1.0.0): {resolution: {integrity: first}}
+  fixture-parser@1.0.0(peer@2.0.0): {resolution: {integrity: second}}
+`,
+    "alias/pnpm-lock.yaml": `dependencies:
+  alias: {specifier: npm:fixture-parser@1.0.0, version: fixture-parser@1.0.0}
+packages:
+  fixture-parser@1.0.0: {resolution: {integrity: consistent}}
 `,
     "yarn.lock":
       'fixture-parser@^4.0.0:\n  version "4.0.2"\nhelper@^1:\n  version "1.0.0"\n',
@@ -1481,19 +1588,43 @@ dependencies:
       positive.evidence[0]!,
       { ...positive.evidence[1]!, path, endLine },
     ];
-    await verify(deployed, { scope, version, evidence });
+    expect(await verify(deployed, { scope, version, evidence })).toMatchObject({
+      component: scope.component,
+      version,
+      verdict: "exploitable",
+    });
     await expect(verify(deployed, { scope, evidence })).rejects.toThrow(
       "version",
     );
+  }
+  for (const [path, line, version] of [
+    ["legacy/npm-shrinkwrap.json", 2, "1.0.0"],
+    ["workspace/package-lock.json", 5, "4.0.0"],
+    ["alias/pnpm-lock.yaml", 2, "1.0.0"],
+  ] as const) {
+    await verify(deployed, {
+      version,
+      evidence: [
+        positive.evidence[0]!,
+        { ...positive.evidence[1]!, path, startLine: line, endLine: line },
+      ],
+    });
   }
   // Workspace paths and non-registry resolutions cannot establish a release,
   // with or without their section headers.
   for (const [path, startLine, endLine, version] of [
     ["pnpm-lock.yaml", 5, 5, "1.0.0"],
+    ["workspace/package-lock.json", 1, 6, "1.0.0"],
+    ["workspace/package-lock.json", 3, 3, "1.0.0"],
+    ["workspace/package-lock.json", 4, 4, "1.0.0"],
     ["custom/pnpm-lock.yaml", 1, 5, "1.0.0"],
     ["custom/pnpm-lock.yaml", 1, 5, "1.1.0"],
     ["custom/pnpm-lock.yaml", 2, 2, "1.0.0"],
     ["custom/pnpm-lock.yaml", 3, 3, "1.1.0"],
+    ["local/pnpm-lock.yaml", 1, 6, "1.0.0"],
+    ["local/pnpm-lock.yaml", 4, 4, "1.0.0"],
+    ["peers/pnpm-lock.yaml", 1, 7, "1.0.0"],
+    ["peers/pnpm-lock.yaml", 4, 4, "1.0.0"],
   ] as const)
     await expect(
       verify(deployed, {

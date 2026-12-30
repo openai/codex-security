@@ -6,7 +6,7 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, parse, relative, sep } from "node:path";
-import { relativeWithin } from "../trusted-executable.ts";
+import { relativeWithin } from "../tool-search-path.ts";
 import { decodePosixBytes } from "./posix-path.ts";
 import { append, fsPath, isMissingPathError } from "./helper-files.ts";
 

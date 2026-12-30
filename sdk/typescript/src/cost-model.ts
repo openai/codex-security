@@ -299,14 +299,15 @@ export function formatScanCosts(costs: readonly Readonly<ScanCost>[]): string {
   return `${amount} (standard, context unknown${cacheWrites})`;
 }
 
-export function formatUsd(value: number): string {
-  return new Intl.NumberFormat("en-US", {
+export const formatUsd: (value: number) => string = new Intl.NumberFormat(
+  "en-US",
+  {
     style: "currency",
     currency: "USD",
     minimumFractionDigits: 2,
     maximumFractionDigits: 9,
-  }).format(value);
-}
+  },
+).format;
 
 /** Start from undefined. Null means the total passed the safe integer range. */
 export function addTokenUsage(

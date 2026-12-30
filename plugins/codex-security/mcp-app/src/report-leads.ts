@@ -36,7 +36,7 @@ export function* leadReviewRows(scan: ScanManifest["scan"]) {
         ];
         if (task.candidateId)
           details.push("Candidate " + cell(task.candidateId));
-        details.push(...stringValues(task.paths).map(cell));
+        for (const path of stringValues(task.paths)) details.push(cell(path));
         yield `| Deferred chain ${cell(task.id)} | ${details.join("<br>")} |`;
       }
     }

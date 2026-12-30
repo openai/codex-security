@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { findingEntry } from "./value.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import { isRecord } from "./record.js";
@@ -103,10 +104,16 @@ const LINEAR_PRIORITIES = {
   PreparedPublicationIssue["priority"]
 >;
 
+const publicationClassification = severityClassificationSchema
+  .extend({ scanId: z.string().optional() })
+  .optional();
+
 export async function prepareScanPublication(
   scanDirectory: string,
   options: PrepareScanPublicationOptions,
 ): Promise<PreparedScanPublication> {
+  // Parse before loading the scan so the caller cannot change the assessments.
+  const supplied = publicationClassification.parse(options.classification);
   const { contract, scanDirectory: canonicalScanDirectory } =
     await loadContractWithScanDirectory(scanDirectory, {
       pluginRoot: await bundledPluginRoot(),
@@ -117,18 +124,14 @@ export async function prepareScanPublication(
   const uploadedAt = options.uploadedAt ?? new Date().toISOString();
   const scanId = contract.manifest.scan.id;
   let classification: SeverityClassification | undefined;
-  if (options.classification !== undefined) {
-    const {
-      scanId: assessedScanId,
-      ...assessment
-    }: Partial<ScanSeverityClassification> = options.classification;
-    if (assessedScanId !== undefined && assessedScanId !== scanId) {
+  if (supplied !== undefined) {
+    if (supplied.scanId !== undefined && supplied.scanId !== scanId) {
       throw new CodexSecurityError(
         "Severity classification belongs to a different scan.",
       );
     }
     classification = validateSeverityClassification(
-      severityClassificationSchema.parse(assessment),
+      supplied,
       contract.findings.findings,
     );
   } else {
@@ -235,18 +238,14 @@ function renderFindingDescription(
   lines.push("", "## Remediation", "", finding.remediation);
 
   const validation = finding.validation;
-  const limits = [
-    ...new Set([
-      ...(validation?.limitations ?? []),
-      ...(validation?.counterEvidence ?? []),
-      ...(finding.attackPath?.limitations ?? []),
-    ]),
-  ];
-  if (validation?.summary || validation?.method || limits.length > 0) {
+  const limits = new Set(validation?.limitations);
+  for (const note of validation?.counterEvidence ?? []) limits.add(note);
+  for (const note of finding.attackPath?.limitations ?? []) limits.add(note);
+  if (validation?.summary || validation?.method || limits.size) {
     lines.push("", "## Validation", "");
     if (validation?.summary) lines.push(validation.summary, "");
     if (validation?.method) lines.push(`**Method:** ${validation.method}`, "");
-    lines.push(...limits.map((limit) => `- ${limit}`));
+    for (const limit of limits) lines.push(`- ${limit}`);
   }
 
   const codeEvidence = publicationCodeEvidence(finding);
@@ -291,10 +290,9 @@ function renderFindingDescription(
     "",
     "### Affected locations",
     "",
-    ...finding.locations.map((location) =>
-      renderLocation(scan.target, location),
-    ),
   );
+  for (const location of finding.locations)
+    lines.push(renderLocation(scan.target, location));
   return `${lines.join("\n")}\n`;
 }
 

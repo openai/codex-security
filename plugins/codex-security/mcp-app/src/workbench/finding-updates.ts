@@ -7,7 +7,7 @@ import {
   findingCandidateId,
   scanDraftInputSchema,
 } from "../artifact-scan-draft";
-import { contractJson, parseContractJson } from "../contract-json";
+import { contractJsonDigest, parseContractJson } from "../contract-json";
 import { deriveFindingIdentity, safeRelativePath } from "../contract-values";
 import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
 import {
@@ -97,7 +97,7 @@ function fieldHashes(finding: Finding) {
       value = current;
     }
     // Keep hashes compatible with the original journal's sorted, spaced JSON.
-    fields[name] = hash("sha256", contractJson(value, "spaced"));
+    fields[name] = contractJsonDigest(value, "spaced");
   }
   return fields;
 }

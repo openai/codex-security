@@ -11,6 +11,7 @@ import { decodeUtf8 } from "../helpers/utf8";
 import { iterateRows } from "./sqlite-rows";
 import { databaseEncoding, requireSqliteText } from "./database";
 import { asRecord } from "../record";
+import { embeddingNorm } from "../finding-store";
 import { findingTable, writeFindingState, type Finding } from "./findings";
 import { stableTargetId } from "./repository-migrations";
 
@@ -273,44 +274,6 @@ function prepare(
   return { cacheKeys, findingsToEmbed };
 }
 
-function validVector(
-  vector: EmbeddingBatch["entries"][number]["embedding"]["vector"],
-): boolean {
-  let maximum = 0;
-  const numbers: number[] = [];
-  for (const value of vector) {
-    if (!["number", "bigint", "boolean"].includes(typeof value)) return false;
-    const number = Number(value);
-    if (typeof value === "bigint" && !Number.isFinite(number))
-      throw new RangeError("int too large to convert to float");
-    if (!Number.isFinite(number)) return false;
-    maximum = Math.max(maximum, Math.abs(number));
-    numbers.push(number);
-  }
-  if (maximum === 0) return false;
-  // This estimate only selects the exact check below, with a twofold margin.
-  let sum = 0;
-  for (const number of numbers) sum += (number / maximum) ** 2;
-  if (maximum * Math.sqrt(sum) < Number.MAX_VALUE / 2) return true;
-  // Near overflow, a rounded sqrt/product can reject a norm that rounds to
-  // MAX_VALUE. Compare exact squares in units of 2^-2148 with the overflow midpoint.
-  const boundary = ((1n << 2098n) - (1n << 2044n)) ** 2n;
-  const bytes = Buffer.allocUnsafe(8);
-  let squares = 0n;
-  for (const number of numbers) {
-    bytes.writeDoubleBE(number);
-    const bits = bytes.readBigUInt64BE();
-    const exponent = Number((bits >> 52n) & 0x7ffn);
-    const significand =
-      (bits & ((1n << 52n) - 1n)) | (exponent === 0 ? 0n : 1n << 52n);
-    squares +=
-      (significand * significand) <<
-      BigInt(exponent === 0 ? 0 : 2 * (exponent - 1));
-    if (squares >= boundary) return false;
-  }
-  return true;
-}
-
 function embed(database: DatabaseSync, payload: EmbeddingBatch) {
   const value = columnReader(databaseEncoding(database));
   const current = database.prepare(
@@ -334,7 +297,7 @@ function embed(database: DatabaseSync, payload: EmbeddingBatch) {
       model !== payload.model ||
       !["number", "bigint", "boolean"].includes(typeof payload.dimensions) ||
       vector.length !== Number(payload.dimensions) ||
-      !validVector(vector)
+      !embeddingNorm(vector, true)
     )
       throw new LocalDedupeError("embedding_failed");
     requireSqliteText([model, entry.cacheKey]);

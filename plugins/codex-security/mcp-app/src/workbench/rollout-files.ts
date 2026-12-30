@@ -16,6 +16,7 @@ import {
 } from "../helpers/helper-files";
 import { openScanReadRoot } from "../scan-read-root";
 import { createZstdDecompress } from "../session-decompression";
+import { rawLines } from "../record-lines";
 import { stripScanText } from "./scan-text";
 import { expandHome } from "../helpers/resolve-security-md";
 
@@ -137,27 +138,8 @@ export async function* rolloutLines(path: string, verifyEnd = true) {
   const stream = compressed
     ? pipeline(input, createZstdDecompress(), () => {})
     : input;
-  const pending: Buffer[] = [];
   try {
-    for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
-      let start = 0;
-      while (start < chunk.length) {
-        const end = chunk.indexOf(10, start);
-        if (end === -1) {
-          pending.push(chunk.subarray(start));
-          break;
-        }
-        const piece: Buffer = chunk.subarray(start, end + 1);
-        start = end + 1;
-        if (!pending.length) yield piece;
-        else {
-          pending.push(piece);
-          yield Buffer.concat(pending);
-          pending.length = 0;
-        }
-      }
-    }
-    if (pending.length) yield Buffer.concat(pending);
+    yield* rawLines(stream.iterator({ destroyOnReturn: false }));
   } finally {
     try {
       // Parsing a completion may stop before the last frame checksum.

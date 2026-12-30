@@ -1,5 +1,5 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
   chmod,
@@ -343,29 +343,28 @@ test("explicit completion retries pending assessments and preserves terminal res
   const original = await readJson(path);
   const [terminal, pending] = original.retry;
   assert.equal(pending.occurrenceId, ids[1]);
-  const dispute = {
-    record: { ...terminal.record, issueArn: "issue", findingArn: "other" },
-  };
+
+  const dispute = (fields: Record<string, string | undefined>) => ({
+    issue: { record: { ...terminal.record, issueArn: "issue", ...fields } },
+  });
   for (const retry of [
-    [{ ...terminal, disputes: { issue: dispute } }, pending],
-    [pending, terminal],
+    // A legacy transport failure has no ID. Only the swapped record reveals the mismatch.
+    [{ ...pending, occurrenceId: undefined }, terminal],
     [{ ...terminal, record: undefined }, pending],
     [terminal, { ...pending, occurrenceId: ids[0] }],
+    [{ ...terminal, disputes: dispute({ findingArn: "other" }) }, pending],
     [
-      { ...terminal, disputes: { other: { record: terminal.record } } },
+      { ...terminal, disputes: dispute({ submittedAt: "2026-01-01" }) },
       pending,
     ],
-    [
-      terminal,
-      { ...pending, disputes: { severity: { record: terminal.record } } },
-    ],
+    [{ ...terminal, disputes: dispute({ issueArn: undefined }) }, pending],
+    [terminal, { ...pending, disputes: dispute({}) }],
   ]) {
     await writeJson(path, { ...original, retry });
     const before = await readFile(path, "utf8");
-    assert.equal(
-      (await validateCompletedScan(scan, resolveProvider))?.status,
-      "failed",
-    );
+    const rejected = await validateCompletedScan(scan, resolveProvider);
+    assert.equal(rejected?.status, "failed");
+    assert.match(String(rejected?.message), /sealed findings/);
     assert.deepEqual(calls, ids);
     assert.equal(await readFile(path, "utf8"), before);
   }
@@ -619,6 +618,7 @@ test("model-authored supplemental files cannot impersonate provider results or d
       };
     },
   });
+  assert.equal(await readCompletedValidation(scan), undefined);
   for (const output of ["forged files", "symlinks"]) {
     if (output === "symlinks") {
       for (const file of [reportPath, recordsPath]) {
@@ -631,7 +631,6 @@ test("model-authored supplemental files cannot impersonate provider results or d
     assert.equal(result?.findings, 1);
     assert.equal(calls, 1);
     assert.doesNotMatch(JSON.stringify(result), new RegExp(marker));
-    assert.doesNotMatch(validationCompletionText(result), new RegExp(marker));
     assert.match(
       await readFile(reportPath, "utf8"),
       /Synthetic provider assessment/,
@@ -714,12 +713,13 @@ test(
     try {
       const repository = join(root, "repository");
       const bin = join(root, "bin");
-      execFileSync("git", ["init", "-q", repository]);
-      execFileSync(
-        "git",
-        ["remote", "add", "origin", "https://github.com/example/project"],
-        { cwd: repository },
-      );
+      fixtureGit(root, ["init", "-q", repository]);
+      fixtureGit(repository, [
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/project",
+      ]);
       await mkdir(bin);
       const aws = join(bin, "aws");
       await writeFile(
@@ -740,7 +740,12 @@ esac
 `,
       );
       await chmod(aws, 0o755);
-      process.env.PATH = bin + delimiter + oldPath;
+      // A second AWS installation can be an alias. Inspecting it must
+      // still find the helper bundled with the plugin adapter.
+      const aliases = join(root, "aliases");
+      await mkdir(aliases);
+      await symlink(aws, join(aliases, "aws"));
+      process.env.PATH = [bin, aliases, oldPath].join(delimiter);
       const { runWorkbench } = await importSource("src/workbench-client.ts");
       const { createScanArtifactContext } = await importSource(
         "src/artifact-context.ts",
@@ -750,20 +755,8 @@ esac
       );
       const source = join(repository, "app.ts");
       await writeFile(source, "// synthetic source\n");
-      execFileSync("git", ["add", "app.ts"], { cwd: repository });
-      execFileSync(
-        "git",
-        [
-          "-c",
-          "user.name=Example",
-          "-c",
-          "user.email=example@example.invalid",
-          "commit",
-          "-qm",
-          "fixture",
-        ],
-        { cwd: repository },
-      );
+      fixtureGit(repository, ["add", "app.ts"]);
+      fixtureGit(repository, ["commit", "-qm", "fixture"]);
       const scanDir = join(root, "scan");
       await mkdir(scanDir, { mode: 0o700 });
       const { scanId } = await runWorkbench([

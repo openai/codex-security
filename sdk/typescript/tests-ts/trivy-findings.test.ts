@@ -517,6 +517,19 @@ test("only ID-less detections use a unique name/version match from inventory", (
   expect(line({ ...vuln, PkgID: "conflicting-id" })).toBeNull();
 });
 
+test("different partial identifier matches cannot choose an inventory location", () => {
+  const result = trivyReport().Results[0]!;
+  const pkg = result.Packages[0]!;
+  const packages = [
+    { ...pkg, Identifier: undefined },
+    { ...pkg, ID: undefined, Locations: [{ StartLine: 61 }] },
+  ];
+  const { evidence } = normalizeResult({ ...result, Packages: packages })
+    .findings[0]!;
+  expect(evidence.locations![0]!.line).toBeNull();
+  expect(evidence.source_data?.["package"]).toBeUndefined();
+});
+
 test("conflicting package names or installed versions suppress enrichment even with matching IDs", () => {
   const result = trivyReport().Results[0]!;
   const pkg = result.Packages[0]!;

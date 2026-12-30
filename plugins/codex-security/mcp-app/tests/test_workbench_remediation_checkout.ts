@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
@@ -378,6 +379,7 @@ linuxTest(
       ["update-index", "--add", "-z", "--index-info"],
       {
         cwd: targetPath,
+        env: gitFixtureEnv(),
         input: Buffer.from(`160000 ${revision}\t${name}\0`, "latin1"),
       },
     );

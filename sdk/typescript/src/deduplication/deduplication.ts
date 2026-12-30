@@ -309,6 +309,8 @@ export class FindingDeduplicator<
         }
       });
     }
+    // Each screening now owns its input and can release it when it finishes.
+    neighborhoods.length = 0;
     await runQueued(pending, ready, concurrency, this.signal);
 
     // Completion order must not change grouping ties.

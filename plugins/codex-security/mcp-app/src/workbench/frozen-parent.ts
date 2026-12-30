@@ -1,7 +1,7 @@
 import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { contractJson } from "../contract-json";
+import { contractJsonDigest } from "../contract-json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
 import {
@@ -100,8 +100,7 @@ export function frozenParent(scan: CompletionScan) {
       if (!/^[a-f0-9]{64}\.json$/u.test(name) || !digest) return;
       const bytes = readCompletionFile(dir, path);
       const value = bytes && completionDocument(bytes);
-      if (!bytes || !value || hash("sha256", contractJson(value)) !== digest)
-        return;
+      if (!bytes || !value || contractJsonDigest(value) !== digest) return;
       if (
         name !== digest + ".json" &&
         (folder !== "checkpoints" || name !== hash("sha256", bytes) + ".json")

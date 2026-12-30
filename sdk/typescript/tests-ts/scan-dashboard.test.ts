@@ -1543,7 +1543,7 @@ test("returning to live details during event capture keeps the newest result vis
   expect(t.frame()).not.toContain("above live");
 });
 
-test("a view change while measuring a detail still refreshes the scroll position", () => {
+test("switching to Activity during a Details update keeps the selected Activity rows", () => {
   using t = terminal({}, 90, 10);
   recordActions(t.dashboard, 10);
   for (let i = 0; i < 10; i++) toolOutput(t.dashboard, "row " + i);
@@ -1560,16 +1560,16 @@ test("a view change while measuring a detail still refreshes the scroll position
         if (!switched) {
           switched = true;
           t.send("d");
+          t.dashboard.scroll(3);
         }
         return { type: "function_call_output", output: "Newest result" };
       },
     },
   });
 
-  expect(switched).toBe(true);
-  const frame = t.frame();
+  expect(t.frame()).toContain("finding-7");
   t.dashboard.scroll(0);
-  expect(frame).toEqual(t.frame());
+  expect(t.frame()).toContain("3 lines above live");
 });
 
 test("scrolling and filtering details stays independent of live activity", () => {

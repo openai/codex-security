@@ -1,5 +1,5 @@
 import { unicodeEscape } from "./json.ts";
-import { isWithin } from "../trusted-executable.ts";
+import { isWithin } from "../tool-search-path.ts";
 import { worktreeConfig } from "../git-worktree.ts";
 import {
   environmentValue,

@@ -85,7 +85,10 @@ type CompletionRow = ReturnType<typeof readCompletion> & {
 };
 export type CompletionScan = ScanRow & Partial<CompletionRow>;
 
-export function expectedCoverageMode(scan: CompletionScan) {
+export function expectedCoverageMode(
+  scan: CompletionScan,
+  recipe?: ReturnType<typeof scanRecipe>,
+) {
   if (scan.mode === "diff") {
     switch (scan.diff_target_kind) {
       case "commit":
@@ -100,14 +103,16 @@ export function expectedCoverageMode(scan: CompletionScan) {
         );
     }
   }
-  const target = scanRecipe(scan)?.target;
+  const target = (recipe ?? scanRecipe(scan))?.target;
   if (scan.scope !== "." || (isRecord(target) && target.kind === "paths"))
     return "scoped_path";
   return scan.mode === "deep" ? "deep_repository" : "repository";
 }
 
-export function requestedFindingScope(scan: CompletionScan): FindingScope {
-  const recipe = scanRecipe(scan);
+function diffOrMockScope(
+  scan: CompletionScan,
+  recipe: ReturnType<typeof scanRecipe>,
+) {
   if (recipe?.mock === true) return { includePaths: ["mock"] };
   if (scan.mode === "diff") {
     const paths = registeredDiffPaths(scan.source_scopes_json ?? null);
@@ -115,9 +120,16 @@ export function requestedFindingScope(scan: CompletionScan): FindingScope {
       throw new Error(
         "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
       );
-    if (paths) return paths;
+    return paths;
   }
-  return registeredPathSelection(scanContract(scan, recipe).scope);
+}
+
+export function requestedFindingScope(scan: CompletionScan): FindingScope {
+  const recipe = scanRecipe(scan);
+  return (
+    diffOrMockScope(scan, recipe) ??
+    registeredPathSelection(scanContract(scan, recipe).scope)
+  );
 }
 
 function bindingText(value: unknown, field: string) {
@@ -176,14 +188,15 @@ export function workbenchCompletionBinding(
   completedAt: string,
   manifest?: unknown,
 ): CompletionBinding {
-  const contract = scanContract(scan);
+  const recipe = scanRecipe(scan);
+  const contract = scanContract(scan, recipe);
   const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
   const saved = asRecord(asRecord(manifest)?.scan);
   const sealed =
     Array.isArray(saved?.artifacts) && saved.artifacts.length > 0
       ? saved
       : undefined;
-  const coverageMode = expectedCoverageMode(scan);
+  const coverageMode = expectedCoverageMode(scan, recipe);
   const target = completionTarget(scan, contract.target, sealed);
   const version = loadedPluginVersion();
   // A pre-existing seal without measurements must remain byte-for-byte intact.
@@ -240,10 +253,13 @@ export function workbenchCompletionBinding(
 export function registeredFindings<
   T extends { locations: readonly { path: string }[] },
 >(scan: CompletionScan, findings: T[]) {
-  const scope = requestedFindingScope(scan);
+  const recipe = scanRecipe(scan);
+  const selection = diffOrMockScope(scan, recipe);
+  const registered = scanContract(scan, recipe).scope;
+  const scope = selection ?? registeredPathSelection(registered);
   return findingsWithinScope(findings, {
     ...("has" in scope ? { includePaths: scope } : scope),
-    excludePaths: scanContract(scan).scope.requiredExcludePaths,
+    excludePaths: registered.requiredExcludePaths,
   });
 }
 

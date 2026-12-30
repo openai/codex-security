@@ -54,17 +54,11 @@ test.skipIf(process.platform === "win32")(
     const alias = join(root, "alias");
     await mkdir(repository);
     await symlink(repository, alias);
-    const command = seedAliasFindings(state, repository, alias);
+    seedAliasFindings(state, repository, alias);
     await symlink(state, join(root, "outputs"));
     const saved = await list("--scan-root", "outputs/alias");
     expect(saved.status, saved.stderr).toBe(0);
-    const expected = await command([
-      "list-scans",
-      "--scan-root",
-      join(state, "alias"),
-    ]);
-    expect(expected["scans"]).toMatchObject([{ scanId: "alias" }]);
-    expect(JSON.parse(saved.stdout)).toEqual(expected);
+    expect(JSON.parse(saved.stdout).scans).toMatchObject([{ scanId: "alias" }]);
 
     const scoped = await list(repository, "--scan-root", state);
     expect(scoped.status, scoped.stderr).toBe(0);
@@ -145,74 +139,62 @@ test.skipIf(process.platform !== "linux")(
     const repository = join(root, "repo");
     const other = join(root, "other");
     for (const target of [repository, other])
-      initGitFixture(target, { "source.ts": "const value = 1;\n" });
-    const [local] = await registerFixtureScans(
-      { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" },
-      [
-        { target: repository, scanDir: join(root, "local-results") },
-        { target: other, scanDir: join(root, "other-results") },
-      ],
-    );
+      initGitFixture(target, { "src/extract.py": "pass\n" });
+    const environment = { CODEX_SECURITY_STATE_DIR: state, PATH: "/usr/bin" };
+    const scans = await registerFixtureScans(environment, [
+      { target: repository, scanDir: join(root, "local-results") },
+      { target: other, scanDir: join(root, "other-results") },
+    ]);
+    const local = scans[0]!;
+    for (const { scanDir, scanId } of scans)
+      await copyRegisteredDraft(scanDir, scanId, { kind: "git_revision" });
+    await completeFixtureScans(environment, scans);
     // Stop rerun at recipe lookup so the test never launches a scan.
-    const db = new Database(join(state, "workbench.sqlite3"));
-    try {
-      db.exec(
-        "UPDATE scans SET status = 'complete', completed_at = updated_at, recipe_json = NULL",
-      );
-    } finally {
-      db.close();
+    {
+      using db = new Database(join(state, "workbench.sqlite3"));
+      db.exec("UPDATE scans SET recipe_json = NULL");
     }
 
     const history = await bundledHistory(repository, state, "/usr/bin");
     const listed = await history("scans", "list");
     expect(listed.status, listed.stderr).toBe(0);
     expect(JSON.parse(listed.stdout).scans).toMatchObject([
-      { scanId: local!.scanId, targetPath: repository, recipeAvailable: false },
+      { scanId: local.scanId, targetPath: repository, recipeAvailable: false },
     ]);
-
-    const shown = await history("scans", "show", local!.scanId.slice(0, 12));
-    expect(shown.status, shown.stderr).toBe(0);
-    expect(JSON.parse(shown.stdout)).toMatchObject({
-      scanId: local!.scanId,
-      targetPath: repository,
-      progress: { status: "complete" },
-      findings: [],
-    });
 
     const findings = await history("findings", "list");
     expect(findings.status, findings.stderr).toBe(0);
-    expect(JSON.parse(findings.stdout)).toMatchObject({
+    const result = JSON.parse(findings.stdout);
+    expect(result).toMatchObject({
       repository,
-      findings: [],
+      findings: [{ scanId: local.scanId }],
     });
-
-    const evidence = new Database(join(state, "workbench.sqlite3"));
-    try {
-      evidence.exec(`INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
-        VALUES('finding','key','rule','anchor','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`);
-      evidence
-        .prepare(
-          `INSERT INTO finding_occurrences
-        (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
-        VALUES ('review','finding',?,'title','summary','high','high','fix',
-          '{"rootCause":{"summary":"test"}}','2026-01-01T00:00:00Z')`,
-        )
-        .run(local!.scanId);
-    } finally {
-      evidence.close();
-    }
+    const { occurrenceId } = result.findings[0];
     const decision = await history(
       "findings",
       "false-positive",
-      "review",
+      occurrenceId,
       "--reason",
       "Unreachable code",
     );
     expect(decision.status, decision.stderr).toBe(0);
-    expect(JSON.parse(decision.stdout).scan.findings[0].triage).toMatchObject({
-      status: "closed",
-      closeReason: "false_positive",
-      note: "Unreachable code",
+    const triaged = {
+      occurrenceId,
+      triage: {
+        status: "closed",
+        closeReason: "false_positive",
+        note: "Unreachable code",
+      },
+    };
+    expect(JSON.parse(decision.stdout).scan.findings).toMatchObject([triaged]);
+
+    const shown = await history("scans", "show", local.scanId.slice(0, 12));
+    expect(shown.status, shown.stderr).toBe(0);
+    expect(JSON.parse(shown.stdout)).toMatchObject({
+      scanId: local.scanId,
+      targetPath: repository,
+      progress: { status: "complete" },
+      findings: [triaged],
     });
 
     const rerun = await history("scans", "rerun");

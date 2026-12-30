@@ -268,6 +268,11 @@ test("replay rejects a foreign project even when both remotes are configured", a
     "local",
   ).findings[0]!;
   const forkUrl = "https://github.com/fork/project";
+  await expect(
+    f.replay([typedRow(inspectorRepositoryUrl + "?")], {
+      sourceRepositoryUrl: undefined,
+    }),
+  ).rejects.toThrow("does not match a configured remote");
   f.git("remote", "add", "fork", forkUrl);
   const rows = [row, typedRow(forkUrl)];
   await expect(f.replay(rows)).rejects.toThrow(

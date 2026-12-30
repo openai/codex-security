@@ -170,8 +170,10 @@ async function firstParent(path: string, git: string, head: string) {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let parent: string | undefined;
   function readHeader(line: string) {
-    if (line && !line.startsWith("parent ")) return;
-    if (line) parent = line.slice(7);
+    // Parent headers immediately follow the tree. Never interpret text in
+    // an author name, signature or message as another header.
+    if (line.startsWith("tree ")) return;
+    if (line.startsWith("parent ")) parent = line.slice(7);
     lines.off("line", readHeader);
     lines.close();
     child.stdout.resume();

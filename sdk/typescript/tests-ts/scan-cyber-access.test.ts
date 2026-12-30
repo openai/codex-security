@@ -1,6 +1,13 @@
+import { git } from "./git-fixture.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  join,
+  toNamespacedPath,
+} from "node:path";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { DEFAULT_DEPENDENCIES, scanPreflightCodexConfig } from "../src/api.js";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
@@ -327,18 +334,16 @@ function workspacePolicyEndpoints(
       return { managed, saved };
     },
     checkAuthorization() {
-      for (const { path, headers } of requests) {
-        if (path === bundle) {
-          expect(headers.get("authorization")).toBe(
-            `Bearer ${chatGptTokens.access_token}`,
-          );
-          expect(headers.get("chatgpt-account-id")).toBe(account);
-        }
-        if (path.startsWith("/project/"))
-          expect(headers.get("authorization")).toBe(
-            "Bearer synthetic-scan-key",
-          );
-      }
+      // Optional requests must not change the CI shard comparison's assertion count.
+      const misrouted = requests.find(({ path, headers }) =>
+        path === bundle
+          ? headers.get("authorization") !==
+              `Bearer ${chatGptTokens.access_token}` ||
+            headers.get("chatgpt-account-id") !== account
+          : path.startsWith("/project/") &&
+            headers.get("authorization") !== "Bearer synthetic-scan-key",
+      );
+      expect(misrouted?.path).toBeUndefined();
     },
   };
 }
@@ -350,7 +355,7 @@ test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
     const { projectRoutes, requests, programs, bundle } = endpoints;
     using _server = endpoints.server;
     const repository = await temporaryDirectory();
-    execFileSync("git", ["init", "-q", repository]);
+    git(repository, "init", "-q");
     await writeFile(join(repository, "source.ts"), "export {};\n");
     const environment = keyEnvironment();
     const { managed, saved } = await endpoints.saveLogin(environment);
@@ -403,7 +408,7 @@ test("component planning keeps an ambient catalog login separate from the scan w
   ).toBe(false);
   requests.length = 0;
   const repository = await temporaryDirectory();
-  execFileSync("git", ["init", "-q", repository]);
+  git(repository, "init", "-q");
   await writeFile(join(repository, "source.ts"), "export {};\n");
   await expect(
     planComponents(repository, {
@@ -624,6 +629,18 @@ test.each(["daybreak_blue", "standard"] as const)(
 async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
   const repository = await temporaryDirectory();
   const { root, ...dependencies } = await scanFixture();
+  const environment: Record<string, string> = { ...dependencies.environment };
+  const hostPath = environment["PATH"] ?? environment["Path"];
+  const mixed = await temporaryDirectory();
+  const git = Bun.which("git")!;
+  // A local launch may pin this Git, but workers must not search the
+  // same directory for a Node launcher pointing into the scan target.
+  if (process.platform !== "win32") {
+    await symlink(git, join(mixed, "git"));
+    await writeFile(join(repository, "node"), "checkout-owned");
+    await symlink(join(repository, "node"), join(mixed, "node"));
+  }
+  environment["PATH"] = [repository, mixed, hostPath].join(delimiter);
   const prompt = join(repository, "prompt.md");
   await writeFile(prompt, "Test scan.");
   const worker = join(import.meta.dir, "fixtures/stored-daybreak-workers.mjs");
@@ -651,7 +668,7 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
       createCodex: codexFactory(rejecting("Unexpected parent turn")),
       prepareRuntime: async () => ({
         ...preparedRuntime(home),
-        environment: dependencies.environment,
+        environment,
         configPath: join(home, "scan.toml"),
       }),
       canRunDirectDeepScan: () => true,
@@ -680,6 +697,19 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
           program,
           daybreakFeatures: { api_key_model_discovery: false },
         };
+        for (const { launch } of [fresh, resumed]) {
+          expect(toNamespacedPath(launch.executable)).toBe(
+            toNamespacedPath(preflightCommand.command),
+          );
+          const directories = launch.path
+            .split(delimiter)
+            .map(toNamespacedPath);
+          expect(directories).not.toContain(toNamespacedPath(repository));
+          if (process.platform !== "win32") {
+            expect(directories).not.toContain(mixed);
+            expect(launch.git).toBe(join(mixed, "git"));
+          }
+        }
         expect(fresh.threadId).toBeString();
         expect(fresh).toMatchObject({ ...expected, resumed: false });
         expect(resumed).toMatchObject({

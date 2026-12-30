@@ -121,8 +121,9 @@ function pageOf<T>(
 interface Roster {
   id: string;
   owner: string;
-  paths: Set<string>;
+  unassigned: Set<string>;
   assignments: Map<string, string>;
+  partitions: Partition[];
   gaps: Map<string, string>;
   pages: {
     search: string;
@@ -140,7 +141,7 @@ interface Partition {
   owner: string;
   revision: number;
   paths: readonly string[];
-  examined: Set<string>;
+  remaining: Set<string>;
 }
 
 function checkedPaths(paths: readonly string[]): string[] {
@@ -158,16 +159,6 @@ function checkedPaths(paths: readonly string[]): string[] {
   return unique;
 }
 
-function unassignedPaths(roster: Roster) {
-  return [...roster.paths]
-    .filter((path) => !roster.assignments.has(path))
-    .sort();
-}
-
-function remainingPaths(partition: Partition) {
-  return partition.paths.filter((path) => !partition.examined.has(path));
-}
-
 function rosterSummary(roster: Roster) {
   return {
     id: roster.id,
@@ -176,7 +167,7 @@ function rosterSummary(roster: Roster) {
     declaredComplete: roster.gaps.size === 0,
     gapCount: roster.gaps.size,
     pageCount: roster.pages.length,
-    matchedFileCount: roster.paths.size,
+    matchedFileCount: roster.unassigned.size + roster.assignments.size,
     assignedFileCount: roster.assignments.size,
   };
 }
@@ -188,7 +179,7 @@ function partitionSummary(partition: Partition) {
     owner: partition.owner,
     revision: partition.revision,
     fileCount: partition.paths.length,
-    remainingFileCount: partition.paths.length - partition.examined.size,
+    remainingFileCount: partition.remaining.size,
   };
 }
 
@@ -255,13 +246,15 @@ export function createDependencySourceWorkTools(
       const roster: Roster = old ?? {
         id: input.id,
         owner: input.owner,
-        paths: new Set(),
+        unassigned: new Set(),
         assignments: new Map(),
+        partitions: [],
         pages: [],
         gaps,
       };
       roster.gaps = gaps;
-      for (const path of received) roster.paths.add(path);
+      for (const path of received)
+        if (!roster.assignments.has(path)) roster.unassigned.add(path);
       roster.pages.push({
         search: input.search,
         sourceRefs: input.sourceRefs,
@@ -278,7 +271,12 @@ export function createDependencySourceWorkTools(
       if (partitions.has(input.id))
         throw new Error("Source partition ID is already in use.");
       const paths = checkedPaths(input.paths);
-      if (paths.some((path) => !roster.paths.has(path))) {
+      if (
+        paths.some(
+          (path) =>
+            !roster.unassigned.has(path) && !roster.assignments.has(path),
+        )
+      ) {
         throw new Error("Source partition requires paths in its roster.");
       }
       if (paths.some((path) => roster.assignments.has(path))) {
@@ -290,10 +288,14 @@ export function createDependencySourceWorkTools(
         owner: input.owner,
         revision: 1,
         paths,
-        examined: new Set(),
+        remaining: new Set(paths),
       };
       partitions.set(input.id, partition);
-      for (const path of paths) roster.assignments.set(path, input.id);
+      roster.partitions.push(partition);
+      for (const path of paths) {
+        roster.unassigned.delete(path);
+        roster.assignments.set(path, input.id);
+      }
       return partitionSummary(partition);
     }
     const partition = getPartition(input.partitionId);
@@ -302,9 +304,9 @@ export function createDependencySourceWorkTools(
     if (paths.some((path) => owners.get(path) !== partition.id)) {
       throw new Error("Path is outside the source partition.");
     }
-    const before = partition.examined.size;
-    for (const path of paths) partition.examined.add(path);
-    if (partition.examined.size !== before) {
+    const before = partition.remaining.size;
+    for (const path of paths) partition.remaining.delete(path);
+    if (partition.remaining.size !== before) {
       partition.revision++;
     }
     return partitionSummary(partition);
@@ -318,12 +320,11 @@ export function createDependencySourceWorkTools(
         ([id, description]) =>
           "gap " + JSON.stringify(id) + " (" + description + ")",
       );
-      const unassigned = unassignedPaths(roster);
+      const unassigned = [...roster.unassigned].sort();
       if (unassigned.length)
         gaps.push("unassigned files " + JSON.stringify(unassigned));
-      for (const id of new Set(roster.assignments.values())) {
-        const partition = getPartition(id);
-        const remaining = remainingPaths(partition);
+      for (const partition of roster.partitions) {
+        const remaining = [...partition.remaining];
         const scope = "partition " + JSON.stringify(partition.id);
         if (remaining.length)
           gaps.push(
@@ -355,14 +356,13 @@ export function createDependencySourceWorkTools(
     const input = sourceWorkQuerySchema.parse(args);
     if ("rosterId" in input) {
       const roster = getRoster(input.rosterId);
-      const ids = new Set(roster.assignments.values());
       const summary = {
         ...rosterSummary(roster),
-        unassignedFileCount: roster.paths.size - roster.assignments.size,
-        partitionCount: ids.size,
+        unassignedFileCount: roster.unassigned.size,
+        partitionCount: roster.partitions.length,
       };
       if (!input.page) return summary;
-      const partitionIds = [...ids].sort();
+      const partitionIds = roster.partitions.map(({ id }) => id).sort();
       const version = [
         "roster",
         input.rosterId,
@@ -371,21 +371,15 @@ export function createDependencySourceWorkTools(
         summary.assignedFileCount,
         partitionIds,
       ];
-      if (input.page.view === "pages") {
-        const page = pageOf(roster.pages, input.page, version);
-        page.items = page.items.map((entry) => ({
-          ...entry,
-          sourceRefs: [...entry.sourceRefs],
-          gaps: entry.gaps.map((gap) => ({ ...gap })),
-          resolutions: entry.resolutions.map((resolution) => ({
-            ...resolution,
-          })),
-        }));
-        return { ...summary, page };
-      }
+      if (input.page.view === "pages")
+        return {
+          ...summary,
+          page: structuredClone(pageOf(roster.pages, input.page, version)),
+        };
       const entries = {
-        paths: () => [...roster.paths].sort(),
-        unassigned: () => unassignedPaths(roster),
+        paths: () =>
+          [...roster.unassigned, ...roster.assignments.keys()].sort(),
+        unassigned: () => [...roster.unassigned].sort(),
         gaps: () =>
           [...roster.gaps].map(([id, description]) => ({ id, description })),
         partitionIds: () => partitionIds,
@@ -408,7 +402,7 @@ export function createDependencySourceWorkTools(
         page: pageOf(
           input.page.view === "paths"
             ? partition.paths
-            : remainingPaths(partition),
+            : [...partition.remaining],
           input.page,
           ["partition", input.partitionId, input.page.view, summary.revision],
         ),
@@ -424,12 +418,10 @@ export function createDependencySourceWorkTools(
     for (const roster of rosters.values()) {
       if (roster.gaps.size) summary.incompleteRosterCount++;
       summary.gapCount += roster.gaps.size;
-      summary.unassignedFileCount +=
-        roster.paths.size - roster.assignments.size;
+      summary.unassignedFileCount += roster.unassigned.size;
     }
     for (const partition of partitions.values())
-      summary.remainingFileCount +=
-        partition.paths.length - partition.examined.size;
+      summary.remainingFileCount += partition.remaining.size;
     return summary;
   }
 

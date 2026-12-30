@@ -2,7 +2,8 @@ import {
   loadLinearSdk,
   preloadIntegrationClients,
 } from "./integration-clients.js";
-import { writePrivateFile } from "./publication-state.js";
+import { withPublicationLock, writePrivateFile } from "./publication-state.js";
+import { isWithin } from "./trusted-executable.js";
 import { findingEntry, notify } from "./value.js";
 import {
   recordPublication,
@@ -71,6 +72,8 @@ import {
   recordPublishedIssues,
 } from "./publication-store.js";
 import {
+  canonicalizeModelSafePath,
+  captureCommandOutput,
   codexSecurityStateDirectory,
   executablePathForSpawn,
   resolveCodexCommand,
@@ -222,33 +225,79 @@ export async function publishScan(
   return publishScanInternal(scanDirectory, options);
 }
 
+// Checks and publication must use the same destination and selection throughout.
+function linearSelection(selection: PublishScanOptions) {
+  return {
+    destination: selection.destination,
+    teamId: selection.teamId,
+    projectId: selection.projectId,
+    assigneeId: selection.assigneeId,
+    linearApiKey: selection.linearApiKey,
+    expectedScanId: selection.expectedScanId,
+    dryRun: selection.dryRun,
+    skipExisting: selection.skipExisting,
+    findingIds: selection.findingIds?.slice(),
+    classification: selection.classification,
+    signal: selection.signal,
+    onTelemetry: selection.onTelemetry,
+    onProgress: selection.onProgress,
+  };
+}
+
 export async function publishScanInternal(
   scanDirectory: string,
-  options: PublishScanOptions,
+  selection: PublishScanOptions,
   dependencies: PublishScanDependencies = {},
 ): Promise<PublishScanResult> {
-  return recordPublication("linear", options, (telemetry) =>
-    publishScanAttempt(scanDirectory, options, dependencies, telemetry),
-  );
+  const options = linearSelection(selection);
+  return recordPublication("linear", options, async (telemetry) => {
+    options.signal?.throwIfAborted();
+    const environment = dependencies.environment ?? process.env;
+    const linearApiKey = publicationApiKey(options, environment);
+    const prepared = await (dependencies.prepare ?? prepareScanPublication)(
+      scanDirectory,
+      { ...options, environment },
+    );
+    telemetry.counts.selected = prepared.issues.length;
+    options.signal?.throwIfAborted();
+    const publish = () =>
+      publishScanAttempt(
+        prepared,
+        { ...options, linearApiKey, environment },
+        dependencies,
+        telemetry,
+      );
+    if (!options.skipExisting || options.dryRun || !prepared.issues.length)
+      return publish();
+
+    // Serialize retries through history persistence, even for partially
+    // overlapping selections. Check both history and pending creates under the lock.
+    const directory = linearPublicationDirectory(environment);
+    if (
+      isWithin(
+        prepared.scanDirectory,
+        await canonicalizeModelSafePath(directory),
+      )
+    )
+      throw new CodexSecurityError(
+        "Publication state must be outside the sealed scan artifacts.",
+      );
+    const { teamId, projectId } = prepared.destination;
+    const key = createHash("sha256")
+      .update(JSON.stringify([prepared.scanId, teamId, projectId]))
+      .digest("hex");
+    return withPublicationLock(directory, key, options.signal, publish);
+  });
 }
 
 async function publishScanAttempt(
-  scanDirectory: string,
-  options: PublishScanOptions,
+  preparedScan: PreparedScanPublication,
+  options: PublishScanOptions & { environment: NodeJS.ProcessEnv },
   dependencies: PublishScanDependencies,
   telemetry: PublicationTelemetryRecorder,
 ): Promise<PublishScanResult> {
-  options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  const linearApiKey = publicationApiKey(options, environment);
-
-  const preparedScan = await (dependencies.prepare ?? prepareScanPublication)(
-    scanDirectory,
-    { ...options, environment },
-  );
+  const { environment, linearApiKey } = options;
   let prepared = preparedScan;
-  telemetry.counts.selected = preparedScan.issues.length;
-  options.signal?.throwIfAborted();
   const result: PublishScanResult = {
     scanId: prepared.scanId,
     uploadId: prepared.scanId,
@@ -650,9 +699,10 @@ export async function checkScanPublication(
 
 export async function checkScanPublicationInternal(
   scanDirectory: string,
-  options: CheckScanPublicationOptions,
+  selection: CheckScanPublicationOptions,
   dependencies: CheckScanPublicationDependencies = {},
 ): Promise<CheckScanPublicationResult> {
+  const options = linearSelection(selection);
   options.signal?.throwIfAborted();
   const environment = dependencies.environment ?? process.env;
   const linearApiKey = publicationApiKey(options, environment);
@@ -1505,9 +1555,7 @@ async function runPublicationCodex(
       detached: process.platform !== "win32" && signal !== undefined,
     });
     if (signal !== undefined) activePublicationProcesses.add(child);
-    let stdout = "";
-    let stderr = "";
-    let partialLine = "";
+    const output = captureCommandOutput(child);
     let termination: Promise<void> | undefined;
     let forcedTermination: ReturnType<typeof setTimeout> | undefined;
     let cancellationRequested = false;
@@ -1528,27 +1576,21 @@ async function runPublicationCodex(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted === true) onAbort();
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-      if (onEvent === undefined) return;
-      partialLine += chunk;
-      let lineEnd: number;
-      while ((lineEnd = partialLine.indexOf("\n")) !== -1) {
-        reportCodexEvent(partialLine.slice(0, lineEnd), onEvent);
-        partialLine = partialLine.slice(lineEnd + 1);
-      }
-    });
-    child.stdout.once("end", () => {
-      if (onEvent !== undefined && partialLine.length > 0) {
-        reportCodexEvent(partialLine, onEvent);
-      }
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    child.stdin.on("error", () => undefined);
+    if (onEvent) {
+      let tail = "";
+      const report = (line: string) => {
+        if (line) notify(() => onEvent(JSON.parse(line)));
+      };
+      child.stdout.on("data", (chunk: string) => {
+        // Scan only the new bytes for line breaks. A JSON event can span
+        // many chunks, and rescanning its entire prefix is quadratic.
+        const lines = chunk.split("\n");
+        lines[0] = tail + lines[0]!;
+        tail = lines.pop()!;
+        for (const line of lines) report(line);
+      });
+      child.stdout.once("end", () => report(tail));
+    }
     child.once("error", (error) => {
       cleanup();
       reject(
@@ -1568,8 +1610,8 @@ async function runPublicationCodex(
         cleanup();
         resolve({
           exitCode: terminationSignal === null ? (code ?? 1) : 1,
-          stdout,
-          stderr,
+          stdout: output.stdout,
+          stderr: output.stderr,
           ...(terminationSignal === null ? {} : { terminatedBySignal: true }),
         });
       });
@@ -1657,19 +1699,6 @@ export function terminatePublicationProcessGroup(
     child.kill(signal);
   } catch {
     // The child may have already exited between cancellation and termination.
-  }
-}
-
-function reportCodexEvent(
-  line: string,
-  onEvent: (event: unknown) => void,
-): void {
-  if (line.trim().length === 0) return;
-  try {
-    const event = JSON.parse(line) as unknown;
-    onEvent(event);
-  } catch {
-    // Ignore malformed diagnostic lines and optional observer failures.
   }
 }
 

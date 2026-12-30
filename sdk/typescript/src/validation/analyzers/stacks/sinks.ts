@@ -150,7 +150,6 @@ export function affectedSinkVersion(
       version,
       catalog.advisoryDetails ?? [],
     );
-  if (!sink.affectedVersions.length) return;
   const scheme = sink.versionScheme.toLowerCase();
   return anyAffected(
     sink.affectedVersions.map((range) =>

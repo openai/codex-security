@@ -1,3 +1,4 @@
+import * as activities from "../src/observed-activities.js";
 import {
   observedEventKey,
   saveLiveActivityPaths,
@@ -12,7 +13,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { unlinkSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -279,15 +280,27 @@ describe("saved scan logs", () => {
     ]);
   });
 
-  test("a longer divergent rollout cannot change worker ownership", async () => {
-    const first = await temporaryHome();
-    const second = await temporaryHome();
-    await writeSession(first, "parent");
-    await writeSession(first, "worker", [], { parent: "unrelated" });
-    await writeSession(second, "worker", [legacyMessage("private")], {
-      parent: "parent",
-    });
-    expect(ids(await readParentLogs([first, second]))).toEqual(["parent"]);
+  test("does not export a later turn from a replaced worker log", async () => {
+    const home = await temporaryHome();
+    const worker = "019f9e4d-b3ba-7000-8000-000000000002";
+    const later = "019f9e4d-b3ba-7000-8000-000000000009";
+    await writeSession(home, "parent");
+    const path = await writeSession(home, worker, [], { parent: "parent" });
+    const other = await writeSession(home, "foreign", [
+      taskEvent("task_started", later),
+      legacyMessage("Foreign message"),
+    ]);
+    // Replace the selected file after indexing, before replay reopens it.
+    const read = activities.readActivityPaths;
+    using _swap = spyOn(activities, "readActivityPaths").mockImplementationOnce(
+      async (...args) => {
+        await rename(other, path);
+        return read(...args);
+      },
+    );
+    await expect(readParentLogs(home)).rejects.toThrow(
+      "Saved session changed during log export",
+    );
   });
 
   test("collects Desktop and worker logs across homes, traversing only execution threads", async () => {
@@ -747,6 +760,34 @@ describe("saved scan logs", () => {
     expect(ids(await read())).toEqual([]);
   });
 
+  test("rejects a rollout reassigned after discovery before replaying later turns", async () => {
+    const home = await temporaryHome();
+    const path = await writeSession(home, "parent", [], { timestamp: start });
+    const replacement = [
+      { type: "session_meta", payload: { id: "another", timestamp: during } },
+      {
+        type: "event_msg",
+        timestamp: during,
+        payload: {
+          type: "task_started",
+          started_at: Math.floor(Date.parse(during) / 1000),
+        },
+      },
+      legacyMessage("another session"),
+    ];
+    const parse = JSON.parse;
+    using _spy = spyOn(JSON, "parse").mockImplementation((line, reviver) => {
+      const event = parse(line, reviver);
+      if (event?.payload?.id === "parent")
+        writeFileSync(
+          path,
+          replacement.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+      return event;
+    });
+    await expect(readParentLogs(home)).rejects.toThrow("Saved session changed");
+  });
+
   test("keeps worker events if the parent disappears after discovery", async () => {
     const home = await temporaryHome();
     const parent = await writeSession(home, "parent");
@@ -812,11 +853,13 @@ describe("saved scan logs", () => {
     await expect(read()).rejects.toThrow(truncated);
   });
 
-  test("does not parse unrelated saved session bodies even when selecting between copies", async () => {
+  test("skips unrelated bodies even when a longer copy claims a worker belongs to this scan", async () => {
     const home = await temporaryHome();
     const copy = await temporaryHome();
     const privateEvent = legacyMessage("UNRELATED_PRIVATE_EVENT_BODY");
     await writeSession(home, "parent");
+    await writeSession(home, "worker", [], { parent: "unrelated" });
+    await writeSession(copy, "worker", [privateEvent], { parent: "parent" });
     await writeSession(home, "other", [privateEvent]);
     await writeSession(copy, "other", [privateEvent, privateEvent]);
     using parse = spyOn(JSON, "parse");

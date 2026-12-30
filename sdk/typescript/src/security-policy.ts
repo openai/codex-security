@@ -4,15 +4,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { sha256Text as digest } from "./contract.js";
 import { constants } from "node:fs";
-import {
-  lstat,
-  open,
-  readlink,
-  realpath,
-  rename,
-  rm,
-  stat,
-} from "node:fs/promises";
+import { lstat, open, readlink, rename, rm, stat } from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -51,6 +43,7 @@ import {
   readTargetDirectory,
   targetNameBytes,
 } from "./targets.js";
+import { readPathUtf8 } from "./utf8.js";
 import { isWithin, relativeWithin } from "./trusted-executable.js";
 
 export type SecurityPolicyStage = "architecture" | "threat_model" | "policy";
@@ -204,6 +197,17 @@ export async function resolveSecurityPolicyTarget(
   path = ".",
   signal?: AbortSignal,
 ): Promise<SecurityPolicyTarget> {
+  const target = await bindPolicyTarget(repository, path, signal);
+  await policyReader(target, signal).checkGit(target.targetPath);
+  await readSecurityPolicy(target.targetPath);
+  return target;
+}
+
+async function bindPolicyTarget(
+  repository: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<SecurityPolicyTarget> {
   const selectedRoot = await normalizeRepository(repository, signal);
   const normalized = await normalizeSourceTarget(selectedRoot, [path], signal);
   const directory = await realpath(join(selectedRoot, normalized.paths[0]));
@@ -220,8 +224,6 @@ export async function resolveSecurityPolicyTarget(
     targetPath: join(directory, "SECURITY.md"),
   };
   securityPolicyRepositoryBindings.set(target, binding);
-  await policyReader(target, signal).checkGit(target.targetPath);
-  await readSecurityPolicy(target.targetPath);
   return target;
 }
 
@@ -405,7 +407,11 @@ function policyReader(
       }
       if (seen.has(canonical)) cycle();
       seen.add(canonical);
-      const destination = await readlink(canonical);
+      const destination = await readPathUtf8(
+        canonical,
+        invalidPolicyPath,
+        readlink,
+      );
       links.push([relativePath, destination]);
       current = isAbsolute(destination)
         ? destination
@@ -638,6 +644,16 @@ function requirePolicyEvidenceScope(
   throw new InvalidTargetError(
     `Security-policy link is outside the selected component and its policy guidance: ${path}`,
   );
+}
+
+function invalidPolicyPath(path: string) {
+  return new InvalidTargetError(
+    `Security-policy paths must use valid UTF-8: ${path}`,
+  );
+}
+
+function realpath(path: string) {
+  return readPathUtf8(path, invalidPolicyPath);
 }
 
 function policyRelativePath(repository: string, path: string): string {
@@ -1031,8 +1047,7 @@ export async function securityPolicyDiff(
   signal?: AbortSignal,
 ): Promise<string> {
   draft = { ...draft };
-  const target = await resolveDraftTarget(draft, signal);
-  await requireUnchangedSecurityPolicy(target, draft, signal);
+  await requireCurrentDraft(draft, signal);
   if (draft.previousContent === draft.content) return "";
   if (typeof python === "function") await python();
   const label = relative(draft.repository, draft.targetPath)
@@ -1045,11 +1060,7 @@ export async function securityPolicyDiff(
     diffLabel(`b/${label}`),
     signal,
   );
-  await requireUnchangedSecurityPolicy(
-    await resolveDraftTarget(draft, signal),
-    draft,
-    signal,
-  );
+  await requireCurrentDraft(draft, signal);
   return diff;
 }
 
@@ -1066,11 +1077,11 @@ export function formatSecurityPolicyText(
   );
 }
 
-async function resolveDraftTarget(
+async function requireCurrentDraft(
   draft: SecurityPolicyDraft,
   signal?: AbortSignal,
-): Promise<SecurityPolicyTarget> {
-  const target = await resolveSecurityPolicyTarget(
+): Promise<void> {
+  const target = await bindPolicyTarget(
     draft.repository,
     dirname(draft.targetPath),
     signal,
@@ -1084,7 +1095,7 @@ async function resolveDraftTarget(
       "The security-policy destination changed. Review a new draft before writing.",
     );
   }
-  return target;
+  await requireUnchangedSecurityPolicy(target, draft, signal);
 }
 
 function validatePolicyContent(

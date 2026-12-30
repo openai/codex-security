@@ -68,6 +68,7 @@ function cloudSelection(
   rows: StoredExternalFinding[],
   sourceRepositories: readonly ExternalSourceRepository[],
   inspectorMap: ReadonlyMap<string, string> | undefined,
+  retainedTraceCounts: Map<string, number>,
   metadata?: Metadata,
 ): ExternalFindings {
   const selected: ExternalFindings = {
@@ -81,6 +82,7 @@ function cloudSelection(
         : undefined),
   };
   const nextPosition = sourcePositionCounter(selected.excluded);
+  let positioned = selected.read;
   for (const row of rows) {
     const projection = projectStoredFinding(
       row,
@@ -88,17 +90,22 @@ function cloudSelection(
       inspectorMap,
     );
     selected.findings.push(...projection.findings);
-    selected.read += projection.read;
-    const positions = Array.from({ length: projection.read }, nextPosition);
-    for (const item of projection.excluded)
+    const retained = projection.read - projection.excluded.length;
+    if (retained > 1) retainedTraceCounts.set(row.sourceFindingId, retained);
+    // Each row's exclusions are in trace order. Translate only as far as
+    // the next exclusion, skipping positions reserved by the saved import.
+    for (const item of projection.excluded) {
+      while (++positioned < selected.read + item.position) nextPosition();
       selected.excluded.push({
         ...item,
-        position: positions[item.position - 1]!,
+        position: nextPosition(),
         source_finding_id: row.sourceFindingId,
         ...(projection.read > 1 && {
           reason: `Retained trace ${item.position} in ${JSON.stringify(row.sourceFindingId)} (position in stored selection order): ${item.reason}`,
         }),
       });
+    }
+    selected.read += projection.read;
   }
   // A native source may account for additional input observations, and an agent
   // report may count a grouped occurrence once before its traces are expanded.
@@ -202,7 +209,13 @@ function prepareSource(
   }
   const sourceRepositories = distinctSourceRepositories(references);
   return prepareNormalizedPublication(
-    cloudSelection(rows, sourceRepositories, inspectorProjectMap, metadata),
+    cloudSelection(
+      rows,
+      sourceRepositories,
+      inspectorProjectMap,
+      workbench.retainedTraceCounts,
+      metadata,
+    ),
     { ...options, inspectorProjectMap },
     { ...dependencies, sourceRepositories },
     workbench,
@@ -271,6 +284,7 @@ async function prepareGroups(
           checkout: repository,
           findings,
           localSourceIds,
+          retainedTraceCounts: new Map(),
           record: receiptRecorder(rows, dependencies, localId),
         },
         importId === undefined ? undefined : stored,

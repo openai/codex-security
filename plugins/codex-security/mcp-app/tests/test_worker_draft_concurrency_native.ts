@@ -71,8 +71,10 @@ function pauseRename(t: TestContext, destination: string) {
   const blocked = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const rename = fs.rename;
+  let paused = false;
   t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
-    if (String(args[1]).startsWith(destination)) {
+    if (!paused && String(args[1]).startsWith(destination)) {
+      paused = true;
       blocked.resolve();
       await release.promise;
     }
@@ -81,30 +83,44 @@ function pauseRename(t: TestContext, destination: string) {
   return { blocked, release };
 }
 
-test("a blocked draft serializes the same worker’s writes while another worker publishes", async (t) => {
-  const root = await scan(t);
-  const first = await worker(t, root);
-  const other = await worker(t, root, "discovery-0002");
-  const { blocked, release } = pauseRename(
-    t,
-    path.join(first.output, "checkpoints") + path.sep,
+for (const destination of ["checkpoints" + path.sep, "threatmodel.md"]) {
+  test(
+    `a blocked ${destination} write queues newer drafts while another worker publishes`,
+    { timeout: 10_000 },
+    async (t) => {
+      const root = await scan(t);
+      const first = await worker(t, root);
+      const other = await worker(t, root, "discovery-0002");
+      const { blocked, release } = pauseRename(
+        t,
+        path.join(first.output, destination),
+      );
+      const pending = first.draft("first");
+      try {
+        await blocked.promise;
+        const next = first.draft("second");
+        const reply = await other.draft("other");
+        assert.equal(reply.isError, undefined);
+        assert.deepEqual(await other.findings(), ["other"]);
+        assert.match(
+          await fs.readFile(path.join(other.output, "threatmodel.md"), "utf8"),
+          /^# other\n/,
+        );
+        release.resolve();
+        assert.equal((await pending).isError, undefined);
+        assert.equal((await next).isError, undefined);
+        assert.deepEqual(await first.findings(), ["first", "second"]);
+        assert.match(
+          await fs.readFile(path.join(first.output, "threatmodel.md"), "utf8"),
+          /^# second\n/,
+        );
+      } finally {
+        release.resolve();
+        await pending;
+      }
+    },
   );
-  const pending = first.draft("first");
-  try {
-    await blocked.promise;
-    const next = first.draft("second");
-    const reply = await other.draft("other");
-    assert.equal(reply.isError, undefined);
-    assert.deepEqual(await other.findings(), ["other"]);
-    release.resolve();
-    assert.equal((await pending).isError, undefined);
-    assert.equal((await next).isError, undefined);
-    assert.deepEqual(await first.findings(), ["first", "second"]);
-  } finally {
-    release.resolve();
-    await pending;
-  }
-});
+}
 
 test("a failed worker write releases the next registered draft", async (t) => {
   const w = await worker(t, await scan(t));

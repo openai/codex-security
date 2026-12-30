@@ -360,6 +360,16 @@ describe("npm package tar listings", () => {
     );
   });
 
+  test("rejects an internal marker split between tar padding and the next header", async () => {
+    const name = "package/README.md";
+    const member = tarRecord(Buffer.from("Public contents."), { name });
+    member.write("go/", member.length - 3);
+    expectCheck(
+      await checkArchive(packageTar({ overrides: { [name]: member } })),
+      "internal reference",
+    );
+  });
+
   test("reports unexpected paths safely before expanding Brotli assets", async () => {
     const name = "package/unexpected\u001b]52;c;synthetic\u0007\u009b.br";
     const unexpected = tarRecord(Buffer.from("Malformed compressed bytes."), {
@@ -435,13 +445,25 @@ describe("npm package tar listings", () => {
     },
   );
 
+  const head = "a".repeat(40);
+  const clean = cleanCompressedPayload;
+  const marker = brotliCompressSync(Buffer.from("go/synthetic-reference"));
+  const trailing = Buffer.concat([clean, Buffer.from("extra")]);
   test.each([
-    ["Apache-2.0", "a".repeat(40), undefined],
-    ["MIT", "a".repeat(40), "expected public metadata"],
-    ["Apache-2.0", "b".repeat(40), "gitHead must match release commit"],
+    ["public", "Apache-2.0", head, clean, undefined],
+    ["license", "MIT", head, clean, "expected public metadata"],
+    [
+      "revision",
+      "Apache-2.0",
+      "b".repeat(40),
+      clean,
+      "gitHead must match release commit",
+    ],
+    ["private", "Apache-2.0", head, marker, "internal reference"],
+    ["trailing", "Apache-2.0", head, trailing, "trailing Brotli data"],
   ] as const)(
-    "validates metadata from a PAX manifest: %s, %s",
-    async (license, gitHead, error) => {
+    "validates a PAX manifest with a Unicode owner and a Brotli asset (%s)",
+    async (label, license, gitHead, contents, error) => {
       const path = "package/package.json";
       const manifest = JSON.stringify({
         name: "@openai/codex-security",
@@ -449,60 +471,30 @@ describe("npm package tar listings", () => {
         gitHead,
       });
       const bytes = Buffer.concat([
-        paxExtension({ path }),
+        paxExtension({
+          path,
+          uname: "Synthetic é owner",
+          gname: "Synthetic é group",
+        }),
         tarRecord(Buffer.from(manifest), { name: "package/placeholder.json" }),
       ]);
-      const checked = await checkArchive(
-        packageTar({ overrides: { [path]: bytes } }),
-        [],
-        {
-          // Invalid metadata can be rejected before invoking native tar.
-          ...(error ? { PATH: "" } : {}),
-          CODEX_SECURITY_EXPECTED_GIT_HEAD: "a".repeat(40),
-        },
-      );
-      expectCheck(checked, error);
-    },
-  );
-
-  test.each([
-    ["clean Brotli", cleanCompressedPayload, undefined],
-    [
-      "expanded marker",
-      brotliCompressSync(Buffer.from("go/synthetic-reference")),
-      "internal reference",
-    ],
-    [
-      "trailing bytes",
-      Buffer.concat([cleanCompressedPayload, Buffer.from("extra")]),
-      "trailing Brotli data",
-    ],
-  ] as const)(
-    "checks regular compressed assets: %s",
-    async (_label, contents, error) => {
       const name = "runtime.mjs.br";
       const member = tarRecord(contents, {
         name: `package/_bundled_plugin/${name}`,
       });
-      expectCheck(
-        await checkArchive(packageTar({ additionalRecords: [member] }), [name]),
-        error,
-      );
+      const env: NodeJS.ProcessEnv = { CODEX_SECURITY_EXPECTED_GIT_HEAD: head };
+      if (process.platform !== "win32")
+        env["LC_ALL"] =
+          process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
+      // The checker should reject bad metadata before calling tar.
+      if (label === "license" || label === "revision") env["PATH"] = "";
+      const packed = packageTar({
+        overrides: { [path]: bytes },
+        additionalRecords: [member],
+      });
+      expectCheck(await checkArchive(packed, [name], env), error);
     },
   );
-
-  test("preserves inherited character locale for Unicode PAX owners", async () => {
-    const owner = paxExtension({
-      uname: "Synthetic é owner",
-      gname: "Synthetic é group",
-    });
-    const env: NodeJS.ProcessEnv = {};
-    if (process.platform !== "win32")
-      env["LC_ALL"] = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
-    expectCheck(
-      await checkArchive(Buffer.concat([owner, packageTar()]), [], env),
-    );
-  });
 
   test.skipIf(process.platform === "win32")(
     "explains the missing tar option on Alpine",

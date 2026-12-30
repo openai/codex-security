@@ -1,5 +1,6 @@
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
+  cloudRepositoryUrlKey,
   repositoryUrlKey,
   validateExternalEvidence,
   type ExternalImportTarget,
@@ -7,7 +8,8 @@ import {
 import type { ImportedRepositoryReference } from "./external-import-models.js";
 import { asRecord, canonicalJson } from "./record.js";
 import {
-  calendarTimestampSeconds,
+  sourceFindingId,
+  sourceUpdatedAt,
   exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
@@ -21,21 +23,6 @@ import type {
   ExternalFindings as VendorFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-
-function sourceFindingId(value: unknown, target: ExternalImportTarget): string {
-  const id = text(value);
-  if (
-    !id ||
-    id.includes("\0") ||
-    (target === "cloud" && Buffer.byteLength(id) > 512)
-  )
-    throw new Error(
-      target === "cloud"
-        ? "Source finding id must contain 1–512 UTF-8 bytes and no NUL characters."
-        : "Source finding id must be nonempty and contain no NUL characters.",
-    );
-  return id;
-}
 
 /** Distinguish original Wiz package records from opaque SDK asset metadata. */
 export function isWizPackageFinding(
@@ -140,19 +127,18 @@ type InputRecord = {
 
 type RepositoryMetadata = Required<ImportedRepositoryReference>;
 
+type InventoryEntry = RepositoryMetadata & { platform: string | null };
+
 type FindingInput = {
   records: InputRecord[];
-  repositories: Map<string, RepositoryMetadata & { platform: string | null }>;
+  repositories: Map<string, InventoryEntry>;
 };
 
 // Wiz's documented inventory platform establishes custom GitHub host semantics.
 // Keep this context separate from the repository metadata published as evidence.
-function inventoryRepositoryUrlKey(
-  value: string,
-  platform: string | null | undefined,
-): string {
-  const key = repositoryUrlKey(value);
-  return platform === "GITHUB" ? key.toLowerCase() : key;
+function matchesInventory(value: string, { platform, url }: InventoryEntry) {
+  const key = platform === "GITHUB" ? cloudRepositoryUrlKey : repositoryUrlKey;
+  return value === url || key(value) === key(url);
 }
 
 function sourceRepository(
@@ -162,12 +148,7 @@ function sourceRepository(
   const id = text(repository?.["id"]);
   const inventory = id ? repositories.get(id) : undefined;
   const suppliedUrl = text(repository?.["url"]);
-  if (
-    suppliedUrl &&
-    inventory &&
-    inventoryRepositoryUrlKey(suppliedUrl, inventory.platform) !==
-      inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-  )
+  if (suppliedUrl && inventory && !matchesInventory(suppliedUrl, inventory))
     throw new Error(
       "The finding and repository inventory have conflicting repository URLs.",
     );
@@ -184,12 +165,7 @@ function sourceRepository(
 }
 
 function updatedAt(value: unknown, field: string): number | null {
-  const timestamp = text(value);
-  if (!timestamp) return null;
-  const seconds = calendarTimestampSeconds(timestamp);
-  if (!Number.isFinite(seconds) || seconds < 0)
-    throw new Error(`Wiz ${field} is not a valid timestamp.`);
-  return Math.floor(seconds);
+  return sourceUpdatedAt(text(value), `Wiz ${field} is not a valid timestamp.`);
 }
 
 // Empty code and configuration strings are meaningful vendor evidence.
@@ -341,56 +317,40 @@ function records(payload: unknown): FindingInput {
       "Wiz repository inventory has another page. Finish the selected inventory before publishing.",
     );
   if (Array.isArray(inventory?.["nodes"])) {
-    const entries = inventory["nodes"].flatMap((entry) => {
+    // A later platform hint can establish GitHub case rules. Defer comparing
+    // differing spellings until all hints are known.
+    const aliases: { id: string; url: string }[] = [];
+    for (const entry of inventory["nodes"]) {
       const node = asRecord(entry);
       const repository = asRecord(node?.["repository"]);
       const id = text(repository?.["id"]);
       const url = text(repository?.["url"]);
-      return id && url
-        ? [
-            {
-              id,
-              name: text(repository?.["name"]),
-              url,
-              platform: text(node?.["platform"]),
-            },
-          ]
-        : [];
-    });
-    // Resolve provider hints before comparing URLs, so duplicate row order cannot
-    // discard a known platform or reject a case variant before its GITHUB hint.
-    for (const entry of entries) {
-      const previous = repositories.get(entry.id);
-      if (
-        previous?.platform &&
-        entry.platform &&
-        previous.platform !== entry.platform
-      )
+      if (!id || !url) continue;
+      const name = text(repository?.["name"]);
+      const platform = text(node?.["platform"]);
+      const previous = repositories.get(id);
+      if (!previous) {
+        repositories.set(id, { id, name, url, platform });
+        continue;
+      }
+      if (previous.platform && platform && previous.platform !== platform)
         throw new Error(
-          `Repository inventory contains conflicting platforms for ${JSON.stringify(entry.id)}.`,
+          `Repository inventory contains conflicting platforms for ${JSON.stringify(id)}.`,
         );
-      repositories.set(entry.id, {
-        ...entry,
-        // Equivalent inventory aliases must produce the same evidence when the
-        // export reorders its rows. Keep a stable supplied URL and nonempty name.
-        url: previous && previous.url < entry.url ? previous.url : entry.url,
-        name:
-          previous?.name && (!entry.name || previous.name < entry.name)
-            ? previous.name
-            : entry.name,
-        platform: entry.platform ?? previous?.platform ?? null,
-      });
+      previous.platform ??= platform;
+      // Keep the same supplied URL and nonempty name regardless of input order.
+      if (name && (!previous.name || name < previous.name))
+        previous.name = name;
+      if (url !== previous.url) {
+        aliases.push({ id, url: url < previous.url ? previous.url : url });
+        if (url < previous.url) previous.url = url;
+      }
     }
-    for (const entry of entries) {
-      const resolved = repositories.get(entry.id)!;
-      if (
-        inventoryRepositoryUrlKey(entry.url, resolved.platform) !==
-        inventoryRepositoryUrlKey(resolved.url, resolved.platform)
-      )
+    for (const { id, url } of aliases)
+      if (!matchesInventory(url, repositories.get(id)!))
         throw new Error(
-          `Repository inventory contains conflicting URLs for ${JSON.stringify(entry.id)}.`,
+          `Repository inventory contains conflicting URLs for ${JSON.stringify(id)}.`,
         );
-    }
   }
   const collections = {
     vulnerabilityFindings: "sca",
@@ -429,12 +389,15 @@ function records(payload: unknown): FindingInput {
 }
 
 /** The source repository retained by a Wiz package finding or CSV row. */
-export function wizFindingRepository(
+function wizFindingRepository(
   evidence: VendorFinding["evidence"],
   target: ExternalImportTarget = "local",
+  input: "native" | "normalized" = "native",
 ): ExternalSourceRepository | undefined {
   const csvUrl = wizCsvRepositoryUrl(evidence);
   if (csvUrl) return { url: csvUrl, platform: "github" };
+  if (input === "normalized" && !isWizPackageFinding(evidence.source_data))
+    return;
   const asset = asRecord(evidence.source_data?.["vulnerableAsset"]);
   if (!asset || typeof asset["cloudProviderURL"] !== "string") return;
   const url = URL.parse(asset["cloudProviderURL"]);
@@ -461,6 +424,23 @@ export function wizFindingRepository(
   return { url: `${origin}/${owner}/${repository}`, platform: "github" };
 }
 
+/** @internal Repository claims belonging to one occurrence on either destination. */
+export function wizRepositoryClaims(
+  finding: VendorFinding,
+  target: ExternalImportTarget,
+  input: "native" | "normalized",
+  githubInventoryIds?: ReadonlySet<string>,
+) {
+  const native = wizFindingRepository(finding.evidence, target, input);
+  const url = finding.evidence.details?.repository?.url;
+  const typed: ExternalSourceRepository | undefined = url
+    ? githubInventoryIds?.has(finding.source_finding_id)
+      ? { url, platform: "github" }
+      : { url }
+    : undefined;
+  return { native, typed };
+}
+
 export async function readVendorFindings(
   path: string,
   target: ExternalImportTarget = "cloud",
@@ -477,18 +457,25 @@ export function normalizeWizJson(
 }
 
 function inventorySources(input: FindingInput, current: VendorFindings) {
-  return current.findings.flatMap(({ evidence }) => {
-    const repository = evidence.details?.repository;
-    const inventory = input.repositories.get(repository?.id ?? "");
-    // Forward provenance only for selected findings that match the inventory.
-    // Use the emitted spelling so typed evidence and reader hints share it.
-    return repository &&
-      inventory?.platform === "GITHUB" &&
-      inventoryRepositoryUrlKey(repository.url, inventory.platform) ===
-        inventoryRepositoryUrlKey(inventory.url, inventory.platform)
-      ? [{ url: repository.url, platform: "github" as const }]
-      : [];
-  });
+  const githubInventoryIds = new Set<string>();
+  const sourceRepositories = current.findings.flatMap(
+    ({ evidence, source_finding_id }) => {
+      const repository = evidence.details?.repository;
+      const inventory = input.repositories.get(repository?.id ?? "");
+      // Forward provenance only for selected findings that match the inventory.
+      // Use the emitted spelling so typed evidence and reader hints share it.
+      if (
+        repository &&
+        inventory?.platform === "GITHUB" &&
+        matchesInventory(repository.url, inventory)
+      ) {
+        githubInventoryIds.add(source_finding_id);
+        return [{ url: repository.url, platform: "github" as const }];
+      }
+      return [];
+    },
+  );
+  return { sourceRepositories, githubInventoryIds };
 }
 
 export async function readWizSelection(
@@ -497,7 +484,7 @@ export async function readWizSelection(
 ) {
   const input = await readFindingInput(path);
   const findings = normalizeFindings(input, target);
-  return { findings, sourceRepositories: inventorySources(input, findings) };
+  return { findings, ...inventorySources(input, findings) };
 }
 
 async function readFindingInput(path: string): Promise<FindingInput> {

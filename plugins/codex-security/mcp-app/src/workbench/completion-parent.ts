@@ -3,7 +3,11 @@ import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
 import { basename } from "node:path";
-import { contractJson, parseContractJson } from "../contract-json";
+import {
+  contractJson,
+  contractJsonDigest,
+  parseContractJson,
+} from "../contract-json";
 import { asRecord, isRecord } from "../record";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
@@ -351,7 +355,7 @@ export function captureParent(
       const name = path.slice("checkpoints/".length);
       if (!payload || name !== hash("sha256", inputs.get(path)!) + ".json")
         return;
-      const digest = hash("sha256", contractJson(payload));
+      const digest = contractJsonDigest(payload);
       if ((inputCheckpoint || name === checkpoint) && name !== digest + ".json")
         return;
       // Typed progress can arrive between accepting a Deep aggregate and

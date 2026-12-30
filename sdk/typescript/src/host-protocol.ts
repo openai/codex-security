@@ -1,5 +1,6 @@
-import { createInterface } from "node:readline";
-import { isErrored, type Readable, Transform, Writable } from "node:stream";
+import { parseUniqueJson } from "./json-keys.ts";
+import { recordFrames } from "./record-lines.ts";
+import { isErrored, type Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { z } from "zod";
 
@@ -114,36 +115,8 @@ export async function runHostProtocol(
     complete(2);
     stream?.destroy();
   };
-  // readline alone silently substitutes U+FFFD in request IDs and paths.
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  const decode = (chunk?: Buffer) => {
-    try {
-      return decoder.decode(chunk, { stream: chunk !== undefined });
-    } catch {
-      fail(-32700, "Invalid UTF-8.");
-      return "";
-    }
-  };
-  const decoded = new Transform({
-    transform(chunk: Buffer, _encoding, done) {
-      // Deliver each complete record before decoding the next. An invalid
-      // suffix must not discard a receipt that arrived in the same read.
-      let start = 0;
-      for (let i = 0; i < chunk.length; i++) {
-        if (chunk[i] !== 10 && chunk[i] !== 13) continue;
-        this.push(decode(chunk.subarray(start, i + 1)));
-        start = i + 1;
-      }
-      done(null, decode(chunk.subarray(start)));
-    },
-    flush: (done) => done(null, decode()),
-  });
+  const frames = recordFrames(input, () => fail(-32700, "Invalid UTF-8."));
   let activeRun: Promise<void> | undefined;
-  const lines = createInterface({
-    input: decoded,
-    crlfDelay: Infinity,
-    terminal: false,
-  });
   const send = async (message: object, onFlushed?: () => void) => {
     // Optional metadata rides the required write. It never opens another
     // process or stream and cannot hold the protocol open at exit.
@@ -232,14 +205,13 @@ export async function runHostProtocol(
   input.on("close", disconnected);
   // Detach on first delivery because destroying native stdout can emit close again.
   stream?.once("close", outputClosed).once("finish", outputClosed);
-  lines.on("close", disconnected);
-  lines.on("error", inputError);
+  frames.on("finish", disconnected).on("error", inputError);
   output.on?.("error", outputError);
   signal?.addEventListener("abort", interrupted, { once: true });
-  lines.on("line", (line) => {
+  const onLine = (line: string) => {
     let message: unknown;
     try {
-      message = JSON.parse(line);
+      message = parseUniqueJson(line);
     } catch {
       fail(-32700, "Invalid JSON.");
       return;
@@ -350,9 +322,10 @@ export async function runHostProtocol(
     else if ("reviewPending" in reply.data)
       execution.resolve(new PendingReviewSubmission(reply.data.result));
     else execution.resolve(reply.data.result);
-  });
+  };
+  frames.on("data", onLine);
   if (signal?.aborted) interrupted();
-  else input.pipe(decoded);
+  else input.pipe(frames);
   if (input.readableEnded || input.destroyed) disconnected();
   try {
     const code = await completion;
@@ -370,12 +343,12 @@ export async function runHostProtocol(
     }
     return code;
   } finally {
-    lines.removeAllListeners("line");
-    lines.removeListener("close", disconnected);
-    lines.removeListener("error", inputError);
-    lines.close();
-    input.unpipe(decoded);
-    decoded.destroy();
+    input.unpipe(frames);
+    frames
+      .off("data", onLine)
+      .off("finish", disconnected)
+      .off("error", inputError)
+      .destroy();
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);

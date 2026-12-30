@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, parse, relative, sep } from "node:path";
 import { regexes } from "zod/v4/core";
 import { isRecord } from "./record.js";
 
@@ -11,7 +11,7 @@ export function sessionStartedAt(timestamp: unknown): number | null {
 export function sessionOwnsTurn(
   session: { threadId: string | null; startedAt: number | null },
   payload: Readonly<Record<string, unknown>>,
-  timestamp?: unknown,
+  timestamp: unknown,
 ): boolean {
   // Fresh Codex worker thread/turn IDs share a same-process monotonic UUIDv7 generator.
   const threadOrder = uuid7Order(session.threadId);
@@ -28,6 +28,14 @@ export function sessionOwnsTurn(
 function uuid7Order(value: unknown): bigint | null {
   if (typeof value !== "string" || !regexes.uuid7.test(value)) return null;
   return BigInt(`0x${value.replaceAll("-", "")}`);
+}
+
+/** A saved cwd must identify a directory independently of the reader's cwd or drive. */
+export function sessionWorkingDirectory(cwd: unknown): string | null {
+  if (typeof cwd !== "string" || !isAbsolute(cwd)) return null;
+  return process.platform === "win32" && parse(cwd).root.length === 1
+    ? null
+    : cwd;
 }
 
 export function sessionParentThreadId(

@@ -983,10 +983,9 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
         reviewState: { surfaces: [], deferred: [] },
       },
     });
-    const { scan } = await command("complete-scan", {
-      scanId,
-      costJson: JSON.stringify({ usage: live }),
-    });
+    // An explicit validator is a parent even when its directory is indexed.
+    assert.equal(live.byRole.parent.totalTokens, validationThreadId ? 40 : 10);
+    const { scan } = await command("complete-scan", { scanId });
     for (const usage of [live, scan.usage]) {
       assert.equal(usage.coverage, "complete");
       assert.equal(usage.totalTokens, total);

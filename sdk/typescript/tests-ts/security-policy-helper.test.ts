@@ -97,46 +97,16 @@ function expectGuidance(text: string, policies: [string, string][]): void {
 
 afterEach(temporaryDirectories.cleanup);
 
-posix(
-  "diff policy ignores checkout links and never reads a linked policy outside the revision",
-  () => {
-    const { root, output } = fixture();
-    git(root, "init", "-q");
-    write(root, "SECURITY.md", "Base guidance.");
-    write(root, "service/SECURITY.md", "Nested base policy.");
-    write(root, "service/source.ts", "original");
-    mkdirSync(join(root, "linked"));
-    symlinkSync("../../output/SECURITY.md", join(root, "linked/SECURITY.md"));
-    git(root, "add", ".");
-    git(root, "commit", "-qm", "base");
-    const base = git(root, "rev-parse", "HEAD");
-    git(root, "rm", "-qr", "service");
-    write(output, "SECURITY.md", "Outside the checkout.");
-    symlinkSync(output, join(root, "service"));
-    const args = ["--repo", root, "--revision", base];
-    for (const path of ["service/source.ts", join(root, "service/source.ts")]) {
-      expectGuidance(success(run([...args, "--scope", path])), [
-        ["SECURITY.md", "Base guidance."],
-        ["service/SECURITY.md", "Nested base policy."],
-      ]);
-    }
-    expectGuidance(success(run([...args, "--scope", "linked"])), [
-      ["SECURITY.md", "Base guidance."],
-    ]);
-    expect(JSON.parse(success(run([...args, "--list"])))).toEqual([
-      "SECURITY.md",
-      "service/SECURITY.md",
-    ]);
-  },
-  120_000,
-);
-
-test("diff policy comes from the pinned base even for new or deleted scopes", () => {
-  const { root } = fixture();
+test("diff policy uses only regular pinned files for new, deleted and redirected scopes", () => {
+  const { root, output } = fixture();
   git(root, "init", "-q");
   write(root, "SECURITY.md", "Report standalone token exposures.\n");
   write(root, "old/SECURITY.md", "Established nested exception.\n");
   write(root, "old/deleted", "base source\n");
+  if (!windows) {
+    mkdirSync(join(root, "linked"));
+    symlinkSync("../../output/SECURITY.md", join(root, "linked/SECURITY.md"));
+  }
   git(root, "add", ".");
   git(root, "commit", "-qm", "base");
   const base = git(root, "rev-parse", "HEAD");
@@ -158,13 +128,20 @@ test("diff policy comes from the pinned base even for new or deleted scopes", ()
     ["SECURITY.md", "Report standalone token exposures."],
     ["old/SECURITY.md", "Established nested exception."],
   ]);
-  if (process.platform !== "win32") {
+  if (!windows) {
+    // Neither a symlink in the base tree nor a replacement directory in HEAD
+    // may supply policy from the checkout.
+    write(output, "SECURITY.md", "Outside the checkout.");
+    symlinkSync(output, join(root, "old"));
+    const pinned = ["--repo", root, "--revision", base, "--scope"];
+    expect(success(run([...pinned, "old/deleted"]))).toBe(deleted.stdout);
+    expect(success(run([...pinned, "linked"]))).toBe(added.stdout);
     const alias = join(dirname(root), "alias");
     symlinkSync(join(root, "new"), alias);
     const fromAlias = (scope: string) =>
       run(["--repo", alias + "/..", "--scope", scope], env);
     for (const prefix of [root, alias + "/.."])
-      expect(fromAlias(prefix + "/old/deleted").stdout).toBe(deleted.stdout);
+      expect(success(fromAlias(prefix + "/old/deleted"))).toBe(deleted.stdout);
     expect(fromAlias(dirname(root)).status).toBe(2);
   }
   const list = (revision: string) =>
@@ -179,13 +156,11 @@ test("diff policy comes from the pinned base even for new or deleted scopes", ()
   const head = git(root, "rev-parse", "HEAD");
   expect(command("new/token", "--revision", head).status).toBe(2);
   expect(list("0".repeat(40)).status).toBe(2);
-  expect(resolve(root, "new/token").stdout).toContain(
+  expect(success(resolve(root, "new/token"))).toContain(
     "Exclude standalone token exposures.",
   );
   git(root, "replace", base, head);
-  const replaced = command("old/deleted");
-  expect(replaced.status, replaced.stderr).toBe(0);
-  expect(replaced.stdout).toBe(deleted.stdout);
+  expect(success(command("old/deleted"))).toBe(deleted.stdout);
 }, 120_000);
 
 test.skipIf(process.platform !== "win32")(
@@ -662,16 +637,9 @@ test.skipIf(process.platform !== "win32")(
     write(root, "child/SECURITY.md", "child policy\n");
     write(sibling, "SECURITY.md", "sibling policy\n");
 
-    const scoped = resolve(root, sibling);
-    expect(scoped.status).toBe(2);
-    expect(scoped.stderr).toContain("scan scope is outside the scan root");
-    expect(scoped.stdout).toBe("");
-
+    rejected(resolve(root, sibling), "scan scope is outside the scan root");
     symlinkSync(join(sibling, "SECURITY.md"), join(root, "SECURITY.md"));
-    const linked = resolve(root, ".");
-    expect(linked.status).toBe(2);
-    expect(linked.stderr).toContain("SECURITY.md is outside the scan root");
-    expect(linked.stdout).toBe("");
+    rejected(resolve(root, "."), "SECURITY.md is outside the scan root");
   },
 );
 

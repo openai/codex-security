@@ -1,7 +1,15 @@
 import { posix } from "node:path";
-import { isMap, isPair, isScalar, parseDocument, visit } from "yaml";
+import {
+  isMap,
+  isPair,
+  isScalar,
+  parseDocument,
+  visit,
+  type YAMLMap,
+} from "yaml";
 import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
+import { parseUniqueJson } from "./json-keys.js";
 import { asRecord, isRecord } from "./record.js";
 
 // Private tarball servers can use the same generic packages/ layout.
@@ -35,9 +43,29 @@ function registryTarball(url: unknown, pin: PackagePin) {
   );
 }
 
-export function npmPackages(text: string) {
-  const lock = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
+export function npmPackages(text: string, excerpt = false, file?: Buffer) {
+  if (excerpt) {
+    text = text.trim().replace(/,$/u, "");
+    if (text.startsWith('"')) text = `{${text}}`;
+  }
+  let lock = asRecord(parseUniqueJson(text.replace(/^\uFEFF/u, "")));
   if (!lock) throw new Error("Expected an npm lockfile.");
+  if (excerpt && !("packages" in lock)) {
+    // Workspace keys can look exactly like v1 dependency names. Only a
+    // dependency graph without a modern packages map can prove a legacy pin.
+    if (Object.keys(lock).some((path) => path.includes("node_modules/")))
+      lock = { packages: lock };
+    else {
+      const document = file
+        ? asRecord(
+            parseUniqueJson(file.toString("utf8").replace(/^\uFEFF/u, "")),
+          )
+        : lock;
+      if (!document || "packages" in document || !("dependencies" in document))
+        return [];
+      if (!("dependencies" in lock)) lock = { dependencies: lock };
+    }
+  }
   const pins: PackagePin[] = [];
   const legacy = !("packages" in lock);
   function read(entries: unknown) {
@@ -84,115 +112,240 @@ function pnpmRelease(id: string) {
   if (hosted) return { pin: hosted, registry: host.toLowerCase() };
 }
 
-// Direct installs use name@URL and put the release version in the package
-// record. Importer and snapshot references alone cannot identify the release.
-function pnpmCdnPin(id: string, records: unknown[]) {
+// Direct installs use name@URL. Only a package row with the exact version
+// and tarball proves the release. Inspect YAML fields before they collapse.
+function pnpmCdnPin(id: string, rows: unknown[]) {
   const at = id.indexOf("@https://");
   if (at < 1) return;
   const name = id.slice(0, at);
   const url = id.slice(at + 1);
-  const version = asRecord(records[0])?.["version"];
+  if (URL.parse(url)?.host !== "cdn.npmmirror.com") return;
+  for (const row of rows) {
+    if (!isMap(row)) return;
+    const source = row.get("resolution");
+    if (
+      repeatedField(row, "name") ||
+      repeatedField(row, "version") ||
+      repeatedField(row, "resolution") ||
+      (isMap(source) && repeatedField(source, "tarball"))
+    )
+      return null;
+  }
+  const version = isMap(rows[0]) ? rows[0].get("version") : undefined;
   const [pin] = packageRelease("npm", { name, version });
   if (!pin || !matchesNpmmirror(url, pin)) return;
-  for (const record of records) {
+  for (const row of rows) {
     if (
-      !isRecord(record) ||
-      (record["name"] !== undefined && record["name"] !== name) ||
-      record["version"] !== pin.version ||
-      asRecord(record["resolution"])?.["tarball"] !== url
+      !isMap(row) ||
+      (row.has("name") && row.get("name") !== name) ||
+      row.get("version") !== pin.version ||
+      row.getIn(["resolution", "tarball"]) !== url
     )
       return;
   }
   return pin;
 }
 
+type PnpmGroup = { pin: PackagePin; sources: unknown[]; repeated: number };
+
+// Inspect pairs before get() or toJSON() can discard conflicting fields.
+function repeatedField(map: YAMLMap, name: string) {
+  let found = false;
+  for (const { key } of map.items) {
+    if (String(key) !== name) continue;
+    if (found) return true;
+    found = true;
+  }
+  return false;
+}
+
+function pnpmGroup(
+  groups: Map<string, PnpmGroup>,
+  id: string,
+  pin: PackagePin,
+) {
+  let group = groups.get(id);
+  if (!group) groups.set(id, (group = { pin, sources: [], repeated: 0 }));
+  return group;
+}
+
+// Peer variants share a release. Distinct registry hosts can supply independent copies.
+function releaseId({
+  registry,
+  pin,
+}: NonNullable<ReturnType<typeof pnpmRelease>>) {
+  return registry + pin.name + "@" + pin.version;
+}
+
+function resolution(value: unknown) {
+  if (isMap(value) && value.has("resolution")) {
+    const source = value.get("resolution");
+    const unique =
+      isMap(source) &&
+      !repeatedField(value, "resolution") &&
+      new Set(source.items.map(({ key }) => String(key))).size ===
+        source.items.length;
+    return unique ? source.toJSON() : null;
+  }
+}
+
+function pnpmDocuments(text: string, shard: boolean) {
+  // pnpm 11 can prepend a separate environment lockfile for config dependencies.
+  const docs =
+    !shard && /^\uFEFF?---\r?\n/u.test(text)
+      ? text.split(/(?<=\n)---\r?\n/u, 3)
+      : [text];
+  if (docs.length > 2)
+    throw new Error("Unexpected extra pnpm lockfile document.");
+  if (docs[1] === "") docs.pop();
+  return docs;
+}
+
+function parsePnpm(text: string) {
+  // Pairwise YAML duplicate-key checking is quadratic on large package maps.
+  const doc = parseDocument(text, {
+    schema: "failsafe",
+    prettyErrors: false,
+    uniqueKeys: false,
+  });
+  if (doc.errors.length) throw doc.errors[0];
+  if (text.includes("*"))
+    visit(doc, {
+      Alias() {
+        throw new Error("Unexpected pnpm lockfile alias.");
+      },
+    });
+  if (!isMap(doc.contents)) throw new Error("Expected a pnpm lockfile.");
+  if (repeatedField(doc.contents, "packages"))
+    throw new Error("Found multiple pnpm package maps.");
+  return doc.contents;
+}
+
 // A citation can include package keys, importer versions, or just one entry.
-export function pnpmVersions(name: string, excerpt: string) {
-  const packages = new Map<string, { pin: PackagePin; records: unknown[] }>();
-  const direct = new Map<string, unknown[]>();
-  visit(parseDocument(excerpt, { schema: "failsafe" }), {
-    Pair(_, { key, value }, path) {
-      if (!isScalar(key) || typeof key.value !== "string") return;
-      const parent = path.at(-2);
-      const section = isPair(parent) ? String(parent.key) : undefined;
-      const fragment = path.length === 2;
-      const source = isMap(value) ? value.get("resolution") : undefined;
-      let release;
-      if (key.value === name) {
-        if (
-          !fragment &&
-          !["dependencies", "devDependencies", "optionalDependencies"].includes(
-            section ?? "",
-          )
-        )
-          return;
-        if (!isMap(value) && !isScalar(value)) return;
-        const id = isMap(value) ? value.get("version") : value.value;
-        if (typeof id !== "string") return;
-        release = pnpmRelease(name + "@" + id) ?? pnpmRelease(id);
-      } else {
-        if (fragment) {
-          // Without a section header, a registry ID could be a workspace path.
+export function pnpmVersions(
+  name: string,
+  excerpt: string,
+  shard?: string,
+  file?: Buffer,
+  startLine = 1,
+) {
+  function releases(text: string) {
+    const packages = new Map<string, PnpmGroup>();
+    const direct = new Map<string, unknown[]>();
+    visit(parsePnpm(text), {
+      Pair(_, { key, value }, path) {
+        if (!isScalar(key) || typeof key.value !== "string") return;
+        const parent = path.at(-2);
+        const section = isPair(parent) ? String(parent.key) : undefined;
+        const fragment = path.length === 1;
+        const specifier =
+          fragment && isMap(value) ? value.get("specifier") : undefined;
+        let release;
+        const dependency =
+          !shard &&
+          (fragment
+            ? key.value === name ||
+              specifier === "npm:" + name ||
+              (typeof specifier === "string" &&
+                specifier.startsWith("npm:" + name + "@"))
+            : [
+                "dependencies",
+                "devDependencies",
+                "optionalDependencies",
+              ].includes(section ?? ""));
+        if (dependency) {
+          if (!isMap(value) && !isScalar(value)) return;
+          const id = isMap(value) ? value.get("version") : value.value;
+          if (typeof id !== "string") return;
+          if (key.value !== name && !id.includes(name)) return;
+          release =
+            key.value === name
+              ? (pnpmRelease(name + "@" + id) ?? pnpmRelease(id))
+              : pnpmRelease(id);
+          if (release?.pin.name !== name) return;
+          const importer = path.at(-1);
+          if (isMap(importer) && repeatedField(importer, key.value)) return;
           if (
-            !key.value.startsWith("/") &&
-            !key.value.startsWith(name + "@") &&
-            !isMap(source)
+            isMap(value) &&
+            (repeatedField(value, "version") ||
+              repeatedField(value, "specifier"))
           )
             return;
-        } else if (
-          path.length !== 4 ||
-          (section !== "packages" && section !== "snapshots")
-        )
-          return;
-        if (
-          section !== "snapshots" &&
-          key.value.startsWith(name + "@https://")
-        ) {
-          let records = direct.get(key.value);
-          if (!records) direct.set(key.value, (records = []));
-          records.push(isMap(value) ? value.toJSON() : null);
-          return;
+        } else {
+          if (fragment) {
+            // Without a section header, a registry ID could be a workspace path.
+            if (
+              !shard &&
+              !key.value.startsWith("/") &&
+              !key.value.startsWith(name + "@") &&
+              !(isMap(value) && isMap(value.get("resolution")))
+            )
+              return;
+          } else if (
+            path.length !== 3 ||
+            (section !== "packages" && section !== "snapshots")
+          )
+            return;
+          if (
+            section !== "snapshots" &&
+            shard !== "snapshots" &&
+            key.value.startsWith(name + "@https://")
+          ) {
+            let rows = direct.get(key.value);
+            if (!rows) direct.set(key.value, (rows = []));
+            rows.push(value);
+            return;
+          }
+          release = pnpmRelease(key.value);
         }
-        release = pnpmRelease(key.value);
-      }
-      if (release?.pin.name !== name) return;
-      const { registry, pin } = release;
-      // A bare importer version uses the default registry. Peer suffixes
-      // vary across snapshots, but do not change the underlying release.
-      const id = registry + pin.version;
-      let entry = packages.get(id);
-      if (!entry) packages.set(id, (entry = { pin, records: [] }));
-      if (source !== undefined)
-        entry.records.push({
-          resolution: isMap(source) ? source.toJSON() : null,
-        });
-    },
-  });
-  for (const [id, records] of direct) {
-    const pin = pnpmCdnPin(id, records);
-    if (pin) packages.set(id, { pin, records });
+        if (release?.pin.name !== name) return;
+        const group = pnpmGroup(packages, releaseId(release), release.pin);
+        if (isMap(value)) group.sources.push(resolution(value));
+        // An excerpt can end with a bare ID, but a scalar is not a package row.
+        if (
+          !dependency &&
+          !isMap(value) &&
+          !(isScalar(value) && value.value === "")
+        )
+          group.sources.push(null);
+      },
+    });
+    for (const [id, rows] of direct) {
+      const pin = pnpmCdnPin(id, rows);
+      if (pin)
+        packages.set(id, { pin, sources: rows.map(resolution), repeated: 0 });
+    }
+    const valid = new Map<string, string>();
+    for (const [id, { pin, sources }] of packages)
+      if (mergedRegistrySource(sources, pin)) valid.set(id, pin.version);
+    return valid;
   }
-  // References cannot override a contradictory source for the same ID.
+
   const versions = new Set<string>();
-  for (const { pin, records } of packages.values())
-    if (mergedRegistrySource(records, pin)) versions.add(pin.version);
+  const documents = pnpmDocuments(file?.toString("utf8") ?? excerpt, !!shard);
+  // The environment and project can lock different copies of the same release.
+  let index =
+    documents.length === 2 && startLine >= documents[0]!.split("\n").length
+      ? 1
+      : 0;
+  for (const text of pnpmDocuments(excerpt, !!shard)) {
+    const cited = releases(text);
+    const document = documents[index++];
+    if (!cited.size || document === undefined) continue;
+    // Check uncited resolutions before discarding registry and peer identity.
+    // A different registry's copy of the same version cannot prove this pin.
+    const locked = text === document ? cited : releases(document);
+    for (const [id, version] of cited)
+      if (locked.get(id) === version) versions.add(version);
+  }
   return [...versions];
 }
 
 type Warn = (message: string) => void;
 
 export function pnpmPackages(text: string, shard = false, warn?: Warn) {
-  // pnpm 11 can prepend an environment lockfile for config dependencies.
-  // Both YAML documents have their own packages section.
-  const [first, project, extra] =
-    !shard && /^\uFEFF?---\r?\n/u.test(text)
-      ? text.split(/(?<=\n)---\r?\n/u, 3)
-      : [text];
-  if (extra !== undefined)
-    throw new Error("Unexpected extra pnpm lockfile document.");
-  const pins = pnpmDocument(first!, shard, warn);
   return distinctReleases(
-    project ? pins.concat(pnpmDocument(project, shard, warn)) : pins,
+    pnpmDocuments(text, shard).flatMap((doc) => pnpmDocument(doc, shard, warn)),
   );
 }
 
@@ -206,64 +359,67 @@ function pnpmDocument(text: string, shard: boolean, warn?: Warn) {
     const end = text.search(/\n[^\s#]/u);
     if (end !== -1) text = text.slice(0, end + 1);
   }
-  // YAML's pairwise duplicate-key check is quadratic on large package maps.
-  const document = parseDocument(text, {
-    schema: "failsafe",
-    prettyErrors: false,
-    uniqueKeys: false,
-  });
-  if (document.errors.length) throw document.errors[0];
-  let map = document.contents;
-  if (!isMap(map)) throw new Error("Expected a pnpm lockfile.");
-  const noAliases = { maxAliasCount: 0 };
-  const lock = document.toJS(noAliases);
-  if (!shard) {
-    const roots = map.items.filter(({ key }) => String(key) === "packages");
-    if (roots.length > 1) throw new Error("Found multiple pnpm package maps.");
-    if (!roots.length) return [];
-    map = roots[0]!.value;
-    if (!isMap(map)) throw new Error("Expected a pnpm package map.");
-  }
+  const root = parsePnpm(text);
+  if (!shard && !root.has("packages")) return [];
+  const map = shard ? root : root.get("packages", true);
+  if (!isMap(map)) throw new Error("Expected a pnpm package map.");
 
-  // YAML conversion keeps the last value. Only inspect pairs when keys collapsed.
-  const entries = Object.entries(shard ? lock : lock.packages);
-  const duplicates = map.items.length !== entries.length;
-  if (duplicates && !warn) throw new Error("Found duplicate pnpm package IDs.");
-  const groups = duplicates
-    ? Map.groupBy(map.items, ({ key }) => String(key))
-    : undefined;
-
-  const pins: PackagePin[] = [];
+  const groups = new Map<string, PnpmGroup>();
   let repeated = 0;
   let skipped = 0;
-  for (const [id, entry] of entries) {
-    let source: Record<string, unknown> | undefined;
-    const pairs = groups?.get(id);
+  let conflicts = 0;
+  for (const [id, entries] of Map.groupBy(map.items, ({ key }) =>
+    String(key),
+  )) {
+    const duplicate = entries.length > 1;
+    if (duplicate) {
+      if (!warn) throw new Error("Found duplicate pnpm package IDs.");
+      repeated++;
+    } else if (!isMap(entries[0]!.value)) {
+      throw new Error("Expected a pnpm package record.");
+    }
+    const release = pnpmRelease(id);
     const pin =
-      pnpmRelease(id)?.pin ??
+      release?.pin ??
       pnpmCdnPin(
         id,
-        pairs?.map((p) => p.value?.toJS(document, noAliases)) ?? [entry],
+        entries.map((p) => p.value),
       );
-    if (pairs && pairs.length > 1) {
-      repeated++;
-      const records = pairs.map((p) => p.value?.toJS(document, noAliases));
-      source = pin && mergedRegistrySource(records, pin);
-      if (!pin || !source) {
-        skipped++;
-        continue;
-      }
-    } else {
-      if (!isRecord(entry)) throw new Error("Expected a pnpm package record.");
-      if (!pin || !registryResolution(entry["resolution"], pin)) continue;
-      source = asRecord(entry["resolution"]);
+    if (!pin) {
+      if (duplicate) skipped++;
+      else if (pin === null) conflicts++;
+      continue;
     }
+    const group = pnpmGroup(groups, release ? releaseId(release) : id, pin);
+    if (duplicate) group.repeated++;
+    const sources = entries.map(({ value }) =>
+      isMap(value) ? resolution(value) : null,
+    );
+    // Only the same package ID can supply a missing registry for its tarball.
+    const source = duplicate
+      ? mergedRegistrySource(sources, pin)
+      : asRecord(sources[0]);
     if (
       registryRelativeTarball(source?.["tarball"], pin) &&
       !identifiesPublicNpm(id, source?.["registry"])
     )
-      pin.unverifiedPnpmRegistry = true;
-    pins.push(pin);
+      group.pin.unverifiedPnpmRegistry = true;
+    for (const row of sources) if (row !== undefined) group.sources.push(row);
+  }
+  const pins: PackagePin[] = [];
+  for (const { pin, sources, repeated } of groups.values()) {
+    if (mergedRegistrySource(sources, pin)) pins.push(pin);
+    else if (repeated) skipped += repeated;
+    else if (
+      sources.includes(null) ||
+      (sources.length > 1 &&
+        sources.some((s) => mergedRegistrySource([s], pin)))
+    )
+      conflicts++;
+  }
+  if (conflicts) {
+    if (!warn) throw new Error("Ambiguous pnpm release sources.");
+    warn(`Ambiguous pnpm release sources, ${conflicts} skipped.`);
   }
   if (repeated)
     warn?.(
@@ -338,11 +494,9 @@ function normalizedSourceValue(key: string, value: string) {
 
 // Peer and development flags do not identify a release. pnpm can omit the
 // tarball URL, but two explicit values for the same field must agree.
-function mergedRegistrySource(records: unknown[], pin: PackagePin) {
+function mergedRegistrySource(sources: unknown[], pin: PackagePin) {
   const known: Record<string, string> = {};
-  for (const record of records) {
-    if (!isRecord(record)) return;
-    const source = record["resolution"];
+  for (const source of sources) {
     if (source === undefined) continue;
     if (!isRecord(source) || !registryResolution(source, pin)) return;
     for (const key of ["integrity", "tarball", "registry"]) {

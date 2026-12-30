@@ -1,6 +1,5 @@
 import { expectCliExit } from "./support/cli-expect.js";
 import { runHostCli } from "./support/host-cli.mjs";
-import { ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { hash } from "node:crypto";
@@ -129,6 +128,7 @@ async function fixture(
 async function writeDraft(
   request: ScanExecutionRequest,
   receiptRefs: string[] = [],
+  disposition = "no_issue_found",
 ) {
   const directory = request.runtime.outputDirectory;
   const mode =
@@ -143,7 +143,7 @@ async function writeDraft(
       {
         id: "fixture",
         label: "Synthetic scope fixture",
-        disposition: "no_issue_found",
+        disposition,
         receiptRefs,
         notes: "Synthetic test only.",
       },
@@ -168,7 +168,6 @@ async function writeDraft(
   };
   for (const [name, document] of Object.entries(documents))
     await writeJson(join(directory, name), document);
-  return reviewState;
 }
 
 function receipt(
@@ -338,6 +337,7 @@ const sealedScopes = [
     paths: [
       "./service-b/",
       "service-b",
+      "service-a",
       "service-a/index.ts",
       "app/[slug]/page.tsx",
       "reports/a,b.ts",
@@ -346,6 +346,7 @@ const sealedScopes = [
     normalized: [
       "app/[slug]/page.tsx",
       "reports/a,b.ts",
+      "service-a",
       "service-a/index.ts",
       "service-b",
       "~",
@@ -354,15 +355,11 @@ const sealedScopes = [
     reported: [
       String.raw`app/\[slug\]/page.tsx`,
       '`"reports/a,b.ts"`',
+      "service-a",
       "service-a/index.ts",
       "service-b",
       "~",
     ],
-  },
-  {
-    name: "a folder and a file in that folder",
-    paths: ["service-a", "service-a/index.ts"],
-    files: [],
   },
   ...(process.platform === "win32"
     ? []
@@ -391,7 +388,7 @@ const sealedScopes = [
 
 test.each(sealedScopes)(
   "hosted $name scope is retained in sealed artifacts and hashes",
-  async ({ paths, normalized = paths, files, reported = normalized }) => {
+  async ({ paths, normalized = paths, files, reported }) => {
     const input = await fixture(files);
     input.scope = { paths };
     const executor = draftExecutor();
@@ -426,7 +423,7 @@ test.each(sealedScopes)(
       join(result.outputDirectory, "report.md"),
       "utf8",
     );
-    for (const path of reported) expect(report).toContain(path);
+    expect(report).toContain(reported.join(", "));
     expect(report).not.toContain("service-c");
     for (const artifact of result.artifacts) {
       const data = await readFile(join(result.outputDirectory, artifact.path));
@@ -717,25 +714,6 @@ test.each(["missing", "invalid"] as const)(
   },
 );
 
-test("sealed review with follow-up diagnostics remains completed", async () => {
-  const result = await runHostedScan(await fixture(), {
-    executor: draftExecutor(async (request) => {
-      const file = join(request.runtime.outputDirectory, "scan-manifest.json");
-      const manifest = await readJson<{
-        scan: { reviewState: Awaited<ReturnType<typeof writeDraft>> };
-      }>(file);
-      const [surface] = manifest.scan.reviewState.surfaces;
-      ok(surface);
-      surface.disposition = "needs_follow_up";
-      await writeJson(file, manifest);
-    }),
-  });
-  expect(result.status).toBe("completed");
-  expect(result.artifacts.map((artifact) => artifact.path)).not.toContain(
-    "coverage.json",
-  );
-});
-
 test.each([
   "scan-manifest.json",
   "findings.json",
@@ -865,6 +843,7 @@ test.each([false, true])(
   async (prebound) => {
     const input = await fixture();
     const owner = "executor-thread";
+    let reply!: ScanExecutionResult;
     const result = await runHostedScan(input, {
       executor: {
         async run(request) {
@@ -916,17 +895,36 @@ test.each([false, true])(
           expect(await tool.draft("other-thread")).toMatchObject({
             isError: true,
           });
-          return receipt(request);
+          reply = receipt(request);
+          return reply;
         },
       },
     });
     expect(result.status, JSON.stringify(result)).toBe("completed");
+    reply.sessionId = "changed";
     expect(result.execution?.sessionId).toBe("host-session");
     expect(result.artifacts.map(({ path }) => path)).toContain("report.md");
     expect((await hostedHistory(input, result.scanId!))["scan"]).toMatchObject({
       scanId: result.scanId,
       continuationThreadId: owner,
     });
+    // Receipts hash the MCP checkpoint bytes, even when the source digest is canonicalized.
+    const { scan } = await readJson<{
+      scan: { preservedSources: Record<string, string> };
+    }>(join(input.outputDirectory, "scan-manifest.json"));
+    let differs = false;
+    for (const [path, canonical] of Object.entries(scan.preservedSources)) {
+      if (!path.startsWith("checkpoints/")) continue;
+      const data = await readFile(join(input.outputDirectory, path));
+      const sha256 = hash("sha256", data);
+      expect(result.artifacts).toContainEqual({
+        path,
+        sha256,
+        bytes: data.length,
+      });
+      differs ||= sha256 !== canonical;
+    }
+    expect(differs).toBe(true);
   },
 );
 
@@ -1005,51 +1003,6 @@ test.each([false, true])(
   },
 );
 
-test("hosted receipts preserve the session and hash MCP checkpoints as written", async () => {
-  const { saveScanDraftCheckpoint } = await import(
-    new URL(
-      "../../../plugins/codex-security/mcp-app/src/artifact-scan-draft.ts",
-      import.meta.url,
-    ).href
-  );
-  const input = await fixture();
-  let reply!: ScanExecutionResult;
-  const result = await runHostedScan(input, {
-    executor: {
-      async run(request) {
-        const reviewState = await writeDraft(request);
-        await saveScanDraftCheckpoint(
-          {
-            root: request.runtime.outputDirectory,
-            repoRoot: request.repository,
-            layout: "scan",
-          },
-          { scanId: request.scanId, findings: [], reviewState },
-        );
-        reply = receipt(request);
-        return reply;
-      },
-    },
-  });
-  expect(result.status).toBe("completed");
-  reply.sessionId = "changed";
-  expect(result.execution?.sessionId).toBe("host-session");
-  const manifest = await readJson<{
-    scan: { preservedSources: Record<string, string> };
-  }>(join(input.outputDirectory, "scan-manifest.json"));
-  const checkpoint = result.artifacts.find(
-    ({ path, sha256 }) =>
-      path.startsWith("checkpoints/") &&
-      Object.hasOwn(manifest.scan["preservedSources"], path) &&
-      sha256 !== manifest.scan["preservedSources"][path],
-  );
-  expect(checkpoint).toBeDefined();
-  const contents = await readFile(
-    join(input.outputDirectory, checkpoint!.path),
-  );
-  expect(checkpoint!.sha256).toBe(hash("sha256", contents));
-});
-
 test("hosted exclusions are normalized, sealed, and checked before dispatch", async () => {
   // A case-insensitive checkout must not expand the host's frozen scope.
   const input = await fixture(["service-a/Generated.ts"]);
@@ -1102,22 +1055,35 @@ test("hosted exclusions are normalized, sealed, and checked before dispatch", as
   expect(rejected.run).not.toHaveBeenCalled();
 });
 
-test("hosted scans preserve a worktree prepared before execution", async () => {
+test("hosted scans seal a prepared worktree and retain follow-up diagnostics", async () => {
   const input = await fixture();
   await appendFile(join(input.repository, "yarn.lock"), "# setup\n");
-  const result = await runHostedScan(input, { executor: draftExecutor() });
-  expect(result.status, JSON.stringify(result)).toBe("completed");
-  const manifest = await readJson(
-    join(result.outputDirectory, "scan-manifest.json"),
-  );
-  expect(manifest).toMatchObject({
-    scan: {
-      target: {
-        kind: "git_worktree",
-        revision: input.revision,
-        snapshotDigest: expect.any(String),
+  const result = await runHostedScan(input, {
+    executor: {
+      async run(request) {
+        await writeDraft(request, [], "needs_follow_up");
+        return receipt(request);
       },
     },
+  });
+  expect(result.status, JSON.stringify(result)).toBe("completed");
+  const { scan } = await readJson<ScanManifest>(
+    join(result.outputDirectory, "scan-manifest.json"),
+  );
+  expect(scan.target).toMatchObject({
+    kind: "git_worktree",
+    revision: input.revision,
+    snapshotDigest: expect.any(String),
+  });
+  const paths = result.artifacts.map(({ path }) => path);
+  expect(paths).not.toContain("coverage.json");
+  const checkpoint = paths.find((path) => path.startsWith("checkpoints/"));
+  expect(checkpoint).toBeDefined();
+  expect(
+    await readJson(join(result.outputDirectory, checkpoint!)),
+  ).toMatchObject({
+    scanId: result.scanId,
+    reviewState: { surfaces: [{ disposition: "needs_follow_up" }] },
   });
 });
 
@@ -1139,8 +1105,12 @@ test.each(["repository", "prepared path", "diff"])(
       ),
     });
     if (checkout === "diff") {
-      expect(result.status).toBe("failed");
-      expect(result.artifacts).toEqual([]);
+      expect(result).toMatchObject({
+        status: "failed",
+        execution: { status: "completed" },
+        error: expect.stringMatching(/clean repository checkout/i),
+        artifacts: [],
+      });
     } else {
       expect(result.status, JSON.stringify(result)).toBe("completed");
       expect(result.artifacts.map(({ path }) => path)).toContain("report.md");
@@ -1156,9 +1126,13 @@ test("a changed checkout cannot produce accepted completed output", async () => 
       git(input.repository, "commit", "--allow-empty", "-qm", "changed");
     }),
   });
-  expect(result.status).toBe("failed");
+  expect(result).toMatchObject({
+    status: "failed",
+    execution: { status: "completed" },
+    error: expect.stringMatching(/checkout changed.*revision/i),
+    artifacts: [],
+  });
   expect(result.severityRubric).toEqual(severityRubric);
-  expect(result.artifacts).toEqual([]);
 });
 
 test("a frozen diff base is sufficient and cannot be narrowed or overridden", async () => {
@@ -1484,15 +1458,16 @@ test("empty or root-mixed explicit scopes fail instead of broadening", () => {
   ]);
 });
 
-test("standalone SDK forwards progress, isolates observer errors and defaults to full scan", async () => {
+test("standalone SDK forwards progress and seals a full scan despite observer and cleanup errors", async () => {
+  using _close = failHostedCleanup();
   const input = await fixture();
   delete input.scope;
-  const events: string[] = [];
+  const events: ScanExecutionEvent[] = [];
   const executor = draftExecutor((request, options) => {
     expect(request.scope.paths).toEqual(["."]);
     // @ts-expect-error A JavaScript executor can send an invalid event.
     options.onEvent?.({ type: "invalid" });
-    options.onEvent?.(progressEvent);
+    options.onEvent?.(structuredClone(progressEvent));
     const activity = structuredClone(activityEvent);
     options.onEvent?.(activity);
     activity.activity.paths.push("mutated after dispatch");
@@ -1502,14 +1477,19 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
       return executor;
     }
     onEvent(event: ScanExecutionEvent) {
-      events.push(event.type);
-      if (event.type === "activity") events.push(...event.activity.paths);
-      if (event.type === "progress")
-        throw new Error("Optional progress failed");
+      events.push(event);
+      throw new Error("Optional observer failed");
     }
   }
   const result = await runHostedScan(input, new Options());
   expect(result.status, JSON.stringify(result)).toBe("completed");
+  expect(executor.run).toHaveBeenCalledTimes(1);
+  const [request] = executor.run.mock.calls[0]!;
+  expect(result).toMatchObject({
+    identity: input.identity,
+    scanId: request.scanId,
+  });
+  expect(result.execution).toEqual(receipt(request));
   expect(result.scope.paths).toEqual(["."]);
   const manifest = await readJson(
     join(input.outputDirectory, "scan-manifest.json"),
@@ -1517,14 +1497,10 @@ test("standalone SDK forwards progress, isolates observer errors and defaults to
   expect(manifest).toMatchObject({
     scan: { mode: "repository", scope: { includePaths: ["."] } },
   });
-  expect(result.artifacts.map((a) => a.path)).not.toContain(
-    "owner-suggestions.json",
-  );
-  expect(events).toContain("progress");
-  expect(events).toContain("activity");
-  expect(events).toContain("service-a/index.ts");
-  expect(events).not.toContain("mutated after dispatch");
-  expect(events).not.toContain("invalid");
+  const paths = result.artifacts.map((a) => a.path);
+  expect(paths).toContain("scan-manifest.json");
+  expect(paths).not.toContain("owner-suggestions.json");
+  expect(events).toEqual([progressEvent, activityEvent, cleanupEvent]);
 });
 
 async function telemetry(input: HostedScanInput) {
@@ -1543,31 +1519,6 @@ const remoteError = {
   data: { remoteTurnId: "turn-1" },
 };
 
-test("unpriced hosted failures retain usage without reporting a zero total", async () => {
-  const input = await fixture();
-  input.model = "unpriced-model";
-  await runHostedScan(input, {
-    executor: {
-      run: async (request) =>
-        receipt(request, { status: "failed", usage, error: remoteError }),
-    },
-  });
-
-  const event = await telemetry(input);
-  expect(event).toMatchObject({
-    outcome: "failed",
-    measurement: {
-      coverage: "complete",
-      usage: { total_tokens: 130 },
-      cost: null,
-    },
-  });
-  expect(summarizeOperationTelemetry([event])).toMatchObject({
-    pricedAttempts: 0,
-    totalEstimatedCostUsd: null,
-  });
-});
-
 test.each([
   ["failed", "host-session", undefined, "failed"],
   ["failed", undefined, "cancel", "canceled"],
@@ -1579,6 +1530,9 @@ test.each([
   "host outcome %s, session %p and caller interruption %p yield a measured %s scan",
   async (status, sessionId, stop, scanStatus) => {
     const input = await fixture();
+    const unpriced = status === "failed" && stop === undefined;
+    if (unpriced) input.model = "unpriced-model";
+    const outcome = { status, sessionId, usage, error: remoteError };
     input.severityRubric = { ...severityRubric };
     const controller = new AbortController();
     const run = mock<ScanExecutor["run"]>(async (request, options) => {
@@ -1592,7 +1546,7 @@ test.each([
         );
         expect(options.signal.aborted).toBe(true);
       }
-      return receipt(request, { status, sessionId, usage, error: remoteError });
+      return receipt(request, outcome);
     });
     const pending = runHostedScan(input, {
       signal: controller.signal,
@@ -1601,20 +1555,14 @@ test.each([
     input.severityRubric.markdown = "Edited by caller.";
     const terminal = await pending;
     expect(run).toHaveBeenCalledTimes(1);
-    expect(terminal.execution).toEqual(
-      receipt(run.mock.calls[0]![0], {
-        status,
-        sessionId,
-        usage,
-        error: remoteError,
-      }),
-    );
+    const [request] = run.mock.calls[0]!;
+    expect(terminal.execution).toEqual(receipt(request, outcome));
     expect(terminal).toMatchObject({
       status: scanStatus,
       artifacts: [],
       severityRubric,
     });
-    const scanId = run.mock.calls[0]![0].scanId;
+    const { scanId } = request;
     expect(terminal.scanId).toBe(scanId);
     expect(
       readSavedScanLifecycle(
@@ -1626,7 +1574,7 @@ test.each([
       status: scanStatus === "canceled" ? "canceled" : "failed",
     });
     const finished = await telemetry(input);
-    expect(run.mock.calls[0]![0].runtime.requestMetadata).not.toHaveProperty(
+    expect(request.runtime.requestMetadata).not.toHaveProperty(
       "codex_security_provider",
     );
     expect(finished).not.toHaveProperty("providerFamily");
@@ -1638,6 +1586,14 @@ test.each([
         usage: { input_tokens: 123, output_tokens: 7, total_tokens: 130 },
       },
     });
+    const summary = summarizeOperationTelemetry([finished]);
+    expect(summary.pricedAttempts).toBe(unpriced ? 0 : 1);
+    if (unpriced) {
+      expect(finished.measurement?.cost).toBeNull();
+      expect(summary.totalEstimatedCostUsd).toBeNull();
+    } else {
+      expect(summary.totalEstimatedCostUsd).toBeGreaterThan(0);
+    }
   },
 );
 
@@ -1686,29 +1642,6 @@ const cleanupEvent: ScanExecutionEvent = {
     paths: [],
   },
 };
-test("a cleanup failure and throwing observer preserve the completed receipt and seal", async () => {
-  using _close = failHostedCleanup();
-  const executor = draftExecutor();
-  const input = await fixture();
-  const events: ScanExecutionEvent[] = [];
-  const terminal = await runHostedScan(input, {
-    executor,
-    onEvent: (event) => {
-      events.push(event);
-      throw new Error("Optional observer failed");
-    },
-  });
-  expect(events).toContainEqual(cleanupEvent);
-  expect(executor.run).toHaveBeenCalledTimes(1);
-  expect(terminal).toMatchObject({
-    status: "completed",
-    identity: input.identity,
-    scanId: executor.run.mock.calls[0]![0].scanId,
-  });
-  expect(terminal.execution).toEqual(receipt(executor.run.mock.calls[0]![0]));
-  expect(terminal.artifacts.map((a) => a.path)).toContain("scan-manifest.json");
-});
-
 test("wire cleanup failure retains an uncertain terminal result and reports cleanup separately", async () => {
   const params = await fixture();
   const input = new PassThrough();
@@ -1727,7 +1660,9 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
   let execution: ScanExecutionResult | undefined;
   using _close = failHostedCleanup();
   try {
-    const finished = runHostedScanProtocol(input, output);
+    const finished = runHostedScanProtocol(input, output).finally(() =>
+      output.end(),
+    );
     send(input, { id: "run", method: "run", params });
     for await (const line of lines) {
       const message: Message = JSON.parse(line);
@@ -1740,8 +1675,6 @@ test("wire cleanup failure retains an uncertain terminal result and reports clea
           error: remoteError,
         });
         send(input, { id: message.id, result: execution });
-      } else if (message.id === "run") {
-        break;
       }
     }
     expect(await finished).toBe(1);

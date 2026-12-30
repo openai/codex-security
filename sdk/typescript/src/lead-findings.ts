@@ -6,6 +6,7 @@ import type { JsonObject } from "./config.js";
 import { readScanFile } from "./contract.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import type { Finding } from "./models.js";
 import type { ParsedFinding } from "./contract-helpers.js";
 import { asRecord, canonicalJson } from "./record.js";
@@ -210,7 +211,10 @@ async function readDraft({ scanDir, signal, standalone }: LeadDraft) {
   async function read(name: string) {
     const bytes = await readScanFile(scanDir, name, name, signal);
     digest.update(`${name}\0present\0`).update(bytes).update("\0");
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const document = JSON.parse(text);
+    assertUniqueJsonKeys(text);
+    return document;
   }
   const manifest = await read("scan-manifest.json");
   const { scan } = manifest;
@@ -325,15 +329,18 @@ export async function appendLeadFindings(
     leads = leads.filter((_, i) => included[standard.length + i]);
   }
 
-  const originals = new Map(
-    standardInScope.map((row) => [duplicateKey(row), row]),
-  );
   const groups = Map.groupBy(leads, duplicateKey);
-  const candidates = [...groups].flatMap(([key, rows]) =>
-    originals.has(key) ? [] : [rows[0]!],
-  );
+  const originals = new Map<string, DraftFinding>();
+  if (groups.size)
+    for (const row of standardInScope) {
+      const key = duplicateKey(row);
+      if (groups.has(key)) originals.set(key, row);
+    }
   let citationTargets = new Map<DraftFinding, DraftFinding[]>();
-  if (compare && candidates.length) {
+  if (compare && standardInScope.length && groups.size > originals.size) {
+    const candidates = [...groups].flatMap(([key, rows]) =>
+      originals.has(key) ? [] : [rows[0]!],
+    );
     try {
       citationTargets = await matchLeads(
         standardInScope,
@@ -372,7 +379,7 @@ export async function appendLeadFindings(
     if (corroborate(finding, reviews)) changed = true;
   if (!additions.length && !changed && !options.leadReview) return false;
 
-  draft.findings.findings = [...standard, ...additions];
+  if (additions.length) draft.findings.findings = [...standard, ...additions];
   if (options.leadReview)
     scan.extensions = { ...scan.extensions, leadReview: options.leadReview };
   if (customValidation && additions.length) {
@@ -382,7 +389,11 @@ export async function appendLeadFindings(
       surfaces: [...draft.reviewState.surfaces, ...surfaces],
     };
   }
-  helper.parseCanonicalScanDraft({ scanId, ...draft });
+  // Status-only writes change scan.extensions, outside the canonical draft.
+  if (additions.length || changed)
+    helper.parseCanonicalScanDraft({ scanId, ...draft });
   if (!(await writeDraft(options, expectedDraftDigest, draft))) return false;
-  return [...standardInScope, ...additions];
+  return additions.length
+    ? [...standardInScope, ...additions]
+    : standardInScope;
 }

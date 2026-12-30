@@ -956,6 +956,12 @@ Existing directories keep their permissions. New output directories on Windows
 inherit permissions from their parent. On Unix, new output directories are
 private to you by default.
 
+For `scan`, use `--patch`, `--validate` or `--archive-existing` to enable
+the option. To disable it, use `--patch=false`, `--validate=false` or
+`--archive-existing=false`. Attach boolean values with `=`. A separate
+`true` or `false`, conflicting repeated values, or two different
+`--validate=NAME` providers cause an error before the scan starts.
+
 `--archive-existing` moves earlier output to a sibling directory with a unique
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,
@@ -2266,8 +2272,13 @@ cost estimate is partial. The report retains accepted findings and lists
 unvalidated candidates for follow-up. Check `scan.review.deferredCount` and
 `scan.scope.limitations` in `scan-manifest.json`.
 
-A cost-stopped scan records `scan.status: "failed"` in the manifest and
-`executionSuccessful: false` in SARIF. An empty findings list is inconclusive.
+A cost stop before sealing records `scan.status: "failed"` in the manifest
+and `executionSuccessful: false` in SARIF. An empty findings list is inconclusive.
+
+If Deep Scan already sealed a completed report before an interruption, recovery
+verifies and publishes that report even if prior spending exceeds the current
+limit. The scan keeps its completed status. The command exits with code 2 for
+the overrun without starting another model turn.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
@@ -3108,9 +3119,12 @@ By default, publishing a fully recorded scan again creates new issues.
 Pending acknowledgments always resume verification. With `--skip-existing`,
 the CLI also skips occurrences with a recorded success for the
 same team and project. This includes issues the plugin created or reused.
-The CLI checks local history only. Two concurrent publishers can create
-duplicate issues before either receives an acknowledgment. After an interrupted
-or concurrent run, check Linear for an existing issue before retrying. If the
+The CLI checks local history only. When all publishers use `--skip-existing`
+and share a writable state directory, they take turns publishing the same scan
+to the same team and project. The next publisher checks history after the
+previous one finishes recording its results. Separate state directories or a
+lost response before acknowledgment can still lead to duplicate issues.
+Check Linear before retrying an interrupted or unconfirmed create. If the
 publisher reports a replaced or missing handoff, review the recovery file at
 the path in the diagnostic alongside the connector events. Verified issues may
 already be recorded even when publication returns an indeterminate outcome.
@@ -3449,6 +3463,10 @@ contain other tasks, so its children need their own scan association.
 When a scan completes, fails, or is canceled, local history retains the observed
 IDs and links even if you replace the output directory or remove the receipts.
 Older scans depend on the registrations and receipts still available.
+If a saved log changes owners during export, retry after the files stop
+changing. A live scan keeps the usage already measured and reports partial
+coverage when it detects another session at the same path.
+
 To keep events, export `scans logs SCAN_ID --json` before the native logs expire.
 Keep exports private because they can include prompts and source code.
 

@@ -221,6 +221,10 @@ export const commands = {
       ],
     },
   ),
+  "list-repository-findings": command("", "status target-id repository", {
+    choices: lists.findingChoices,
+    exclusive: [["target-id repository", true]],
+  }),
   "list-global-findings": command(
     "",
     "query severity status target-id repository offset limit",
@@ -257,7 +261,10 @@ export const commands = {
   "finalize-scan-usage": command("scan-id thread-id turn-id", "turn-status", {
     choices: { "turn-status": ["completed", "interrupted", "failed"] },
   }),
-  "complete-budget-exhausted-scan": command("scan-id cost-json", "message"),
+  "complete-budget-exhausted-scan": command(
+    "scan-id cost-json",
+    "message max-cost-usd",
+  ),
   "cancel-scan": longCommand(
     "scan-id",
     "thread-id cost-json observed-phase phase-observed-at",

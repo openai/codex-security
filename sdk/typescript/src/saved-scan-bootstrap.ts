@@ -134,6 +134,7 @@ export async function savedScanWorkbench(
             repository,
             status: "complete",
             skipUnverifiedRepository: true,
+            eligibleIdsOnly: true,
           }),
         );
         const scans = new Map<string, JsonValue>();

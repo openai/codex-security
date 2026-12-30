@@ -49,6 +49,18 @@ export const globalFindings = {
   offset,
   targetId,
 };
+// Bulk reads have no global or paged variant, including over the JSON helper.
+export const repositoryFindings = z
+  .strictObject({
+    targetId,
+    repository: z.string().optional(),
+    status: findingFilters.status,
+  })
+  .refine(
+    ({ targetId, repository }) =>
+      (targetId === undefined) !== (repository === undefined),
+  );
+
 export const scans = {
   sort: z.enum(scanChoices.sort).optional(),
   ...page,

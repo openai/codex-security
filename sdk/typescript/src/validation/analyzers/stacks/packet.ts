@@ -1,4 +1,4 @@
-import { digest, nonempty as text } from "../../schemas.js";
+import { parseEvidenceJson, digest, nonempty as text } from "../../schemas.js";
 import { isUtf8 } from "node:buffer";
 import { glob, lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -197,12 +197,17 @@ export function captureEntries(
   }));
 }
 
+function sinksByName(sinks: readonly ResolvedSink[]) {
+  return Map.groupBy(sinks, (sink) => sink.definition.function);
+}
+
 export function captureObservations(
   capture: StackCapture,
   captureIndex: number,
-  sinks: readonly ResolvedSink[],
+  sinks: readonly ResolvedSink[] | ReturnType<typeof sinksByName>,
   unboundSinks?: ReadonlySet<string>,
 ): IndexedObservation[] {
+  const byName = sinks instanceof Map ? sinks : sinksByName(sinks);
   const { stacks: _stacks, ...context } = capture;
   return captureEntries(capture, captureIndex).map((entry) => {
     const sinkMatches: SinkMatch[] = [],
@@ -210,13 +215,12 @@ export function captureObservations(
     for (const [rawIndex, frame] of (entry.stack?.frames ?? []).entries()) {
       if (unboundSinks?.has(frame.name))
         leads.push({ sinkId: frame.name, rawIndex });
-      for (const sink of sinks) {
-        if (frame.package) {
-          if (matchesSink(sink, frame.package.name, frame.name))
-            sinkMatches.push({ sinkId: sink.definition.id, rawIndex });
-        } else if (sink.definition.function === frame.name) {
-          leads.push({ sinkId: sink.definition.id, rawIndex });
-        }
+      for (const sink of byName.get(frame.name) ?? []) {
+        if (frame.package && !matchesSink(sink, frame.package.name)) continue;
+        (frame.package ? sinkMatches : leads).push({
+          sinkId: sink.definition.id,
+          rawIndex,
+        });
       }
     }
     return { ...context, ...entry, sinkMatches, leads };
@@ -225,10 +229,12 @@ export function captureObservations(
 
 export function indexStackPacket(packet: StackPacket) {
   const sinks = effectiveSinks(packet.sinks, packet.endpointScope?.sinks);
-  const unbound = new Set(packet.endpointScope?.sinks);
-  for (const sink of sinks) unbound.delete(sink.definition.function);
+  const byName = sinksByName(sinks);
+  const unbound = new Set(
+    packet.endpointScope?.sinks?.filter((name) => !byName.has(name)),
+  );
   const items = packet.stacks.captures.flatMap((capture, index) =>
-    captureObservations(capture, index, sinks, unbound),
+    captureObservations(capture, index, byName, unbound),
   );
   return {
     packet,
@@ -327,7 +333,7 @@ async function explicitFiles(
 
 function parseJson(bytes: Buffer, name: string): unknown {
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return parseEvidenceJson(bytes);
   } catch (error) {
     throw new Error(
       `Invalid JSON in ${name}: ${error instanceof Error ? error.message : String(error)}`,

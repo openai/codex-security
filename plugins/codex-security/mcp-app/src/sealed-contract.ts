@@ -15,6 +15,7 @@ import {
   normalizeFindingLines,
   needsNumberReviver,
 } from "./contract-json.js";
+import { parseUniqueJson } from "./json-keys.js";
 import { isRecord } from "./record.js";
 import { validateParsedJson } from "./validate-json.js";
 import type {
@@ -63,7 +64,6 @@ type ScanRoot = {
   reader: ReturnType<typeof openScanReadRoot>;
   profile: AdmissionProfile;
 };
-export type { LoadedContract as LoadedSealedContract } from "./contract-values.js";
 
 export function manifestIsSealed(scan: Record<string, unknown>) {
   return (
@@ -121,6 +121,10 @@ async function readThreatModelPath(
   signal?: AbortSignal,
   context = scanProvenance(scan, true),
   sealed = true,
+  canonical = renderThreatModel({
+    threatModel: scan.threatModel,
+    provenance: context,
+  }),
 ): Promise<string | null> {
   const name = "threatmodel.md";
   const matches = (text: string) =>
@@ -131,8 +135,10 @@ async function readThreatModelPath(
     : [context];
   for (const provenance of versions) {
     const input = { threatModel: scan.threatModel, provenance };
-    const current = renderThreatModel(input);
+    const current =
+      provenance === context ? canonical : renderThreatModel(input);
     if (await matches(current)) return join(root.path, name);
+    if (provenance === context && !root.reader.hasFile(name)) return null;
     // Compare complete documents. Older structured bodies left block markers
     // unescaped, independently of the URL spelling in the generated footer.
     const patterns = current.includes("_")
@@ -239,7 +245,8 @@ export async function readThreatModelExport(
           profile: "threat-model-export",
           pluginRoot,
           schemaDirectory,
-          expectedManifestDigest: `sha256:${hash("sha256", document)}`,
+          expectedManifestDigest:
+            expectedManifestDigest ?? `sha256:${hash("sha256", document)}`,
           signal,
         });
         seals = new Map(
@@ -262,15 +269,14 @@ export async function readThreatModelExport(
             `${manifest ? "manifest.scan" : "policy draft"}.threatModel: expected an object`,
           );
         try {
-          const contents = Buffer.from(
-            renderThreatModel({ threatModel, provenance }),
-          );
+          const canonical = renderThreatModel({ threatModel, provenance });
           const path = await readThreatModelPath(
             root,
             record,
             signal,
             provenance,
             !!seals,
+            canonical,
           ).catch(() => {
             // An unavailable projection does not invalidate a canonical model.
             throwIfAborted(signal);
@@ -279,7 +285,7 @@ export async function readThreatModelExport(
           return {
             path,
             scanIdentity,
-            contents,
+            contents: Buffer.from(canonical),
             provenance,
             threatModel,
             unsealed: !seals,
@@ -1489,10 +1495,12 @@ function parseJson(
   }
   let payload: unknown;
   try {
-    payload =
+    payload = parseUniqueJson(
+      text,
       preserveDecimals && needsNumberReviver(text)
-        ? JSON.parse(text, rememberDecimal)
-        : JSON.parse(text);
+        ? rememberDecimal
+        : undefined,
+    );
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(

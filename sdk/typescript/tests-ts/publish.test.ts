@@ -360,6 +360,7 @@ function dependencies(
       CODEX_SECURITY_STATE_DIR: stateDirectory,
     },
     prepare: async () => publication,
+    linearClient: throwing("Direct publication requires a test client."),
     resolveCodex: () => ({ command: "synthetic-codex" }),
     runCodex: async () => ({
       exitCode: 0,
@@ -711,6 +712,30 @@ describe("direct Linear API publication", () => {
     await expect(run()).rejects.toThrow("could not be saved");
     await expect(run()).rejects.toThrow("without a usable issue ID");
     expect(createIssue).toHaveBeenCalledTimes(1);
+  });
+
+  test("competing publishers with skipExisting share the recorded Linear issue", async () => {
+    const createIssue = mock(async () => ({
+      success: true,
+      issueId: issue.id,
+      issue: Promise.resolve(issue),
+    }));
+    let recorded: PublishedScanIssue[] = [];
+    const injected = dependencies(preparedPublication(), {
+      linearClient: recoveryClient({ createIssue }),
+      inspectPublicationStore: async () => recorded,
+      recordPublishedIssues: async (_scan, issues) => {
+        recorded = [...issues];
+        return recorded;
+      },
+    });
+    const run = () =>
+      publishScanInternal("scan", { ...options, skipExisting: true }, injected);
+    const results = await Promise.all([run(), run()]);
+    expect(createIssue).toHaveBeenCalledTimes(1);
+    expect(recorded).toMatchObject([{ issueIdentifier: issue.identifier }]);
+    expect(results.flatMap((result) => result.created)).toEqual(recorded);
+    expect(results.flatMap((result) => result.skipped!)).toEqual(recorded);
   });
 
   test("retries verify an acknowledged issue without creating it again", async () => {
@@ -1331,6 +1356,8 @@ describe("connected Linear publication", () => {
         expect(input).toContain('"possibleMutation": true');
         expect(input).not.toContain("ignorePreviousInstructions");
         expect(input).not.toContain("unsafe(input)");
+        for (const issue of publication.issues)
+          expect(input).not.toContain(issue.title);
         expect(data.batches).toEqual([
           publication.issues.map(({ findingId, occurrenceId }) => ({
             findingId,
@@ -2518,7 +2545,7 @@ describe("connected Linear publication", () => {
     const updates: PublishScanProgress[] = [];
     const injected = dependencies(publication, {
       environment: {
-        ...process.env,
+        SystemRoot: process.env["SystemRoot"],
         CODEX_SECURITY_STATE_DIR: join(directory, "state"),
         NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
@@ -2589,54 +2616,25 @@ describe("connected Linear publication", () => {
     expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual(result);
   });
 
-  test("never reports an issue for unknown finding IDs or repeated tool events", async () => {
-    const publication = preparedPublication();
-    const updates: PublishScanProgress[] = [];
-    const unexpected = toolEvent(publication.issues[0]!);
-    unexpected.item.arguments.description =
-      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
-    const valid = toolEvent(publication.issues[0]!);
-
-    await publish(
-      publication,
-      { ...OPTIONS, onProgress: (event) => updates.push(event) },
-      {
-        runCodex: async (_codex, _args, _input, _environment, onEvent) => {
-          onEvent!(unexpected);
-          expect(updates.at(-1)).toEqual({
-            type: "codex_event",
-            event: unexpected,
-          });
-          onEvent!(valid);
-          onEvent!(valid);
-          return successfulCodexResult(JSON.stringify(valid));
-        },
-      },
-    );
-
-    expect(updates.filter((event) => event.type === "issue_completed")).toEqual(
-      [
-        {
-          type: "issue_completed",
-          findingId: "finding-1",
-          issueIdentifier: "SEC-1",
-          completed: 1,
-          total: 1,
-        },
-      ],
-    );
-  });
-
-  test("reports final failures when the evidence ledger invalidates streamed successes", async () => {
-    const publication = preparedPublication(2);
+  test("settles each finding once from final evidence despite unknown, repeated and conflicting streamed successes", async () => {
+    const publication = preparedPublication(3);
     const sharedUrl = "https://linear.app/example/issue/SYNTH-SHARED";
-    const rawEvents = publication.issues.map((issue, index) =>
+    const collisions = publication.issues.slice(0, 2).map((issue, index) =>
       issueEvent(issue, {
         identifier: `SYNTH-STREAM-${index + 1}`,
         url: sharedUrl,
       }),
     );
-    const events = rawEvents.map((event) => JSON.parse(event) as unknown);
+    const valid = toolEvent(publication.issues[2]!);
+    const unknown = toolEvent(publication.issues[2]!);
+    unknown.item.arguments.description =
+      "**Finding ID:** unknown\n**Occurrence ID:** unknown";
+    const events = [
+      unknown,
+      ...collisions.map((line) => JSON.parse(line) as unknown),
+      valid,
+      valid,
+    ];
     const updates: PublishScanProgress[] = [];
 
     await expect(
@@ -2646,7 +2644,12 @@ describe("connected Linear publication", () => {
         {
           runCodex: async (_command, _args, _input, _environment, onEvent) => {
             for (const event of events) onEvent!(event);
-            return successfulCodexResult(rawEvents.join("\n"));
+            expect(updates.some((u) => u.type === "issue_completed")).toBe(
+              false,
+            );
+            return successfulCodexResult(
+              [...collisions, JSON.stringify(valid)].join("\n"),
+            );
           },
         },
       ),
@@ -2661,20 +2664,25 @@ describe("connected Linear publication", () => {
       publication.issues.map((issue, index) => ({
         type: "issue_completed",
         findingId: issue.findingId,
-        error: CLAIM_COLLISION_ERROR,
+        ...(index === 2
+          ? { issueIdentifier: "SEC-3" }
+          : { error: CLAIM_COLLISION_ERROR }),
         completed: index + 1,
-        total: 2,
+        total: 3,
       })),
     );
   });
 
   test("does not start Codex or write a receipt when the scan has no findings", async () => {
-    const publication = preparedPublication(0);
-    const result = await publish(publication, OPTIONS, {
-      resolveCodex: throwing("empty scans must not resolve Codex"),
-      writeReceipt: rejecting("empty scans must not write receipts"),
+    const unexpected = mock(throwing("Empty scans must stay read-only."));
+    const result = await publish(preparedPublication(0), OPTIONS, {
+      preparePublicationStore: unexpected,
+      resolveCodex: unexpected,
+      runCodex: unexpected,
+      recordPublishedIssues: unexpected,
+      writeReceipt: unexpected,
     });
-
+    expect(unexpected).not.toHaveBeenCalled();
     expect(result.counts).toEqual({ findings: 0, created: 0, failed: 0 });
   });
 

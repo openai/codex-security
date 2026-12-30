@@ -313,6 +313,11 @@ test("returns a valid row among duplicates, masked fields and malformed timestam
       uuid: "overflow",
       spec: { ...item.spec, summary: "é".repeat(65536) },
     },
+    {
+      ...item,
+      uuid: "invalid-calendar-day",
+      meta: { ...item.meta, update_time: "2026-02-29T00:15:00+01:00" },
+    },
   ]);
   expect(report.findings.map((row) => row.source_finding_id)).toEqual([
     "usable",
@@ -326,6 +331,7 @@ test("returns a valid row among duplicates, masked fields and malformed timestam
     [5, item.uuid],
     [6, "invalid-date"],
     [7, "overflow"],
+    [8, "invalid-calendar-day"],
   ]);
 });
 
@@ -434,6 +440,11 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
   const results = [
     { ...result, properties: { "project-uuid": "project" } },
     { ...result, properties: { "finding-uuid": "missing-project" } },
+    {
+      ...result,
+      properties: { ...result.properties, "finding-uuid": "bad-location" },
+      locations: [null],
+    },
     ...[
       { ruleIndex: 1 },
       { rule: { id: "other" } },
@@ -452,8 +463,11 @@ test("requires the vendor producer and excludes inconsistent rule and vendor ide
     "finding-example-1",
   ]);
   expect(output.excluded.map((row) => row.position)).toEqual([
-    1, 2, 3, 4, 5, 6, 7,
+    1, 2, 3, 4, 5, 6, 7, 8,
   ]);
+  expect(
+    output.excluded.slice(0, 3).map((row) => row.source_finding_id),
+  ).toEqual([null, "missing-project", "bad-location"]);
   run.tool.driver.rules.push(run.tool.driver.rules[0]!);
   expect(normalizeEndorSarif(sarif).excluded[0]!.reason).toContain(
     "exactly one rule",

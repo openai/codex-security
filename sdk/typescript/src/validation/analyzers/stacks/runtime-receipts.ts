@@ -1,4 +1,10 @@
-import { text, filePath, fail, digest } from "../../schemas.js";
+import {
+  parseEvidenceJson,
+  text,
+  filePath,
+  fail,
+  digest,
+} from "../../schemas.js";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { z } from "zod";
@@ -70,9 +76,7 @@ export async function prepareRuntimeEvidence(
       );
     let rawResult: unknown;
     try {
-      rawResult = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      );
+      rawResult = parseEvidenceJson(bytes);
     } catch (error) {
       throw new CodexSecurityError(
         `Runtime resource is not UTF-8 JSON: ${error instanceof Error ? error.message : String(error)}`,

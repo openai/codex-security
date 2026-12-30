@@ -1,7 +1,8 @@
 import { isSafeNonNegativeInteger } from "./value.js";
+import { DuplicateJsonKey, parseUniqueJson } from "./json-keys.js";
 import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -153,11 +154,6 @@ export interface ScanSessionEvent {
   event: Record<string, unknown>;
 }
 
-type ProgressOccurrenceQueues = Map<
-  string,
-  { indexes: number[]; next: number }
->;
-
 export type ParentProgressSource =
   | {
       event: Readonly<Record<string, unknown>>;
@@ -307,9 +303,12 @@ export class ScanCostTracker {
   #parentCompletionCursor = 0;
   #indexedParentCompletions = 0;
   #indexedParentItems = 0;
-  readonly #parentCompletionKeys: ProgressOccurrenceQueues = new Map();
-  readonly #parentItemKeys: ProgressOccurrenceQueues = new Map();
-  readonly #pendingParentMatches = new Set<number>();
+  readonly #parentCompletionKeys = new Map<
+    string,
+    { indexes: number[]; next: number }
+  >();
+  readonly #parentItemKeys = new Map<string, number>();
+  readonly #pendingParentMatches = new Set<string>();
   #parentSession: SessionUsage | null = null;
   #parentTurnStartKnown = true;
   #parentFrontier = { position: 0, markerIndex: -1 };
@@ -1196,39 +1195,29 @@ export class ScanCostTracker {
     const pending = this.#pendingParentMatches;
     const recorded = this.#parentCompletionKeys;
     const streamed = this.#parentItemKeys;
-    function refresh(key: string) {
-      const queue = streamed.get(key);
-      if (!queue) return;
-      const index = queue.indexes[queue.next]!;
-      if (recorded.has(key)) pending.add(index);
-      else if (pending.has(index)) {
-        // A skipped signature may leave the full or truncated copy available.
-        const keys = progressItemKeys(items[index]!.item!);
-        if (!keys.some((other) => recorded.has(other))) pending.delete(index);
-      }
-    }
-    function add(index: number, key: string, queues: ProgressOccurrenceQueues) {
-      const queue = queues.get(key);
-      if (queue) queue.indexes.push(index);
-      else queues.set(key, { indexes: [index], next: 0 });
-      refresh(key);
-    }
     while (this.#indexedParentCompletions < completions.length) {
       const index = this.#indexedParentCompletions++;
       const item = completions[index]!.item;
-      if (item !== null) add(index, progressItemKey(item), recorded);
+      if (item === null) continue;
+      const key = progressItemKey(item);
+      const queue = recorded.get(key);
+      if (queue) queue.indexes.push(index);
+      else recorded.set(key, { indexes: [index], next: 0 });
+      if (streamed.has(key)) pending.add(key);
     }
     while (this.#indexedParentItems < items.length) {
       const index = this.#indexedParentItems++;
       const item = items[index]!.item;
-      if (item !== null)
-        for (const key of progressItemKeys(item)) add(index, key, streamed);
+      if (item === null) continue;
+      for (const key of progressItemKeys(item)) {
+        streamed.set(key, index);
+        if (recorded.has(key)) pending.add(key);
+      }
     }
-    // Each pending index is the earliest live occurrence of a saved key.
-    // A match consumes every preceding item, so none are scanned twice.
+    // A shared signature guarantees a match ahead. The matched prefix is
+    // retired in order, so only the last live index for each key is needed.
     const first = this.#matchedParentItems;
     for (let index = first; pending.size && index < items.length; index++) {
-      if (!pending.delete(index)) continue;
       const live = items[index]!;
       if (live.item === null) continue;
       let matched = Infinity;
@@ -1247,32 +1236,34 @@ export class ScanCostTracker {
         index + 1,
         this.#parentCompletionCursor,
       );
-      const changed = new Set<string>();
-      const remove = (key: string, queues: ProgressOccurrenceQueues) => {
-        const queue = queues.get(key)!;
-        if (++queue.next === queue.indexes.length) queues.delete(key);
-        changed.add(key);
-      };
       // A compatible later anchor lets both prefixes advance. Without an
       // anchor, retain compact unmatched signatures: reads can precede writes
       // or native persistence can fail and later retry. Neither blocks other
       // compatible signatures, and each occurrence is indexed/consumed once.
       while (this.#matchedParentItems <= index) {
-        const previous = items[this.#matchedParentItems++]!;
+        const retired = this.#matchedParentItems++;
+        const previous = items[retired]!;
         if (previous.position === null && previous.item?.kind !== "command")
           previous.after = Math.min(previous.after ?? Infinity, live.position);
         if (previous.item === null) continue;
-        for (const key of progressItemKeys(previous.item))
-          remove(key, streamed);
+        for (const key of progressItemKeys(previous.item)) {
+          if (streamed.get(key) !== retired) continue;
+          streamed.delete(key);
+          pending.delete(key);
+        }
         if (previous.position !== null) previous.item = null;
       }
       while (this.#parentCompletionCursor <= matched) {
         const saved = completions[this.#parentCompletionCursor++]!;
         if (saved.item === null) continue;
-        remove(progressItemKey(saved.item), recorded);
+        const key = progressItemKey(saved.item);
+        const queue = recorded.get(key)!;
+        if (++queue.next === queue.indexes.length) {
+          recorded.delete(key);
+          pending.delete(key);
+        }
         if (saved.position === live.position) saved.item = null;
       }
-      for (const key of changed) refresh(key);
     }
   }
 
@@ -2113,9 +2104,10 @@ export class ScanCostTracker {
       retainThreadUsage(usages, threadId, receipt);
     if (this.#options.scanDirectory !== undefined) {
       const scanStartedAt =
-        [...this.#sessions.values()].find(
-          (session) => session.threadId === this.#threadId,
-        )?.startedAt ?? null;
+        this.#sessions
+          .values()
+          .find((session) => session.threadId === this.#threadId)?.startedAt ??
+        null;
       for (const session of this.#sessions.values()) {
         if (
           session.threadId !== null &&
@@ -2135,20 +2127,17 @@ export class ScanCostTracker {
         }
       }
     }
-    let previousSize: number;
-    do {
-      previousSize = usages.size;
-      for (const session of this.#sessions.values()) {
-        if (
-          session.threadId !== null &&
-          session.parentThreadId !== null &&
-          usages.has(session.parentThreadId) &&
-          !usages.has(session.threadId)
-        ) {
-          usages.set(session.threadId, null);
-        }
-      }
-    } while (usages.size !== previousSize);
+    const children = Map.groupBy(
+      this.#sessions
+        .values()
+        .filter((session) => session.parentThreadId !== null),
+      (session) => session.parentThreadId,
+    );
+    // Map iteration also visits newly discovered threads, once per ID.
+    for (const id of usages.keys())
+      for (const { threadId } of children.get(id) ?? [])
+        if (threadId !== null && !usages.has(threadId))
+          usages.set(threadId, null);
     for (const [session, error] of unreadable) {
       if (session.threadId !== null && usages.has(session.threadId)) {
         if (isBlockedLogRead(error)) blockingReadError ??= error;
@@ -2160,7 +2149,7 @@ export class ScanCostTracker {
 
     // SDK totals retain measured usage when a rollout is unavailable.
     // Native rollouts also establish descendant coverage.
-    const overflowed = new Set<string>();
+    const incomplete = new Set<string>();
     let interrupted = false;
     for (const [path, tracked] of this.#sessions) {
       const threadId = tracked.threadId;
@@ -2182,7 +2171,7 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
         if (
-          archive.threadId === threadId &&
+          archive.headerDigest === tracked.headerDigest &&
           archive.eventPosition >= tracked.eventPosition
         ) {
           session = archive;
@@ -2200,7 +2189,7 @@ export class ScanCostTracker {
           await readSessionUsage(path, replay, undefined, session.offset);
           if (
             replay.offset === session.offset &&
-            replay.threadId === threadId
+            replay.headerDigest === session.headerDigest
           ) {
             session.events = replay.events;
             if (this.#timer === null)
@@ -2211,8 +2200,9 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
-      // A shorter copy or fallback receipt cannot cover an overflowed thread.
-      if (session.responseUsage === null) overflowed.add(threadId);
+      // Shorter copies and fallback receipts cannot cover a damaged suffix.
+      if (session.unreadable || session.responseUsage === null)
+        incomplete.add(threadId);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
@@ -2365,7 +2355,7 @@ export class ScanCostTracker {
         continue;
       }
       threadCount += 1;
-      if (pendingWorkers.has(threadId) || overflowed.has(threadId))
+      if (pendingWorkers.has(threadId) || incomplete.has(threadId))
         missingThreadCount += 1;
       usage = addTokenUsage(usage, value);
     }
@@ -2833,7 +2823,7 @@ async function readWorkerReceipts(
       if (!session && store.includeWorkers === false) continue;
       let receipt: unknown;
       try {
-        receipt = JSON.parse(
+        receipt = parseUniqueJson(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
@@ -2901,11 +2891,13 @@ async function readSessionUsage(
     try {
       for await (const line of sessionLines(path)) {
         readSessionEvent(line, session, observers);
+        if (session.unreadable) return;
         if (metadataOnly && session.threadId !== null) return;
       }
     } catch (error) {
       if (isMissingFile(error)) return;
-      throw error;
+      if (!(error instanceof DuplicateJsonKey)) throw error;
+      session.unreadable = true;
     }
     session.compressedRead = true;
     return;
@@ -2913,7 +2905,7 @@ async function readSessionUsage(
   let file;
   try {
     const metadata = await stat(path);
-    if (metadata.isFile() && metadata.size === session.offset) return;
+    if (metadata.isFile() && metadata.size <= session.offset) return;
     if (throughOffset === "file-size") throughOffset = metadata.size;
     file = await open(path, "r");
   } catch (error) {
@@ -2922,6 +2914,23 @@ async function readSessionUsage(
   }
   try {
     const buffer = Buffer.alloc(SESSION_READ_SIZE);
+    // A reused path (even the same inode) can belong to another thread.
+    // Check the bytes that established ownership before skipping its header.
+    if (session.ownerHash) {
+      const prefix = createHash("sha256");
+      for (let pos = 0; pos < session.ownerBytes;) {
+        const length = Math.min(buffer.length, session.ownerBytes - pos);
+        const { bytesRead } = await file.read(buffer, 0, length, pos);
+        if (!bytesRead) return;
+        prefix.update(buffer.subarray(0, bytesRead));
+        pos += bytesRead;
+      }
+      if (!prefix.digest().equals(session.ownerHash.copy().digest())) {
+        session.unreadable = true;
+        session.pendingLine = [];
+        return;
+      }
+    }
     while (throughOffset === undefined || session.offset < throughOffset) {
       const { bytesRead } = await file.read(
         buffer,
@@ -2932,19 +2941,27 @@ async function readSessionUsage(
         session.offset,
       );
       if (bytesRead === 0) return;
+      const chunk = buffer.subarray(0, bytesRead);
+      if (session.threadId === null) {
+        (session.ownerHash ??= createHash("sha256")).update(chunk);
+        session.ownerBytes += bytesRead;
+      }
       session.offset += bytesRead;
       try {
-        const lines = session.decoder
-          .write(buffer.subarray(0, bytesRead))
-          .split("\n");
+        const lines = session.decoder.write(chunk).split(/\r\n?|\n/u);
         session.pendingLine.push(lines[0]!);
         for (const line of lines.slice(1)) {
           readSessionEvent(session.pendingLine.join(""), session, observers);
+          if (session.unreadable) {
+            session.pendingLine = [];
+            return;
+          }
           session.pendingLine = [line];
         }
       } catch (error) {
         session.unreadable = true;
         session.pendingLine = [];
+        if (error instanceof DuplicateJsonKey) return;
         throw error;
       }
     }

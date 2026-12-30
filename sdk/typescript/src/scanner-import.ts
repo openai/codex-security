@@ -11,7 +11,11 @@ import {
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
-import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
+import {
+  identityProblem,
+  type ExternalFinding,
+  type ExternalFindings,
+} from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 import { abortable } from "./targets.js";
@@ -194,10 +198,19 @@ export function text(value: unknown): string | null {
 export const isGuid = z.guid().validate;
 
 /** Check the source day before Date.parse can roll it over or apply an offset. */
-export function calendarTimestampSeconds(value: unknown): number {
-  if (typeof value !== "string") return NaN;
-  const day = value.trimStart().slice(0, 10);
-  return z.regexes.date.test(day) ? Date.parse(value) / 1000 : NaN;
+export function sourceUpdatedAt(
+  value: unknown,
+  invalid: string,
+): number | null {
+  if (value == null) return null;
+  if (
+    typeof value !== "string" ||
+    !z.regexes.date.test(value.trimStart().slice(0, 10))
+  )
+    throw new Error(invalid);
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms) || ms < 0) throw new Error(invalid);
+  return Math.floor(ms / 1000);
 }
 
 const awsTimestamp = z.iso.datetime({ offset: true });
@@ -320,6 +333,12 @@ export function hostedRepositoryPath(value: unknown) {
 }
 
 export function repositoryFilePath(value: unknown): string | null {
+  // Normalization erases a final dot segment that denotes a directory.
+  if (typeof value === "string" && /[\\/]\.$/u.test(value)) return null;
+  return repositoryEntryPath(value);
+}
+
+export function repositoryEntryPath(value: unknown): string | null {
   const relative = relativePath(value);
   if (!relative) return null;
   const path = posix.normalize(relative);
@@ -329,6 +348,17 @@ export function repositoryFilePath(value: unknown): string | null {
     /^(?:[a-z][a-z\d+.-]*:|~[^/]*(?:\/|$)|[^/][^/@]*@[^/]+:)/iu.test(path)
     ? null
     : path;
+}
+
+export function sourceFindingId(
+  value: unknown,
+  target: ExternalImportTarget,
+  label = "Source finding id",
+): string {
+  const id = typeof value === "string" ? value : "";
+  const problem = identityProblem(id, target);
+  if (problem) throw new Error(`${label} ${problem}`);
+  return id;
 }
 
 export function stableId(prefix: string, fields: unknown[]): string {
@@ -577,10 +607,10 @@ export function physicalSarifLocation(location: unknown, label: string) {
 }
 
 export function directSarifArtifactPath(
-  { index, uri, uriBaseId }: SarifObject,
+  { index = -1, uri, uriBaseId }: SarifObject,
   semgrepRun?: SarifObject,
 ) {
-  if (index !== undefined) return null;
+  if (index !== -1) return null;
   if (uriBaseId === undefined) {
     const label = semgrepRun ? "Semgrep artifact URI" : "SARIF artifact URI";
     return decodeURIComponent(requiredText(uri, label));
@@ -599,8 +629,8 @@ export function directSarifArtifactPath(
 /** Return direct SARIF locations without resolving artifact indexes or base IDs. */
 export function directSarifLocation(location: unknown, label: string) {
   const { physical, artifact } = physicalSarifLocation(location, label);
-  if (artifact["index"] !== undefined || artifact["uriBaseId"] !== undefined)
-    return;
+  const { index = -1, uriBaseId } = artifact;
+  if (index !== -1 || uriBaseId !== undefined) return;
   return { physical, uri: text(artifact["uri"]) };
 }
 
@@ -815,17 +845,7 @@ export function normalizeRecords<T>(
   const counts = new Map<string, number>();
   const identified = Array.from(records.entries(), ([, value]) => {
     try {
-      const id = identify(value);
-      if (
-        !id.trim() ||
-        id.includes("\0") ||
-        (target === "cloud" && Buffer.byteLength(id) > 512)
-      )
-        throw new Error(
-          target === "cloud"
-            ? "Source finding ID must contain 1–512 UTF-8 bytes and no NUL characters."
-            : "Source finding ID must be nonempty and contain no NUL characters.",
-        );
+      const id = sourceFindingId(identify(value), target, "Source finding ID");
       counts.set(id, (counts.get(id) ?? 0) + 1);
       return { value, id };
     } catch (error) {

@@ -11,7 +11,7 @@ import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { readDependencySourceCitation } from "../../source-identity.js";
 import { CodexSecurityError, errorMessage } from "../../../errors.js";
 import type { Claim } from "./claims.js";
-import type { DependencyEvidenceRecord } from "../../evidence-sources.js";
+import type { ReceiptLookup } from "../../evidence-sources.js";
 
 export const reviewSchema = z.strictObject({
   decisions: z.array(
@@ -145,7 +145,7 @@ export function createPremiseQueue(options: {
   directory: string;
   revision: string;
   signal: AbortSignal;
-  records: ReadonlyMap<string, DependencyEvidenceRecord>;
+  records: ReceiptLookup;
   review: (claims: Claim[], reject: RejectClaim) => Promise<void>;
   assertWritable: () => void;
 }) {
@@ -189,9 +189,9 @@ export function createPremiseQueue(options: {
     )
       await Promise.race(batches);
   }
-  function status(c: Claim) {
+  function status(c: Claim, approvals?: Map<string, Decision | undefined>) {
     const base = { ...reference(c), payload: c.value };
-    const decision = currentApproval(store, c);
+    const decision = currentApproval(store, c, approvals);
     if (decision) return { ...base, state: "approved", decision };
     const reason = failures.get(premiseKey(c));
     if (reason !== undefined) return { ...base, state: "rejected", reason };
@@ -214,7 +214,7 @@ export function createPremiseQueue(options: {
       pending.set(c.id, c);
     }
     schedule();
-    return stored.map(status);
+    return stored.map((c) => status(c));
   }
   return {
     drain,
@@ -244,17 +244,19 @@ export function createPremiseQueue(options: {
       const { ids, wait } = queryClaimsSchema.parse(input);
       // A reviewer can be querying the batch it must finish.
       if (wait && mayWait) await drain(ids);
-      return store
-        .claims()
-        .filter(isReviewClaim)
-        .filter(
-          (c) =>
+      return store.read(() => {
+        const approvals = new Map<string, Decision | undefined>();
+        const result = [];
+        for (const c of store.claims(ids))
+          if (
+            isReviewClaim(c) &&
             (c.value.kind === "premise" ||
               c.value.kind === "disposition" ||
-              c.id.startsWith("assessment:")) &&
-            (!ids || ids.includes(c.id)),
-        )
-        .map(status);
+              c.id.startsWith("assessment:"))
+          )
+            result.push(status(c, approvals));
+        return result;
+      });
     },
   };
 }
@@ -264,7 +266,7 @@ export async function preparePremises(
   directory: string,
   revision: string,
   signal: AbortSignal,
-  records: ReadonlyMap<string, DependencyEvidenceRecord>,
+  records: ReceiptLookup,
 ) {
   return Promise.all(
     claims.map(async (c) => {

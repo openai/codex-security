@@ -209,21 +209,26 @@ export function gradeStack(response, fixture, { reviewed }) {
   };
   const receiptId = evidenceHash([audit.inputDigest, id]);
   const capture = { server: "stack-packet", tool: "capture", receiptId };
+  const originalPayloadSha256 = evidenceHash({
+    structuredContent: { ...item, stack: observation },
+  });
   const receipts = evidence.receipts;
+  const summary = receipts[receiptId];
   assert.deepEqual(
-    receipts[receiptId],
+    summary,
     {
       ...capture,
       ...item,
+      // Older CLI builds publish the digest only on frame citations and selections.
+      ...(Object.hasOwn(summary ?? {}, "originalPayloadSha256") && {
+        originalPayloadSha256,
+      }),
       labels: scope,
       observedAt: observation.observedAt,
       capturedFrameCount: observation.frames.length,
     },
     "original capture summary",
   );
-  const originalPayloadSha256 = evidenceHash({
-    structuredContent: { ...item, stack: observation },
-  });
   const caller = observation.frames.findIndex(
     (frame) => frame.name === "parseBatch" && frame.location === "server.cjs",
   );

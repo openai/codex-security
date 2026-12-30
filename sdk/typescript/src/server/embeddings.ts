@@ -1,4 +1,5 @@
 import { errorMessage } from "../errors.js";
+import { embeddingNorm } from "../finding-store.js";
 import type { Finding } from "../models.js";
 import { VERSION } from "../version.js";
 import { createEmbeddingEncoder } from "./embedding-tokenizer.js";
@@ -133,11 +134,16 @@ export class OpenAiFindingEmbedder implements FindingEmbedder {
 
     return vectors.map((vector) => {
       const norm = vector.reduce((length, x) => Math.hypot(length, x), 0);
-      if (norm === 0 || !Number.isFinite(norm))
-        throw invalidEmbeddingResponse();
+      // Preserve rounding for existing provider spaces. At the ends of the
+      // floating-point range, use the same scaled norm as SQLite retrieval.
+      const parts =
+        norm >= 2 ** -1022 && norm < Number.MAX_VALUE / 2
+          ? { scale: 1, norm }
+          : embeddingNorm(vector);
+      if (!parts) throw invalidEmbeddingResponse();
       return {
         model: this.model,
-        vector: vector.map((value) => value / norm),
+        vector: vector.map((value) => value / parts.scale / parts.norm),
       };
     });
   }

@@ -7,6 +7,7 @@ import type {
 } from "./external-findings.js";
 import {
   cloudRepositoryUrlKey,
+  githubCaseKey,
   repositoryUrlKey,
   validateEnrichedExternalEvidence,
   type ExternalImportTarget,
@@ -182,7 +183,7 @@ function checkRepositoryMapping(
   const path = new URL(
     (github ? cloudRepositoryUrlKey : repositoryUrlKey)(source),
   ).pathname.slice(1);
-  const slug = github ? name?.toLowerCase() : name;
+  const slug = github && name ? githubCaseKey(name) : name;
   const matchesSlug =
     !slug ||
     absoluteUrl.test(slug) ||
@@ -390,7 +391,9 @@ export function inspectorReportRepository(
   findings: readonly ExternalFinding[],
   target: ExternalImportTarget,
   projectMap?: ReadonlyMap<string, string>,
-): (ExternalSourceRepository & { findingId: string }) | undefined {
+):
+  | (ExternalSourceRepository & { findingId: string; projectArn?: string })
+  | undefined {
   if (provider !== "inspector") {
     if (
       findings.some(({ evidence, source_finding_id }) =>
@@ -445,6 +448,9 @@ export function inspectorReportRepository(
   }
   return {
     findingId: first.id,
+    // checkReportScope requires one project. A supplied map has verified
+    // the ARN on each selected CODE_REPOSITORY resource.
+    ...(projectMap && { projectArn: first.claims[0]!.nativeId }),
     url: first.source,
     ...(github && { platform: "github" }),
   };

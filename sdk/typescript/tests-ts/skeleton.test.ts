@@ -170,7 +170,9 @@ describe("TypeScript package skeleton", () => {
     expect(packageJson.scripts["test:ci"]).toContain("pnpm run test ");
     expect(
       ci.jobs["test"]?.steps?.find(({ name }) => name === "Test")?.run,
-    ).toContain("--seed=${{ github.run_number }}");
+    ).toContain(
+      "scripts/run-ci-tests.mts ${{ matrix.shard }}/6 --seed=${{ github.run_number }}",
+    );
     expect(ci.jobs["windows-test"]?.steps).toContainEqual(
       expect.objectContaining({
         run: "node --experimental-strip-types sdk/typescript/scripts/run-ci-tests.mts ${{ matrix.shard }}/14 --seed=${{ github.run_number }}",
@@ -276,21 +278,40 @@ describe("TypeScript package skeleton", () => {
     }
   });
 
-  test("runs static checks independently and keeps diagnostic uploads non-blocking", () => {
-    const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
+  test("requires source checks and blocks CI and publication on failed dependency audits", () => {
+    const audit = "pnpm --dir sdk/typescript run audit:prod";
+    expect(packageJson.scripts["audit:prod"]).toBe(
+      "pnpm audit --prod --audit-level high",
+    );
     expect(ci.jobs["static-checks"]?.needs).toBe("classify-changes");
     expect(ci.jobs["package"]?.needs).toBe("classify-changes");
-    for (const [name, job] of [
-      ["Check plugin source boundary", "package"],
-      ["Typecheck", "static-checks"],
-      ["Check formatting", "static-checks"],
-      ["Check MCP formatting", "static-checks"],
-      ["Audit production dependencies", "static-checks"],
+    const checks = ci.jobs["static-checks"]!;
+    const auditName = "Audit production dependencies";
+    for (const [job, name, command] of [
+      [
+        ci.jobs["package"]!,
+        "Check plugin source boundary",
+        "node sdk/typescript/scripts/check-plugin-source.mjs",
+      ],
+      [checks, "Typecheck", "pnpm --dir sdk/typescript run types"],
+      [checks, "Check formatting", "pnpm --dir sdk/typescript run format"],
+      [
+        checks,
+        "Check MCP formatting",
+        'pnpm --dir plugins/codex-security/mcp-app exec prettier --check "**/*.{cjs,cts,js,jsx,mjs,mts,ts,tsx}"',
+      ],
+      [checks, auditName, audit],
+      [workflow("node-release").jobs["verify"]!, auditName, `sfw ${audit}`],
     ] as const) {
-      expect(
-        ci.jobs[job]!.steps!.filter((step) => step.name === name),
-      ).toHaveLength(1);
+      expect(job["continue-on-error"]).toBeFalsy();
+      const [step] = requiredSteps(job.steps!, [name]);
+      expect(step!.if).toBeUndefined();
+      expect(step!.run?.trim()).toBe(command);
     }
+  });
+
+  test("keeps diagnostic uploads non-blocking", () => {
+    const steps = Object.values(ci.jobs).flatMap((job) => job.steps ?? []);
     for (const name of [
       "Upload test reports",
       "Upload Windows test reports",
@@ -418,24 +439,6 @@ describe("TypeScript package skeleton", () => {
       packageJson.scripts.prepack,
     ]) {
       expect(script).not.toMatch(/\b(?:pnpm|npm|bun)\b/u);
-    }
-  });
-
-  test("blocks CI and releases when the production dependency audit fails", () => {
-    expect(packageJson.scripts["audit:prod"]).toBe(
-      "pnpm audit --prod --audit-level high",
-    );
-    for (const { jobs } of [ci, workflow("node-release")]) {
-      const audits = Object.values(jobs)
-        .flatMap((job) => job.steps ?? [])
-        .filter((step) => step.name === "Audit production dependencies");
-      expect(audits.length).toBeGreaterThan(0);
-      for (const audit of audits) {
-        expect(audit).not.toHaveProperty("continue-on-error");
-        expect(audit.run).toMatch(
-          /^(?:sfw )?pnpm --dir sdk\/typescript run audit:prod$/u,
-        );
-      }
     }
   });
 

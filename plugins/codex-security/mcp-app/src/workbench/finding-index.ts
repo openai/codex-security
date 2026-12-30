@@ -77,9 +77,26 @@ type Description = {
   locationPath: string | null;
 };
 
-export async function listGlobalFindings(
+export function listGlobalFindings(path: string, request: GlobalFindings) {
+  return readFindings(path, request, Math.min(20, request.limit ?? 20));
+}
+
+// Complete SDK reads and interactive pages share ownership checks and grouping.
+export async function listRepositoryFindings(
+  path: string,
+  request: Pick<GlobalFindings, "repository" | "targetId" | "status">,
+) {
+  if (!lists.repositoryFindings.validate(request))
+    throw new Error(
+      "Expected one repository or target ID and an optional status.",
+    );
+  return readFindings(path, request);
+}
+
+async function readFindings(
   path: string,
   request: GlobalFindings,
+  limit?: number,
 ) {
   if (
     !lists.pagination.validate(request) ||
@@ -89,7 +106,6 @@ export async function listGlobalFindings(
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
     throw new Error("Invalid finding filters or pagination.");
-  const limit = Math.min(20, request.limit ?? 20);
   const offset = request.offset ?? 0;
   const empty = {
     findings: [],
@@ -141,31 +157,27 @@ export async function listGlobalFindings(
       latestScan.set(scope ? "" : generation, id);
     }
 
-    // Load display fields only for the selected occurrence of each component.
-    // Queries match the original text before applying preview byte limits.
+    // Match full text before pagination, but load descriptions only for the page.
+    const from = `FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
+      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?`;
     const filter = query
-      ? ` AND (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`
-      : "";
+      ? database.prepare(`SELECT 1 ${from} AND
+        (${findingSearch(database, decoder, query)} OR finding_matches(CAST(t.current_path AS BLOB)))`)
+      : undefined;
     const description = database.prepare(`
       SELECT json_object('title',o.title,'summary',o.summary,'severity',o.severity,
         'scope',s.scope,'targetId',s.target_id,'targetPath',t.current_path,
         'locationPath',(SELECT relative_path FROM finding_locations WHERE occurrence_id=o.id
           ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END,sort_order LIMIT 1)
-      ) AS details FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
-      JOIN security_targets t ON t.id=s.target_id WHERE o.id=?${filter}`);
-    const details = (id: string): Description | undefined => {
-      const row = description.get(id);
-      return row && JSON.parse(String(row.details));
-    };
+      ) AS details ${from}`);
     const selected = [];
     for (const group of index.groups.values()) {
       const status = index.status(group);
       if (request.status && request.status !== status) continue;
       if (request.severity && request.severity !== group.latest.severity)
         continue;
-      const item = query ? details(group.latest.id) : undefined;
-      if (query && !item) continue;
-      selected.push({ group, item, status });
+      if (filter && !filter.get(group.latest.id)) continue;
+      selected.push({ group, status });
     }
     selected.sort(
       (a, b) =>
@@ -174,44 +186,47 @@ export async function listGlobalFindings(
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
-    const findings = selected
-      .slice(offset, offset + limit)
-      .map(({ group, item = details(group.latest.id)!, status }) => {
-        const { latest, decision } = group;
-        const last = latestScan.get(scope ? "" : latest.generation);
-        const scans = [...group.scans].sort(
-          ([idA, a], [idB, b]) =>
-            index.compare(a, b) || compareCodePoints(idA, idB),
-        );
-        const decided = decision?.decided;
-        const updatedAt =
-          decided &&
-          (index.compare(decided, latest.updated) ||
-            compareCodePoints(decided, latest.updated)) > 0
-            ? decided
-            : latest.updated;
-        return {
-          ...item,
-          title: truncateUtf8(item.title, 512),
-          summary: truncateUtf8(item.summary, 2000),
-          severity: { level: item.severity },
-          confirmedInLatestScan: last !== undefined && group.scans.has(last),
-          createdAt: latest.created,
-          findingId: latest.finding,
-          knownSince: scans[0][1],
-          knownScanIds: scans.map(([id]) => id),
-          matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
-          occurrenceCount: group.count,
-          occurrenceId: latest.id,
-          scanId: latest.scanId,
-          status,
-          updatedAt,
-        };
-      });
+    const end = limit === undefined ? selected.length : offset + limit;
+    const page = limit === undefined ? selected : selected.slice(offset, end);
+    const findings = page.map(({ group, status }) => {
+      const { latest, decision } = group;
+      const item: Description = JSON.parse(
+        String(description.get(latest.id)!.details),
+      );
+      const last = latestScan.get(scope ? "" : latest.generation);
+      const scans = [...group.scans].sort(
+        ([idA, a], [idB, b]) =>
+          index.compare(a, b) || compareCodePoints(idA, idB),
+      );
+      const decided = decision?.decided;
+      const updatedAt =
+        decided &&
+        (index.compare(decided, latest.updated) ||
+          compareCodePoints(decided, latest.updated)) > 0
+          ? decided
+          : latest.updated;
+      return {
+        ...item,
+        title: truncateUtf8(item.title, 512),
+        summary: truncateUtf8(item.summary, 2000),
+        severity: { level: item.severity },
+        confirmedInLatestScan: last !== undefined && group.scans.has(last),
+        createdAt: latest.created,
+        findingId: latest.finding,
+        knownSince: scans[0][1],
+        knownScanIds: scans.map(([id]) => id),
+        matchedFindingIds: [...group.findingIds].sort(compareCodePoints),
+        occurrenceCount: group.count,
+        occurrenceId: latest.id,
+        scanId: latest.scanId,
+        status,
+        updatedAt,
+      };
+    });
     return {
       ...empty,
       findings,
-      nextOffset: offset + limit < selected.length ? offset + limit : null,
+      nextOffset: end < selected.length ? end : null,
     };
   });
 }

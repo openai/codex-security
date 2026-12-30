@@ -1,9 +1,4 @@
-import {
-  isNonEmptyString,
-  isSafeNonNegativeInteger,
-  notify,
-  parseJson,
-} from "./value.js";
+import { isNonEmptyString, isSafeNonNegativeInteger, notify } from "./value.js";
 import { isUtf8 } from "node:buffer";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -75,6 +70,8 @@ import {
 } from "./knowledge-base.js";
 import { localFetchProtectionRoots } from "./local-git-metadata.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
+import { rawLines } from "./record-lines.js";
+import { parseUniqueJson } from "./json-keys.js";
 import { readUtf8File } from "./utf8.js";
 import {
   canonicalConfigPath,
@@ -788,13 +785,19 @@ async function runCampaign(
         try {
           // Looking up a sealed attempt needs no model budget.
           const startAttempt = (saved?: ScanSettings) => {
-            const limits = saved
-              ? batchScanBudget(pool && budget.maxCostUsd, saved)
-              : budget;
-            reservation = pool?.tryReserve(limits.maxCostUsd);
+            const limits = saved ? batchScanBudget(pool?.share, saved) : budget;
+            // A saved increase does not override this invocation's per-scan limit.
+            const ceiling =
+              budget.maxCostUsd === undefined
+                ? limits.maxCostUsd
+                : Math.min(
+                    budget.maxCostUsd,
+                    limits.maxCostUsd ?? budget.maxCostUsd,
+                  );
+            reservation = pool?.tryReserve(ceiling);
             if (pool && !reservation) throw new AttemptDeferred();
             if (!saved) attempt = nextAttempt();
-            const maxCostUsd = reservation?.maxCostUsd ?? limits.maxCostUsd;
+            const maxCostUsd = reservation?.maxCostUsd ?? ceiling;
             progress(task.id, attempt, "started", { maxCostUsd });
             return { ...limits, maxCostUsd };
           };
@@ -1322,19 +1325,6 @@ async function acquireLease(path: string): Promise<() => Promise<void>> {
   };
 }
 
-// JSON.parse collapses duplicate keys, including escaped spellings. In either
-// flat lease format each unquoted colon must represent a distinct field.
-function leaseFieldCount(owner: string): number {
-  let fields = 0;
-  let quoted = false;
-  for (let i = 0; i < owner.length; i++) {
-    if (owner[i] === "\\") i++;
-    else if (owner[i] === '"') quoted = !quoted;
-    else if (!quoted && owner[i] === ":") fields++;
-  }
-  return fields;
-}
-
 async function inspectLease(
   path: string,
 ): Promise<{ owner: string | undefined; stale: boolean }> {
@@ -1363,12 +1353,16 @@ async function inspectLease(
     };
 
   const owner = await readUtf8File(join(path, "owner.json"));
-  const identity = parseJson(() => owner);
+  let identity: unknown;
+  try {
+    identity = parseUniqueJson(owner);
+  } catch {
+    throw invalid();
+  }
   if (!isRecord(identity)) throw invalid();
   const { pid, ownerId, hostname: host, processStartedAt } = identity;
   if (!isSafeNonNegativeInteger(pid) || pid === 0) throw invalid();
   const fields = Object.keys(identity).length;
-  if (leaseFieldCount(owner) !== fields) throw invalid();
   if (
     fields === 4 &&
     typeof ownerId === "string" &&
@@ -1480,12 +1474,12 @@ async function ensureManifest(
     await writeFile(path, expected, { flag: "wx", mode: 0o600 });
   } catch (error) {
     if (asRecord(error)?.["code"] !== "EEXIST") throw error;
-    const existing = await readFile(path, "utf8");
+    const existing = await readUtf8File(path);
     if (existing === expected) return;
     const mismatch = new Error(
       "Multiscan manifest does not match existing output directory.",
     );
-    const saved: unknown = JSON.parse(existing);
+    const saved = parseUniqueJson(existing);
     if (!isRecord(saved)) throw mismatch;
     const { knowledgeBaseDigests = {}, ...savedInputs } = saved;
     const parsed = knowledgeDigestsSchema.safeParse(knowledgeBaseDigests);
@@ -1671,43 +1665,48 @@ async function readReceipts(
   const receipts = new Map<string, MultiscanHistory>();
   if (!selected) return receipts;
   const campaign = new Map(tasks.map((task) => [task.id.toLowerCase(), task]));
-  const contents = await withLedger(
-    path,
-    constants.O_RDONLY,
-    (file) => file.readFile(),
-    selected,
-  );
-  const end = contents.lastIndexOf(10) + 1;
-  const lines = contents.subarray(0, end).toString("utf8").split("\n");
-  for (const [index, line] of lines.entries()) {
-    if (!line) continue;
-    try {
-      const saved: unknown = JSON.parse(line);
-      if (!isRecord(saved) || typeof saved["id"] !== "string")
-        throw new Error("Expected a receipt with a string id");
-      const task = campaign.get(saved["id"].toLowerCase());
-      if (!task)
-        throw new Error("Receipt task id is absent from the campaign manifest");
-      const previous = receipts.get(task.id);
-      const entry = historyEntry(saved, task, options, previous);
-      if (!entry) continue;
-      receipts.set(task.id, {
-        maxAttempt: Math.max(previous?.maxAttempt ?? 0, entry.attempt),
-        onlyBudgetDenials:
-          entry.kind === "budget-denied" &&
-          (!previous || previous.onlyBudgetDenials),
-        // Pre-scan failures reserve an attempt but leave the last scan recoverable.
-        scan: entry.kind === "scan" ? entry : previous?.scan,
-      });
-    } catch (cause) {
-      throw new Error(
-        `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
-        { cause },
-      );
+  let end = 0;
+  async function replay(file: FileHandle) {
+    let index = 0;
+    for await (const bytes of rawLines(
+      file.createReadStream({ autoClose: false }),
+    )) {
+      if (bytes.at(-1) !== 10) return bytes;
+      end += bytes.length;
+      index++;
+      if (bytes.length === 1) continue;
+      try {
+        // Legacy notes can contain invalid UTF-8. Keep the committed byte
+        // count independent of decoding while rejecting conflicting fields.
+        const saved = parseUniqueJson(bytes.toString("utf8"));
+        if (!isRecord(saved) || typeof saved["id"] !== "string")
+          throw new Error("Expected a receipt with a string id");
+        const task = campaign.get(saved["id"].toLowerCase());
+        if (!task)
+          throw new Error(
+            "Receipt task id is absent from the campaign manifest",
+          );
+        const previous = receipts.get(task.id);
+        const entry = historyEntry(saved, task, options, previous);
+        if (!entry) continue;
+        receipts.set(task.id, {
+          maxAttempt: Math.max(previous?.maxAttempt ?? 0, entry.attempt),
+          onlyBudgetDenials:
+            entry.kind === "budget-denied" &&
+            (!previous || previous.onlyBudgetDenials),
+          // Pre-scan failures reserve an attempt but leave the last scan recoverable.
+          scan: entry.kind === "scan" ? entry : previous?.scan,
+        });
+      } catch (cause) {
+        throw new Error(
+          `${path}:${index}: ${errorMessage(cause).replace(/\.$/u, "")}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
+          { cause },
+        );
+      }
     }
   }
-  if (end < contents.length) {
-    const partial = contents.subarray(end);
+  const partial = await withLedger(path, constants.O_RDONLY, replay, selected);
+  if (partial) {
     if (options.recoverScan) {
       await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
         flag: "wx",

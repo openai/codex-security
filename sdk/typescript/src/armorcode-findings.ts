@@ -56,17 +56,13 @@ function stringValues(value: unknown): string[] {
   });
 }
 
-function armorCodeFile(value: unknown) {
-  return typeof value === "string" && !/[\\/]\.$/u.test(value)
-    ? repositoryFilePath(value)
-    : null;
-}
-
 function armorCodeLocation(value: unknown) {
   if (!isRecord(value)) return [];
   const { path, filePath, file, line, startLine, lineNumber } = value;
   const source =
-    armorCodeFile(path) ?? armorCodeFile(filePath) ?? armorCodeFile(file);
+    repositoryFilePath(path) ??
+    repositoryFilePath(filePath) ??
+    repositoryFilePath(file);
   if (!source) return [];
   const number =
     locationLine(line) ?? locationLine(startLine) ?? locationLine(lineNumber);

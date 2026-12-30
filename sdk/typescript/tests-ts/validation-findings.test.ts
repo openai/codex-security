@@ -385,9 +385,9 @@ test.each(["validate", "exploitability check"])(
     const report = JSON.parse(raw.stdout);
     expect(report).toMatchObject({
       status: "blocked",
-      reason: expect.stringContaining("Synthetic investigator failure"),
       vulnerabilities: [{ status: "blocked", result: null }],
     });
+    expect(report.reason).toContain("Synthetic investigator failure");
     const full = await run([...args, "--json", "--full-output"], fail);
     expect(full.status).toBe(2);
     const envelope = JSON.parse(full.stdout);
@@ -473,20 +473,22 @@ test("accepts a completed scan and honors repository scope and analyzer selectio
   expect(calls).toBe(2);
 });
 
-test("validation keeps provider routing in operator configuration", async () => {
+test("validation keeps provider routing private and outside the checkout", async () => {
   const { repo, run } = await fixture();
   const home = await temporaryDirectory();
   const config = join(repo, "project.json");
   const external = join(home, "operator.json");
+  const provider = {
+    base_url: "https://provider.invalid",
+    env_key: "FIXTURE_KEY",
+  };
   const project = {
     codex: {
       model: "fixture-model",
       model_provider: "fixture",
       model_providers: {
-        fixture: {
-          base_url: "https://provider.invalid",
-          env_key: "FIXTURE_KEY",
-        },
+        fixture: provider,
+        other: { experimental_bearer_token: "synthetic-unused" },
       },
     },
   };
@@ -497,13 +499,12 @@ test("validation keeps provider routing in operator configuration", async () => 
     CODEX_SECURITY_PROJECT_CONFIG: "project.json",
   };
   const args = ["validate", "Check rendering"];
-  const launch = mock<OnCodex>((_, output) => {
-    expect(output?.modelProvider).toBe("fixture");
-    output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-    return 0;
-  });
+  const launch = mock(respondWithAssessment);
   const reject = async (...flags: string[]) => {
-    const result = await run([...args, ...flags], launch, environment);
+    const result = await run([...args, ...flags], launch, {
+      ...environment,
+      CODEX_SECURITY_PROJECT_CONFIG: flags.length ? external : "project.json",
+    });
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("outside Git worktrees");
     expect(launch).not.toHaveBeenCalled();
@@ -546,27 +547,23 @@ test("validation keeps provider routing in operator configuration", async () => 
   const result = await run([...args, "-c", external], launch, environment);
   expect(result.status, result.stderr).toBe(0);
   expect(launch).toHaveBeenCalledTimes(1);
-});
-
-test("validation leaves ambient provider definitions out of process arguments", async () => {
-  const { run } = await fixture();
-  const home = await temporaryDirectory();
   await writeFile(
     join(home, "config.toml"),
     'model_provider="fixture"\n[model_providers.fixture]\nbase_url="https://provider.invalid"\n[model_providers.other]\nexperimental_bearer_token="synthetic-unused"',
   );
-  const result = await run(
-    ["validate", "Check rendering"],
-    (args, output) => {
-      expect(output?.modelProvider).toBe("fixture");
-      expect(args.join(" ")).not.toContain("model_providers=");
-      expect(args.join(" ")).not.toContain("synthetic-unused");
-      output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-      return 0;
-    },
-    { CODEX_HOME: home },
-  );
-  expect(result.status, result.stderr).toBe(0);
+  const ambient = await run(args, launch, { CODEX_HOME: home });
+  expect(ambient.status, ambient.stderr).toBe(0);
+  expect(
+    launch.mock.calls.map(
+      ([, options]) => options?.codexOverrides?.["model_providers"],
+    ),
+  ).toEqual([{ fixture: provider }, undefined]);
+  for (const [argv, options] of launch.mock.calls) {
+    expect(options?.modelProvider).toBe("fixture");
+    expect(argv.join(" ")).not.toMatch(
+      /model_providers=|synthetic-unused|provider\.invalid/u,
+    );
+  }
 });
 
 test("plain validation uses the standalone assessment before the first commit", async () => {

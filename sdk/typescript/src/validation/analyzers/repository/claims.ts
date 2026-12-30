@@ -6,7 +6,7 @@ import {
 } from "../../advisory.js";
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
-import { pnpmVersions } from "../../../locked-node.js";
+import { nodeLockVersions } from "../../../locked-packages.js";
 import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
@@ -33,7 +33,7 @@ import {
   type VerifiedDisposition,
   type Claim,
 } from "./claim-schemas.js";
-export type { Claim, VerifiedUse, VerifiedDisposition };
+export type { Claim, VerifiedUse };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
@@ -44,12 +44,14 @@ import {
 } from "../../reachability.js";
 import {
   containsLine,
-  readDependencySourceCitation,
+  citeDependencySource,
+  readDependencyGitSource,
 } from "../../source-identity.js";
 import {
   investigationServer,
   isCommandEvidence,
   type DependencyEvidenceRecord,
+  type ReceiptLookup,
 } from "../../evidence-sources.js";
 import {
   assertResourceQuote,
@@ -204,19 +206,40 @@ function coversReference(
 }
 
 async function readFindingSources(
-  { directory, scope: { revision }, signal }: FindingContext,
+  { directory, scope, signal }: FindingContext,
   use: FindingInput,
 ) {
+  const { revision } = scope;
+  const checkNodePins =
+    scope.ecosystem === "npm" &&
+    "version" in use &&
+    use.version &&
+    use.embeddedComponent === undefined &&
+    use.observations.some((ref) => ref.supports.includes("running"));
+  const nodePins = new Map<SourceRange, string[]>();
   const evidence = await Promise.all(
-    use.evidence.map(async ({ supports, commit, ...range }) => ({
-      ...(await readDependencySourceCitation(
+    use.evidence.map(async ({ supports, commit, ...range }) => {
+      const file = await readDependencyGitSource(
         directory,
         commit ?? revision,
-        range,
+        range.path,
         signal,
-      )),
-      supports,
-    })),
+      );
+      const ref = { ...citeDependencySource(file, range), supports };
+      // Interpret the excerpt while the pinned bytes are available. Keep only
+      // the cited pins, separate from the evidence recorded in the ledger.
+      if (checkNodePins && supports.includes("affected_copy")) {
+        const pins = nodeLockVersions(
+          ref.path,
+          scope.component,
+          ref.excerpt,
+          file.bytes,
+          ref.startLine,
+        );
+        if (pins) nodePins.set(ref, pins);
+      }
+      return ref;
+    }),
   );
   if (
     evidence.some(
@@ -228,7 +251,7 @@ async function readFindingSources(
     fail(
       "Historical citations can explain a change. Cite the selected checkout for facts about its affected copy, use, or exclusion.",
     );
-  return evidence;
+  return { evidence, nodePins };
 }
 
 type FindingContext = {
@@ -236,7 +259,7 @@ type FindingContext = {
   directory: string;
   scope: Scope;
   signal: AbortSignal;
-  records: ReadonlyMap<string, DependencyEvidenceRecord>;
+  records: ReceiptLookup;
   callerScope?: string;
   decidingPremiseEvidence: DecidingPremiseEvidence;
 };
@@ -257,7 +280,7 @@ function identifier(value: string, separator?: RegExp) {
 function packageVersions(pkg: { name: string; ecosystem?: string }) {
   const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
   const nuget = pkg.ecosystem === "NuGet";
-  const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
+  const exact = new RegExp(`^${name.source}$`, name.flags);
   const inline = new RegExp(
     name.source +
       (pkg.ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
@@ -270,9 +293,7 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     String.raw`^"?${name.source}@.*:\r?\n[ \t]+version:?[ \t]+["']?([^\s"']+)`,
     name.flags + "gm",
   );
-  return (quote: string, path?: string) => {
-    if (pkg.ecosystem === "npm" && path?.endsWith("pnpm-lock.yaml"))
-      return pnpmVersions(pkg.name, quote);
+  return (quote: string) => {
     const resolved = Array.from(quote.matchAll(yarn), (m) => m[1]!);
     const declarations: string[] = [];
     function collect(value: unknown, key = ""): void {
@@ -327,7 +348,7 @@ async function bindFindingEvidence<T extends FindingInput>(
     decidingPremiseEvidence,
   } = context;
   const use = structuredClone(raw);
-  const evidence = await readFindingSources(context, use);
+  const { evidence, nodePins } = await readFindingSources(context, use);
   // Match Git paths on the copy, leaving the claim and receipt selectors intact.
   function normalize(site: { path: string }) {
     site.path = portableRelativePath(site.path, "Git source path");
@@ -534,6 +555,7 @@ async function bindFindingEvidence<T extends FindingInput>(
   return {
     use,
     evidence,
+    nodePins,
     observations: linkedObservations,
     boundReceipts,
     findingEvidence,
@@ -588,12 +610,9 @@ export function verifyProposedUse(
         use.proof.sink?.function,
       ),
     );
-    if (ranges.length)
-      affected = anyAffected(
-        ranges.map((s) =>
-          affectedSinkVersion(s, version, indexed.packet.sinks),
-        ),
-      );
+    affected = anyAffected(
+      ranges.map((s) => affectedSinkVersion(s, version, indexed.packet.sinks)),
+    );
   }
   if (
     indexed &&
@@ -645,6 +664,7 @@ export async function validateDraftFinding(
   const {
     use,
     evidence,
+    nodePins,
     observations,
     boundReceipts,
     findingEvidence,
@@ -676,7 +696,7 @@ export async function validateDraftFinding(
           if (!ref.supports.includes("affected_copy")) return [];
           return "quote" in ref
             ? versions(ref.quote)
-            : versions(ref.excerpt, ref.path);
+            : (nodePins.get(ref) ?? versions(ref.excerpt));
         });
     const selected = use.version;
     if (
@@ -1030,21 +1050,21 @@ export function selectedPremises(
 
 export function premiseEvidence(
   rows: Claim[],
-  records: Receipts,
-  selected: (row: Claim) => ReadonlySet<string>,
+  records: ReceiptLookup,
+  selected?: (row: Claim) => ReadonlySet<string>,
 ) {
   const evidence: DependencyReviewReference[] = [];
   for (const row of rows) {
     if (row.value.kind !== "premise") continue;
-    const keys = selected(row);
+    const keys = selected?.(row);
     for (const ref of row.value.sources)
-      if (keys.has(dependencyRecordHash(ref)))
+      if (!keys || keys.has(dependencyRecordHash(ref)))
         evidence.push(sourceReference(ref));
     for (const projection of row.value.boundReceipts ?? [])
-      if (keys.has(selectedReceiptKey(projection)))
+      if (!keys || keys.has(selectedReceiptKey(projection)))
         evidence.push(selectedReceiptReference(projection));
     for (const id of new Set(row.value.receiptIds))
-      if (keys.has(id))
+      if (!keys || keys.has(id))
         evidence.push({
           kind: "receipt",
           receiptId: id,
