@@ -1,11 +1,11 @@
 const release =
   /^\d+(?:\.[0-9A-Za-z]+)*(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
-// A native gem can end in -rc1-linux or -rc1-x86_64-linux. Only remove a
-// recognized CPU immediately before an OS, preserving other prerelease tags.
 const osSuffix =
   /-(?:(?:aix|darwin|freebsd|java|openbsd|solaris)(?:-?\d+(?:\.\d+)*)?|cygwin|netbsdelf|linux(?:-\w+)?|(?:mingw|mswin)\d*(?:[-_][\w.-]+)?)$/u;
+// Bundler can write any CPU before the OS. Keep common prerelease labels
+// in raw versions like 1.2.4-rc1-linux. Bare alpha is itself a CPU.
 const cpuSuffix =
-  /-(?:universal(?:\.x86_64)?|x86(?:_64h?)?|i\d86|i86pc|ia64|x64|amd64|arm(?:64e?|64_32|v\d+[a-z]*|hf|el)?|aarch64(?:_be)?|sparc(?:64|v9)?|(?:powerpc|ppc)(?:64(?:le)?)?|rs6000|riscv(?:32|64)|s390x?|alpha|hppa|m68k|sh4|loongarch64|mips(?:64)?(?:el)?)$/u;
+  /-(?!alpha\d+$|(?:beta|pre|preview|rc)\d*$)(?:\w+|universal\.x86_64)$/iu;
 
 function parse(version: string) {
   const raw = version.trim();

@@ -795,6 +795,9 @@ test.each([
 test.each([
   ["NuGet", "4.7.0.0", "4.7"],
   ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
+  ["RubyGems", "1.2.4-m68k-linux-gnu", "1.2.4"],
+  ["RubyGems", "1.2.4-mipsisa32r6el-linux-gnu", "1.2.4"],
+  ["RubyGems", "1.2.4-sh4-linux-gnu", "1.2.4"],
   ["RubyGems", "1.16.2-rc1-wasm32-wasi", "1.16.2-rc1"],
   ["RubyGems", "1.16.2-rc1-linux", "1.16.2.pre.rc1"],
   ["RubyGems", "1.16.2-Beta2-darwin", "1.16.2.pre.Beta2"],
@@ -816,6 +819,7 @@ test.each([
   (ecosystem, v, alias) => {
     const check = (...versions: string[]) =>
       affectedByOsvEntry(ecosystem, v, { versions });
+    expect(check(alias)).toBe(true);
     expect(check("unknown", alias)).toBe(true);
     expect(check("0.1")).toBe(false);
     expect(check("unknown")).toBeUndefined();
