@@ -28,6 +28,8 @@ import {
   mkdtemp,
   open,
   rm,
+  rmdir,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, win32 } from "node:path";
@@ -35,7 +37,7 @@ import { isDeepStrictEqual } from "node:util";
 import { regexes } from "zod/v4/core";
 import { nullIfMissingFile } from "./targets.js";
 import { readRegularInputFile } from "./prompt-files.js";
-import { isRecord } from "./record.js";
+import { isRecord, nodeErrorCode } from "./record.js";
 import type { LinearClient, Team, User } from "@linear/sdk";
 import {
   CodexSecurityError,
@@ -383,23 +385,21 @@ async function publishScanAttempt(
     }
     handoffEvidence = await collectPublicationHandoffEvidence(handoff);
   } catch (error) {
-    if (!dependencies.runCodex && error instanceof PublicationSpawnError) {
+    // Free a descriptor before cleanup without masking the publication error.
+    await original?.close().catch(() => undefined);
+    const launchFailed =
+      !dependencies.runCodex && error instanceof PublicationSpawnError;
+    if (launchFailed) {
       telemetry.outcome = "failed";
       telemetry.counts.created = 0;
       telemetry.counts.acknowledged = 0;
       telemetry.counts.failed = telemetry.counts.submitted;
     }
+    if (!telemetry.attempted || launchFailed)
+      await removeHandoff(handoff.directory);
     throw error;
-  } finally {
-    if (telemetry.outcome === "failed") {
-      // Free a descriptor before removal if spawn hit EMFILE. Neither cleanup
-      // step should mask the original launch error or cancellation.
-      await original?.close().catch(() => undefined);
-      await rm(handoff.directory, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
-    } else await original?.close();
   }
+  await original?.close();
 
   function invokeCodex() {
     const requestContext = codexSecurityRequestContext(
@@ -618,9 +618,7 @@ async function publishScanAttempt(
     }
     throw new CodexSecurityError(`${reason}. ${recoveryDetails}`, { cause });
   }
-  await rm(handoff.directory, { recursive: true, force: true }).catch(
-    () => undefined,
-  );
+  await removeHandoff(handoff.directory);
   try {
     await saveReceipt(result, environment);
   } catch (error) {
@@ -1104,10 +1102,24 @@ async function createPublicationHandoff(
     const identity = await lstat(file, { bigint: true });
     return { directory, file, identity, publicationFile, issues, ...plan };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true }).catch(
-      () => undefined,
-    );
+    await removeHandoff(directory);
     throw error;
+  }
+}
+
+async function removeHandoff(directory: string) {
+  try {
+    await rm(directory, { recursive: true, force: true });
+  } catch (error) {
+    // Recursive removal needs a descriptor to list the directory. With none
+    // left, unlink the known files by name without following a directory link.
+    const code = nodeErrorCode(error);
+    if (code !== "EMFILE" && code !== "ENFILE") return;
+    const current = await lstat(directory).catch(() => undefined);
+    if (!current?.isDirectory()) return;
+    for (const name of ["publication.json", "issues.jsonl"])
+      await unlink(join(directory, name)).catch(() => undefined);
+    await rmdir(directory).catch(() => undefined);
   }
 }
 

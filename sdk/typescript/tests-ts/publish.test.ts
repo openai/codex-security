@@ -2219,12 +2219,30 @@ describe("connected Linear publication", () => {
   });
 
   test.skipIf(process.platform === "win32")(
-    "preserves the spawn error and removes the handoff when its reader fails to close",
+    "removes the unused handoff when no descriptors remain to open or list it",
     async () => {
+      const injected = dependencies(preparedPublication());
+      const failure = Object.assign(new Error("open"), { code: "EMFILE" });
+      using _open = spyOn(filesystem, "open").mockRejectedValueOnce(failure);
+      using _rm = spyOn(filesystem, "rm").mockRejectedValueOnce(
+        Object.assign(new Error("scandir"), { code: "EMFILE" }),
+      );
+      await expect(publishScanInternal("scan", OPTIONS, injected)).rejects.toBe(
+        failure,
+      );
+      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+    },
+  );
+
+  test.skipIf(process.platform === "win32").each(["spawn", "publisher"])(
+    "preserves the %s error when the handoff reader fails to close",
+    async (source) => {
       const command = join(await temporaryDirectory(), "unavailable-codex");
+      const failure = new Error("Publisher failed");
       const injected = dependencies(preparedPublication(), {
         resolveCodex: () => ({ command }),
-        runCodex: undefined,
+        runCodex:
+          source === "spawn" ? undefined : () => Promise.reject(failure),
       });
       const { open } = filesystem;
       const failClose = mock(throwing("Synthetic handoff close failure"));
@@ -2241,13 +2259,15 @@ describe("connected Linear publication", () => {
           return handle;
         },
       );
-      await expect(
-        publishScanInternal("scan", OPTIONS, injected),
-      ).rejects.toMatchObject({
-        cause: { code: "ENOENT" },
-      });
+      const result = publishScanInternal("scan", OPTIONS, injected);
+      if (source === "spawn")
+        await expect(result).rejects.toMatchObject({
+          cause: { code: "ENOENT" },
+        });
+      else await expect(result).rejects.toBe(failure);
       expect(failClose).toHaveBeenCalled();
-      expect(await readdir(publicationHandoffRoot(injected))).toEqual([]);
+      const retained = await readdir(publicationHandoffRoot(injected));
+      expect(retained).toHaveLength(source === "spawn" ? 0 : 1);
     },
   );
 
