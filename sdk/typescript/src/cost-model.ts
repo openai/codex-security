@@ -245,7 +245,11 @@ export function estimateScanCostByModel(
   const others: { model: string; cost: ScanCost | null }[] = [];
   for (const [name, tokens] of models ?? []) {
     if (name === model || tokens?.total_tokens === 0) continue;
-    rest = rest && tokens && subtractTokenUsage(rest, tokens);
+    // Disjoint models share no writes. Remove only the writes this model reported.
+    rest =
+      rest &&
+      tokens &&
+      subtractTokenUsage(rest, tokens, tokens.cache_write_input_tokens);
     others.push({ model: name, cost: estimateScanCost(name, tokens, context) });
   }
   // Counters that disagree with the total cannot be split reliably.

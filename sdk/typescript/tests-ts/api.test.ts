@@ -1010,6 +1010,37 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
+  test("a completed scan keeps the same mixed-model cost as its receipt", async () => {
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
+    const commands: Array<readonly string[]> = [];
+    const onCost = mock();
+    const model = "gpt-6.1-sol";
+    const counts = (input: number) => ({
+      ...measuredScanUsage(input, 0, 0),
+      cacheWriteInputTokensReported: true,
+    });
+    await using client = new TestClient(
+      { codexOverrides: { model } },
+      {
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: completedCodex(root),
+        runWorkbench: recordingWorkbench(commands, {
+          ...counts(1_100_000),
+          threadCount: 2,
+          byModel: [
+            { model, ...counts(100_000) },
+            { model: "gpt-6-astra", ...counts(1_000_000) },
+          ],
+        }),
+      },
+    );
+    const result = await client.run(repository, { onCost, maxCostUsd: 20 });
+    const saved = costReceipt(commands, "complete-scan").cost;
+    expect(saved.estimatedUsd).toBe(10.2);
+    expect(onCost.mock.lastCall?.[0]).toEqual(saved);
+    expect(result.cost).toEqual(saved);
+  });
+
   test("uses the selected Bedrock profile for authentication and cost limits", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
     const createCodex = mock(completedCodex(root));

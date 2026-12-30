@@ -134,6 +134,7 @@ import {
   readScanBudgetUsage,
   ScanCostTracker,
   type ScanCost,
+  type ScanCostSnapshot,
   type ScanUsageMeasurement,
   type ParentProgressSource,
   type ScanSessionEvent,
@@ -4342,7 +4343,7 @@ export class CodexSecurity {
             throw error;
           }
           preparedTargetWarnings = preparation["targetWarnings"];
-          return snapshot.usage;
+          return snapshot;
         },
         onScanStarted: options.onScanStarted,
         onTrustedAccessStatus: options.onTrustedAccessStatus,
@@ -4377,6 +4378,7 @@ export class CodexSecurity {
       if (directDeepScan || reportChanged) {
         result = new ScanResult({
           ...result,
+          recordedCost: result.cost,
           turnResult: {
             ...result.turnResult,
             finalResponse: (
@@ -4424,6 +4426,7 @@ export class CodexSecurity {
           checkOpen();
           result = new ScanResult({
             ...result,
+            recordedCost: result.cost,
             threatModelPath: isDeepStrictEqual(
               result.threatModel,
               followUpResult.threatModel,
@@ -6436,6 +6439,8 @@ interface ScanResultContext {
   workbenchValidated?: boolean;
 }
 
+type FinalizedScanCost = Pick<ScanCostSnapshot, "usage" | "cost">;
+
 interface ScanEventRunOptions
   extends
     ScanResultContext,
@@ -6456,7 +6461,7 @@ interface ScanEventRunOptions
   modelProvider?: unknown;
   model?: string;
   pricingContext?: ScanPricingContext;
-  onFinalize?: (usage: unknown) => Promise<unknown>;
+  onFinalize?: (usage: unknown) => Promise<FinalizedScanCost | void>;
   onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: (
     status: "completed" | "failed",
@@ -6561,7 +6566,7 @@ export async function runScanEvents(
       onReconnect: reconnectObserver(options),
     });
     const { status, threadId, finalResponse, lastStreamError } = turn;
-    let { usage } = turn;
+    let finalized: FinalizedScanCost | void = undefined;
     if (signal.aborted) throw interrupted();
     if (status !== "completed") throw incompleteScanTurn(lastStreamError);
     if (threadId === null) {
@@ -6570,10 +6575,8 @@ export async function runScanEvents(
       );
     }
     // Managed scans reconcile saved checkpoints before admitting canonical artifacts.
-    if (options.workbenchValidated && options.onFinalize !== undefined) {
-      const finalizedUsage = await options.onFinalize(usage);
-      if (finalizedUsage !== undefined) usage = finalizedUsage;
-    }
+    if (options.workbenchValidated && options.onFinalize)
+      finalized = await options.onFinalize(turn.usage);
     signal.throwIfAborted();
     const documents = ["scan-manifest.json", "findings.json"] as const;
     await requireScanArtifacts(scanDir, documents, signal);
@@ -6621,20 +6624,19 @@ export async function runScanEvents(
         "Codex Security produced only an unfinished audit checkpoint.",
       );
     }
-    if (!options.workbenchValidated && options.onFinalize !== undefined) {
-      const finalizedUsage = await options.onFinalize(usage);
-      if (finalizedUsage !== undefined) usage = finalizedUsage;
-    }
+    if (!options.workbenchValidated && options.onFinalize)
+      finalized = await options.onFinalize(turn.usage);
     const result = await collectResult(
       {
         status,
         finalResponse,
-        usage,
+        usage: finalized ? finalized.usage : turn.usage,
         ...(options.model === undefined ? {} : { model: options.model }),
         ...turnPricingMetadata(options.pricingContext),
       },
       threadId,
       options,
+      finalized?.cost,
     );
     if (signal.aborted) throw interrupted();
     return result;
@@ -7213,6 +7215,7 @@ async function collectResult(
     signal,
     workbenchValidated = false,
   }: ScanResultContext,
+  recordedCost?: Readonly<ScanCost> | null,
 ): Promise<ScanResult> {
   await requireScanArtifacts(
     scanDir,
@@ -7247,6 +7250,7 @@ async function collectResult(
     scanDir,
     threadId,
     turnResult,
+    recordedCost,
     sarifPath,
     threatModelPath: await readThreatModelPath(scanDir, {
       manifest: contract.manifest,

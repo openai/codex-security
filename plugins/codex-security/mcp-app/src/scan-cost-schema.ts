@@ -53,6 +53,12 @@ export const pricingFields = {
 // Legacy saved records can have independently unusable pricing and range fields.
 export const recoveredScanCost = scanCostEstimate.strip().safeExtend({
   cacheWriteInputTokensReported: z.boolean().optional().catch(undefined),
+  byModel: z
+    .array(
+      z.object({ model: z.string().min(1), estimatedUsd: amount.nullable() }),
+    )
+    .optional()
+    .catch(undefined),
   estimatedUsdRange: costRange.optional().catch(undefined),
   pricing: z
     .object({

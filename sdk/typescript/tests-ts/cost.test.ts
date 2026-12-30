@@ -91,6 +91,29 @@ test("warning-only budget measurements keep the reason for partial coverage in t
   });
 });
 
+test("compares the indexed worker at its own price against a larger SDK receipt", async () => {
+  const observed: Array<[number, boolean]> = [];
+  const tracker = costTracker(await codexHome(), {
+    model: "gpt-6.1-sol",
+    maxCostUsd: 5,
+    readBudgetUsage: async () => ({
+      usage: tokenUsage(basicUsage(1_100_000, 0)),
+      models: new Map([
+        ["gpt-6.1-sol", tokenUsage(basicUsage(100_000, 0))],
+        ["gpt-6-astra", tokenUsage(basicUsage(1_000_000, 0))],
+      ]),
+      complete: true,
+      coverageScope: ["thread:standard", "thread:worker"],
+    }),
+    onCost: (cost, complete) => observed.push([cost.estimatedUsd, complete]),
+  });
+  tracker.start("standard");
+  tracker.recordUsage(basicUsage(2_000_000, 0), "leads");
+  await tracker.stop();
+  // The index costs $10.20. The larger receipt costs only $4.
+  expect(observed.at(-1)).toEqual([10.2, false]);
+});
+
 test.each(["index", "receipt"])(
   "uses the higher priced %s subtotal for the cap even with fewer tokens",
   async (higher) => {
@@ -1537,6 +1560,30 @@ describe("live scan cost tracking", () => {
       ],
     });
     expect(formatScanCost(cost!)).toStartWith("at least $0.20");
+  });
+
+  test("keeps known parent cache writes when a different worker model omits them", async () => {
+    const home = await codexHome();
+    const usage = {
+      ...basicUsage(1_000_000, 0),
+      cache_write_input_tokens: 1_000_000,
+    };
+    await writeSessionEvents(home, scanThreadId, [
+      nativeUsageRecord(scanThreadId, "parent", usage, usage, "gpt-6-astra"),
+    ]);
+    const worker = basicUsage(1_000_000, 0);
+    await writeSessionEvents(
+      home,
+      "worker",
+      [nativeUsageRecord("worker", "child", worker, worker, "gpt-6-luna")],
+      { parent: scanThreadId },
+    );
+    const tracker = costTracker(home, { model: "gpt-6-astra" });
+    tracker.start(scanThreadId);
+    const { cost } = await tracker.stop();
+    // The worker omits its write count. The parent's $12.50 is still known.
+    expect(cost?.estimatedUsd).toBe(12.6);
+    expect(cost?.cacheWriteInputTokensReported).toBe(false);
   });
 
   test("a spending limit sees the worker model reported by the workbench", async () => {

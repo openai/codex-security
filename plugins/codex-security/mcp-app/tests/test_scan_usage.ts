@@ -24,7 +24,9 @@ import {
   openRaw,
 } from "./workbench-database-fixture.ts";
 
-const { collectScanUsage } = await importSource("src/workbench/scan-usage.ts");
+const { collectScanUsage, readScanUsage } = await importSource(
+  "src/workbench/scan-usage.ts",
+);
 const { stateDatabase, rolloutLines } = await importSource(
   "src/workbench/rollout-files.ts",
 );
@@ -831,6 +833,22 @@ async function indexedUsage(t: TestContext, mode: string) {
   await sessions.rollout("scan-parent", 10);
   return { ...fixture, ...sessions };
 }
+
+test("overflow across threads of one model makes live usage unavailable", async (t) => {
+  const { db, state, index } = await sessionUsage(t, "standard");
+  t.after(replaceEnvironment({ CODEX_STATE_DB: index }));
+  const { rollout } = indexedSessions(t, state, index);
+  const model = "worker-model";
+  await rollout("scan-parent", Number.MAX_SAFE_INTEGER, { model });
+  await rollout("child", 10, { parent: "scan-parent", model });
+  const live = await readScanUsage(db, state, {
+    scanId: id,
+    threadId: "scan-parent",
+  });
+  assert.equal(live.coverage, "unavailable");
+  assert.ok(live.warnings.includes("token_breakdown_unavailable"));
+  assert.equal(live.byModel, undefined);
+});
 
 test("a damaged rollout path cannot select another file or erase other threads", async (t) => {
   const { state, graph, rollout, collect } = await indexedUsage(t, "standard");

@@ -2238,8 +2238,10 @@ unavailable. `cost.estimatedUsd` is the short-context baseline
 used for spending limits; use the range for reporting. Missing cache-write usage
 is recorded by `cacheWriteInputTokensReported: false`.
 
-When workers use another model, each model's tokens are priced at its own rate.
-`cost.byModel` then replaces `cost.pricing` and lists the amount per model.
+When a worker reports a different model, the scan prices its tokens at that
+model's rate. Tokens without a model use the scan model's rate. For a single
+stage with multiple models, `cost.byModel` lists the amounts per model in place
+of `cost.pricing`. Combined stage totals omit the per-stage breakdown.
 A null amount means that model has no known price. Its tokens stay in the token
 counts but not in the estimate, so the cost is shown as a minimum and
 `--max-cost` can stop later than the actual spending.

@@ -42,6 +42,22 @@ test("budget recovery keeps the base price when optional legacy fields are malfo
   ).toBe(false);
 });
 
+test("cost recovery keeps valid per-model estimates including unknown prices", () => {
+  const byModel = [
+    { model: "parent", estimatedUsd: 1 },
+    { model: "worker", estimatedUsd: null },
+  ];
+  expect(recoveredScanCost.parse({ ...base, byModel }).byModel).toEqual(
+    byModel,
+  );
+  expect(
+    recoveredScanCost.parse({
+      ...base,
+      byModel: [{ model: "worker", estimatedUsd: -1 }],
+    }).byModel,
+  ).toBeUndefined();
+});
+
 test("workflow replay validates bindings and distinguishes unpriced from absent cost", () => {
   const pending = { status: "pending" };
   const saved = {

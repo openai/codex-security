@@ -86,6 +86,7 @@ export async function collectScanUsage(
   const excluded = new Set<string>();
   const accepted = new Map<string, { parent?: string; complete: boolean }>();
   const measured = new Map<string, Tokens>();
+  const modelGroups: Map<string, Tokens>[] = [];
   const rates = new Map<string, RateLimit>();
   let updated: bigint | undefined;
   function measure(id: string, tokens: Tokens, at?: bigint) {
@@ -147,9 +148,7 @@ export async function collectScanUsage(
       continue;
     }
     measure(id, usage.tokens, usage.tokensUpdatedAt);
-    if (request.models)
-      for (const [model, tokens] of usage.models)
-        addModelTokens(request.models, model, tokens);
+    if (request.models && usage.models.size) modelGroups.push(usage.models);
   }
 
   // Directory matches may precede their parents. Follow verified spawn edges
@@ -232,6 +231,10 @@ export async function collectScanUsage(
         return unavailable(noBreakdown, warnings, accountRateLimits);
       addTokens(tokens, role);
     }
+    if (request.models)
+      for (const group of modelGroups)
+        for (const [model, count] of group)
+          addModelTokens(request.models, model, count);
   } catch (error) {
     // Individually safe counters can overflow when combined across threads.
     if (!(error instanceof UsageError)) throw error;
@@ -301,8 +304,8 @@ export async function readScanUsage(
     process.env,
     BigInt(Date.now()) * 1000n,
   );
-  if ("cacheWriteInputTokens" in usage)
-    usage.cacheWriteInputTokensReported ??= true;
+  if (!("cacheWriteInputTokens" in usage)) return usage;
+  usage.cacheWriteInputTokensReported ??= true;
   // Prices differ by model, so a budget check needs more than the total.
   // Saved history keeps its existing format.
   return models.size

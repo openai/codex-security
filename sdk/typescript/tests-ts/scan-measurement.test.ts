@@ -72,6 +72,38 @@ test("a stage with unknown cache writes only widens its own cost bound", () => {
   ).toMatchObject({ min: 0.5005, max: 1.00125 });
 });
 
+test("combining a mixed-model stage never advertises one stage's rates", () => {
+  const model = "gpt-6.1-sol";
+  const single = measurementFromUsage(usage, model);
+  const mixed = {
+    ...single,
+    cost: {
+      ...single.cost!,
+      byModel: [
+        { model, estimatedUsd: single.cost!.estimatedUsd },
+        { model: "other", estimatedUsd: 0 },
+      ],
+    },
+  };
+  delete mixed.cost.pricing;
+  for (const stages of [
+    [mixed, single],
+    [single, mixed],
+    [mixed, single, single],
+  ]) {
+    const total = combineMeasurements(stages).cost!;
+    expect(total.pricing).toBeUndefined();
+    expect(total.byModel).toBeUndefined();
+    expect(total.estimatedUsd).toBeCloseTo(
+      single.cost!.estimatedUsd * stages.length,
+      9,
+    );
+  }
+  expect(combineMeasurements([single, single]).cost?.pricing).toEqual(
+    single.cost?.pricing,
+  );
+});
+
 test("flat prices give identical policy cost bounds even with unknown writes", () => {
   const model = "gpt-oss-120b-maas";
   const pricing = { provider: "gcp" } as const;
