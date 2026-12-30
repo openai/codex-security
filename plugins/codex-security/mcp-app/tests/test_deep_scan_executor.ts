@@ -166,8 +166,8 @@ try {
       await check(t, testRuntimePermissionProfileFallbackStopsAndDiscards);
       await check(t, testSdkInvocationAndThreadCapture);
       await check(t, testBedrockCredentialsReachWorker);
-      await check(t, testExternalProviderCredentialsReachWorker);
     }
+    await check(t, testExternalProviderCredentialsReachWorker);
   });
 
   await test("Deep worker executable selection", async (t) => {

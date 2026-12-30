@@ -70,7 +70,23 @@ const {
   fixtureRequests,
 } = createMultiscanFixtures();
 
-const testPosix = test.skipIf(process.platform === "win32");
+// Git for Windows can check out a symlink as a plain file. Keep the
+// override local to the test process that clones the fixture.
+function runWithGitSymlinks(name: string) {
+  const count = Number(process.env["GIT_CONFIG_COUNT"] ?? "0");
+  return runTestInSubprocess(fileURLToPath(import.meta.url), name, {
+    GIT_CONFIG_COUNT: String(count + 1),
+    [`GIT_CONFIG_KEY_${count}`]: "core.symlinks",
+    [`GIT_CONFIG_VALUE_${count}`]: "true",
+  });
+}
+
+function testWithGitSymlinks(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    if (!runWithGitSymlinks(name)) await run();
+  });
+}
+
 afterEach(cleanup);
 
 type Paths = Awaited<ReturnType<typeof fixture>>;
@@ -255,11 +271,11 @@ describe("multiscan", () => {
     await expectCleanup(paths.output);
   });
 
-  testPosix(
+  testWithGitSymlinks(
     "keeps aliased checkout until the scoped receipt is durable",
     async () => {
       const { paths, source } = await repositoryFixture("scoped");
-      await symlink("src", join(source.path, "alias"));
+      await symlink("src", join(source.path, "alias"), "dir");
       const revision = commit(source.path);
       await writeFile(
         paths.input,
@@ -808,22 +824,11 @@ describe("multiscan", () => {
     "reversed finding line range",
     "duplicate evidence identifiers",
   ] as const)("checks sealed artifacts with %s", async (corruption) => {
-    if (corruption === "forged lexical symlink scope") {
-      const count = Number(process.env["GIT_CONFIG_COUNT"] ?? "0");
-      if (
-        runTestInSubprocess(
-          fileURLToPath(import.meta.url),
-          `checks sealed artifacts with ${corruption}`,
-          {
-            ...process.env,
-            GIT_CONFIG_COUNT: String(count + 1),
-            [`GIT_CONFIG_KEY_${count}`]: "core.symlinks",
-            [`GIT_CONFIG_VALUE_${count}`]: "true",
-          },
-        )
-      )
-        return;
-    }
+    if (
+      corruption === "forged lexical symlink scope" &&
+      runWithGitSymlinks(`checks sealed artifacts with ${corruption}`)
+    )
+      return;
     const paths = await fixture();
     const source = await repository(paths.root, "sealed-resume-integrity");
     let revision = source.revision;
@@ -1074,7 +1079,7 @@ describe("multiscan", () => {
     },
   );
 
-  testPosix(
+  testWithGitSymlinks(
     "resumes a sealed scope reached through an in-repository symlink",
     async () => {
       const paths = await fixture();

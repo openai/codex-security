@@ -605,6 +605,30 @@ jobs:
           --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|explicit completion retries|model-authored supplemental)"
           plugins/codex-security/mcp-app/tests/test_inventory_paths.ts
           plugins/codex-security/mcp-app/tests/test_validation_provider.ts
+      - name: Test Deep Scan checkout and permission checks on Windows
+        if: matrix.shard == 1
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          --test-name-pattern="^(only registered paths|snapshots cover|broken .* checkout|rejects .* after an allowed profile|rejects extra grants|test(AllowedProfile|OpenAiApiKey|SelectedProfile|MalformedAndUnsupported|MissingWorkerDirectory|DirectScanSession|ParentTurnCyberAccess|UnsafeArtifacts)|artifact context binds|a replacement reserves|Deep Scan lifecycle$|enrichment matches|listing and both updates|.* binds its snapshot|only explicit recovery|recover later worker|a failed recovery replays|.* scan starts in the right phase)"
+          plugins/codex-security/mcp-app/tests/test_artifact_foundation.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_coordinator.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_empty_target.ts
+          plugins/codex-security/mcp-app/tests/test_deep_scan_permission_profile_preflight.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_candidate_ledger.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_draft.ts
+          plugins/codex-security/mcp-app/tests/test_retained_checkpoints.ts
+          plugins/codex-security/mcp-app/tests/test_scan_usage.ts
+      - name: Test worker recovery and draft identity on Windows
+        if: matrix.shard == 2
+        env: *windows-shard-env
+        run: >-
+          node --experimental-strip-types --test
+          --test-reporter=./.github/scripts/require_native_report.mts
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_draft_recovery.ts
+          plugins/codex-security/mcp-app/tests/test_artifact_scan_identity.ts
+          plugins/codex-security/mcp-app/tests/test_threat_model_document.ts
       - name: Test MCP helper paths on Windows
         if: matrix.shard == 1
         working-directory: plugins/codex-security/mcp-app

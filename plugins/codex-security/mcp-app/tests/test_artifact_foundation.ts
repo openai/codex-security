@@ -164,7 +164,7 @@ test(async function testUnsafeArtifacts(t) {
   const outsideFile = path.join(outside, "candidate_ledger.jsonl");
   await writeFile(outsideFile, "outside remains unchanged\n");
   const symlinkPath = path.join(context.root, "linked");
-  await symlink(outside, symlinkPath);
+  await symlink(outside, symlinkPath, "dir");
   await assert.rejects(
     io.artifactDestination(
       context,
@@ -179,7 +179,7 @@ test(async function testUnsafeArtifacts(t) {
     "outside remains unchanged\n",
   );
   const linkedFile = path.join(context.root, "linked.json");
-  await symlink(outsideFile, linkedFile);
+  await symlink(outsideFile, linkedFile, "file");
   await assert.rejects(
     io.artifactDestination(context, ["linked.json"], "scan_manifest"),
     /not a regular file/,
