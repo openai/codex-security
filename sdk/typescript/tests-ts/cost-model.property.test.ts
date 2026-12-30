@@ -11,6 +11,7 @@ import {
   sumScanCostRanges,
   tokenUsage,
 } from "../src/cost-model.js";
+import type { Prices } from "../src/token-prices.js";
 import { propertyOptions } from "./support/property.js";
 
 const mixedUsage = {
@@ -21,12 +22,7 @@ const mixedUsage = {
   reasoning_output_tokens: 40_000,
 };
 
-function rates([input, cacheRead, cacheWrite, output]: readonly [
-  number,
-  number,
-  number,
-  number,
-]) {
+function rates([input, cacheRead, cacheWrite, output]: Prices) {
   return { input, cacheRead, cacheWrite, output };
 }
 // Standard prices per million: input, cache reads, cache writes, output.

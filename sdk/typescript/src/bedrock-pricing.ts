@@ -66,7 +66,13 @@ function offer(
   return { origins, ...contextPrices(short, longOutput), source };
 }
 
-function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
+type Card = {
+  source: string;
+  offers: ReturnType<typeof offer>[];
+  asOf?: string;
+};
+
+function card(slug: string, ...offers: Card["offers"]) {
   return {
     source: `https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-${slug}.html`,
     offers,
@@ -83,25 +89,24 @@ function daybreak6(short: Prices, longOutput: number) {
   };
 }
 
-function astra(slug: string) {
-  return {
-    ...card(
-      slug,
-      offer(usEast1AndGeo, [8.8, 0.44, 11, 44], 66),
-      offer({ global: gpt6Global }, [8, 0.4, 10, 40], 60),
-    ),
-    asOf: "2026-12-26",
-  };
+function gpt6(us: Prices, usLong: number, global: Prices, globalLong: number) {
+  return [
+    offer(usEast1AndGeo, us, usLong),
+    offer({ global: gpt6Global }, global, globalLong),
+  ];
 }
+
+const sol = gpt6([2.2, 0.11, 2.75, 11], 16.5, [2, 0.1, 2.5, 10], 15);
+const astra = gpt6([8.8, 0.44, 11, 44], 66, [8, 0.4, 10, 40], 60);
+const cyber = gpt6([44, 2.2, 55, 220], 330, [40, 2, 50, 200], 300);
+const verified = "2026-12-26";
 
 // Prefer AWS's route-specific model card, including its GovCloud prices.
 // GPT-5.4 and GPT-5.5 list no separate write fee for their implicit cache.
 // Their cards publish regional rates. AWS prices geographic inference at the
 // source region's Standard rate, and does not specify the Global rate here:
 // https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html
-const cards: Readonly<
-  Record<string, ReturnType<typeof card> & { asOf?: string }>
-> = {
+const cards: Readonly<Record<string, Card>> = {
   "openai.gpt-5.4": card(
     "54",
     offer({ regional: usMantle, us: usGeo }, [2.75, 0.275, 2.75, 16.5], 24.75),
@@ -167,42 +172,21 @@ const cards: Readonly<
   ),
   "openai.gpt-6-luna": card(
     "6-luna",
-    offer(usEast1AndGeo, [0.11, 0.011, 0.1375, 0.55], 0.825),
-    offer({ global: gpt6Global }, [0.1, 0.01, 0.125, 0.5], 0.75),
+    ...gpt6([0.11, 0.011, 0.1375, 0.55], 0.825, [0.1, 0.01, 0.125, 0.5], 0.75),
   ),
   "openai.gpt-6-sol": card(
     "6-sol",
-    offer(usEast1AndGeo, [2.2, 0.22, 2.75, 11], 16.5),
-    offer({ global: gpt6Global }, [2, 0.2, 2.5, 10], 15),
+    ...gpt6([2.2, 0.22, 2.75, 11], 16.5, [2, 0.2, 2.5, 10], 15),
   ),
-  "openai.gpt-6.1-sol": card(
-    "6-1-sol",
-    offer(usEast1AndGeo, [2.2, 0.11, 2.75, 11], 16.5),
-    offer({ global: gpt6Global }, [2, 0.1, 2.5, 10], 15),
-  ),
+  "openai.gpt-6.1-sol": card("6-1-sol", ...sol),
   "openai.gpt-6.1-terra": card(
     "6-1-terra",
-    offer(usEast1AndGeo, [1.1, 0.055, 1.375, 5.5], 8.25),
-    offer({ global: gpt6Global }, [1, 0.05, 1.25, 5], 7.5),
+    ...gpt6([1.1, 0.055, 1.375, 5.5], 8.25, [1, 0.05, 1.25, 5], 7.5),
   ),
-  "openai.gpt-6.2-sol": {
-    ...card(
-      "6-2-sol",
-      offer(usEast1AndGeo, [2.2, 0.11, 2.75, 11], 16.5),
-      offer({ global: gpt6Global }, [2, 0.1, 2.5, 10], 15),
-    ),
-    asOf: "2026-12-26",
-  },
-  "openai.gpt-6.2-astra": astra("6-2-astra"),
-  "openai.gpt-6.3-astra": astra("6-3-astra"),
-  "openai.gpt-6.2-cyber": {
-    ...card(
-      "6-2-cyber",
-      offer(usEast1AndGeo, [44, 2.2, 55, 220], 330),
-      offer({ global: gpt6Global }, [40, 2, 50, 200], 300),
-    ),
-    asOf: "2026-12-26",
-  },
+  "openai.gpt-6.2-sol": { ...card("6-2-sol", ...sol), asOf: verified },
+  "openai.gpt-6.2-astra": { ...card("6-2-astra", ...astra), asOf: verified },
+  "openai.gpt-6.3-astra": { ...card("6-3-astra", ...astra), asOf: verified },
+  "openai.gpt-6.2-cyber": { ...card("6-2-cyber", ...cyber), asOf: verified },
 };
 
 function frontierPricing(model: string, region?: string | null) {
