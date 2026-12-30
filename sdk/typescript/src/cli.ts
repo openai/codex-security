@@ -8715,6 +8715,8 @@ export async function main(
   const routeVerbIndex = firstNonGlobal(route, groupIndex + 1);
   const verb = route[routeVerbIndex];
   const helpRequested = argv.includes("--help") || argv.includes("-h");
+  const manifestRequested =
+    argv.includes("--llms") || argv.includes("--llms-full");
   if (legacy && verb === undefined && helpRequested) {
     writeOptionalDiagnostic(
       errorOutput,
@@ -9943,14 +9945,14 @@ export async function main(
   }
   if (
     (command === "scans" || command === "findings") &&
-    !argv.includes("--help") &&
-    !argv.includes("-h") &&
-    !argv.some((arg) => arg === "--llms" || arg === "--llms-full") &&
+    !helpRequested &&
+    !manifestRequested &&
     (following === undefined || following.startsWith("-"))
   ) {
     argv = argv.toSpliced(verbIndex, 0, "list");
     following = "list";
   }
+  const selection = selectCommand(entry, argv, commandIndex);
   const {
     commandPath,
     selected,
@@ -9958,8 +9960,13 @@ export async function main(
     unknownCommand,
     optionFields,
     dependencyReport,
-  } = selectCommand(entry, argv, commandIndex);
+  } = selection;
   const subcommand = selectedIndex === commandIndex ? undefined : following;
+  const implicitMenu =
+    (command === undefined || (selection.group && !selected)) &&
+    !argv.includes("--version") &&
+    firstNonGlobal(argv, selectedIndex + 1) === argv.length;
+  const showMenu = !manifestRequested && (helpRequested || implicitMenu);
   type Protocol = (signal: AbortSignal) => Promise<number>;
   function selectProtocol(): Protocol | string | undefined {
     const records = isRecordCommand(commandPath);
@@ -10026,7 +10033,11 @@ export async function main(
     if (inspection && unknownCommand)
       return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;
-    if (!entry) {
+    if (
+      !entry ||
+      (helpRequested &&
+        firstNonGlobal(argv, 0, command === "scan") !== commandIndex)
+    ) {
       if (["skills", "skill", "mcp", "completions"].includes(command))
         return frameworkFlags.tokenError;
       if (inspection)
@@ -10037,7 +10048,7 @@ export async function main(
       "_group" in entry &&
       !entry.root &&
       following &&
-      !following.startsWith("-") &&
+      (helpRequested || !following.startsWith("-")) &&
       selectedIndex === commandIndex
     )
       // Discovery otherwise widens an unknown path to its parent. Execution
@@ -10341,6 +10352,7 @@ export async function main(
           .catch(() => undefined)
       : undefined;
 
+  let plainText = false;
   let notice: UpdateNotice | undefined;
   try {
     const serveOptions: Cli.serve.Options = {
@@ -10364,17 +10376,25 @@ export async function main(
       return reportError(
         "Unsupported shell in COMPLETE. Unset it to run commands.",
       );
-    } else if (
-      !(await serveIntegration(
+    } else {
+      const integration = await serveIntegration(
         frameworkArgv,
         cli,
         cliOptions,
         serveOptions,
         command,
         literalArgs,
-      ))
-    ) {
-      await withPatchToolPath(() => cli.serve(frameworkArgv, serveOptions));
+      );
+      if (integration) {
+        plainText = integration === "text";
+      } else if (showMenu && !frameworkFlags.invalidFormat) {
+        plainText = true;
+        serveOptions.stdout?.(
+          formatCliHelp(cliOptions, commands, selection, output.columns),
+        );
+      } else {
+        await withPatchToolPath(() => cli.serve(frameworkArgv, serveOptions));
+      }
     }
     if (pendingUpdate !== undefined) {
       notice = await Promise.race([pendingUpdate, undefined]);
@@ -10390,21 +10410,6 @@ export async function main(
   )
     onInterruptedSignIn?.();
   let frameworkOutput = frameworkCapture.text();
-  if (
-    command !== undefined &&
-    (argv.includes("--help") || argv.includes("-h")) &&
-    frameworkOutput.includes(`\nUsage: ${CLI_NAME} <command>\n`)
-  ) {
-    // Incur returns the root menu for unresolved application help paths.
-    const parent = commands.get(command);
-    const group = parent && "_group" in parent ? command : undefined;
-    const path = group && following ? `${group} ${following}` : command;
-    return reportError(
-      `Unknown command ${diagnosticValue(path)}. Use ${CLI_NAME}${group ? ` ${group}` : ""} --help.`,
-      "COMMAND_NOT_FOUND",
-    );
-  }
-
   if (escapeFrameworkOutput)
     frameworkOutput = escapeTerminalText(frameworkOutput, true);
   const writeUpdateNotice = () => {
@@ -10553,19 +10558,9 @@ export async function main(
         }
       }
     }
-    const help = formatCliHelp(
-      frameworkOutput,
-      output.columns,
-      dependencyReport,
-    );
-    let response = renderedOutput ?? help ?? frameworkOutput;
-    // Incur writes menus and completion scripts directly as plain text.
-    if (
-      jsonFormat &&
-      !inspection &&
-      exitCode === 0 &&
-      (help !== undefined || command === "completions")
-    ) {
+    let response = renderedOutput ?? frameworkOutput;
+    // Menus and completion scripts bypass Incur's output formatter.
+    if (plainText && jsonFormat && !inspection && exitCode === 0) {
       response =
         Formatter.format(
           fullOutput
@@ -10831,11 +10826,9 @@ function parseFrameworkArguments(
       "--filter-output requires a structured result. Use --json with --filter-output.";
   // Preserve a valid request for JSON diagnostics if a later operand fails.
   const choices = cliOutputFormats(dependencyReport);
-  if (dependencyReport) {
-    const invalid = formats.find((name) => !choices.includes(name));
-    if (invalid)
-      argumentError ??= `Invalid format: ${diagnosticValue(invalid)}. Expected one of: ${choices.join(", ")}`;
-  }
+  const invalidFormat = formats.find((name) => !choices.includes(name));
+  if (dependencyReport && invalidFormat)
+    argumentError ??= `Invalid format: ${diagnosticValue(invalidFormat)}. Expected one of: ${choices.join(", ")}`;
   const format = formats.findLast((value) => choices.includes(value));
   const jsonFormat = isJsonFormat(format) ? format : undefined;
   const transformFlag = filters.length
@@ -10862,6 +10855,7 @@ function parseFrameworkArguments(
   return {
     args,
     formats,
+    invalidFormat,
     scanFormat,
     reportFormat,
     htmlReport,
