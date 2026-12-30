@@ -1037,9 +1037,9 @@ test.each([
       ["1.2.4-rc1", true],
       ["1.2.4", false],
     ] as const) {
-      const version = `${release}-${platform}`;
-      expect(affectedByOsvEntry(pkg.ecosystem, version, osv)).toBe(affected);
-      expect(affectedByFrozenVersion(pkg, version, [github])).toBe(affected);
+      const gem = `${release}-${platform}`;
+      expect(affectedByOsvEntry(pkg.ecosystem, gem, osv), gem).toBe(affected);
+      expect(affectedByFrozenVersion(pkg, gem, [github]), gem).toBe(affected);
     }
   },
 );
