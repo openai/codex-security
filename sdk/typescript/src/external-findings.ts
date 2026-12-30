@@ -90,8 +90,11 @@ export function requireIdentity(
 }
 
 /** Assign one-based source positions while retaining earlier exclusions. */
-export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
-  const skipped = new Set(excluded.map(({ position }) => position));
+export function sourcePositionCounter(
+  excluded: ExternalFindings["excluded"],
+  skipped = new Set<number>(),
+) {
+  for (const { position } of excluded) skipped.add(position);
   let position = 0;
   return () => {
     do {

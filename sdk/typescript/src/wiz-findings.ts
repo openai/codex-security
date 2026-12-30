@@ -392,9 +392,11 @@ function records(payload: unknown): FindingInput {
 export function wizFindingRepository(
   evidence: VendorFinding["evidence"],
   target: ExternalImportTarget = "local",
+  includeAsset = true,
 ): ExternalSourceRepository | undefined {
   const csvUrl = wizCsvRepositoryUrl(evidence);
   if (csvUrl) return { url: csvUrl, platform: "github" };
+  if (!includeAsset) return;
   const asset = asRecord(evidence.source_data?.["vulnerableAsset"]);
   if (!asset || typeof asset["cloudProviderURL"] !== "string") return;
   const url = URL.parse(asset["cloudProviderURL"]);

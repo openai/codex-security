@@ -7,10 +7,7 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import {
-  type ExternalImportTarget,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import type { ExternalImportTarget } from "./external-import-contract.js";
 import {
   locationLine,
   normalizeScannerFindings,
@@ -201,7 +198,6 @@ export async function crowdstrikeCheckout(
   let allScansBound = cloudPrefix !== undefined;
   const files = new Map<string, Set<unknown>>();
   for (const { evidence } of input.findings) {
-    validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
     if (data?.["format"] !== crowdstrikeReportFormat)
       throw new CodexSecurityError(

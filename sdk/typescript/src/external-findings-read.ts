@@ -48,7 +48,11 @@ import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
 import { asRecord, isRecord } from "./record.js";
-import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
+import {
+  isWizPackageFinding,
+  readWizSelection,
+  wizFindingRepository,
+} from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
 export interface LocalReaderContext {
@@ -158,16 +162,30 @@ export function fileSourceDeclaration(
 export function localFindingRepositories(
   provider: Provider,
   finding: ExternalFinding,
+  nativeOnly = false,
 ): ExternalSourceRepository[] {
   const { evidence } = finding;
   if (provider === "snyk")
     return snykRepositoryUrls(evidence.source_data, {
       normalizeGitRemote: false,
     }).map((url) => ({ url }));
-  if (provider === "endor")
-    return endorRepositoryUrls(evidence.source_data).map((url) => ({ url }));
+  if (provider === "endor") {
+    const data = evidence.source_data;
+    if (
+      nativeOnly &&
+      (asRecord(data?.["documentContext"])?.["version"] !== "2.1.0" ||
+        asRecord(data?.["driverContext"])?.["name"] !== "endorctl" ||
+        !isRecord(data?.["result"]))
+    )
+      return [];
+    return endorRepositoryUrls(data).map((url) => ({ url }));
+  }
   if (provider === "wiz") {
-    const repository = wizFindingRepository(evidence);
+    const repository = wizFindingRepository(
+      evidence,
+      "local",
+      !nativeOnly || isWizPackageFinding(evidence.source_data),
+    );
     return repository ? [repository] : [];
   }
   if (provider === "github") {

@@ -54,6 +54,7 @@ import {
   requireSafeJsonInteger,
   repositoryUrlKey,
   validateExternalEvidence,
+  validateExternalEvidenceFields,
 } from "./external-import-contract.js";
 import type {
   ExternalFindingEvidence,
@@ -775,7 +776,8 @@ async function localContext<Mode extends "read" | "import">(
   dependencies: LocalExternalImportDependencies,
   mode: Mode,
 ) {
-  dependencies.signal?.throwIfAborted();
+  const { signal, runWorkbench: execute = runWorkbench } = dependencies;
+  signal?.throwIfAborted();
   const environment = workbenchEnvironment(
     dependencies.environment ?? process.env,
   );
@@ -784,37 +786,31 @@ async function localContext<Mode extends "read" | "import">(
     process.cwd(),
     environment,
   );
-  const path = await abortable(
-    () => resolveParentTraversal(requested),
-    dependencies.signal,
-  );
+  const path = await abortable(() => resolveParentTraversal(requested), signal);
   const repository =
     mode === "read"
-      ? await abortable(() => canonicalConfigPath(path), dependencies.signal)
-      : await normalizeRepository(path, dependencies.signal);
+      ? await abortable(() => canonicalConfigPath(path), signal)
+      : await normalizeRepository(path, signal);
   const lexicalPath = resolve(requested);
   const lexicalRepository =
     lexicalPath === resolve(path)
       ? repository
-      : await abortable(
-          () => canonicalConfigPath(lexicalPath),
-          dependencies.signal,
-        );
+      : await abortable(() => canonicalConfigPath(lexicalPath), signal);
   async function protect(paths: readonly string[]) {
     const roots = [...new Set(paths)];
     const state = await abortable(
       () => canonicalizeModelSafePath(environment.CODEX_SECURITY_STATE_DIR),
-      dependencies.signal,
+      signal,
     );
     requireOutputOutsideRepositories(roots, state, "runtime");
     return roots;
   }
   const gitRoots = await abortable(
     () =>
-      commandGitProtectionRoots(path, environment, dependencies.signal, {
+      commandGitProtectionRoots(path, environment, signal, {
         requestedPaths: [lexicalPath, lexicalRepository],
       }),
-    dependencies.signal,
+    signal,
   );
   const protectedRoot = await protect([
     repository,
@@ -822,10 +818,10 @@ async function localContext<Mode extends "read" | "import">(
     ...gitRoots,
   ]);
   const options = {
-    pluginRoot: await abortable(() => bundledPluginRoot(), dependencies.signal),
+    pluginRoot: await abortable(() => bundledPluginRoot(), signal),
     environment,
     protectedRoot,
-    signal: dependencies.signal,
+    signal,
     failureMessage: "Could not access imported local findings",
   };
   // Capture bytes now. Recheck the working directory when a deferred import actually runs.
@@ -836,7 +832,6 @@ async function localContext<Mode extends "read" | "import">(
   >(command: K, input: LocalFindingCommands[K]) {
     const payload = JSON.stringify({ repository, ...input });
     return async () => {
-      const { signal, runWorkbench: execute = runWorkbench } = dependencies;
       signal?.throwIfAborted();
       let roots = protectedRoot;
       if (mode === "import") {
@@ -894,7 +889,11 @@ export async function prepareNormalizedLocalImport(
   if (settings.sourceRepositoryUrl !== undefined)
     urls.add(settings.sourceRepositoryUrl);
   for (const finding of current.findings) {
-    finding.evidence = validateExternalEvidence(finding.evidence, "local");
+    // The snapshot already checked every emitted number and owns plain JSON.
+    finding.evidence = validateExternalEvidenceFields(
+      finding.evidence,
+      "local",
+    );
     const repository = finding.evidence.details?.repository;
     if (repository) urls.add(repository.url);
   }
@@ -1034,7 +1033,7 @@ export async function prepareCrowdStrikeCloudReport(
     context.repository,
     context.options.protectedRoot,
     context.options.environment,
-    dependencies.signal,
+    context.options.signal,
   );
   if (!root)
     throw new CodexSecurityError(
@@ -1046,7 +1045,7 @@ export async function prepareCrowdStrikeCloudReport(
     declared,
     references,
     context.repository,
-    dependencies.signal,
+    context.options.signal,
     prefix,
   );
   if (!source)
@@ -1098,7 +1097,6 @@ export async function prepareLocalImport(
   fetchRemotes?: readonly ConfiguredFetchRemote[],
 ): Promise<PreparedLocalExternalImport> {
   requireIdentity(options.sourceKey, "Source key");
-  const parsedSources = distinctSourceRepositories(parsedInput ?? []);
   const { provider, sourceRepositoryUrl } = options;
   // Snyk REST binds declarations with its own SCM rules below.
   const normalizedSource =
@@ -1142,15 +1140,30 @@ export async function prepareLocalImport(
     dependencies,
     "import",
   );
+  // SDK replay has no file-reader references. Recover the native claims
+  // retained in the rows without treating opaque SDK metadata as a binding.
+  const parsedSources = distinctSourceRepositories(
+    parsedInput ??
+      (provider === "wiz" || provider === "endor" || provider === "snyk"
+        ? current.findings.flatMap((row) =>
+            localFindingRepositories(provider, row, true),
+          )
+        : []),
+  );
   const references = [...readerSources, ...parsedSources];
   if (needsCheckout(provider)) {
+    // File readers validated the evidence. For normalized input the snapshot
+    // checked emitted numbers, leaving fields and source context to validate.
+    if (parsedInput === undefined)
+      for (const { evidence } of current.findings)
+        validateExternalEvidenceFields(evidence, "local");
     const local = checkoutReaders[provider];
     const source = await local.checkout(
       current,
       options.sourceRepositoryUrl,
       references,
       context.repository,
-      dependencies.signal,
+      context.options.signal,
     );
     const bound = source
       ? await bindScannerCheckout(
@@ -1647,7 +1660,6 @@ export async function prepareLocalImport(
         )
       : await requireMatchingRepository(repository, provider, {
           ...workbenchOptions,
-          signal: dependencies.signal,
           sources: ordinarySources,
           strictSources,
           hosted,
@@ -1726,34 +1738,43 @@ function preparedLocalStorage(
   provenance: ExternalFindingProvenance,
 ): PreparedLocalExternalImport {
   signal?.throwIfAborted();
+  // prepare captures the evidence as JSON. Give the preview the owned rows
+  // and keep only their keys and the summary inputs for later acknowledgments.
+  const disposition = externalImportDisposition(current);
+  const keys = current.findings.map(({ source_finding_id }) =>
+    findingKey(provider, source_finding_id),
+  );
+  const metadata = { ...current, findings: [] };
   const preview = {
-    ...cloneImportPreview(current),
+    ...cloneImportPreview(metadata),
+    findings: current.findings,
     repository,
     source: { provider, source_key: sourceKey },
   };
-  const store = prepare("store-external-findings", {
-    provider,
-    sourceKey,
-    read: current.read,
-    excluded: current.excluded,
-    report: reportForJson(current.report),
-    provenance,
-    findings: current.findings.map(({ source_finding_id, evidence }) => ({
-      source_finding_id,
-      evidence,
-    })),
-  });
+  const store =
+    disposition === "ready" &&
+    prepare("store-external-findings", {
+      provider,
+      sourceKey,
+      read: current.read,
+      excluded: current.excluded,
+      report: reportForJson(current.report),
+      provenance,
+      findings: current.findings.map(({ source_finding_id, evidence }) => ({
+        source_finding_id,
+        evidence,
+      })),
+    });
   return {
     matchesRepositoryRemote,
     preview,
     async import() {
       signal?.throwIfAborted();
-      const disposition = externalImportDisposition(current);
       if (disposition === "failed")
-        throw new NoPublishableFindingsError(cloneImportPreview(current));
-      const { excluded, ...metadata } = importSummary(current);
-      const summary = { repository, ...metadata, excluded };
-      if (disposition !== "ready") {
+        throw new NoPublishableFindingsError(cloneImportPreview(metadata));
+      const { excluded, ...details } = importSummary(metadata);
+      const summary = { repository, ...details, ready: keys.length, excluded };
+      if (!store) {
         return {
           ...summary,
           findings: [],
@@ -1763,19 +1784,15 @@ function preparedLocalStorage(
       const { importId, findings, counts } = storeReply.parse(await store());
       checkRows(findings, repository);
       if (
-        findings.length !== current.findings.length ||
+        findings.length !== keys.length ||
         counts.created + counts.updated + counts.unchanged !==
           findings.length ||
-        findings.some((row, index) => {
-          const id = current.findings[index]?.source_finding_id;
-          return (
-            id === undefined ||
+        findings.some(
+          (row, index) =>
             row.provider !== provider ||
             row.sourceKey !== sourceKey ||
-            findingKey(provider, row.sourceFindingId) !==
-              findingKey(provider, id)
-          );
-        })
+            findingKey(provider, row.sourceFindingId) !== keys[index],
+        )
       )
         throw new CodexSecurityError(
           "Workbench did not acknowledge the imported findings.",
