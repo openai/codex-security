@@ -1671,7 +1671,7 @@ describe("live scan cost tracking", () => {
     expect(updates[0]).toHaveProperty("cacheWriteInputTokensReported", false);
     expect(updates[1]).not.toHaveProperty("cacheWriteInputTokensReported");
   });
-  test("checks spending while a session read is blocked and reconciles final usage once", async () => {
+  test("checks spending during a blocked session refresh and reconciles final usage once", async () => {
     const home = await codexHome();
     const path = await writeSession(home, scanThreadId, basicUsage(1_000, 0));
     const reading = Promise.withResolvers<void>();
@@ -1688,6 +1688,10 @@ describe("live scan cost tracking", () => {
     );
     let indexed = basicUsage(1_000, 0);
     const costs: number[] = [];
+    async function expectCost(amount: number) {
+      await setImmediate();
+      expect(costs.splice(0)).toEqual([amount]);
+    }
     const tracker = costTracker(home, {
       maxCostUsd: 0.01,
       onProgress: () => {},
@@ -1704,36 +1708,35 @@ describe("live scan cost tracking", () => {
     try {
       tracker.start(scanThreadId);
       await reading.promise;
-      await setImmediate();
-      expect(costs).toEqual([0.005]);
+      await expectCost(0.005);
+
+      // An explicit refresh must report a newer receipt immediately, even
+      // though it waits for session history before the next paid turn.
+      tracker.recordUsage(basicUsage(2_000, 0));
+      const refresh = tracker.refresh();
+      await expectCost(0.01);
 
       indexed = basicUsage(3_000, 0);
       jest.advanceTimersByTime(1_000);
-      await setImmediate();
-      expect(costs).toEqual([0.005, 0.015]);
+      await expectCost(0.015);
 
       // Stop must bypass the throttle. The index and final receipt cover
       // the same thread, so the final cost is the cumulative total once.
       indexed = basicUsage(4_000, 0);
-      let stopped = false;
-      final = tracker.stop(indexed).then((snapshot) => {
-        stopped = true;
-        return snapshot;
-      });
-      await setImmediate();
-      expect(costs).toEqual([0.005, 0.015, 0.02]);
-      expect(stopped).toBe(false);
-      expect(blocked.mock.calls.filter(([file]) => file === path)).toHaveLength(
-        1,
-      );
+      final = tracker.stop(indexed);
+      await expectCost(0.02);
+      expect(Bun.peek.status(refresh)).toBe("pending");
+      expect(Bun.peek.status(final)).toBe("pending");
+      expect(blocked.mock.calls.filter(([p]) => p === path)).toHaveLength(1);
       release.resolve();
-      expect((await final).measurement).toMatchObject({
+      const [snapshot] = await Promise.all([final, refresh]);
+      expect(snapshot.measurement).toMatchObject({
         coverage: "complete",
         threadCount: 1,
         usage: { total_tokens: 4_000 },
         cost: { estimatedUsd: 0.02 },
       });
-      expect(costs).toEqual([0.005, 0.015, 0.02]);
+      expect(costs).toBeEmpty();
     } finally {
       release.resolve();
       jest.useRealTimers();

@@ -4,6 +4,7 @@ import {
   nativeSkillEnvironment,
 } from "./support/native-skill.js";
 import { runProviderSkill } from "./support/cli-provider-authentication.js";
+import { loopbackCodexEnvironment } from "./support/loopback-model.js";
 import { TestClient } from "./support/api-client.js";
 import { resolving } from "./support/promises.js";
 import { spawn, spawnSync } from "node:child_process";
@@ -1367,7 +1368,7 @@ describe("skill authentication", () => {
   test.each([false, true])(
     "native validation keeps the selected provider in a trusted checkout (stored credentials %p)",
     async (stored) => {
-      const requests: Array<[string, string | null]> = [];
+      const requests: Array<[string, string | null, string | null]> = [];
       using server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -1376,11 +1377,15 @@ describe("skill authentication", () => {
             requests.push([
               new URL(url).pathname,
               headers.get("authorization"),
+              headers.get("x-selected"),
             ]);
           return new Response(null, { status: method === "POST" ? 400 : 426 });
         },
       });
-      const environment = nativeSkillEnvironment(stateDirectory);
+      const environment = {
+        ...loopbackCodexEnvironment(join(stateDirectory, "ambient")),
+        CODEX_SECURITY_STATE_DIR: join(stateDirectory, "state"),
+      };
       await mkdir(environment.CODEX_HOME);
       expect(spawnSync("git", ["init", "--quiet", skillDirectory]).status).toBe(
         0,
@@ -1406,7 +1411,11 @@ describe("skill authentication", () => {
           'wire_api="responses"',
           ...(stored
             ? ["requires_openai_auth=true"]
-            : ['env_key="GATEWAY_API_KEY"', "requires_openai_auth=false"]),
+            : [
+                'env_key="GATEWAY_API_KEY"',
+                "requires_openai_auth=false",
+                'env_http_headers={X-Selected="CODEX_API_KEY"}',
+              ]),
           `[projects.${JSON.stringify(skillDirectory)}]`,
           'trust_level="trusted"',
         ].join("\n"),
@@ -1418,7 +1427,12 @@ describe("skill authentication", () => {
           currentDirectory: skillDirectory,
           environment: stored
             ? environment
-            : { ...environment, GATEWAY_API_KEY: "synthetic-key" },
+            : {
+                ...environment,
+                GATEWAY_API_KEY: "synthetic-key",
+                CODEX_API_KEY: "synthetic-header",
+                OPENAI_API_KEY: "synthetic-unselected",
+              },
           onCodex: (args, output, env, input) =>
             runCodexSkillCommand(
               [
@@ -1437,12 +1451,18 @@ describe("skill authentication", () => {
             ),
         }),
       );
-      expect(requests).toEqual([
-        [
-          "/gateway/v1/responses",
+      const paths = requests.map(([path]) => path);
+      expect(
+        paths.filter(
+          (path) => path !== "/gateway/v1/analytics/codex/turn-costs",
+        ),
+      ).toEqual(["/gateway/v1/responses"]);
+      for (const [, authorization, header] of requests) {
+        expect(authorization).toBe(
           stored ? "Bearer SYNTHETIC_STORED_KEY" : "Bearer synthetic-key",
-        ],
-      ]);
+        );
+        expect(header).toBe(stored ? null : "synthetic-header");
+      }
     },
   );
 
@@ -1513,9 +1533,16 @@ describe("skill authentication", () => {
           "[model_providers.gateway.http_headers]",
           'X-Selected="SYNTHETIC_HEADER"',
           "[model_providers.other]",
+          'env_http_headers={X-Other="OPENAI_API_KEY"}',
           'experimental_bearer_token="SYNTHETIC_UNRELATED"',
         ].join("\n"),
-        environment: { GATEWAY_API_KEY: "synthetic-key" },
+        environment: {
+          GATEWAY_API_KEY: "synthetic-key",
+          CODEX_API_KEY: "synthetic-codex",
+          OPENAI_API_KEY: "synthetic-openai",
+          OPENROUTER_API_KEY: "synthetic-openrouter",
+          FIREWORKS_API_KEY: "synthetic-fireworks",
+        },
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.launch.environment).toEqual({
@@ -1748,11 +1775,12 @@ describe("skill authentication", () => {
       const methods = result.requests.map((request) => request.method);
       expect(methods).not.toContain("account/login/start");
       expect(methods).not.toContain("model/list");
-      expect(result.launch.environment[envKey]).toBe(
-        envKey === "OPENAI_API_KEY"
-          ? "SYNTHETIC_OPENAI_KEY"
-          : "SYNTHETIC_CODEX_KEY",
-      );
+      expect(result.launch.environment).toEqual({
+        [envKey]:
+          envKey === "OPENAI_API_KEY"
+            ? "SYNTHETIC_OPENAI_KEY"
+            : "SYNTHETIC_CODEX_KEY",
+      });
     },
   );
 
